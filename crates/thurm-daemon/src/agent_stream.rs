@@ -157,6 +157,8 @@ pub struct AgentStream {
     next_seq: u64,
     /// Maps tool call id -> tool name so subsequent tool results carry the tool name.
     tool_names: HashMap<String, String>,
+    /// FIFO queue of Antigravity `(call_id, name)` entries awaiting their matching `GENERIC` result.
+    agy_pending_calls: VecDeque<(String, String)>,
     /// Tracks whether Codex `response_item` already emitted assistant text in this session,
     /// avoiding duplicate emissions from `event_msg.agent_message`.
     codex_saw_response_assistant: bool,
@@ -258,6 +260,7 @@ impl AgentStream {
         self.items.clear();
         self.next_seq = 0;
         self.tool_names.clear();
+        self.agy_pending_calls.clear();
         self.codex_saw_response_assistant = false;
     }
 
@@ -799,6 +802,7 @@ impl AgentStream {
         let ts = parse_timestamp_ms(val.get("created_at"));
         match rec_type {
             "USER_INPUT" => {
+                self.agy_pending_calls.clear();
                 if let Some(content) = val.get("content").and_then(Value::as_str)
                     && let Some(clean) = clean_agy_user_input(content)
                 {
@@ -807,6 +811,7 @@ impl AgentStream {
                 }
             }
             "PLANNER_RESPONSE" => {
+                self.agy_pending_calls.clear();
                 if let Some(thinking) = val.get("thinking").and_then(Value::as_str) {
                     let trimmed = thinking.trim();
                     if !trimmed.is_empty() {
@@ -831,6 +836,8 @@ impl AgentStream {
                             .to_owned();
                         let args = call.get("args").unwrap_or(&Value::Null);
                         let call_id = format!("agy-{step}-{idx}");
+                        self.agy_pending_calls
+                            .push_back((call_id.clone(), name.clone()));
                         let (summary, detail, is_diff) = format_tool_call(&name, args, cwd);
                         self.push_kind(
                             ts,
@@ -847,24 +854,77 @@ impl AgentStream {
                 }
             }
             "GENERIC" => {
-                if let Some(err) = val.get("error").and_then(Value::as_str) {
-                    let trimmed = err.trim();
-                    if !trimmed.is_empty() {
-                        let (text, _) = truncate_str(trimmed, MAX_RESULT_BYTES);
-                        self.push_kind(
-                            ts,
-                            AgentItemKind::Notice {
-                                text,
-                                is_error: true,
-                            },
-                            added,
-                        );
-                    }
+                let err = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some((call_id, name)) = self.agy_pending_calls.pop_front() {
+                    let raw_content = val.get("content").and_then(Value::as_str).unwrap_or("");
+                    let cleaned = clean_agy_tool_output(raw_content);
+                    let output_src = if !cleaned.is_empty() {
+                        cleaned
+                    } else {
+                        err.unwrap_or("")
+                    };
+                    let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+                    let is_error = err.is_some()
+                        || status.eq_ignore_ascii_case("ERROR")
+                        || agy_output_has_nonzero_exit(cleaned);
+                    let (output, truncated) = truncate_str(output_src, MAX_RESULT_BYTES);
+                    self.push_kind(
+                        ts,
+                        AgentItemKind::ToolResult {
+                            call_id,
+                            name: Some(name),
+                            output,
+                            is_error,
+                            truncated,
+                        },
+                        added,
+                    );
+                } else if let Some(err) = err {
+                    let (text, _) = truncate_str(err, MAX_RESULT_BYTES);
+                    self.push_kind(
+                        ts,
+                        AgentItemKind::Notice {
+                            text,
+                            is_error: true,
+                        },
+                        added,
+                    );
                 }
             }
             _ => {}
         }
     }
+}
+
+fn clean_agy_tool_output(raw: &str) -> &str {
+    let mut rest = raw;
+    loop {
+        let trimmed = rest.trim_start_matches(['\r', '\n']);
+        if let Some(after) = trimmed
+            .strip_prefix("Created At:")
+            .or_else(|| trimmed.strip_prefix("Completed At:"))
+        {
+            match after.find('\n') {
+                Some(nl) => rest = &after[nl + 1..],
+                None => return "",
+            }
+        } else {
+            return trimmed.trim();
+        }
+    }
+}
+
+fn agy_output_has_nonzero_exit(output: &str) -> bool {
+    output
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix("Command exited with code "))
+        .and_then(|rest| rest.trim_end_matches('.').parse::<i32>().ok())
+        .is_some_and(|code| code != 0)
 }
 
 fn strip_xml_blocks(input: &str, tag: &str) -> String {
@@ -1406,7 +1466,10 @@ mod tests {
             concat!(
                 r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nCheck diff\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-28T21:09:41+01:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>"}"#, "\n",
                 r#"{"step_index":1,"type":"USER_INPUT","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>background task finished</SYSTEM_MESSAGE>"}"#, "\n",
-                r#"{"step_index":2,"type":"PLANNER_RESPONSE","thinking":"Inspecting repo","content":"Looking now","tool_calls":[{"name":"run_command","args":{"CommandLine":"git status"}}]}"#, "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","thinking":"Inspecting repo","content":"Looking now","tool_calls":[{"name":"run_command","args":{"CommandLine":"git status"}},{"name":"run_command","args":{"CommandLine":"cargo test"}}]}"#, "\n",
+                r#"{"step_index":3,"type":"GENERIC","status":"DONE","content":"Created At: 2026-11-28T21:12:04+01:00\nCompleted At: 2026-11-28T21:12:06+01:00\nCommand exited with code 0.\n\nCommand output:\nOn branch main"}"#, "\n",
+                r#"{"step_index":4,"type":"GENERIC","status":"DONE","content":"Created At: 2026-11-28T21:12:06+01:00\nCompleted At: 2026-11-28T21:12:08+01:00\nCommand exited with code 101.\n\nCommand output:\ntest failed"}"#, "\n",
+                r#"{"step_index":5,"type":"GENERIC","status":"ERROR","error":"orphan step error"}"#, "\n",
             ),
         );
         let d = s
@@ -1420,11 +1483,26 @@ mod tests {
                 None,
             )
             .unwrap();
-        assert_eq!(d.items.len(), 4);
+        assert_eq!(d.items.len(), 8);
         assert!(matches!(&d.items[0].kind, AgentItemKind::User { text } if text == "Check diff"));
         assert!(matches!(&d.items[1].kind, AgentItemKind::Thinking { text } if text == "Inspecting repo"));
         assert!(matches!(&d.items[2].kind, AgentItemKind::Assistant { text } if text == "Looking now"));
-        assert!(matches!(&d.items[3].kind, AgentItemKind::ToolCall { name, summary, .. } if name == "run_command" && summary == "git status"));
+        assert!(matches!(&d.items[3].kind, AgentItemKind::ToolCall { call_id, name, summary, .. } if call_id == "agy-2-0" && name == "run_command" && summary == "git status"));
+        assert!(matches!(&d.items[4].kind, AgentItemKind::ToolCall { call_id, name, summary, .. } if call_id == "agy-2-1" && name == "run_command" && summary == "cargo test"));
+        assert!(matches!(
+            &d.items[5].kind,
+            AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: false, .. }
+            if call_id == "agy-2-0" && n == "run_command" && output.starts_with("Command exited with code 0.")
+        ));
+        assert!(matches!(
+            &d.items[6].kind,
+            AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: true, .. }
+            if call_id == "agy-2-1" && n == "run_command" && output.starts_with("Command exited with code 101.")
+        ));
+        assert!(matches!(
+            &d.items[7].kind,
+            AgentItemKind::Notice { text, is_error: true } if text == "orphan step error"
+        ));
 
         // Claude synthetic XML wrappers stripped from user messages.
         assert_eq!(
