@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.30.0 - 2026-11-28
+
+Thurm 0.29.0 adds a compact tab mode to the macOS sidebar. It also fixes emoji widths and speeds up scrolling in the terminal.
+
+### New features
+- Thurm adds a compact tab mode to the macOS sidebar, so you see more tabs in less space. Select View > Compact Tabs, or set `window.sidebar_compact` to `true`.
+
+### Fixes
+- The terminal engine, libghostty-vt 1.0.2, now shows skin tone emoji at the correct width. Scrolling is also faster in margins and scrollback.
+
 ## v0.29.0 - 2026-11-27
 
 This release restores programs after a restart when they report how to resume. It also fixes copy, keypad, shell trace, and mobile behavior.
