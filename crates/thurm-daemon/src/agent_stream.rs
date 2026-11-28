@@ -799,12 +799,11 @@ impl AgentStream {
         let ts = parse_timestamp_ms(val.get("created_at"));
         match rec_type {
             "USER_INPUT" => {
-                if let Some(content) = val.get("content").and_then(Value::as_str) {
-                    let trimmed = content.trim();
-                    if !trimmed.is_empty() {
-                        let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
-                        self.push_kind(ts, AgentItemKind::User { text }, added);
-                    }
+                if let Some(content) = val.get("content").and_then(Value::as_str)
+                    && let Some(clean) = clean_agy_user_input(content)
+                {
+                    let (text, _) = truncate_str(&clean, MAX_TEXT_BYTES);
+                    self.push_kind(ts, AgentItemKind::User { text }, added);
                 }
             }
             "PLANNER_RESPONSE" => {
@@ -868,15 +867,65 @@ impl AgentStream {
     }
 }
 
-fn clean_user_prompt(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+fn strip_xml_blocks(input: &str, tag: &str) -> String {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        if let Some(end) = after_open.find(&close) {
+            out.push_str(&rest[..start]);
+            rest = &after_open[end + close.len()..];
+        } else {
+            // No matching closing tag; leave literal prose mentions intact.
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_agy_user_input(raw: &str) -> Option<String> {
+    if let Some(start) = raw.find("<USER_REQUEST>") {
+        let after = &raw[start + "<USER_REQUEST>".len()..];
+        let body = match after.rfind("</USER_REQUEST>") {
+            Some(end) => &after[..end],
+            None => after,
+        };
+        let trimmed = body.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+        if raw.contains("The user has uploaded ") {
+            return Some("[Uploaded media]".into());
+        }
+        return None;
+    }
+    let filtered = raw
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("The following is a <SYSTEM_MESSAGE>"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut cleaned = strip_xml_blocks(&filtered, "ADDITIONAL_METADATA");
+    cleaned = strip_xml_blocks(&cleaned, "USER_SETTINGS_CHANGE");
+    cleaned = strip_xml_blocks(&cleaned, "SYSTEM_MESSAGE");
+    cleaned = strip_xml_blocks(&cleaned, "CONTEXT_SUMMARY");
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return None;
     }
-    // Skip Claude Code's synthetic system-injected local command caveats / empty command echoes.
-    if trimmed.starts_with("<local-command-caveat>")
-        || trimmed.starts_with("<local-command-stdout>")
-    {
+    Some(trimmed.to_owned())
+}
+
+fn clean_user_prompt(raw: &str) -> Option<String> {
+    let mut cleaned = strip_xml_blocks(raw, "system-reminder");
+    cleaned = strip_xml_blocks(&cleaned, "task-notification");
+    cleaned = strip_xml_blocks(&cleaned, "tools-used-before-summary");
+    cleaned = strip_xml_blocks(&cleaned, "local-command-caveat");
+    cleaned = strip_xml_blocks(&cleaned, "local-command-stdout");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
         return None;
     }
     if trimmed == "[Request interrupted by user]"
@@ -1355,8 +1404,9 @@ mod tests {
         append(
             &agy_path,
             concat!(
-                r#"{"step_index":0,"type":"USER_INPUT","content":"Check diff"}"#, "\n",
-                r#"{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"Inspecting repo","content":"Looking now","tool_calls":[{"name":"run_command","args":{"CommandLine":"git status"}}]}"#, "\n",
+                r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nCheck diff\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-11-28T21:09:41+01:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>Model changed</USER_SETTINGS_CHANGE>"}"#, "\n",
+                r#"{"step_index":1,"type":"USER_INPUT","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>background task finished</SYSTEM_MESSAGE>"}"#, "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","thinking":"Inspecting repo","content":"Looking now","tool_calls":[{"name":"run_command","args":{"CommandLine":"git status"}}]}"#, "\n",
             ),
         );
         let d = s
@@ -1375,6 +1425,32 @@ mod tests {
         assert!(matches!(&d.items[1].kind, AgentItemKind::Thinking { text } if text == "Inspecting repo"));
         assert!(matches!(&d.items[2].kind, AgentItemKind::Assistant { text } if text == "Looking now"));
         assert!(matches!(&d.items[3].kind, AgentItemKind::ToolCall { name, summary, .. } if name == "run_command" && summary == "git status"));
+
+        // Claude synthetic XML wrappers stripped from user messages.
+        assert_eq!(
+            clean_user_prompt("<system-reminder>internal</system-reminder>\nFix bug"),
+            Some("Fix bug".into())
+        );
+        assert_eq!(
+            clean_user_prompt("please strip <system-reminder> tags"),
+            Some("please strip <system-reminder> tags".into())
+        );
+        assert_eq!(
+            clean_user_prompt("<task-notification><summary>done</summary></task-notification>"),
+            None
+        );
+        assert_eq!(
+            clean_agy_user_input(
+                "<USER_REQUEST>\nFix <USER_REQUEST>foo</USER_REQUEST> leak\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"
+            ),
+            Some("Fix <USER_REQUEST>foo</USER_REQUEST> leak".into())
+        );
+        assert_eq!(
+            clean_agy_user_input(
+                "<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe user has uploaded 1 image(s):\n- /tmp/a.jpg\n</ADDITIONAL_METADATA>"
+            ),
+            Some("[Uploaded media]".into())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
