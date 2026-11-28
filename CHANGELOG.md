@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.31.0 - 2026-11-28
+
+This release adds a structured view for agent sessions. You can read agent chats and git diffs without resizing the terminal.
+
+### New features
+- The daemon now shows the chat of Claude Code, Codex, Pi, and Antigravity sessions in a structured view. It also shows the git diff of the repository, and the terminal size stays the same.
+
 ## v0.30.0 - 2026-11-28
 
 Thurm 0.29.0 adds a compact tab mode to the macOS sidebar. It also fixes emoji widths and speeds up scrolling in the terminal.
