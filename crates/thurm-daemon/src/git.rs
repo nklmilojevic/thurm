@@ -936,11 +936,15 @@ mod tests {
             .arg(&dir)
             .args(["merge", "side"])
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
             .unwrap();
-        assert!(!status.success(), "expected merge conflict");
+        assert_eq!(status.code(), Some(1), "expected merge conflict");
 
         // Also modify a small file and write an oversized lockfile (> MAX_NUMSTAT_LINES_PER_FILE).
         std::fs::write(dir.join("small.txt"), "b\n").unwrap();
