@@ -121,6 +121,9 @@ struct HookState {
     permission: Option<u64>,
     /// Exact, un-summarized permission request text from the hook, when it carried real detail.
     permission_request: Option<String>,
+    /// On-disk JSONL conversation transcript path (kept separately from `TitleReader`, since
+    /// Antigravity reads titles from `.pbtxt` annotations while its conversation lives in `.jsonl`).
+    conversation_path: Option<std::path::PathBuf>,
 }
 
 impl AgentTracker {
@@ -372,6 +375,7 @@ impl AgentTracker {
                 pgrp: None,
                 permission: None,
                 permission_request: None,
+                conversation_path: None,
             }),
         };
         h.answered = false;
@@ -453,6 +457,17 @@ impl AgentTracker {
     /// showing it).
     pub fn read_transcript(&mut self, path: Option<&str>) {
         let Some(h) = &mut self.hook else { return };
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        if let Some(conv) = crate::agent_stream::resolve_transcript_path(
+            &h.kind,
+            path,
+            h.session_id.as_deref(),
+            home.as_deref(),
+        ) {
+            h.conversation_path = Some(conv);
+        } else if path.is_none() && h.kind != "agy" && h.kind != "codex" {
+            h.conversation_path = None;
+        }
         let resolved = if h.kind == "agy" {
             // A pathless follow-up hook (`PreInvocation`/`Stop`) must not replace a reader
             // resolved from a non-default app-data directory with the default HOME fallback.
@@ -484,6 +499,36 @@ impl AgentTracker {
             // The hook event is newer than anything the transcript said so far.
             t.take_interrupted();
         }
+    }
+
+    /// Resolve the active hooked agent's JSONL conversation transcript, if any.
+    pub fn transcript_source(
+        &self,
+        home: Option<&std::path::Path>,
+    ) -> Option<crate::agent_stream::TranscriptSource> {
+        let h = self.hook.as_ref()?;
+        let active = self
+            .current
+            .as_ref()
+            .is_some_and(|s| s.kind == h.kind)
+            || h.pgrp.is_none()
+            || h.pgrp == self.fg_pgrp;
+        if !active {
+            return None;
+        }
+        let path = h.conversation_path.clone().or_else(|| {
+            crate::agent_stream::resolve_transcript_path(
+                &h.kind,
+                None,
+                h.session_id.as_deref(),
+                home,
+            )
+        })?;
+        Some(crate::agent_stream::TranscriptSource {
+            agent_kind: h.kind.clone(),
+            session_id: h.session_id.clone(),
+            path,
+        })
     }
 
     /// Poll the hooked session's transcript/metadata file for new titles (generated

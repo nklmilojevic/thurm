@@ -30,6 +30,8 @@ pub struct HookHandoff {
     birth: u64,
     #[serde(default)]
     session_title: Option<String>,
+    #[serde(default)]
+    conversation_path: Option<String>,
 }
 
 impl AgentTracker {
@@ -56,6 +58,11 @@ impl AgentTracker {
             pgrp,
             birth: crate::procinfo::process_birth(pgrp)?,
             session_title: self.session_title.clone(),
+            conversation_path: h
+                .conversation_path
+                .as_ref()
+                .and_then(|p| p.to_str())
+                .map(str::to_owned),
         })
     }
 
@@ -72,6 +79,19 @@ impl AgentTracker {
             t
         });
         self.session_title = saved.session_title;
+        let conversation_path = saved
+            .conversation_path
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                crate::agent_stream::resolve_transcript_path(
+                    &saved.kind,
+                    None,
+                    saved.session_id.as_deref(),
+                    std::env::var_os("HOME")
+                        .map(std::path::PathBuf::from)
+                        .as_deref(),
+                )
+            });
         self.hook = Some(HookState {
             kind: saved.kind,
             name: saved.name,
@@ -88,6 +108,7 @@ impl AgentTracker {
             pgrp: Some(saved.pgrp),
             permission: None,
             permission_request: None,
+            conversation_path,
         });
         // Published now: a snapshot before the next monitor tick must have the session.
         if !self.public_report_active() {

@@ -4,6 +4,7 @@
 //! snapshots layout + scrollback to disk so sessions come back after a reboot.
 
 mod agent_prompt;
+mod agent_stream;
 mod agents;
 mod ai;
 mod bundle;

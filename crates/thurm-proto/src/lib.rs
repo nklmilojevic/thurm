@@ -90,6 +90,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_COPY,
     CAP_DAEMON_ID,
     CAP_PROGRAM_RESUME,
+    CAP_GIT_DIFF,
+    CAP_AGENT_STREAM,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -128,6 +130,13 @@ pub const CAP_DAEMON_ID: &str = "daemon-id";
 /// The daemon supports the Program Resume Protocol (OSC 7577) and answers
 /// [`Request::ResumeRecords`].
 pub const CAP_PROGRAM_RESUME: &str = "program-resume";
+
+/// The daemon answers [`Request::GitDiff`] with [`Response::GitDiff`].
+pub const CAP_GIT_DIFF: &str = "git-diff";
+
+/// The daemon answers [`Request::SubscribeAgent`], [`Request::UnsubscribeAgent`] and
+/// [`Request::AgentStreamPage`], and pushes [`Event::AgentStream`] deltas for subscribed panes.
+pub const CAP_AGENT_STREAM: &str = "agent-stream";
 
 /// How a [`Request::DownloadBegin`] error for a path with nothing at it ends, so a client can
 /// tell "not there" from every other failure.
@@ -699,6 +708,32 @@ pub enum Request {
     TakeResume {
         ticket: String,
     },
+    /// Working-tree git diff for `pane`'s directory (bounded, safe git flags). Answers
+    /// [`Response::GitDiff`]. Requires [`CAP_GIT_DIFF`].
+    GitDiff {
+        pane: PaneId,
+    },
+    /// Subscribe to structured transcript updates for the coding agent running in `pane`, and
+    /// return the latest `limit` items ([`Response::AgentStream`]). Does not claim terminal
+    /// resize ownership (`OwnPanes`). Requires [`CAP_AGENT_STREAM`].
+    SubscribeAgent {
+        pane: PaneId,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Stop receiving [`Event::AgentStream`] updates for `pane`. Answers Ok.
+    UnsubscribeAgent {
+        pane: PaneId,
+    },
+    /// Fetch older transcript items before `before_seq` (or latest when `None`). Answers
+    /// [`Response::AgentStream`]. Requires [`CAP_AGENT_STREAM`].
+    AgentStreamPage {
+        pane: PaneId,
+        #[serde(default)]
+        before_seq: Option<u64>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
 }
 
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
@@ -880,6 +915,10 @@ pub enum Response {
     PendingPrompt(Option<PendingPrompt>),
     /// Program Resume Protocol (OSC 7577) records for one or more panes.
     ResumeRecords(Vec<PaneResumeRecords>),
+    /// Working-tree git diff for a pane ([`Request::GitDiff`]).
+    GitDiff(GitDiff),
+    /// Structured agent transcript page or initial subscription snapshot.
+    AgentStream(AgentStreamSnapshot),
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1115,6 +1154,9 @@ pub enum Event {
         #[serde(default)]
         request: Option<String>,
     },
+    /// Structured agent transcript update for a pane subscribed via [`Request::SubscribeAgent`].
+    /// Sent only to clients with [`CAP_AGENT_STREAM`].
+    AgentStream(AgentStreamDelta),
 }
 
 /// An extended pane snapshot. The original `PaneInfo` binary format stays unchanged.
@@ -1322,6 +1364,115 @@ pub struct GitInfo {
     /// Lines added / removed versus HEAD (`git diff --numstat HEAD`).
     pub added: u32,
     pub removed: u32,
+}
+
+/// Bounded working-tree diff for a pane's git repository ([`Request::GitDiff`]).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GitDiff {
+    pub root: String,
+    pub branch: String,
+    pub files: Vec<GitDiffFile>,
+    /// True when the response hit size/file caps or custom git filter drivers prevented diffing.
+    pub truncated: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GitFileStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GitDiffFile {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub status: GitFileStatus,
+    pub added: u32,
+    pub removed: u32,
+    /// Unified diff patch (empty for binary files or skipped entries), bounded per file.
+    pub patch: String,
+    pub binary: bool,
+    pub truncated: bool,
+}
+
+/// Snapshot of a pane's normalized agent transcript ([`Request::SubscribeAgent`] /
+/// [`Request::AgentStreamPage`]).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentStreamSnapshot {
+    pub pane: PaneId,
+    /// True when the daemon has a structured transcript source for this pane's agent.
+    pub supported: bool,
+    pub agent_kind: Option<String>,
+    pub session_id: Option<String>,
+    /// Items in chronological (oldest-first) order.
+    pub items: Vec<AgentItem>,
+    /// True when older items exist before `items.first().seq`.
+    pub has_more: bool,
+    /// Total normalized items parsed in this session so far.
+    pub total_items: u64,
+}
+
+/// Incremental transcript update pushed to [`Request::SubscribeAgent`] subscribers.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentStreamDelta {
+    pub pane: PaneId,
+    pub supported: bool,
+    pub agent_kind: Option<String>,
+    pub session_id: Option<String>,
+    /// True when the session switched or transcript reset: replace client items with `items`.
+    pub reset: bool,
+    pub items: Vec<AgentItem>,
+    pub has_more: bool,
+    pub total_items: u64,
+}
+
+/// One normalized timeline entry parsed from an agent's transcript.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentItem {
+    /// 1-based monotonic sequence number within the current transcript session.
+    pub seq: u64,
+    /// Optional Unix timestamp in milliseconds.
+    pub timestamp_ms: Option<u64>,
+    pub kind: AgentItemKind,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum AgentItemKind {
+    User {
+        text: String,
+    },
+    Assistant {
+        text: String,
+    },
+    Thinking {
+        text: String,
+    },
+    ToolCall {
+        call_id: String,
+        name: String,
+        /// Short one-line summary for collapsed display (command, file path, pattern).
+        summary: String,
+        /// Optional detailed arguments, command body, or unified diff.
+        detail: Option<String>,
+        /// True when `detail` is a unified diff.
+        is_diff: bool,
+    },
+    ToolResult {
+        call_id: String,
+        name: Option<String>,
+        /// Bounded output preview.
+        output: String,
+        is_error: bool,
+        truncated: bool,
+    },
+    Notice {
+        text: String,
+        is_error: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -2258,6 +2409,129 @@ mod tests {
                 permission: Some(42),
                 sound: Some(ref s),
             }) if title == "Claude Code" && body == "needs permission" && s == "Glass"
+        ));
+    }
+
+    #[test]
+    fn git_diff_and_agent_stream_postcard_and_json() {
+        let req = Request::GitDiff { pane: 4 };
+        assert_eq!(to_json(&req), r#"{"GitDiff":{"pane":4}}"#);
+        let bytes = postcard::to_allocvec(&Envelope { id: 1, request: req }).expect("encodes");
+        let back: Envelope = postcard::from_bytes(&bytes).expect("decodes");
+        assert!(matches!(back.request, Request::GitDiff { pane: 4 }));
+
+        let diff = GitDiff {
+            root: "/repo".into(),
+            branch: "main".into(),
+            files: vec![GitDiffFile {
+                path: "src/lib.rs".into(),
+                old_path: None,
+                status: GitFileStatus::Modified,
+                added: 3,
+                removed: 1,
+                patch: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                binary: false,
+                truncated: false,
+            }],
+            truncated: false,
+        };
+        let msg = ServerMessage::Response {
+            id: 1,
+            result: Ok(Response::GitDiff(diff.clone())),
+        };
+        let bytes = postcard::to_allocvec(&msg).expect("encodes");
+        let back: ServerMessage = postcard::from_bytes(&bytes).expect("decodes");
+        assert!(matches!(
+            back,
+            ServerMessage::Response {
+                id: 1,
+                result: Ok(Response::GitDiff(d))
+            } if d == diff
+        ));
+
+        let sub: Request = serde_json::from_str(r#"{"SubscribeAgent":{"pane":9,"limit":50}}"#)
+            .expect("decodes json");
+        assert!(matches!(
+            sub,
+            Request::SubscribeAgent {
+                pane: 9,
+                limit: Some(50)
+            }
+        ));
+        let sub_default: Request =
+            serde_json::from_str(r#"{"SubscribeAgent":{"pane":9}}"#).expect("decodes default");
+        assert!(matches!(
+            sub_default,
+            Request::SubscribeAgent {
+                pane: 9,
+                limit: None
+            }
+        ));
+
+        let page: Request =
+            serde_json::from_str(r#"{"AgentStreamPage":{"pane":9,"before_seq":40,"limit":25}}"#)
+                .expect("decodes page");
+        let bytes = postcard::to_allocvec(&Envelope { id: 2, request: page }).expect("encodes");
+        let back: Envelope = postcard::from_bytes(&bytes).expect("decodes");
+        assert!(matches!(
+            back.request,
+            Request::AgentStreamPage {
+                pane: 9,
+                before_seq: Some(40),
+                limit: Some(25)
+            }
+        ));
+
+        let item = AgentItem {
+            seq: 12,
+            timestamp_ms: Some(1_700_000_000_000),
+            kind: AgentItemKind::ToolCall {
+                call_id: "call_1".into(),
+                name: "Edit".into(),
+                summary: "src/lib.rs".into(),
+                detail: Some("-a\n+b".into()),
+                is_diff: true,
+            },
+        };
+        let snap = AgentStreamSnapshot {
+            pane: 9,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("sess-1".into()),
+            items: vec![item.clone()],
+            has_more: true,
+            total_items: 20,
+        };
+        let msg = ServerMessage::Response {
+            id: 2,
+            result: Ok(Response::AgentStream(snap.clone())),
+        };
+        let bytes = postcard::to_allocvec(&msg).expect("encodes");
+        let back: ServerMessage = postcard::from_bytes(&bytes).expect("decodes");
+        assert!(matches!(
+            back,
+            ServerMessage::Response {
+                id: 2,
+                result: Ok(Response::AgentStream(s))
+            } if s == snap
+        ));
+
+        let delta = AgentStreamDelta {
+            pane: 9,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("sess-1".into()),
+            reset: false,
+            items: vec![item],
+            has_more: false,
+            total_items: 21,
+        };
+        let ev = ServerMessage::Event(Event::AgentStream(delta.clone()));
+        let bytes = postcard::to_allocvec(&ev).expect("encodes");
+        let back: ServerMessage = postcard::from_bytes(&bytes).expect("decodes");
+        assert!(matches!(
+            back,
+            ServerMessage::Event(Event::AgentStream(d)) if d == delta
         ));
     }
 }
