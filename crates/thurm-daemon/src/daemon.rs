@@ -628,6 +628,7 @@ fn agent_items_weight(items: &[thurm_proto::AgentItem]) -> usize {
                 summary, detail, ..
             } => 96 + summary.len() + detail.as_ref().map_or(0, String::len),
             thurm_proto::AgentItemKind::ToolResult { output, .. } => 96 + output.len(),
+            thurm_proto::AgentItemKind::Other { label, text } => 64 + label.len() + text.len(),
         })
         .sum::<usize>()
         .max(256)
@@ -646,9 +647,22 @@ fn resume_records_weight(list: &[thurm_proto::PaneResumeRecords]) -> usize {
         .max(256)
 }
 
+/// Keep an unsubscribed pane's parsed transcript warm briefly so upward pagination
+/// (`AgentStreamPage`) and quick Chat/Diff switches avoid re-parsing the entire JSONL file.
+const AGENT_STREAM_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedAgentStream {
+    stream: crate::agent_stream::AgentStream,
+    last_used: Instant,
+}
+
 pub struct Pane {
     pub id: PaneId,
     pub state: Mutex<PaneState>,
+    /// Per-pane JSONL transcript parser guarded separately from `state` so file reads,
+    /// directory walks, and full-file parses never block PTY output or hooks.
+    /// Lock ordering: never acquire `state` and `agent_stream` simultaneously.
+    agent_stream: Mutex<Option<CachedAgentStream>>,
     input: Sender<Vec<u8>>,
     /// Read from the PTY, not parsed yet.
     pipe: Arc<ReadAhead>,
@@ -674,8 +688,6 @@ pub struct PaneState {
     pub subscribers: HashMap<u64, Subscriber>,
     /// Clients subscribed to structured agent transcript deltas (`Request::SubscribeAgent`).
     pub agent_subscribers: HashSet<u64>,
-    /// Incremental JSONL transcript parser, instantiated lazily while `agent_subscribers` is non-empty.
-    pub agent_stream: Option<crate::agent_stream::AgentStream>,
     pub terminal_attachment: Option<(u64, PaneSize)>,
     /// Per client, the size it shows the pane at (see `active_size`).
     pub wanted: HashMap<u64, active_size::Wanted>,
@@ -1240,9 +1252,7 @@ impl Daemon {
         for p in self.all_panes() {
             let mut st = p.state.lock();
             st.subscribers.remove(&id);
-            if st.agent_subscribers.remove(&id) && st.agent_subscribers.is_empty() {
-                st.agent_stream = None;
-            }
+            st.agent_subscribers.remove(&id);
             self.release_terminal(&mut st, id);
             self.forget_size(&mut st, id);
         }
@@ -1444,6 +1454,7 @@ impl Daemon {
         let (input_tx, input_rx) = unbounded::<Vec<u8>>();
         let pane = Arc::new(Pane {
             id,
+            agent_stream: Mutex::new(None),
             input: input_tx,
             pipe: Arc::new(ReadAhead::default()),
             state: Mutex::new(PaneState {
@@ -1455,7 +1466,6 @@ impl Daemon {
                 closed: false,
                 subscribers: HashMap::new(),
                 agent_subscribers: HashSet::new(),
-                agent_stream: None,
                 terminal_attachment: None,
                 wanted: HashMap::new(),
                 size_owner: None,
@@ -2350,13 +2360,15 @@ impl Daemon {
             let daemon_stopping = self.stopping.load(Ordering::Relaxed);
             for pane in self.all_panes() {
                 let mut events: Vec<Outgoing> = Vec::new();
-                {
+                let poll_agent_stream = {
                     let mut st = pane.state.lock();
                     // Before skipping dead panes: a held pane's records expire too.
                     if !daemon_stopping && st.resume.poll_liveness(resume_now_ms) {
                         resume_expired = true;
                     }
                     if !st.info.alive {
+                        drop(st);
+                        sweep_expired_agent_stream(&pane);
                         continue;
                     }
                     // A shell that exited while a background job still holds the terminal is
@@ -2512,7 +2524,12 @@ impl Daemon {
                     for ev in events {
                         self.broadcast_outgoing(ev, true);
                     }
-                    self.push_agent_stream_delta(pane.id, &mut st);
+                    !st.agent_subscribers.is_empty()
+                };
+                if poll_agent_stream {
+                    self.push_agent_stream_delta(&pane, true);
+                } else {
+                    sweep_expired_agent_stream(&pane);
                 }
             }
             let resume_due = self.resume_save_due.swap(false, Ordering::Relaxed);
@@ -3530,6 +3547,8 @@ impl Daemon {
             slow @ (Request::Complete { .. }
             | Request::SearchPaths { .. }
             | Request::GitDiff { .. }
+            | Request::SubscribeAgent { .. }
+            | Request::AgentStreamPage { .. }
             | Request::Processes { .. }
             | Request::Ports { .. }
             | Request::ApplyLayout { .. }
@@ -4319,10 +4338,10 @@ impl Daemon {
                     .iter()
                     .find(|d| d.kind == agent)
                     .map_or_else(|| agent.clone(), |d| d.name.clone());
-                self.with_pane(pane, |_, st| {
+                let has_agent_subs = self.with_pane(pane, |_, st| {
                     // Late from an agent that has exited with its (held) pane.
                     if !st.info.alive {
-                        return;
+                        return false;
                     }
                     let before = st.info.agent.clone();
                     if st.agent.invalidate_dead_report_owner() {
@@ -4330,7 +4349,7 @@ impl Daemon {
                     }
                     st.agent.saw_foreground(st.pty.foreground_pgrp());
                     if st.agent.public_report_active() && event != "session-title" {
-                        return;
+                        return false;
                     }
                     st.agent
                         .apply_hook(pgrp, &agent, &name, &event, session_id, message);
@@ -4352,8 +4371,11 @@ impl Daemon {
                             self.broadcast_outgoing(ev, true);
                         }
                     }
-                    self.push_agent_stream_delta(pane, st);
+                    !st.agent_subscribers.is_empty()
                 })?;
+                if has_agent_subs && let Some(p) = self.pane(pane) {
+                    self.push_agent_stream_delta(&p, false);
+                }
                 self.session_dirty.store(true, Ordering::Relaxed);
                 Ok(Response::Ok)
             }
@@ -4792,16 +4814,26 @@ impl Daemon {
                 crate::git::diff(&cwd).map(Response::GitDiff)
             }
             Request::SubscribeAgent { pane, limit } => {
-                let snap = self.with_pane(pane, |_, st| {
-                    let home = pane_home_dir(st);
-                    let source = st.agent.transcript_source(home.as_deref());
-                    let cwd = st.info.cwd.clone();
-                    let stream = st
-                        .agent_stream
-                        .get_or_insert_with(crate::agent_stream::AgentStream::new);
-                    let _ = stream.sync(pane, source, cwd.as_deref());
-                    let snap = stream.snapshot(pane, None, limit);
-                    if client.agent_stream.load(Ordering::Relaxed) {
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                // Resolve transcript path and parse JSONL completely outside `p.state` so
+                // large session files and directory walks never block PTY output or hooks.
+                let (source, cwd) = self.resolve_pane_transcript(&p);
+                let snap = {
+                    let mut guard = p.agent_stream.lock();
+                    let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                        stream: crate::agent_stream::AgentStream::new(),
+                        last_used: Instant::now(),
+                    });
+                    let _ = cached.stream.sync(pane, source, cwd.as_deref());
+                    cached.last_used = Instant::now();
+                    cached.stream.snapshot(pane, None, limit)
+                };
+                self.with_pane(pane, |_, st| {
+                    if client.agent_stream.load(Ordering::Relaxed)
+                        && !client.gone.load(Ordering::SeqCst)
+                    {
                         st.agent_subscribers.insert(client.id);
                     }
                     // Opening a pane in Agent view reads it without taking terminal resize ownership.
@@ -4812,15 +4844,12 @@ impl Daemon {
                         st.info.agent = new;
                         self.broadcast(Event::PaneInfo(st.info.clone()), false);
                     }
-                    snap
                 })?;
                 Ok(Response::AgentStream(snap))
             }
             Request::UnsubscribeAgent { pane } => {
                 self.with_pane(pane, |_, st| {
-                    if st.agent_subscribers.remove(&client.id) && st.agent_subscribers.is_empty() {
-                        st.agent_stream = None;
-                    }
+                    st.agent_subscribers.remove(&client.id);
                 })?;
                 Ok(Response::Ok)
             }
@@ -4829,41 +4858,109 @@ impl Daemon {
                 before_seq,
                 limit,
             } => {
-                let snap = self.with_pane(pane, |_, st| {
-                    let home = pane_home_dir(st);
-                    let source = st.agent.transcript_source(home.as_deref());
-                    let cwd = st.info.cwd.clone();
-                    if let Some(stream) = st.agent_stream.as_mut() {
-                        let _ = stream.sync(pane, source, cwd.as_deref());
-                        stream.snapshot(pane, before_seq, limit)
-                    } else {
-                        let mut temp = crate::agent_stream::AgentStream::new();
-                        let _ = temp.sync(pane, source, cwd.as_deref());
-                        temp.snapshot(pane, before_seq, limit)
-                    }
-                })?;
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                let (source, cwd) = self.resolve_pane_transcript(&p);
+                let snap = {
+                    let mut guard = p.agent_stream.lock();
+                    let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                        stream: crate::agent_stream::AgentStream::new(),
+                        last_used: Instant::now(),
+                    });
+                    let _ = cached.stream.sync(pane, source, cwd.as_deref());
+                    cached.last_used = Instant::now();
+                    cached.stream.page(pane, before_seq, limit, cwd.as_deref())
+                };
                 Ok(Response::AgentStream(snap))
             }
         }
     }
 
-    /// Poll a pane's transcript stream and push any incremental delta to subscribed clients.
-    fn push_agent_stream_delta(&self, pane: PaneId, st: &mut PaneState) {
-        if st.agent_subscribers.is_empty() {
-            return;
+    /// Snapshot the pane's transcript metadata under a brief lock, then perform any filesystem
+    /// lookup (`~/.codex/sessions` walk, `HOME` lookup) outside the pane lock.
+    fn resolve_pane_transcript(
+        &self,
+        pane: &Arc<Pane>,
+    ) -> (Option<crate::agent_stream::TranscriptSource>, Option<String>) {
+        let (hint, pid, cwd) = {
+            let st = pane.state.lock();
+            (st.agent.transcript_hint(), st.info.pid, st.info.cwd.clone())
+        };
+        let Some(hint) = hint else {
+            return (None, cwd);
+        };
+        if let Some(path) = hint.conversation_path {
+            return (
+                Some(crate::agent_stream::TranscriptSource {
+                    agent_kind: hint.agent_kind,
+                    session_id: hint.session_id,
+                    path,
+                }),
+                cwd,
+            );
         }
-        let home = pane_home_dir(st);
-        let source = st.agent.transcript_source(home.as_deref());
-        let cwd = st.info.cwd.clone();
-        let stream = st
-            .agent_stream
-            .get_or_insert_with(crate::agent_stream::AgentStream::new);
-        let Some(delta) = stream.sync(pane, source, cwd.as_deref()) else {
+        let home = pid_home_dir(pid);
+        let Some(path) = crate::agent_stream::resolve_transcript_path(
+            &hint.agent_kind,
+            hint.hook_path.as_deref(),
+            hint.session_id.as_deref(),
+            home.as_deref(),
+        ) else {
+            return (None, cwd);
+        };
+        pane.state.lock().agent.cache_conversation_path(
+            &hint.agent_kind,
+            hint.session_id.as_deref(),
+            path.clone(),
+        );
+        (
+            Some(crate::agent_stream::TranscriptSource {
+                agent_kind: hint.agent_kind,
+                session_id: hint.session_id,
+                path,
+            }),
+            cwd,
+        )
+    }
+
+    /// Poll a pane's transcript stream off the pane lock and push any incremental delta to
+    /// subscribed clients. When `nonblocking` is true (monitor tick), skips if another thread
+    /// is currently parsing the transcript so the monitor loop never stalls.
+    fn push_agent_stream_delta(&self, pane: &Arc<Pane>, nonblocking: bool) {
+        let (source, cwd) = self.resolve_pane_transcript(pane);
+        let delta = {
+            let mut guard = if nonblocking {
+                let Some(g) = pane.agent_stream.try_lock() else {
+                    return;
+                };
+                g
+            } else {
+                pane.agent_stream.lock()
+            };
+            let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                stream: crate::agent_stream::AgentStream::new(),
+                last_used: Instant::now(),
+            });
+            cached.last_used = Instant::now();
+            cached.stream.sync(pane.id, source, cwd.as_deref())
+        };
+        let Some(delta) = delta else {
             return;
         };
+        let sub_ids: Vec<u64> = pane
+            .state
+            .lock()
+            .agent_subscribers
+            .iter()
+            .copied()
+            .collect();
+        if sub_ids.is_empty() {
+            return;
+        }
         let targets: Vec<Arc<Client>> = {
             let clients = self.clients.lock();
-            st.agent_subscribers
+            sub_ids
                 .iter()
                 .filter_map(|id| clients.get(id).cloned())
                 .filter(|c| c.agent_stream.load(Ordering::Relaxed))
@@ -4875,10 +4972,18 @@ impl Daemon {
     }
 }
 
-fn pane_home_dir(st: &PaneState) -> Option<PathBuf> {
-    st.info
-        .pid
-        .and_then(|pid| procinfo::env_var(pid, "HOME"))
+fn sweep_expired_agent_stream(pane: &Arc<Pane>) {
+    if let Some(mut guard) = pane.agent_stream.try_lock()
+        && guard
+            .as_ref()
+            .is_some_and(|c| c.last_used.elapsed() >= AGENT_STREAM_CACHE_TTL)
+    {
+        *guard = None;
+    }
+}
+
+fn pid_home_dir(pid: Option<u32>) -> Option<PathBuf> {
+    pid.and_then(|pid| procinfo::env_var(pid, "HOME"))
         .or_else(|| std::env::var("HOME").ok())
         .map(PathBuf::from)
 }
@@ -7352,16 +7457,42 @@ mod tests {
         assert_eq!(delta.items.len(), 1);
         assert_eq!(delta.items[0].seq, 3);
 
-        // Unsubscribe drops stream state cleanly.
+        // Unsubscribe removes the subscriber while keeping the cached stream warm until TTL.
         assert!(matches!(
             daemon.dispatch(&mobile, Request::UnsubscribeAgent { pane }),
             Ok(Response::Ok)
         ));
         {
             let p = daemon.pane(pane).unwrap();
-            let st = p.state.lock();
-            assert!(st.agent_subscribers.is_empty());
-            assert!(st.agent_stream.is_none());
+            assert!(p.state.lock().agent_subscribers.is_empty());
+            assert!(p.agent_stream.lock().is_some());
+            // Expire the cache and verify the sweep reclaims it cleanly.
+            if let Some(cached) = p.agent_stream.lock().as_mut() {
+                cached.last_used = Instant::now() - AGENT_STREAM_CACHE_TTL - Duration::from_secs(1);
+            }
+            sweep_expired_agent_stream(&p);
+            assert!(p.agent_stream.lock().is_none());
+        }
+
+        // Unsubscribed AgentStreamPage warms the cache rather than discarding it each page.
+        let Response::AgentStream(page_unsub) = daemon
+            .dispatch(
+                &mobile,
+                Request::AgentStreamPage {
+                    pane,
+                    before_seq: Some(3),
+                    limit: Some(1),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected unsubscribed AgentStream page");
+        };
+        assert_eq!(page_unsub.items.len(), 1);
+        assert_eq!(page_unsub.items[0].seq, 2);
+        {
+            let p = daemon.pane(pane).unwrap();
+            assert!(p.agent_stream.lock().is_some());
         }
 
         daemon.close_pane(pane);

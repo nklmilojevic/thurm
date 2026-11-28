@@ -1376,6 +1376,11 @@ pub struct GitDiff {
     pub truncated: bool,
 }
 
+/// File change kind inside [`GitDiffFile`].
+///
+/// Forward compatibility: postcard cannot decode unknown enum variants, so newer daemons must
+/// either map future statuses to [`Self::Other`] for older clients or gate new variants behind
+/// a dedicated capability.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GitFileStatus {
@@ -1384,6 +1389,14 @@ pub enum GitFileStatus {
     Deleted,
     Renamed,
     Untracked,
+    /// Merge or rebase conflict (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`).
+    Unmerged,
+    /// Copied file.
+    Copied,
+    /// File type changed (e.g. regular file <-> symlink).
+    TypeChanged,
+    /// Fallback for future git file statuses when speaking to older peers.
+    Other,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1434,12 +1447,21 @@ pub struct AgentStreamDelta {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AgentItem {
     /// 1-based monotonic sequence number within the current transcript session.
+    ///
+    /// Parsers must keep item emission and ordering strictly deterministic for a given
+    /// transcript file so pagination (`before_seq`) and on-demand re-reads produce identical
+    /// sequence numbers (runtime hints such as `cwd` may only affect display formatting).
     pub seq: u64,
     /// Optional Unix timestamp in milliseconds.
     pub timestamp_ms: Option<u64>,
     pub kind: AgentItemKind,
 }
 
+/// Normalized transcript entry kind inside [`AgentItem`].
+///
+/// Forward compatibility: postcard cannot decode unknown enum variants, so never send a newly
+/// added variant to a peer unless gated behind a capability — map it to [`Self::Other`] for
+/// older clients.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum AgentItemKind {
     User {
@@ -1472,6 +1494,12 @@ pub enum AgentItemKind {
     Notice {
         text: String,
         is_error: bool,
+    },
+    /// Extensible fallback for future item kinds (e.g. plans, media) when talking to peers
+    /// that do not advertise a newer capability.
+    Other {
+        label: String,
+        text: String,
     },
 }
 
@@ -2423,18 +2451,42 @@ mod tests {
         let diff = GitDiff {
             root: "/repo".into(),
             branch: "main".into(),
-            files: vec![GitDiffFile {
-                path: "src/lib.rs".into(),
-                old_path: None,
-                status: GitFileStatus::Modified,
-                added: 3,
-                removed: 1,
-                patch: "@@ -1 +1 @@\n-old\n+new\n".into(),
-                binary: false,
-                truncated: false,
-            }],
+            files: vec![
+                GitDiffFile {
+                    path: "src/lib.rs".into(),
+                    old_path: None,
+                    status: GitFileStatus::Modified,
+                    added: 3,
+                    removed: 1,
+                    patch: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                    binary: false,
+                    truncated: false,
+                },
+                GitDiffFile {
+                    path: "src/conflict.rs".into(),
+                    old_path: None,
+                    status: GitFileStatus::Unmerged,
+                    added: 0,
+                    removed: 0,
+                    patch: String::new(),
+                    binary: false,
+                    truncated: false,
+                },
+                GitDiffFile {
+                    path: "src/other.rs".into(),
+                    old_path: None,
+                    status: GitFileStatus::Other,
+                    added: 0,
+                    removed: 0,
+                    patch: String::new(),
+                    binary: false,
+                    truncated: false,
+                },
+            ],
             truncated: false,
         };
+        assert!(to_json(&diff).contains(r#""status":"unmerged""#));
+        assert!(to_json(&diff).contains(r#""status":"other""#));
         let msg = ServerMessage::Response {
             id: 1,
             result: Ok(Response::GitDiff(diff.clone())),
@@ -2493,12 +2545,20 @@ mod tests {
                 is_diff: true,
             },
         };
+        let other_item = AgentItem {
+            seq: 13,
+            timestamp_ms: None,
+            kind: AgentItemKind::Other {
+                label: "Plan".into(),
+                text: "Step 1".into(),
+            },
+        };
         let snap = AgentStreamSnapshot {
             pane: 9,
             supported: true,
             agent_kind: Some("claude".into()),
             session_id: Some("sess-1".into()),
-            items: vec![item.clone()],
+            items: vec![item.clone(), other_item],
             has_more: true,
             total_items: 20,
         };

@@ -16,8 +16,13 @@ use thurm_proto::{AgentItem, AgentItemKind, AgentStreamDelta, AgentStreamSnapsho
 pub const DEFAULT_LIMIT: u32 = 80;
 /// Hard ceiling on items per request.
 pub const MAX_LIMIT: u32 = 200;
-/// Maximum normalized items kept in memory per watched pane.
+/// Maximum normalized items kept in memory per watched pane. Older items remain
+/// accessible on demand via byte-offset checkpoints in [`AgentStream::page`].
 const MAX_STORED_ITEMS: usize = 2000;
+/// Interval (in emitted items) between byte-offset checkpoints for on-demand history paging.
+const CHECKPOINT_STRIDE: u64 = 500;
+/// Cap on remembered tool-call names so checkpoint snapshots stay small.
+const MAX_TOOL_NAMES: usize = 256;
 /// Maximum bytes read for a single JSONL line (skip pathological multi-MB blobs safely).
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Per-field payload caps to keep mobile / Tailscale frames snappy.
@@ -148,15 +153,35 @@ fn safe_session_id(session_id: Option<&str>) -> Option<&str> {
     Some(id)
 }
 
+/// Snapshot of parser state immediately before a JSONL line so [`AgentStream::page`] can
+/// seek near `before_seq` when scrolling past the in-memory tail window.
+#[derive(Clone, Debug)]
+struct StreamCheckpoint {
+    seq_before: u64,
+    offset: u64,
+    tool_names: HashMap<String, String>,
+    tool_names_order: VecDeque<String>,
+    agy_pending_calls: VecDeque<(String, String)>,
+    codex_saw_response_assistant: bool,
+}
+
 /// Live incremental transcript parser for a single pane.
-#[derive(Debug, Default)]
+///
+/// Sequence numbers (`AgentItem.seq`) are 1-based and strictly deterministic for a given
+/// transcript file: `cwd` only affects display formatting of tool summaries, never which
+/// items are emitted or in what order.
+#[derive(Debug)]
 pub struct AgentStream {
     source: Option<TranscriptSource>,
     offset: u64,
     items: VecDeque<AgentItem>,
     next_seq: u64,
+    max_stored_items: usize,
+    checkpoint_stride: u64,
+    checkpoints: Vec<StreamCheckpoint>,
     /// Maps tool call id -> tool name so subsequent tool results carry the tool name.
     tool_names: HashMap<String, String>,
+    tool_names_order: VecDeque<String>,
     /// FIFO queue of Antigravity `(call_id, name)` entries awaiting their matching `GENERIC` result.
     agy_pending_calls: VecDeque<(String, String)>,
     /// Tracks whether Codex `response_item` already emitted assistant text in this session,
@@ -164,9 +189,53 @@ pub struct AgentStream {
     codex_saw_response_assistant: bool,
 }
 
+impl Default for AgentStream {
+    fn default() -> Self {
+        Self {
+            source: None,
+            offset: 0,
+            items: VecDeque::new(),
+            next_seq: 0,
+            max_stored_items: MAX_STORED_ITEMS,
+            checkpoint_stride: CHECKPOINT_STRIDE,
+            checkpoints: Vec::new(),
+            tool_names: HashMap::new(),
+            tool_names_order: VecDeque::new(),
+            agy_pending_calls: VecDeque::new(),
+            codex_saw_response_assistant: false,
+        }
+    }
+}
+
 impl AgentStream {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    fn with_limits(max_stored_items: usize, checkpoint_stride: u64) -> Self {
+        Self {
+            max_stored_items: max_stored_items.max(1),
+            checkpoint_stride: checkpoint_stride.max(1),
+            ..Self::default()
+        }
+    }
+
+    fn record_tool_name(&mut self, call_id: &str, name: &str) {
+        if call_id.is_empty() {
+            return;
+        }
+        if !self.tool_names.contains_key(call_id) {
+            self.tool_names_order.push_back(call_id.to_owned());
+        }
+        self.tool_names.insert(call_id.to_owned(), name.to_owned());
+        while self.tool_names.len() > MAX_TOOL_NAMES {
+            if let Some(old) = self.tool_names_order.pop_front() {
+                self.tool_names.remove(&old);
+            } else {
+                break;
+            }
+        }
     }
 
     /// Synchronize with the pane's current transcript source, returning a delta when the session
@@ -235,7 +304,7 @@ impl AgentStream {
         })
     }
 
-    /// Build a snapshot slice for `SubscribeAgent` or `AgentStreamPage`.
+    /// Build a snapshot slice from the in-memory tail window.
     pub fn snapshot(
         &self,
         pane: PaneId,
@@ -254,12 +323,121 @@ impl AgentStream {
         }
     }
 
+    /// Build a page snapshot for `Request::AgentStreamPage`, falling back to an on-demand
+    /// checkpointed file scan when `before_seq` reaches older than the in-memory window.
+    pub fn page(
+        &self,
+        pane: PaneId,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+        cwd: Option<&str>,
+    ) -> AgentStreamSnapshot {
+        let Some(bs) = before_seq else {
+            return self.snapshot(pane, None, limit);
+        };
+        let first_in_mem = self.items.front().map_or(1, |i| i.seq);
+        if first_in_mem <= 1 {
+            return self.snapshot(pane, Some(bs), limit);
+        }
+        let cap = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
+        let target_end = bs.min(self.next_seq.saturating_add(1));
+        if target_end <= 1 {
+            return AgentStreamSnapshot {
+                pane,
+                supported: self.source.is_some(),
+                agent_kind: self.source.as_ref().map(|s| s.agent_kind.clone()),
+                session_id: self.source.as_ref().and_then(|s| s.session_id.clone()),
+                items: Vec::new(),
+                has_more: false,
+                total_items: self.next_seq,
+            };
+        }
+        let target_start = target_end.saturating_sub(cap as u64).max(1);
+        if target_start >= first_in_mem {
+            return self.snapshot(pane, Some(bs), limit);
+        }
+
+        let Some(source) = &self.source else {
+            return self.snapshot(pane, Some(bs), limit);
+        };
+        let items = self
+            .read_range_from_disk(source, target_start, target_end, cap, cwd)
+            .unwrap_or_else(|| self.slice(Some(bs), limit).0);
+        let has_more = items.first().is_some_and(|i| i.seq > 1);
+        AgentStreamSnapshot {
+            pane,
+            supported: true,
+            agent_kind: Some(source.agent_kind.clone()),
+            session_id: source.session_id.clone(),
+            items,
+            has_more,
+            total_items: self.next_seq,
+        }
+    }
+
+    fn read_range_from_disk(
+        &self,
+        source: &TranscriptSource,
+        target_start: u64,
+        target_end: u64,
+        cap: usize,
+        cwd: Option<&str>,
+    ) -> Option<Vec<AgentItem>> {
+        let mut f = File::open(&source.path).ok()?;
+        let cp = self
+            .checkpoints
+            .iter()
+            .rfind(|c| c.seq_before < target_start);
+        let mut replay = AgentStream::new();
+        replay.max_stored_items = cap.max(1);
+        if let Some(cp) = cp {
+            f.seek(SeekFrom::Start(cp.offset)).ok()?;
+            replay.next_seq = cp.seq_before;
+            replay.tool_names = cp.tool_names.clone();
+            replay.tool_names_order = cp.tool_names_order.clone();
+            replay.agy_pending_calls = cp.agy_pending_calls.clone();
+            replay.codex_saw_response_assistant = cp.codex_saw_response_assistant;
+        }
+        let mut reader = BufReader::new(f);
+        let mut line = Vec::new();
+        let mut window: VecDeque<AgentItem> = VecDeque::with_capacity(cap.min(256));
+        let mut added = Vec::new();
+        while replay.next_seq < target_end.saturating_sub(1) {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if line.last() == Some(&b'\n') => {
+                    if line.len() > MAX_LINE_BYTES {
+                        continue;
+                    }
+                    added.clear();
+                    replay.consume_line(&source.agent_kind, &line, cwd, &mut added);
+                    for item in added.drain(..) {
+                        if item.seq >= target_end {
+                            break;
+                        }
+                        if item.seq >= target_start {
+                            if window.len() >= cap {
+                                window.pop_front();
+                            }
+                            window.push_back(item);
+                        }
+                    }
+                }
+                Ok(_) => break,
+            }
+        }
+        Some(window.into_iter().collect())
+    }
+
     fn reset(&mut self, source: Option<TranscriptSource>) {
         self.source = source;
         self.offset = 0;
         self.items.clear();
         self.next_seq = 0;
+        self.checkpoints.clear();
         self.tool_names.clear();
+        self.tool_names_order.clear();
         self.agy_pending_calls.clear();
         self.codex_saw_response_assistant = false;
     }
@@ -271,8 +449,11 @@ impl AgentStream {
             None => self.items.len(),
         };
         let start = end.saturating_sub(cap);
-        let items = self.items.range(start..end).cloned().collect();
-        let has_more = start > 0;
+        let items: Vec<AgentItem> = self.items.range(start..end).cloned().collect();
+        let has_more = match items.first() {
+            Some(first) => first.seq > 1,
+            None => before_seq.is_some_and(|bs| bs > 1) && self.next_seq > 0,
+        };
         (items, has_more)
     }
 
@@ -306,9 +487,24 @@ impl AgentStream {
         let mut added = Vec::new();
         loop {
             line.clear();
+            let line_start = self.offset;
             match reader.read_until(b'\n', &mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(n) if line.last() == Some(&b'\n') => {
+                    if self.next_seq > 0
+                        && self.checkpoints.last().is_none_or(|cp| {
+                            self.next_seq.saturating_sub(cp.seq_before) >= self.checkpoint_stride
+                        })
+                    {
+                        self.checkpoints.push(StreamCheckpoint {
+                            seq_before: self.next_seq,
+                            offset: line_start,
+                            tool_names: self.tool_names.clone(),
+                            tool_names_order: self.tool_names_order.clone(),
+                            agy_pending_calls: self.agy_pending_calls.clone(),
+                            codex_saw_response_assistant: self.codex_saw_response_assistant,
+                        });
+                    }
                     self.offset += n as u64;
                     if line.len() > MAX_LINE_BYTES {
                         continue;
@@ -333,7 +529,7 @@ impl AgentStream {
             timestamp_ms,
             kind,
         };
-        if self.items.len() >= MAX_STORED_ITEMS {
+        if self.items.len() >= self.max_stored_items {
             self.items.pop_front();
         }
         self.items.push_back(item.clone());
@@ -486,9 +682,7 @@ impl AgentStream {
                                 .unwrap_or("Tool")
                                 .to_owned();
                             let input = block.get("input").unwrap_or(&Value::Null);
-                            if !call_id.is_empty() {
-                                self.tool_names.insert(call_id.clone(), name.clone());
-                            }
+                            self.record_tool_name(&call_id, &name);
                             let (summary, detail, is_diff) =
                                 format_tool_call(&name, input, effective_cwd);
                             self.push_kind(
@@ -573,9 +767,7 @@ impl AgentStream {
                                     .unwrap_or("Tool")
                                     .to_owned();
                                 let args = block.get("arguments").unwrap_or(&Value::Null);
-                                if !call_id.is_empty() {
-                                    self.tool_names.insert(call_id.clone(), name.clone());
-                                }
+                                self.record_tool_name(&call_id, &name);
                                 let (summary, detail, is_diff) = format_tool_call(&name, args, cwd);
                                 self.push_kind(
                                     ts,
@@ -706,9 +898,7 @@ impl AgentStream {
                             .and_then(Value::as_str)
                             .unwrap_or("tool")
                             .to_owned();
-                        if !call_id.is_empty() {
-                            self.tool_names.insert(call_id.clone(), name.clone());
-                        }
+                        self.record_tool_name(&call_id, &name);
                         let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
                         let parsed_args = match raw_args {
                             Some(Value::String(s)) => serde_json::from_str::<Value>(s)
@@ -1531,5 +1721,275 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claude_fixture_covers_wrappers_sidechains_interrupts_tools_and_errors() {
+        let path = std::env::temp_dir().join(format!(
+            "thurm-fixture-claude-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        append(
+            &path,
+            concat!(
+                // Synthetic-only user line must be dropped completely.
+                r#"{"type":"user","isSidechain":false,"timestamp":"2026-11-28T19:00:00Z","cwd":"/work","message":{"role":"user","content":"<local-command-caveat>Caveat: ignore</local-command-caveat>"}}"#, "\n",
+                // User content block array with synthetic reminder + real request.
+                r#"{"type":"user","isSidechain":false,"timestamp":"2026-11-28T19:00:01Z","cwd":"/work","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>hook note</system-reminder>\nRefactor `git.rs` please"}]}}"#, "\n",
+                // Sidechain entries are ignored.
+                r#"{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"subagent noise"}]}}"#, "\n",
+                // Assistant thinking + Bash + Grep tool calls.
+                r#"{"type":"assistant","isSidechain":false,"timestamp":"2026-11-28T19:00:02Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Inspecting git helper"},{"type":"tool_use","id":"call_bash","name":"Bash","input":{"command":"cargo test -p thurm-daemon"}},{"type":"tool_use","id":"call_grep","name":"Grep","input":{"pattern":"run_git","path":"/work/src"}}]}}"#, "\n",
+                // Tool results (one error, one ok).
+                r#"{"type":"user","isSidechain":false,"timestamp":"2026-11-28T19:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_bash","content":"test failed","is_error":true},{"type":"tool_result","tool_use_id":"call_grep","content":[{"type":"text","text":"src/git.rs:480"}],"is_error":false}]}}"#, "\n",
+                // Interrupted turn notice.
+                r#"{"type":"user","isSidechain":false,"timestamp":"2026-11-28T19:00:04Z","interruptedMessageId":"msg_1","message":{"role":"user","content":"[Request interrupted by user]"}}"#, "\n",
+            ),
+        );
+
+        let mut stream = AgentStream::new();
+        let d = stream
+            .sync(
+                1,
+                Some(TranscriptSource {
+                    agent_kind: "claude".into(),
+                    session_id: Some("c-fix".into()),
+                    path: path.clone(),
+                }),
+                Some("/work"),
+            )
+            .expect("delta");
+        assert_eq!(d.items.len(), 7);
+        assert!(matches!(&d.items[0].kind, AgentItemKind::User { text } if text == "Refactor `git.rs` please"));
+        assert!(matches!(&d.items[1].kind, AgentItemKind::Thinking { text } if text == "Inspecting git helper"));
+        assert!(matches!(&d.items[2].kind, AgentItemKind::ToolCall { call_id, name, summary, .. } if call_id == "call_bash" && name == "Bash" && summary == "cargo test -p thurm-daemon"));
+        assert!(matches!(&d.items[3].kind, AgentItemKind::ToolCall { call_id, name, summary, .. } if call_id == "call_grep" && name == "Grep" && summary == "run_git in src"));
+        assert!(matches!(&d.items[4].kind, AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: true, .. } if call_id == "call_bash" && n == "Bash" && output == "test failed"));
+        assert!(matches!(&d.items[5].kind, AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: false, .. } if call_id == "call_grep" && n == "Grep" && output == "src/git.rs:480"));
+        assert!(matches!(&d.items[6].kind, AgentItemKind::Notice { text, is_error: false } if text == "Interrupted by user"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn codex_fixture_covers_context_filtering_duplicate_assistant_and_fallback() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-fixture-codex-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Case 1: response_item assistant suppresses duplicate event_msg.agent_message.
+        let p1 = dir.join("dedup.jsonl");
+        append(
+            &p1,
+            concat!(
+                r##"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions\nfollow rules"}]}}"##, "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<permissions instructions>sandbox</permissions instructions>"}]}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<collaboration_mode>default</collaboration_mode>"}]}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Ship the fix"}]}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"reasoning","summary":[{"text":"Checking tests"}]}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"function_call","call_id":"fc_1","name":"exec_command","arguments":"{\"cmd\":\"cargo clippy\"}"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"fc_1","output":"Finished"}}"#, "\n",
+                r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All green."}]}}"#, "\n",
+                // Duplicate event_msg must be suppressed once response_item assistant was seen.
+                r#"{"type":"event_msg","payload":{"type":"agent_message","message":"All green."}}"#, "\n",
+                r#"{"type":"event_msg","payload":{"type":"task_complete","error":{"message":"rate limited"}}}"#, "\n",
+            ),
+        );
+        let mut s = AgentStream::new();
+        let d1 = s
+            .sync(
+                1,
+                Some(TranscriptSource {
+                    agent_kind: "codex".into(),
+                    session_id: Some("x-dedup".into()),
+                    path: p1,
+                }),
+                None,
+            )
+            .expect("delta");
+        assert_eq!(d1.items.len(), 6);
+        assert!(matches!(&d1.items[0].kind, AgentItemKind::User { text } if text == "Ship the fix"));
+        assert!(matches!(&d1.items[1].kind, AgentItemKind::Thinking { text } if text == "Checking tests"));
+        assert!(matches!(&d1.items[2].kind, AgentItemKind::ToolCall { call_id, name, summary, .. } if call_id == "fc_1" && name == "exec_command" && summary == "cargo clippy"));
+        assert!(matches!(&d1.items[3].kind, AgentItemKind::ToolResult { call_id, name: Some(n), output, .. } if call_id == "fc_1" && n == "exec_command" && output == "Finished"));
+        assert!(matches!(&d1.items[4].kind, AgentItemKind::Assistant { text } if text == "All green."));
+        assert!(matches!(&d1.items[5].kind, AgentItemKind::Notice { text, is_error: true } if text == "rate limited"));
+
+        // Case 2: rollout with only event_msg.agent_message still surfaces assistant reply.
+        let p2 = dir.join("fallback.jsonl");
+        append(
+            &p2,
+            concat!(
+                r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Status?"}]}}"#, "\n",
+                r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Ready to merge."}}"#, "\n",
+            ),
+        );
+        let d2 = s
+            .sync(
+                1,
+                Some(TranscriptSource {
+                    agent_kind: "codex".into(),
+                    session_id: Some("x-fallback".into()),
+                    path: p2,
+                }),
+                None,
+            )
+            .expect("delta");
+        assert!(d2.reset);
+        assert_eq!(d2.items.len(), 2);
+        assert!(matches!(&d2.items[1].kind, AgentItemKind::Assistant { text } if text == "Ready to merge."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pi_and_agy_fixtures_cover_errors_background_tasks_and_stale_call_clearing() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-fixture-pi-agy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Pi fixture with thinking, error tool result, and assistant errorMessage.
+        let pi_path = dir.join("pi.jsonl");
+        append(
+            &pi_path,
+            concat!(
+                r#"{"type":"message","message":{"role":"user","content":"Check build","timestamp":1700000000000}}"#, "\n",
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"thinking","thinking":"Running check"},{"type":"toolCall","id":"p1","name":"bash","arguments":{"command":"cargo check"}}],"errorMessage":"provider warning"}}"#, "\n",
+                r#"{"type":"message","message":{"role":"toolResult","toolCallId":"p1","content":[{"type":"text","text":"compile error"}],"isError":true}}"#, "\n",
+            ),
+        );
+        let mut s = AgentStream::new();
+        let dp = s
+            .sync(
+                1,
+                Some(TranscriptSource {
+                    agent_kind: "pi".into(),
+                    session_id: Some("pi-1".into()),
+                    path: pi_path,
+                }),
+                None,
+            )
+            .expect("pi delta");
+        assert_eq!(dp.items.len(), 5);
+        assert!(matches!(&dp.items[0].kind, AgentItemKind::User { text } if text == "Check build"));
+        assert!(matches!(&dp.items[1].kind, AgentItemKind::Thinking { text } if text == "Running check"));
+        assert!(matches!(&dp.items[2].kind, AgentItemKind::ToolCall { call_id, name, .. } if call_id == "p1" && name == "bash"));
+        assert!(matches!(&dp.items[3].kind, AgentItemKind::Notice { text, is_error: true } if text == "provider warning"));
+        assert!(matches!(&dp.items[4].kind, AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: true, .. } if call_id == "p1" && n == "bash" && output == "compile error"));
+
+        // Antigravity fixture: interrupted tool call followed by new USER_INPUT must not mis-pair,
+        // and RUNNING backgrounded task / ERROR status both produce proper ToolResults.
+        let agy_path = dir.join("agy.jsonl");
+        append(
+            &agy_path,
+            concat!(
+                r#"{"step_index":0,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 60"}}]}"#, "\n",
+                // User interrupts before GENERIC was written, starts a fresh turn:
+                r#"{"step_index":1,"type":"USER_INPUT","content":"<USER_REQUEST>\nRun fast check\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>"}"#, "\n",
+                r#"{"step_index":2,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"just test"}},{"name":"edit_file","args":{"Path":"/repo/a.rs","Target":"old","Replacement":"new"}}]}"#, "\n",
+                r#"{"step_index":3,"type":"GENERIC","status":"RUNNING","content":"Created At: 2026-11-28T21:00:00+01:00\nTool is running as a background task with task id: t-3"}"#, "\n",
+                r#"{"step_index":4,"type":"GENERIC","status":"ERROR","error":"target not found","content":"Created At: 2026-11-28T21:00:01+01:00\nCompleted At: 2026-11-28T21:00:01+01:00\nEncountered error: target not found"}"#, "\n",
+            ),
+        );
+        let da = s
+            .sync(
+                1,
+                Some(TranscriptSource {
+                    agent_kind: "agy".into(),
+                    session_id: Some("agy-1".into()),
+                    path: agy_path,
+                }),
+                Some("/repo"),
+            )
+            .expect("agy delta");
+        assert_eq!(da.items.len(), 6);
+        // Step 3 pairs with agy-2-0 (NOT stale agy-0-0).
+        assert!(matches!(
+            &da.items[4].kind,
+            AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: false, .. }
+            if call_id == "agy-2-0" && n == "run_command" && output.starts_with("Tool is running as a background task")
+        ));
+        // Step 4 pairs with agy-2-1 and marks is_error = true.
+        assert!(matches!(
+            &da.items[5].kind,
+            AgentItemKind::ToolResult { call_id, name: Some(n), is_error: true, .. }
+            if call_id == "agy-2-1" && n == "edit_file"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paginates_beyond_max_stored_items_on_demand_with_checkpoints() {
+        let path = std::env::temp_dir().join(format!(
+            "thurm-stream-checkpoints-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            for i in 1..=25u64 {
+                writeln!(
+                    f,
+                    r#"{{"type":"user","isSidechain":false,"message":{{"role":"user","content":"msg-{i}"}}}}"#
+                )
+                .unwrap();
+            }
+        }
+
+        // Keep only the latest 8 items in memory, with checkpoints every 5 items.
+        let mut stream = AgentStream::with_limits(8, 5);
+        let src = TranscriptSource {
+            agent_kind: "claude".into(),
+            session_id: Some("long".into()),
+            path: path.clone(),
+        };
+        let _ = stream.sync(9, Some(src), None);
+        assert_eq!(stream.items.len(), 8);
+        assert_eq!(stream.items.front().unwrap().seq, 18);
+
+        // Latest page from memory still knows more history exists on disk.
+        let p_latest = stream.page(9, None, Some(5), None);
+        assert_eq!(
+            p_latest.items.iter().map(|i| i.seq).collect::<Vec<_>>(),
+            vec![21, 22, 23, 24, 25]
+        );
+        assert!(p_latest.has_more);
+
+        // Page crossing the in-memory boundary (needs seq 16..=20, where 16..=17 were evicted).
+        let p_cross = stream.page(9, Some(21), Some(5), None);
+        assert_eq!(
+            p_cross.items.iter().map(|i| i.seq).collect::<Vec<_>>(),
+            vec![16, 17, 18, 19, 20]
+        );
+        assert!(p_cross.has_more);
+        assert!(matches!(&p_cross.items[0].kind, AgentItemKind::User { text } if text == "msg-16"));
+
+        // Page deep in evicted history using checkpoints (seq 6..=10).
+        let p_mid = stream.page(9, Some(11), Some(5), None);
+        assert_eq!(
+            p_mid.items.iter().map(|i| i.seq).collect::<Vec<_>>(),
+            vec![6, 7, 8, 9, 10]
+        );
+        assert!(p_mid.has_more);
+        assert!(matches!(&p_mid.items[0].kind, AgentItemKind::User { text } if text == "msg-6"));
+
+        // Oldest page reaches seq 1 and sets has_more = false.
+        let p_oldest = stream.page(9, Some(6), Some(10), None);
+        assert_eq!(
+            p_oldest.items.iter().map(|i| i.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert!(!p_oldest.has_more);
+        assert!(matches!(&p_oldest.items[0].kind, AgentItemKind::User { text } if text == "msg-1"));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

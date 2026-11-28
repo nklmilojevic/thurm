@@ -100,6 +100,15 @@ pub enum AiWant {
     Status { hash: u64 },
 }
 
+/// In-memory metadata for locating an agent's JSONL transcript off the pane lock.
+#[derive(Clone, Debug)]
+pub struct TranscriptHint {
+    pub agent_kind: String,
+    pub session_id: Option<String>,
+    pub hook_path: Option<String>,
+    pub conversation_path: Option<std::path::PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 struct HookState {
     kind: String,
@@ -457,15 +466,15 @@ impl AgentTracker {
     /// showing it).
     pub fn read_transcript(&mut self, path: Option<&str>) {
         let Some(h) = &mut self.hook else { return };
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        if let Some(conv) = crate::agent_stream::resolve_transcript_path(
-            &h.kind,
-            path,
-            h.session_id.as_deref(),
-            home.as_deref(),
-        ) {
-            h.conversation_path = Some(conv);
-        } else if path.is_none() && h.kind != "agy" && h.kind != "codex" {
+        // Keep this free of filesystem walks (which run outside the pane lock via
+        // `transcript_hint` + `resolve_transcript_path`): only capture an explicit
+        // non-`.pbtxt` path string here.
+        if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+            let pb = std::path::PathBuf::from(p);
+            if pb.extension().and_then(|e| e.to_str()) != Some("pbtxt") {
+                h.conversation_path = Some(pb);
+            }
+        } else if h.kind != "agy" && h.kind != "codex" {
             h.conversation_path = None;
         }
         let resolved = if h.kind == "agy" {
@@ -501,11 +510,9 @@ impl AgentTracker {
         }
     }
 
-    /// Resolve the active hooked agent's JSONL conversation transcript, if any.
-    pub fn transcript_source(
-        &self,
-        home: Option<&std::path::Path>,
-    ) -> Option<crate::agent_stream::TranscriptSource> {
+    /// Pure in-memory snapshot of the active hooked agent's transcript metadata so callers
+    /// can resolve paths and parse JSONL files without holding the pane lock.
+    pub fn transcript_hint(&self) -> Option<TranscriptHint> {
         let h = self.hook.as_ref()?;
         let active = self
             .current
@@ -516,19 +523,31 @@ impl AgentTracker {
         if !active {
             return None;
         }
-        let path = h.conversation_path.clone().or_else(|| {
-            crate::agent_stream::resolve_transcript_path(
-                &h.kind,
-                None,
-                h.session_id.as_deref(),
-                home,
-            )
-        })?;
-        Some(crate::agent_stream::TranscriptSource {
+        Some(TranscriptHint {
             agent_kind: h.kind.clone(),
             session_id: h.session_id.clone(),
-            path,
+            hook_path: h
+                .transcript
+                .as_ref()
+                .map(|t| t.path().to_string_lossy().into_owned()),
+            conversation_path: h.conversation_path.clone(),
         })
+    }
+
+    /// Cache a transcript path resolved outside the pane lock when the same hook session is
+    /// still active.
+    pub fn cache_conversation_path(
+        &mut self,
+        kind: &str,
+        session_id: Option<&str>,
+        path: std::path::PathBuf,
+    ) {
+        if let Some(h) = &mut self.hook
+            && h.kind == kind
+            && h.session_id.as_deref() == session_id
+        {
+            h.conversation_path = Some(path);
+        }
     }
 
     /// Poll the hooked session's transcript/metadata file for new titles (generated

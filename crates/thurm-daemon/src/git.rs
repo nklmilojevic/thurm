@@ -5,6 +5,7 @@
 //! OSC 7), so it must not run code a repository's own config names: fsmonitor hooks, external
 //! diff and textconv commands, and filter drivers are all kept out.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,8 +14,14 @@ use std::time::{Duration, Instant};
 const TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum total unified patch bytes returned by [`diff`].
 const MAX_TOTAL_PATCH_BYTES: usize = 512 * 1024;
+/// Maximum raw stdout bytes read from `git diff` so huge lockfiles or minified assets never
+/// pull unbounded megabytes into memory before truncation.
+const MAX_RAW_DIFF_BYTES: usize = 1024 * 1024;
 /// Maximum unified patch bytes returned for a single file.
 const MAX_FILE_PATCH_BYTES: usize = 64 * 1024;
+/// Changed-line threshold above which a file is excluded from the `git diff` invocation via
+/// pathspec and reported as a truncated summary entry instead.
+const MAX_NUMSTAT_LINES_PER_FILE: u32 = 2_000;
 /// Maximum untracked file size read to synthesize an added-file preview.
 const MAX_UNTRACKED_FILE_BYTES: u64 = 32 * 1024;
 /// Maximum files included in a single [`GitDiff`] response.
@@ -140,39 +147,145 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
     let mut total_bytes = 0usize;
     let mut truncated = false;
 
-    let raw_diff = if has_head {
-        git(
-            &root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "-M",
-                "-U3",
-                "HEAD",
-            ],
-        )
-    } else {
-        git(
-            &root,
-            &[
-                "diff",
-                "--cached",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "-M",
-                "-U3",
-            ],
-        )
-    };
+    let unmerged = unmerged_paths(&root);
 
-    if let Some(raw) = raw_diff {
-        parse_unified_diff(&raw, &mut files, &mut total_bytes, &mut truncated);
+    // Pre-flight `--numstat -z` so huge lockfiles or generated files are excluded from the
+    // unified `git diff` invocation via pathspecs rather than streaming megabytes over the pipe.
+    let mut excluded_specs: Vec<String> = Vec::new();
+    let mut oversized_files: Vec<GitDiffFile> = Vec::new();
+    let numstat_args: &[&str] = if has_head {
+        &[
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "HEAD",
+        ]
+    } else {
+        &[
+            "diff",
+            "--cached",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+        ]
+    };
+    if let Some((Some(0), numstat_raw, numstat_capped)) =
+        run_git_bounded(&root, numstat_args, MAX_RAW_DIFF_BYTES)
+    {
+        if numstat_capped {
+            truncated = true;
+        }
+        for entry in parse_numstat_z(&numstat_raw) {
+            if entry.added.saturating_add(entry.removed) > MAX_NUMSTAT_LINES_PER_FILE {
+                truncated = true;
+                excluded_specs.push(format!(":(exclude,literal){}", entry.path));
+                if let Some(old) = &entry.old_path {
+                    excluded_specs.push(format!(":(exclude,literal){old}"));
+                }
+                let status = if unmerged.contains(&entry.path) {
+                    GitFileStatus::Unmerged
+                } else if entry.old_path.is_some() {
+                    GitFileStatus::Renamed
+                } else {
+                    GitFileStatus::Modified
+                };
+                oversized_files.push(GitDiffFile {
+                    path: entry.path,
+                    old_path: entry.old_path,
+                    status,
+                    added: entry.added,
+                    removed: entry.removed,
+                    patch: String::new(),
+                    binary: entry.binary,
+                    truncated: true,
+                });
+            }
+        }
     }
 
-    if let Some(untracked) = git(&root, &["ls-files", "--others", "--exclude-standard", "-z"]) {
+    let mut diff_args: Vec<&str> = if has_head {
+        vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "-U3",
+            "HEAD",
+        ]
+    } else {
+        vec![
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "-U3",
+        ]
+    };
+    if !excluded_specs.is_empty() {
+        diff_args.push("--");
+        diff_args.push(".");
+        for spec in &excluded_specs {
+            diff_args.push(spec.as_str());
+        }
+    }
+
+    if let Some((code, raw, capped)) = run_git_bounded(&root, &diff_args, MAX_RAW_DIFF_BYTES)
+        && (code == Some(0) || capped)
+    {
+        if capped {
+            truncated = true;
+        }
+        parse_unified_diff(&raw, &unmerged, &mut files, &mut total_bytes, &mut truncated);
+    }
+
+    for entry in oversized_files {
+        if files.len() >= MAX_DIFF_FILES {
+            truncated = true;
+            break;
+        }
+        if !files.iter().any(|f| f.path == entry.path) {
+            files.push(entry);
+        }
+    }
+
+    // Ensure every conflicted path from `git status` appears even if `git diff` omitted it.
+    let mut unmerged_sorted: Vec<&str> = unmerged.iter().map(String::as_str).collect();
+    unmerged_sorted.sort_unstable();
+    for path in unmerged_sorted {
+        if files.len() >= MAX_DIFF_FILES {
+            truncated = true;
+            break;
+        }
+        if !files.iter().any(|f| f.path == path) {
+            files.push(GitDiffFile {
+                path: path.to_owned(),
+                old_path: None,
+                status: GitFileStatus::Unmerged,
+                added: 0,
+                removed: 0,
+                patch: String::new(),
+                binary: false,
+                truncated: false,
+            });
+        }
+    }
+
+    if let Some((Some(0), untracked, capped)) = run_git_bounded(
+        &root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        MAX_RAW_DIFF_BYTES,
+    ) {
+        if capped {
+            truncated = true;
+        }
         for rel in untracked.split('\0').filter(|s| !s.is_empty()) {
             if files.len() >= MAX_DIFF_FILES {
                 truncated = true;
@@ -194,8 +307,87 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
     })
 }
 
+struct NumstatEntry {
+    path: String,
+    old_path: Option<String>,
+    added: u32,
+    removed: u32,
+    binary: bool,
+}
+
+fn parse_numstat_z(raw: &str) -> Vec<NumstatEntry> {
+    let mut out = Vec::new();
+    let mut parts = raw.split('\0');
+    while let Some(head) = parts.next() {
+        if head.is_empty() {
+            continue;
+        }
+        let mut fields = head.splitn(3, '\t');
+        let Some(a_str) = fields.next() else {
+            continue;
+        };
+        let Some(r_str) = fields.next() else {
+            continue;
+        };
+        let Some(path_part) = fields.next() else {
+            continue;
+        };
+        let binary = a_str == "-" && r_str == "-";
+        let added = a_str.parse::<u32>().unwrap_or(0);
+        let removed = r_str.parse::<u32>().unwrap_or(0);
+        let (old_path, path) = if path_part.is_empty() {
+            // `-z` rename/copy format: `<added>\t<removed>\t\0<old>\0<new>\0`.
+            let Some(old) = parts.next() else { break };
+            let Some(new) = parts.next() else { break };
+            (Some(old.to_owned()), new.to_owned())
+        } else {
+            (None, path_part.to_owned())
+        };
+        if !path.is_empty() {
+            out.push(NumstatEntry {
+                path,
+                old_path,
+                added,
+                removed,
+                binary,
+            });
+        }
+    }
+    out
+}
+
+fn unmerged_paths(root: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some((Some(0), raw, _)) =
+        run_git_bounded(root, &["status", "--porcelain=v1", "-z"], MAX_RAW_DIFF_BYTES)
+    else {
+        return out;
+    };
+    let mut parts = raw.split('\0');
+    while let Some(entry) = parts.next() {
+        let bytes = entry.as_bytes();
+        if bytes.len() < 4 || bytes[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (bytes[0], bytes[1]);
+        let path = &entry[3..];
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            // Consume the second path emitted for renames/copies in porcelain `-z`.
+            let _ = parts.next();
+        }
+        if matches!(
+            (x, y),
+            (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D')
+        ) {
+            out.insert(path.to_owned());
+        }
+    }
+    out
+}
+
 fn parse_unified_diff(
     raw: &str,
+    unmerged: &HashSet<String>,
     out: &mut Vec<GitDiffFile>,
     total_bytes: &mut usize,
     total_truncated: &mut bool,
@@ -204,7 +396,11 @@ fn parse_unified_diff(
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if (i == 0 || bytes[i - 1] == b'\n') && raw[i..].starts_with("diff --git ") {
+        if (i == 0 || bytes[i - 1] == b'\n')
+            && (raw[i..].starts_with("diff --git ")
+                || raw[i..].starts_with("diff --cc ")
+                || raw[i..].starts_with("diff --combined "))
+        {
             starts.push(i);
         }
         match raw[i..].find('\n') {
@@ -221,7 +417,7 @@ fn parse_unified_diff(
         let chunk_start = starts[idx];
         let chunk_end = starts.get(idx + 1).copied().unwrap_or(raw.len());
         let chunk = &raw[chunk_start..chunk_end];
-        if let Some(file) = parse_file_chunk(chunk, total_bytes, total_truncated) {
+        if let Some(file) = parse_file_chunk(chunk, unmerged, total_bytes, total_truncated) {
             out.push(file);
         }
     }
@@ -229,16 +425,32 @@ fn parse_unified_diff(
 
 fn parse_file_chunk(
     chunk: &str,
+    unmerged: &HashSet<String>,
     total_bytes: &mut usize,
     total_truncated: &mut bool,
 ) -> Option<GitDiffFile> {
     let mut lines = chunk.lines();
     let header = lines.next()?;
-    let (hdr_old, hdr_new) = parse_diff_git_header(header);
+    let is_combined = header.starts_with("diff --cc ") || header.starts_with("diff --combined ");
+    let (hdr_old, hdr_new) = if let Some(path) = header
+        .strip_prefix("diff --cc ")
+        .or_else(|| header.strip_prefix("diff --combined "))
+    {
+        let p = unquote_git_path(path);
+        (Some(p.clone()), Some(p))
+    } else {
+        parse_diff_git_header(header)
+    };
 
-    let mut status = GitFileStatus::Modified;
+    let mut status = if is_combined {
+        GitFileStatus::Unmerged
+    } else {
+        GitFileStatus::Modified
+    };
     let mut old_path: Option<String> = None;
     let mut new_path: Option<String> = None;
+    let mut old_mode: Option<&str> = None;
+    let mut new_mode: Option<&str> = None;
     let mut binary = false;
     let mut added = 0u32;
     let mut removed = 0u32;
@@ -256,11 +468,21 @@ fn parse_file_chunk(
                 status = GitFileStatus::Added;
             } else if line.starts_with("deleted file mode ") {
                 status = GitFileStatus::Deleted;
+            } else if let Some(m) = line.strip_prefix("old mode ") {
+                old_mode = Some(m.trim());
+            } else if let Some(m) = line.strip_prefix("new mode ") {
+                new_mode = Some(m.trim());
             } else if let Some(from) = line.strip_prefix("rename from ") {
                 status = GitFileStatus::Renamed;
                 old_path = Some(unquote_git_path(from));
             } else if let Some(to) = line.strip_prefix("rename to ") {
                 status = GitFileStatus::Renamed;
+                new_path = Some(unquote_git_path(to));
+            } else if let Some(from) = line.strip_prefix("copy from ") {
+                status = GitFileStatus::Copied;
+                old_path = Some(unquote_git_path(from));
+            } else if let Some(to) = line.strip_prefix("copy to ") {
+                status = GitFileStatus::Copied;
                 new_path = Some(unquote_git_path(to));
             } else if let Some(p) = line.strip_prefix("--- ") {
                 if p != "/dev/null" {
@@ -274,7 +496,7 @@ fn parse_file_chunk(
                 }
             } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
                 binary = true;
-            } else if line.starts_with("@@ ") {
+            } else if line.starts_with("@@ ") || line.starts_with("@@@ ") {
                 in_hunk = true;
                 patch_start = Some(offset);
             }
@@ -289,6 +511,13 @@ fn parse_file_chunk(
         }
     }
 
+    if status == GitFileStatus::Modified
+        && let (Some(om), Some(nm)) = (old_mode, new_mode)
+        && om.get(..2) != nm.get(..2)
+    {
+        status = GitFileStatus::TypeChanged;
+    }
+
     let path = match status {
         GitFileStatus::Deleted => old_path.clone().or(hdr_old.clone()).unwrap_or_default(),
         _ => new_path.or(hdr_new).or_else(|| old_path.clone()).unwrap_or_default(),
@@ -296,7 +525,10 @@ fn parse_file_chunk(
     if path.is_empty() {
         return None;
     }
-    let old_path = if status == GitFileStatus::Renamed {
+    if unmerged.contains(&path) {
+        status = GitFileStatus::Unmerged;
+    }
+    let old_path = if matches!(status, GitFileStatus::Renamed | GitFileStatus::Copied) {
         old_path.or(hdr_old).filter(|p| p != &path)
     } else {
         None
@@ -477,6 +709,16 @@ fn git(dir: &str, args: &[&str]) -> Option<String> {
 
 /// Exit status and output of a git command; `None` when it didn't start or timed out.
 fn run_git(dir: &str, args: &[&str]) -> Option<(Option<i32>, String)> {
+    run_git_bounded(dir, args, usize::MAX).map(|(code, out, _)| (code, out))
+}
+
+/// Exit status, bounded stdout, and `capped` flag (`true` when output exceeded `max_bytes`
+/// and reading stopped early so huge diffs never allocate unbounded memory).
+fn run_git_bounded(dir: &str, args: &[&str], max_bytes: usize) -> Option<(Option<i32>, String, bool)> {
+    use std::io::Read;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     let mut child = crate::pty::spawn_locked(
         Command::new("git")
             .arg("-C")
@@ -496,18 +738,35 @@ fn run_git(dir: &str, args: &[&str]) -> Option<(Option<i32>, String)> {
             .stderr(Stdio::null()),
     )
     .ok()?;
-    // Read while it runs (a large diff fills the pipe), and give up after TIMEOUT.
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
+    let hit_cap = Arc::new(AtomicBool::new(false));
+    let hit_cap_reader = hit_cap.clone();
     let reader = std::thread::spawn(move || {
-        use std::io::Read;
         let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
+        if max_bytes == usize::MAX {
+            let mut stdout = stdout;
+            let _ = stdout.read_to_end(&mut out);
+            return out;
+        }
+        let read_limit = (max_bytes as u64).saturating_add(1);
+        let _ = stdout.take(read_limit).read_to_end(&mut out);
+        if out.len() > max_bytes {
+            out.truncate(max_bytes);
+            hit_cap_reader.store(true, Ordering::Release);
+        }
         out
     });
     let deadline = Instant::now() + TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
+            Ok(None) if hit_cap.load(Ordering::Acquire) => {
+                let _ = child.kill();
+                match child.wait() {
+                    Ok(status) => break status,
+                    Err(_) => return None,
+                }
+            }
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
@@ -517,7 +776,12 @@ fn run_git(dir: &str, args: &[&str]) -> Option<(Option<i32>, String)> {
         }
     };
     let out = reader.join().ok()?;
-    Some((status.code(), String::from_utf8_lossy(&out).into_owned()))
+    let capped = hit_cap.load(Ordering::Acquire);
+    Some((
+        status.code(),
+        String::from_utf8_lossy(&out).into_owned(),
+        capped,
+    ))
 }
 
 #[cfg(test)]
@@ -642,6 +906,62 @@ mod tests {
         let bin = find("bin.dat").expect("untracked binary");
         assert!(bin.binary);
         assert!(bin.patch.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_excludes_oversized_files_and_reports_unmerged_conflicts() {
+        let dir = std::env::temp_dir().join(format!("thurm-git-edge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("conflict.txt"), "base\n").unwrap();
+        std::fs::write(dir.join("big.lock"), "line 0\n").unwrap();
+        std::fs::write(dir.join("small.txt"), "a\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-q", "-m", "base"]);
+
+        run(&dir, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("conflict.txt"), "side change\n").unwrap();
+        run(&dir, &["commit", "-q", "-am", "side"]);
+
+        run(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("conflict.txt"), "main change\n").unwrap();
+        run(&dir, &["commit", "-q", "-am", "main"]);
+
+        // Trigger a merge conflict on `conflict.txt`.
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["merge", "side"])
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success(), "expected merge conflict");
+
+        // Also modify a small file and write an oversized lockfile (> MAX_NUMSTAT_LINES_PER_FILE).
+        std::fs::write(dir.join("small.txt"), "b\n").unwrap();
+        let big: String = (0..2_500).map(|i| format!("entry-{i}\n")).collect();
+        std::fs::write(dir.join("big.lock"), big).unwrap();
+
+        let d = diff(dir.to_str().unwrap()).expect("diff succeeds");
+        assert!(d.truncated);
+        let find = |p: &str| d.files.iter().find(|f| f.path == p).cloned();
+
+        let conflict = find("conflict.txt").expect("unmerged conflict reported");
+        assert_eq!(conflict.status, GitFileStatus::Unmerged);
+
+        let big_entry = find("big.lock").expect("oversized file reported as truncated summary");
+        assert!(big_entry.truncated);
+        assert!(big_entry.patch.is_empty());
+        assert!(big_entry.added >= 2_499);
+
+        let small = find("small.txt").expect("small file still has full patch");
+        assert_eq!(small.status, GitFileStatus::Modified);
+        assert!(small.patch.contains("+b"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
