@@ -397,12 +397,16 @@ impl AgentTracker {
             h.pgrp = pgrp;
         }
         if session_id.is_some() {
+            if h.session_id != session_id {
+                h.conversation_path = None;
+            }
             h.session_id = session_id;
         }
         match event {
             "session-start" => {
                 h.status = AgentStatus::Idle;
                 h.message = None;
+                h.conversation_path = None;
                 // A new session (`/clear`): its own title.
                 self.ai = AiNotes::default();
             }
@@ -2436,5 +2440,66 @@ mod tests {
         assert!(t.answer_permission(p3.prompt, true).is_some());
         t.refresh();
         assert!(t.pending_prompt(7).is_none());
+    }
+
+    #[test]
+    fn codex_and_agy_session_change_clears_cached_conversation_path() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(1));
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "session-start",
+            Some("sess-old".into()),
+            None,
+        );
+        t.cache_conversation_path(
+            "codex",
+            Some("sess-old"),
+            std::path::PathBuf::from("/tmp/rollout-old.jsonl"),
+        );
+        assert_eq!(
+            t.transcript_hint()
+                .and_then(|h| h.conversation_path)
+                .as_deref(),
+            Some(std::path::Path::new("/tmp/rollout-old.jsonl"))
+        );
+
+        // Switching to a new session with a pathless hook must invalidate the old cached path.
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "prompt-submit",
+            Some("sess-new".into()),
+            None,
+        );
+        t.read_transcript(None);
+        let hint = t.transcript_hint().expect("active hint");
+        assert_eq!(hint.session_id.as_deref(), Some("sess-new"));
+        assert!(hint.conversation_path.is_none());
+
+        // Same-session follow-up keeps cached path intact.
+        t.cache_conversation_path(
+            "codex",
+            Some("sess-new"),
+            std::path::PathBuf::from("/tmp/rollout-new.jsonl"),
+        );
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "stop",
+            Some("sess-new".into()),
+            None,
+        );
+        t.read_transcript(None);
+        assert_eq!(
+            t.transcript_hint()
+                .and_then(|h| h.conversation_path)
+                .as_deref(),
+            Some(std::path::Path::new("/tmp/rollout-new.jsonl"))
+        );
     }
 }

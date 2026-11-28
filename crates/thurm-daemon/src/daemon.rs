@@ -4814,23 +4814,11 @@ impl Daemon {
                 crate::git::diff(&cwd).map(Response::GitDiff)
             }
             Request::SubscribeAgent { pane, limit } => {
-                let p = self
-                    .pane(pane)
-                    .ok_or_else(|| format!("no such pane: {pane}"))?;
-                // Resolve transcript path and parse JSONL completely outside `p.state` so
-                // large session files and directory walks never block PTY output or hooks.
-                let (source, cwd) = self.resolve_pane_transcript(&p);
-                let snap = {
-                    let mut guard = p.agent_stream.lock();
-                    let cached = guard.get_or_insert_with(|| CachedAgentStream {
-                        stream: crate::agent_stream::AgentStream::new(),
-                        last_used: Instant::now(),
-                    });
-                    let _ = cached.stream.sync(pane, source, cwd.as_deref());
-                    cached.last_used = Instant::now();
-                    cached.stream.snapshot(pane, None, limit)
-                };
-                self.with_pane(pane, |_, st| {
+                // Register as a subscriber BEFORE syncing and taking the snapshot (without ever
+                // holding `pane.state` and `pane.agent_stream` together) so no delta emitted
+                // between snapshot and registration is lost; clients deduplicate overlapping
+                // items by `seq`.
+                let p = self.with_pane(pane, |p, st| {
                     if client.agent_stream.load(Ordering::Relaxed)
                         && !client.gone.load(Ordering::SeqCst)
                     {
@@ -4844,7 +4832,21 @@ impl Daemon {
                         st.info.agent = new;
                         self.broadcast(Event::PaneInfo(st.info.clone()), false);
                     }
+                    p.clone()
                 })?;
+                // Resolve transcript path and parse JSONL completely outside `p.state` so
+                // large session files and directory walks never block PTY output or hooks.
+                let (source, cwd) = self.resolve_pane_transcript(&p);
+                let snap = {
+                    let mut guard = p.agent_stream.lock();
+                    let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                        stream: crate::agent_stream::AgentStream::new(),
+                        last_used: Instant::now(),
+                    });
+                    let _ = cached.stream.sync(pane, source, cwd.as_deref());
+                    cached.last_used = Instant::now();
+                    cached.stream.snapshot(pane, None, limit)
+                };
                 Ok(Response::AgentStream(snap))
             }
             Request::UnsubscribeAgent { pane } => {

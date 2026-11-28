@@ -19,7 +19,6 @@ const APP_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
-    thurm_proto::CAP_AGENT_STREAM,
 ];
 
 /// [`APP_CAPABILITIES`] for a daemon across the network (the tailnet), which deflates its events
@@ -29,7 +28,6 @@ const REMOTE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
-    thurm_proto::CAP_AGENT_STREAM,
     thurm_proto::CAP_DEFLATE,
 ];
 

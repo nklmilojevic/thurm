@@ -403,13 +403,8 @@ impl AgentStream {
         let mut window: VecDeque<AgentItem> = VecDeque::with_capacity(cap.min(256));
         let mut added = Vec::new();
         while replay.next_seq < target_end.saturating_sub(1) {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(_) if line.last() == Some(&b'\n') => {
-                    if line.len() > MAX_LINE_BYTES {
-                        continue;
-                    }
+            match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+                Ok(BoundedLine::Complete(_)) => {
                     added.clear();
                     replay.consume_line(&source.agent_kind, &line, cwd, &mut added);
                     for item in added.drain(..) {
@@ -424,7 +419,8 @@ impl AgentStream {
                         }
                     }
                 }
-                Ok(_) => break,
+                Ok(BoundedLine::Oversized(_)) => continue,
+                Ok(BoundedLine::Eof | BoundedLine::Incomplete) | Err(_) => break,
             }
         }
         Some(window.into_iter().collect())
@@ -486,11 +482,9 @@ impl AgentStream {
         let mut line = Vec::new();
         let mut added = Vec::new();
         loop {
-            line.clear();
             let line_start = self.offset;
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(n) if line.last() == Some(&b'\n') => {
+            match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+                Ok(BoundedLine::Complete(n)) => {
                     if self.next_seq > 0
                         && self.checkpoints.last().is_none_or(|cp| {
                             self.next_seq.saturating_sub(cp.seq_before) >= self.checkpoint_stride
@@ -506,12 +500,12 @@ impl AgentStream {
                         });
                     }
                     self.offset += n as u64;
-                    if line.len() > MAX_LINE_BYTES {
-                        continue;
-                    }
                     self.consume_line(&source.agent_kind, &line, cwd, &mut added);
                 }
-                Ok(_) => break, // Incomplete trailing line; wait for newline.
+                Ok(BoundedLine::Oversized(skipped)) => {
+                    self.offset += skipped;
+                }
+                Ok(BoundedLine::Eof | BoundedLine::Incomplete) | Err(_) => break,
             }
         }
         (did_reset, added)
@@ -1454,6 +1448,58 @@ fn parse_timestamp_ms(val: Option<&Value>) -> Option<u64> {
     }
 }
 
+enum BoundedLine {
+    Eof,
+    Incomplete,
+    Complete(usize),
+    Oversized(u64),
+}
+
+/// Reads a single `\n`-terminated line without ever buffering more than `max_bytes + 1` bytes.
+/// Oversized lines are skipped in `BufReader`-sized chunks while still reporting their exact
+/// byte length so callers advance file offsets cleanly.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    use std::io::Read;
+    buf.clear();
+    let n = reader
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_until(b'\n', buf)?;
+    if n == 0 {
+        return Ok(BoundedLine::Eof);
+    }
+    if buf.last() == Some(&b'\n') {
+        if buf.len() <= max_bytes {
+            return Ok(BoundedLine::Complete(n));
+        }
+        return Ok(BoundedLine::Oversized(n as u64));
+    }
+    if buf.len() <= max_bytes {
+        return Ok(BoundedLine::Incomplete);
+    }
+    let mut skipped = n as u64;
+    buf.clear();
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(BoundedLine::Incomplete);
+        }
+        if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            reader.consume(take);
+            skipped += take as u64;
+            return Ok(BoundedLine::Oversized(skipped));
+        }
+        let len = chunk.len();
+        reader.consume(len);
+        skipped += len as u64;
+    }
+}
+
 /// Minimal UTC RFC-3339 parser (`YYYY-MM-DDTHH:MM:SS(.fff)?Z`) without adding extra dependencies.
 fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     let s = s.trim();
@@ -1469,29 +1515,35 @@ fn parse_rfc3339_ms(s: &str) -> Option<u64> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
         return None;
     }
-    let rest = &s[19..];
+    let rest = s.get(19..)?;
     let (frac_ms, tz_part) = if let Some(after_dot) = rest.strip_prefix('.') {
         let digits_len = after_dot
             .bytes()
             .take_while(|b| b.is_ascii_digit())
             .count();
-        let digits = &after_dot[..digits_len];
+        let digits = after_dot.get(..digits_len)?;
         let ms = match digits.len() {
             0 => 0,
             1 => digits.parse::<i64>().ok()? * 100,
             2 => digits.parse::<i64>().ok()? * 10,
-            _ => digits[..3].parse::<i64>().ok()?,
+            _ => digits.get(..3)?.parse::<i64>().ok()?,
         };
-        (ms, &after_dot[digits_len..])
+        (ms, after_dot.get(digits_len..)?)
     } else {
         (0, rest)
     };
     let tz_offset_secs: i64 = if tz_part == "Z" || tz_part == "z" {
         0
     } else if tz_part.len() == 6 && matches!(tz_part.as_bytes()[0], b'+' | b'-') {
+        if tz_part.as_bytes().get(3) != Some(&b':') {
+            return None;
+        }
         let sign = if tz_part.starts_with('-') { -1 } else { 1 };
-        let oh: i64 = tz_part[1..3].parse().ok()?;
-        let om: i64 = tz_part[4..6].parse().ok()?;
+        let oh: i64 = tz_part.get(1..3)?.parse().ok()?;
+        let om: i64 = tz_part.get(4..6)?.parse().ok()?;
+        if oh > 23 || om > 59 {
+            return None;
+        }
         sign * (oh * 3600 + om * 60)
     } else {
         return None;
@@ -1990,6 +2042,87 @@ mod tests {
         assert!(!p_oldest.has_more);
         assert!(matches!(&p_oldest.items[0].kind, AgentItemKind::User { text } if text == "msg-1"));
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn non_ascii_rfc3339_timezone_returns_none_without_panicking() {
+        assert_eq!(parse_rfc3339_ms("2026-11-28T21:00:00+é:00"), None);
+        assert_eq!(parse_rfc3339_ms("2026-11-28T21:00:00+01:é"), None);
+        assert_eq!(parse_rfc3339_ms("2026-11-28T21:00:00+99:00"), None);
+        assert!(parse_rfc3339_ms("2026-11-28T21:00:00+01:00").is_some());
+    }
+
+    #[test]
+    fn bounded_line_reader_skips_oversized_lines_without_buffering_them() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"{\"a\":1}\n");
+        raw.extend(std::iter::repeat_n(b'x', 200));
+        raw.push(b'\n');
+        raw.extend_from_slice(b"{\"b\":2}\n");
+        raw.extend_from_slice(b"partial-no-nl");
+
+        let mut reader = BufReader::with_capacity(16, raw.as_slice());
+        let mut buf = Vec::new();
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            BoundedLine::Complete(8)
+        ));
+        assert_eq!(buf, b"{\"a\":1}\n");
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            BoundedLine::Oversized(201)
+        ));
+        assert!(buf.capacity() < 128);
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            BoundedLine::Complete(8)
+        ));
+        assert_eq!(buf, b"{\"b\":2}\n");
+        assert!(matches!(
+            read_bounded_line(&mut reader, &mut buf, 32).unwrap(),
+            BoundedLine::Incomplete
+        ));
+
+        // End-to-end poll + disk replay across an oversized (> MAX_LINE_BYTES) line.
+        let path = std::env::temp_dir().join(format!(
+            "thurm-stream-oversized-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"user","isSidechain":false,"message":{{"role":"user","content":"before"}}}}"#
+            )
+            .unwrap();
+            f.write_all(b"{\"type\":\"user\",\"blob\":\"").unwrap();
+            let chunk = vec![b'z'; 64 * 1024];
+            for _ in 0..66 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.write_all(b"\"}\n").unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"user","isSidechain":false,"message":{{"role":"user","content":"after"}}}}"#
+            )
+            .unwrap();
+        }
+        let mut stream = AgentStream::with_limits(1, 1);
+        let src = TranscriptSource {
+            agent_kind: "claude".into(),
+            session_id: Some("big-line".into()),
+            path: path.clone(),
+        };
+        let d = stream.sync(1, Some(src), None).expect("delta");
+        assert_eq!(d.items.len(), 1);
+        assert_eq!(d.items[0].seq, 2);
+        assert!(matches!(&d.items[0].kind, AgentItemKind::User { text } if text == "after"));
+        let older = stream.page(1, Some(2), Some(5), None);
+        assert_eq!(older.items.len(), 1);
+        assert_eq!(older.items[0].seq, 1);
+        assert!(matches!(&older.items[0].kind, AgentItemKind::User { text } if text == "before"));
         let _ = std::fs::remove_file(&path);
     }
 }
