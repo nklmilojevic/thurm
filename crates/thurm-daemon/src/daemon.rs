@@ -405,6 +405,9 @@ pub struct Client {
     /// Accepts `Event::NotifyPrompt` (carrying optional verbatim permission request) in place of
     /// `Event::Notify` ([`thurm_proto::CAP_PENDING_PROMPT`]).
     pub pending_prompt: AtomicBool,
+    /// Accepts [`Event::AgentStream`] deltas for panes subscribed via `SubscribeAgent`
+    /// ([`thurm_proto::CAP_AGENT_STREAM`]).
+    pub agent_stream: AtomicBool,
     /// A UI that carries out the newer UI commands ([`thurm_proto::CAP_UI_LAYOUT`]).
     pub ui_layout: AtomicBool,
     /// A UI that gathers agents into a wall ([`thurm_proto::CAP_AGENT_WALL`]).
@@ -591,12 +594,44 @@ pub fn message_weight(msg: &ServerMessage) -> usize {
     match msg {
         ServerMessage::Event(Event::Output { data, .. }) => data.len(),
         ServerMessage::Event(Event::Attach { state, .. }) => state.len(),
+        ServerMessage::Event(Event::AgentStream(d)) => agent_items_weight(&d.items),
         ServerMessage::Response {
             result: Ok(Response::ResumeRecords(list)),
             ..
         } => resume_records_weight(list),
+        ServerMessage::Response {
+            result: Ok(Response::GitDiff(d)),
+            ..
+        } => d
+            .files
+            .iter()
+            .map(|f| 128 + f.path.len() + f.patch.len())
+            .sum::<usize>()
+            .max(256),
+        ServerMessage::Response {
+            result: Ok(Response::AgentStream(s)),
+            ..
+        } => agent_items_weight(&s.items),
         _ => 256,
     }
+}
+
+fn agent_items_weight(items: &[thurm_proto::AgentItem]) -> usize {
+    items
+        .iter()
+        .map(|i| match &i.kind {
+            thurm_proto::AgentItemKind::User { text }
+            | thurm_proto::AgentItemKind::Assistant { text }
+            | thurm_proto::AgentItemKind::Thinking { text }
+            | thurm_proto::AgentItemKind::Notice { text, .. } => 64 + text.len(),
+            thurm_proto::AgentItemKind::ToolCall {
+                summary, detail, ..
+            } => 96 + summary.len() + detail.as_ref().map_or(0, String::len),
+            thurm_proto::AgentItemKind::ToolResult { output, .. } => 96 + output.len(),
+            thurm_proto::AgentItemKind::Other { label, text } => 64 + label.len() + text.len(),
+        })
+        .sum::<usize>()
+        .max(256)
 }
 
 /// About what a [`Response::ResumeRecords`] answer takes in memory and on the wire.
@@ -612,9 +647,22 @@ fn resume_records_weight(list: &[thurm_proto::PaneResumeRecords]) -> usize {
         .max(256)
 }
 
+/// Keep an unsubscribed pane's parsed transcript warm briefly so upward pagination
+/// (`AgentStreamPage`) and quick Chat/Diff switches avoid re-parsing the entire JSONL file.
+const AGENT_STREAM_CACHE_TTL: Duration = Duration::from_secs(60);
+
+struct CachedAgentStream {
+    stream: crate::agent_stream::AgentStream,
+    last_used: Instant,
+}
+
 pub struct Pane {
     pub id: PaneId,
     pub state: Mutex<PaneState>,
+    /// Per-pane JSONL transcript parser guarded separately from `state` so file reads,
+    /// directory walks, and full-file parses never block PTY output or hooks.
+    /// Lock ordering: never acquire `state` and `agent_stream` simultaneously.
+    agent_stream: Mutex<Option<CachedAgentStream>>,
     input: Sender<Vec<u8>>,
     /// Read from the PTY, not parsed yet.
     pipe: Arc<ReadAhead>,
@@ -638,6 +686,8 @@ pub struct PaneState {
     /// under this lock, where `pane_exited` decides, so no PaneInfo can follow PaneClosed.
     pub closed: bool,
     pub subscribers: HashMap<u64, Subscriber>,
+    /// Clients subscribed to structured agent transcript deltas (`Request::SubscribeAgent`).
+    pub agent_subscribers: HashSet<u64>,
     pub terminal_attachment: Option<(u64, PaneSize)>,
     /// Per client, the size it shows the pane at (see `active_size`).
     pub wanted: HashMap<u64, active_size::Wanted>,
@@ -1138,6 +1188,7 @@ impl Daemon {
             state_events: AtomicBool::new(false),
             agent_activity: AtomicBool::new(false),
             pending_prompt: AtomicBool::new(false),
+            agent_stream: AtomicBool::new(false),
             ui_layout: AtomicBool::new(false),
             agent_wall: AtomicBool::new(false),
             floating: AtomicBool::new(false),
@@ -1201,6 +1252,7 @@ impl Daemon {
         for p in self.all_panes() {
             let mut st = p.state.lock();
             st.subscribers.remove(&id);
+            st.agent_subscribers.remove(&id);
             self.release_terminal(&mut st, id);
             self.forget_size(&mut st, id);
         }
@@ -1402,6 +1454,7 @@ impl Daemon {
         let (input_tx, input_rx) = unbounded::<Vec<u8>>();
         let pane = Arc::new(Pane {
             id,
+            agent_stream: Mutex::new(None),
             input: input_tx,
             pipe: Arc::new(ReadAhead::default()),
             state: Mutex::new(PaneState {
@@ -1412,6 +1465,7 @@ impl Daemon {
                 hold: p.hold,
                 closed: false,
                 subscribers: HashMap::new(),
+                agent_subscribers: HashSet::new(),
                 terminal_attachment: None,
                 wanted: HashMap::new(),
                 size_owner: None,
@@ -2306,13 +2360,15 @@ impl Daemon {
             let daemon_stopping = self.stopping.load(Ordering::Relaxed);
             for pane in self.all_panes() {
                 let mut events: Vec<Outgoing> = Vec::new();
-                {
+                let poll_agent_stream = {
                     let mut st = pane.state.lock();
                     // Before skipping dead panes: a held pane's records expire too.
                     if !daemon_stopping && st.resume.poll_liveness(resume_now_ms) {
                         resume_expired = true;
                     }
                     if !st.info.alive {
+                        drop(st);
+                        sweep_expired_agent_stream(&pane);
                         continue;
                     }
                     // A shell that exited while a background job still holds the terminal is
@@ -2468,6 +2524,12 @@ impl Daemon {
                     for ev in events {
                         self.broadcast_outgoing(ev, true);
                     }
+                    !st.agent_subscribers.is_empty()
+                };
+                if poll_agent_stream {
+                    self.push_agent_stream_delta(&pane, true);
+                } else {
+                    sweep_expired_agent_stream(&pane);
                 }
             }
             let resume_due = self.resume_save_due.swap(false, Ordering::Relaxed);
@@ -3484,6 +3546,9 @@ impl Daemon {
             // including the desktop client's reply. Responses carry their request ID.
             slow @ (Request::Complete { .. }
             | Request::SearchPaths { .. }
+            | Request::GitDiff { .. }
+            | Request::SubscribeAgent { .. }
+            | Request::AgentStreamPage { .. }
             | Request::Processes { .. }
             | Request::Ports { .. }
             | Request::ApplyLayout { .. }
@@ -3679,6 +3744,9 @@ impl Daemon {
                 }
                 if has(thurm_proto::CAP_PENDING_PROMPT) {
                     client.pending_prompt.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_AGENT_STREAM) {
+                    client.agent_stream.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_UI_LAYOUT) {
                     client.ui_layout.store(true, Ordering::Relaxed);
@@ -4270,10 +4338,10 @@ impl Daemon {
                     .iter()
                     .find(|d| d.kind == agent)
                     .map_or_else(|| agent.clone(), |d| d.name.clone());
-                self.with_pane(pane, |_, st| {
+                let has_agent_subs = self.with_pane(pane, |_, st| {
                     // Late from an agent that has exited with its (held) pane.
                     if !st.info.alive {
-                        return;
+                        return false;
                     }
                     let before = st.info.agent.clone();
                     if st.agent.invalidate_dead_report_owner() {
@@ -4281,7 +4349,7 @@ impl Daemon {
                     }
                     st.agent.saw_foreground(st.pty.foreground_pgrp());
                     if st.agent.public_report_active() && event != "session-title" {
-                        return;
+                        return false;
                     }
                     st.agent
                         .apply_hook(pgrp, &agent, &name, &event, session_id, message);
@@ -4303,7 +4371,11 @@ impl Daemon {
                             self.broadcast_outgoing(ev, true);
                         }
                     }
+                    !st.agent_subscribers.is_empty()
                 })?;
+                if has_agent_subs && let Some(p) = self.pane(pane) {
+                    self.push_agent_stream_delta(&p, false);
+                }
                 self.session_dirty.store(true, Ordering::Relaxed);
                 Ok(Response::Ok)
             }
@@ -4719,8 +4791,206 @@ impl Daemon {
                     .map(Response::Text)
                     .map_err(|e| e.to_string())
             }
+            Request::GitDiff { pane } => {
+                let (cwd, foreground, alive) = self.with_pane(pane, |_, st| {
+                    (
+                        st.info.cwd.clone(),
+                        st.info.foreground.clone(),
+                        st.info.alive,
+                    )
+                })?;
+                if !alive {
+                    return Err("This terminal has closed.".into());
+                }
+                if foreground
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.name.as_str(), "ssh" | "mosh" | "mosh-client"))
+                {
+                    return Err("Use a Thurm remote workspace to view diffs on this host.".into());
+                }
+                let cwd = cwd
+                    .filter(|s| Path::new(s).is_absolute())
+                    .ok_or("The terminal's working folder is not available.")?;
+                crate::git::diff(&cwd).map(Response::GitDiff)
+            }
+            Request::SubscribeAgent { pane, limit } => {
+                // Register as a subscriber BEFORE syncing and taking the snapshot (without ever
+                // holding `pane.state` and `pane.agent_stream` together) so no delta emitted
+                // between snapshot and registration is lost; clients deduplicate overlapping
+                // items by `seq`.
+                let p = self.with_pane(pane, |p, st| {
+                    if client.agent_stream.load(Ordering::Relaxed)
+                        && !client.gone.load(Ordering::SeqCst)
+                    {
+                        st.agent_subscribers.insert(client.id);
+                    }
+                    // Opening a pane in Agent view reads it without taking terminal resize ownership.
+                    self.pane_read(pane);
+                    st.agent.acknowledge();
+                    self.acknowledge_programs(pane, st);
+                    if let Some(new) = st.agent.refresh() {
+                        st.info.agent = new;
+                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    }
+                    p.clone()
+                })?;
+                // Resolve transcript path and parse JSONL completely outside `p.state` so
+                // large session files and directory walks never block PTY output or hooks.
+                let (source, cwd) = self.resolve_pane_transcript(&p);
+                let snap = {
+                    let mut guard = p.agent_stream.lock();
+                    let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                        stream: crate::agent_stream::AgentStream::new(),
+                        last_used: Instant::now(),
+                    });
+                    let _ = cached.stream.sync(pane, source, cwd.as_deref());
+                    cached.last_used = Instant::now();
+                    cached.stream.snapshot(pane, None, limit)
+                };
+                Ok(Response::AgentStream(snap))
+            }
+            Request::UnsubscribeAgent { pane } => {
+                self.with_pane(pane, |_, st| {
+                    st.agent_subscribers.remove(&client.id);
+                })?;
+                Ok(Response::Ok)
+            }
+            Request::AgentStreamPage {
+                pane,
+                before_seq,
+                limit,
+            } => {
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                let (source, cwd) = self.resolve_pane_transcript(&p);
+                let snap = {
+                    let mut guard = p.agent_stream.lock();
+                    let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                        stream: crate::agent_stream::AgentStream::new(),
+                        last_used: Instant::now(),
+                    });
+                    let _ = cached.stream.sync(pane, source, cwd.as_deref());
+                    cached.last_used = Instant::now();
+                    cached.stream.page(pane, before_seq, limit, cwd.as_deref())
+                };
+                Ok(Response::AgentStream(snap))
+            }
         }
     }
+
+    /// Snapshot the pane's transcript metadata under a brief lock, then perform any filesystem
+    /// lookup (`~/.codex/sessions` walk, `HOME` lookup) outside the pane lock.
+    fn resolve_pane_transcript(
+        &self,
+        pane: &Arc<Pane>,
+    ) -> (Option<crate::agent_stream::TranscriptSource>, Option<String>) {
+        let (hint, pid, cwd) = {
+            let st = pane.state.lock();
+            (st.agent.transcript_hint(), st.info.pid, st.info.cwd.clone())
+        };
+        let Some(hint) = hint else {
+            return (None, cwd);
+        };
+        if let Some(path) = hint.conversation_path {
+            return (
+                Some(crate::agent_stream::TranscriptSource {
+                    agent_kind: hint.agent_kind,
+                    session_id: hint.session_id,
+                    path,
+                }),
+                cwd,
+            );
+        }
+        let home = pid_home_dir(pid);
+        let Some(path) = crate::agent_stream::resolve_transcript_path(
+            &hint.agent_kind,
+            hint.hook_path.as_deref(),
+            hint.session_id.as_deref(),
+            home.as_deref(),
+        ) else {
+            return (None, cwd);
+        };
+        pane.state.lock().agent.cache_conversation_path(
+            &hint.agent_kind,
+            hint.session_id.as_deref(),
+            path.clone(),
+        );
+        (
+            Some(crate::agent_stream::TranscriptSource {
+                agent_kind: hint.agent_kind,
+                session_id: hint.session_id,
+                path,
+            }),
+            cwd,
+        )
+    }
+
+    /// Poll a pane's transcript stream off the pane lock and push any incremental delta to
+    /// subscribed clients. When `nonblocking` is true (monitor tick), skips if another thread
+    /// is currently parsing the transcript so the monitor loop never stalls.
+    fn push_agent_stream_delta(&self, pane: &Arc<Pane>, nonblocking: bool) {
+        let (source, cwd) = self.resolve_pane_transcript(pane);
+        let delta = {
+            let mut guard = if nonblocking {
+                let Some(g) = pane.agent_stream.try_lock() else {
+                    return;
+                };
+                g
+            } else {
+                pane.agent_stream.lock()
+            };
+            let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                stream: crate::agent_stream::AgentStream::new(),
+                last_used: Instant::now(),
+            });
+            cached.last_used = Instant::now();
+            cached.stream.sync(pane.id, source, cwd.as_deref())
+        };
+        let Some(delta) = delta else {
+            return;
+        };
+        let sub_ids: Vec<u64> = pane
+            .state
+            .lock()
+            .agent_subscribers
+            .iter()
+            .copied()
+            .collect();
+        if sub_ids.is_empty() {
+            return;
+        }
+        let targets: Vec<Arc<Client>> = {
+            let clients = self.clients.lock();
+            sub_ids
+                .iter()
+                .filter_map(|id| clients.get(id).cloned())
+                .filter(|c| c.agent_stream.load(Ordering::Relaxed))
+                .collect()
+        };
+        for c in targets {
+            c.send(ServerMessage::Event(Event::AgentStream(delta.clone())));
+        }
+    }
+}
+
+fn sweep_expired_agent_stream(pane: &Arc<Pane>) {
+    if let Some(mut guard) = pane.agent_stream.try_lock()
+        && guard
+            .as_ref()
+            .is_some_and(|c| c.last_used.elapsed() >= AGENT_STREAM_CACHE_TTL)
+    {
+        *guard = None;
+    }
+}
+
+fn pid_home_dir(pid: Option<u32>) -> Option<PathBuf> {
+    pid.and_then(|pid| procinfo::env_var(pid, "HOME"))
+        .or_else(|| std::env::var("HOME").ok())
+        .map(PathBuf::from)
+}
+
+impl Daemon {
 
     /// Pastes `text` into `pane` as [`Request::Paste`] does, for `client`, unless it has gone
     /// since it asked: files it uploaded, once they landed.
@@ -5930,6 +6200,7 @@ mod tests {
             state_events: AtomicBool::new(false),
             agent_activity: AtomicBool::new(false),
             pending_prompt: AtomicBool::new(false),
+            agent_stream: AtomicBool::new(false),
             ui_layout: AtomicBool::new(false),
             agent_wall: AtomicBool::new(false),
             floating: AtomicBool::new(false),
@@ -6974,6 +7245,259 @@ mod tests {
         for id in [waiting, ticketed, plain] {
             daemon.close_pane(id);
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn subscribe_agent_streams_transcript_without_taking_size_owner() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("thurm-agent-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("session.jsonl");
+        std::fs::write(
+            &transcript,
+            concat!(
+                r#"{"type":"user","isSidechain":false,"message":{"role":"user","content":"Hello agent"}}"#, "\n",
+                r#"{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"Hi there!"}]}}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("thurmd.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sleep".into(), "30".into()]),
+                    cwd: Some(dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        // Desktop owns the pane size first.
+        let (desktop, _drx) = daemon.add_client();
+        let _ = daemon
+            .dispatch(
+                &desktop,
+                Request::Hello {
+                    client: "desktop".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_ACTIVE_SIZE.into(),
+                        thurm_proto::CAP_PANE_OWNER.into(),
+                    ],
+                },
+            )
+            .unwrap();
+        let _ = daemon
+            .dispatch(
+                &desktop,
+                Request::OwnPanes {
+                    panes: vec![pane],
+                    mode: thurm_proto::OwnMode::Take,
+                },
+            )
+            .unwrap();
+        let _ = daemon
+            .dispatch(
+                &desktop,
+                Request::Resize {
+                    pane,
+                    size: PaneSize {
+                        cols: 140,
+                        rows: 40,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            )
+            .unwrap();
+
+        // Hook attaches transcript path & Done status.
+        let _ = daemon
+            .dispatch(
+                &desktop,
+                Request::AgentHook {
+                    pane,
+                    agent: "claude".into(),
+                    event: "session-start".into(),
+                    session_id: Some("sess-42".into()),
+                    message: None,
+                    transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                    pgrp: None,
+                },
+            )
+            .unwrap();
+        let _ = daemon
+            .dispatch(
+                &desktop,
+                Request::AgentHook {
+                    pane,
+                    agent: "claude".into(),
+                    event: "stop".into(),
+                    session_id: Some("sess-42".into()),
+                    message: None,
+                    transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                    pgrp: None,
+                },
+            )
+            .unwrap();
+
+        // Mobile connects with CAP_AGENT_STREAM and subscribes to the agent stream.
+        let (mobile, mrx) = daemon.add_client();
+        let Response::Hello { capabilities, .. } = daemon
+            .dispatch(
+                &mobile,
+                Request::Hello {
+                    client: "ios".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: vec![
+                        thurm_proto::CAP_MOBILE.into(),
+                        thurm_proto::CAP_PANE_OWNER.into(),
+                        thurm_proto::CAP_AGENT_STREAM.into(),
+                    ],
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected Hello");
+        };
+        assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_AGENT_STREAM));
+        assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_GIT_DIFF));
+
+        let Response::AgentStream(snap) = daemon
+            .dispatch(
+                &mobile,
+                Request::SubscribeAgent {
+                    pane,
+                    limit: Some(1),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected AgentStream");
+        };
+        assert!(snap.supported);
+        assert_eq!(snap.agent_kind.as_deref(), Some("claude"));
+        assert_eq!(snap.session_id.as_deref(), Some("sess-42"));
+        assert_eq!(snap.items.len(), 1);
+        assert_eq!(snap.items[0].seq, 2);
+        assert!(snap.has_more);
+
+        // Desktop still owns the pane size (SubscribeAgent did NOT steal OwnPanes!).
+        {
+            let p = daemon.pane(pane).unwrap();
+            let st = p.state.lock();
+            assert_eq!(st.size_owner, Some(desktop.id));
+            assert_eq!(st.size_claimed_by, Some(desktop.id));
+        }
+
+        // Load older history upward.
+        let Response::AgentStream(older) = daemon
+            .dispatch(
+                &mobile,
+                Request::AgentStreamPage {
+                    pane,
+                    before_seq: Some(2),
+                    limit: Some(10),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected AgentStream page");
+        };
+        assert_eq!(older.items.len(), 1);
+        assert_eq!(older.items[0].seq, 1);
+        assert!(!older.has_more);
+
+        // Drain any prior events (e.g. PaneInfo from Done->Idle acknowledge).
+        while mrx.try_recv().is_ok() {}
+
+        // Append a new assistant entry and fire a hook: mobile receives an incremental delta.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"Next reply"}}]}}}}"#
+            )
+            .unwrap();
+        }
+        let _ = daemon
+            .dispatch(
+                &desktop,
+                Request::AgentHook {
+                    pane,
+                    agent: "claude".into(),
+                    event: "stop".into(),
+                    session_id: Some("sess-42".into()),
+                    message: None,
+                    transcript_path: None,
+                    pgrp: None,
+                },
+            )
+            .unwrap();
+        let mut got_delta = None;
+        while let Ok(msg) = mrx.try_recv() {
+            if let ServerMessage::Event(Event::AgentStream(delta)) = msg {
+                got_delta = Some(delta);
+            }
+        }
+        let delta = got_delta.expect("expected live AgentStream delta");
+        assert!(!delta.reset);
+        assert_eq!(delta.items.len(), 1);
+        assert_eq!(delta.items[0].seq, 3);
+
+        // Unsubscribe removes the subscriber while keeping the cached stream warm until TTL.
+        assert!(matches!(
+            daemon.dispatch(&mobile, Request::UnsubscribeAgent { pane }),
+            Ok(Response::Ok)
+        ));
+        {
+            let p = daemon.pane(pane).unwrap();
+            assert!(p.state.lock().agent_subscribers.is_empty());
+            assert!(p.agent_stream.lock().is_some());
+            // Expire the cache and verify the sweep reclaims it cleanly.
+            if let Some(cached) = p.agent_stream.lock().as_mut() {
+                cached.last_used = Instant::now() - AGENT_STREAM_CACHE_TTL - Duration::from_secs(1);
+            }
+            sweep_expired_agent_stream(&p);
+            assert!(p.agent_stream.lock().is_none());
+        }
+
+        // Unsubscribed AgentStreamPage warms the cache rather than discarding it each page.
+        let Response::AgentStream(page_unsub) = daemon
+            .dispatch(
+                &mobile,
+                Request::AgentStreamPage {
+                    pane,
+                    before_seq: Some(3),
+                    limit: Some(1),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected unsubscribed AgentStream page");
+        };
+        assert_eq!(page_unsub.items.len(), 1);
+        assert_eq!(page_unsub.items[0].seq, 2);
+        {
+            let p = daemon.pane(pane).unwrap();
+            assert!(p.agent_stream.lock().is_some());
+        }
+
+        daemon.close_pane(pane);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

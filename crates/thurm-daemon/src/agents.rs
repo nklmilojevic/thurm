@@ -100,6 +100,15 @@ pub enum AiWant {
     Status { hash: u64 },
 }
 
+/// In-memory metadata for locating an agent's JSONL transcript off the pane lock.
+#[derive(Clone, Debug)]
+pub struct TranscriptHint {
+    pub agent_kind: String,
+    pub session_id: Option<String>,
+    pub hook_path: Option<String>,
+    pub conversation_path: Option<std::path::PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 struct HookState {
     kind: String,
@@ -121,6 +130,9 @@ struct HookState {
     permission: Option<u64>,
     /// Exact, un-summarized permission request text from the hook, when it carried real detail.
     permission_request: Option<String>,
+    /// On-disk JSONL conversation transcript path (kept separately from `TitleReader`, since
+    /// Antigravity reads titles from `.pbtxt` annotations while its conversation lives in `.jsonl`).
+    conversation_path: Option<std::path::PathBuf>,
 }
 
 impl AgentTracker {
@@ -372,6 +384,7 @@ impl AgentTracker {
                 pgrp: None,
                 permission: None,
                 permission_request: None,
+                conversation_path: None,
             }),
         };
         h.answered = false;
@@ -384,12 +397,16 @@ impl AgentTracker {
             h.pgrp = pgrp;
         }
         if session_id.is_some() {
+            if h.session_id != session_id {
+                h.conversation_path = None;
+            }
             h.session_id = session_id;
         }
         match event {
             "session-start" => {
                 h.status = AgentStatus::Idle;
                 h.message = None;
+                h.conversation_path = None;
                 // A new session (`/clear`): its own title.
                 self.ai = AiNotes::default();
             }
@@ -453,6 +470,17 @@ impl AgentTracker {
     /// showing it).
     pub fn read_transcript(&mut self, path: Option<&str>) {
         let Some(h) = &mut self.hook else { return };
+        // Keep this free of filesystem walks (which run outside the pane lock via
+        // `transcript_hint` + `resolve_transcript_path`): only capture an explicit
+        // non-`.pbtxt` path string here.
+        if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
+            let pb = std::path::PathBuf::from(p);
+            if pb.extension().and_then(|e| e.to_str()) != Some("pbtxt") {
+                h.conversation_path = Some(pb);
+            }
+        } else if h.kind != "agy" && h.kind != "codex" {
+            h.conversation_path = None;
+        }
         let resolved = if h.kind == "agy" {
             // A pathless follow-up hook (`PreInvocation`/`Stop`) must not replace a reader
             // resolved from a non-default app-data directory with the default HOME fallback.
@@ -483,6 +511,46 @@ impl AgentTracker {
             t.poll();
             // The hook event is newer than anything the transcript said so far.
             t.take_interrupted();
+        }
+    }
+
+    /// Pure in-memory snapshot of the active hooked agent's transcript metadata so callers
+    /// can resolve paths and parse JSONL files without holding the pane lock.
+    pub fn transcript_hint(&self) -> Option<TranscriptHint> {
+        let h = self.hook.as_ref()?;
+        let active = self
+            .current
+            .as_ref()
+            .is_some_and(|s| s.kind == h.kind)
+            || h.pgrp.is_none()
+            || h.pgrp == self.fg_pgrp;
+        if !active {
+            return None;
+        }
+        Some(TranscriptHint {
+            agent_kind: h.kind.clone(),
+            session_id: h.session_id.clone(),
+            hook_path: h
+                .transcript
+                .as_ref()
+                .map(|t| t.path().to_string_lossy().into_owned()),
+            conversation_path: h.conversation_path.clone(),
+        })
+    }
+
+    /// Cache a transcript path resolved outside the pane lock when the same hook session is
+    /// still active.
+    pub fn cache_conversation_path(
+        &mut self,
+        kind: &str,
+        session_id: Option<&str>,
+        path: std::path::PathBuf,
+    ) {
+        if let Some(h) = &mut self.hook
+            && h.kind == kind
+            && h.session_id.as_deref() == session_id
+        {
+            h.conversation_path = Some(path);
         }
     }
 
@@ -2372,5 +2440,66 @@ mod tests {
         assert!(t.answer_permission(p3.prompt, true).is_some());
         t.refresh();
         assert!(t.pending_prompt(7).is_none());
+    }
+
+    #[test]
+    fn codex_and_agy_session_change_clears_cached_conversation_path() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(1));
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "session-start",
+            Some("sess-old".into()),
+            None,
+        );
+        t.cache_conversation_path(
+            "codex",
+            Some("sess-old"),
+            std::path::PathBuf::from("/tmp/rollout-old.jsonl"),
+        );
+        assert_eq!(
+            t.transcript_hint()
+                .and_then(|h| h.conversation_path)
+                .as_deref(),
+            Some(std::path::Path::new("/tmp/rollout-old.jsonl"))
+        );
+
+        // Switching to a new session with a pathless hook must invalidate the old cached path.
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "prompt-submit",
+            Some("sess-new".into()),
+            None,
+        );
+        t.read_transcript(None);
+        let hint = t.transcript_hint().expect("active hint");
+        assert_eq!(hint.session_id.as_deref(), Some("sess-new"));
+        assert!(hint.conversation_path.is_none());
+
+        // Same-session follow-up keeps cached path intact.
+        t.cache_conversation_path(
+            "codex",
+            Some("sess-new"),
+            std::path::PathBuf::from("/tmp/rollout-new.jsonl"),
+        );
+        t.apply_hook(
+            Some(1),
+            "codex",
+            "Codex",
+            "stop",
+            Some("sess-new".into()),
+            None,
+        );
+        t.read_transcript(None);
+        assert_eq!(
+            t.transcript_hint()
+                .and_then(|h| h.conversation_path)
+                .as_deref(),
+            Some(std::path::Path::new("/tmp/rollout-new.jsonl"))
+        );
     }
 }
