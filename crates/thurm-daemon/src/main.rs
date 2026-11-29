@@ -40,6 +40,8 @@ use thurm_config::Config;
 
 struct Args {
     daemonize: bool,
+    /// Started in its own session by whoever spawned it (`--detached`): daemonize without forking.
+    detached: bool,
     foreground: bool,
     socket: Option<PathBuf>,
     no_restore: bool,
@@ -52,6 +54,7 @@ struct Args {
 fn parse_args() -> Args {
     let mut args = Args {
         daemonize: false,
+        detached: false,
         foreground: false,
         socket: None,
         no_restore: false,
@@ -62,6 +65,10 @@ fn parse_args() -> Args {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--daemonize" | "-d" => args.daemonize = true,
+            "--detached" => {
+                args.daemonize = true;
+                args.detached = true;
+            }
             "--foreground" | "-f" => {
                 args.daemonize = false;
                 args.foreground = true;
@@ -202,7 +209,7 @@ fn main() {
                 }
             };
             if args.daemonize {
-                daemonize(&log_path);
+                daemonize(&log_path, args.detached);
             }
             let log_to_file = args.daemonize || (adopt.is_some() && !args.foreground);
             init_logging(&log_path, log_to_file);
@@ -378,21 +385,25 @@ fn lock_instance(socket: &Path) -> std::io::Result<std::os::fd::RawFd> {
 }
 
 /// Classic double fork so the daemon outlives whoever launched it.
-fn daemonize(log_path: &Path) {
+/// `detached`: the spawner already put us in a session of our own (macOS clients do, so that
+/// this process, not a launcher that exits, is the one macOS holds responsible for the shells).
+fn daemonize(log_path: &Path, detached: bool) {
     unsafe {
-        match libc::fork() {
-            -1 => {
-                eprintln!("thurmd: fork failed");
-                std::process::exit(1);
+        if !detached {
+            match libc::fork() {
+                -1 => {
+                    eprintln!("thurmd: fork failed");
+                    std::process::exit(1);
+                }
+                0 => {}
+                _ => std::process::exit(0),
             }
-            0 => {}
-            _ => std::process::exit(0),
-        }
-        libc::setsid();
-        match libc::fork() {
-            -1 => std::process::exit(1),
-            0 => {}
-            _ => libc::_exit(0),
+            libc::setsid();
+            match libc::fork() {
+                -1 => std::process::exit(1),
+                0 => {}
+                _ => libc::_exit(0),
+            }
         }
         let _ = libc::chdir(c"/".as_ptr());
         // Only 0-2 stay open: every shell would inherit the originals.
