@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.31.1 - 2026-11-29
+
+This release fixes programs in Thurm panes losing access to devices on the local network.
+
+### Fixes
+
+- Programs in panes can reach the local network again after you update Thurm. If a daemon was already running, quit Thurm, run `thurm daemon stop`, and open Thurm.
+
 ## v0.31.0 - 2026-11-28
 
 This release adds a structured view for agent sessions. You can read agent chats and git diffs without resizing the terminal.
