@@ -445,16 +445,9 @@ fn connect_socket(opts: &ConnectOptions<'_>) -> Result<UnixStream, ClientError> 
         Err(_) => {}
     }
     let daemon = opts.spawn_daemon.expect("checked above");
-    let mut cmd = std::process::Command::new(daemon);
-    cmd.arg("--daemonize").arg("--socket").arg(&opts.socket);
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ClientError::Connect(format!("spawning {}: {e}", daemon.display())))?;
     // The launcher process exits right after forking the real daemon.
-    let _ = child.wait();
+    spawn_launcher(daemon, &opts.socket)
+        .map_err(|e| ClientError::Connect(format!("spawning {}: {e}", daemon.display())))?;
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match connect_daemon(&opts.socket) {
@@ -462,6 +455,119 @@ fn connect_socket(opts: &ConnectOptions<'_>) -> Result<UnixStream, ClientError> 
             Err(e) if Instant::now() > deadline => return Err(ClientError::Connect(e.to_string())),
             Err(_) => std::thread::sleep(Duration::from_millis(25)),
         }
+    }
+}
+
+/// Runs `daemon --daemonize --socket SOCKET` and waits for the launcher to exit.
+#[cfg(not(target_os = "macos"))]
+fn spawn_launcher(daemon: &Path, socket: &Path) -> std::io::Result<()> {
+    let mut cmd = std::process::Command::new(daemon);
+    cmd.arg("--daemonize").arg("--socket").arg(socket);
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd.spawn()?.wait().map(|_| ())
+}
+
+/// Like the portable version, but the daemon is its own "responsible process". macOS attributes
+/// Local Network (and other privacy) access of a process to the app that spawned it; a daemon
+/// that outlives that app (every `--install`, update or quit) would then be attributed to a
+/// process that no longer exists, and every shell under it gets "No route to host" on the LAN
+/// with no prompt. Disclaimed, the daemon is judged by its own bundle (`Thurm Daemon.app`),
+/// the same as when launchd starts it at login. It is spawned directly (`--detached`, a new
+/// session) rather than through a launcher that forks and exits: the forked daemon would be
+/// attributed to that launcher's pid.
+#[cfg(target_os = "macos")]
+fn spawn_launcher(daemon: &Path, socket: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let args = [
+        b"--detached".as_slice(),
+        b"--socket",
+        socket.as_os_str().as_bytes(),
+    ];
+    let pid = spawn_disclaimed(daemon, &args)?;
+    // The daemon outlives us or not; either way its exit is collected.
+    std::thread::spawn(move || {
+        let mut status = 0;
+        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
+    });
+    Ok(())
+}
+
+/// `posix_spawn` of `prog` with `args` and this process's environment, responsibility
+/// disclaimed, in a session of its own and with `/dev/null` for stdio.
+#[cfg(target_os = "macos")]
+fn spawn_disclaimed(prog: &Path, args: &[&[u8]]) -> std::io::Result<libc::pid_t> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    unsafe extern "C" {
+        // libSystem, not in the libc crate.
+        fn responsibility_spawnattrs_setdisclaim(
+            attr: *mut libc::posix_spawnattr_t,
+            disclaim: libc::c_int,
+        ) -> libc::c_int;
+        static environ: *const *mut libc::c_char;
+    }
+
+    let cstr = |b: &[u8]| CString::new(b).map_err(|_| std::io::Error::other("argument has a NUL"));
+    let prog = cstr(prog.as_os_str().as_bytes())?;
+    let mut owned = vec![prog.clone()];
+    for a in args {
+        owned.push(cstr(a)?);
+    }
+    let mut argv: Vec<*mut libc::c_char> = owned.iter().map(|a| a.as_ptr().cast_mut()).collect();
+    argv.push(std::ptr::null_mut());
+    let check = |rc: libc::c_int| match rc {
+        0 => Ok(()),
+        e => Err(std::io::Error::from_raw_os_error(e)),
+    };
+
+    // SAFETY: the attr and file actions are initialized before use and destroyed on every
+    // path; argv and the environment outlive posix_spawn.
+    unsafe {
+        let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
+        check(libc::posix_spawnattr_init(&mut attr))?;
+        let mut actions: libc::posix_spawn_file_actions_t = std::mem::zeroed();
+        if let Err(e) = check(libc::posix_spawn_file_actions_init(&mut actions)) {
+            libc::posix_spawnattr_destroy(&mut attr);
+            return Err(e);
+        }
+        let spawned = (|| {
+            // Best effort: without it the daemon still starts, as it did before.
+            let _ = responsibility_spawnattrs_setdisclaim(&mut attr, 1);
+            // POSIX_SPAWN_SETSID, not in the libc crate.
+            check(libc::posix_spawnattr_setflags(&mut attr, 0x0400))?;
+            let devnull = c"/dev/null";
+            for (fd, mode) in [
+                (0, libc::O_RDONLY),
+                (1, libc::O_WRONLY),
+                (2, libc::O_WRONLY),
+            ] {
+                check(libc::posix_spawn_file_actions_addopen(
+                    &mut actions,
+                    fd,
+                    devnull.as_ptr(),
+                    mode,
+                    0,
+                ))?;
+            }
+            let mut pid: libc::pid_t = 0;
+            check(libc::posix_spawn(
+                &mut pid,
+                prog.as_ptr(),
+                &actions,
+                &attr,
+                argv.as_ptr(),
+                environ,
+            ))?;
+            Ok(pid)
+        })();
+        libc::posix_spawn_file_actions_destroy(&mut actions);
+        libc::posix_spawnattr_destroy(&mut attr);
+        spawned
     }
 }
 
