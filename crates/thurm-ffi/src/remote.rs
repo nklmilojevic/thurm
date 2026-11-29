@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thurm_config::Config;
@@ -23,10 +24,14 @@ use crate::{Ctx, into_c, opt_str};
 pub type thurm_remote_status_cb =
     Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
 
+struct ManagedSupervisor {
+    supervisor: Supervisor,
+    stopped: Arc<AtomicBool>,
+}
+
 struct Manager {
-    supervisors: HashMap<String, Supervisor>,
-    cb: thurm_remote_status_cb,
-    ctx: Ctx,
+    supervisors: HashMap<String, ManagedSupervisor>,
+    cb_gen: u64,
     /// Where each `[[remote]]` pointed at the last sync.
     destinations: HashMap<String, Destination>,
 }
@@ -50,9 +55,18 @@ fn moved(before: &HashMap<String, Destination>, cfg: &Config) -> Vec<String> {
 
 static MANAGER: Mutex<Option<Manager>> = Mutex::new(None);
 
-/// Where forward changes are reported: the status callback, kept apart from `MANAGER` because
-/// closing forwards happens under its lock (`sync`).
-static FORWARD_CB: Mutex<Option<(thurm_remote_status_cb, Ctx)>> = Mutex::new(None);
+#[derive(Clone, Copy)]
+struct StatusCallback {
+    generation: u64,
+    cb: thurm_remote_status_cb,
+    ctx: Ctx,
+}
+
+/// Where forward and supervisor changes are reported: guarded by an `RwLock` so
+/// `thurm_remotes_stop` / `thurm_remotes_start` drain all in-flight `emit` calls before
+/// clearing or replacing `ctx`.
+static FORWARD_CB: RwLock<Option<StatusCallback>> = RwLock::new(None);
+static CALLBACK_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// This app's forwards ([`forward`]).
 fn forwards() -> &'static Forwards {
@@ -60,8 +74,9 @@ fn forwards() -> &'static Forwards {
     FORWARDS.get_or_init(|| {
         let f = Forwards::default();
         report_changes(&f, |report| {
-            if let Some((cb, ctx)) = *FORWARD_CB.lock() {
-                emit(cb, ctx, report);
+            let guard = FORWARD_CB.read();
+            if let Some(target) = *guard {
+                emit(target.cb, target.ctx, report);
             }
         });
         f
@@ -140,7 +155,7 @@ pub fn is_tailnet_socket(socket: &std::path::Path) -> bool {
     let guard = MANAGER.lock();
     guard.as_ref().is_some_and(|m| {
         m.supervisors.values().any(|s| {
-            let status = s.status();
+            let status = s.supervisor.status();
             status.transport == Transport::Tailnet && std::path::Path::new(&status.socket) == socket
         })
     })
@@ -188,19 +203,19 @@ fn reconcile_forwards(
 }
 
 /// Starts or stops supervisors so they match the config's enabled remotes; updates changed
-/// ones.
-fn sync(m: &mut Manager) {
-    sync_with(m, Config::load().map_err(|e| e.to_string()));
+/// ones. Returns removed supervisors so callers can stop them outside `MANAGER.lock()`.
+fn sync(m: &mut Manager) -> Vec<ManagedSupervisor> {
+    sync_with(m, Config::load().map_err(|e| e.to_string()))
 }
 
 /// [`sync`] with the config `loaded`. One that could not be read (being rewritten) changes
 /// nothing: taken for no hosts, it would stop every tunnel, and every forward with it.
-fn sync_with(m: &mut Manager, loaded: Result<Config, String>) {
+fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> Vec<ManagedSupervisor> {
     let cfg = match loaded {
         Ok(cfg) => cfg,
         Err(e) => {
             log::warn!("remotes kept as they are: the config could not be read: {e}");
-            return;
+            return Vec::new();
         }
     };
     reconcile_forwards(forwards(), &mut m.destinations, Ok(&cfg));
@@ -215,23 +230,25 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) {
         .filter(|name| !wanted.contains_key(*name))
         .cloned()
         .collect();
-    stop_later(
-        gone.iter()
-            .filter_map(|n| m.supervisors.remove(n))
-            .collect(),
-    );
+    let mut removed: Vec<ManagedSupervisor> = gone
+        .iter()
+        .filter_map(|n| m.supervisors.remove(n))
+        .collect();
+    for s in &removed {
+        s.stopped.store(true, Ordering::Release);
+    }
     for (name, r) in wanted {
         match m.supervisors.get(&name) {
-            Some(s) => match s.update(r) {
+            Some(s) => match s.supervisor.update(r) {
                 // Forwards to a moved host open again once a connection with these settings
                 // (the new destination's) is up.
-                Ok(()) => forwards().await_settings(&name, s.settings()),
+                Ok(()) => forwards().await_settings(&name, s.supervisor.settings()),
                 // Not taken (an ssh target it can't use): the tunnel keeps where it goes, and
                 // the host's panes are still there, so its forwards may open once it is
                 // connected with the settings it has.
                 Err(e) => {
                     log::warn!("remote {name}: {e}");
-                    forwards().await_settings(&name, s.settings());
+                    forwards().await_settings(&name, s.supervisor.settings());
                 }
             },
             None => {
@@ -242,79 +259,127 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) {
                         continue;
                     }
                 };
-                let (cb, ctx) = (m.cb, m.ctx);
+                let my_gen = m.cb_gen;
+                let stopped = Arc::new(AtomicBool::new(false));
+                let cb_stopped = stopped.clone();
                 let tunnel = forwards().host_started(&name);
                 let sup = Supervisor::start(r, ssh, true, move |status| {
                     if status.phase == thurm_remote::tunnel::Phase::Connected {
                         forwards().host_connected(&status.name, tunnel, status.settings);
                     }
+                    if cb_stopped.load(Ordering::Acquire) {
+                        return;
+                    }
                     if let Ok(j) = serde_json::to_string(status) {
-                        emit(cb, ctx, &j);
+                        let guard = FORWARD_CB.read();
+                        if !cb_stopped.load(Ordering::Acquire)
+                            && let Some(target) = *guard
+                            && target.generation == my_gen
+                        {
+                            emit(target.cb, target.ctx, &j);
+                        }
                     }
                 });
-                m.supervisors.insert(name, sup);
+                m.supervisors.insert(
+                    name,
+                    ManagedSupervisor {
+                        supervisor: sup,
+                        stopped,
+                    },
+                );
             }
         }
     }
+    removed.shrink_to_fit();
+    removed
 }
 
 /// Stops `supervisors` on another thread: stopping joins the tunnel thread, which must not
-/// hold up the caller (the app's main thread, holding the manager's lock).
-fn stop_later(supervisors: Vec<Supervisor>) {
+/// hold up the caller. Must be called outside `MANAGER.lock()`.
+fn stop_later(supervisors: Vec<ManagedSupervisor>) {
     if supervisors.is_empty() {
         return;
     }
-    // The closure owns them only through this slot: if the thread can't start, they are
-    // left running (until the app exits) rather than stopped here.
-    let slot = std::sync::Arc::new(Mutex::new(Some(supervisors)));
-    let theirs = slot.clone();
+    for s in &supervisors {
+        s.stopped.store(true, Ordering::Release);
+    }
     let spawned = std::thread::Builder::new()
         .name("remote-stop".into())
-        .spawn(move || drop(theirs.lock().take()));
+        .spawn(move || drop(supervisors));
     if let Err(e) = spawned {
         log::warn!("cannot stop remote tunnels in the background: {e}");
-        std::mem::forget(slot.lock().take());
+        // `MANAGER.lock()` is not held here, so the moved `supervisors` drop cleanly with the
+        // rejected closure without deadlocking or leaking.
     }
+}
+
+fn sync_manager() {
+    let removed = {
+        let mut g = MANAGER.lock();
+        g.as_mut().map(sync).unwrap_or_default()
+    };
+    stop_later(removed);
+}
+
+fn start_with_config(
+    on_status: thurm_remote_status_cb,
+    ctx: *mut c_void,
+    loaded: Result<Config, String>,
+) {
+    let my_gen = CALLBACK_GEN.fetch_add(1, Ordering::Relaxed);
+    *FORWARD_CB.write() = Some(StatusCallback {
+        generation: my_gen,
+        cb: on_status,
+        ctx: Ctx(ctx),
+    });
+    let removed = {
+        let mut g = MANAGER.lock();
+        if let Some(m) = g.as_mut() {
+            m.cb_gen = my_gen;
+            let mut old: Vec<ManagedSupervisor> = m.supervisors.drain().map(|(_, s)| s).collect();
+            for s in &old {
+                s.stopped.store(true, Ordering::Release);
+            }
+            old.extend(sync_with(m, loaded));
+            old
+        } else {
+            let mut m = Manager {
+                supervisors: HashMap::new(),
+                cb_gen: my_gen,
+                destinations: HashMap::new(),
+            };
+            let removed = sync_with(&mut m, loaded);
+            *g = Some(m);
+            removed
+        }
+    };
+    stop_later(removed);
 }
 
 /// Starts supervising every enabled `[[remote]]`. `on_status` gets each host's status JSON
 /// on every change (on a background thread). Calling it again replaces the callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_remotes_start(on_status: thurm_remote_status_cb, ctx: *mut c_void) {
-    *FORWARD_CB.lock() = Some((on_status, Ctx(ctx)));
-    let mut g = MANAGER.lock();
-    if let Some(m) = g.as_mut() {
-        m.cb = on_status;
-        m.ctx = Ctx(ctx);
-        // Supervisors keep their old callback; restart them with the new one.
-        stop_later(m.supervisors.drain().map(|(_, s)| s).collect());
-        sync(m);
-        return;
-    }
-    let mut m = Manager {
-        supervisors: HashMap::new(),
-        cb: on_status,
-        ctx: Ctx(ctx),
-        destinations: HashMap::new(),
-    };
-    sync(&mut m);
-    *g = Some(m);
+    start_with_config(on_status, ctx, Config::load().map_err(|e| e.to_string()));
 }
 
 /// Re-reads the `[[remote]]` entries (after a config change).
 #[unsafe(no_mangle)]
 pub extern "C" fn thurm_remotes_sync() {
-    if let Some(m) = MANAGER.lock().as_mut() {
-        sync(m);
-    }
+    sync_manager();
 }
 
 /// Stops every tunnel (app quitting). Remote daemons and their panes keep running.
 #[unsafe(no_mangle)]
 pub extern "C" fn thurm_remotes_stop() {
     let taken = MANAGER.lock().take();
+    if let Some(m) = &taken {
+        for s in m.supervisors.values() {
+            s.stopped.store(true, Ordering::Release);
+        }
+    }
+    *FORWARD_CB.write() = None;
     drop(taken);
-    *FORWARD_CB.lock() = None;
 }
 
 /// Retry `name` (NULL: every host) now. With `restart`, check a connected tunnel and replace
@@ -325,7 +390,7 @@ pub unsafe extern "C" fn thurm_remote_kick(name: *const c_char, restart: bool) {
     if let Some(m) = MANAGER.lock().as_ref() {
         for (n, s) in &m.supervisors {
             if name.is_none_or(|x| x == n) {
-                s.kick(restart);
+                s.supervisor.kick(restart);
             }
         }
     }
@@ -591,7 +656,12 @@ fn call(c: Call) -> Result<Value, String> {
             let g = MANAGER.lock();
             let list: Vec<_> = g
                 .as_ref()
-                .map(|m| m.supervisors.values().map(|s| s.status()).collect())
+                .map(|m| {
+                    m.supervisors
+                        .values()
+                        .map(|s| s.supervisor.status())
+                        .collect()
+                })
                 .unwrap_or_default();
             json!(list)
         }
@@ -660,9 +730,7 @@ fn call(c: Call) -> Result<Value, String> {
             thurm_config::edit_remotes(|t| thurm_config::with_remote_removed(t, &name))?;
             // A host saved later under this name wasn't just added.
             thurm_config::take_remote_added(&name);
-            if let Some(m) = MANAGER.lock().as_mut() {
-                sync(m);
-            }
+            sync_manager();
             json!("Ok")
         }
         Call::Set { name, key, value } => {
@@ -674,9 +742,7 @@ fn call(c: Call) -> Result<Value, String> {
             thurm_config::edit_remotes(|t| {
                 thurm_config::with_remote_setting(t, &name, &key, &literal)
             })?;
-            if let Some(m) = MANAGER.lock().as_mut() {
-                sync(m);
-            }
+            sync_manager();
             json!("Ok")
         }
         Call::Doctor { name, bins } => {
@@ -968,9 +1034,7 @@ fn save_added(entry: &thurm_config::RemoteConfig) -> Result<(), String> {
             entry.name
         );
     }
-    if let Some(m) = MANAGER.lock().as_mut() {
-        sync(m);
-    }
+    sync_manager();
     Ok(())
 }
 
@@ -1139,16 +1203,21 @@ mod tests {
             |_| {},
         );
         let mut m = Manager {
-            supervisors: HashMap::from([("devbox".to_owned(), sup)]),
-            cb: None,
-            ctx: Ctx(std::ptr::null_mut()),
+            supervisors: HashMap::from([(
+                "devbox".to_owned(),
+                ManagedSupervisor {
+                    supervisor: sup,
+                    stopped: Arc::new(AtomicBool::new(false)),
+                },
+            )]),
+            cb_gen: 0,
             destinations: HashMap::new(),
         };
         // Being rewritten: nothing stops.
-        sync_with(&mut m, Err("expected `=`".into()));
+        let _ = sync_with(&mut m, Err("expected `=`".into()));
         assert!(m.supervisors.contains_key("devbox"));
         // Read, without the host: its tunnel stops.
-        sync_with(&mut m, Ok(Config::parse("").unwrap()));
+        let _ = sync_with(&mut m, Ok(Config::parse("").unwrap()));
         assert!(m.supervisors.is_empty());
     }
 
@@ -1180,17 +1249,23 @@ mod tests {
             false,
             |_| {},
         );
-        forwards().host_connected(name, tunnel, sup.settings());
+        let settings = sup.settings();
+        forwards().host_connected(name, tunnel, settings);
         let mut m = Manager {
-            supervisors: HashMap::from([(name.to_owned(), sup)]),
-            cb: None,
-            ctx: Ctx(std::ptr::null_mut()),
+            supervisors: HashMap::from([(
+                name.to_owned(),
+                ManagedSupervisor {
+                    supervisor: sup,
+                    stopped: Arc::new(AtomicBool::new(false)),
+                },
+            )]),
+            cb_gen: 0,
             destinations: HashMap::new(),
         };
-        sync_with(&mut m, Ok(cfg("me@one")));
+        let _ = sync_with(&mut m, Ok(cfg("me@one")));
         assert_eq!(forwards().opens(name), Ok(()));
         // Pointed at an ssh target the tunnel refuses: it keeps going where it went.
-        sync_with(&mut m, Ok(cfg("-oProxyCommand=x")));
+        let _ = sync_with(&mut m, Ok(cfg("-oProxyCommand=x")));
         assert_eq!(forwards().opens(name), Ok(()), "forwards shut out for good");
     }
 
@@ -1412,5 +1487,147 @@ mod tests {
             "\"wss://bastion.tail1234.ts.net\""
         );
         assert!(remote_setting_literal("tailnet", &json!("https://bastion")).is_err());
+    }
+
+    static REMOTE_CB_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn remotes_stop_drains_inflight_forward_callback_and_blocks_further_emits() {
+        use std::sync::atomic::AtomicUsize;
+
+        let _serial = REMOTE_CB_TEST_LOCK.lock();
+
+        struct BarrierCtx {
+            entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            calls: AtomicUsize,
+            after_stop: AtomicBool,
+            saw_after_stop: AtomicBool,
+        }
+
+        unsafe extern "C" fn on_status(ctx: *mut c_void, json: *const c_char) {
+            let st = unsafe { &*(ctx as *const BarrierCtx) };
+            let text = unsafe { std::ffi::CStr::from_ptr(json) }.to_string_lossy();
+            if st.after_stop.load(Ordering::Acquire) {
+                st.saw_after_stop.store(true, Ordering::Release);
+            }
+            st.calls.fetch_add(1, Ordering::SeqCst);
+            if text.contains("cb-drain-host") {
+                if let Some(tx) = st.entered.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = st.release.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let ctx_data = Arc::new(BarrierCtx {
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            release: std::sync::Mutex::new(Some(release_rx)),
+            calls: AtomicUsize::new(0),
+            after_stop: AtomicBool::new(false),
+            saw_after_stop: AtomicBool::new(false),
+        });
+        let raw = Arc::into_raw(ctx_data.clone()) as *mut c_void;
+
+        start_with_config(Some(on_status), raw, Ok(Config::parse("").unwrap()));
+
+        let open_thread = std::thread::spawn(|| forwards().open("cb-drain-host", 9123, Some(0)));
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("in-flight callback never started");
+
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            thurm_remotes_stop();
+            let _ = stop_tx.send(());
+        });
+        assert!(
+            stop_rx
+                .recv_timeout(std::time::Duration::from_millis(80))
+                .is_err(),
+            "thurm_remotes_stop returned while callback was still in flight"
+        );
+
+        release_tx.send(()).unwrap();
+        stop_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("thurm_remotes_stop did not finish after callback exited");
+        let (fw, _) = open_thread.join().unwrap().unwrap();
+
+        ctx_data.after_stop.store(true, Ordering::Release);
+        let count_at_stop = ctx_data.calls.load(Ordering::SeqCst);
+        let _ = forwards().close(fw.id);
+        assert!(
+            !ctx_data.saw_after_stop.load(Ordering::Acquire),
+            "callback ran after thurm_remotes_stop returned"
+        );
+        assert_eq!(ctx_data.calls.load(Ordering::SeqCst), count_at_stop);
+
+        unsafe { drop(Arc::from_raw(raw as *const BarrierCtx)) };
+    }
+
+    #[test]
+    fn remotes_start_replaces_callback_and_suppresses_old_generation() {
+        let _serial = REMOTE_CB_TEST_LOCK.lock();
+
+        struct LogCtx(Mutex<Vec<String>>);
+        unsafe extern "C" fn push_json(ctx: *mut c_void, json: *const c_char) {
+            let log = unsafe { &*(ctx as *const LogCtx) };
+            let text = unsafe { std::ffi::CStr::from_ptr(json) }
+                .to_string_lossy()
+                .into_owned();
+            log.0.lock().push(text);
+        }
+
+        let log1 = Arc::new(LogCtx(Mutex::new(Vec::new())));
+        let log2 = Arc::new(LogCtx(Mutex::new(Vec::new())));
+        let raw1 = Arc::into_raw(log1.clone()) as *mut c_void;
+        let raw2 = Arc::into_raw(log2.clone()) as *mut c_void;
+
+        let disabled_cfg = Config::parse(
+            "[[remote]]\nname = \"gen-test\"\nhost = \"me@nowhere\"\nenabled = false\n",
+        )
+        .unwrap();
+        start_with_config(Some(push_json), raw1, Ok(disabled_cfg.clone()));
+        let gen1 = MANAGER.lock().as_ref().unwrap().cb_gen;
+
+        // Replace callback via start_with_config (bumping CALLBACK_GEN and draining old reads).
+        start_with_config(Some(push_json), raw2, Ok(disabled_cfg));
+        let gen2 = MANAGER.lock().as_ref().unwrap().cb_gen;
+        assert!(gen2 > gen1);
+
+        // Simulate a late callback from generation 1 after replacement: it must be suppressed.
+        let count1_before = log1.0.lock().len();
+        let count2_before = log2.0.lock().len();
+        {
+            let guard = FORWARD_CB.read();
+            if let Some(target) = *guard
+                && target.generation == gen1
+            {
+                emit(target.cb, target.ctx, r#"{"name":"stale-gen1"}"#);
+            }
+            if let Some(target) = *guard
+                && target.generation == gen2
+            {
+                emit(target.cb, target.ctx, r#"{"name":"live-gen2"}"#);
+            }
+        }
+        assert_eq!(log1.0.lock().len(), count1_before);
+        assert_eq!(log2.0.lock().len(), count2_before + 1);
+        assert!(
+            log2.0.lock().iter().any(|s| s.contains("live-gen2")),
+            "{:?}",
+            *log2.0.lock()
+        );
+
+        thurm_remotes_stop();
+        unsafe {
+            drop(Arc::from_raw(raw1 as *const LogCtx));
+            drop(Arc::from_raw(raw2 as *const LogCtx));
+        }
     }
 }

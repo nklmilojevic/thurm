@@ -111,6 +111,7 @@ impl MoshSession {
             crypto: Crypto::new(&key),
             engine,
             assembly: Assembly::default(),
+            replay: ReplayWindow::default(),
             seq: 0,
             instruction_id: 0,
             started: Instant::now(),
@@ -162,6 +163,43 @@ impl Drop for MoshSession {
     }
 }
 
+/// 64-bit sliding anti-replay window over authenticated server packet sequence numbers.
+#[derive(Default)]
+struct ReplayWindow {
+    max_seq: Option<u64>,
+    window: u64,
+}
+
+impl ReplayWindow {
+    fn accept(&mut self, seq: u64) -> bool {
+        let Some(max) = self.max_seq else {
+            self.max_seq = Some(seq);
+            self.window = 1;
+            return true;
+        };
+        if seq > max {
+            let shift = seq - max;
+            self.window = if shift >= 64 {
+                1
+            } else {
+                (self.window << shift) | 1
+            };
+            self.max_seq = Some(seq);
+            return true;
+        }
+        let diff = max - seq;
+        if diff >= 64 {
+            return false;
+        }
+        let bit = 1u64 << diff;
+        if self.window & bit != 0 {
+            return false;
+        }
+        self.window |= bit;
+        true
+    }
+}
+
 struct Driver {
     addr: SocketAddr,
     peer: Arc<Mutex<IpAddr>>,
@@ -169,6 +207,7 @@ struct Driver {
     crypto: Crypto,
     engine: Engine,
     assembly: Assembly,
+    replay: ReplayWindow,
     seq: u64,
     instruction_id: u64,
     started: Instant,
@@ -221,7 +260,7 @@ impl Driver {
                                         self.addr = next;
                                         *self.peer.lock().unwrap_or_else(|e| e.into_inner()) = ip;
                                         self.socket = s;
-                                        self.assembly = Assembly::default();
+                                        self.assembly.reset_partial();
                                         self.last_resocket = Instant::now();
                                     }
                                     Err(e) => {
@@ -262,7 +301,7 @@ impl Driver {
         match socket_for(self.addr) {
             Ok(s) => {
                 self.socket = s;
-                self.assembly = Assembly::default();
+                self.assembly.reset_partial();
             }
             Err(e) => log::debug!("mosh: new socket: {e}"),
         }
@@ -312,7 +351,14 @@ impl Driver {
             let compressed = wire::compress(&inst.encode());
             let id = self.instruction_id;
             self.instruction_id += 1;
-            for frag in fragment::split(id, &compressed) {
+            let frags = match fragment::try_split(id, &compressed) {
+                Ok(frags) => frags,
+                Err(e) => {
+                    log::warn!("mosh: skipping oversized instruction {id}: {e}");
+                    continue;
+                }
+            };
+            for frag in frags {
                 let timestamp_reply = match self.server_timestamp {
                     Some((ts, at))
                         if now.saturating_duration_since(at) < Duration::from_secs(1) =>
@@ -346,6 +392,9 @@ impl Driver {
                 return;
             }
         };
+        if !self.replay.accept(packet.seq) {
+            return;
+        }
         let now = Instant::now();
         if packet.timestamp != NO_TIMESTAMP {
             self.server_timestamp = Some((packet.timestamp, now));
@@ -391,5 +440,198 @@ impl Driver {
             oldest: apply.oldest,
             bytes,
         });
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::wire::Instruction;
+
+    #[test]
+    fn replay_window_handles_duplicates_reorder_boundaries_and_jumps() {
+        let mut w = ReplayWindow::default();
+        // First packet sets max_seq and rejects duplicate.
+        assert!(w.accept(10));
+        assert!(!w.accept(10));
+
+        // Out-of-order within 64 accepted once, duplicate rejected.
+        assert!(w.accept(5));
+        assert!(!w.accept(5));
+
+        // Advance max_seq from 10 to 73 (shift = 63): seq 10 is at diff == 63 (still in window).
+        assert!(w.accept(73));
+        assert!(!w.accept(10)); // already seen at diff == 63
+        assert!(w.accept(11)); // unseen at diff == 62
+        assert!(!w.accept(11)); // duplicate
+        assert!(!w.accept(9)); // diff == 64 -> outside window
+
+        // Large jump >= 64 resets window cleanly.
+        assert!(w.accept(200));
+        assert!(!w.accept(73));
+        assert!(!w.accept(136)); // diff == 64 -> rejected
+        assert!(w.accept(137)); // diff == 63 -> accepted once
+        assert!(!w.accept(137));
+    }
+
+    fn host_inst(old_num: u64, new_num: u64, ack_num: u64, diff: &[u8]) -> Instruction {
+        let mut host_bytes = Vec::new();
+        if !diff.is_empty() {
+            // HostMessage { instruction: [{ hoststring: { hoststring: diff } }] }
+            // inner field 4 (bytes): tag 0x22, len, diff
+            // field 2 (hoststring msg): tag 0x12, len, inner
+            // field 1 (instruction): tag 0x0a, len, msg
+            assert!(diff.len() < 120);
+            let inner_len = 2 + diff.len() as u8;
+            let outer_len = 2 + inner_len;
+            host_bytes.extend_from_slice(&[
+                0x0a,
+                outer_len,
+                0x12,
+                inner_len,
+                0x22,
+                diff.len() as u8,
+            ]);
+            host_bytes.extend_from_slice(diff);
+        }
+        Instruction {
+            protocol_version: wire::PROTOCOL_VERSION,
+            old_num,
+            new_num,
+            ack_num,
+            throwaway_num: 0,
+            diff: host_bytes,
+        }
+    }
+
+    #[test]
+    fn replayed_server_datagram_dropped_across_resocket_without_touching_timestamp_or_events() {
+        let server = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let key = [13u8; 16];
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = MoshSession::start(
+            rt.handle(),
+            server.local_addr().unwrap(),
+            key,
+            (80, 24),
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .unwrap();
+
+        let crypto = Crypto::new(&key);
+        let mut buf = [0u8; 4096];
+        let (n, client_addr) = server.recv_from(&mut buf).unwrap();
+        let hello_pkt = crypto.open(0, &buf[..n]).unwrap();
+        let mut client_asm = Assembly::default();
+        let hello_raw = client_asm.add(&hello_pkt.payload).unwrap().unwrap();
+        let hello = Instruction::decode(&wire::decompress(&hello_raw).unwrap()).unwrap();
+
+        let mk_dgram = |seq: u64, ts: u16, inst: &Instruction| -> Vec<u8> {
+            let frag = fragment::try_split(seq, &wire::compress(&inst.encode()))
+                .unwrap()
+                .remove(0);
+            crypto.seal(
+                TO_CLIENT,
+                &Packet {
+                    seq,
+                    timestamp: ts,
+                    timestamp_reply: NO_TIMESTAMP,
+                    payload: frag,
+                },
+            )
+        };
+
+        // Packet seq=1 with distinctive timestamp 4242 -> Screen(0 -> 1).
+        let d1 = mk_dgram(1, 4242, &host_inst(0, 1, hello.new_num, b"one"));
+        server.send_to(&d1, client_addr).unwrap();
+        loop {
+            if let MoshEvent::Screen {
+                new_num: 1, bytes, ..
+            } = rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                assert_eq!(bytes, b"one");
+                break;
+            }
+        }
+
+        // Packet seq=2 with timestamp 5555 -> Screen(1 -> 2).
+        let d2 = mk_dgram(2, 5555, &host_inst(1, 2, hello.new_num, b"two"));
+        server.send_to(&d2, client_addr).unwrap();
+        loop {
+            if let MoshEvent::Screen {
+                new_num: 2, bytes, ..
+            } = rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                assert_eq!(bytes, b"two");
+                break;
+            }
+        }
+
+        // Resocket via session.wake() and capture the new client source port.
+        session.wake();
+        let new_client_addr = loop {
+            let (n, src) = server.recv_from(&mut buf).unwrap();
+            let pkt = crypto.open(0, &buf[..n]).unwrap();
+            if src != client_addr {
+                // Before replaying, server_timestamp came from seq=2 (5555..).
+                assert_ne!(pkt.timestamp_reply, NO_TIMESTAMP);
+                assert!(
+                    pkt.timestamp_reply.wrapping_sub(5555) < 1000,
+                    "unexpected ts reply before replay: {}",
+                    pkt.timestamp_reply
+                );
+                break src;
+            }
+        };
+
+        // Replay valid seq=1 (ts=4242) and seq=2 (ts=5555) to the new socket after resocket!
+        server.send_to(&d1, new_client_addr).unwrap();
+        server.send_to(&d2, new_client_addr).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Force client to flush a packet; its timestamp_reply must still derive from 5555, NOT 4242!
+        session.send_keys(b"z");
+        loop {
+            let (n, src) = server.recv_from(&mut buf).unwrap();
+            if src == new_client_addr {
+                let pkt = crypto.open(0, &buf[..n]).unwrap();
+                assert_ne!(pkt.timestamp_reply, NO_TIMESTAMP);
+                assert!(
+                    pkt.timestamp_reply.wrapping_sub(5555) < 1000,
+                    "replayed packet overwrote server_timestamp: {}",
+                    pkt.timestamp_reply
+                );
+                break;
+            }
+        }
+        // Drain any non-Screen events and verify no Screen event was re-delivered by replays.
+        while let Ok(ev) = rx.try_recv() {
+            assert!(
+                !matches!(ev, MoshEvent::Screen { .. }),
+                "replayed datagram emitted screen event: {ev:?}"
+            );
+        }
+
+        // A genuinely new packet seq=3 after resocket still works normally.
+        let d3 = mk_dgram(3, 7777, &host_inst(2, 3, hello.new_num, b"three"));
+        server.send_to(&d3, new_client_addr).unwrap();
+        loop {
+            if let MoshEvent::Screen {
+                old_num: 2,
+                new_num: 3,
+                bytes,
+                ..
+            } = rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                assert_eq!(bytes, b"three");
+                break;
+            }
+        }
     }
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -213,4 +214,301 @@ func TestCloseAllDropsACallerStillBeingAdmitted(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("%d connections tracked after CloseAll", n)
 	}
+}
+
+func TestCloseTerminatesKeepAliveConnectionsAndRejectsFurtherRequests(t *testing.T) {
+	d := newFakeDaemon(t)
+	var dials atomic.Int32
+	g := &Gateway{
+		Via:      "node",
+		Identify: func(*http.Request) (admit.Caller, error) { return admit.Caller{UserID: 7}, nil },
+		Policy:   func() admit.Policy { return admit.Policy{OwnerID: 7, AllowFlag: "allow"} },
+		Dial: func(ctx context.Context) (net.Conn, error) {
+			dials.Add(1)
+			return d.dial(ctx)
+		},
+		Logf: t.Logf,
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvDone := make(chan error, 1)
+	go func() { srvDone <- g.Serve(ln) }()
+
+	// Open a raw HTTP/1.1 Keep-Alive connection and complete one request.
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	// Closing the gateway must close the tracked http.Server and drop the idle Keep-Alive socket.
+	g.Close("tailscale serving turned off")
+	select {
+	case err := <-srvDone:
+		if err != nil {
+			t.Fatalf("Serve returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Serve did not exit after Close")
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(conn, "GET "+ConnectPath+" HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+	if resp2, err := http.ReadResponse(br, req); err == nil {
+		resp2.Body.Close()
+		t.Fatalf("Keep-Alive connection was not closed after Close (got status %d)", resp2.StatusCode)
+	}
+	if dials.Load() != 0 {
+		t.Fatalf("closed gateway dialed daemon %d times", dials.Load())
+	}
+
+	// Direct ServeHTTP, authorize, and track must reject after Close.
+	rec := httptest.NewRecorder()
+	directReq := httptest.NewRequest(http.MethodGet, ConnectPath, nil)
+	g.ServeHTTP(rec, directReq)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("ServeHTTP after Close status = %d, want 503", rec.Code)
+	}
+	rec2 := httptest.NewRecorder()
+	if _, _, ok := g.authorize(rec2, directReq); ok || rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("authorize after Close = (%v, %d), want (false, 503)", ok, rec2.Code)
+	}
+	if g.track(nil, 0, 0, false) {
+		t.Fatal("track succeeded after Close")
+	}
+}
+
+func TestConnectRejectsBrowserOriginWhenWebIsOffWhileNativeStillConnects(t *testing.T) {
+	d := newFakeDaemon(t)
+	var dials atomic.Int32
+	g := &Gateway{
+		Via:      "node",
+		Identify: func(*http.Request) (admit.Caller, error) { return admit.Caller{UserID: 7}, nil },
+		Policy:   func() admit.Policy { return admit.Policy{OwnerID: 7, AllowFlag: "allow"} },
+		Dial: func(ctx context.Context) (net.Conn, error) {
+			dials.Add(1)
+			return d.dial(ctx)
+		},
+		Logf: t.Logf,
+	}
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	origin := "http://" + srv.Listener.Addr().String()
+	// Non-empty Origin is set, but Web is nil (tailscale.web = false).
+	g.SetBrowser(origin, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Browser with the node's own Origin must still get 403 Forbidden and never dial the daemon.
+	_, resp, err := websocket.Dial(ctx, wsURL(srv, ConnectPath), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": {origin}},
+	})
+	if err == nil {
+		t.Fatal("browser upgrade succeeded when Web is off")
+	}
+	if resp == nil || resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("browser response = %v, err = %v, want 403", resp, err)
+	}
+	if dials.Load() != 0 {
+		t.Fatalf("rejected browser dialed daemon %d times", dials.Load())
+	}
+
+	// Native app (no Origin) still connects cleanly.
+	ws, _, err := websocket.Dial(ctx, wsURL(srv, ConnectPath), nil)
+	if err != nil {
+		t.Fatalf("native app dial failed: %v", err)
+	}
+	defer ws.CloseNow()
+	<-d.conns
+	if dials.Load() != 1 {
+		t.Fatalf("dials = %d, want 1", dials.Load())
+	}
+}
+
+func TestCloseBrowsersDropsActiveAndMidHandshakeBrowsersWhileKeepingNativeAlive(t *testing.T) {
+	d := newFakeDaemon(t)
+	dialing := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var blockThird atomic.Bool
+	g := &Gateway{
+		Via:      "node",
+		Identify: func(*http.Request) (admit.Caller, error) { return admit.Caller{UserID: 7}, nil },
+		Policy:   func() admit.Policy { return admit.Policy{OwnerID: 7, AllowFlag: "allow"} },
+		Dial: func(ctx context.Context) (net.Conn, error) {
+			if blockThird.Load() {
+				select {
+				case dialing <- struct{}{}:
+				default:
+				}
+				<-release
+			}
+			return d.dial(ctx)
+		},
+		Logf: t.Logf,
+	}
+	srv := httptest.NewServer(g)
+	defer srv.Close()
+	origin := "http://" + srv.Listener.Addr().String()
+	webHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})
+	g.SetBrowser(origin, webHandler)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Active browser WS.
+	browserWS, _, err := websocket.Dial(ctx, wsURL(srv, ConnectPath), &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": {origin}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer browserWS.CloseNow()
+	<-d.conns
+
+	// 2. Active native WS (no Origin).
+	nativeWS, _, err := websocket.Dial(ctx, wsURL(srv, ConnectPath), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nativeWS.CloseNow()
+	nativeDaemon := <-d.conns
+	// Drain native ingress preamble.
+	var head [8]byte
+	if _, err := io.ReadFull(nativeDaemon, head[:]); err != nil {
+		t.Fatal(err)
+	}
+	plen := binary.LittleEndian.Uint32(head[4:])
+	if _, err := io.ReadFull(nativeDaemon, make([]byte, plen)); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Mid-handshake browser WS blocked inside Dial.
+	blockThird.Store(true)
+	type dialRes struct {
+		ws  *websocket.Conn
+		err error
+	}
+	midDone := make(chan dialRes, 1)
+	go func() {
+		ws, _, err := websocket.Dial(ctx, wsURL(srv, ConnectPath), &websocket.DialOptions{
+			HTTPHeader: http.Header{"Origin": {origin}},
+		})
+		midDone <- dialRes{ws, err}
+	}()
+	<-dialing
+
+	g.SetBrowser(origin, nil)
+	g.CloseBrowsers("browser client turned off")
+	close(release)
+
+	// Active browser WS must close with StatusGoingAway.
+	if _, _, err := browserWS.Read(ctx); websocket.CloseStatus(err) != websocket.StatusGoingAway {
+		t.Fatalf("active browser read err = %v, want StatusGoingAway", err)
+	}
+
+	// Mid-handshake browser WS must not stay open.
+	mr := <-midDone
+	if mr.err == nil {
+		defer mr.ws.CloseNow()
+		if _, _, err := mr.ws.Read(ctx); websocket.CloseStatus(err) != websocket.StatusGoingAway {
+			t.Fatalf("mid-handshake browser read err = %v, want StatusGoingAway", err)
+		}
+	}
+
+	// Native WS must remain fully functional.
+	if err := nativeWS.Write(ctx, websocket.MessageBinary, []byte("still-alive")); err != nil {
+		t.Fatalf("native write failed after CloseBrowsers: %v", err)
+	}
+	got := make([]byte, len("still-alive"))
+	if _, err := io.ReadFull(nativeDaemon, got); err != nil || string(got) != "still-alive" {
+		t.Fatalf("native daemon read = %q (%v)", got, err)
+	}
+}
+
+func TestCloseListenerClosesOnlyTargetedListenerKeepAliveServer(t *testing.T) {
+	d := newFakeDaemon(t)
+	g := &Gateway{
+		Via:      "node",
+		Identify: func(*http.Request) (admit.Caller, error) { return admit.Caller{UserID: 7}, nil },
+		Policy:   func() admit.Policy { return admit.Policy{OwnerID: 7, AllowFlag: "allow"} },
+		Dial:     d.dial,
+		Logf:     t.Logf,
+	}
+	ln1, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln2, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		ln1.Close()
+		t.Fatal(err)
+	}
+	done1 := make(chan error, 1)
+	done2 := make(chan error, 1)
+	go func() { done1 <- g.Serve(ln1) }()
+	go func() { done2 <- g.Serve(ln2) }()
+	defer g.Close("done")
+
+	// Open an idle HTTP/1.1 Keep-Alive connection to ln1.
+	c1, err := net.DialTimeout("tcp", ln1.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	if _, err := io.WriteString(c1, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(c1)
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	// Close ln1 only; ln2 must continue serving.
+	g.CloseListener(ln1)
+	select {
+	case err := <-done1:
+		if err != nil {
+			t.Fatalf("ln1 Serve returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ln1 Serve did not stop after CloseListener")
+	}
+	_ = c1.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(c1, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+	if resp2, err := http.ReadResponse(br, req); err == nil {
+		resp2.Body.Close()
+		t.Fatalf("ln1 Keep-Alive connection stayed alive (status %d)", resp2.StatusCode)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	ws, _, err := websocket.Dial(ctx, "ws://"+ln2.Addr().String()+ConnectPath, nil)
+	if err != nil {
+		t.Fatalf("ln2 stopped working after CloseListener(ln1): %v", err)
+	}
+	ws.CloseNow()
+	<-d.conns
+
+	g.Close("cleanup")
+	<-done2
 }

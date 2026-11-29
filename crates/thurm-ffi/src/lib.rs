@@ -342,9 +342,15 @@ struct Subscriptions {
     warm_order: VecDeque<PaneId>,
     /// Maximum number of parked warm panes (`0` = legacy immediate-unsubscribe behavior).
     warm_limit: usize,
-    /// Number of cancelled in-flight `Subscribe`s per pane whose late `Event::Attach` must be
-    /// discarded rather than resurrecting a `LocalPane`.
-    discard_attach: HashMap<PaneId, usize>,
+    /// Panes with a `Subscribe` in flight whose `Event::Attach` has not been applied yet.
+    pending_attach: HashSet<PaneId>,
+    /// Panes whose cancelled in-flight `Subscribe` should discard a late `Event::Attach`.
+    discard_attach: HashSet<PaneId>,
+    /// Per-pane generation bumped on subscribe/unsubscribe/evict/remove so stale in-flight
+    /// `Event::Attach` replays cannot resurrect an evicted pane.
+    sub_gen: HashMap<PaneId, u64>,
+    /// Global generation bumped on disconnect (`clear()`).
+    clear_gen: u64,
 }
 
 impl Subscriptions {
@@ -356,18 +362,48 @@ impl Subscriptions {
         self.warm_order.contains(&pane)
     }
 
+    fn bump_gen(&mut self, pane: PaneId) {
+        let g = self.sub_gen.entry(pane).or_insert(0);
+        *g = g.wrapping_add(1);
+    }
+
+    fn gen_of(&self, pane: PaneId) -> (u64, u64) {
+        (
+            self.clear_gen,
+            self.sub_gen.get(&pane).copied().unwrap_or(0),
+        )
+    }
+
+    fn note_subscribe_sent(&mut self, pane: PaneId) {
+        self.discard_attach.remove(&pane);
+        self.pending_attach.insert(pane);
+        self.bump_gen(pane);
+    }
+
+    fn note_unsubscribe_sent(&mut self, pane: PaneId) {
+        if self.pending_attach.remove(&pane) {
+            self.discard_attach.insert(pane);
+        }
+        self.bump_gen(pane);
+    }
+
     fn remove_pane(&mut self, pane: PaneId) {
         self.active.remove(&pane);
         self.remove_warm(pane);
         self.subscribed.remove(&pane);
+        self.pending_attach.remove(&pane);
         self.discard_attach.remove(&pane);
+        self.bump_gen(pane);
     }
 
     fn clear(&mut self) {
         self.active.clear();
         self.warm_order.clear();
         self.subscribed.clear();
+        self.pending_attach.clear();
         self.discard_attach.clear();
+        self.sub_gen.clear();
+        self.clear_gen = self.clear_gen.wrapping_add(1);
     }
 
     fn evict_excess(&mut self, shared: &Shared, client: &Client) {
@@ -376,22 +412,33 @@ impl Subscriptions {
                 break;
             };
             let was_subscribed = self.subscribed.remove(&old);
-            let had_local = shared.locals.lock().remove(&old).is_some();
+            shared.locals.lock().remove(&old);
             if was_subscribed {
-                if !had_local {
-                    *self.discard_attach.entry(old).or_insert(0) += 1;
-                }
+                self.note_unsubscribe_sent(old);
                 send_checked(client, Request::Unsubscribe { pane: old });
             }
         }
     }
 }
 
+#[derive(Default)]
+struct LockedGrid {
+    active_locks: usize,
+    current: Option<ArcMutexGuard<RawMutex, Grid>>,
+    retired: Vec<ArcMutexGuard<RawMutex, Grid>>,
+}
+
+#[derive(Default)]
+struct LockedImage {
+    active_locks: usize,
+    retained: Vec<Arc<ImageSlot>>,
+}
+
 struct Shared {
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
-    locked: Mutex<HashMap<PaneId, ArcMutexGuard<RawMutex, Grid>>>,
+    locked: Mutex<HashMap<PaneId, LockedGrid>>,
     images: Mutex<HashMap<(PaneId, u32), Arc<ImageSlot>>>,
-    locked_images: Mutex<HashMap<ImageKey, Vec<Arc<ImageSlot>>>>,
+    locked_images: Mutex<HashMap<ImageKey, LockedImage>>,
     locals: Mutex<HashMap<PaneId, Arc<Mutex<LocalPane>>>>,
     subs: Mutex<Subscriptions>,
     engine: Mutex<Engine>,
@@ -721,6 +768,21 @@ fn new_connection(
     })))
 }
 
+const WRITE_TEMP_FILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn write_temp_file_with_timeout(
+    client: &Client,
+    name: String,
+    data: Vec<u8>,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    match client.request_timeout(Request::WriteTempFile { name, data }, Some(timeout)) {
+        Ok(Response::Text(path)) => Ok(path),
+        Ok(other) => Err(format!("unexpected response {other:?}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Writes `data` to a new private file in the daemon's runtime directory (on the daemon's
 /// machine) and returns its path, or NULL with `err` set. Free the result.
 #[unsafe(no_mangle)]
@@ -745,10 +807,63 @@ pub unsafe extern "C" fn thurm_write_temp_file(
     }
     let name = unsafe { opt_str(name) }.unwrap_or("paste.bin").to_owned();
     let data = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
-    match c.client.request(Request::WriteTempFile { name, data }) {
-        Ok(Response::Text(path)) => into_c(path),
-        Ok(other) => fail(format!("unexpected response {other:?}")),
-        Err(e) => fail(e.to_string()),
+    match write_temp_file_with_timeout(&c.client, name, data, WRITE_TEMP_FILE_TIMEOUT) {
+        Ok(path) => into_c(path),
+        Err(e) => fail(e),
+    }
+}
+
+/// Asynchronous variant of [`thurm_write_temp_file`]: copies `name` and `data` synchronously
+/// before spawning so caller buffers can be freed on return, writes on a background thread, and
+/// invokes `cb` with `{"Text":"/path/..."}` or `{"error":"..."}` (or `timeout_ms` == 0 defaulting
+/// to [`WRITE_TEMP_FILE_TIMEOUT`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_write_temp_file_async(
+    client: *mut thurm_client,
+    name: *const c_char,
+    data: *const u8,
+    len: usize,
+    timeout_ms: u64,
+    cb: thurm_response_cb,
+    ctx: *mut c_void,
+) {
+    let reply = move |ctx: Ctx, out: String| {
+        if let Some(cb) = cb {
+            unsafe { cb(ctx.0, into_c(out)) };
+        }
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply(ctx, error_json("not connected"));
+    };
+    if data.is_null() {
+        return reply(ctx, error_json("no data"));
+    }
+    let name = unsafe { opt_str(name) }.unwrap_or("paste.bin").to_owned();
+    let data = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+    let effective_timeout_ms = if timeout_ms == 0 {
+        WRITE_TEMP_FILE_TIMEOUT.as_millis() as u64
+    } else {
+        timeout_ms
+    };
+    let conn = c.client.clone();
+    let direct = direct_host(c);
+    let spawned = std::thread::Builder::new()
+        .name("thurm-write-temp".into())
+        .spawn(move || {
+            let out = daemon_request(
+                &conn,
+                Request::WriteTempFile { name, data },
+                effective_timeout_ms,
+                direct,
+            );
+            reply(ctx, out);
+        });
+    if let Err(e) = spawned {
+        reply(
+            ctx,
+            error_json(format!("cannot start a write-temp thread: {e}")),
+        );
     }
 }
 
@@ -878,16 +993,13 @@ fn handle_event(
 ) {
     match ev {
         Event::Attach { pane, size, state } => {
-            {
+            let before_gen = {
                 let mut subs = shared.subs.lock();
-                if let Some(n) = subs.discard_attach.get_mut(&pane) {
-                    *n -= 1;
-                    if *n == 0 {
-                        subs.discard_attach.remove(&pane);
-                    }
+                if subs.discard_attach.remove(&pane) {
                     return;
                 }
-            }
+                subs.gen_of(pane)
+            };
             let mut term = Terminal::new(size, shared.engine.lock().engine_config());
             // The daemon has read (and replaced) the pane's own transmissions; any left in the
             // stream (an older or hostile remote daemon) must not read this Mac's files.
@@ -900,20 +1012,20 @@ fn handle_event(
             };
             let should_fire = {
                 let mut subs = shared.subs.lock();
-                if let Some(n) = subs.discard_attach.get_mut(&pane) {
-                    *n -= 1;
-                    if *n == 0 {
-                        subs.discard_attach.remove(&pane);
-                    }
+                if subs.discard_attach.remove(&pane) || subs.gen_of(pane) != before_gen {
                     return;
                 }
+                subs.pending_attach.remove(&pane);
+                // Clear stale images before exposing the new LocalPane so a concurrent
+                // thurm_grid_lock that snapshots the new LocalPane cannot have its fresh
+                // images wiped out.
+                shared.images.lock().retain(|(p, _), _| *p != pane);
                 shared
                     .locals
                     .lock()
                     .insert(pane, Arc::new(Mutex::new(local)));
                 !subs.is_warm(pane)
             };
-            shared.images.lock().retain(|(p, _), _| *p != pane);
             if should_fire {
                 fire_frame(on_frame, ctx, pane);
             }
@@ -987,8 +1099,8 @@ fn handle_event(
                 shared.locals.lock().remove(pane);
                 shared.images.lock().retain(|(p, _), _| p != pane);
             }
-            let reloaded = matches!(other, Event::ConfigReloaded)
-                .then(|| shared.reload_engine(true));
+            let reloaded =
+                matches!(other, Event::ConfigReloaded).then(|| shared.reload_engine(true));
             match serde_json::to_string(&other) {
                 Ok(json) => emit_json(on_event, ctx, &json),
                 Err(e) => log::warn!("cannot encode event: {e}"),
@@ -1263,6 +1375,7 @@ pub unsafe extern "C" fn thurm_subscribe(client: *mut thurm_client, pane: u64) {
             *subs.active.entry(pane).or_insert(0) += 1;
             subs.remove_warm(pane);
             subs.subscribed.insert(pane);
+            subs.note_subscribe_sent(pane);
             false
         } else {
             // Subscribe frame was not accepted (queue full -> disconnected, or already dead):
@@ -1296,9 +1409,9 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
     } else if subs.warm_limit == 0 {
         // Legacy behavior: drop copy immediately and unsubscribe on the daemon.
         let was_subscribed = subs.subscribed.remove(&pane);
-        let had_local = c.shared.locals.lock().remove(&pane).is_some();
-        if was_subscribed && !had_local {
-            *subs.discard_attach.entry(pane).or_insert(0) += 1;
+        c.shared.locals.lock().remove(&pane);
+        if was_subscribed {
+            subs.note_unsubscribe_sent(pane);
         }
         send_checked(&c.client, Request::Unsubscribe { pane });
     } else {
@@ -1325,11 +1438,9 @@ pub unsafe extern "C" fn thurm_evict_pane(client: *mut thurm_client, pane: u64) 
     subs.active.remove(&pane);
     subs.remove_warm(pane);
     let was_subscribed = subs.subscribed.remove(&pane);
-    let had_local = c.shared.locals.lock().remove(&pane).is_some();
+    c.shared.locals.lock().remove(&pane);
     if was_subscribed {
-        if !had_local {
-            *subs.discard_attach.entry(pane).or_insert(0) += 1;
-        }
+        subs.note_unsubscribe_sent(pane);
         send_checked(&c.client, Request::Unsubscribe { pane });
     }
 }
@@ -1345,6 +1456,7 @@ pub unsafe extern "C" fn thurm_prewarm_pane(client: *mut thurm_client, pane: u64
     }
     if send_checked(&c.client, Request::Subscribe { pane }) {
         subs.subscribed.insert(pane);
+        subs.note_subscribe_sent(pane);
         subs.warm_order.push_back(pane);
         subs.evict_excess(&c.shared, &c.client);
     }
@@ -1574,18 +1686,20 @@ pub unsafe extern "C" fn thurm_mouse(
         send_checked(&c.client, Request::Mouse { pane, event });
         return;
     };
-    let (text, bytes) = {
+    let (should_fire, text, bytes) = {
         let mut l = local.lock();
         let had = l.term.has_selection();
         let (outcome, bytes) = l.term.mouse(&event);
         let copy = outcome == MouseOutcome::SelectionDone
             && c.shared.engine.lock().cfg.terminal.copy_on_select;
         let cleared = had && !l.term.has_selection();
-        if cleared || (outcome != MouseOutcome::None && outcome != MouseOutcome::Reported) {
-            fire_frame(c.on_frame, &c.ctx, pane);
-        }
-        (copy.then(|| l.term.selection_text()), bytes)
+        let should_fire =
+            cleared || (outcome != MouseOutcome::None && outcome != MouseOutcome::Reported);
+        (should_fire, copy.then(|| l.term.selection_text()), bytes)
     };
+    if should_fire {
+        fire_frame(c.on_frame, &c.ctx, pane);
+    }
     c.input(pane, bytes);
     // The user's own selection (copy on select): no policy applies.
     if let Some(text) = text.filter(|t| !t.is_empty()) {
@@ -1705,8 +1819,15 @@ unsafe fn grid_lock_inner(
     guard.last_consumed_gen = guard.info.generation;
     guard.info.dirty_rows = 0;
     guard.info.shift = 0;
-    // Double lock without unlock: dropping the previous guard releases it to avoid a deadlock.
-    c.shared.locked.lock().insert(pane, guard);
+    // Keep all overlapping locked guards alive until every reader unlocks; if `PaneClosed`
+    // replaced the grid slot while an earlier reader still holds pointers into the old grid,
+    // retain the prior guard in `retired` instead of dropping it prematurely.
+    let mut locked = c.shared.locked.lock();
+    let entry = locked.entry(pane).or_default();
+    if let Some(prev) = entry.current.replace(guard) {
+        entry.retired.push(prev);
+    }
+    entry.active_locks += 1;
     true
 }
 
@@ -1731,13 +1852,15 @@ pub unsafe extern "C" fn thurm_grid_lock_for(
     unsafe { grid_lock_inner(client, pane, Some(last_generation), info, cells) }
 }
 
-unsafe fn locked_grid<'a>(client: *mut thurm_client, pane: u64) -> Option<&'a Grid> {
+fn with_locked_grid<R>(
+    client: *mut thurm_client,
+    pane: u64,
+    f: impl FnOnce(&Grid) -> R,
+) -> Option<R> {
     let c = unsafe { client_ref(client) }?;
     let locked = c.shared.locked.lock();
-    let slot = locked.get(&pane)?;
-    // Safety: the mutex is held by the caller (between grid_lock and grid_unlock) and the
-    // guard is kept alive in `locked` until unlock.
-    Some(unsafe { &*ArcMutexGuard::mutex(slot).data_ptr() })
+    let guard = locked.get(&pane)?.current.as_deref()?;
+    Some(f(guard))
 }
 
 #[unsafe(no_mangle)]
@@ -1747,10 +1870,12 @@ pub unsafe extern "C" fn thurm_grid_cluster(
     row: u16,
     col: u16,
 ) -> *const c_char {
-    match unsafe { locked_grid(client, pane) }.and_then(|g| g.clusters.get(&(row, col))) {
-        Some(s) => s.as_ptr(),
-        None => std::ptr::null(),
-    }
+    with_locked_grid(client, pane, |g| {
+        g.clusters
+            .get(&(row, col))
+            .map_or(std::ptr::null(), |s| s.as_ptr())
+    })
+    .unwrap_or(std::ptr::null())
 }
 
 #[repr(C)]
@@ -1769,21 +1894,21 @@ pub unsafe extern "C" fn thurm_grid_clusters(
     out: *mut thurm_cluster,
     max: usize,
 ) -> usize {
-    let Some(g) = (unsafe { locked_grid(client, pane) }) else {
-        return 0;
-    };
-    if !out.is_null() {
-        for (i, ((row, col), text)) in g.clusters.iter().take(max).enumerate() {
-            unsafe {
-                *out.add(i) = thurm_cluster {
-                    row: *row,
-                    col: *col,
-                    text: text.as_ptr(),
-                }
-            };
+    with_locked_grid(client, pane, |g| {
+        if !out.is_null() {
+            for (i, ((row, col), text)) in g.clusters.iter().take(max).enumerate() {
+                unsafe {
+                    *out.add(i) = thurm_cluster {
+                        row: *row,
+                        col: *col,
+                        text: text.as_ptr(),
+                    }
+                };
+            }
         }
-    }
-    g.clusters.len()
+        g.clusters.len()
+    })
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -1792,13 +1917,13 @@ pub unsafe extern "C" fn thurm_grid_peek(
     pane: u64,
     cells: *mut *const thurm_cell,
 ) -> usize {
-    let Some(g) = (unsafe { locked_grid(client, pane) }) else {
-        return 0;
-    };
-    if !cells.is_null() {
-        unsafe { *cells = g.peek.as_ptr() };
-    }
-    g.peek.len()
+    with_locked_grid(client, pane, |g| {
+        if !cells.is_null() {
+            unsafe { *cells = g.peek.as_ptr() };
+        }
+        g.peek.len()
+    })
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -1807,10 +1932,12 @@ pub unsafe extern "C" fn thurm_grid_peek_cluster(
     pane: u64,
     col: u16,
 ) -> *const c_char {
-    match unsafe { locked_grid(client, pane) }.and_then(|g| g.peek_clusters.get(&col)) {
-        Some(s) => s.as_ptr(),
-        None => std::ptr::null(),
-    }
+    with_locked_grid(client, pane, |g| {
+        g.peek_clusters
+            .get(&col)
+            .map_or(std::ptr::null(), |s| s.as_ptr())
+    })
+    .unwrap_or(std::ptr::null())
 }
 
 #[unsafe(no_mangle)]
@@ -1819,10 +1946,12 @@ pub unsafe extern "C" fn thurm_grid_link(
     pane: u64,
     index: u16,
 ) -> *const c_char {
-    match unsafe { locked_grid(client, pane) }.and_then(|g| g.links.get(index as usize)) {
-        Some(s) => s.as_ptr(),
-        None => std::ptr::null(),
-    }
+    with_locked_grid(client, pane, |g| {
+        g.links
+            .get(index as usize)
+            .map_or(std::ptr::null(), |s| s.as_ptr())
+    })
+    .unwrap_or(std::ptr::null())
 }
 
 #[unsafe(no_mangle)]
@@ -1832,15 +1961,15 @@ pub unsafe extern "C" fn thurm_grid_images(
     out: *mut thurm_image_placement,
     max: usize,
 ) -> usize {
-    let Some(g) = (unsafe { locked_grid(client, pane) }) else {
-        return 0;
-    };
-    if out.is_null() {
-        return 0;
-    }
-    let n = g.images.len().min(max);
-    unsafe { std::ptr::copy_nonoverlapping(g.images.as_ptr(), out, n) };
-    n
+    with_locked_grid(client, pane, |g| {
+        if out.is_null() {
+            return 0;
+        }
+        let n = g.images.len().min(max);
+        unsafe { std::ptr::copy_nonoverlapping(g.images.as_ptr(), out, n) };
+        n
+    })
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -1848,7 +1977,13 @@ pub unsafe extern "C" fn thurm_grid_unlock(client: *mut thurm_client, pane: u64)
     let Some(c) = (unsafe { client_ref(client) }) else {
         return;
     };
-    c.shared.locked.lock().remove(&pane);
+    let mut locked = c.shared.locked.lock();
+    if let Some(entry) = locked.get_mut(&pane) {
+        entry.active_locks = entry.active_locks.saturating_sub(1);
+        if entry.active_locks == 0 {
+            locked.remove(&pane);
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1893,12 +2028,16 @@ pub unsafe extern "C" fn thurm_image_lock(
             *rgba = slot.rgba.as_ptr();
         }
     }
-    c.shared
-        .locked_images
-        .lock()
-        .entry((pane, image))
-        .or_default()
-        .push(slot);
+    let mut locked = c.shared.locked_images.lock();
+    let entry = locked.entry((pane, image)).or_default();
+    entry.active_locks += 1;
+    if !entry
+        .retained
+        .iter()
+        .any(|existing| Arc::ptr_eq(existing, &slot))
+    {
+        entry.retained.push(slot);
+    }
     true
 }
 
@@ -1908,9 +2047,9 @@ pub unsafe extern "C" fn thurm_image_unlock(client: *mut thurm_client, pane: u64
         return;
     };
     let mut locked = c.shared.locked_images.lock();
-    if let Some(v) = locked.get_mut(&(pane, image)) {
-        v.pop();
-        if v.is_empty() {
+    if let Some(entry) = locked.get_mut(&(pane, image)) {
+        entry.active_locks = entry.active_locks.saturating_sub(1);
+        if entry.active_locks == 0 {
             locked.remove(&(pane, image));
         }
     }
@@ -2178,7 +2317,10 @@ mod tests {
         assert!(shared.engine.lock().dark);
         assert!(shared.set_dark_panes(false).is_some());
         assert!(!shared.engine.lock().dark);
-        assert!(shared.set_dark_panes(false).is_none(), "no change, no reload");
+        assert!(
+            shared.set_dark_panes(false).is_none(),
+            "no change, no reload"
+        );
         // Without a connection there is nothing to change.
         unsafe { thurm_set_local_appearance(std::ptr::null_mut(), true) };
     }
@@ -3404,7 +3546,8 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
         }
 
-        let (tx, rx) = std::sync::mpsc::channel::<(Box<dyn Fn(Event) + Send>, Box<dyn FnOnce() + Send>)>();
+        let (tx, rx) =
+            std::sync::mpsc::channel::<(Box<dyn Fn(Event) + Send>, Box<dyn FnOnce() + Send>)>();
         let res = new_connection(Some(on_ev), None, raw, |ev, disc| {
             tx.send((ev, disc)).unwrap();
             Err("hello failed".into())
@@ -3427,7 +3570,9 @@ mod tests {
         let raw = Arc::into_raw(events.clone()) as *mut c_void;
         unsafe extern "C" fn on_ev(ctx: *mut c_void, json: *const c_char) {
             let log = unsafe { &*(ctx as *const Mutex<Vec<String>>) };
-            let s = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+            let s = unsafe { CStr::from_ptr(json) }
+                .to_string_lossy()
+                .into_owned();
             log.lock().push(s);
         }
         let ctx = CallbackCtx::new(raw);
@@ -3470,5 +3615,520 @@ mod tests {
         assert!(v1["Notify"].get("request").is_none());
         drop(ctx);
         unsafe { drop(Arc::from_raw(raw as *const Mutex<Vec<String>>)) };
+    }
+
+    #[test]
+    fn mouse_on_frame_synchronously_locking_grid_does_not_deadlock() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicBool;
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        struct State {
+            client: std::sync::atomic::AtomicPtr<thurm_client>,
+            locked_ok: AtomicBool,
+            disconnected: AtomicBool,
+        }
+
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let result = match env.request {
+                    Request::Subscribe { pane } => {
+                        let attach = Event::Attach {
+                            pane,
+                            size: PaneSize {
+                                cols: 40,
+                                rows: 10,
+                                cell_width: 8,
+                                cell_height: 16,
+                            },
+                            state: b"hello".to_vec(),
+                        };
+                        codec::write_message(&mut peer, &ServerMessage::Event(attach)).unwrap();
+                        continue;
+                    }
+                    Request::Unsubscribe { .. } => continue,
+                    _ => Response::Ok,
+                };
+                let _ = codec::write_message(
+                    &mut peer,
+                    &ServerMessage::Response {
+                        id: env.id,
+                        result: Ok(result),
+                    },
+                );
+            }
+        });
+
+        let state = Arc::new(State {
+            client: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+            locked_ok: AtomicBool::new(false),
+            disconnected: AtomicBool::new(false),
+        });
+        let raw = Arc::into_raw(state.clone()) as *mut c_void;
+
+        unsafe extern "C" fn on_event(ctx: *mut c_void, json: *const c_char) {
+            let st = unsafe { &*(ctx as *const State) };
+            if let Ok(s) = unsafe { CStr::from_ptr(json) }.to_str()
+                && s == "\"Disconnected\""
+            {
+                st.disconnected.store(true, Ordering::Release);
+            }
+        }
+        unsafe extern "C" fn on_frame(ctx: *mut c_void, pane: u64) {
+            let st = unsafe { &*(ctx as *const State) };
+            let client = st.client.load(Ordering::Acquire);
+            if !client.is_null() {
+                let mut info = thurm_grid_info::default();
+                let mut cells: *const thurm_cell = std::ptr::null();
+                if unsafe { thurm_grid_lock(client, pane, &mut info, &mut cells) } {
+                    st.locked_ok.store(true, Ordering::Release);
+                    unsafe { thurm_grid_unlock(client, pane) };
+                }
+            }
+        }
+
+        let client = new_connection(Some(on_event), Some(on_frame), raw, |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        state.client.store(client, Ordering::Release);
+
+        unsafe { thurm_subscribe(client, 1) };
+        let resp = unsafe { thurm_request(client, c"\"ListPanes\"".as_ptr()) };
+        unsafe { thurm_string_free(resp) };
+
+        state.locked_ok.store(false, Ordering::Release);
+        let ev = thurm_mouse_event {
+            kind: 0,
+            button: 0,
+            mods: 0,
+            clicks: 1,
+            col: 1,
+            row: 0,
+            right_half: false,
+            x: 8,
+            y: 0,
+        };
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let client_addr = client as usize;
+        std::thread::spawn(move || {
+            unsafe { thurm_mouse(client_addr as *mut thurm_client, 1, &ev) };
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("thurm_mouse deadlocked inside synchronous on_frame");
+        assert!(state.locked_ok.load(Ordering::Acquire));
+
+        unsafe { thurm_disconnect(client) };
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !state.disconnected.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        unsafe { drop(Arc::from_raw(raw as *const State)) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn image_lock_keeps_replaced_slots_alive_until_all_readers_unlock() {
+        let d = MockDaemon::start(false);
+        let shared = &unsafe { client_ref(d.client) }.unwrap().shared;
+
+        let v1_bytes = Arc::new(vec![11u8, 22, 33, 44]);
+        let v1 = Arc::new(ImageSlot {
+            width: 1,
+            height: 1,
+            rgba: Arc::clone(&v1_bytes),
+            serial: 1,
+        });
+        let v1_weak = Arc::downgrade(&v1);
+        shared.images.lock().insert((1, 9), Arc::clone(&v1));
+        drop(v1);
+
+        let (mut w1, mut h1, mut ptr1) = (0, 0, std::ptr::null());
+        assert!(unsafe { thurm_image_lock(d.client, 1, 9, &mut w1, &mut h1, &mut ptr1) });
+        assert_eq!((w1, h1), (1, 1));
+
+        // Replace with v2 while v1 is still locked.
+        let v2_bytes = Arc::new(vec![55u8, 66, 77, 88]);
+        let v2 = Arc::new(ImageSlot {
+            width: 2,
+            height: 1,
+            rgba: Arc::clone(&v2_bytes),
+            serial: 2,
+        });
+        let v2_weak = Arc::downgrade(&v2);
+        shared.images.lock().insert((1, 9), Arc::clone(&v2));
+        drop(v2);
+
+        let (mut w2, mut h2, mut ptr2) = (0, 0, std::ptr::null());
+        assert!(unsafe { thurm_image_lock(d.client, 1, 9, &mut w2, &mut h2, &mut ptr2) });
+        assert_eq!((w2, h2), (2, 1));
+
+        // Remove from shared.images (e.g. ImageFreed / PaneClosed).
+        shared.images.lock().remove(&(1, 9));
+
+        // First unlock must NOT drop v1 or v2 regardless of unlock order.
+        unsafe { thurm_image_unlock(d.client, 1, 9) };
+        assert!(v1_weak.upgrade().is_some(), "v1 dropped on first unlock");
+        assert!(v2_weak.upgrade().is_some(), "v2 dropped on first unlock");
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(ptr1, 4) },
+            &[11, 22, 33, 44]
+        );
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(ptr2, 4) },
+            &[55, 66, 77, 88]
+        );
+
+        // Second unlock brings active_locks to 0 and releases both.
+        unsafe { thurm_image_unlock(d.client, 1, 9) };
+        assert!(v1_weak.upgrade().is_none(), "v1 leaked after final unlock");
+        assert!(v2_weak.upgrade().is_none(), "v2 leaked after final unlock");
+    }
+
+    #[test]
+    fn grid_lock_retains_old_grid_across_pane_closed_until_all_readers_unlock() {
+        let d = MockDaemon::start(false);
+        unsafe { thurm_subscribe(d.client, 1) };
+        d.push(Event::Attach {
+            pane: 1,
+            size: PaneSize {
+                cols: 20,
+                rows: 4,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            state: b"OLD-GRID".to_vec(),
+        });
+        d.sync();
+
+        let shared = &unsafe { client_ref(d.client) }.unwrap().shared;
+        let mut info1 = thurm_grid_info::default();
+        let mut cells1: *const thurm_cell = std::ptr::null();
+        assert!(unsafe { thurm_grid_lock(d.client, 1, &mut info1, &mut cells1) });
+        let old_slot_weak = Arc::downgrade(shared.grids.lock().get(&1).unwrap());
+
+        // Deliver PaneClosed while reader 1 still holds `cells1`.
+        d.push(Event::PaneClosed { pane: 1 });
+        d.sync();
+        assert!(shared.grids.lock().get(&1).is_none());
+        assert!(
+            old_slot_weak.upgrade().is_some(),
+            "old grid slot must stay alive while locked"
+        );
+
+        // Re-attach pane 1 with different content and lock again (now 2 active locks).
+        unsafe { thurm_subscribe(d.client, 1) };
+        d.push(Event::Attach {
+            pane: 1,
+            size: PaneSize {
+                cols: 20,
+                rows: 4,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            state: b"NEW-GRID".to_vec(),
+        });
+        d.sync();
+
+        let mut info2 = thurm_grid_info::default();
+        let mut cells2: *const thurm_cell = std::ptr::null();
+        assert!(unsafe { thurm_grid_lock(d.client, 1, &mut info2, &mut cells2) });
+        assert_ne!(cells1, cells2);
+
+        let read_prefix = |ptr: *const thurm_cell, n: usize| -> String {
+            (0..n)
+                .map(|i| char::from_u32(unsafe { (*ptr.add(i)).ch }).unwrap_or(' '))
+                .collect()
+        };
+        assert_eq!(read_prefix(cells1, 8), "OLD-GRID");
+        assert_eq!(read_prefix(cells2, 8), "NEW-GRID");
+        assert!(old_slot_weak.upgrade().is_some());
+
+        // First unlock must keep both slots alive.
+        unsafe { thurm_grid_unlock(d.client, 1) };
+        assert!(
+            old_slot_weak.upgrade().is_some(),
+            "old slot dropped on first unlock"
+        );
+        assert_eq!(read_prefix(cells1, 8), "OLD-GRID");
+
+        // Second unlock drops the retired slot cleanly.
+        unsafe { thurm_grid_unlock(d.client, 1) };
+        assert!(
+            old_slot_weak.upgrade().is_none(),
+            "old slot leaked after final unlock"
+        );
+    }
+
+    #[test]
+    fn concurrent_grid_accessors_and_unlock_do_not_race() {
+        let d = MockDaemon::start(false);
+        unsafe { thurm_subscribe(d.client, 1) };
+        d.push(Event::Attach {
+            pane: 1,
+            size: PaneSize {
+                cols: 20,
+                rows: 4,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            state: "\x1b]8;;https://example.com\x07link\x1b]8;;\x07 e\u{0301}"
+                .as_bytes()
+                .to_vec(),
+        });
+        d.sync();
+
+        let client_addr = d.client as usize;
+        for _ in 0..40 {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            assert!(unsafe { thurm_grid_lock(d.client, 1, &mut info, &mut cells) });
+
+            let t1 = std::thread::spawn(move || {
+                let c = client_addr as *mut thurm_client;
+                let mut buf = std::array::from_fn::<_, 8, _>(|_| thurm_cluster {
+                    row: 0,
+                    col: 0,
+                    text: std::ptr::null(),
+                });
+                let _ = unsafe { thurm_grid_clusters(c, 1, buf.as_mut_ptr(), buf.len()) };
+                let mut imgs = [thurm_image_placement::default(); 4];
+                let _ = unsafe { thurm_grid_images(c, 1, imgs.as_mut_ptr(), imgs.len()) };
+                let mut peek: *const thurm_cell = std::ptr::null();
+                let _ = unsafe { thurm_grid_peek(c, 1, &mut peek) };
+                let _ = unsafe { thurm_grid_link(c, 1, 0) };
+                let _ = unsafe { thurm_grid_cluster(c, 1, 0, 5) };
+            });
+            let t2 = std::thread::spawn(move || {
+                let c = client_addr as *mut thurm_client;
+                unsafe { thurm_grid_unlock(c, 1) };
+            });
+            t1.join().unwrap();
+            t2.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn write_temp_file_times_out_when_stalled_and_async_completes_after_disconnect() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client, _cbs, ctx_ptr, stop_tx, server) = start_stalled_ffi_client();
+        let inner = unsafe { client_ref(client) }.unwrap();
+        let err = write_temp_file_with_timeout(
+            &inner.client,
+            "a.bin".into(),
+            b"abc".to_vec(),
+            std::time::Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+
+        unsafe extern "C" fn on_resp(ctx: *mut c_void, json: *mut c_char) {
+            let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::Sender<String>) };
+            let text = unsafe { CStr::from_ptr(json) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { thurm_string_free(json) };
+            let _ = tx.send(text);
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let data = b"hello";
+        unsafe {
+            thurm_write_temp_file_async(
+                client,
+                c"clip.png".as_ptr(),
+                data.as_ptr(),
+                data.len(),
+                80,
+                Some(on_resp),
+                Box::into_raw(Box::new(tx)).cast(),
+            );
+        }
+        let out = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(
+            v.get("error").is_some(),
+            "expected timeout error, got {out}"
+        );
+
+        unsafe { thurm_disconnect(client) };
+        drop(unsafe { Arc::from_raw(ctx_ptr) });
+        let _ = stop_tx.send(());
+        server.join().unwrap();
+
+        // Success case + disconnect while in-flight.
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (allow_tx, allow_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let env: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            let _ = seen_tx.send(env.request);
+            let _ = allow_rx.recv();
+            let _ = codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: env.id,
+                    result: Ok(Response::Text("/tmp/paste-123.png".into())),
+                },
+            );
+        });
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let mut payload = b"png-bytes".to_vec();
+        let mut name = b"shot.png\0".to_vec();
+        unsafe {
+            thurm_write_temp_file_async(
+                client,
+                name.as_ptr().cast(),
+                payload.as_ptr(),
+                payload.len(),
+                5_000,
+                Some(on_resp),
+                Box::into_raw(Box::new(tx)).cast(),
+            );
+        }
+        // Mutate and drop caller buffers immediately after return, and disconnect while in-flight.
+        payload.fill(0);
+        name.fill(b'X');
+        drop(payload);
+        drop(name);
+        let req = seen_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(matches!(
+            req,
+            Request::WriteTempFile { ref name, ref data }
+                if name == "shot.png" && data == b"png-bytes"
+        ));
+        unsafe { thurm_disconnect(client) };
+        let _ = allow_tx.send(());
+        let out = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["Text"], "/tmp/paste-123.png");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn re_subscribe_before_attach_is_not_swallowed_by_prior_cancel() {
+        let d = MockDaemon::start(false);
+        unsafe { thurm_subscribe(d.client, 9) };
+        unsafe { thurm_evict_pane(d.client, 9) };
+        // No Attach arrived for the first Subscribe; subscribe again immediately.
+        unsafe { thurm_subscribe(d.client, 9) };
+        assert_eq!(
+            d.take_ops(),
+            vec![SubOp::Sub(9), SubOp::Unsub(9), SubOp::Sub(9)]
+        );
+
+        d.push(Event::Attach {
+            pane: 9,
+            size: PaneSize {
+                cols: 30,
+                rows: 10,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            state: b"fresh".to_vec(),
+        });
+        d.sync();
+        assert_eq!(d.read_row0(9), Some((30, 10, "fresh".into())));
+
+        // Repeated subscribe -> unsubscribe -> subscribe -> unsubscribe -> subscribe with warm_limit=0
+        // and only a single Attach arriving at the end must also be accepted.
+        unsafe { thurm_subscribe(d.client, 10) };
+        unsafe { thurm_unsubscribe(d.client, 10) };
+        unsafe { thurm_subscribe(d.client, 10) };
+        unsafe { thurm_unsubscribe(d.client, 10) };
+        unsafe { thurm_subscribe(d.client, 10) };
+        let _ = d.take_ops();
+        d.push(Event::Attach {
+            pane: 10,
+            size: PaneSize {
+                cols: 25,
+                rows: 8,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            state: b"final".to_vec(),
+        });
+        d.sync();
+        assert_eq!(d.read_row0(10), Some((25, 8, "final".into())));
+    }
+
+    #[test]
+    fn attach_clears_stale_images_before_exposing_local_pane() {
+        let d = MockDaemon::start(false);
+        let shared = &unsafe { client_ref(d.client) }.unwrap().shared;
+        shared.images.lock().insert(
+            (1, 42),
+            Arc::new(ImageSlot {
+                width: 1,
+                height: 1,
+                rgba: Arc::new(vec![1, 2, 3, 4]),
+                serial: 99,
+            }),
+        );
+        d.push(Event::Attach {
+            pane: 1,
+            size: PaneSize {
+                cols: 20,
+                rows: 5,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            state: b"clean".to_vec(),
+        });
+        d.sync();
+        assert!(shared.local(1).is_some());
+        assert!(shared.images.lock().get(&(1, 42)).is_none());
     }
 }
