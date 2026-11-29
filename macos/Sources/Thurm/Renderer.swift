@@ -201,6 +201,15 @@ final class MetalContext: @unchecked Sendable {
         return _commitCount
     }
 
+    /// True when the most recently committed command buffer has not yet completed or errored.
+    var hasInFlightWork: Bool {
+        commitLock.lock()
+        let cb = _lastCommitted
+        commitLock.unlock()
+        guard let cb else { return false }
+        return cb.status != .completed && cb.status != .error
+    }
+
     /// Enqueues and commits `commands` under `commitLock` so Metal queue submission order strictly
     /// matches `_lastCommitted` order (ensuring non-frame helper blits such as glyph atlas growth
     /// always execute ahead of subsequent render passes). Pass `countsAsFrame: false` for
@@ -441,6 +450,11 @@ final class GridSnapshot {
         links = []
         info = newInfo
         valid = true
+    }
+
+    /// Sets Kitty image placements on a test snapshot (tests).
+    func setImages(_ placements: [thurm_image_placement]) {
+        images = placements
     }
 
     func cell(col: Int, row: Int) -> thurm_cell? {
@@ -686,23 +700,44 @@ private struct DrawSegment {
     var texture: MTLTexture?
 }
 
-final class TerminalRenderer {
-    let snapshot = GridSnapshot()
-    private let colors = ColorAdjuster()
+/// Process-shared Kitty image texture budget and cache shared across all `TerminalRenderer`s.
+///
+/// Entries are keyed by `(owner: ObjectIdentifier, image: UInt32)` so multiple panes share one
+/// memory cap while grace-period pruning only expires idle entries belonging to the drawing
+/// renderer. Metal texture allocations, pixel uploads, and texture deallocations always happen
+/// outside the cache lock.
+final class ImageTextureCache: @unchecked Sendable {
+    static let shared = ImageTextureCache(cap: TerminalRenderer.imageTextureBudget)
 
-    private struct CachedImage {
+    struct Key: Hashable {
+        let owner: ObjectIdentifier
+        let image: UInt32
+    }
+
+    struct CachedImage {
         var serial: UInt64
         var texture: MTLTexture
         var origWidth: UInt32
         var origHeight: UInt32
         var lastUsed: CFTimeInterval
+        let bytes: Int
+
+        init(serial: UInt64, texture: MTLTexture, origWidth: UInt32, origHeight: UInt32,
+             lastUsed: CFTimeInterval) {
+            self.serial = serial
+            self.texture = texture
+            self.origWidth = origWidth
+            self.origHeight = origHeight
+            self.lastUsed = lastUsed
+            self.bytes = texture.width * texture.height * 4
+        }
     }
 
     /// An oversized image's texture, filled `nextRow` rows so far, from a `srcWidth`×`srcHeight`
     /// source first seen at serial `startSerial`. A replacement of the same size carries on in
     /// the same texture (`mixed`): rows done are kept, so a stream of replacements can't keep
     /// restarting it and nothing ever shows.
-    private struct PendingDownscale {
+    struct PendingDownscale {
         var startSerial: UInt64
         var mixed: Bool
         var srcWidth: UInt32
@@ -710,17 +745,444 @@ final class TerminalRenderer {
         var texture: MTLTexture
         var nextRow: Int
         var lastUsed: CFTimeInterval
+        let bytes: Int
+
+        init(startSerial: UInt64, mixed: Bool, srcWidth: UInt32, srcHeight: UInt32,
+             texture: MTLTexture, nextRow: Int, lastUsed: CFTimeInterval) {
+            self.startSerial = startSerial
+            self.mixed = mixed
+            self.srcWidth = srcWidth
+            self.srcHeight = srcHeight
+            self.texture = texture
+            self.nextRow = nextRow
+            self.lastUsed = lastUsed
+            self.bytes = texture.width * texture.height * 4
+        }
     }
 
-    private enum ImageLookup {
-        case ready(CachedImage)
-        /// An earlier version, shown while the current one is still being prepared.
-        case stale(CachedImage)
-        case missing
-        /// A texture couldn't be had (allocation failed, or over the memory cap): retried after a
-        /// backoff, showing the earlier version meanwhile if there is one.
-        case retryLater(CachedImage?)
-        case invalid
+    struct Admission {
+        let owner: ObjectIdentifier
+        let replacing: UInt32?
+        let reservedDelta: Int
+        let epoch: UInt64
+    }
+
+    let cap: Int
+    private let lock = NSLock()
+    private var images: [Key: CachedImage] = [:]
+    private var pendingDownscales: [Key: PendingDownscale] = [:]
+    private var pinnedImages: [Key: Int] = [:]
+    private var pinnedPending: [Key: Int] = [:]
+    private var ownerEpochs: [ObjectIdentifier: UInt64] = [:]
+    private var _residentBytes = 0
+    private var reservedBytes = 0
+
+    init(cap: Int) {
+        self.cap = max(0, cap)
+    }
+
+    var residentBytes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _residentBytes
+    }
+
+    var imageCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return images.count
+    }
+
+    var pendingDownscaleCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingDownscales.count
+    }
+
+    func hasImage(owner: ObjectIdentifier, image: UInt32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return images[Key(owner: owner, image: image)] != nil
+    }
+
+    func hasPendingDownscale(owner: ObjectIdentifier, image: UInt32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pendingDownscales[Key(owner: owner, image: image)] != nil
+    }
+
+    func touch(owner: ObjectIdentifier, images ids: [UInt32], now: CFTimeInterval) {
+        guard !ids.isEmpty else { return }
+        lock.lock()
+        for id in ids {
+            let key = Key(owner: owner, image: id)
+            images[key]?.lastUsed = now
+            pendingDownscales[key]?.lastUsed = now
+        }
+        lock.unlock()
+    }
+
+    func touchAndGetImage(owner: ObjectIdentifier, image: UInt32, now: CFTimeInterval) -> CachedImage? {
+        let key = Key(owner: owner, image: image)
+        lock.lock()
+        images[key]?.lastUsed = now
+        let entry = images[key]
+        lock.unlock()
+        return entry
+    }
+
+    func dropPendingDownscale(owner: ObjectIdentifier, image: UInt32) {
+        let key = Key(owner: owner, image: image)
+        var released: [MTLTexture] = []
+        lock.lock()
+        if pinnedPending[key, default: 0] == 0, let removed = pendingDownscales.removeValue(forKey: key) {
+            _residentBytes -= removed.bytes
+            released.append(removed.texture)
+        }
+        lock.unlock()
+        withExtendedLifetime(released) {}
+    }
+
+    /// Makes room for a new texture of `bytes` under `cap`, evicting least recently used
+    /// entries across all owners with `lastUsed < now` (never entries with `lastUsed >= now`).
+    /// When `replacing` is provided, an existing `images[(owner, replacing)]` entry is excluded
+    /// from the eviction candidate total so replacing a visible texture when the budget is full
+    /// succeeds, while preserving that texture until `commitImage` replaces it.
+    func admit(owner: ObjectIdentifier, bytes: Int, replacing: UInt32?, now: CFTimeInterval) -> Admission? {
+        guard bytes >= 0, bytes <= cap else { return nil }
+        let replaceKey = replacing.map { Key(owner: owner, image: $0) }
+        var released: [MTLTexture] = []
+        lock.lock()
+
+        let replaceableOld: CachedImage? = replaceKey.flatMap {
+            pinnedImages[$0, default: 0] == 0 ? images[$0] : nil
+        }
+        let oldBytes = replaceableOld?.bytes ?? 0
+
+        var candidates: [(isPending: Bool, key: Key, bytes: Int, lastUsed: CFTimeInterval)] = []
+        var pinnedOtherBytes = 0
+        candidates.reserveCapacity(images.count + pendingDownscales.count)
+        for (key, entry) in images {
+            if let replaceKey, replaceableOld != nil, key == replaceKey { continue }
+            if pinnedImages[key, default: 0] > 0 {
+                pinnedOtherBytes += entry.bytes
+            } else {
+                candidates.append((isPending: false, key: key, bytes: entry.bytes, lastUsed: entry.lastUsed))
+            }
+        }
+        for (key, entry) in pendingDownscales {
+            if pinnedPending[key, default: 0] > 0 {
+                pinnedOtherBytes += entry.bytes
+            } else {
+                candidates.append((isPending: true, key: key, bytes: entry.bytes, lastUsed: entry.lastUsed))
+            }
+        }
+
+        let (sum1, ov1) = bytes.addingReportingOverflow(reservedBytes)
+        let (adding, ov2) = sum1.addingReportingOverflow(pinnedOtherBytes)
+        if ov1 || ov2 || adding > cap {
+            lock.unlock()
+            return nil
+        }
+
+        let resident = candidates.enumerated().map {
+            (key: $0.offset, bytes: $0.element.bytes, lastUsed: $0.element.lastUsed)
+        }
+        guard let evict = TerminalRenderer.evictions(adding: adding, resident: resident, cap: cap, now: now) else {
+            lock.unlock()
+            return nil
+        }
+
+        for idx in evict {
+            let item = candidates[idx]
+            if item.isPending {
+                if let removed = pendingDownscales.removeValue(forKey: item.key) {
+                    _residentBytes -= removed.bytes
+                    released.append(removed.texture)
+                }
+            } else {
+                if let removed = images.removeValue(forKey: item.key) {
+                    _residentBytes -= removed.bytes
+                    released.append(removed.texture)
+                }
+            }
+        }
+
+        let reservedDelta = max(0, bytes - oldBytes)
+        reservedBytes += reservedDelta
+        var didPin = false
+        if let replaceKey, replaceableOld != nil {
+            pinnedImages[replaceKey, default: 0] += 1
+            didPin = true
+        }
+        let epoch = ownerEpochs[owner, default: 0]
+        lock.unlock()
+        withExtendedLifetime(released) {}
+        return Admission(owner: owner, replacing: didPin ? replacing : nil,
+                         reservedDelta: reservedDelta, epoch: epoch)
+    }
+
+    func cancelAdmission(_ admission: Admission) {
+        lock.lock()
+        reservedBytes -= admission.reservedDelta
+        if let replacing = admission.replacing {
+            let key = Key(owner: admission.owner, image: replacing)
+            let count = pinnedImages[key, default: 0] - 1
+            if count > 0 { pinnedImages[key] = count } else { pinnedImages.removeValue(forKey: key) }
+        }
+        lock.unlock()
+    }
+
+    func commitImage(_ entry: CachedImage, for image: UInt32, admission: Admission) {
+        let key = Key(owner: admission.owner, image: image)
+        var released: [MTLTexture] = []
+        lock.lock()
+        reservedBytes -= admission.reservedDelta
+        if let replacing = admission.replacing {
+            let rKey = Key(owner: admission.owner, image: replacing)
+            let count = pinnedImages[rKey, default: 0] - 1
+            if count > 0 { pinnedImages[rKey] = count } else { pinnedImages.removeValue(forKey: rKey) }
+        }
+        if ownerEpochs[admission.owner, default: 0] == admission.epoch {
+            if let old = images.updateValue(entry, forKey: key) {
+                _residentBytes -= old.bytes
+                released.append(old.texture)
+            }
+            _residentBytes += entry.bytes
+        } else {
+            released.append(entry.texture)
+        }
+        lock.unlock()
+        withExtendedLifetime(released) {}
+    }
+
+    func commitPendingDownscale(_ pending: PendingDownscale, for image: UInt32, admission: Admission) {
+        let key = Key(owner: admission.owner, image: image)
+        var released: [MTLTexture] = []
+        lock.lock()
+        reservedBytes -= admission.reservedDelta
+        if let replacing = admission.replacing {
+            let rKey = Key(owner: admission.owner, image: replacing)
+            let count = pinnedImages[rKey, default: 0] - 1
+            if count > 0 { pinnedImages[rKey] = count } else { pinnedImages.removeValue(forKey: rKey) }
+        }
+        if ownerEpochs[admission.owner, default: 0] == admission.epoch {
+            if let old = pendingDownscales.updateValue(pending, forKey: key) {
+                _residentBytes -= old.bytes
+                if old.texture !== pending.texture {
+                    released.append(old.texture)
+                }
+            }
+            _residentBytes += pending.bytes
+        } else {
+            released.append(pending.texture)
+        }
+        lock.unlock()
+        withExtendedLifetime(released) {}
+    }
+
+    func checkoutPendingDownscale(owner: ObjectIdentifier, image: UInt32,
+                                  srcWidth: UInt32, srcHeight: UInt32,
+                                  dstWidth: Int, dstHeight: Int,
+                                  now: CFTimeInterval) -> (pending: PendingDownscale, epoch: UInt64)? {
+        let key = Key(owner: owner, image: image)
+        var released: [MTLTexture] = []
+        lock.lock()
+        guard var existing = pendingDownscales[key] else {
+            lock.unlock()
+            return nil
+        }
+        if existing.srcWidth == srcWidth && existing.srcHeight == srcHeight
+            && existing.texture.width == dstWidth && existing.texture.height == dstHeight {
+            existing.lastUsed = now
+            pendingDownscales[key] = existing
+            pinnedPending[key, default: 0] += 1
+            let epoch = ownerEpochs[owner, default: 0]
+            lock.unlock()
+            return (existing, epoch)
+        }
+        if pinnedPending[key, default: 0] == 0, let removed = pendingDownscales.removeValue(forKey: key) {
+            _residentBytes -= removed.bytes
+            released.append(removed.texture)
+        }
+        lock.unlock()
+        withExtendedLifetime(released) {}
+        return nil
+    }
+
+    func savePendingDownscale(_ pending: PendingDownscale, for image: UInt32,
+                              owner: ObjectIdentifier, epoch: UInt64) {
+        let key = Key(owner: owner, image: image)
+        var released: [MTLTexture] = []
+        lock.lock()
+        let pinCount = pinnedPending[key, default: 0] - 1
+        if pinCount > 0 { pinnedPending[key] = pinCount } else { pinnedPending.removeValue(forKey: key) }
+        if ownerEpochs[owner, default: 0] == epoch {
+            if let old = pendingDownscales.updateValue(pending, forKey: key) {
+                _residentBytes -= old.bytes
+                if old.texture !== pending.texture {
+                    released.append(old.texture)
+                }
+            }
+            _residentBytes += pending.bytes
+        } else {
+            released.append(pending.texture)
+        }
+        lock.unlock()
+        withExtendedLifetime(released) {}
+    }
+
+    func promotePendingDownscale(_ entry: CachedImage, for image: UInt32,
+                                 owner: ObjectIdentifier, epoch: UInt64) {
+        let key = Key(owner: owner, image: image)
+        var released: [MTLTexture] = []
+        lock.lock()
+        let pinCount = pinnedPending[key, default: 0] - 1
+        if pinCount > 0 { pinnedPending[key] = pinCount } else { pinnedPending.removeValue(forKey: key) }
+        if let pending = pendingDownscales.removeValue(forKey: key) {
+            _residentBytes -= pending.bytes
+            if pending.texture !== entry.texture {
+                released.append(pending.texture)
+            }
+        }
+        if ownerEpochs[owner, default: 0] == epoch {
+            if let old = images.updateValue(entry, forKey: key) {
+                _residentBytes -= old.bytes
+                released.append(old.texture)
+            }
+            _residentBytes += entry.bytes
+        } else {
+            released.append(entry.texture)
+        }
+        lock.unlock()
+        withExtendedLifetime(released) {}
+    }
+
+    /// Expires entries of `owner` only whose `now - lastUsed >= grace`. Other renderers' entries
+    /// stay cached until their own grace check or LRU eviction when the shared cap is reached.
+    func prune(owner: ObjectIdentifier, now: CFTimeInterval, grace: CFTimeInterval) {
+        var released: [MTLTexture] = []
+        lock.lock()
+        let expiredImages = images.compactMap { (key, entry) -> Key? in
+            guard key.owner == owner, pinnedImages[key, default: 0] == 0,
+                  now - entry.lastUsed >= grace else { return nil }
+            return key
+        }
+        for key in expiredImages {
+            if let removed = images.removeValue(forKey: key) {
+                _residentBytes -= removed.bytes
+                released.append(removed.texture)
+            }
+        }
+        let expiredPending = pendingDownscales.compactMap { (key, entry) -> Key? in
+            guard key.owner == owner, pinnedPending[key, default: 0] == 0,
+                  now - entry.lastUsed >= grace else { return nil }
+            return key
+        }
+        for key in expiredPending {
+            if let removed = pendingDownscales.removeValue(forKey: key) {
+                _residentBytes -= removed.bytes
+                released.append(removed.texture)
+            }
+        }
+        lock.unlock()
+        withExtendedLifetime(released) {}
+    }
+
+    /// Removes every entry owned by `owner`. Pass `retire: true` from `TerminalRenderer.deinit`.
+    func removeAll(owner: ObjectIdentifier, retire: Bool = false) {
+        var released: [MTLTexture] = []
+        lock.lock()
+        if retire {
+            ownerEpochs.removeValue(forKey: owner)
+        } else {
+            ownerEpochs[owner, default: 0] &+= 1
+        }
+        let imageKeys = images.keys.filter { $0.owner == owner }
+        for key in imageKeys {
+            if let removed = images.removeValue(forKey: key) {
+                _residentBytes -= removed.bytes
+                released.append(removed.texture)
+            }
+        }
+        let pendingKeys = pendingDownscales.keys.filter { $0.owner == owner }
+        for key in pendingKeys {
+            if let removed = pendingDownscales.removeValue(forKey: key) {
+                _residentBytes -= removed.bytes
+                released.append(removed.texture)
+            }
+        }
+        lock.unlock()
+        withExtendedLifetime(released) {}
+    }
+}
+
+enum ImageLookup {
+    case ready(ImageTextureCache.CachedImage)
+    /// An earlier version, shown while the current one is still being prepared.
+    case stale(ImageTextureCache.CachedImage)
+    case missing
+    /// A texture couldn't be had (allocation failed, or over the memory cap): retried after a
+    /// backoff, showing the earlier version meanwhile if there is one.
+    case retryLater(ImageTextureCache.CachedImage?)
+    case invalid
+}
+
+struct ImageProvider {
+    var serial: (_ pane: PaneKey, _ image: UInt32) -> UInt64?
+    var withPixels: (_ pane: PaneKey, _ image: UInt32,
+                     _ body: (UInt32, UInt32, UnsafePointer<UInt8>?) -> ImageLookup) -> ImageLookup?
+
+    static var live: ImageProvider {
+        ImageProvider(
+            serial: { key, image in
+                guard let client = Core.shared.client(for: key.host) else { return nil }
+                return thurm_image_serial(client, key.id, image)
+            },
+            withPixels: { key, image, body in
+                guard let client = Core.shared.client(for: key.host) else { return nil }
+                var width: UInt32 = 0
+                var height: UInt32 = 0
+                var pixels: UnsafePointer<UInt8>? = nil
+                guard thurm_image_lock(client, key.id, image, &width, &height, &pixels) else { return nil }
+                defer { thurm_image_unlock(client, key.id, image) }
+                return body(width, height, pixels)
+            }
+        )
+    }
+}
+
+final class TerminalRenderer {
+    let snapshot = GridSnapshot()
+    private let colors = ColorAdjuster()
+    private let imageCache: ImageTextureCache
+    private let imageProvider: ImageProvider
+    private let maxImageDim: Int
+    private let maxSingleImageBytes: Int
+    private let downsamplePixelsPerDraw: Int
+    private let nowProvider: () -> CFTimeInterval
+    private var ownerID: ObjectIdentifier { ObjectIdentifier(self) }
+
+    convenience init(imageCache: ImageTextureCache = .shared) {
+        self.init(imageCache: imageCache, imageProvider: .live)
+    }
+
+    internal init(imageCache: ImageTextureCache,
+                  imageProvider: ImageProvider,
+                  maxImageDim: Int = TerminalRenderer.maxImageTextureDim,
+                  maxSingleImageBytes: Int = TerminalRenderer.maxSingleImageTextureBytes,
+                  downsampleBudget: Int = TerminalRenderer.downsampleBudget,
+                  now: @escaping () -> CFTimeInterval = { CACurrentMediaTime() }) {
+        self.imageCache = imageCache
+        self.imageProvider = imageProvider
+        self.maxImageDim = maxImageDim
+        self.maxSingleImageBytes = maxSingleImageBytes
+        self.downsamplePixelsPerDraw = downsampleBudget
+        self.nowProvider = now
+    }
+
+    deinit {
+        imageCache.removeAll(owner: ObjectIdentifier(self), retire: true)
     }
 
     private var backgrounds: [QuadInstance] = []
@@ -729,11 +1191,6 @@ final class TerminalRenderer {
     private var decorations: [QuadInstance] = []
     private var cursorOver: [QuadInstance] = []
     private var overlay: [QuadInstance] = []
-    /// Uploaded kitty images by id, with the serial of the pixels they hold and when they
-    /// were last drawn (textures of images scrolled off stay a moment in case they return).
-    private var imageTextures: [UInt32: CachedImage] = [:]
-    /// Oversized images part way through their downscale, by id (see `imageEntry`).
-    private var pendingDownscales: [UInt32: PendingDownscale] = [:]
     /// Source pixels this draw may still box-filter.
     private var downsampleBudgetLeft = 0
     private static let imageGrace: CFTimeInterval = 2
@@ -756,7 +1213,7 @@ final class TerminalRenderer {
     /// Whether to draw again now. While a retry waits (`retryAt` not yet due) this is false; a
     /// view keeps its display link ticking while `retryAt` is set, without drawing.
     var wantsAnotherFrame: Bool {
-        immediateFrame || retryAt.map { CACurrentMediaTime() >= $0 } == true
+        immediateFrame || retryAt.map { nowProvider() >= $0 } == true
     }
 
     private func retryLater(_ now: CFTimeInterval) {
@@ -772,8 +1229,7 @@ final class TerminalRenderer {
     /// renderer can show another pane without reallocating its `MTLBuffer`s.
     func reset() {
         snapshot.reset()
-        imageTextures.removeAll()
-        pendingDownscales.removeAll()
+        imageCache.removeAll(owner: ownerID)
         immediateFrame = false
         retryAt = nil
         retryDelay = Self.minRetryDelay
@@ -789,8 +1245,7 @@ final class TerminalRenderer {
 
     /// Drops all uploaded Kitty image textures immediately (e.g. under iOS memory pressure).
     func purgeImageTextures() {
-        imageTextures.removeAll(keepingCapacity: false)
-        pendingDownscales.removeAll(keepingCapacity: false)
+        imageCache.removeAll(owner: ownerID)
         // The last frame's segments hold the textures they drew; drop them too so an idle pane
         // releases its images now rather than at the next draw.
         segments.removeAll(keepingCapacity: true)
@@ -816,6 +1271,27 @@ final class TerminalRenderer {
         return color
     }
 
+    /// Clamps `full` and smooth-scroll `clip` scissor rects strictly inside
+    /// `(0...drawableWidth, 0...drawableHeight)` so Metal validation never aborts during live
+    /// resize, scale changes, or negative/oversized padding.
+    static func scissorRects(viewportWidth: Int, viewportHeight: Int,
+                             drawableWidth: Int, drawableHeight: Int,
+                             padY: Int, scrollY: Float, gridHeight: Int) -> (full: MTLScissorRect, clip: MTLScissorRect) {
+        let dw = max(0, drawableWidth)
+        let dh = max(0, drawableHeight)
+        let maxW = min(max(0, viewportWidth), dw)
+        let maxH = min(max(0, viewportHeight), dh)
+        let full = MTLScissorRect(x: 0, y: 0, width: maxW, height: maxH)
+        guard scrollY > 0 else { return (full, full) }
+        let top = max(0, min(padY, maxH))
+        let positiveGrid = max(0, gridHeight)
+        let sum = padY.addingReportingOverflow(positiveGrid)
+        let rawBottom = sum.overflow ? (padY >= 0 ? maxH : 0) : sum.partialValue
+        let bottom = max(top, min(rawBottom, maxH))
+        let clip = MTLScissorRect(x: 0, y: top, width: maxW, height: bottom - top)
+        return (full, clip)
+    }
+
     @discardableResult
     func draw(layer: CAMetalLayer, params p: RenderParams) -> Bool {
         guard let ctx = MetalContext.shared else { return false }
@@ -832,7 +1308,7 @@ final class TerminalRenderer {
             }
         }
         // Shared by both `buildQuads` passes below: the bound is per draw.
-        downsampleBudgetLeft = Self.downsampleBudget
+        downsampleBudgetLeft = downsamplePixelsPerDraw
         // Rasterizing a glyph can wipe a full atlas; quads built before that point to stale
         // texels, so build again against the fresh atlas.
         let epochs = (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color?.epoch ?? 0)
@@ -842,6 +1318,10 @@ final class TerminalRenderer {
         }
 
         guard let drawable = layer.nextDrawable() else { return false }
+        let drawableWidth = drawable.texture.width
+        let drawableHeight = drawable.texture.height
+        guard drawableWidth > 0, drawableHeight > 0 else { return false }
+
         let bgColor = snapshot.valid ? snapshot.info.background : p.themeBackground
         let clear = p.backgroundInLayer ? SIMD4<Float>.zero : rgba(bgColor, p.opacity)
         let pass = MTLRenderPassDescriptor()
@@ -876,7 +1356,10 @@ final class TerminalRenderer {
         append(overlay)
 
         encoder.setRenderPipelineState(ctx.pipeline)
-        var uniforms = SIMD2<Float>(Float(p.viewportWidth), Float(p.viewportHeight))
+        encoder.setViewport(MTLViewport(originX: 0, originY: 0,
+                                        width: Double(drawableWidth), height: Double(drawableHeight),
+                                        znear: 0, zfar: 1))
+        var uniforms = SIMD2<Float>(Float(drawableWidth), Float(drawableHeight))
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
         var displayP3: UInt32 = p.colors.displayP3 ? 1 : 0
         encoder.setFragmentBytes(&displayP3, length: MemoryLayout<UInt32>.stride, index: 0)
@@ -894,16 +1377,18 @@ final class TerminalRenderer {
                 commands.addCompletedHandler { _ in inFlight.signal() }
                 encoder.setVertexBuffer(buffer, offset: 0, index: 0)
                 // While smooth scrolling, clip the shifted grid to the padded text area.
-                let full = MTLScissorRect(x: 0, y: 0, width: p.viewportWidth, height: p.viewportHeight)
-                var clip = full
-                if p.scrollY > 0, snapshot.valid {
-                    let top = min(p.padY, p.viewportHeight)
-                    let height = min(snapshot.rows * p.shaper.cellHeight, p.viewportHeight - top)
-                    clip = MTLScissorRect(x: 0, y: top, width: p.viewportWidth, height: max(0, height))
-                }
+                let rects = Self.scissorRects(viewportWidth: p.viewportWidth,
+                                              viewportHeight: p.viewportHeight,
+                                              drawableWidth: drawableWidth,
+                                              drawableHeight: drawableHeight,
+                                              padY: p.padY,
+                                              scrollY: snapshot.valid ? p.scrollY : 0,
+                                              gridHeight: snapshot.valid ? snapshot.rows * p.shaper.cellHeight : 0)
                 for (i, seg) in segments.enumerated() {
                     if i == overlayStart { encoder.setRenderPipelineState(ctx.coverPipeline) }
-                    encoder.setScissorRect(i >= overlayStart ? full : clip)
+                    let scissor = i >= overlayStart ? rects.full : rects.clip
+                    guard scissor.width > 0, scissor.height > 0 else { continue }
+                    encoder.setScissorRect(scissor)
                     encoder.setVertexBufferOffset(seg.start * stride, index: 0)
                     encoder.setFragmentTexture(seg.texture ?? ctx.emptyTexture, index: 2)
                     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
@@ -1083,7 +1568,7 @@ final class TerminalRenderer {
                     else {
                         // Only an allocation failure is worth another try; empty glyphs stay
                         // empty.
-                        retryLater(CACurrentMediaTime())
+                        retryLater(nowProvider())
                         continue
                     }
                     if entry.isEmpty { continue }
@@ -1204,23 +1689,19 @@ final class TerminalRenderer {
         -> ([(QuadInstance, MTLTexture)], [(QuadInstance, MTLTexture)]) {
         var below: [(QuadInstance, MTLTexture)] = []
         var above: [(QuadInstance, MTLTexture)] = []
-        let now = CACurrentMediaTime()
+        let now = nowProvider()
         defer {
-            // Evict textures of images not shown for a while.
-            imageTextures = imageTextures.filter { now - $0.value.lastUsed < Self.imageGrace }
-            pendingDownscales = pendingDownscales.filter { now - $0.value.lastUsed < Self.imageGrace }
+            // Evict textures of images not shown for a while (only this renderer's).
+            imageCache.prune(owner: ownerID, now: now, grace: Self.imageGrace)
         }
         guard snapshot.valid, !snapshot.images.isEmpty else { return (below, above) }
         let cw = Float(p.shaper.cellWidth)
         let ch = Float(p.shaper.cellHeight)
         // Everything placed this draw is in use before any texture is admitted, so making room
         // for one never evicts another shown in the same frame.
+        imageCache.touch(owner: ownerID, images: snapshot.images.map(\.image), now: now)
         for placement in snapshot.images {
-            imageTextures[placement.image]?.lastUsed = now
-            pendingDownscales[placement.image]?.lastUsed = now
-        }
-        for placement in snapshot.images {
-            let cached: CachedImage
+            let cached: ImageTextureCache.CachedImage
             switch imageEntry(for: placement.image, pane: p.pane, device: device, now: now) {
             case .ready(let entry):
                 cached = entry
@@ -1264,74 +1745,81 @@ final class TerminalRenderer {
         return (below, above)
     }
 
-    private func imageEntry(for image: UInt32, pane key: PaneKey, device: MTLDevice, now: CFTimeInterval) -> ImageLookup {
-        guard let client = Core.shared.client(for: key.host) else { return .missing }
-        let pane = key.id
-        // The serial changes when the image is replaced under the same id.
-        let serial = thurm_image_serial(client, pane, image)
-        if var cached = imageTextures[image], cached.serial == serial {
-            cached.lastUsed = now
-            imageTextures[image] = cached
+    internal func imageEntry(for image: UInt32, pane key: PaneKey, device: MTLDevice,
+                             now: CFTimeInterval) -> ImageLookup {
+        guard let serial = imageProvider.serial(key, image) else { return .missing }
+        if let cached = imageCache.touchAndGetImage(owner: ownerID, image: image, now: now),
+           cached.serial == serial {
             return .ready(cached)
         }
-        var width: UInt32 = 0
-        var height: UInt32 = 0
-        var pixels: UnsafePointer<UInt8>? = nil
-        guard thurm_image_lock(client, pane, image, &width, &height, &pixels) else { return .missing }
-        defer { thurm_image_unlock(client, pane, image) }
-        guard let src = pixels, width > 0, height > 0, width <= 16384, height <= 16384 else { return .invalid }
-
-        let maxTexDim = UInt32(Self.maxImageTextureDim)
-
-        let tex: MTLTexture
-        if width <= maxTexDim && height <= maxTexDim {
-            // A downscale of an earlier, oversized version is moot now.
-            pendingDownscales[image] = nil
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: Int(width),
-                                                                height: Int(height), mipmapped: false)
-            desc.usage = [.shaderRead]
-            guard let made = device.makeTexture(descriptor: desc) else {
-                return .retryLater(imageTextures[image])
+        return imageProvider.withPixels(key, image) { width, height, pixels in
+            guard let src = pixels, width > 0, height > 0, width <= 16384, height <= 16384 else {
+                return .invalid
             }
-            made.replace(region: MTLRegionMake2D(0, 0, Int(width), Int(height)), mipmapLevel: 0,
-                         withBytes: src, bytesPerRow: Int(width) * 4)
-            tex = made
-        } else {
-            // Downscale oversized Kitty images (iOS) to fit the GPU budget. The box filter reads
-            // every source pixel, so it runs a slice at a time: each draw spends at most
+
+            guard let (dstW, dstH) = Self.downscaleTarget(width: Int(width), height: Int(height),
+                                                          maxDim: maxImageDim,
+                                                          maxBytes: maxSingleImageBytes)
+            else {
+                // Direct upload: drop any moot downscale of an earlier oversized version first.
+                imageCache.dropPendingDownscale(owner: ownerID, image: image)
+                let earlier = imageCache.touchAndGetImage(owner: ownerID, image: image, now: now)
+                let bytes = Int(width) * Int(height) * 4
+                guard let admission = admitImageTexture(bytes: bytes, replacing: image, now: now) else {
+                    return .retryLater(earlier)
+                }
+                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: Int(width),
+                                                                    height: Int(height), mipmapped: false)
+                desc.usage = [.shaderRead]
+                guard let made = device.makeTexture(descriptor: desc) else {
+                    imageCache.cancelAdmission(admission)
+                    return .retryLater(earlier)
+                }
+                made.replace(region: MTLRegionMake2D(0, 0, Int(width), Int(height)), mipmapLevel: 0,
+                             withBytes: src, bytesPerRow: Int(width) * 4)
+                let entry = ImageTextureCache.CachedImage(serial: serial, texture: made,
+                                                          origWidth: width, origHeight: height,
+                                                          lastUsed: now)
+                imageCache.commitImage(entry, for: image, admission: admission)
+                return .ready(entry)
+            }
+
+            // Downscale oversized Kitty images to fit both dimension and byte caps. The box filter
+            // reads every source pixel, so it runs a slice at a time: each draw spends at most
             // `downsampleBudget` source pixels over all images, and the image is skipped (another
             // frame requested) until its texture is complete. Rows go up in bands through one
             // small buffer, never a destination-sized scratch image.
-            let ratio = min(Double(maxTexDim) / Double(width), Double(maxTexDim) / Double(height))
-            let dstW = max(1, Int((Double(width) * ratio).rounded(.down)))
-            let dstH = max(1, Int((Double(height) * ratio).rounded(.down)))
-            // An earlier version of this image, shown until this one is ready.
-            let stale: CachedImage? = imageTextures[image].map {
-                var s = $0
-                s.lastUsed = now
-                imageTextures[image] = s
-                return s
-            }
+            let stale = imageCache.touchAndGetImage(owner: ownerID, image: image, now: now)
             let waiting: ImageLookup = stale.map { .stale($0) } ?? .missing
-            var job: PendingDownscale
-            if var p = pendingDownscales[image], p.srcWidth == width, p.srcHeight == height {
-                if serial != p.startSerial { p.mixed = true }
-                job = p
+            var job: ImageTextureCache.PendingDownscale
+            var checkedOutEpoch: UInt64 = 0
+            var newAdmission: ImageTextureCache.Admission? = nil
+            if var existing = imageCache.checkoutPendingDownscale(
+                owner: ownerID, image: image, srcWidth: width, srcHeight: height,
+                dstWidth: dstW, dstHeight: dstH, now: now
+            ) {
+                if serial != existing.pending.startSerial { existing.pending.mixed = true }
+                job = existing.pending
+                checkedOutEpoch = existing.epoch
             } else {
-                pendingDownscales[image] = nil
                 // No texture for a job this draw can't start on: the next draw makes it.
                 guard downsampleBudgetLeft > 0 else { return waiting }
                 // Over the texture memory cap even after evicting what this draw doesn't show:
                 // tried again after a backoff (images shown less recently age out meanwhile).
-                guard admitImageTexture(bytes: dstW * dstH * 4, now: now) else {
+                guard let admission = admitImageTexture(bytes: dstW * dstH * 4, replacing: nil, now: now) else {
                     return .retryLater(stale)
                 }
                 let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: dstW,
                                                                     height: dstH, mipmapped: false)
                 desc.usage = [.shaderRead]
-                guard let made = device.makeTexture(descriptor: desc) else { return .retryLater(stale) }
-                job = PendingDownscale(startSerial: serial, mixed: false, srcWidth: width, srcHeight: height,
-                                       texture: made, nextRow: 0, lastUsed: now)
+                guard let made = device.makeTexture(descriptor: desc) else {
+                    imageCache.cancelAdmission(admission)
+                    return .retryLater(stale)
+                }
+                job = ImageTextureCache.PendingDownscale(startSerial: serial, mixed: false,
+                                                         srcWidth: width, srcHeight: height,
+                                                         texture: made, nextRow: 0, lastUsed: now)
+                newAdmission = admission
             }
             job.lastUsed = now
             let horizontal = Self.horizontalVisits(srcWidth: Int(width), dstWidth: dstW)
@@ -1357,60 +1845,94 @@ final class TerminalRenderer {
                 downsampleBudgetLeft -= cost
             }
             guard job.nextRow >= dstH else {
-                pendingDownscales[image] = job
+                if let admission = newAdmission {
+                    imageCache.commitPendingDownscale(job, for: image, admission: admission)
+                } else {
+                    imageCache.savePendingDownscale(job, for: image, owner: ownerID, epoch: checkedOutEpoch)
+                }
                 return waiting
             }
-            pendingDownscales[image] = nil
             if job.mixed {
-                // Rows from more than one version: shown now, but filed under the version it
-                // started from, so the current one is prepared next (with this one showing).
-                let entry = CachedImage(serial: job.startSerial, texture: job.texture, origWidth: width,
-                                        origHeight: height, lastUsed: now)
-                imageTextures[image] = entry
-                return .ready(entry)
+                // Rows from more than one version: shown now, filed under the version it started
+                // from, and returned as `.stale` so the replacement frame schedules immediately.
+                let entry = ImageTextureCache.CachedImage(serial: job.startSerial, texture: job.texture,
+                                                          origWidth: width, origHeight: height, lastUsed: now)
+                if let admission = newAdmission {
+                    imageCache.commitImage(entry, for: image, admission: admission)
+                } else {
+                    imageCache.promotePendingDownscale(entry, for: image, owner: ownerID, epoch: checkedOutEpoch)
+                }
+                return .stale(entry)
             }
-            tex = job.texture
-        }
-        let entry = CachedImage(serial: serial, texture: tex, origWidth: width, origHeight: height, lastUsed: now)
-        imageTextures[image] = entry
-        return .ready(entry)
+            let entry = ImageTextureCache.CachedImage(serial: serial, texture: job.texture,
+                                                      origWidth: width, origHeight: height, lastUsed: now)
+            if let admission = newAdmission {
+                imageCache.commitImage(entry, for: image, admission: admission)
+            } else {
+                imageCache.promotePendingDownscale(entry, for: image, owner: ownerID, epoch: checkedOutEpoch)
+            }
+            return .ready(entry)
+        } ?? .missing
     }
 
     /// Forget cached image textures (e.g. after reconnecting).
     func resetImages() {
-        imageTextures.removeAll()
-        pendingDownscales.removeAll()
+        imageCache.removeAll(owner: ownerID)
     }
 
-    /// Makes room for a new image texture of `bytes` under `imageTextureBudget`, evicting the
-    /// least recently drawn textures this draw doesn't use. False when it can't fit.
-    private func admitImageTexture(bytes: Int, now: CFTimeInterval) -> Bool {
-        // Keys: image id × 2, + 1 for a downscale in progress.
-        var resident: [(key: Int, bytes: Int, lastUsed: Double)] = []
-        for (id, c) in imageTextures {
-            resident.append((Int(id) * 2, c.texture.width * c.texture.height * 4, c.lastUsed))
-        }
-        for (id, j) in pendingDownscales {
-            resident.append((Int(id) * 2 + 1, j.texture.width * j.texture.height * 4, j.lastUsed))
-        }
-        guard let evict = Self.evictions(adding: bytes, resident: resident,
-                                         cap: Self.imageTextureBudget, now: now) else { return false }
-        for key in evict {
-            let id = UInt32(key / 2)
-            if key % 2 == 0 { imageTextures[id] = nil } else { pendingDownscales[id] = nil }
-        }
-        return true
+    /// Makes room for a new image texture of `bytes` in the shared `imageCache`, evicting the
+    /// least recently drawn textures this draw doesn't use. Nil when it can't fit.
+    private func admitImageTexture(bytes: Int, replacing: UInt32?,
+                                   now: CFTimeInterval) -> ImageTextureCache.Admission? {
+        imageCache.admit(owner: ownerID, bytes: bytes, replacing: replacing, now: now)
     }
 
     /// The largest image texture side; bigger images are downscaled to fit.
     #if os(iOS)
     static let maxImageTextureDim = 4096
+    static let imageTextureBudget = 128 * 1024 * 1024
     #else
     static let maxImageTextureDim = 16384
+    static let imageTextureBudget = 256 * 1024 * 1024
     #endif
-    /// The most texture memory images may hold when a downscale needs a new texture: room for
-    /// two of the largest (an image's earlier version and its replacement).
-    static let imageTextureBudget = 2 * maxImageTextureDim * maxImageTextureDim * 4
+    static let maxSingleImageTextureBytes = imageTextureBudget / 2
+
+    private static func textureBytesExceed(_ w: Int, _ h: Int, maxBytes: Int) -> Bool {
+        let (px, ov1) = w.multipliedReportingOverflow(by: h)
+        if ov1 { return true }
+        let (bytes, ov2) = px.multipliedReportingOverflow(by: 4)
+        return ov2 || bytes > maxBytes
+    }
+
+    /// Computes downscale target dimensions when an image exceeds `maxDim` on either side or
+    /// `maxBytes` as uncompressed RGBA8, returning `nil` when direct upload fits both limits.
+    static func downscaleTarget(width: Int, height: Int,
+                                maxDim: Int, maxBytes: Int) -> (width: Int, height: Int)? {
+        guard width > 0, height > 0, maxDim > 0, maxBytes > 0 else { return nil }
+        if width <= maxDim && height <= maxDim && !textureBytesExceed(width, height, maxBytes: maxBytes) {
+            return nil
+        }
+        var ratio = min(Double(maxDim) / Double(width), Double(maxDim) / Double(height))
+        let rawBytes = Double(width) * Double(height) * 4
+        if rawBytes > Double(maxBytes) {
+            ratio = min(ratio, sqrt(Double(maxBytes) / rawBytes))
+        }
+        var dstW = max(1, min(maxDim, Int((Double(width) * ratio).rounded(.down))))
+        var dstH = max(1, min(maxDim, Int((Double(height) * ratio).rounded(.down))))
+        while textureBytesExceed(dstW, dstH, maxBytes: maxBytes) {
+            if dstW == 1 && dstH == 1 { break }
+            if dstH == 1 {
+                dstW = max(1, min(dstW - 1, maxBytes / 4))
+            } else if dstW == 1 {
+                dstH = max(1, min(dstH - 1, maxBytes / 4))
+            } else if dstW >= dstH {
+                dstW -= 1
+            } else {
+                dstH -= 1
+            }
+        }
+        return (dstW, dstH)
+    }
 
     /// Which `resident` textures to evict so `bytes` more fit under `cap`: the least recently
     /// drawn first, never one drawn this draw (`lastUsed == now`). Nil when it can't fit.
