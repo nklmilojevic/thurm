@@ -53,14 +53,15 @@ pub fn resume_input(shell: &str, argv: &[String]) -> Result<Vec<u8>, String> {
             "automatic agent resume is not supported for shell {name}"
         ));
     }
-    let command = argv
-        .iter()
-        .map(|a| crate::shell::shell_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let mut quoted = Vec::with_capacity(argv.len());
+    for a in argv {
+        quoted.push(crate::shell::try_shell_quote(a)?);
+    }
+    let command = quoted.join(" ");
     // A separate shell prevents reported names such as `exit` from closing the pane shell.
-    let script = format!("exec {command}");
-    Ok(format!("/bin/sh -c {}\r", crate::shell::shell_quote(&script)).into_bytes())
+    let script = format!("exec -- {command}");
+    let outer = crate::shell::try_quote_for_shell(shell, &script)?;
+    Ok(format!("/bin/sh -c {outer}\r").into_bytes())
 }
 
 fn identifier(value: &str) -> bool {
@@ -780,6 +781,61 @@ mod tests {
                 .unwrap()
                 .starts_with(b"/bin/sh -c ")
         );
+    }
+
+    #[test]
+    fn resume_input_safely_quotes_payloads_for_fish_and_posix_shells() {
+        use std::path::PathBuf;
+        let dir = std::env::temp_dir().join(format!("thurm-resume-inp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("pwned");
+        let out_file = dir.join("out");
+
+        let payloads = [
+            format!("foo\\' ; touch {} ; echo '", marker.display()),
+            "foo\\".to_owned(),
+            "a\\\\b".to_owned(),
+            "%self".to_owned(),
+            format!("$(touch {})", marker.display()),
+            String::new(),
+        ];
+
+        let mut shells = vec![PathBuf::from("/bin/sh")];
+        if let Some(fish) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .chain([PathBuf::from("/bin"), PathBuf::from("/usr/bin")])
+            .map(|d| d.join("fish"))
+            .find(|p| p.is_file())
+        {
+            shells.push(fish);
+        }
+
+        for shell in &shells {
+            let s = shell.to_str().unwrap();
+            for p in &payloads {
+                let argv = vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "printf '%s' \"$1\" > \"$2\"".to_owned(),
+                    "sh".to_owned(),
+                    p.clone(),
+                    out_file.display().to_string(),
+                ];
+                let bytes = resume_input(s, &argv).unwrap();
+                let line = std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .strip_suffix('\r')
+                    .unwrap();
+                let st = std::process::Command::new(shell)
+                    .args(["-c", line])
+                    .status()
+                    .unwrap();
+                assert!(st.success(), "{s}: {line}");
+                assert!(!marker.exists(), "{s} executed injection for {p:?}");
+                assert_eq!(std::fs::read_to_string(&out_file).unwrap(), *p);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

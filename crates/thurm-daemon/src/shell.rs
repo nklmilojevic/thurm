@@ -288,14 +288,12 @@ fn spawn_options_with(
         .resume_hook
         .filter(|_| cfg.terminal.shell_integration && l.integration_dir.is_some())
         .filter(|(_, ticket)| is_resume_ticket(ticket));
-    // fish runs its `-C` command after config.fish: the ticket goes there, never into the
-    // environment that config.fish's programs inherit.
+    // fish captures and removes THURM_RESUME_* at the top of thurm.fish (before
+    // config.fish runs), and triggers resume only from `-C` via `__thurm_resume_ready`
+    // so the ticket never appears in `fish`'s argv.
     let fish_hook = resume_hook.is_some() && interactive_shell_name(cfg) == "fish";
     let (resume_exec, resume_ticket) = resume_hook
-        .map(|(exec, ticket)| {
-            let ticket = if fish_hook { "" } else { ticket };
-            (exec.display().to_string(), ticket.to_owned())
-        })
+        .map(|(exec, ticket)| (exec.display().to_string(), ticket.to_owned()))
         .unwrap_or_default();
     env.push((ENV_RESUME_EXEC.into(), resume_exec));
     env.push((ENV_RESUME_TICKET.into(), resume_ticket));
@@ -314,12 +312,7 @@ fn spawn_options_with(
     // profile applies and quoting works like in an interactive shell).
     if let Some(cmd) = l.command.filter(|c| !c.is_empty()) {
         let shell = user_shell();
-        let line = cmd
-            .iter()
-            .map(|a| shell_quote(a))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let line = exec_line(&line, shims);
+        let line = explicit_command_line(&shell, &cmd, shims);
         return SpawnOptions {
             program: shell,
             args: vec!["-l".into(), "-c".into(), line],
@@ -375,15 +368,15 @@ fn spawn_options_with(
                 env.push(("XDG_DATA_DIRS".into(), format!("{}:{base}", dir.display())));
                 // A system-wide fish setup may replace XDG_DATA_DIRS before fish reads it: the
                 // resume hook must load regardless (a second load does nothing).
-                if fish_hook && let Some((_, ticket)) = resume_hook {
+                if fish_hook {
                     let script = dir.join("fish/vendor_conf.d/thurm.fish");
                     set_env(&mut env, ENV_RESUME_INIT, script.display().to_string());
-                    // A fixed command: the ticket (checked hex) is its only data, the script
-                    // path comes from the environment.
-                    let init = format!(
-                        "set -g __thurm_resume_ticket {ticket}; set -l f $THURM_RESUME_INIT; \
-                         set -e THURM_RESUME_INIT; builtin source -- $f"
-                    );
+                    // A fixed secret-free command: the ticket and script path stay in the
+                    // environment (captured and removed before config.fish runs).
+                    let init = "set -l f $THURM_RESUME_INIT; set -e THURM_RESUME_INIT; \
+                                if test -n \"$f\"; set -g __thurm_resume_ready 1; \
+                                builtin source -- $f; end"
+                        .to_owned();
                     // Options go before a configured `--` (after it fish reads a script name).
                     let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
                     args.splice(at..at, ["-C".to_owned(), init]);
@@ -499,6 +492,15 @@ fn exec_line(line: &str, shims: bool) -> String {
     }
 }
 
+fn explicit_command_line(shell: &str, cmd: &[String], shims: bool) -> String {
+    let line = cmd
+        .iter()
+        .map(|a| quote_for_shell(shell, a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    exec_line(&line, shims)
+}
+
 /// Directory holding the `thurm` CLI next to this daemon (`Thurm.app/Contents/Helpers`).
 /// The shell integration appends it to PATH so agents in panes can drive the terminal.
 pub fn cli_dir() -> Option<PathBuf> {
@@ -516,6 +518,60 @@ pub fn shell_quote(s: &str) -> String {
         return s.to_owned();
     }
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub fn try_shell_quote(s: &str) -> Result<String, &'static str> {
+    if s.contains('\0') {
+        return Err("shell argument contains NUL byte");
+    }
+    Ok(shell_quote(s))
+}
+
+pub fn fish_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:,@+".contains(c))
+    {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            _ => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub fn try_fish_quote(s: &str) -> Result<String, &'static str> {
+    if s.contains('\0') {
+        return Err("shell argument contains NUL byte");
+    }
+    Ok(fish_quote(s))
+}
+
+pub fn is_fish(shell: &str) -> bool {
+    shell.rsplit('/').next().unwrap_or(shell) == "fish"
+}
+
+pub fn quote_for_shell(shell: &str, s: &str) -> String {
+    if is_fish(shell) {
+        fish_quote(s)
+    } else {
+        shell_quote(s)
+    }
+}
+
+pub fn try_quote_for_shell(shell: &str, s: &str) -> Result<String, &'static str> {
+    if is_fish(shell) {
+        try_fish_quote(s)
+    } else {
+        try_shell_quote(s)
+    }
 }
 
 #[cfg(test)]
@@ -662,8 +718,19 @@ mod tests {
         let end = opts.args.iter().position(|a| a == "--").expect("--");
         assert!(c < end, "{:?}", opts.args);
         assert_eq!(opts.args[0], "-l");
-        assert!(opts.args[c + 1].contains(&ticket));
-        assert!(opts.args[c + 1].contains("builtin source -- $f"));
+        assert!(
+            !opts.args.iter().any(|a| a.contains(&ticket)),
+            "resume ticket must never appear in fish argv: {:?}",
+            opts.args
+        );
+        assert!(opts.args[c + 1].contains("__thurm_resume_ready"));
+        assert!(
+            opts.args[c + 1].contains(
+                r#"if test -n "$f"; set -g __thurm_resume_ready 1; builtin source -- $f; end"#
+            ),
+            "{:?}",
+            opts.args[c + 1]
+        );
         let value = |key: &str| {
             opts.env
                 .iter()
@@ -671,8 +738,7 @@ mod tests {
                 .map(|(_, v)| v.clone())
                 .collect::<Vec<_>>()
         };
-        // Never in the environment config.fish's programs inherit.
-        assert_eq!(value("THURM_RESUME_TICKET"), [""]);
+        assert_eq!(value("THURM_RESUME_TICKET"), [ticket]);
         assert_eq!(value("THURM_RESUME_EXEC"), ["/bin/thurmd"]);
         assert_eq!(
             value("THURM_RESUME_INIT"),
@@ -979,5 +1045,385 @@ mod tests {
         }
         assert!(ran > 0, "no shell to run the line with");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn find_bin(name: &str) -> Option<PathBuf> {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .chain([PathBuf::from("/bin"), PathBuf::from("/usr/bin")])
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    }
+
+    #[test]
+    fn fish_and_posix_quoting_prevent_injection() {
+        assert!(!CLIP_SHIMS_SH.contains('\''));
+        assert!(!CLIP_SHIMS_SH.contains('\\'));
+        assert!(is_fish("/usr/bin/fish"));
+        assert!(is_fish("fish"));
+        assert!(!is_fish("/bin/zsh"));
+        assert!(!is_fish("/bin/bash"));
+
+        // `%` must be quoted in fish so `%self` does not expand to fish's PID.
+        assert_eq!(fish_quote("%self"), "'%self'");
+        assert_eq!(fish_quote("a\\b'c"), "'a\\\\b\\'c'");
+        assert_eq!(fish_quote("foo\\"), "'foo\\\\'");
+        assert_eq!(fish_quote(""), "''");
+        assert_eq!(fish_quote("a\0b"), "'a\0b'");
+        assert!(try_fish_quote("a\0b").is_err());
+        assert!(try_shell_quote("a\0b").is_err());
+        assert!(try_quote_for_shell("/usr/bin/fish", "a\0b").is_err());
+        assert!(try_quote_for_shell("/bin/sh", "a\0b").is_err());
+        assert_eq!(quote_for_shell("/usr/bin/fish", "%self"), "'%self'");
+        assert_eq!(quote_for_shell("/bin/sh", "%self"), "%self");
+
+        let dir = std::env::temp_dir().join(format!("thurm-shell-inj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("pwned");
+        let out_file = dir.join("out");
+
+        let payloads = [
+            format!("foo\\' ; touch {} ; echo '", marker.display()),
+            "foo\\".to_owned(),
+            "a\\\\b".to_owned(),
+            "%self".to_owned(),
+            format!("$(touch {})", marker.display()),
+            String::new(),
+            "it's $HOME `uname`".to_owned(),
+        ];
+
+        let mut shells = vec![PathBuf::from("/bin/sh")];
+        if let Some(fish) = find_bin("fish") {
+            shells.push(fish);
+        }
+
+        for shell in &shells {
+            let shell_str = shell.to_str().unwrap();
+            for shims in [false, true] {
+                for payload in &payloads {
+                    let cmd = vec![
+                        "/bin/sh".to_owned(),
+                        "-c".to_owned(),
+                        "printf '%s' \"$1\" > \"$2\"".to_owned(),
+                        "sh".to_owned(),
+                        payload.clone(),
+                        out_file.display().to_string(),
+                    ];
+                    let line = explicit_command_line(shell_str, &cmd, shims);
+                    let status = std::process::Command::new(shell)
+                        .args(["-c", &line])
+                        .env("THURM_CLIP_SHIMS", "/nonexistent")
+                        .env("HOME", &dir)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "{shell_str} shims={shims} failed: {line}");
+                    assert!(
+                        !marker.exists(),
+                        "{shell_str} executed injection for {payload:?}"
+                    );
+                    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), *payload);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thurm_bash_syntax_urlencode_and_xtrace() {
+        let bash_script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shell-integration/bash/thurm.bash");
+        let mut bashes = vec![PathBuf::from("/bin/bash")];
+        if let Some(b) = find_bin("bash")
+            && b != Path::new("/bin/bash")
+        {
+            bashes.push(b);
+        }
+
+        let dir = std::env::temp_dir().join(format!("thurm-bash-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let weird_dir = dir.join("café #?% 'dir'");
+        std::fs::create_dir_all(&weird_dir).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        let ticket = "0123456789abcdef0123456789abcdef";
+
+        for bash in &bashes {
+            let syn = std::process::Command::new(bash)
+                .arg("-n")
+                .arg(&bash_script)
+                .status()
+                .unwrap();
+            assert!(syn.success(), "{bash:?} -n failed");
+
+            // 1. OSC 7 percent-encoding via `_thurm_urlencode` and `_thurm_prompt_end`.
+            let probe_script = r#"
+                source "$1"
+                _thurm_encoded=""
+                _thurm_urlencode "$2"
+                printf 'RAW=%s\n' "$_thurm_encoded"
+                cd "$3"
+                HOSTNAME="testhost"
+                _thurm_prompt_end
+            "#;
+            let out = std::process::Command::new(bash)
+                .args([
+                    "-c",
+                    probe_script,
+                    "bash",
+                    bash_script.to_str().unwrap(),
+                    "/tmp/a b%c#d?e'f\"g\\h\x07\x1b/café",
+                    weird_dir.to_str().unwrap(),
+                ])
+                .env_clear()
+                .env("PATH", "/bin:/usr/bin")
+                .env("HOME", &home)
+                .env("LC_ALL", "en_US.UTF-8")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{bash:?}: {:?}", out);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("RAW=/tmp/a%20b%25c%23d%3Fe%27f%22g%5Ch%07%1B/caf%C3%A9\n"),
+                "{bash:?} stdout: {stdout:?}"
+            );
+            let expected_osc7_tail = "/caf%C3%A9%20%23%3F%25%20%27dir%27\x07";
+            assert!(
+                stdout.contains(expected_osc7_tail),
+                "{bash:?} missing encoded OSC 7 in {stdout:?}"
+            );
+
+            // 2. xtrace suppression (`bash -x` and `SHELLOPTS=xtrace`) + unconditional unset.
+            for mode in ["flag_x", "shellopts_x"] {
+                let mut cmd = std::process::Command::new(bash);
+                if mode == "flag_x" {
+                    cmd.arg("-x");
+                } else {
+                    cmd.env("SHELLOPTS", "xtrace");
+                }
+                let out = cmd
+                    .args([
+                        "-c",
+                        r#"source "$1"; was_x=0; [[ $- == *x* ]] && was_x=1; { builtin set +x; } 2>/dev/null; printf 'X=%s|T=%s|E=%s|ENV=%s:%s:%s\n' "$was_x" "${_thurm_resume_ticket-}" "${_thurm_resume_exec-}" "${THURM_RESUME_TICKET+set}" "${THURM_RESUME_EXEC+set}" "${THURM_RESUME_INIT+set}""#,
+                        "bash",
+                        bash_script.to_str().unwrap(),
+                    ])
+                    .env("HOME", &home)
+                    .env("THURM_RESUME_TICKET", ticket)
+                    .env("THURM_RESUME_EXEC", "/bin/true")
+                    .env("THURM_RESUME_INIT", "/tmp/unused")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    stdout
+                        .trim()
+                        .ends_with(&format!("X=1|T={ticket}|E=/bin/true|ENV=::")),
+                    "{bash:?} {mode} stdout: {stdout:?}"
+                );
+                assert!(
+                    !stderr.contains(ticket),
+                    "{bash:?} {mode} leaked ticket in xtrace:\n{stderr}"
+                );
+            }
+
+            // 3. Partial or empty env vars are still unconditionally unset.
+            for (rt, re, ri) in [(ticket, "", ""), ("", "/bin/true", "/tmp/x"), ("", "", "")] {
+                let out = std::process::Command::new(bash)
+                    .args([
+                        "-c",
+                        r#"source "$1"; printf 'T=%s|E=%s|ENV=%s:%s:%s\n' "${_thurm_resume_ticket-}" "${_thurm_resume_exec-}" "${THURM_RESUME_TICKET+set}" "${THURM_RESUME_EXEC+set}" "${THURM_RESUME_INIT+set}""#,
+                        "bash",
+                        bash_script.to_str().unwrap(),
+                    ])
+                    .env("HOME", &home)
+                    .env("THURM_RESUME_TICKET", rt)
+                    .env("THURM_RESUME_EXEC", re)
+                    .env("THURM_RESUME_INIT", ri)
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    stdout.trim().ends_with("T=|E=|ENV=::"),
+                    "{bash:?} stdout: {stdout:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thurm_fish_captures_unsets_and_resumes_without_trace_leak() {
+        let Some(fish) = find_bin("fish") else {
+            return;
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("thurm-fish-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let integ = install_integration(&dir.join("integ")).unwrap();
+        let fish_script = integ.join("fish/vendor_conf.d/thurm.fish");
+        let home = dir.join("home");
+        std::fs::create_dir_all(home.join(".config/fish")).unwrap();
+        let config_env = dir.join("config-env");
+        let resumed_out = dir.join("resumed-out");
+        let helper = dir.join("helper");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\nprintf '%s' \"$*\" > '{}'\n",
+                resumed_out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(
+            home.join(".config/fish/config.fish"),
+            format!(
+                "printf 'T=%s|E=%s|I=%s\\n' \"$THURM_RESUME_TICKET\" \"$THURM_RESUME_EXEC\" \"$THURM_RESUME_INIT\" > '{}'\n",
+                config_env.display()
+            ),
+        )
+        .unwrap();
+
+        let ticket = "fedcba9876543210fedcba9876543210";
+        let init_cmd = "set -l f $THURM_RESUME_INIT; set -e THURM_RESUME_INIT; \
+                        if test -n \"$f\"; set -g __thurm_resume_ready 1; \
+                        builtin source -- $f; end";
+
+        // 1. Normal XDG_DATA_DIRS load + fish_trace=all: config.fish sees no ticket/exec,
+        // helper runs with `--exec-resume <ticket>`, and trace never prints the ticket.
+        let out = std::process::Command::new(&fish)
+            .args(["-i", "-C", init_cmd])
+            .stdin(std::process::Stdio::null())
+            .env_clear()
+            .env("PATH", "/bin:/usr/bin")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", dir.join("xdg-data"))
+            .env("XDG_DATA_DIRS", format!("{}:/usr/share", integ.display()))
+            .env("THURM_RESUME_TICKET", ticket)
+            .env("THURM_RESUME_EXEC", &helper)
+            .env("THURM_RESUME_INIT", &fish_script)
+            .env("fish_trace", "all")
+            .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            std::fs::read_to_string(&config_env).unwrap().trim(),
+            format!("T=|E=|I={}", fish_script.display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&resumed_out).unwrap(),
+            format!("--exec-resume {ticket}")
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stderr.contains(ticket) && !stdout.contains(ticket),
+            "fish_trace leaked ticket!\nstdout: {stdout}\nstderr: {stderr}"
+        );
+
+        // 2. Clobbered XDG_DATA_DIRS fallback: `-C` still sources thurm.fish and resumes.
+        let _ = std::fs::remove_file(&resumed_out);
+        let out2 = std::process::Command::new(&fish)
+            .args(["-i", "-C", init_cmd])
+            .stdin(std::process::Stdio::null())
+            .env_clear()
+            .env("PATH", "/bin:/usr/bin")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", dir.join("xdg-data"))
+            .env("XDG_DATA_DIRS", "/nonexistent")
+            .env("THURM_RESUME_TICKET", ticket)
+            .env("THURM_RESUME_EXEC", &helper)
+            .env("THURM_RESUME_INIT", &fish_script)
+            .output()
+            .unwrap();
+        assert!(out2.status.success(), "{out2:?}");
+        assert_eq!(
+            std::fs::read_to_string(&resumed_out).unwrap(),
+            format!("--exec-resume {ticket}")
+        );
+
+        // 3. Non-resume pane: empty THURM_RESUME_* vars are all unset before config.fish.
+        std::fs::write(
+            home.join(".config/fish/config.fish"),
+            format!(
+                "for v in THURM_RESUME_TICKET THURM_RESUME_EXEC THURM_RESUME_INIT; \
+                 if set -q $v; echo $v; end; end > '{}'\n",
+                config_env.display()
+            ),
+        )
+        .unwrap();
+        let out3 = std::process::Command::new(&fish)
+            .args(["-i"])
+            .stdin(std::process::Stdio::null())
+            .env_clear()
+            .env("PATH", "/bin:/usr/bin")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", dir.join("xdg-data"))
+            .env("XDG_DATA_DIRS", format!("{}:/usr/share", integ.display()))
+            .env("THURM_RESUME_TICKET", "")
+            .env("THURM_RESUME_EXEC", "")
+            .env("THURM_RESUME_INIT", "")
+            .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
+            .output()
+            .unwrap();
+        assert!(out3.status.success(), "{out3:?}");
+        assert_eq!(std::fs::read_to_string(&config_env).unwrap().trim(), "");
+
+        // 4. If config.fish clears THURM_RESUME_INIT, `-C` skips `builtin source -- $f`
+        // rather than reading stdin or setting `__thurm_resume_ready`.
+        let _ = std::fs::remove_file(&resumed_out);
+        std::fs::write(
+            home.join(".config/fish/config.fish"),
+            "set -e THURM_RESUME_INIT\n",
+        )
+        .unwrap();
+        let mut cmd4 = std::process::Command::new(&fish);
+        cmd4.args(["-i", "-C", init_cmd])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .env_clear()
+            .env("PATH", "/bin:/usr/bin")
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", dir.join("xdg-data"))
+            .env("XDG_DATA_DIRS", format!("{}:/usr/share", integ.display()))
+            .env("THURM_RESUME_TICKET", ticket)
+            .env("THURM_RESUME_EXEC", &helper)
+            .env("THURM_RESUME_INIT", &fish_script)
+            .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1");
+        let mut child4 = crate::pty::spawn_locked(&mut cmd4).unwrap();
+        {
+            use std::io::Write;
+            child4
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"if set -q __thurm_resume_ready; echo READY; else; echo SAFE; end\n")
+                .unwrap();
+        }
+        let out4 = child4.wait_with_output().unwrap();
+        assert!(out4.status.success(), "{out4:?}");
+        let stdout4 = String::from_utf8_lossy(&out4.stdout);
+        assert!(
+            stdout4.contains("SAFE") && !stdout4.contains("READY"),
+            "unexpected stdout when THURM_RESUME_INIT cleared: {stdout4:?}"
+        );
+        assert!(!resumed_out.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

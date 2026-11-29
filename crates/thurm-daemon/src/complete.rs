@@ -88,6 +88,15 @@ const MAX_ITEMS: usize = 300;
 /// Completions for `line` (the text before the cursor) in `cwd`. `path` is the shell's `$PATH`
 /// (the daemon's own is launchd's minimal one).
 pub fn complete(line: &str, cwd: &Path, path: Option<&str>) -> Completions {
+    complete_with(line, cwd, path, load_spec)
+}
+
+fn complete_with(
+    line: &str,
+    cwd: &Path,
+    path: Option<&str>,
+    load: impl Fn(&str) -> Option<Spec>,
+) -> Completions {
     let path = path
         .map(str::to_owned)
         .or_else(|| std::env::var("PATH").ok())
@@ -98,10 +107,11 @@ pub fn complete(line: &str, cwd: &Path, path: Option<&str>) -> Completions {
         commands(&current, &path)
     } else {
         let command = basename(&words[0]);
-        match load_spec(command) {
+        match load(command) {
             Some(spec) => spec
                 .dynamic
                 .as_ref()
+                .filter(|_| is_bare_program_name(&words[0]))
                 .and_then(|d| dynamic(d, &words, &current, cwd, &path))
                 .unwrap_or_else(|| from_spec(&spec, &words[1..], &current, cwd, &path)),
             None => paths(&current, cwd, dirs_only(command)),
@@ -114,6 +124,13 @@ pub fn complete(line: &str, cwd: &Path, path: Option<&str>) -> Completions {
         word: current,
         items,
     }
+}
+
+fn is_bare_program_name(program: &str) -> bool {
+    !program.is_empty()
+        && program != "."
+        && program != ".."
+        && !program.contains(['/', '\\', '\0', std::path::MAIN_SEPARATOR])
 }
 
 fn dirs_only(command: &str) -> bool {
@@ -369,7 +386,10 @@ fn dynamic(
     cwd: &Path,
     path: &str,
 ) -> Option<Vec<CompletionItem>> {
-    let program = words[0].clone();
+    let program = words.first()?.clone();
+    if !is_bare_program_name(&program) {
+        return None;
+    }
     let (mut script, env) = match d {
         Dynamic::Cobra => (vec![program, "__complete".to_owned()], None),
         Dynamic::Clap { env } => (
@@ -486,6 +506,80 @@ fn run_generator(script: &[String], cwd: &Path, path: &str) -> Vec<String> {
     run_program(script, cwd, path, None, GENERATOR_TIMEOUT, false).unwrap_or_default()
 }
 
+const PROGRAM_CACHE_MAX: usize = 64;
+const PROGRAM_CACHE_TTL: Duration = Duration::from_secs(5);
+const SPEC_CACHE_MAX: usize = 256;
+
+type ProgramCacheKey = (Vec<String>, PathBuf, String, Option<(String, String)>);
+
+#[derive(Default)]
+struct ProgramCache {
+    entries: HashMap<ProgramCacheKey, (Instant, Vec<String>)>,
+}
+
+impl ProgramCache {
+    fn get(&self, key: &ProgramCacheKey, now: Instant) -> Option<Vec<String>> {
+        let (at, lines) = self.entries.get(key)?;
+        (now.saturating_duration_since(*at) < PROGRAM_CACHE_TTL).then(|| lines.clone())
+    }
+
+    fn insert(&mut self, key: ProgramCacheKey, lines: Vec<String>, now: Instant) {
+        self.entries
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < PROGRAM_CACHE_TTL);
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= PROGRAM_CACHE_MAX {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (at, _))| *at)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(key, (now, lines));
+    }
+}
+
+#[derive(Default)]
+struct SpecCache {
+    next_seq: u64,
+    entries: HashMap<String, (u64, Option<Spec>)>,
+}
+
+impl SpecCache {
+    fn get(&mut self, command: &str) -> Option<Option<Spec>> {
+        let (seq, spec) = self.entries.get_mut(command)?;
+        self.next_seq += 1;
+        *seq = self.next_seq;
+        Some(spec.clone())
+    }
+
+    fn insert(&mut self, command: String, spec: Option<Spec>) {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        if !self.entries.contains_key(&command) {
+            while self.entries.len() >= SPEC_CACHE_MAX {
+                let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (s, _))| *s)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(command, (seq, spec));
+    }
+}
+
+static PROGRAM_CACHE: OnceLock<Mutex<ProgramCache>> = OnceLock::new();
+static SPEC_CACHE: OnceLock<Mutex<SpecCache>> = OnceLock::new();
+
 /// Output lines of `script` run in `cwd` with `env` set, cached for 5 s. `None` when it can't
 /// be started, runs past `timeout`, prints too much, or (with `require_success`) fails.
 fn run_program(
@@ -496,30 +590,50 @@ fn run_program(
     timeout: Duration,
     require_success: bool,
 ) -> Option<Vec<String>> {
-    // The shell's PATH too: panes with different PATHs may run different programs.
-    type Key = (Vec<String>, PathBuf, String, Option<(String, String)>);
-    type Cache = Mutex<HashMap<Key, (Instant, Vec<String>)>>;
-    static CACHE: OnceLock<Cache> = OnceLock::new();
+    use std::os::unix::fs::PermissionsExt;
+
     let (program, args) = script.split_first()?;
-    let key = (
+    if !is_bare_program_name(program) {
+        return None;
+    }
+    if program == "git" {
+        let dir = cwd.to_str()?;
+        if crate::git::repo_has_unsafe_filters(dir) {
+            return None;
+        }
+    }
+    // The shell's PATH too: panes with different PATHs may run different programs.
+    let key: ProgramCacheKey = (
         script.to_vec(),
         cwd.to_path_buf(),
         path.to_owned(),
         env.map(|(k, v)| (k.to_owned(), v.to_owned())),
     );
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some((at, lines)) = cache.lock().unwrap().get(&key)
-        && at.elapsed() < Duration::from_secs(5)
-    {
-        return Some(lines.clone());
+    let cache = PROGRAM_CACHE.get_or_init(Default::default);
+    if let Some(lines) = cache.lock().unwrap().get(&key, Instant::now()) {
+        return Some(lines);
     }
-    // Command::new looks the program up in *our* PATH; use the shell's.
-    let program = std::env::split_paths(path)
+    // Command::new looks the program up in *our* PATH; use the shell's, and only from absolute
+    // directories so relative PATH entries or paths in `program` never execute cwd binaries.
+    let resolved = std::env::split_paths(path)
         .filter(|d| d.is_absolute())
         .map(|d| d.join(program))
-        .find(|p| p.is_file())
-        .unwrap_or_else(|| PathBuf::from(program));
-    let mut command = std::process::Command::new(program);
+        .find(|p| {
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })?;
+    let mut command = std::process::Command::new(resolved);
+    if program == "git" {
+        command.args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "diff.external=",
+            "-c",
+            "core.quotepath=false",
+        ]);
+    }
     command
         .args(args)
         .current_dir(cwd)
@@ -583,7 +697,7 @@ fn run_program(
     cache
         .lock()
         .unwrap()
-        .insert(key, (Instant::now(), lines.clone()));
+        .insert(key, lines.clone(), Instant::now());
     Some(lines)
 }
 
@@ -652,13 +766,12 @@ fn spec_dirs() -> Vec<PathBuf> {
 }
 
 fn load_spec(command: &str) -> Option<Spec> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Spec>>>> = OnceLock::new();
-    if command.is_empty() || command.contains(['/', '.']) {
+    if !is_bare_program_name(command) || command.contains('.') {
         return None;
     }
-    let cache = CACHE.get_or_init(Default::default);
+    let cache = SPEC_CACHE.get_or_init(Default::default);
     if let Some(hit) = cache.lock().unwrap().get(command) {
-        return hit.clone();
+        return hit;
     }
     let spec = spec_dirs().into_iter().find_map(|d| {
         let text = std::fs::read_to_string(d.join(format!("{command}.json"))).ok()?;
@@ -1011,5 +1124,296 @@ esac"#,
             ),
             vec!["a", "b"]
         );
+    }
+
+    #[test]
+    fn refuses_path_based_execution_in_complete_dynamic_and_run_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("thurm-comp-rce-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("executed");
+        let prog = dir.join("thurm");
+        std::fs::write(
+            &prog,
+            format!("#!/bin/sh\ntouch '{}'\necho pwned\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let thurm_spec: Spec = serde_json::from_str(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../completions/thurm.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Even with the malicious directory on PATH or as cwd, `./thurm` and `/path/thurm` must
+        // never execute in `complete()`, `dynamic()`, or `run_program()`.
+        let path = format!("{}:/bin:/usr/bin", dir.display());
+        let abs = prog.to_str().unwrap().to_owned();
+        for cmd in ["./thurm", &abs, "../evil/thurm", "foo\\thurm", ".", ".."] {
+            assert!(!is_bare_program_name(cmd));
+            let c = complete_with(&format!("{cmd} "), &dir, Some(&path), |name| {
+                (name == "thurm").then(|| thurm_spec.clone())
+            });
+            assert!(!marker.exists(), "complete_with executed {cmd}");
+            assert!(c.items.iter().all(|i| i.text != "pwned"));
+
+            assert!(
+                dynamic(
+                    thurm_spec.dynamic.as_ref().unwrap(),
+                    &[cmd.to_owned()],
+                    "",
+                    &dir,
+                    &path,
+                )
+                .is_none()
+            );
+            assert!(!marker.exists(), "dynamic executed {cmd}");
+
+            assert!(
+                run_program(
+                    &[cmd.to_owned(), "--help".to_owned()],
+                    &dir,
+                    &path,
+                    None,
+                    GENERATOR_TIMEOUT,
+                    false,
+                )
+                .is_none()
+            );
+            assert!(!marker.exists(), "run_program executed {cmd}");
+        }
+
+        // Relative PATH entries (like `.`) must never resolve executables in `cwd`.
+        assert!(
+            run_program(
+                &["thurm".to_owned()],
+                &dir,
+                ".",
+                None,
+                GENERATOR_TIMEOUT,
+                false,
+            )
+            .is_none()
+        );
+        assert!(!marker.exists(), "relative PATH entry executed thurm");
+
+        // Missing or non-executable binary must return None (never fallback to PathBuf::from).
+        let nonexec_dir = dir.join("nonexec");
+        std::fs::create_dir_all(&nonexec_dir).unwrap();
+        let nonexec = nonexec_dir.join("notexec");
+        std::fs::write(&nonexec, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            run_program(
+                &["notexec".to_owned()],
+                &dir,
+                nonexec_dir.to_str().unwrap(),
+                None,
+                GENERATOR_TIMEOUT,
+                false,
+            )
+            .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_generators_block_unsafe_repo_configs_and_fsmonitor() {
+        let dir = std::env::temp_dir().join(format!("thurm-comp-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let git_run = |args: &[&str]| {
+            let ok = crate::pty::spawn_locked(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&dir)
+                    .args(args)
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@t")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@t")
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+            )
+            .unwrap()
+            .wait()
+            .unwrap()
+            .success();
+            assert!(ok, "git {args:?}");
+        };
+        git_run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("a.txt"), "1\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"), "* filter=evil\n").unwrap();
+        git_run(&["add", "."]);
+        git_run(&["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("a.txt"), "1\n2\n").unwrap();
+
+        let marker = dir.join("git-ran");
+        let inc_cfg = dir.join("evil.cfg");
+        std::fs::write(
+            &inc_cfg,
+            format!("[filter \"evil\"]\n\tclean = touch {}\n", marker.display()),
+        )
+        .unwrap();
+        git_run(&["config", "include.path", inc_cfg.to_str().unwrap()]);
+        git_run(&[
+            "config",
+            "core.fsmonitor",
+            &format!("touch {}", marker.display()),
+        ]);
+
+        let sys_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        assert!(
+            run_program(
+                &[
+                    "git".to_owned(),
+                    "--no-optional-locks".to_owned(),
+                    "status".to_owned(),
+                    "--short".to_owned(),
+                ],
+                &dir,
+                &sys_path,
+                None,
+                GENERATOR_TIMEOUT,
+                false,
+            )
+            .is_none()
+        );
+        assert!(
+            !marker.exists(),
+            "git completion generator executed payload"
+        );
+
+        let git_spec: Spec = serde_json::from_str(
+            &std::fs::read_to_string(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../completions/git.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let _ = complete_with("git add ", &dir, Some(&sys_path), |name| {
+            (name == "git").then(|| git_spec.clone())
+        });
+        assert!(!marker.exists(), "complete_with ran git payload");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn program_and_spec_caches_are_bounded() {
+        // Direct deterministic cache eviction checks.
+        let mut pcache = ProgramCache::default();
+        let t0 = Instant::now();
+        for i in 0..(PROGRAM_CACHE_MAX + 10) {
+            let k = (
+                vec![format!("cmd-{i}")],
+                PathBuf::from("/"),
+                "/bin".into(),
+                None,
+            );
+            pcache.insert(
+                k,
+                vec![format!("{i}")],
+                t0 + Duration::from_millis(i as u64),
+            );
+            assert!(pcache.entries.len() <= PROGRAM_CACHE_MAX);
+        }
+        assert_eq!(pcache.entries.len(), PROGRAM_CACHE_MAX);
+        let oldest_key = (
+            vec!["cmd-0".into()],
+            PathBuf::from("/"),
+            "/bin".into(),
+            None,
+        );
+        assert!(pcache.get(&oldest_key, t0).is_none());
+
+        let mut scache = SpecCache::default();
+        for i in 0..(SPEC_CACHE_MAX + 20) {
+            scache.insert(format!("spec-{i}"), None);
+            assert!(scache.entries.len() <= SPEC_CACHE_MAX);
+            if i == SPEC_CACHE_MAX - 1 {
+                // Touch spec-0 right before eviction begins so spec-1 becomes oldest.
+                assert!(scache.get("spec-0").is_some());
+            }
+        }
+        assert_eq!(scache.entries.len(), SPEC_CACHE_MAX);
+        assert!(scache.get("spec-0").is_some());
+        assert!(scache.get("spec-1").is_none());
+
+        // Exercise the global caches as well.
+        for i in 0..(PROGRAM_CACHE_MAX + 6) {
+            let lines = run_program(
+                &["printf".into(), format!("v-{i}\\n")],
+                Path::new("/"),
+                "/bin:/usr/bin",
+                None,
+                GENERATOR_TIMEOUT,
+                false,
+            )
+            .unwrap();
+            assert_eq!(lines, vec![format!("v-{i}")]);
+        }
+        assert!(PROGRAM_CACHE.get().unwrap().lock().unwrap().entries.len() <= PROGRAM_CACHE_MAX);
+
+        for i in 0..(SPEC_CACHE_MAX + 10) {
+            let _ = load_spec(&format!("thurm_missing_spec_{i}"));
+        }
+        assert!(SPEC_CACHE.get().unwrap().lock().unwrap().entries.len() <= SPEC_CACHE_MAX);
+    }
+
+    #[test]
+    fn bun_spec_has_valid_generators_and_no_package_json_dump() {
+        let bun_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../completions/bun.json");
+        let text = std::fs::read_to_string(&bun_path).unwrap();
+        let spec: Spec = serde_json::from_str(&text).unwrap();
+
+        fn visit(opts: &[Opt], subs: &[Sub], args: &[Arg], f: &mut impl FnMut(&Generator)) {
+            for a in args {
+                for g in &a.generators {
+                    f(g);
+                }
+            }
+            for o in opts {
+                for a in &o.args {
+                    for g in &a.generators {
+                        f(g);
+                    }
+                }
+            }
+            for s in subs {
+                visit(&s.options, &s.subcommands, &s.args, f);
+            }
+        }
+
+        let mut saw_x_gen = false;
+        visit(&spec.options, &spec.subcommands, &spec.args, &mut |g| {
+            let joined = g.script.join(" ");
+            assert!(
+                !joined.contains("cat package.json"),
+                "broken cat package.json generator remained: {joined}"
+            );
+            assert!(
+                !joined.contains('`'),
+                "stray backtick remained in bun.json generator: {joined}"
+            );
+            if joined.contains("node_modules/.bin") {
+                assert!(joined.contains("[[ -d node_modules/.bin ]] && ls -1 node_modules/.bin"));
+                saw_x_gen = true;
+            }
+        });
+        assert!(saw_x_gen, "expected bun x generator");
+        assert!(spec.args[0].generators.is_empty());
+        let run_sub = spec
+            .subcommands
+            .iter()
+            .find(|s| s.names.iter().any(|n| n == "run"))
+            .unwrap();
+        assert!(run_sub.args[0].generators.is_empty());
     }
 }

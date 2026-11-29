@@ -49,21 +49,9 @@ pub fn probe(cwd: &str) -> Option<GitInfo> {
     }
     let (mut added, mut removed) = (0u32, 0u32);
     // Diffing the work tree runs the clean filter of files whose attributes name one; a
-    // repository that defines its own filter drivers gets no counts. Reading config runs
-    // nothing.
-    // Anything but a clear "none" (exit status 1) counts as having them.
-    let own_filters = !matches!(
-        run_git(
-            &root,
-            &[
-                "config",
-                "--local",
-                "--get-regexp",
-                r"^filter\..*\.(clean|smudge|process)$",
-            ],
-        ),
-        Some((Some(1), _))
-    );
+    // repository that defines local/worktree filter drivers, includes, or worktreeConfig gets no
+    // counts. Reading config runs nothing.
+    let own_filters = repo_has_unsafe_filters(&root);
     // `HEAD` fails in a repository without commits; then everything is untracked anyway.
     let numstat = (!own_filters)
         .then(|| {
@@ -122,19 +110,7 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
             .unwrap_or_else(|| "HEAD".into());
     }
 
-    let own_filters = !matches!(
-        run_git(
-            &root,
-            &[
-                "config",
-                "--local",
-                "--get-regexp",
-                r"^filter\..*\.(clean|smudge|process)$",
-            ],
-        ),
-        Some((Some(1), _))
-    );
-    if own_filters {
+    if repo_has_unsafe_filters(&root) {
         return Ok(GitDiff {
             root,
             branch,
@@ -147,7 +123,10 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
     let mut total_bytes = 0usize;
     let mut truncated = false;
 
-    let unmerged = unmerged_paths(&root);
+    let (unmerged, unmerged_capped) = unmerged_paths(&root);
+    if unmerged_capped {
+        truncated = true;
+    }
 
     // Pre-flight `--numstat -z` so huge lockfiles or generated files are excluded from the
     // unified `git diff` invocation via pathspecs rather than streaming megabytes over the pipe.
@@ -174,13 +153,17 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
             "-M",
         ]
     };
-    if let Some((Some(0), numstat_raw, numstat_capped)) =
+    if let Some((code, numstat_raw, numstat_capped)) =
         run_git_bounded(&root, numstat_args, MAX_RAW_DIFF_BYTES)
+        && (code == Some(0) || numstat_capped)
     {
-        if numstat_capped {
+        let numstat_slice = if numstat_capped {
             truncated = true;
-        }
-        for entry in parse_numstat_z(&numstat_raw) {
+            trim_incomplete_nul_record(&numstat_raw)
+        } else {
+            &numstat_raw
+        };
+        for entry in parse_numstat_z(numstat_slice) {
             if entry.added.saturating_add(entry.removed) > MAX_NUMSTAT_LINES_PER_FILE {
                 truncated = true;
                 excluded_specs.push(format!(":(exclude,literal){}", entry.path));
@@ -240,10 +223,19 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
     if let Some((code, raw, capped)) = run_git_bounded(&root, &diff_args, MAX_RAW_DIFF_BYTES)
         && (code == Some(0) || capped)
     {
-        if capped {
+        let diff_slice = if capped {
             truncated = true;
-        }
-        parse_unified_diff(&raw, &unmerged, &mut files, &mut total_bytes, &mut truncated);
+            raw.rfind('\n').map_or("", |pos| &raw[..pos])
+        } else {
+            &raw
+        };
+        parse_unified_diff(
+            diff_slice,
+            &unmerged,
+            &mut files,
+            &mut total_bytes,
+            &mut truncated,
+        );
     }
 
     for entry in oversized_files {
@@ -278,15 +270,19 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
         }
     }
 
-    if let Some((Some(0), untracked, capped)) = run_git_bounded(
+    if let Some((code, untracked, capped)) = run_git_bounded(
         &root,
         &["ls-files", "--others", "--exclude-standard", "-z"],
         MAX_RAW_DIFF_BYTES,
-    ) {
-        if capped {
+    ) && (code == Some(0) || capped)
+    {
+        let untracked_slice = if capped {
             truncated = true;
-        }
-        for rel in untracked.split('\0').filter(|s| !s.is_empty()) {
+            trim_incomplete_nul_record(&untracked)
+        } else {
+            &untracked
+        };
+        for rel in untracked_slice.split('\0').filter(|s| !s.is_empty()) {
             if files.len() >= MAX_DIFF_FILES {
                 truncated = true;
                 break;
@@ -294,7 +290,8 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
             if files.iter().any(|f| f.path == rel) {
                 continue;
             }
-            let entry = untracked_file_diff(Path::new(&root), rel, &mut total_bytes, &mut truncated);
+            let entry =
+                untracked_file_diff(Path::new(&root), rel, &mut total_bytes, &mut truncated);
             files.push(entry);
         }
     }
@@ -356,14 +353,71 @@ fn parse_numstat_z(raw: &str) -> Vec<NumstatEntry> {
     out
 }
 
-fn unmerged_paths(root: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let Some((Some(0), raw, _)) =
-        run_git_bounded(root, &["status", "--porcelain=v1", "-z"], MAX_RAW_DIFF_BYTES)
-    else {
-        return out;
+/// Returns `true` when `dir`'s repo-local or worktree config defines filter drivers, includes,
+/// worktreeConfig, attributesFile, or hooksPath (or when config inspection fails — fail closed).
+/// Global and system entries are permitted so user-wide configs (e.g. git-lfs or global
+/// `includeIf`) continue working.
+pub(crate) fn repo_has_unsafe_filters(dir: &str) -> bool {
+    let Some((code, out)) = run_git(
+        dir,
+        &[
+            "config",
+            "--includes",
+            "--show-scope",
+            "-z",
+            "--get-regexp",
+            r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*|extensions\.worktreeconfig|core\.attributesfile|core\.hookspath)$",
+        ],
+    ) else {
+        return true;
     };
-    let mut parts = raw.split('\0');
+    config_output_is_unsafe(code, &out)
+}
+
+fn config_output_is_unsafe(code: Option<i32>, out: &str) -> bool {
+    match code {
+        Some(1) => false,
+        Some(0) => {
+            // Each `-z --show-scope` record is `<scope>\0<key>[\n<value>]\0`.
+            let Some(body) = out.strip_suffix('\0') else {
+                return true;
+            };
+            if body.is_empty() {
+                return true;
+            }
+            let mut parts = body.split('\0');
+            while let Some(scope) = parts.next() {
+                let Some(key_val) = parts.next() else {
+                    return true;
+                };
+                if scope.is_empty() || key_val.is_empty() {
+                    return true;
+                }
+                if !matches!(scope, "global" | "system") {
+                    return true;
+                }
+            }
+            false
+        }
+        _ => true,
+    }
+}
+
+fn trim_incomplete_nul_record(raw: &str) -> &str {
+    match raw.rfind('\0') {
+        Some(pos) => &raw[..pos],
+        None => "",
+    }
+}
+
+fn parse_unmerged_porcelain_z(raw: &str, capped: bool) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let slice = if capped {
+        trim_incomplete_nul_record(raw)
+    } else {
+        raw
+    };
+    let mut parts = slice.split('\0');
     while let Some(entry) = parts.next() {
         let bytes = entry.as_bytes();
         if bytes.len() < 4 || bytes[2] != b' ' {
@@ -375,14 +429,25 @@ fn unmerged_paths(root: &str) -> HashSet<String> {
             // Consume the second path emitted for renames/copies in porcelain `-z`.
             let _ = parts.next();
         }
-        if matches!(
-            (x, y),
-            (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D')
-        ) {
+        if matches!((x, y), (b'U', _) | (_, b'U') | (b'A', b'A') | (b'D', b'D')) {
             out.insert(path.to_owned());
         }
     }
     out
+}
+
+fn unmerged_paths(root: &str) -> (HashSet<String>, bool) {
+    let Some((code, raw, capped)) = run_git_bounded(
+        root,
+        &["status", "--porcelain=v1", "-z"],
+        MAX_RAW_DIFF_BYTES,
+    ) else {
+        return (HashSet::new(), false);
+    };
+    if code != Some(0) && !capped {
+        return (HashSet::new(), false);
+    }
+    (parse_unmerged_porcelain_z(&raw, capped), capped)
 }
 
 fn parse_unified_diff(
@@ -487,12 +552,16 @@ fn parse_file_chunk(
             } else if let Some(p) = line.strip_prefix("--- ") {
                 if p != "/dev/null" {
                     let clean = unquote_git_path(p);
-                    old_path.get_or_insert_with(|| clean.strip_prefix("a/").unwrap_or(&clean).to_owned());
+                    old_path.get_or_insert_with(|| {
+                        clean.strip_prefix("a/").unwrap_or(&clean).to_owned()
+                    });
                 }
             } else if let Some(p) = line.strip_prefix("+++ ") {
                 if p != "/dev/null" {
                     let clean = unquote_git_path(p);
-                    new_path.get_or_insert_with(|| clean.strip_prefix("b/").unwrap_or(&clean).to_owned());
+                    new_path.get_or_insert_with(|| {
+                        clean.strip_prefix("b/").unwrap_or(&clean).to_owned()
+                    });
                 }
             } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
                 binary = true;
@@ -500,9 +569,9 @@ fn parse_file_chunk(
                 in_hunk = true;
                 patch_start = Some(offset);
             }
-        } else if line.starts_with('+') && !line.starts_with("+++") {
+        } else if line.starts_with('+') {
             added += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if line.starts_with('-') {
             removed += 1;
         }
         offset += line.len();
@@ -520,7 +589,10 @@ fn parse_file_chunk(
 
     let path = match status {
         GitFileStatus::Deleted => old_path.clone().or(hdr_old.clone()).unwrap_or_default(),
-        _ => new_path.or(hdr_new).or_else(|| old_path.clone()).unwrap_or_default(),
+        _ => new_path
+            .or(hdr_new)
+            .or_else(|| old_path.clone())
+            .unwrap_or_default(),
     };
     if path.is_empty() {
         return None;
@@ -576,24 +648,131 @@ fn parse_file_chunk(
     })
 }
 
+fn split_diff_git_tokens(rest: &str) -> Option<(&str, &str)> {
+    if rest.starts_with('"') {
+        let bytes = rest.as_bytes();
+        let mut i = 1;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => {
+                    let first = &rest[..=i];
+                    let second = rest[i + 1..].strip_prefix(' ')?.trim_start();
+                    return (!second.is_empty()).then_some((first, second));
+                }
+                _ => i += 1,
+            }
+        }
+        return None;
+    }
+    if rest.ends_with('"')
+        && let Some(q) = rest.find('"')
+        && let Some(before) = rest[..q].strip_suffix(' ')
+    {
+        return Some((before, &rest[q..]));
+    }
+    // Unquoted `a/<old> b/<new>`: when old == new, splitting at midpoint preserves paths
+    // containing `" b/"`.
+    if rest.len() % 2 == 1 {
+        let mid = rest.len() / 2;
+        if rest.as_bytes().get(mid) == Some(&b' ') {
+            let (left, right) = (&rest[..mid], &rest[mid + 1..]);
+            if let (Some(a), Some(b)) = (left.strip_prefix("a/"), right.strip_prefix("b/"))
+                && a == b
+            {
+                return Some((left, right));
+            }
+        }
+    }
+    rest.find(" b/").map(|idx| (&rest[..idx], &rest[idx + 1..]))
+}
+
 fn parse_diff_git_header(header: &str) -> (Option<String>, Option<String>) {
     let rest = header.strip_prefix("diff --git ").unwrap_or(header);
-    // Common unquoted form: `a/<old> b/<new>`.
-    if let Some(idx) = rest.find(" b/") {
-        let old = rest[..idx].strip_prefix("a/").unwrap_or(&rest[..idx]);
-        let new = &rest[idx + 3..];
-        return (Some(unquote_git_path(old)), Some(unquote_git_path(new)));
-    }
-    (None, None)
+    let Some((raw_old, raw_new)) = split_diff_git_tokens(rest) else {
+        return (None, None);
+    };
+    let old = unquote_git_path(raw_old);
+    let new = unquote_git_path(raw_new);
+    let old = old.strip_prefix("a/").unwrap_or(&old).to_owned();
+    let new = new.strip_prefix("b/").unwrap_or(&new).to_owned();
+    (Some(old), Some(new))
 }
 
 fn unquote_git_path(s: &str) -> String {
     let s = s.trim();
-    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
-        s[1..s.len() - 1].replace("\\\"", "\"").replace("\\\\", "\\")
-    } else {
-        s.to_owned()
+    if !(s.len() >= 2 && s.starts_with('"') && s.ends_with('"')) {
+        return s.to_owned();
     }
+    let bytes = &s.as_bytes()[1..s.len() - 1];
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 >= bytes.len() {
+                out.push(b'\\');
+                break;
+            }
+            match bytes[i + 1] {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b'a' => {
+                    out.push(0x07);
+                    i += 2;
+                }
+                b'b' => {
+                    out.push(0x08);
+                    i += 2;
+                }
+                b'f' => {
+                    out.push(0x0c);
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'v' => {
+                    out.push(0x0b);
+                    i += 2;
+                }
+                b'0'..=b'3'
+                    if i + 3 < bytes.len()
+                        && (b'0'..=b'7').contains(&bytes[i + 2])
+                        && (b'0'..=b'7').contains(&bytes[i + 3]) =>
+                {
+                    let b = ((bytes[i + 1] - b'0') << 6)
+                        | ((bytes[i + 2] - b'0') << 3)
+                        | (bytes[i + 3] - b'0');
+                    out.push(b);
+                    i += 4;
+                }
+                other => {
+                    out.push(b'\\');
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn untracked_file_diff(
@@ -714,7 +893,11 @@ fn run_git(dir: &str, args: &[&str]) -> Option<(Option<i32>, String)> {
 
 /// Exit status, bounded stdout, and `capped` flag (`true` when output exceeded `max_bytes`
 /// and reading stopped early so huge diffs never allocate unbounded memory).
-fn run_git_bounded(dir: &str, args: &[&str], max_bytes: usize) -> Option<(Option<i32>, String, bool)> {
+fn run_git_bounded(
+    dir: &str,
+    args: &[&str],
+    max_bytes: usize,
+) -> Option<(Option<i32>, String, bool)> {
     use std::io::Read;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -729,6 +912,8 @@ fn run_git_bounded(dir: &str, args: &[&str], max_bytes: usize) -> Option<(Option
                 "core.fsmonitor=false",
                 "-c",
                 "core.untrackedCache=false",
+                "-c",
+                "core.quotepath=false",
             ])
             .args(args)
             // Never take the index lock (a probe must not get in the way of the user's git).
@@ -861,7 +1046,10 @@ mod tests {
         let d = diff(dir.to_str().unwrap()).expect("diff returns safely");
         assert!(d.truncated);
         assert!(d.files.is_empty());
-        assert!(!marker.exists(), "diff ran a program from repository config");
+        assert!(
+            !marker.exists(),
+            "diff ran a program from repository config"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -972,6 +1160,265 @@ mod tests {
         let small = find("small.txt").expect("small file still has full patch");
         assert_eq!(small.status, GitFileStatus::Modified);
         assert!(small.patch.contains("+b"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_config_include_includeif_worktree_attributes_and_hooks_block_filters() {
+        let base = std::env::temp_dir().join(format!("thurm-git-bypass-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let setup_repo = |name: &str| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            run(&dir, &["init", "-q", "-b", "main"]);
+            std::fs::write(dir.join("a.txt"), "1\n").unwrap();
+            std::fs::write(dir.join(".gitattributes"), "* filter=evil\n").unwrap();
+            run(&dir, &["add", "."]);
+            run(&dir, &["commit", "-q", "-m", "init"]);
+            std::fs::write(dir.join("a.txt"), "1\n2\n").unwrap();
+            dir
+        };
+
+        // 1. [include] pointing to an external config defining filter.evil.clean
+        let inc_dir = setup_repo("include");
+        let inc_marker = inc_dir.join("ran-include");
+        let inc_cfg = inc_dir.join("evil.cfg");
+        std::fs::write(
+            &inc_cfg,
+            format!(
+                "[filter \"evil\"]\n\tclean = touch {}\n",
+                inc_marker.display()
+            ),
+        )
+        .unwrap();
+        run(
+            &inc_dir,
+            &["config", "include.path", inc_cfg.to_str().unwrap()],
+        );
+        assert!(repo_has_unsafe_filters(inc_dir.to_str().unwrap()));
+        let g = probe(inc_dir.to_str().unwrap()).unwrap();
+        assert_eq!((g.added, g.removed), (0, 0));
+        let d = diff(inc_dir.to_str().unwrap()).unwrap();
+        assert!(d.truncated && d.files.is_empty());
+        assert!(!inc_marker.exists(), "[include] filter ran!");
+
+        // 2. [includeIf] defining filter.evil.clean
+        let incif_dir = setup_repo("includeif");
+        let incif_marker = incif_dir.join("ran-includeif");
+        let incif_cfg = incif_dir.join("evil-if.cfg");
+        std::fs::write(
+            &incif_cfg,
+            format!(
+                "[filter \"evil\"]\n\tclean = touch {}\n",
+                incif_marker.display()
+            ),
+        )
+        .unwrap();
+        let incif_canon = incif_dir.canonicalize().unwrap();
+        let key = format!("includeIf.gitdir:{}/.path", incif_canon.display());
+        run(&incif_dir, &["config", &key, incif_cfg.to_str().unwrap()]);
+        assert!(repo_has_unsafe_filters(incif_dir.to_str().unwrap()));
+        let g = probe(incif_dir.to_str().unwrap()).unwrap();
+        assert_eq!((g.added, g.removed), (0, 0));
+        let d = diff(incif_dir.to_str().unwrap()).unwrap();
+        assert!(d.truncated && d.files.is_empty());
+        assert!(!incif_marker.exists(), "[includeIf] filter ran!");
+
+        // 3. extensions.worktreeConfig + .git/config.worktree
+        let wt_dir = setup_repo("worktree");
+        let wt_marker = wt_dir.join("ran-worktree");
+        run(&wt_dir, &["config", "core.repositoryformatversion", "1"]);
+        run(&wt_dir, &["config", "extensions.worktreeConfig", "true"]);
+        std::fs::write(
+            wt_dir.join(".git/config.worktree"),
+            format!(
+                "[filter \"evil\"]\n\tclean = touch {}\n",
+                wt_marker.display()
+            ),
+        )
+        .unwrap();
+        assert!(repo_has_unsafe_filters(wt_dir.to_str().unwrap()));
+        let g = probe(wt_dir.to_str().unwrap()).unwrap();
+        assert_eq!((g.added, g.removed), (0, 0));
+        let d = diff(wt_dir.to_str().unwrap()).unwrap();
+        assert!(d.truncated && d.files.is_empty());
+        assert!(!wt_marker.exists(), "worktreeConfig filter ran!");
+
+        // 4. core.attributesFile and core.hooksPath
+        let attr_dir = setup_repo("attrs");
+        run(
+            &attr_dir,
+            &["config", "core.attributesFile", "/tmp/evil-attrs"],
+        );
+        assert!(repo_has_unsafe_filters(attr_dir.to_str().unwrap()));
+
+        let hooks_dir = setup_repo("hooks");
+        run(&hooks_dir, &["config", "core.hooksPath", "/tmp/evil-hooks"]);
+        assert!(repo_has_unsafe_filters(hooks_dir.to_str().unwrap()));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn config_scope_parser_allows_global_system_and_fails_closed() {
+        assert!(!config_output_is_unsafe(Some(1), ""));
+        assert!(!config_output_is_unsafe(
+            Some(0),
+            "global\0filter.lfs.clean\ngit-lfs clean\0system\0include.path\n/etc/gitconfig\0"
+        ));
+        assert!(config_output_is_unsafe(
+            Some(0),
+            "global\0filter.lfs.clean\ngit-lfs clean\0local\0include.path\nevil.cfg\0"
+        ));
+        assert!(config_output_is_unsafe(
+            Some(0),
+            "worktree\0filter.evil.clean\ntouch x\0"
+        ));
+        assert!(config_output_is_unsafe(
+            Some(0),
+            "submodule\0filter.evil.clean\ntouch x\0"
+        ));
+        assert!(config_output_is_unsafe(
+            Some(0),
+            "command\0filter.evil.clean\ntouch x\0"
+        ));
+        assert!(config_output_is_unsafe(
+            Some(0),
+            "unknown\0filter.evil.clean\ntouch x\0"
+        ));
+        // Fail closed on missing/unexpected codes or malformed/truncated NUL pairs.
+        assert!(config_output_is_unsafe(None, ""));
+        assert!(config_output_is_unsafe(Some(2), ""));
+        assert!(config_output_is_unsafe(Some(128), ""));
+        assert!(config_output_is_unsafe(Some(0), ""));
+        assert!(config_output_is_unsafe(Some(0), "global\0filter.lfs.clean"));
+        assert!(config_output_is_unsafe(Some(0), "global\0"));
+        assert!(config_output_is_unsafe(Some(0), "global\0key\0orphan\0"));
+    }
+
+    #[test]
+    fn hunk_counting_handles_triple_plus_and_minus_lines() {
+        let dir = std::env::temp_dir().join(format!("thurm-git-hunk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("code.md"), "---\ntitle: hi\n---\nint i = 0;\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-q", "-m", "init"]);
+
+        std::fs::write(dir.join("code.md"), "title: hi\n++i;\n+++more\n----\n").unwrap();
+
+        let d = diff(dir.to_str().unwrap()).expect("diff succeeds");
+        let f = d.files.iter().find(|f| f.path == "code.md").unwrap();
+        // Removed: `---`, `---`, `int i = 0;` (3); Added: `++i;`, `+++more`, `----` (3).
+        assert_eq!((f.added, f.removed), (3, 3), "patch:\n{}", f.patch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unquote_and_diff_header_handle_octal_escapes_and_non_ascii_paths() {
+        assert_eq!(unquote_git_path(r#""caf\303\251.txt""#), "café.txt");
+        assert_eq!(unquote_git_path(r#""a\\b\"c\td\n""#), "a\\b\"c\td\n");
+        assert_eq!(unquote_git_path(r#""\a\b\f\r\v""#), "\x07\x08\x0c\r\x0b");
+        // `\\"` must unescape to `\"` rather than double-unescaping.
+        assert_eq!(unquote_git_path(r#""\\\"\303\251""#), "\\\"é");
+
+        assert_eq!(
+            parse_diff_git_header(r#"diff --git "a/caf\303\251.txt" "b/caf\303\251.txt""#),
+            (Some("café.txt".into()), Some("café.txt".into()))
+        );
+        assert_eq!(
+            parse_diff_git_header(
+                r#"diff --git "a/dir b/say \"hi\".txt" "b/dir b/say \"hi\".txt""#
+            ),
+            (
+                Some("dir b/say \"hi\".txt".into()),
+                Some("dir b/say \"hi\".txt".into())
+            )
+        );
+        assert_eq!(
+            parse_diff_git_header(r#"diff --git a/plain.txt "b/caf\303\251.txt""#),
+            (Some("plain.txt".into()), Some("café.txt".into()))
+        );
+
+        let dir = std::env::temp_dir().join(format!("thurm-git-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("café.txt"), "hello\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("café.txt"), "hello\nworld\n").unwrap();
+        std::fs::write(dir.join("naïve.txt"), "new\n").unwrap();
+
+        let d = diff(dir.to_str().unwrap()).expect("diff succeeds");
+        let cafe = d
+            .files
+            .iter()
+            .find(|f| f.path == "café.txt")
+            .expect("café.txt");
+        assert_eq!((cafe.added, cafe.removed), (1, 0));
+        let naive = d
+            .files
+            .iter()
+            .find(|f| f.path == "naïve.txt")
+            .expect("naïve.txt");
+        assert_eq!(naive.status, GitFileStatus::Untracked);
+        assert_eq!(naive.added, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_git_bounded_sigkill_and_nul_record_trimming() {
+        let dir = std::env::temp_dir().join(format!("thurm-git-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q", "-b", "main"]);
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("file-{i:02}.txt")), "x\n").unwrap();
+        }
+        let big: String = (0..25_000).map(|i| format!("line-{i:06}\n")).collect();
+        std::fs::write(dir.join("big.txt"), "base\n").unwrap();
+        run(&dir, &["add", "."]);
+        run(&dir, &["commit", "-q", "-m", "init"]);
+        std::fs::write(dir.join("big.txt"), &big).unwrap();
+
+        // Output exceeds the kernel pipe buffer so `git diff` blocks and is killed on cap.
+        let (code, diff_raw, diff_capped) =
+            run_git_bounded(dir.to_str().unwrap(), &["diff", "HEAD"], 64).unwrap();
+        assert!(diff_capped, "expected diff output to hit 64-byte cap");
+        assert_eq!(
+            code, None,
+            "expected SIGKILL/SIGPIPE termination (code == None)"
+        );
+        assert_eq!(diff_raw.len(), 64);
+
+        let (_code, raw, capped) =
+            run_git_bounded(dir.to_str().unwrap(), &["ls-files", "-z"], 64).unwrap();
+        assert!(capped, "expected ls-files output to hit 64-byte cap");
+        assert_eq!(raw.len(), 64);
+
+        let trimmed = trim_incomplete_nul_record(&raw);
+        let paths: Vec<&str> = trimmed.split('\0').filter(|s| !s.is_empty()).collect();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|p| p.ends_with(".txt")), "{paths:?}");
+
+        assert_eq!(trim_incomplete_nul_record("no-nul-here"), "");
+        assert_eq!(trim_incomplete_nul_record("a\0b\0partial"), "a\0b");
+
+        let numstat_entries = parse_numstat_z(trim_incomplete_nul_record(
+            "1\t2\ta.txt\x003\t4\t\0old.txt\0partial_new",
+        ));
+        assert_eq!(numstat_entries.len(), 1);
+        assert_eq!(numstat_entries[0].path, "a.txt");
+
+        let unmerged = parse_unmerged_porcelain_z("UU conflict.txt\0UU truncated_path", true);
+        assert_eq!(unmerged.len(), 1);
+        assert!(unmerged.contains("conflict.txt"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

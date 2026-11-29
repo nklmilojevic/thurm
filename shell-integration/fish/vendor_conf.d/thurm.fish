@@ -8,11 +8,18 @@ if set -q THURM_ORIG_XDG_DATA_DIRS
     set -e THURM_ORIG_XDG_DATA_DIRS
 end
 
-# One-shot program resume after a restart (Thurm session restore): fish never gets the
-# ticket in its environment (Thurm hands it over in the `-C` command, which fish runs after
-# config.fish), so nothing config.fish starts can inherit it.
-set -e THURM_RESUME_TICKET
-test -z "$THURM_RESUME_EXEC"; and set -e THURM_RESUME_EXEC
+# One-shot program resume after a restart (Thurm session restore): capture and remove the
+# handoff variables before config.fish runs so nothing it starts inherits them. Untraced:
+# with $fish_trace set the trace would print the ticket.
+begin
+    set -l fish_trace
+    if test -n "$THURM_RESUME_TICKET"; and test -n "$THURM_RESUME_EXEC"
+        set -g __thurm_resume_ticket "$THURM_RESUME_TICKET"
+        set -g __thurm_resume_exec "$THURM_RESUME_EXEC"
+    end
+    set -e THURM_RESUME_TICKET THURM_RESUME_EXEC
+    test -z "$THURM_RESUME_INIT"; and set -e THURM_RESUME_INIT
+end
 
 if status is-interactive; and not set -q __thurm_fish_loaded
     set -g __thurm_fish_loaded 1
@@ -82,33 +89,47 @@ if status is-interactive; and not set -q __thurm_fish_loaded
     end
 end
 
-# Run by the `-C` command Thurm starts a restored fish with, which sets the ticket and sources
-# this file again after config.fish. It runs as a top-level command there: fish hands such a
-# job the terminal (its process group in the foreground, the terminal's own modes) in every
-# job-control mode, which it never does for a job an event handler starts, and it comes before
-# fish's first prompt queries the terminal, whose answers would otherwise be read as input.
-# The prompt handlers config.fish registered (direnv's, mise's) run first, so the program is
-# looked up on the PATH they make; they run again at the first prompt. Thurm's own prompt mark
-# waits for that prompt: the program's output is not a prompt to clear on resize.
-if status is-interactive; and set -q __thurm_resume_ticket; and test -n "$THURM_RESUME_EXEC"
-    set -l ticket $__thurm_resume_ticket
-    set -l exec $THURM_RESUME_EXEC
-    set -e __thurm_resume_ticket
-    set -e THURM_RESUME_EXEC
-    set -g __thurm_resuming 1
-    emit fish_prompt
-    set -e __thurm_resuming
-    # Its own process group, as for a command typed at a prompt, so Ctrl-Z stops it (fish
-    # treats a `-C` command as non-interactive in its default job-control mode).
-    set -l jc none
-    status is-interactive-job-control; and set jc interactive
-    status is-full-job-control; and set jc full
-    status job-control full
-    printf '\e]133;C\a'
-    # Its own evaluation: a job ended by Ctrl-C or Ctrl-\ cancels the rest of the evaluation
-    # it runs in, which must not be this one (the mark and the job-control mode after it).
-    # A fixed string, expanding the two variables only inside.
-    builtin eval 'command $exec --exec-resume $ticket'
-    printf '\e]133;D;%s\a' $status
-    status job-control $jc
+# Run by the `-C` command Thurm starts a restored fish with, which sets `__thurm_resume_ready`
+# and sources this file again after config.fish. It runs as a top-level command there: fish
+# hands such a job the terminal (its process group in the foreground, the terminal's own modes)
+# in every job-control mode, which it never does for a job an event handler starts, and it comes
+# before fish's first prompt queries the terminal, whose answers would otherwise be read as
+# input. The prompt handlers config.fish registered (direnv's, mise's) run first, so the program
+# is looked up on the PATH they make; they run again at the first prompt. Thurm's own prompt
+# mark waits for that prompt: the program's output is not a prompt to clear on resize.
+if status is-interactive; and set -q __thurm_resume_ready
+    set -e __thurm_resume_ready
+    set -l __thurm_do_resume 0
+    begin
+        set -l fish_trace
+        if test -n "$__thurm_resume_ticket"; and test -n "$__thurm_resume_exec"
+            set __thurm_do_resume 1
+        else
+            set -e __thurm_resume_ticket __thurm_resume_exec
+        end
+    end
+    if test "$__thurm_do_resume" = 1
+        set -g __thurm_resuming 1
+        emit fish_prompt
+        set -e __thurm_resuming
+        # Its own process group, as for a command typed at a prompt, so Ctrl-Z stops it (fish
+        # treats a `-C` command as non-interactive in its default job-control mode).
+        set -l jc none
+        status is-interactive-job-control; and set jc interactive
+        status is-full-job-control; and set jc full
+        status job-control full
+        printf '\e]133;C\a'
+        # Its own evaluation: a job ended by Ctrl-C or Ctrl-\ cancels the rest of the evaluation
+        # it runs in, which must not be this one (the mark and the job-control mode after it).
+        # Untraced, and expanding the two variables only inside the fixed eval string.
+        begin
+            set -l fish_trace
+            set -l ticket $__thurm_resume_ticket
+            set -l exec $__thurm_resume_exec
+            set -e __thurm_resume_ticket __thurm_resume_exec
+            builtin eval 'command $exec --exec-resume $ticket'
+        end
+        printf '\e]133;D;%s\a' $status
+        status job-control $jc
+    end
 end
