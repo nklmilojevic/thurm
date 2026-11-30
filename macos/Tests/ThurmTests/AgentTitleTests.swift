@@ -31,7 +31,7 @@ final class AgentTitleTests: XCTestCase {
             "agy ..",
             "Antigravity ~/d/p/thurm",
         ] {
-            XCTAssertEqual(a.title(paneTitle: title), "Antigravity", "title={title}")
+            XCTAssertEqual(a.title(paneTitle: title), "Antigravity", "title=\(title)")
         }
 
         XCTAssertEqual(a.title(paneTitle: "agy thurm", cwd: "/Users/me/thurm"), "Antigravity")

@@ -111,7 +111,7 @@ fn str_field<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
 /// Like [`is_agy_subagent`], with an explicit `home` directory for isolated testing.
 pub fn is_agy_subagent_with_home(
     payload: Option<&Value>,
-    event: &str,
+    _event: &str,
     session_id: Option<&str>,
     message: Option<&str>,
     transcript_path: Option<&str>,
@@ -169,9 +169,6 @@ pub fn is_agy_subagent_with_home(
         });
     if has_user_input {
         return false;
-    }
-    if event != "session-start" {
-        return true;
     }
 
     let candidate = transcript_path
@@ -836,19 +833,21 @@ mod tests {
             None,
             Some(&home),
         ));
-        // `prompt-submit` / `stop` with empty input and no presence lock -> subagent (true).
-        assert!(is_agy_subagent_with_home(
+        // `prompt-submit` / `stop` with no `presence/` lock, no user input, and no subagent
+        // transcript on disk -> fail open as root (false) so root Stop/PreInvocation hooks are
+        // never dropped.
+        assert!(!is_agy_subagent_with_home(
             Some(&json!({ "lastUserInput": "   " })),
             "prompt-submit",
-            Some("sub-1"),
+            Some("root-no-lock"),
             None,
             None,
             Some(&home),
         ));
-        assert!(is_agy_subagent_with_home(
+        assert!(!is_agy_subagent_with_home(
             None,
             "stop",
-            Some("sub-1"),
+            Some("root-no-lock"),
             None,
             None,
             Some(&home),
@@ -864,7 +863,8 @@ mod tests {
             Some(&home),
         ));
 
-        // `session-start` with USER_INPUT on disk (even quoting Teamwork message text) -> false.
+        // Transcript with USER_INPUT on disk (and no `presence/` lock / no `message`) -> false
+        // across all hook events (`session-start`, `prompt-submit`, `stop`).
         let root_tx = app_dir.join("brain/root-tx/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(root_tx.parent().unwrap()).unwrap();
         std::fs::write(
@@ -875,16 +875,19 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(!is_agy_subagent_with_home(
-            None,
-            "session-start",
-            Some("root-tx"),
-            None,
-            Some(&root_tx.display().to_string()),
-            Some(&home),
-        ));
+        for ev in ["session-start", "prompt-submit", "stop"] {
+            assert!(!is_agy_subagent_with_home(
+                None,
+                ev,
+                Some("root-tx"),
+                None,
+                Some(&root_tx.display().to_string()),
+                Some(&home),
+            ));
+        }
 
-        // `session-start` with non-empty transcript lacking USER_INPUT -> true (subagent).
+        // Non-empty transcript lacking USER_INPUT -> true (subagent) across all hook events,
+        // even without `presence/`.
         let sub_tx = app_dir.join("brain/sub-tx/.system_generated/logs/transcript.jsonl");
         std::fs::create_dir_all(sub_tx.parent().unwrap()).unwrap();
         std::fs::write(
@@ -895,23 +898,25 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(is_agy_subagent_with_home(
-            None,
-            "session-start",
-            Some("sub-tx"),
-            None,
-            Some(&sub_tx.display().to_string()),
-            Some(&home),
-        ));
-        // Also works when transcriptPath is omitted and resolved via `<app_dir>/brain/<id>/...`.
-        assert!(is_agy_subagent_with_home(
-            None,
-            "session-start",
-            Some("sub-tx"),
-            None,
-            None,
-            Some(&home),
-        ));
+        for ev in ["session-start", "prompt-submit", "stop"] {
+            assert!(is_agy_subagent_with_home(
+                None,
+                ev,
+                Some("sub-tx"),
+                None,
+                Some(&sub_tx.display().to_string()),
+                Some(&home),
+            ));
+            // Also works when transcriptPath is omitted and resolved via `<app_dir>/brain/<id>/...`.
+            assert!(is_agy_subagent_with_home(
+                None,
+                ev,
+                Some("sub-tx"),
+                None,
+                None,
+                Some(&home),
+            ));
+        }
     }
 
     #[cfg(unix)]
@@ -945,24 +950,28 @@ mod tests {
     #[test]
     fn tier_c_unifies_user_input_fields_between_payload_and_daemon_message() {
         let (home, _guard) = temp_home("tier-c-parity");
+        let sub_tx = home.join(".gemini/antigravity-cli/brain/sub-1/.system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(sub_tx.parent().unwrap()).unwrap();
+        std::fs::write(&sub_tx, "{\"type\":\"SYSTEM_SDK\"}\n").unwrap();
+
         for key in ["lastUserInput", "last_user_input", "prompt", "message"] {
             let payload = json!({ key: "Fix login bug" });
             assert!(
                 !is_agy_subagent_with_home(
                     Some(&payload),
                     "prompt-submit",
-                    Some("root-1"),
+                    Some("sub-1"),
                     None,
                     None,
                     Some(&home),
                 ),
-                "CLI path should treat non-empty `{key}` as root"
+                "CLI path should treat non-empty `{key}` as root even when transcript lacks USER_INPUT"
             );
             assert!(
                 !is_agy_subagent_with_home(
                     None,
                     "prompt-submit",
-                    Some("root-1"),
+                    Some("sub-1"),
                     Some("Fix login bug"),
                     None,
                     Some(&home),
@@ -979,9 +988,20 @@ mod tests {
                     None,
                     Some(&home),
                 ),
-                "Whitespace-only `{key}` should not count as user input"
+                "Whitespace-only `{key}` should fall through to transcript inspection"
             );
         }
+        assert!(
+            is_agy_subagent_with_home(
+                None,
+                "stop",
+                Some("sub-1"),
+                Some("   "),
+                None,
+                Some(&home),
+            ),
+            "Whitespace-only daemon `message` on stop should fall through to transcript inspection"
+        );
     }
 
     #[test]
