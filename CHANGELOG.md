@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.32.1 - 2026-11-30
+
+This release fixes the macOS app build with Swift 6.3. Release builds for macOS complete again.
+
+### Fixes
+
+- The macOS app compiles with Swift 6.3. Before this fix, the macOS release build failed.
+
 ## v0.32.0 - 2026-11-30
 
 This release fixes security and crash bugs in the daemon, the macOS app, and the terminal engine. It also adds a v2 request signature for push relays.
