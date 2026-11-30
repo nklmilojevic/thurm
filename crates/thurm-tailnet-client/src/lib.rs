@@ -738,6 +738,7 @@ where
                 )));
             }
         };
+        let _ = tcp.set_nodelay(true);
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         handshake_within(left, tokio_tungstenite::client_async(url, tcp)).await
     })?;
@@ -785,7 +786,7 @@ fn open_with(url: &str, limits: Limits) -> Result<(UnixStream, Session), Connect
         let connector = tokio_tungstenite::Connector::Rustls(tls_config()?);
         handshake_within(
             limits.connect,
-            tokio_tungstenite::connect_async_tls_with_config(url, None, false, Some(connector)),
+            tokio_tungstenite::connect_async_tls_with_config(url, None, true, Some(connector)),
         )
         .await
     })?;

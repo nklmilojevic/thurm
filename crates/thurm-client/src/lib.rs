@@ -21,7 +21,33 @@ pub mod stream;
 pub use thurm_proto as proto;
 use thurm_proto::{Envelope, Event, PROTOCOL_VERSION, Request, Response, ServerMessage, codec};
 
-type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Response, String>>>>>;
+enum PendingReply {
+    Channel(Sender<Result<Response, String>>),
+    Keepalive(Arc<(Mutex<KeepaliveState>, Condvar)>),
+}
+
+impl PendingReply {
+    fn deliver(self, id: u64, res: Result<Response, String>) {
+        match self {
+            PendingReply::Channel(tx) => {
+                let _ = tx.send(res);
+            }
+            PendingReply::Keepalive(state) => {
+                let (mu, cv) = &*state;
+                let mut st = mu.lock();
+                st.ping_reply = Some((id, res));
+                cv.notify_all();
+            }
+        }
+    }
+}
+
+struct KeepaliveState {
+    stopped: bool,
+    ping_reply: Option<(u64, Result<Response, String>)>,
+}
+
+type Pending = Arc<Mutex<HashMap<u64, PendingReply>>>;
 
 const WRITE_QUEUED: u8 = 0;
 const WRITE_STARTED: u8 = 1;
@@ -115,7 +141,15 @@ pub struct Client {
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     forced_close: AtomicBool,
+    epoch: Instant,
+    last_heard_ms: Arc<AtomicU64>,
+    keepalive_started: AtomicBool,
+    keepalive_stop: Arc<(Mutex<KeepaliveState>, Condvar)>,
     pub hello: Mutex<Option<Response>>,
+}
+
+fn elapsed_ms(epoch: Instant) -> u64 {
+    epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
 }
 
 fn interactive_qos() {
@@ -828,12 +862,24 @@ impl Client {
         on_event: impl Fn(Event) + Send + 'static,
         on_disconnect: impl FnOnce() + Send + 'static,
     ) -> Result<Arc<Client>, ClientError> {
+        Self::connect_with_timeout(opts, extra_capabilities, None, on_event, on_disconnect)
+    }
+
+    /// Like [`Client::connect_with`], giving the Hello at most `hello_timeout`.
+    pub fn connect_with_timeout(
+        opts: ConnectOptions<'_>,
+        extra_capabilities: &[&str],
+        hello_timeout: Option<Duration>,
+        on_event: impl Fn(Event) + Send + 'static,
+        on_disconnect: impl FnOnce() + Send + 'static,
+    ) -> Result<Arc<Client>, ClientError> {
         let stream = connect_socket(&opts)?;
-        Self::from_stream(
+        Self::from_stream_timeout(
             stream,
             opts.client_name,
             opts.ui,
             extra_capabilities,
+            hello_timeout,
             on_event,
             on_disconnect,
         )
@@ -880,6 +926,15 @@ impl Client {
         let alive = Arc::new(AtomicBool::new(true));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
         let outbox = OutboxState::new();
+        let epoch = Instant::now();
+        let last_heard_ms = Arc::new(AtomicU64::new(0));
+        let keepalive_stop = Arc::new((
+            Mutex::new(KeepaliveState {
+                stopped: false,
+                ping_reply: None,
+            }),
+            Condvar::new(),
+        ));
 
         let writer_alive = alive.clone();
         let writer_outbox = outbox.clone();
@@ -900,6 +955,10 @@ impl Client {
             next_id: AtomicU64::new(1),
             alive: alive.clone(),
             forced_close: AtomicBool::new(false),
+            epoch,
+            last_heard_ms: last_heard_ms.clone(),
+            keepalive_started: AtomicBool::new(false),
+            keepalive_stop: keepalive_stop.clone(),
             hello: Mutex::new(None),
         });
 
@@ -909,33 +968,43 @@ impl Client {
                 interactive_qos();
                 // However this thread ends (a panic in `on_event` too), requests still waiting
                 // get an error instead of waiting forever, and the writer thread exits too.
-                struct Finish(Arc<AtomicBool>, Pending, Arc<OutboxState>);
+                struct Finish(
+                    Arc<AtomicBool>,
+                    Pending,
+                    Arc<OutboxState>,
+                    Arc<(Mutex<KeepaliveState>, Condvar)>,
+                );
                 impl Drop for Finish {
                     fn drop(&mut self) {
                         self.0.store(false, Ordering::Relaxed);
-                        for (_, tx) in self.1.lock().drain() {
-                            let _ = tx.send(Err("disconnected".into()));
+                        let drained: Vec<_> = self.1.lock().drain().collect();
+                        for (id, reply) in drained {
+                            reply.deliver(id, Err("disconnected".into()));
                         }
                         self.2.signal_shutdown(true);
+                        let (mu, cv) = &*self.3;
+                        mu.lock().stopped = true;
+                        cv.notify_all();
                     }
                 }
-                let finish = Finish(alive.clone(), pending.clone(), outbox);
+                let finish = Finish(alive.clone(), pending.clone(), outbox, keepalive_stop);
                 let mut reader = BufReader::with_capacity(256 * 1024, PollReader(read_half));
                 while let Ok(Some(frame)) = codec::read_frame(&mut reader) {
+                    last_heard_ms.store(elapsed_ms(epoch), Ordering::Release);
                     // A message of a newer daemon this client can't decode is skipped (the frames
                     // after it are intact); a response still ends its request, with an error.
                     let Ok(msg) = codec::decode_message(&frame) else {
                         if let Some(id) = codec::response_id(&frame)
-                            && let Some(tx) = pending.lock().remove(&id)
+                            && let Some(reply) = pending.lock().remove(&id)
                         {
-                            let _ = tx.send(Err(UNREADABLE_ANSWER.into()));
+                            reply.deliver(id, Err(UNREADABLE_ANSWER.into()));
                         }
                         continue;
                     };
                     match msg {
                         ServerMessage::Response { id, result } => {
-                            if let Some(tx) = pending.lock().remove(&id) {
-                                let _ = tx.send(result);
+                            if let Some(reply) = pending.lock().remove(&id) {
+                                reply.deliver(id, result);
                             }
                         }
                         ServerMessage::Event(ev) => on_event(ev),
@@ -987,8 +1056,196 @@ impl Client {
                 "protocol mismatch: daemon {version}, client {PROTOCOL_VERSION}{why}"
             )));
         }
+        client
+            .last_heard_ms
+            .store(elapsed_ms(client.epoch), Ordering::Release);
         *client.hello.lock() = Some(hello);
         Ok(client)
+    }
+
+    /// Sends `Request::Ping` through the synchronized write path while dropping the strong
+    /// `Arc<Client>` immediately before waiting for the reply, so dropping the last external
+    /// `Arc<Client>` triggers `Client::drop` and wakes `stop` without waiting for `ping_wait`.
+    fn send_keepalive_ping(
+        weak: &std::sync::Weak<Client>,
+        stop: &Arc<(Mutex<KeepaliveState>, Condvar)>,
+        pending: &Pending,
+        ping_wait: Duration,
+    ) -> Result<Response, ClientError> {
+        let deadline = Instant::now() + ping_wait;
+        let id = {
+            let Some(client) = weak.upgrade() else {
+                return Err(ClientError::Disconnected);
+            };
+            if !client.is_alive() {
+                return Err(ClientError::Disconnected);
+            }
+            let id = client.next_id.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut st = stop.0.lock();
+                if st.stopped {
+                    return Err(ClientError::Disconnected);
+                }
+                st.ping_reply = None;
+            }
+            client
+                .pending
+                .lock()
+                .insert(id, PendingReply::Keepalive(stop.clone()));
+            if let Err(e) = client.write_by(
+                &Envelope {
+                    id,
+                    request: Request::Ping,
+                },
+                Some(deadline),
+            ) {
+                client.pending.lock().remove(&id);
+                return Err(e);
+            }
+            id
+        };
+
+        let (mu, cv) = &**stop;
+        let mut st = mu.lock();
+        let mut timed_out = false;
+        loop {
+            if st.stopped {
+                drop(st);
+                pending.lock().remove(&id);
+                return Err(ClientError::Disconnected);
+            }
+            if let Some((reply_id, _)) = &st.ping_reply
+                && *reply_id == id
+            {
+                let (_, result) = st.ping_reply.take().expect("checked above");
+                drop(st);
+                return match result {
+                    Err(e) if e == "disconnected" => Err(ClientError::Disconnected),
+                    other => other.map_err(ClientError::Daemon),
+                };
+            }
+            if weak.strong_count() == 0 {
+                drop(st);
+                pending.lock().remove(&id);
+                return Err(ClientError::Disconnected);
+            }
+            if timed_out {
+                drop(st);
+                pending.lock().remove(&id);
+                return Err(ClientError::Timeout);
+            }
+            timed_out = Instant::now() >= deadline || cv.wait_until(&mut st, deadline).timed_out();
+        }
+    }
+
+    fn silent_for(&self) -> Duration {
+        Duration::from_millis(
+            elapsed_ms(self.epoch).saturating_sub(self.last_heard_ms.load(Ordering::Acquire)),
+        )
+    }
+
+    /// Starts an idempotent background keepalive loop holding a weak reference to `self`.
+    /// Sends an initial `Request::Ping` (so the daemon enables idle eviction) and periodically
+    /// probes quiet connections, calling `force_close()` if nothing has been heard for
+    /// `silent_limit`.
+    pub fn enable_keepalive(self: &Arc<Self>, ping_every: Duration, silent_limit: Duration) {
+        if ping_every.is_zero() || silent_limit.is_zero() {
+            return;
+        }
+        if self.keepalive_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let stop = self.keepalive_stop.clone();
+        let pending = self.pending.clone();
+        let _ = std::thread::Builder::new()
+            .name("thurm-client-keepalive".into())
+            .spawn(move || {
+                // Initial Ping so the daemon observes `ping_seen` on this desktop connection.
+                let ping_wait = ping_every.min(silent_limit);
+                let res = Self::send_keepalive_ping(&weak, &stop, &pending, ping_wait);
+                if matches!(res, Err(ClientError::Disconnected)) {
+                    return;
+                }
+                {
+                    let Some(client) = weak.upgrade() else {
+                        return;
+                    };
+                    if client.silent_for() >= silent_limit {
+                        client.force_close();
+                        return;
+                    }
+                }
+
+                loop {
+                    let wait_for = {
+                        let Some(client) = weak.upgrade() else {
+                            return;
+                        };
+                        if !client.is_alive() {
+                            return;
+                        }
+                        let since = client.silent_for();
+                        if since >= silent_limit {
+                            client.force_close();
+                            return;
+                        }
+                        ping_every.saturating_sub(since)
+                    };
+
+                    if !wait_for.is_zero() {
+                        let (mu, cv) = &*stop;
+                        let mut st = mu.lock();
+                        let deadline = Instant::now() + wait_for;
+                        while !st.stopped {
+                            if cv.wait_until(&mut st, deadline).timed_out() {
+                                break;
+                            }
+                        }
+                        if st.stopped {
+                            return;
+                        }
+                    }
+
+                    let ping_wait = {
+                        let Some(client) = weak.upgrade() else {
+                            return;
+                        };
+                        if !client.is_alive() {
+                            return;
+                        }
+                        let since = client.silent_for();
+                        if since >= silent_limit {
+                            client.force_close();
+                            return;
+                        }
+                        if since >= ping_every {
+                            Some(
+                                silent_limit
+                                    .saturating_sub(since)
+                                    .min(ping_every)
+                                    .max(Duration::from_millis(1)),
+                            )
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some(ping_wait) = ping_wait {
+                        let res = Self::send_keepalive_ping(&weak, &stop, &pending, ping_wait);
+                        if matches!(res, Err(ClientError::Disconnected)) {
+                            return;
+                        }
+                        let Some(client) = weak.upgrade() else {
+                            return;
+                        };
+                        if client.silent_for() >= silent_limit {
+                            client.force_close();
+                            return;
+                        }
+                    }
+                }
+            });
     }
 
     pub fn is_alive(&self) -> bool {
@@ -1037,6 +1294,9 @@ impl Client {
         self.forced_close.store(true, Ordering::Release);
         self.alive.store(false, Ordering::Relaxed);
         self.outbox.signal_shutdown(true);
+        let (mu, cv) = &*self.keepalive_stop;
+        mu.lock().stopped = true;
+        cv.notify_all();
         let _ = self.closer.shutdown(std::net::Shutdown::Both);
     }
 
@@ -1292,7 +1552,7 @@ impl Client {
     ) -> Result<Response, ClientError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = bounded(1);
-        self.pending.lock().insert(id, tx);
+        self.pending.lock().insert(id, PendingReply::Channel(tx));
         // One deadline for sending and for the answer.
         let deadline = timeout.map(|t| Instant::now() + t);
         if let Err(e) = self.write_by(&Envelope { id, request }, deadline) {
@@ -1717,6 +1977,9 @@ fn write_frame(
 
 impl Drop for Client {
     fn drop(&mut self) {
+        let (mu, cv) = &*self.keepalive_stop;
+        mu.lock().stopped = true;
+        cv.notify_all();
         // On a normal disconnect of a live connection, let already accepted writes drain to the
         // socket before closing it (bounded by `DROP_FLUSH_TIMEOUT` so a stalled peer cannot hang
         // teardown). Forced or already-dead connections shut down immediately.
@@ -3182,6 +3445,152 @@ mod tests {
             "Client::drop stalled for DROP_FLUSH_TIMEOUT: {:?}",
             drop_started.elapsed()
         );
+
+        let _ = stop_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn keepalive_sends_ping_and_evicts_silent_server() {
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let (ping_tx, ping_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            // Answer the first Ping, then go completely silent on subsequent Pings.
+            let ping1: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            assert!(matches!(ping1.request, Request::Ping));
+            let _ = ping_tx.send(());
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: ping1.id,
+                    result: Ok(Response::Ok),
+                },
+            )
+            .unwrap();
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let client = Client::from_stream(client_stream, "ka-test", false, &[], |_| {}, || {})
+            .expect("hello");
+        client.enable_keepalive(Duration::from_millis(80), Duration::from_millis(240));
+
+        // Initial Ping arrives promptly.
+        ping_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial keepalive ping");
+        assert!(client.is_alive());
+
+        // After silent_limit (240ms) passes with no replies from peer, client force-closes.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while client.is_alive() {
+            assert!(
+                Instant::now() < deadline,
+                "keepalive did not evict silent peer"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        drop(client);
+        let _ = stop_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn drop_during_stalled_keepalive_ping_tears_down_immediately() {
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let (ping_tx, ping_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let (disc_tx, disc_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            // Read the initial keepalive Ping and intentionally stall without replying.
+            let ping: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            assert!(matches!(ping.request, Request::Ping));
+            let _ = ping_tx.send(());
+            let _ = stop_rx.recv_timeout(Duration::from_secs(10));
+        });
+
+        let client = Client::from_stream(
+            client_stream,
+            "ka-drop-test",
+            false,
+            &[],
+            |_| {},
+            move || {
+                let _ = disc_tx.send(());
+            },
+        )
+        .expect("hello");
+        let stop_probe = client.keepalive_stop.clone();
+        let weak = Arc::downgrade(&client);
+        client.enable_keepalive(Duration::from_secs(5), Duration::from_secs(15));
+
+        // Wait until the 5s Ping is actively in-flight on the stalled peer.
+        ping_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("keepalive ping should start immediately");
+
+        let drop_started = Instant::now();
+        drop(client);
+        let drop_elapsed = drop_started.elapsed();
+
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "keepalive thread must not hold strong Arc<Client> across Ping wait"
+        );
+        assert!(
+            drop_elapsed < Duration::from_millis(500),
+            "Client::drop stalled behind in-flight keepalive Ping: {drop_elapsed:?}"
+        );
+        disc_rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("reader must disconnect promptly when Client drops");
+
+        let exit_deadline = Instant::now() + Duration::from_millis(500);
+        while Arc::strong_count(&stop_probe) > 1 {
+            assert!(
+                Instant::now() < exit_deadline,
+                "keepalive/reader threads did not exit promptly after Client::drop"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         let _ = stop_tx.send(());
         server.join().unwrap();

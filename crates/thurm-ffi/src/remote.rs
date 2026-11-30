@@ -16,7 +16,7 @@ use thurm_remote::doctor;
 use thurm_remote::forward::{self, Forwards};
 use thurm_remote::handoff::{self, Registry, SshHost};
 use thurm_remote::install::{self, Method};
-use thurm_remote::tunnel::{Supervisor, Transport};
+use thurm_remote::tunnel::Supervisor;
 use thurm_remote::{RemoteExec, Ssh, SshError, pairing, policy};
 
 use crate::{Ctx, into_c, opt_str};
@@ -146,18 +146,6 @@ fn forward_json(fw: &forward::Forward, url: Option<&str>) -> Value {
         "remote_port": fw.remote_port,
         "local_port": fw.local,
         "url": url,
-    })
-}
-
-/// Whether `socket` is the local end of a tailnet host's tunnel, a relay (see
-/// `thurm_remote::tunnel`) rather than an ssh forward.
-pub fn is_tailnet_socket(socket: &std::path::Path) -> bool {
-    let guard = MANAGER.lock();
-    guard.as_ref().is_some_and(|m| {
-        m.supervisors.values().any(|s| {
-            let status = s.supervisor.status();
-            status.transport == Transport::Tailnet && std::path::Path::new(&status.socket) == socket
-        })
     })
 }
 

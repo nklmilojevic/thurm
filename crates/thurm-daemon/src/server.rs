@@ -14,6 +14,8 @@ use crate::daemon::Daemon;
 
 const MAX_ACTIVE_CLIENTS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+const DESKTOP_SILENCE: Duration = Duration::from_secs(60);
 const FRAME_PREALLOC_CAP: usize = 64 * 1024;
 const FRAME_SCRATCH_LEN: usize = 16 * 1024;
 
@@ -87,6 +89,31 @@ fn mobile_silence() -> Duration {
         .and_then(|v| v.parse().ok())
         .map(Duration::from_millis)
         .unwrap_or(thurm_proto::MOBILE_SILENCE)
+}
+
+/// `WRITE_STALL_TIMEOUT`, or `THURM_WRITE_STALL_MS` (tests).
+fn write_stall_timeout() -> Duration {
+    std::env::var("THURM_WRITE_STALL_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(WRITE_STALL_TIMEOUT)
+}
+
+/// `DESKTOP_SILENCE`, or `THURM_DESKTOP_SILENCE_MS` (tests).
+fn desktop_silence() -> Duration {
+    std::env::var("THURM_DESKTOP_SILENCE_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DESKTOP_SILENCE)
+}
+
+#[derive(Clone, Copy)]
+struct ClientTimeouts {
+    handshake: Duration,
+    write_stall: Duration,
+    desktop_silence: Duration,
 }
 
 /// Whether a client whose socket took bytes within `silence` of `now` is still there. A phone
@@ -199,11 +226,33 @@ fn read_start<R: Read>(
 }
 
 fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
-    handle_client_with_timeout(daemon, stream, handshake_timeout());
+    handle_client_with_timeouts(
+        daemon,
+        stream,
+        ClientTimeouts {
+            handshake: handshake_timeout(),
+            write_stall: write_stall_timeout(),
+            desktop_silence: desktop_silence(),
+        },
+    );
 }
 
+#[cfg(test)]
 fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: Duration) {
+    handle_client_with_timeouts(
+        daemon,
+        stream,
+        ClientTimeouts {
+            handshake: timeout,
+            write_stall: write_stall_timeout(),
+            desktop_silence: desktop_silence(),
+        },
+    );
+}
+
+fn handle_client_with_timeouts(daemon: Arc<Daemon>, stream: UnixStream, timeouts: ClientTimeouts) {
     crate::daemon::interactive_qos();
+    let timeout = timeouts.handshake;
     if !thurm_config::peer_may_use_daemon(&stream) {
         log::warn!("rejecting connection from another user");
         return;
@@ -259,6 +308,8 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
             return;
         }
     };
+    let _ = write_stream.set_write_timeout(Some(timeouts.write_stall));
+    let shutdown_stream = write_stream.try_clone().ok();
     // Weak: the client owns `rx`'s sender, and the writer only stops once every sender is gone.
     let counter = Arc::downgrade(&client);
     let last_written = client.last_written.clone();
@@ -282,8 +333,10 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
                 );
                 counter.clip_written(msg);
             };
+            let mut write_failed = false;
             'write: while let Ok(msg) = rx.recv() {
                 if write_msg(&mut w, &msg, &deflate).is_err() {
+                    write_failed = true;
                     break;
                 }
                 written(&msg);
@@ -291,12 +344,14 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
                 // Drain whatever else is queued before flushing.
                 while let Ok(msg) = rx.try_recv() {
                     if write_msg(&mut w, &msg, &deflate).is_err() {
+                        write_failed = true;
                         break 'write;
                     }
                     written(&msg);
                     batch += 1;
                 }
                 if std::io::Write::flush(&mut w).is_err() {
+                    write_failed = true;
                     break;
                 }
                 if let Some(counter) = counter.upgrade() {
@@ -312,6 +367,9 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
             if let Some(counter) = counter.upgrade() {
                 counter.writer_ended();
             }
+            if write_failed && let Some(s) = shutdown_stream {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
         })
     else {
         log::warn!("client {}: failed to spawn writer thread", client.id);
@@ -323,6 +381,7 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
     let mut frames = Frames::default();
     let mut handshake_done = false;
     let mut silence_limited = false;
+    let mut ping_seen = false;
     // A connection whose first request is Hello and whose second is a valid StreamOpen
     // becomes that stream.
     let mut requests = 0u32;
@@ -340,9 +399,17 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
             let _ = reader.get_ref().set_read_timeout(Some(remaining));
         }
         // A phone that stopped talking (suspended, out of range) is gone: it pings while open.
-        if !silence_limited && client.mobile.load(Ordering::Relaxed) {
-            silence_limited = true;
-            let _ = reader.get_ref().set_read_timeout(Some(mobile_silence()));
+        // Desktop clients that send `Request::Ping` enable the same idle eviction after Hello.
+        if !silence_limited {
+            if client.mobile.load(Ordering::Relaxed) {
+                silence_limited = true;
+                let _ = reader.get_ref().set_read_timeout(Some(mobile_silence()));
+            } else if handshake_done && ping_seen {
+                silence_limited = true;
+                let _ = reader
+                    .get_ref()
+                    .set_read_timeout(Some(timeouts.desktop_silence));
+            }
         }
         // A silence-limited read may time out mid-frame and go on, so it keeps its place.
         let frame = match first_frame.take() {
@@ -355,6 +422,9 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
                 Ok(env) => {
                     requests += 1;
                     let is_hello = matches!(env.request, Request::Hello { .. });
+                    if matches!(env.request, Request::Ping) {
+                        ping_seen = true;
+                    }
                     if requests == 1 {
                         hello_first = is_hello;
                     }
@@ -381,7 +451,9 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
                     daemon.handle(&client, env.id, env.request);
                     if !handshake_done && is_hello {
                         handshake_done = true;
-                        let _ = reader.get_ref().set_read_timeout(None);
+                        if !silence_limited {
+                            let _ = reader.get_ref().set_read_timeout(None);
+                        }
                     }
                 }
                 // A request this daemon doesn't know (a newer client): answer it with an
@@ -416,14 +488,15 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
                     log::debug!("client {} timed out before Hello", client.id);
                     break;
                 }
-                if written_within(
-                    *client.last_written.lock(),
-                    Instant::now(),
-                    mobile_silence(),
-                ) {
+                let limit = if client.mobile.load(Ordering::Relaxed) {
+                    mobile_silence()
+                } else {
+                    timeouts.desktop_silence
+                };
+                if written_within(*client.last_written.lock(), Instant::now(), limit) {
                     continue;
                 }
-                log::info!("client {} (mobile) went quiet; dropping it", client.id);
+                log::info!("client {} went quiet; dropping it", client.id);
                 break;
             }
             Err(e) => {
@@ -442,6 +515,7 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
         return;
     };
     log::info!("client {id} is a stream to {:?}", reservation.kind);
+    let _ = stream.set_write_timeout(None);
     let ok = ServerMessage::Response {
         id: request,
         result: Ok(Response::Ok),
@@ -712,6 +786,262 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("handler should exit after client drops");
         join.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_stall_evicts_client_and_unblocks_reader() {
+        let dir = std::env::temp_dir().join(format!("thurm-server-wstall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = Daemon::new(
+            thurm_config::Config::default(),
+            sock.clone(),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let spawn_handler = |timeouts: ClientTimeouts| {
+            let client_end = UnixStream::connect(&sock).unwrap();
+            let (server_end, _) = listener.accept().unwrap();
+            let d = daemon.clone();
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            let server_clone = server_end.try_clone().unwrap();
+            let join = std::thread::spawn(move || {
+                handle_client_with_timeouts(d, server_end, timeouts);
+                let _ = done_tx.send(());
+            });
+            (client_end, server_clone, done_rx, join)
+        };
+
+        // 1. Stalled writer: client completes Hello and stops reading; daemon sends output until
+        // SO_SNDTIMEO triggers, shuts down socket, unblocks reader, and removes client.
+        let (mut raw_client, _server_ref, done_rx, join) = spawn_handler(ClientTimeouts {
+            handshake: Duration::from_secs(5),
+            write_stall: Duration::from_millis(150),
+            desktop_silence: Duration::from_secs(60),
+        });
+        codec::write_message(
+            &mut raw_client,
+            &Envelope {
+                id: 1,
+                request: Request::Hello {
+                    client: "stall-test".into(),
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        let _hello: ServerMessage = codec::read_message(&mut raw_client).unwrap().unwrap();
+        // Wait until client is registered in daemon.
+        let wait_reg = Instant::now() + Duration::from_secs(2);
+        while daemon.clients.lock().is_empty() {
+            assert!(Instant::now() < wait_reg);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let target_client = daemon.clients.lock().values().next().unwrap().clone();
+        // Flood output frames larger than Unix socket buffer so writer blocks and hits SO_SNDTIMEO.
+        let payload = vec![b'A'; 512 * 1024];
+        for _ in 0..32 {
+            target_client.send(ServerMessage::Event(thurm_proto::Event::Output {
+                pane: 1,
+                data: payload.clone(),
+            }));
+        }
+        drop(target_client);
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("stalled write should evict client and unblock reader");
+        join.join().unwrap();
+        assert!(daemon.clients.lock().is_empty());
+        drop(raw_client);
+
+        // 2. Progressing slow writer survives beyond write_stall timeout.
+        let (mut slow_client, _server_ref2, done_rx2, join2) = spawn_handler(ClientTimeouts {
+            handshake: Duration::from_secs(5),
+            write_stall: Duration::from_millis(180),
+            desktop_silence: Duration::from_secs(60),
+        });
+        codec::write_message(
+            &mut slow_client,
+            &Envelope {
+                id: 1,
+                request: Request::Hello {
+                    client: "slow-test".into(),
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        let _hello: ServerMessage = codec::read_message(&mut slow_client).unwrap().unwrap();
+        let wait_reg = Instant::now() + Duration::from_secs(2);
+        while daemon.clients.lock().is_empty() {
+            assert!(Instant::now() < wait_reg);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let slow_target = daemon.clients.lock().values().next().unwrap().clone();
+        let total_events = 8usize;
+        for _ in 0..total_events {
+            slow_target.send(ServerMessage::Event(thurm_proto::Event::Output {
+                pane: 1,
+                data: vec![b'B'; 256 * 1024],
+            }));
+        }
+        drop(slow_target);
+        // Drain in small reads spaced by 30ms (> write_stall total) so kernel buffer keeps moving.
+        let mut received_frames = 0usize;
+        while received_frames < total_events {
+            std::thread::sleep(Duration::from_millis(35));
+            let msg: ServerMessage = codec::read_message(&mut slow_client)
+                .expect("slow reader should not be evicted")
+                .expect("unexpected EOF during slow read");
+            if matches!(msg, ServerMessage::Event(thurm_proto::Event::Output { .. })) {
+                received_frames += 1;
+            }
+        }
+        assert!(done_rx2.try_recv().is_err());
+        drop(slow_client);
+        done_rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+        join2.join().unwrap();
+
+        // 3. StreamOpen clears SO_SNDTIMEO before handing off to streams/transfer.
+        let (mut stream_client, stream_server_ref, done_rx3, join3) =
+            spawn_handler(ClientTimeouts {
+                handshake: Duration::from_secs(5),
+                write_stall: Duration::from_millis(200),
+                desktop_silence: Duration::from_secs(60),
+            });
+        codec::write_message(
+            &mut stream_client,
+            &Envelope {
+                id: 1,
+                request: Request::Hello {
+                    client: "stream-open-test".into(),
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        let _hello: ServerMessage = codec::read_message(&mut stream_client).unwrap().unwrap();
+        // Verify write_timeout IS set while writer is active.
+        assert_eq!(
+            stream_server_ref.write_timeout().unwrap(),
+            Some(Duration::from_millis(200))
+        );
+        // Reserve a stream ticket pointing to a dummy local TCP listener so StreamOpen succeeds.
+        let tcp_ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let tcp_port = tcp_ln.local_addr().unwrap().port();
+        let (ticket, _) = daemon
+            .streams
+            .reserve(
+                crate::streams::Kind::Tcp { port: tcp_port },
+                0,
+                thurm_proto::Principal {
+                    display: "local".into(),
+                    uid: thurm_config::peer_uid(&stream_server_ref),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        codec::write_message(
+            &mut stream_client,
+            &Envelope {
+                id: 2,
+                request: Request::StreamOpen { ticket },
+            },
+        )
+        .unwrap();
+        let resp: ServerMessage = codec::read_message(&mut stream_client).unwrap().unwrap();
+        assert!(matches!(
+            resp,
+            ServerMessage::Response {
+                id: 2,
+                result: Ok(Response::Ok)
+            }
+        ));
+        assert_eq!(
+            stream_server_ref.write_timeout().unwrap(),
+            None,
+            "StreamOpen must clear SO_SNDTIMEO"
+        );
+        drop(stream_client);
+        drop(tcp_ln);
+        done_rx3.recv_timeout(Duration::from_secs(2)).unwrap();
+        join3.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn desktop_ping_seen_enables_idle_eviction() {
+        let dir = std::env::temp_dir().join(format!("thurm-server-dping-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = Daemon::new(
+            thurm_config::Config::default(),
+            sock.clone(),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let client_stream = UnixStream::connect(&sock).unwrap();
+        let (server_end, _) = listener.accept().unwrap();
+        let d = daemon.clone();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        let join = std::thread::spawn(move || {
+            handle_client_with_timeouts(
+                d,
+                server_end,
+                ClientTimeouts {
+                    handshake: Duration::from_secs(5),
+                    write_stall: Duration::from_secs(30),
+                    desktop_silence: Duration::from_millis(200),
+                },
+            );
+            let _ = done_tx.send(());
+        });
+
+        let (disconnect_tx, disconnect_rx) = crossbeam_channel::bounded(1);
+        let client = thurm_client::Client::from_stream(
+            client_stream,
+            "desktop",
+            false,
+            &[],
+            |_| {},
+            move || {
+                let _ = disconnect_tx.send(());
+            },
+        )
+        .expect("hello");
+        // Without any Ping, desktop client stays alive past desktop_silence (200 ms).
+        std::thread::sleep(Duration::from_millis(320));
+        assert!(client.is_alive());
+        assert!(matches!(
+            client.request(Request::ListPanes),
+            Ok(Response::Panes(_))
+        ));
+
+        // Sending Ping latches ping_seen = true -> idle eviction activates.
+        assert!(matches!(client.request(Request::Ping), Ok(Response::Ok)));
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("desktop client with ping_seen should be evicted when silent");
+        join.join().unwrap();
+        disconnect_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("client reader thread should observe disconnect");
+        assert!(!client.is_alive());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

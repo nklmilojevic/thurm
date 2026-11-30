@@ -125,6 +125,47 @@ private let remoteStatusCallback: thurm_remote_status_cb = { _, json in
     }
 }
 
+/// Detects sleep gaps by comparing `ContinuousClock` (which advances while the machine sleeps)
+/// against `SuspendingClock` (which pauses during sleep), immune to wall-clock NTP jumps and
+/// active CPU load delays.
+struct SleepGapDetector: Sendable {
+    let threshold: Duration
+    let cooldown: Duration
+    private var lastContinuous: ContinuousClock.Instant
+    private var lastSuspending: SuspendingClock.Instant
+    private var lastTrigger: ContinuousClock.Instant?
+
+    init(
+        threshold: Duration = .seconds(3),
+        cooldown: Duration = .seconds(2),
+        continuousNow: ContinuousClock.Instant = .now,
+        suspendingNow: SuspendingClock.Instant = .now
+    ) {
+        self.threshold = threshold
+        self.cooldown = cooldown
+        self.lastContinuous = continuousNow
+        self.lastSuspending = suspendingNow
+    }
+
+    mutating func check(
+        continuousNow: ContinuousClock.Instant = .now,
+        suspendingNow: SuspendingClock.Instant = .now
+    ) -> Duration? {
+        let continuousDelta = continuousNow - lastContinuous
+        let suspendingDelta = suspendingNow - lastSuspending
+        lastContinuous = continuousNow
+        lastSuspending = suspendingNow
+
+        let sleepDelta = continuousDelta - suspendingDelta
+        guard sleepDelta >= threshold else { return nil }
+        if let lastTrigger, (continuousNow - lastTrigger) < cooldown {
+            return nil
+        }
+        lastTrigger = continuousNow
+        return sleepDelta
+    }
+}
+
 /// Every remote host's state in the app. Main thread only.
 @MainActor
 final class Remotes {
@@ -205,19 +246,34 @@ final class Remotes {
     private var pathMonitor: NWPathMonitor?
     private var sawInitialPath = false
     private var started = false
+    private var wakeObserver: NSObjectProtocol?
+    private var activeObserver: NSObjectProtocol?
+    private var sleepCheckTimer: Timer?
+    private var sleepGapDetector = SleepGapDetector()
 
     private init() {}
 
     func start() {
         guard !started else { return }
         started = true
+        sleepGapDetector = SleepGapDetector()
         reloadHandoffs()
         thurm_remotes_start(remoteStatusCallback, nil)
         // After sleep or on another network, a tunnel may look alive and be dead: check now
         // rather than after ssh's keepalive gives up.
-        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification,
-                                                          object: nil, queue: .main) { _ in
-            thurm_remote_kick(nil, true)
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { Remotes.shared.checkSleepGap(reason: "wake", force: true) }
+        }
+        activeObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { Remotes.shared.checkSleepGap(reason: "active") }
         }
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { _ in
@@ -227,6 +283,7 @@ final class Remotes {
         }
         monitor.start(queue: DispatchQueue.global(qos: .utility))
         pathMonitor = monitor
+        syncSleepCheckTimer()
     }
 
     private func handlePathUpdate() {
@@ -235,10 +292,57 @@ final class Remotes {
             return
         }
         thurm_remote_kick(nil, true)
+        checkSleepGap(reason: "path")
+    }
+
+    private func checkSleepGap(reason: String, force: Bool = false) {
+        let gap = sleepGapDetector.check()
+        guard force || gap != nil else { return }
+        if let gap {
+            tlog("sleep gap detected (\(reason)): \(gap)")
+        }
+        thurm_remote_kick(nil, true)
+        for host in Core.shared.connectedRemotes {
+            let epoch = Core.shared.connectionEpoch(for: host)
+            Core.shared.requestAsync(object: "Ping", host: host, timeout: 4) { resp in
+                guard Core.shared.isConnected(host),
+                      Core.shared.connectionEpoch(for: host) == epoch
+                else { return }
+                if resp == nil {
+                    Remotes.shared.connectionLost(host)
+                }
+            }
+        }
+    }
+
+    private func syncSleepCheckTimer() {
+        let needed = started && !statuses.isEmpty
+        if needed, sleepCheckTimer == nil {
+            let timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
+                MainActor.assumeIsolated { Remotes.shared.checkSleepGap(reason: "timer") }
+            }
+            timer.tolerance = 2
+            sleepCheckTimer = timer
+        } else if !needed, let timer = sleepCheckTimer {
+            timer.invalidate()
+            sleepCheckTimer = nil
+        }
     }
 
     func stop() {
+        started = false
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
+        if let obs = activeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            activeObserver = nil
+        }
+        sleepCheckTimer?.invalidate()
+        sleepCheckTimer = nil
         pathMonitor?.cancel()
+        pathMonitor = nil
         countdown?.invalidate()
         countdown = nil
         thurm_remotes_stop()
@@ -256,6 +360,7 @@ final class Remotes {
             Core.shared.disconnect(host)
         }
         syncCountdown()
+        syncSleepCheckTimer()
         RemoteHosts.shared.reload()
         Notices.shared.refresh()
     }
@@ -278,10 +383,23 @@ final class Remotes {
         let host = s.name
         if s.phase == "connected" {
             if !Core.shared.isConnected(host), connectRetries[host] == nil {
-                if let err = Core.shared.connectRemote(host, socket: s.socket) {
-                    connectFailed(host, err)
-                } else {
-                    SessionManager.shared.remoteConnected(host)
+                let targetSocket = s.socket
+                Core.shared.connectRemoteAsync(host, socket: targetSocket) { err in
+                    let remotes = Remotes.shared
+                    guard remotes.statuses[host]?.phase == "connected",
+                          remotes.statuses[host]?.socket == targetSocket,
+                          remotes.connectRetries[host] == nil
+                    else { return }
+                    if let err {
+                        remotes.connectFailed(host, err)
+                    } else {
+                        SessionManager.shared.remoteConnected(host)
+                        remotes.updateOverlays(host)
+                        remotes.syncCountdown()
+                        RemoteHosts.shared.reload()
+                        SessionManager.shared.refreshSidebars()
+                        Notices.shared.refresh()
+                    }
                 }
             }
         } else {
@@ -289,13 +407,18 @@ final class Remotes {
             // failure count stays until a connect succeeds: the retry's own kick takes the tunnel
             // down and up, which must not start the backoff over.
             connectRetries[host] = nil
-            if Core.shared.isConnected(host) { connectionLost(host) }
+            if Core.shared.isConnected(host) {
+                connectionLost(host)
+            } else if Core.shared.isConnecting(host) {
+                Core.shared.disconnect(host)
+            }
         }
         if before?.phase != s.phase, ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase) {
             tlog("\(host): \(s.label): \(s.message ?? "")")
         }
         updateOverlays(host)
         syncCountdown()
+        syncSleepCheckTimer()
         RemoteHosts.shared.reload()
         SessionManager.shared.refreshSidebars()
         Notices.shared.refresh()
@@ -373,6 +496,11 @@ final class Remotes {
         guard let s = statuses[host] else { return "Connecting to \(host)…" }
         let detail = s.message.map { "\n" + ($0.split(separator: "\n").first.map(String.init) ?? $0) } ?? ""
         switch s.phase {
+        case "connected":
+            if connectRetries[host] == nil {
+                return "Connecting to \(host)…"
+            }
+            return "Disconnected — reconnecting…" + detail
         case "connecting":
             return "Connecting to \(host)…"
         case "needs_attention":

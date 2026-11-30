@@ -951,3 +951,67 @@ fn a_slow_local_app_that_keeps_reading_is_not_stalled() {
     ));
     assert!(wrote);
 }
+
+#[cfg(any(target_vendor = "apple", target_os = "linux"))]
+#[test]
+fn open_plain_via_enables_tcp_nodelay() {
+    use std::net::{IpAddr, SocketAddr};
+    use std::os::fd::AsFd;
+    use std::sync::Mutex;
+
+    #[cfg(target_vendor = "apple")]
+    let tun_name = "utun4";
+    #[cfg(target_os = "linux")]
+    let tun_name = "tailscale0";
+
+    let valid_ifaces = [
+        InterfaceAddr {
+            name: tun_name.into(),
+            index: 11,
+            addr: "100.64.0.1".parse().unwrap(),
+            point_to_point: true,
+        },
+        InterfaceAddr {
+            name: tun_name.into(),
+            index: 11,
+            addr: "fd7a:115c:a1e0::1".parse().unwrap(),
+            point_to_point: true,
+        },
+    ];
+    let server = server_rt();
+    let echo_url = echo_server(&server);
+    let echo_addr: SocketAddr = echo_url
+        .strip_prefix("ws://")
+        .unwrap()
+        .strip_suffix("/v1/connect")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let plain_url = format!("ws://100.64.0.7:{}/v1/connect", echo_addr.port());
+
+    let cloned_tcp = Arc::new(Mutex::new(None));
+    let cloned_in_dial = cloned_tcp.clone();
+    let (_stream, _session) = open_plain_via(
+        &plain_url,
+        LIMITS,
+        Some(&valid_ifaces),
+        |socket, _| socket.bind("127.0.0.1:0".parse().unwrap()),
+        move |socket, _| {
+            let cloned_in_dial = cloned_in_dial.clone();
+            async move {
+                let tcp = socket.connect(echo_addr).await?;
+                let dup = tcp.as_fd().try_clone_to_owned()?;
+                *cloned_in_dial.lock().unwrap() = Some(std::net::TcpStream::from(dup));
+                Ok(tcp)
+            }
+        },
+    )
+    .expect("open_plain_via should succeed");
+
+    let tcp = cloned_tcp.lock().unwrap().take().expect("dialed tcp");
+    assert_eq!(tcp.nodelay().ok(), Some(true));
+    assert_eq!(
+        tcp.local_addr().unwrap().ip(),
+        IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+    );
+}

@@ -105,9 +105,328 @@ final class LifecycleAndSafetyTests: XCTestCase {
         XCTAssertNil(weakToken, "coreTokenDropCallback must release ConnectionToken")
 
         let fakeHost = "nonexistent-\(UUID().uuidString)"
-        let err = Core.shared.connectRemote(fakeHost, socket: "/nonexistent/thurm-\(UUID().uuidString).sock")
-        XCTAssertNotNil(err)
-        XCTAssertNil(Core.shared.lastCreatedToken, "failed connectRemote must release ConnectionToken immediately")
+        let done = expectation(description: "connectRemoteAsync fails and releases token")
+        Core.shared.connectRemoteAsync(fakeHost, socket: "/nonexistent/thurm-\(UUID().uuidString).sock") { err in
+            XCTAssertNotNil(err)
+            XCTAssertNil(Core.shared.lastCreatedToken, "failed connectRemoteAsync must release ConnectionToken immediately")
+            XCTAssertFalse(Core.shared.isConnecting(fakeHost))
+            XCTAssertFalse(Core.shared.isConnected(fakeHost))
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5.0)
+    }
+
+    func testConnectRemoteAsyncFailureReleasesConnectionToken() {
+        let host = "fail-token-\(UUID().uuidString)"
+        let exp = expectation(description: "async connect failure")
+        var receivedError: String?
+        Core.shared.connectRemoteAsync(host, socket: "/nonexistent/thurm-async-\(UUID().uuidString).sock") { err in
+            receivedError = err
+            XCTAssertNil(Core.shared.lastCreatedToken)
+            XCTAssertFalse(Core.shared.isConnecting(host))
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5.0)
+        XCTAssertNotNil(receivedError)
+    }
+
+    func testConnectRemoteAsyncDisconnectCancelsInFlightConnect() throws {
+        // Bind a Unix socket that accepts the connection and stalls without answering Hello,
+        // so `thurm_connect_socket` blocks in-flight until we call `Core.shared.disconnect(host)`.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-swift-cancel-\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.removeItem(at: dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("s.sock").path
+
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        defer { close(fd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(sockPath.utf8CString)
+        XCTAssertLessThanOrEqual(bytes.count, MemoryLayout.size(ofValue: addr.sun_path))
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            bytes.withUnsafeBytes { src in
+                raw.copyMemory(from: src)
+            }
+        }
+        let bindRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRc, 0)
+        XCTAssertEqual(listen(fd, 4), 0)
+
+        let host = "cancel-inflight-\(UUID().uuidString)"
+        var completionFired = false
+        Core.shared.connectRemoteAsync(host, socket: sockPath) { _ in
+            completionFired = true
+        }
+        XCTAssertTrue(Core.shared.isConnecting(host))
+        let epochDuring = Core.shared.connectionEpoch(for: host)
+
+        // Cancel while in-flight.
+        Core.shared.disconnect(host)
+        XCTAssertFalse(Core.shared.isConnecting(host))
+        XCTAssertFalse(Core.shared.isConnected(host))
+        XCTAssertGreaterThan(Core.shared.connectionEpoch(for: host), epochDuring)
+
+        // Accept and immediately close the peer so the background `thurm_connect_socket` returns.
+        let clientFd = accept(fd, nil, nil)
+        if clientFd >= 0 {
+            close(clientFd)
+        }
+        let drainExp = expectation(description: "allow background connect return to drain on main")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            drainExp.fulfill()
+        }
+        wait(for: [drainExp], timeout: 2.0)
+        XCTAssertFalse(completionFired, "cancelled connectRemoteAsync must not fire completion")
+    }
+
+    private func bindUnixSocket(at sockPath: String) throws -> Int32 {
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(sockPath.utf8CString)
+        XCTAssertLessThanOrEqual(bytes.count, MemoryLayout.size(ofValue: addr.sun_path))
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            bytes.withUnsafeBytes { src in
+                raw.copyMemory(from: src)
+            }
+        }
+        let bindRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRc, 0)
+        XCTAssertEqual(listen(fd, 4), 0)
+        return fd
+    }
+
+    private func readExact(_ fd: Int32, count: Int) -> [UInt8]? {
+        var buf = [UInt8](repeating: 0, count: count)
+        var offset = 0
+        while offset < count {
+            let n = buf.withUnsafeMutableBytes { raw in
+                Darwin.recv(fd, raw.baseAddress!.advanced(by: offset), count - offset, 0)
+            }
+            if n <= 0 { return nil }
+            offset += n
+        }
+        return buf
+    }
+
+    private func readClientHello(_ clientFd: Int32) {
+        // Read 4-byte LE length + Request::Hello payload.
+        guard let hdr = readExact(clientFd, count: 4) else {
+            XCTFail("failed to read Hello length header")
+            return
+        }
+        let len = Int(hdr[0]) | (Int(hdr[1]) << 8) | (Int(hdr[2]) << 16) | (Int(hdr[3]) << 24)
+        XCTAssertGreaterThan(len, 0)
+        XCTAssertNotNil(readExact(clientFd, count: len))
+    }
+
+    private func sendHelloResponse(_ clientFd: Int32) {
+        // Length-prefixed postcard: ServerMessage::Response { id: 1, result: Ok(Response::Hello {
+        //   version: 18, daemon_pid: 1, restored: false, build: "", capabilities: ["active-size"]
+        // }) }
+        var payload: [UInt8] = [
+            0x00, // ServerMessage::Response
+            0x01, // id = 1
+            0x00, // Result::Ok
+            0x01, // Response::Hello
+            0x12, // version = 18
+            0x01, // daemon_pid = 1
+            0x00, // restored = false
+            0x00, // build = ""
+            0x01, // capabilities len = 1
+            0x0b, // "active-size" len = 11
+        ]
+        payload.append(contentsOf: Array("active-size".utf8))
+        let len = UInt32(payload.count)
+        var frame: [UInt8] = [
+            UInt8(len & 0xff),
+            UInt8((len >> 8) & 0xff),
+            UInt8((len >> 16) & 0xff),
+            UInt8((len >> 24) & 0xff),
+        ]
+        frame.append(contentsOf: payload)
+        let sent = frame.withUnsafeBytes { raw in
+            Darwin.send(clientFd, raw.baseAddress!, raw.count, 0)
+        }
+        XCTAssertEqual(sent, frame.count)
+    }
+
+    private func waitUntil(timeout: TimeInterval = 2.0, _ condition: () -> Bool) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+    }
+
+    func testConnectRemoteAsyncDisconnectCancelsSucceededHelloAndReleasesToken() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-swift-cancel-ok-\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.removeItem(at: dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("s.sock").path
+
+        let listenFd = try bindUnixSocket(at: sockPath)
+        defer { close(listenFd) }
+
+        let host = "cancel-ok-\(UUID().uuidString)"
+        var completionFired = false
+        Core.shared.connectRemoteAsync(host, socket: sockPath) { _ in
+            completionFired = true
+        }
+        weak var token = Core.shared.lastCreatedToken
+        XCTAssertNotNil(token)
+        XCTAssertTrue(Core.shared.isConnecting(host))
+
+        let clientFd = accept(listenFd, nil, nil)
+        XCTAssertGreaterThanOrEqual(clientFd, 0)
+        defer { if clientFd >= 0 { close(clientFd) } }
+        readClientHello(clientFd)
+
+        // Cancel while thurm_connect_socket is waiting for Response::Hello.
+        Core.shared.disconnect(host)
+        XCTAssertFalse(Core.shared.isConnecting(host))
+        XCTAssertFalse(Core.shared.isConnected(host))
+
+        // Answer Hello so thurm_connect_socket returns non-null and exercises the @MainActor stale disposal path.
+        sendHelloResponse(clientFd)
+
+        waitUntil(timeout: 2.0) { token == nil }
+        XCTAssertFalse(completionFired, "cancelled connectRemoteAsync must not fire completion even when Hello succeeds")
+        XCTAssertFalse(Core.shared.isConnected(host))
+        XCTAssertNil(token, "ConnectionToken must be released after stale thurm_disconnect drains")
+        XCTAssertNil(Core.shared.lastCreatedToken)
+    }
+
+    func testConnectRemoteAsyncSocketReplacementReleasesReplacedToken() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-swift-replace-\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.removeItem(at: dir)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockA = dir.appendingPathComponent("a.sock").path
+        let sockB = dir.appendingPathComponent("b.sock").path
+
+        let listenA = try bindUnixSocket(at: sockA)
+        defer { close(listenA) }
+        let listenB = try bindUnixSocket(at: sockB)
+        defer { close(listenB) }
+
+        let host = "replace-\(UUID().uuidString)"
+        var compAFired = false
+        Core.shared.connectRemoteAsync(host, socket: sockA) { _ in
+            compAFired = true
+        }
+        weak var tokenA = Core.shared.lastCreatedToken
+        XCTAssertNotNil(tokenA)
+
+        let fdA = accept(listenA, nil, nil)
+        XCTAssertGreaterThanOrEqual(fdA, 0)
+        defer { if fdA >= 0 { close(fdA) } }
+        readClientHello(fdA)
+
+        // Replace sockA with sockB while sockA is still awaiting Response::Hello.
+        let compBExp = expectation(description: "replacement socketB connects")
+        var compBResult: String? = "unset"
+        Core.shared.connectRemoteAsync(host, socket: sockB) { err in
+            compBResult = err
+            compBExp.fulfill()
+        }
+        weak var tokenB = Core.shared.lastCreatedToken
+        XCTAssertNotNil(tokenB)
+
+        let fdB = accept(listenB, nil, nil)
+        XCTAssertGreaterThanOrEqual(fdB, 0)
+        defer { if fdB >= 0 { close(fdB) } }
+        readClientHello(fdB)
+
+        // Complete Hello on both sockets.
+        sendHelloResponse(fdA)
+        sendHelloResponse(fdB)
+
+        wait(for: [compBExp], timeout: 5.0)
+        XCTAssertNil(compBResult)
+        XCTAssertFalse(compAFired, "replaced connectRemoteAsync must not fire completion")
+        XCTAssertTrue(Core.shared.isConnected(host))
+
+        waitUntil(timeout: 2.0) { tokenA == nil }
+        XCTAssertNil(tokenA, "replaced socketA ConnectionToken must be released")
+        XCTAssertNotNil(tokenB, "active socketB ConnectionToken must stay alive while connected")
+
+        Core.shared.disconnect(host)
+        waitUntil(timeout: 2.0) { tokenB == nil }
+        XCTAssertNil(tokenB)
+    }
+
+    func testSleepGapDetectorWallVsMonotonicAndCooldown() {
+        let c0 = ContinuousClock.Instant.now
+        let s0 = SuspendingClock.Instant.now
+        var detector = SleepGapDetector(
+            threshold: .seconds(3),
+            cooldown: .seconds(2),
+            continuousNow: c0,
+            suspendingNow: s0
+        )
+
+        // 1. Active CPU delay (both clocks advance equally): must NOT trigger.
+        Thread.sleep(forTimeInterval: 0.05)
+        XCTAssertNil(detector.check())
+
+        // 2. Simulated active CPU load of 5s where both clocks advance 5s: must NOT trigger.
+        let c1 = c0 + .seconds(5)
+        let s1 = s0 + .seconds(5)
+        var synth = SleepGapDetector(
+            threshold: .seconds(3),
+            cooldown: .seconds(2),
+            continuousNow: c0,
+            suspendingNow: s0
+        )
+        XCTAssertNil(synth.check(continuousNow: c1, suspendingNow: s1))
+
+        // 3. Simulated sleep gap: Continuous advances 6s while Suspending advances 0.5s -> 5.5s gap!
+        let c2 = c1 + .seconds(6)
+        let s2 = s1 + .milliseconds(500)
+        let gap1 = synth.check(continuousNow: c2, suspendingNow: s2)
+        XCTAssertNotNil(gap1)
+        if let gap1 {
+            XCTAssertGreaterThanOrEqual(gap1, .seconds(5))
+        }
+
+        // 4. Cooldown suppresses duplicate triggers within the cooldown window and allows again after.
+        var cdDetector = SleepGapDetector(
+            threshold: .seconds(3),
+            cooldown: .seconds(10),
+            continuousNow: c0,
+            suspendingNow: s0
+        )
+        XCTAssertNotNil(cdDetector.check(
+            continuousNow: c0 + .seconds(4),
+            suspendingNow: s0 + .milliseconds(100)
+        ))
+        // 5s after trigger (< 10s cooldown), even a 4s sleep gap is suppressed.
+        XCTAssertNil(cdDetector.check(
+            continuousNow: c0 + .seconds(9),
+            suspendingNow: s0 + .milliseconds(200)
+        ))
+        // 11s after trigger (> 10s cooldown), a new sleep gap triggers again.
+        XCTAssertNotNil(cdDetector.check(
+            continuousNow: c0 + .seconds(20),
+            suspendingNow: s0 + .milliseconds(300)
+        ))
     }
 
     func testPendingClosesPruneAndApplyDoNotClobberConcurrentOrPartialUpdates() {

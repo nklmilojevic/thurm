@@ -359,6 +359,7 @@ final class Core {
     weak var delegate: CoreDelegate?
 
     private var clients: [HostId: OpaquePointer] = [:]
+    private var connecting: [HostId: (epoch: Int, socket: String)] = [:]
     /// The last connection error of this Mac's daemon.
     var lastError: String?
 
@@ -378,7 +379,16 @@ final class Core {
 
     func isConnected(_ host: HostId) -> Bool { clients[host] != nil }
 
+    func isConnecting(_ host: HostId) -> Bool { connecting[host] != nil }
+
     func connectionEpoch(for host: HostId) -> Int { epochs[host] ?? 0 }
+
+    /// Returns the cached `Response::Hello` JSON decoded for `host` without an extra RPC.
+    func helloResponse(for host: HostId = localHost) -> Any? {
+        guard let c = clients[host], let raw = thurm_hello_json(c) else { return nil }
+        defer { thurm_string_free(raw) }
+        return JSON.decode(String(cString: raw))
+    }
 
     /// Remote hosts with a live connection.
     var connectedRemotes: [HostId] { clients.keys.filter { $0 != localHost }.sorted() }
@@ -425,12 +435,16 @@ final class Core {
 
     // MARK: Connection
 
-    private func newToken(_ host: HostId) -> UnsafeMutableRawPointer {
+    private func makeRetainedTokenBits(_ host: HostId) -> (ctxBits: UInt, epoch: Int) {
         let epoch = (epochs[host] ?? 0) + 1
         epochs[host] = epoch
         let token = ConnectionToken(host: host, epoch: epoch)
         lastCreatedToken = token
-        return Unmanaged.passRetained(token).toOpaque()
+        return (UInt(bitPattern: Unmanaged.passRetained(token).toOpaque()), epoch)
+    }
+
+    private func newToken(_ host: HostId) -> UnsafeMutableRawPointer {
+        UnsafeMutableRawPointer(bitPattern: makeRetainedTokenBits(host).ctxBits)!
     }
 
     /// Maximum number of recently hidden panes kept subscribed & warm per daemon connection.
@@ -468,41 +482,87 @@ final class Core {
         return true
     }
 
-    /// Connects to `host`'s daemon through its tunnel's local socket. Returns the error.
-    @discardableResult
-    func connectRemote(_ host: HostId, socket: String) -> String? {
-        if clients[host] != nil { return nil }
-        let ctx = newToken(host)
-        var err: UnsafeMutablePointer<CChar>? = nil
-        let result = socket.withCString { sock in
-            thurm_connect_socket(sock, nil, "Thurm.app", coreEventCallback, coreFrameCallback, ctx, &err)
+    /// Connects to `host`'s daemon through its tunnel's local socket without blocking the main
+    /// thread. `completion` runs on the main actor with `nil` on success or an error string on
+    /// failure; stale or cancelled attempts dispose off-actor and do not fire `completion`.
+    func connectRemoteAsync(
+        _ host: HostId,
+        socket: String,
+        completion: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        if clients[host] != nil {
+            completion(nil)
+            return
         }
-        var message: String?
-        if let e = err {
-            message = String(cString: e)
-            thurm_string_free(e)
+        if let existing = connecting[host] {
+            if existing.socket == socket { return }
+            disconnect(host)
         }
-        guard let c = result else {
-            Unmanaged<ConnectionToken>.fromOpaque(ctx).release()
-            return message ?? "cannot connect"
+        let (ctxBits, epoch) = makeRetainedTokenBits(host)
+        connecting[host] = (epoch, socket)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ctx = UnsafeMutableRawPointer(bitPattern: ctxBits)!
+            var err: UnsafeMutablePointer<CChar>? = nil
+            let ptr = socket.withCString { sock in
+                thurm_connect_socket(sock, nil, "Thurm.app", coreEventCallback, coreFrameCallback, ctx, &err)
+            }
+            var message: String?
+            if let e = err {
+                message = String(cString: e)
+                thurm_string_free(e)
+            }
+            if let ptr {
+                thurm_client_set_ctx_drop(ptr, coreTokenDropCallback)
+            } else {
+                Unmanaged<ConnectionToken>.fromOpaque(ctx).release()
+            }
+            let ptrBits = ptr.map { UInt(bitPattern: UnsafeRawPointer($0)) }
+            let finalMessage = message
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let core = Core.shared
+                    guard core.connecting[host]?.epoch == epoch,
+                          core.epochs[host] == epoch,
+                          core.clients[host] == nil,
+                          !SessionManager.shared.isTerminating
+                    else {
+                        if let ptrBits {
+                            DispatchQueue.global(qos: .utility).async {
+                                thurm_disconnect(OpaquePointer(bitPattern: ptrBits))
+                            }
+                        }
+                        return
+                    }
+                    core.connecting.removeValue(forKey: host)
+                    guard let ptrBits, let c = OpaquePointer(bitPattern: ptrBits) else {
+                        completion(finalMessage ?? "cannot connect")
+                        return
+                    }
+                    thurm_set_warm_limit(c, Core.warmPaneLimit)
+                    core.clients[host] = c
+                    completion(nil)
+                }
+            }
         }
-        thurm_client_set_ctx_drop(c, coreTokenDropCallback)
-        thurm_set_warm_limit(c, Core.warmPaneLimit)
-        clients[host] = c
-        return nil
     }
 
-    /// Closes the connection on purpose. Panes keep running inside the daemon.
+    /// Closes the connection on purpose (or cancels an in-flight connect). Panes keep running
+    /// inside the daemon.
     func disconnect(_ host: HostId = localHost) {
         dirtyTracker.removeAll(host: host)
-        guard let c = clients.removeValue(forKey: host) else { return }
-        epochs[host] = (epochs[host] ?? 0) + 1 // late events from the old connection are ignored
+        let wasConnecting = connecting.removeValue(forKey: host) != nil
+        let c = clients.removeValue(forKey: host)
+        if wasConnecting || c != nil {
+            // Late events and in-flight connects from the old epoch are ignored.
+            epochs[host] = (epochs[host] ?? 0) + 1
+        }
+        guard let c else { return }
         thurm_disconnect(c)
         if host != localHost { Extensions.shared.remoteHostDisconnected(host) }
     }
 
     func disconnectAll() {
-        for host in Array(clients.keys) { disconnect(host) }
+        for host in Set(clients.keys).union(connecting.keys) { disconnect(host) }
     }
 
     // MARK: Events

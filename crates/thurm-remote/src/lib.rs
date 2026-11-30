@@ -224,6 +224,54 @@ pub fn start_daemon(ssh: &dyn RemoteExec, socket: &str) -> Result<(), SshError> 
         .map(|_| ())
 }
 
+const PROBE_AND_START: &str = concat!(
+    "TH=\"${THURM_HOME:-$HOME}\"; ",
+    "PATH=\"$TH/.local/share/thurm/bin:$TH/.local/bin:${THURM_BASE_PATH:-$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:$PATH}\"; export PATH; ",
+    "echo \"os=$(uname -s)\"; echo \"arch=$(uname -m)\"; echo \"home=$TH\"; ",
+    "command -v nix >/dev/null 2>&1 && echo nix=1; ",
+    "command -v git >/dev/null 2>&1 && echo git=1; ",
+    "command -v loginctl >/dev/null 2>&1 && echo \"linger=$(loginctl show-user \"$(id -un)\" -p Linger --value 2>/dev/null)\"; ",
+    "command -v busctl >/dev/null 2>&1 && echo \"killuser=$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses 2>/dev/null)\"; ",
+    "if command -v thurm >/dev/null 2>&1; then ",
+    "P=\"$(command -v thurm)\"; echo \"thurm=$P\"; ",
+    "INFO=\"$(thurm remote-info 2>/dev/null | head -n 1)\"; echo \"info=$INFO\"; ",
+    "if [ -n \"$1\" ] || [ -n \"$INFO\" ]; then ",
+    "T=; R=\"$(readlink -f \"$P\" 2>/dev/null)\"; ",
+    "for D in \"$(dirname \"$P\")\" \"$(dirname \"${R:-$P}\")\"; do ",
+    "if [ -x \"$D/Thurm Daemon.app/Contents/MacOS/thurmd\" ]; then T=\"$D/Thurm Daemon.app/Contents/MacOS/thurmd\"; break; fi; ",
+    "if [ -x \"$D/thurmd\" ]; then T=\"$D/thurmd\"; break; fi; done; ",
+    "[ -n \"$T\" ] || T=\"$(command -v thurmd)\"; ",
+    "if [ -n \"$T\" ]; then ",
+    "unset SSH_CONNECTION SSH_CLIENT SSH_TTY SSH_ORIGINAL_COMMAND; ",
+    "if [ -n \"$1\" ]; then \"$T\" --daemonize --socket \"$1\" </dev/null >/dev/null 2>&1; ",
+    "else \"$T\" --daemonize </dev/null >/dev/null 2>&1; fi; ",
+    "echo \"daemon_start_rc=$?\"; ",
+    "else echo \"thurmd is not installed\" >&2; echo \"daemon_start_rc=3\"; fi; ",
+    "fi; fi; true"
+);
+
+/// Probes the host and, when `thurm` is installed (and either `configured_socket` is set or
+/// `thurm remote-info` answers), ensures `thurmd` is running in one ssh round trip.
+pub fn probe_and_start(
+    ssh: &dyn RemoteExec,
+    configured_socket: Option<&str>,
+) -> Result<(HostInfo, Option<i32>), SshError> {
+    let arg = configured_socket.unwrap_or("");
+    let out = ssh.run(PROBE_AND_START, &[arg], None, Duration::from_secs(30))?;
+    Ok(parse_probe_and_start(&out))
+}
+
+fn parse_probe_and_start(out: &str) -> (HostInfo, Option<i32>) {
+    let host = parse_probe(out);
+    let mut start_rc = None;
+    for line in out.lines() {
+        if let Some(v) = line.strip_prefix("daemon_start_rc=") {
+            start_rc = v.trim().parse::<i32>().ok();
+        }
+    }
+    (host, start_rc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -384,8 +432,135 @@ mod tests {
     fn scripts_are_safe_to_quote() {
         ssh::quote(PROBE).unwrap();
         ssh::quote(START).unwrap();
+        ssh::quote(PROBE_AND_START).unwrap();
         assert!(PROBE.contains(ssh::PRELUDE));
         assert!(PROBE.contains(ssh::REMOTE_PATH));
         assert!(PROBE.contains(ssh::REMOTE_BIN_DIR));
+        assert!(!PROBE_AND_START.contains("SSH_AUTH_SOCK"));
+    }
+
+    #[test]
+    fn probe_and_start_handles_not_installed_upgrade_socket_and_ssh_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ShellExec {
+            home: std::path::PathBuf,
+            base_path: String,
+        }
+        impl RemoteExec for ShellExec {
+            fn run(
+                &self,
+                script: &str,
+                args: &[&str],
+                _input: Option<&[u8]>,
+                _timeout: Duration,
+            ) -> Result<String, SshError> {
+                let out = std::process::Command::new("/bin/sh")
+                    .arg("-c")
+                    .arg(script)
+                    .arg("thurm")
+                    .args(args)
+                    .env("THURM_HOME", &self.home)
+                    .env("THURM_BASE_PATH", &self.base_path)
+                    .env("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+                    .env("SSH_CLIENT", "10.0.0.1 54321 22")
+                    .env("SSH_TTY", "/dev/pts/0")
+                    .env("SSH_ORIGINAL_COMMAND", "thurmd")
+                    .env("SSH_AUTH_SOCK", "/tmp/thurm-test-agent.sock")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success(), "{out:?}");
+                Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("thurm-pas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exec = ShellExec {
+            home: home.clone(),
+            base_path: "/usr/bin:/bin".into(),
+        };
+
+        // 1. NotInstalled: no `thurm` on PATH.
+        let (host, rc) = probe_and_start(&exec, None).unwrap();
+        assert!(host.thurm.is_none());
+        assert!(host.info.is_none());
+        assert_eq!(rc, None);
+
+        // 2. UpgradeNeeded: old `thurm` without `remote-info`, no configured socket.
+        let thurm_bin = bin.join("thurm");
+        std::fs::write(&thurm_bin, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&thurm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (host, rc) = probe_and_start(&exec, None).unwrap();
+        assert!(host.thurm.is_some());
+        assert!(host.info.is_none());
+        assert_eq!(rc, None);
+
+        // 3. Configured socket without `remote-info`, and missing `thurmd` -> rc=3 (fail-closed).
+        let (host, rc) = probe_and_start(&exec, Some("/tmp/custom.sock")).unwrap();
+        assert!(host.thurm.is_some());
+        assert_eq!(rc, Some(3));
+
+        // 4. Installed `thurm` + `thurmd`: forwards `--socket` iff configured, strips SSH_* env.
+        let info = ThurmInfo::current();
+        let info_json = serde_json::to_string(&info).unwrap();
+        std::fs::write(
+            &thurm_bin,
+            format!("#!/bin/sh\nprintf '%s\\n' '{info_json}'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&thurm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = base.join("daemon_marker");
+        let thurmd_bin = bin.join("thurmd");
+        std::fs::write(
+            &thurmd_bin,
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "{{\n",
+                    "  printf 'ARGS=%s\\n' \"$*\"\n",
+                    "  printf 'SSH_CONNECTION=%s\\n' \"${{SSH_CONNECTION-<unset>}}\"\n",
+                    "  printf 'SSH_CLIENT=%s\\n' \"${{SSH_CLIENT-<unset>}}\"\n",
+                    "  printf 'SSH_TTY=%s\\n' \"${{SSH_TTY-<unset>}}\"\n",
+                    "  printf 'SSH_ORIGINAL_COMMAND=%s\\n' \"${{SSH_ORIGINAL_COMMAND-<unset>}}\"\n",
+                    "  printf 'SSH_AUTH_SOCK=%s\\n' \"${{SSH_AUTH_SOCK-<unset>}}\"\n",
+                    "}} > {}\n",
+                ),
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&thurmd_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (host, rc) = probe_and_start(&exec, None).unwrap();
+        assert!(host.thurm.is_some());
+        assert!(host.info.is_some());
+        assert_eq!(rc, Some(0));
+        let recorded = std::fs::read_to_string(&marker).unwrap();
+        assert!(recorded.contains("ARGS=--daemonize\n"), "{recorded}");
+        assert!(recorded.contains("SSH_CONNECTION=<unset>\n"), "{recorded}");
+        assert!(recorded.contains("SSH_CLIENT=<unset>\n"), "{recorded}");
+        assert!(recorded.contains("SSH_TTY=<unset>\n"), "{recorded}");
+        assert!(
+            recorded.contains("SSH_ORIGINAL_COMMAND=<unset>\n"),
+            "{recorded}"
+        );
+        assert!(
+            recorded.contains("SSH_AUTH_SOCK=/tmp/thurm-test-agent.sock\n"),
+            "{recorded}"
+        );
+
+        let (_host, rc) = probe_and_start(&exec, Some("/tmp/override.sock")).unwrap();
+        assert_eq!(rc, Some(0));
+        let recorded = std::fs::read_to_string(&marker).unwrap();
+        assert!(
+            recorded.contains("ARGS=--daemonize --socket /tmp/override.sock\n"),
+            "{recorded}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
