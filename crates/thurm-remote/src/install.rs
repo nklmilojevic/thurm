@@ -165,7 +165,11 @@ fn is_static_elf(path: &Path) -> bool {
         return false;
     };
     let mut head = [0u8; 64];
-    if file.read_exact(&mut head).is_err() || &head[..4] != b"\x7fELF" || head[4] != 2 || head[5] != 1 {
+    if file.read_exact(&mut head).is_err()
+        || &head[..4] != b"\x7fELF"
+        || head[4] != 2
+        || head[5] != 1
+    {
         return false;
     }
     let u16_at = |b: &[u8], o: usize| u16::from_le_bytes([b[o], b[o + 1]]) as usize;
@@ -534,52 +538,114 @@ fn download(url: &str) -> Result<Vec<u8>, InstallError> {
 /// `thurm`, `thurmd` and, from archives that have it, `thurm-tailnet`.
 type Unpacked = (Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
+fn random_hex_128() -> Result<String, InstallError> {
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| InstallError::Failed(format!("entropy: {e}")))?;
+    Ok(hex(&bytes))
+}
+
+fn create_private_temp_dir_in(
+    base: &Path,
+    mut next_name: impl FnMut() -> Result<String, InstallError>,
+) -> Result<PathBuf, InstallError> {
+    use std::os::unix::fs::DirBuilderExt;
+    const MAX_ATTEMPTS: usize = 64;
+    for _ in 0..MAX_ATTEMPTS {
+        let dir = base.join(next_name()?);
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(InstallError::Failed(e.to_string())),
+        }
+    }
+    Err(InstallError::Failed(
+        "could not create a private temporary directory".into(),
+    ))
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open_unpacked_regular(dir: &Path, name: &str) -> std::io::Result<Option<std::fs::File>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir.join(name))
+    {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn read_unpacked_file(dir: &Path, name: &str) -> Result<Vec<u8>, InstallError> {
+    read_optional_unpacked_file(dir, name)?
+        .ok_or_else(|| InstallError::Failed(format!("the archive has no {name}")))
+}
+
+fn read_optional_unpacked_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, InstallError> {
+    let Some(mut file) = open_unpacked_regular(dir, name)
+        .map_err(|e| InstallError::Failed(format!("cannot open {name}: {e}")))?
+    else {
+        return Ok(None);
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| InstallError::Failed(format!("cannot stat {name}: {e}")))?;
+    if !meta.is_file() {
+        return Err(InstallError::Failed(format!(
+            "the archive entry {name} is not a regular file"
+        )));
+    }
+    let mut out = Vec::new();
+    file.read_to_end(&mut out)
+        .map_err(|e| InstallError::Failed(format!("cannot read {name}: {e}")))?;
+    Ok(Some(out))
+}
+
 /// `thurm` and `thurmd` from a `.tar.gz` (with `tar`, which every Mac and Linux has), and the
 /// Tailscale helper when the archive has one (older ones do not).
 fn unpack(archive: &[u8]) -> Result<Unpacked, InstallError> {
-    let dir = std::env::temp_dir().join(format!(
-        "thurm-artifact-{}-{}",
-        std::process::id(),
-        crate::tunnel::now_secs()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| InstallError::Failed(e.to_string()))?;
-    let result = (|| {
-        let mut child = std::process::Command::new("tar")
-            .args(["-xzf", "-", "-C"])
-            .arg(&dir)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| InstallError::Failed(format!("cannot run tar: {e}")))?;
-        {
-            use std::io::Write;
-            let mut stdin = child.stdin.take().expect("piped");
-            stdin
-                .write_all(archive)
-                .map_err(|e| InstallError::Failed(e.to_string()))?;
-        }
-        let status = child
-            .wait()
+    unpack_in(archive, &std::env::temp_dir())
+}
+
+fn unpack_in(archive: &[u8], base: &Path) -> Result<Unpacked, InstallError> {
+    let dir =
+        create_private_temp_dir_in(base, || Ok(format!("thurm-artifact-{}", random_hex_128()?)))?;
+    let _guard = TempDirGuard(dir.clone());
+    let mut child = std::process::Command::new("tar")
+        .args(["-xzf", "-", "-C"])
+        .arg(&dir)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| InstallError::Failed(format!("cannot run tar: {e}")))?;
+    {
+        use std::io::Write;
+        let mut stdin = child.stdin.take().expect("piped");
+        stdin
+            .write_all(archive)
             .map_err(|e| InstallError::Failed(e.to_string()))?;
-        if !status.success() {
-            return Err(InstallError::Failed("the archive does not unpack".into()));
-        }
-        let pick = |n: &str| -> Result<Vec<u8>, InstallError> {
-            let mut v = Vec::new();
-            std::fs::File::open(dir.join(n))
-                .and_then(|mut f| f.read_to_end(&mut v))
-                .map_err(|_| InstallError::Failed(format!("the archive has no {n}")))?;
-            Ok(v)
-        };
-        let tailnet = dir
-            .join(TAILNET_HELPER)
-            .is_file()
-            .then(|| pick(TAILNET_HELPER))
-            .transpose()?;
-        Ok((pick("thurm")?, pick("thurmd")?, tailnet))
-    })();
-    let _ = std::fs::remove_dir_all(&dir);
-    result
+    }
+    let status = child
+        .wait()
+        .map_err(|e| InstallError::Failed(e.to_string()))?;
+    if !status.success() {
+        return Err(InstallError::Failed("the archive does not unpack".into()));
+    }
+    let tailnet = read_optional_unpacked_file(&dir, TAILNET_HELPER)?;
+    Ok((
+        read_unpacked_file(&dir, "thurm")?,
+        read_unpacked_file(&dir, "thurmd")?,
+        tailnet,
+    ))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -862,5 +928,118 @@ mod tests {
         let out = "Welcome to devbox!\n{ \"motd\": broken\n{\"a\": 3}\n";
         assert_eq!(json_line::<T>(out).unwrap().a, 3);
         assert!(json_line::<T>("only text\n").is_err());
+    }
+
+    #[test]
+    fn unpack_creates_exclusive_0700_random_temp_dir_and_cleans_up_on_success_and_error() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = std::env::temp_dir().join(format!(
+            "thurm-unpack-test-{}-{}",
+            std::process::id(),
+            random_hex_128().unwrap()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+
+        // 1. Exclusive 0o700 creation + distinct random names.
+        let d1 = create_private_temp_dir_in(&root, || {
+            Ok(format!("thurm-artifact-{}", random_hex_128().unwrap()))
+        })
+        .unwrap();
+        let d2 = create_private_temp_dir_in(&root, || {
+            Ok(format!("thurm-artifact-{}", random_hex_128().unwrap()))
+        })
+        .unwrap();
+        assert_ne!(d1, d2);
+        let mode1 = std::fs::symlink_metadata(&d1).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode1, 0o700);
+        std::fs::remove_dir_all(&d1).unwrap();
+        std::fs::remove_dir_all(&d2).unwrap();
+
+        // 2. Colliding pre-existing directory and symlink are never reused or followed.
+        let decoy_dir = root.join("colliding-dir");
+        std::fs::create_dir(&decoy_dir).unwrap();
+        std::fs::write(decoy_dir.join("marker"), b"keep").unwrap();
+
+        let target_dir = root.join("victim-target");
+        std::fs::create_dir(&target_dir).unwrap();
+        std::fs::write(target_dir.join("secret"), b"intact").unwrap();
+        let decoy_link = root.join("colliding-link");
+        symlink(&target_dir, &decoy_link).unwrap();
+
+        let names = ["colliding-dir", "colliding-link", "fresh-dir"];
+        let mut idx = 0;
+        let chosen = create_private_temp_dir_in(&root, || {
+            let n = names[idx];
+            idx += 1;
+            Ok(n.to_owned())
+        })
+        .unwrap();
+        assert_eq!(chosen, root.join("fresh-dir"));
+        assert_eq!(std::fs::read(decoy_dir.join("marker")).unwrap(), b"keep");
+        assert_eq!(std::fs::read(target_dir.join("secret")).unwrap(), b"intact");
+        std::fs::remove_dir_all(&chosen).unwrap();
+        std::fs::remove_dir_all(&decoy_dir).unwrap();
+        std::fs::remove_file(&decoy_link).unwrap();
+        std::fs::remove_dir_all(&target_dir).unwrap();
+
+        // 3. Cleanup on success and error, and O_NOFOLLOW rejects symlinks inside archive.
+        let src = root.join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("thurm"), b"cli").unwrap();
+        std::fs::write(src.join("thurmd"), b"daemon").unwrap();
+        let valid_tar = std::process::Command::new("tar")
+            .args(["-czf", "-", "-C"])
+            .arg(&src)
+            .args(["thurm", "thurmd"])
+            .output()
+            .unwrap()
+            .stdout;
+        std::fs::remove_dir_all(&src).unwrap();
+
+        let stage = root.join("stage");
+        std::fs::create_dir(&stage).unwrap();
+        let (t, d, h) = unpack_in(&valid_tar, &stage).unwrap();
+        assert_eq!((t.as_slice(), d.as_slice()), (&b"cli"[..], &b"daemon"[..]));
+        assert!(h.is_none());
+        assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 0);
+
+        assert!(unpack_in(b"not-a-tar-archive", &stage).is_err());
+        assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 0);
+
+        // Symlink inside archive must be refused by O_NOFOLLOW.
+        let evil_src = root.join("evil-src");
+        let outside = root.join("outside-secret");
+        std::fs::write(&outside, b"top-secret").unwrap();
+        std::fs::create_dir(&evil_src).unwrap();
+        symlink(&outside, evil_src.join("thurm")).unwrap();
+        std::fs::write(evil_src.join("thurmd"), b"daemon").unwrap();
+        let evil_tar = std::process::Command::new("tar")
+            .args(["-czf", "-", "-C"])
+            .arg(&evil_src)
+            .args(["thurm", "thurmd"])
+            .output()
+            .unwrap()
+            .stdout;
+        assert!(unpack_in(&evil_tar, &stage).is_err());
+        assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 0);
+
+        // Symlinked optional thurm-tailnet must also be refused, not silently skipped.
+        let evil_tailnet = root.join("evil-tailnet");
+        std::fs::create_dir(&evil_tailnet).unwrap();
+        std::fs::write(evil_tailnet.join("thurm"), b"cli").unwrap();
+        std::fs::write(evil_tailnet.join("thurmd"), b"daemon").unwrap();
+        symlink(&outside, evil_tailnet.join(TAILNET_HELPER)).unwrap();
+        let evil_tailnet_tar = std::process::Command::new("tar")
+            .args(["-czf", "-", "-C"])
+            .arg(&evil_tailnet)
+            .args(["thurm", "thurmd", TAILNET_HELPER])
+            .output()
+            .unwrap()
+            .stdout;
+        assert!(unpack_in(&evil_tailnet_tar, &stage).is_err());
+        assert_eq!(std::fs::read_dir(&stage).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

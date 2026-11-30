@@ -47,9 +47,57 @@ type Gateway struct {
 	Web http.Handler
 
 	mu    sync.Mutex
-	conns map[*websocket.Conn]struct{}
-	// epoch counts CloseAll calls: a caller admitted before one is not proxied after it.
+	conns map[*websocket.Conn]*trackedConn
+	// servers tracks active HTTP servers by listener so Close / CloseListener tear down Keep-Alive connections.
+	servers map[net.Listener]*http.Server
+	// epoch counts CloseAll/Close calls: a caller admitted before one is not proxied after it.
 	epoch uint64
+	// browserEpoch counts browser teardown/disable transitions so mid-handshake browser upgrades fail track().
+	browserEpoch uint64
+	closed       bool
+}
+
+type trackedConn struct {
+	ws          *websocket.Conn
+	isBrowser   bool
+	cancel      context.CancelFunc
+	closeDaemon func()
+	closeOnce   sync.Once
+}
+
+func (tc *trackedConn) kick(reason string) {
+	tc.closeOnce.Do(func() {
+		// Close daemon immediately so no bytes can reach the daemon after Close/CloseAll/CloseBrowsers,
+		// while closing the WebSocket asynchronously before cancelling NetConn's ctx so the peer receives
+		// StatusGoingAway instead of a raw TCP EOF (and idle peers never stall callers for 5s).
+		if tc.closeDaemon != nil {
+			tc.closeDaemon()
+		}
+		if tc.ws != nil {
+			go func() {
+				_ = tc.ws.Close(websocket.StatusGoingAway, reason)
+				if tc.cancel != nil {
+					tc.cancel()
+				}
+			}()
+		} else if tc.cancel != nil {
+			tc.cancel()
+		}
+	})
+}
+
+func (tc *trackedConn) finishNormal() {
+	tc.closeOnce.Do(func() {
+		if tc.cancel != nil {
+			tc.cancel()
+		}
+		if tc.closeDaemon != nil {
+			tc.closeDaemon()
+		}
+		if tc.ws != nil {
+			_ = tc.ws.Close(websocket.StatusNormalClosure, "")
+		}
+	})
 }
 
 func (g *Gateway) logf(format string, args ...any) {
@@ -65,6 +113,9 @@ func (g *Gateway) logf(format string, args ...any) {
 func (g *Gateway) SetBrowser(origin string, web http.Handler) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.Web != nil && web == nil {
+		g.browserEpoch++
+	}
 	g.Origin, g.Web = origin, web
 }
 
@@ -72,8 +123,12 @@ func (g *Gateway) SetBrowser(origin string, web http.Handler) {
 // endpoint is easy to tell apart.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
-	origin, web := g.Origin, g.Web
+	origin, web, closed, browserEpoch := g.Origin, g.Web, g.closed, g.browserEpoch
 	g.mu.Unlock()
+	if closed {
+		http.Error(w, "tailscale serving is off", http.StatusServiceUnavailable)
+		return
+	}
 	// A browser reaches only the node's own address: a page on another name (a DNS rebinding
 	// one, say) gets nothing. Apps (no Origin) are not held to it, as before browsers came.
 	browser := r.URL.Path != ConnectPath || r.Header.Get("Origin") != ""
@@ -103,10 +158,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	// Apps send no Origin. A browser page sends its own, and only the node's page may connect;
-	// the daemon is not dialed for any other.
-	if o := r.Header.Get("Origin"); o != "" && o != origin {
-		g.logf("%s: refused %s: browser origin %q", g.Via, caller.LoginName, o)
+	// Apps send no Origin. A browser page sends its own, and only when the browser client
+	// is enabled (web != nil) may the node's own page connect; the daemon is not dialed for
+	// any other.
+	reqOrigin := r.Header.Get("Origin")
+	isBrowser := reqOrigin != ""
+	if isBrowser && (web == nil || reqOrigin != origin) {
+		g.logf("%s: refused %s: browser origin %q", g.Via, caller.LoginName, reqOrigin)
 		http.Error(w, "forbidden: this page may not connect", http.StatusForbidden)
 		return
 	}
@@ -128,20 +186,28 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(-1)
-	if !g.track(ws, epoch) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var daemonOnce sync.Once
+	closeDaemon := func() { daemonOnce.Do(func() { _ = daemon.Close() }) }
+	tc := &trackedConn{
+		ws:          ws,
+		isBrowser:   isBrowser,
+		cancel:      cancel,
+		closeDaemon: closeDaemon,
+	}
+	if !g.trackEntry(tc, epoch, browserEpoch) {
 		// Serving was turned off, or who may connect changed, while this caller was admitted.
+		cancel()
 		ws.Close(websocket.StatusGoingAway, "access changed")
-		daemon.Close()
+		closeDaemon()
 		return
 	}
-	defer g.untrack(ws)
+	defer g.untrackEntry(tc)
 	g.logf("%s: admitted %s (%s)", g.Via, caller.LoginName, caller.Node)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	conn := websocket.NetConn(ctx, ws, websocket.MessageBinary)
-	pipe(conn, daemon)
-	ws.Close(websocket.StatusNormalClosure, "")
+	pipeWebSocket(conn, daemon, tc)
+	tc.finishNormal()
 }
 
 // sameHost reports whether a Host header names origin's host: case aside, with or without the
@@ -169,8 +235,15 @@ func sameHost(host, origin string) bool {
 }
 
 // authorize identifies the caller and checks it against the policy, answering 403 when either
-// refuses. It returns the epoch the caller is admitted at.
+// refuses (or 503 if the gateway is closed). It returns the epoch the caller is admitted at.
 func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request) (admit.Caller, uint64, bool) {
+	g.mu.Lock()
+	closed := g.closed
+	g.mu.Unlock()
+	if closed {
+		http.Error(w, "tailscale serving is off", http.StatusServiceUnavailable)
+		return admit.Caller{}, 0, false
+	}
 	caller, err := g.Identify(r)
 	if err != nil {
 		g.logf("%s: %s: not identified: %v", g.Via, r.RemoteAddr, err)
@@ -178,8 +251,13 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request) (admit.Calle
 		return admit.Caller{}, 0, false
 	}
 	g.mu.Lock()
+	closed = g.closed
 	epoch := g.epoch
 	g.mu.Unlock()
+	if closed {
+		http.Error(w, "tailscale serving is off", http.StatusServiceUnavailable)
+		return admit.Caller{}, 0, false
+	}
 	if err := g.Policy().Check(caller); err != nil {
 		g.logf("%s: refused %s (%s): %v", g.Via, caller.LoginName, caller.Node, err)
 		http.Error(w, err.Error(), http.StatusForbidden)
@@ -188,57 +266,138 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request) (admit.Calle
 	return caller, epoch, true
 }
 
-// CloseAll drops every proxied connection (the listener was turned off, or the policy
-// changed); the daemon sees each client go away.
+// Close marks the gateway closed permanently, closes all tracked HTTP servers (terminating
+// idle Keep-Alive connections), and closes all tracked WebSockets.
+func (g *Gateway) Close(reason string) {
+	g.mu.Lock()
+	g.closed = true
+	g.epoch++
+	g.browserEpoch++
+	conns := g.conns
+	g.conns = nil
+	servers := g.servers
+	g.servers = nil
+	g.mu.Unlock()
+	for _, srv := range servers {
+		_ = srv.Close()
+	}
+	for _, tc := range conns {
+		tc.kick(reason)
+	}
+}
+
+// CloseAll drops every proxied connection (e.g. policy narrowed); the daemon sees each client
+// go away, while the gateway keeps serving new requests.
 func (g *Gateway) CloseAll(reason string) {
 	g.mu.Lock()
 	conns := g.conns
 	g.conns = nil
 	g.epoch++
+	g.browserEpoch++
 	g.mu.Unlock()
-	for ws := range conns {
-		ws.Close(websocket.StatusGoingAway, reason)
+	for _, tc := range conns {
+		tc.kick(reason)
 	}
 }
 
-// track registers a connection admitted at epoch, unless CloseAll ran since.
-func (g *Gateway) track(ws *websocket.Conn, epoch uint64) bool {
+// CloseListener stops the HTTP server bound to ln (terminating idle Keep-Alive connections on
+// that listener) and closes ln without closing the rest of the gateway.
+func (g *Gateway) CloseListener(ln net.Listener) {
+	if ln == nil {
+		return
+	}
+	g.mu.Lock()
+	srv := g.servers[ln]
+	delete(g.servers, ln)
+	g.mu.Unlock()
+	if srv != nil {
+		_ = srv.Close()
+	}
+	_ = ln.Close()
+}
+
+// CloseBrowsers increments browserEpoch and closes active browser WebSockets (non-empty
+// Origin) while leaving native app connections untouched.
+func (g *Gateway) CloseBrowsers(reason string) {
+	g.mu.Lock()
+	g.browserEpoch++
+	var toClose []*trackedConn
+	for ws, tc := range g.conns {
+		if tc.isBrowser {
+			toClose = append(toClose, tc)
+			delete(g.conns, ws)
+		}
+	}
+	g.mu.Unlock()
+	for _, tc := range toClose {
+		tc.kick(reason)
+	}
+}
+
+// track registers a connection admitted at epoch/browserEpoch, unless closed or invalidated.
+func (g *Gateway) track(ws *websocket.Conn, epoch, browserEpoch uint64, isBrowser bool) bool {
+	return g.trackEntry(&trackedConn{ws: ws, isBrowser: isBrowser}, epoch, browserEpoch)
+}
+
+func (g *Gateway) trackEntry(tc *trackedConn, epoch, browserEpoch uint64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if epoch != g.epoch {
+	if g.closed || epoch != g.epoch || (tc.isBrowser && (g.Web == nil || browserEpoch != g.browserEpoch)) {
 		return false
 	}
 	if g.conns == nil {
-		g.conns = map[*websocket.Conn]struct{}{}
+		g.conns = map[*websocket.Conn]*trackedConn{}
 	}
-	g.conns[ws] = struct{}{}
+	g.conns[tc.ws] = tc
 	return true
 }
 
-func (g *Gateway) untrack(ws *websocket.Conn) {
+func (g *Gateway) untrackEntry(tc *trackedConn) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	delete(g.conns, ws)
+	if g.conns[tc.ws] == tc {
+		delete(g.conns, tc.ws)
+	}
 }
 
-// pipe copies both ways until either side ends, then closes both.
-func pipe(a, b net.Conn) {
+// pipeWebSocket copies both ways until either side ends, finishes closing the session
+// (unless kick() already initiated a StatusGoingAway close), and waits for both copies to exit.
+func pipeWebSocket(wsConn, daemon io.ReadWriter, tc *trackedConn) {
 	done := make(chan struct{}, 2)
-	cp := func(dst, src net.Conn) {
+	cp := func(dst io.Writer, src io.Reader) {
 		_, _ = io.Copy(dst, src)
 		done <- struct{}{}
 	}
-	go cp(a, b)
-	go cp(b, a)
+	go cp(wsConn, daemon)
+	go cp(daemon, wsConn)
 	<-done
-	a.Close()
-	b.Close()
+	tc.finishNormal()
 	<-done
 }
 
-// Serve runs the gateway on ln until it closes.
+// Serve runs the gateway on ln until it or the gateway closes.
 func (g *Gateway) Serve(ln net.Listener) error {
-	srv := &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Handler:           g,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
+	if g.servers == nil {
+		g.servers = map[net.Listener]*http.Server{}
+	}
+	g.servers[ln] = srv
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.servers, ln)
+		g.mu.Unlock()
+	}()
 	err := srv.Serve(ln)
 	if errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 		return nil

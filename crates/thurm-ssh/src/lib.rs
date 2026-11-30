@@ -64,10 +64,16 @@ fn public_key(key: &dyn DeviceKey) -> Result<PublicKey, SshError> {
     Ok(PublicKey::new(KeyData::Ecdsa(point), ""))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostKeyRejection {
+    Mismatch(String),
+    UnsupportedCertificate,
+}
+
 struct Handler {
     pinned: Vec<String>,
-    /// The fingerprint the host showed when it was not one of `pinned`.
-    mismatch: Arc<std::sync::Mutex<Option<String>>>,
+    /// Why the host key was rejected when `check_server_key` returned `Ok(false)`.
+    rejection: Arc<std::sync::Mutex<Option<HostKeyRejection>>>,
 }
 
 impl client::Handler for Handler {
@@ -78,13 +84,13 @@ impl client::Handler for Handler {
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
-            *self.mismatch.lock().unwrap() = Some("a host certificate".into());
+            *self.rejection.lock().unwrap() = Some(HostKeyRejection::UnsupportedCertificate);
             return Ok(false);
         };
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let known = self.pinned.contains(&fingerprint);
         if !known {
-            *self.mismatch.lock().unwrap() = Some(fingerprint);
+            *self.rejection.lock().unwrap() = Some(HostKeyRejection::Mismatch(fingerprint));
         }
         Ok(known)
     }
@@ -159,6 +165,17 @@ fn put_mpint(out: &mut Vec<u8>, n: &[u8]) {
     out.extend_from_slice(n);
 }
 
+fn client_preferred() -> Preferred {
+    Preferred {
+        // Post-auth delayed compression only (`zlib@openssh.com`); omit pre-auth `ZLIB_LEGACY`.
+        compression: Cow::Borrowed(&[compression::ZLIB, compression::NONE]),
+        ..Preferred::DEFAULT
+    }
+}
+
+/// Hard cap on buffered remote command output in [`Session::exec`] and [`Session::run`].
+const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 /// A connected, authenticated ssh session. Blocking API; the session runs on its own runtime.
 pub struct Session {
     rt: tokio::runtime::Runtime,
@@ -176,7 +193,8 @@ impl Session {
     }
 
     /// [`Session::connect`], telling apart the failures a host added by hand needs the user for:
-    /// a host key not yet trusted, one that changed, and the device key not authorized there.
+    /// a host key not yet trusted, one that changed, an unsupported host certificate, and the
+    /// device key not authorized there.
     pub fn connect_checked(
         target: &Target,
         key: Arc<dyn DeviceKey>,
@@ -189,23 +207,16 @@ impl Session {
             .build()
             .map_err(|e| SshError::Attention(format!("ssh runtime: {e}")))?;
         let pinned_any = !target.host_keys.is_empty();
-        let mismatch = Arc::new(std::sync::Mutex::new(None));
+        let rejection = Arc::new(std::sync::Mutex::new(None));
         let handler = Handler {
             pinned: target.host_keys.clone(),
-            mismatch: mismatch.clone(),
+            rejection: rejection.clone(),
         };
         let config = Arc::new(client::Config {
             keepalive_interval: Some(Duration::from_secs(15)),
             keepalive_max: 3,
-            // Our order wins negotiation: zlib where the server has it, else none.
-            preferred: Preferred {
-                compression: Cow::Borrowed(&[
-                    compression::ZLIB_LEGACY,
-                    compression::ZLIB,
-                    compression::NONE,
-                ]),
-                ..Preferred::DEFAULT
-            },
+            // Our order wins negotiation: delayed zlib where the server has it, else none.
+            preferred: client_preferred(),
             ..Default::default()
         });
         let public = public_key(key.as_ref())?;
@@ -218,11 +229,15 @@ impl Session {
                     return Err(SshError::Transient("ssh: connection timed out".into()).into());
                 }
                 Ok(Err(e)) => {
-                    if let Some(seen) = mismatch.lock().unwrap().take() {
-                        return Err(if pinned_any {
-                            SessionError::HostKeyChanged(seen)
-                        } else {
-                            SessionError::UnknownHostKey(seen)
+                    if let Some(reason) = rejection.lock().unwrap().take() {
+                        return Err(match reason {
+                            HostKeyRejection::UnsupportedCertificate => {
+                                SessionError::UnsupportedHostCertificate
+                            }
+                            HostKeyRejection::Mismatch(seen) if pinned_any => {
+                                SessionError::HostKeyChanged(seen)
+                            }
+                            HostKeyRejection::Mismatch(seen) => SessionError::UnknownHostKey(seen),
                         });
                     }
                     return Err(SshError::Transient(format!("ssh: {e}")).into());
@@ -274,9 +289,7 @@ impl Session {
                 .await
             })
             .map_err(|_| {
-                SshError::Transient(format!(
-                    "ssh: timed out opening daemon socket {path}"
-                ))
+                SshError::Transient(format!("ssh: timed out opening daemon socket {path}"))
             })?
             .map_err(|e| {
                 SshError::Attention(format!(
@@ -303,6 +316,15 @@ impl Session {
     /// output, stdout and stderr together. For commands that must see the user's login shell,
     /// such as starting `mosh-server`.
     pub fn exec(&self, line: &str, timeout: Duration) -> Result<(Option<u32>, String), SshError> {
+        self.exec_with_limit(line, timeout, MAX_EXEC_OUTPUT_BYTES)
+    }
+
+    fn exec_with_limit(
+        &self,
+        line: &str,
+        timeout: Duration,
+        max_bytes: usize,
+    ) -> Result<(Option<u32>, String), SshError> {
         let run = async {
             let mut ch = self.handle.channel_open_session().await?;
             ch.exec(true, line).await?;
@@ -311,19 +333,25 @@ impl Session {
             while let Some(msg) = ch.wait().await {
                 match msg {
                     ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. } => {
-                        out.extend_from_slice(&data)
+                        if out.len().saturating_add(data.len()) > max_bytes {
+                            let _ = ch.close().await;
+                            return Ok(Err(SshError::Attention(format!(
+                                "ssh: remote command output exceeded {max_bytes} bytes"
+                            ))));
+                        }
+                        out.extend_from_slice(&data);
                     }
                     ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
                     _ => {}
                 }
             }
-            Ok::<_, russh::Error>((code, out))
+            Ok::<_, russh::Error>(Ok((code, out)))
         };
         let (code, out) = self
             .rt
             .block_on(async { tokio::time::timeout(timeout, run).await })
             .map_err(|_| SshError::Transient("ssh: the remote command timed out".into()))?
-            .map_err(|e| SshError::Transient(format!("ssh: {e}")))?;
+            .map_err(|e| SshError::Transient(format!("ssh: {e}")))??;
         Ok((code, String::from_utf8_lossy(&out).into_owned()))
     }
 
@@ -404,13 +432,14 @@ impl Session {
     }
 }
 
-impl RemoteExec for Session {
-    fn run(
+impl Session {
+    fn run_with_limit(
         &self,
         script: &str,
         args: &[&str],
         input: Option<&[u8]>,
         timeout: Duration,
+        max_bytes: usize,
     ) -> Result<String, SshError> {
         let line = thurm_remote::ssh::remote_command(script, args).map_err(SshError::Attention)?;
         let run = async {
@@ -422,20 +451,37 @@ impl RemoteExec for Session {
             ch.eof().await?;
             let (mut out, mut err, mut code) = (Vec::new(), Vec::new(), None);
             while let Some(msg) = ch.wait().await {
+                let is_stdout = matches!(msg, ChannelMsg::Data { .. });
                 match msg {
-                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                    ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
+                    ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, ext: 1 } => {
+                        if out
+                            .len()
+                            .saturating_add(err.len())
+                            .saturating_add(data.len())
+                            > max_bytes
+                        {
+                            let _ = ch.close().await;
+                            return Ok(Err(SshError::Attention(format!(
+                                "ssh: remote command output exceeded {max_bytes} bytes"
+                            ))));
+                        }
+                        if is_stdout {
+                            out.extend_from_slice(&data);
+                        } else {
+                            err.extend_from_slice(&data);
+                        }
+                    }
                     ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
                     _ => {}
                 }
             }
-            Ok::<_, russh::Error>((out, err, code))
+            Ok::<_, russh::Error>(Ok((out, err, code)))
         };
         let (out, err, code) = self
             .rt
             .block_on(async { tokio::time::timeout(timeout, run).await })
             .map_err(|_| SshError::Transient("ssh: the remote command timed out".into()))?
-            .map_err(|e| SshError::Transient(format!("ssh: {e}")))?;
+            .map_err(|e| SshError::Transient(format!("ssh: {e}")))??;
         match code {
             Some(0) => Ok(String::from_utf8_lossy(&out).into_owned()),
             Some(code) => Err(SshError::Remote {
@@ -446,6 +492,18 @@ impl RemoteExec for Session {
                 "ssh: the remote command ended without an exit status".into(),
             )),
         }
+    }
+}
+
+impl RemoteExec for Session {
+    fn run(
+        &self,
+        script: &str,
+        args: &[&str],
+        input: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<String, SshError> {
+        self.run_with_limit(script, args, input, timeout, MAX_EXEC_OUTPUT_BYTES)
     }
 }
 
@@ -478,6 +536,8 @@ pub enum SessionError {
     UnknownHostKey(String),
     /// The host showed this key, not one of those trusted for it.
     HostKeyChanged(String),
+    /// The host presented an OpenSSH host certificate, which is not supported.
+    UnsupportedHostCertificate,
     /// The host did not accept the device's key.
     KeyRejected,
 }
@@ -492,6 +552,9 @@ impl SessionError {
                      pair the host again if it was reinstalled"
                 ))
             }
+            SessionError::UnsupportedHostCertificate => SshError::Attention(
+                "the host presented an OpenSSH host certificate, which is not supported".into(),
+            ),
             SessionError::KeyRejected => SshError::Attention(KEY_REJECTED.into()),
         }
     }
@@ -514,6 +577,9 @@ impl std::fmt::Display for SessionError {
                     "the host's key changed to {k}; it may have been reinstalled"
                 )
             }
+            SessionError::UnsupportedHostCertificate => f.write_str(
+                "the host presented an OpenSSH host certificate, which is not supported",
+            ),
             SessionError::KeyRejected => f.write_str(
                 "the host did not accept this device's key; add it to ~/.ssh/authorized_keys there",
             ),
@@ -566,6 +632,8 @@ pub enum ConnectError {
     UnknownHostKey(String),
     /// The host showed a key that does not match the pinned fingerprints from pairing.
     HostKeyChanged(String),
+    /// The host presented an OpenSSH host certificate, which is not supported.
+    UnsupportedHostCertificate,
     /// The host does not accept the device's key yet: add it on the Mac, then try again.
     KeyRejected,
     /// No `thurm` on the host: install it from the Mac.
@@ -584,6 +652,9 @@ impl std::fmt::Display for ConnectError {
                 f,
                 "the host's key ({seen}) is not the one paired with this device; \
                  pair the host again if it was reinstalled"
+            ),
+            ConnectError::UnsupportedHostCertificate => f.write_str(
+                "the host presented an OpenSSH host certificate, which is not supported",
             ),
             ConnectError::KeyRejected => f.write_str(KEY_REJECTED),
             ConnectError::NotInstalled => f.write_str(
@@ -628,6 +699,7 @@ pub fn connect(
         SessionError::KeyRejected => ConnectError::KeyRejected,
         SessionError::UnknownHostKey(seen) => ConnectError::UnknownHostKey(seen),
         SessionError::HostKeyChanged(seen) => ConnectError::HostKeyChanged(seen),
+        SessionError::UnsupportedHostCertificate => ConnectError::UnsupportedHostCertificate,
         e => ConnectError::Ssh(e.into_ssh()),
     })?;
     let host = thurm_remote::probe(&session).map_err(ConnectError::Ssh)?;
@@ -659,3 +731,117 @@ pub fn connect(
 pub mod testing;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use russh::client::Handler as _;
+    use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::certificate::{Builder as CertBuilder, CertType};
+    use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+
+    #[test]
+    fn host_certificate_records_unsupported_instead_of_prose_fingerprint() {
+        let host = PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[11; 32])),
+            "host",
+        )
+        .unwrap();
+        let ca = PrivateKey::new(
+            KeypairData::Ed25519(Ed25519Keypair::from_seed(&[12; 32])),
+            "ca",
+        )
+        .unwrap();
+        let mut builder = CertBuilder::new(
+            vec![1u8; 32],
+            host.public_key().key_data().clone(),
+            0,
+            u64::MAX,
+        )
+        .unwrap();
+        builder.cert_type(CertType::Host).unwrap();
+        builder.valid_principal("127.0.0.1").unwrap();
+        let cert = builder.sign(&ca).unwrap();
+
+        let rejection = Arc::new(std::sync::Mutex::new(None));
+        let mut handler = Handler {
+            pinned: vec![],
+            rejection: rejection.clone(),
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let accepted = rt
+            .block_on(handler.check_server_key(&PublicKeyOrCertificate::Certificate(cert)))
+            .unwrap();
+        assert!(!accepted);
+        assert_eq!(
+            *rejection.lock().unwrap(),
+            Some(HostKeyRejection::UnsupportedCertificate)
+        );
+        // Must not expose a prose string as a fingerprint in SessionError or ConnectError.
+        let s_err = SessionError::UnsupportedHostCertificate;
+        assert!(s_err.to_string().contains("host certificate"));
+        let c_err = ConnectError::UnsupportedHostCertificate;
+        assert!(c_err.to_string().contains("host certificate"));
+    }
+
+    #[test]
+    fn preferred_compression_excludes_pre_auth_zlib_legacy() {
+        let pref = client_preferred();
+        assert!(!pref.compression.contains(&compression::ZLIB_LEGACY));
+        assert_eq!(
+            pref.compression.as_ref(),
+            &[compression::ZLIB, compression::NONE]
+        );
+    }
+
+    #[test]
+    fn exec_and_run_cap_buffered_output() {
+        let key = testing::TestKey::new(42);
+        let server = testing::serve(&key);
+        let target = testing::target(&server);
+        let session = Session::connect(&target, key, Duration::from_secs(5)).unwrap();
+
+        // Within cap succeeds.
+        let (code, out) = session
+            .exec_with_limit("printf hello", Duration::from_secs(5), 64)
+            .unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(out, "hello");
+
+        let ran = session
+            .run_with_limit("printf world", &[], None, Duration::from_secs(5), 64)
+            .unwrap();
+        assert_eq!(ran, "world");
+
+        // Exceeding cap on stdout or stderr fails cleanly without OOM.
+        let err = session
+            .exec_with_limit("printf \"%0128d\" 0", Duration::from_secs(5), 64)
+            .unwrap_err();
+        assert!(
+            matches!(err, SshError::Attention(ref m) if m.contains("exceeded")),
+            "{err:?}"
+        );
+
+        let err = session
+            .run_with_limit("printf \"%0128d\" 0", &[], None, Duration::from_secs(5), 64)
+            .unwrap_err();
+        assert!(
+            matches!(err, SshError::Attention(ref m) if m.contains("exceeded")),
+            "{err:?}"
+        );
+
+        let err = session
+            .run_with_limit(
+                "printf \"%0128d\" 0 >&2",
+                &[],
+                None,
+                Duration::from_secs(5),
+                64,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, SshError::Attention(ref m) if m.contains("exceeded")),
+            "{err:?}"
+        );
+    }
+}
