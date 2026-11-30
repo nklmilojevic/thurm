@@ -24,16 +24,62 @@ pub struct Host<'a> {
 }
 
 /// Stops a transfer from another thread.
+type WakeSlotInner = (parking_lot::Mutex<bool>, parking_lot::Condvar);
+type WakeSlot = Arc<WakeSlotInner>;
+
+fn new_wake_slot() -> WakeSlot {
+    Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()))
+}
+
+fn wake_slot(slot: &WakeSlot) {
+    let mut fired = slot.0.lock();
+    *fired = true;
+    slot.1.notify_all();
+}
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    waiters: parking_lot::Mutex<Vec<std::sync::Weak<WakeSlotInner>>>,
+}
+
 #[derive(Clone, Default)]
-pub struct Cancel(Arc<AtomicBool>);
+pub struct Cancel(Arc<CancelState>);
 
 impl Cancel {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        let live: Vec<WakeSlot> = {
+            let mut waiters = self.0.waiters.lock();
+            let mut out = Vec::with_capacity(waiters.len());
+            waiters.retain(|w| {
+                if let Some(slot) = w.upgrade() {
+                    out.push(slot);
+                    true
+                } else {
+                    false
+                }
+            });
+            out
+        };
+        for slot in live {
+            wake_slot(&slot);
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst)
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn subscribe(&self, slot: &WakeSlot) {
+        {
+            let mut waiters = self.0.waiters.lock();
+            waiters.retain(|w| w.strong_count() > 0);
+            waiters.push(Arc::downgrade(slot));
+        }
+        if self.is_cancelled() {
+            wake_slot(slot);
+        }
     }
 }
 
@@ -53,6 +99,11 @@ impl CancelPair {
 
     fn is_cancelled(&self) -> bool {
         self.external.is_cancelled() || self.internal.is_cancelled()
+    }
+
+    fn subscribe(&self, slot: &WakeSlot) {
+        self.external.subscribe(slot);
+        self.internal.subscribe(slot);
     }
 }
 
@@ -76,6 +127,25 @@ pub struct Progress {
     pub total: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferErrorKind {
+    FileChanged,
+    NoSpace,
+    Disconnected,
+    TerminalClosed,
+}
+
+impl TransferErrorKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FileChanged => "file_changed",
+            Self::NoSpace => "no_space",
+            Self::Disconnected => "disconnected",
+            Self::TerminalClosed => "terminal_closed",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum TransferError {
     /// The host's daemon cannot take or send files (an older version).
@@ -94,6 +164,62 @@ pub enum TransferError {
     Remote(String),
     /// Nothing is at the path asked for ([`thurm_proto::DOWNLOAD_NOT_FOUND`]).
     NotFound(String),
+}
+
+impl TransferError {
+    pub fn kind(&self) -> Option<TransferErrorKind> {
+        match self {
+            Self::Local(msg) => {
+                if msg.contains("changed since it was chosen")
+                    || msg.contains("grew while it was sent")
+                    || msg.contains("got shorter while it was sent")
+                    || msg.contains("changed while it was sent")
+                {
+                    return Some(TransferErrorKind::FileChanged);
+                }
+                let lower = msg.to_ascii_lowercase();
+                if lower.contains("no space left on device") || lower.contains("disk quota exceeded") {
+                    return Some(TransferErrorKind::NoSpace);
+                }
+                None
+            }
+            Self::Remote(msg) => {
+                if msg.contains("bytes announced arrived") {
+                    return Some(TransferErrorKind::FileChanged);
+                }
+                let lower = msg.to_ascii_lowercase();
+                if msg.contains("not enough free space")
+                    || msg.contains("too few more files")
+                    || msg.contains("not enough space in")
+                    || lower.contains("no space left on device")
+                    || lower.contains("disk quota exceeded")
+                {
+                    return Some(TransferErrorKind::NoSpace);
+                }
+                if msg.contains("This terminal has closed")
+                    || msg.contains("no such pane:")
+                    || msg.contains("no pane ")
+                {
+                    return Some(TransferErrorKind::TerminalClosed);
+                }
+                if msg.contains("the connection was lost")
+                    || msg.contains("connection to thurmd lost")
+                    || msg.contains("cannot connect to thurmd:")
+                    || msg.contains("thurmd did not answer in time")
+                    || msg.contains("the upload stalled")
+                    || msg.contains("the upload's stream ended")
+                    || msg.contains("the app sending the files went away")
+                    || lower.contains("broken pipe")
+                    || lower.contains("connection reset")
+                    || lower.contains("unexpected end of file")
+                {
+                    return Some(TransferErrorKind::Disconnected);
+                }
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for TransferError {
@@ -582,9 +708,30 @@ fn wait_cancellable_with(
     cancel: &Cancel,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
 ) -> Result<(), TransferError> {
-    let (tx, rx) = std::sync::mpsc::channel();
+    struct WaitState {
+        result: Option<std::io::Result<()>>,
+        finished: bool,
+    }
+    struct FinishGuard(Arc<parking_lot::Mutex<WaitState>>, WakeSlot);
+    impl Drop for FinishGuard {
+        fn drop(&mut self) {
+            self.0.lock().finished = true;
+            wake_slot(&self.1);
+        }
+    }
+
+    let slot = new_wake_slot();
+    cancel.subscribe(&slot);
+    let state = Arc::new(parking_lot::Mutex::new(WaitState {
+        result: None,
+        finished: false,
+    }));
+    let state_w = Arc::clone(&state);
+    let slot_w = Arc::clone(&slot);
     let started = spawn(Box::new(move || {
-        let _ = tx.send(reader.wait_closed());
+        let _guard = FinishGuard(Arc::clone(&state_w), slot_w);
+        let res = reader.wait_closed();
+        state_w.lock().result = Some(res);
     }));
     // Without a way to hear its outcome the upload is reported failed: it must be, on the host
     // too, or its paths would be typed all the same.
@@ -596,32 +743,53 @@ fn wait_cancellable_with(
     }
     let mut writer = Some(writer);
     let mut aborted: Option<std::time::Instant> = None;
+    let mut guard = slot.0.lock();
     loop {
-        match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(e)) => {
-                return Err(if writer.is_none() || cancel.is_cancelled() {
+        if let Some(res) = state.lock().result.take() {
+            drop(guard);
+            return match res {
+                Ok(()) => Ok(()),
+                Err(e) => Err(if writer.is_none() || cancel.is_cancelled() {
                     TransferError::Cancelled
                 } else {
                     remote_error(&e)
-                });
+                }),
+            };
+        }
+        if state.lock().finished {
+            drop(guard);
+            return Err(TransferError::Remote("the upload's stream ended".into()));
+        }
+        if cancel.is_cancelled()
+            && let Some(w) = writer.take()
+        {
+            drop(guard);
+            abort(w, &handle);
+            aborted = Some(std::time::Instant::now());
+            guard = slot.0.lock();
+            continue;
+        }
+        if let Some(at) = aborted {
+            let left = ABORT_ANSWER.saturating_sub(at.elapsed());
+            if left.is_zero() {
+                drop(guard);
+                let _ = handle.shutdown(std::net::Shutdown::Both);
+                return Err(TransferError::Cancelled);
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.is_cancelled()
-                    && let Some(w) = writer.take()
-                {
-                    abort(w, &handle);
-                    aborted = Some(std::time::Instant::now());
-                }
-                // A host that takes the abort but never answers is not waited on for ever.
-                if aborted.is_some_and(|at| at.elapsed() > ABORT_ANSWER) {
-                    let _ = handle.shutdown(std::net::Shutdown::Both);
-                    return Err(TransferError::Cancelled);
-                }
+            *guard = false;
+            if state.lock().result.is_some() || state.lock().finished {
+                continue;
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(TransferError::Remote("the upload's stream ended".into()));
+            slot.1.wait_for(&mut guard, left);
+        } else {
+            *guard = false;
+            if state.lock().result.is_some()
+                || state.lock().finished
+                || cancel.is_cancelled()
+            {
+                continue;
             }
+            slot.1.wait(&mut guard);
         }
     }
 }
@@ -1318,8 +1486,8 @@ fn fetch_into(
 /// Shuts a stream's connection down once `cancel` is set, until dropped: a read blocked on a
 /// host that stopped sending then returns.
 struct CancelWatch {
-    /// Dropped to stop the watch at once (its thread waits on the other end).
-    stop: Option<std::sync::mpsc::Sender<()>>,
+    /// Set + woken to stop the watch at once.
+    stop: Option<(Arc<AtomicBool>, WakeSlot)>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1362,22 +1530,31 @@ impl CancelWatch {
         socket: std::os::unix::net::UnixStream,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
     ) -> std::io::Result<CancelWatch> {
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let slot = new_wake_slot();
+        let stopped = Arc::new(AtomicBool::new(false));
+        cancel.subscribe(&slot);
+        let stopped_w = Arc::clone(&stopped);
+        let slot_w = Arc::clone(&slot);
         let thread = spawn(Box::new(move || {
+            let mut guard = slot_w.0.lock();
             loop {
                 if cancel.is_cancelled() {
+                    drop(guard);
                     let _ = socket.shutdown(std::net::Shutdown::Both);
                     return;
                 }
-                // Woken at once when the watch is dropped, not at its next look at `cancel`.
-                match stopped.recv_timeout(std::time::Duration::from_millis(50)) {
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    _ => return,
+                if stopped_w.load(Ordering::Acquire) {
+                    return;
                 }
+                *guard = false;
+                if cancel.is_cancelled() || stopped_w.load(Ordering::Acquire) {
+                    continue;
+                }
+                slot_w.1.wait(&mut guard);
             }
         }))?;
         Ok(CancelWatch {
-            stop: Some(stop),
+            stop: Some((stopped, slot)),
             thread: Some(thread),
         })
     }
@@ -1385,7 +1562,10 @@ impl CancelWatch {
 
 impl Drop for CancelWatch {
     fn drop(&mut self) {
-        drop(self.stop.take());
+        if let Some((stopped, slot)) = self.stop.take() {
+            stopped.store(true, Ordering::Release);
+            wake_slot(&slot);
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2631,5 +2811,153 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn wait_cancellable_wakes_immediately_on_cancel() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (socket, daemon) = fake_daemon_then(move |r, w| {
+            while let Ok(Some(frame)) = thurm_proto::stream::read_frame(r) {
+                if matches!(frame, StreamFrame::Close(StreamClose::Aborted)) {
+                    let _ = thurm_proto::stream::write_frame(
+                        w,
+                        &StreamFrame::Close(StreamClose::Internal("aborted".into())),
+                    );
+                    break;
+                }
+            }
+            let _ = held.recv();
+            Vec::new()
+        });
+        let handle = socket.try_clone().unwrap();
+        let (reader, mut writer) = stream::open_on(socket, "ticket").unwrap();
+        writer.write_all(b"payload").unwrap();
+        writer.finish().unwrap();
+
+        let cancel = Cancel::default();
+        let trigger = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let res = wait_cancellable(reader, writer, handle, &cancel);
+            let _ = tx.send((res, started.elapsed()));
+        });
+
+        std::thread::sleep(Duration::from_millis(20));
+        let cancel_at = std::time::Instant::now();
+        trigger.cancel();
+        let (res, _) = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("wait_cancellable did not wake promptly");
+        let wake_elapsed = cancel_at.elapsed();
+        assert!(matches!(res, Err(TransferError::Cancelled)), "{res:?}");
+        assert!(
+            wake_elapsed < Duration::from_secs(1),
+            "expected event-driven wake < 1s, took {wake_elapsed:?}"
+        );
+
+        let _ = release.send(());
+        waiter.join().unwrap();
+        daemon.join().unwrap();
+    }
+
+    #[test]
+    fn cancel_watch_pair_wakes_immediately_on_external_or_internal_cancel() {
+        for use_internal in [false, true] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            theirs
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let pair = CancelPair::from_external(&Cancel::default());
+            let watch = CancelWatch::start_pair(pair.clone(), ours).unwrap();
+            // Let the watch thread enter its condition wait before triggering.
+            std::thread::sleep(Duration::from_millis(15));
+            let triggered = std::time::Instant::now();
+            if use_internal {
+                pair.internal.cancel();
+            } else {
+                pair.external.cancel();
+            }
+            let mut buf = [0u8; 1];
+            let read_res = theirs.try_clone().unwrap().read(&mut buf);
+            let elapsed = triggered.elapsed();
+            assert!(
+                matches!(read_res, Ok(0))
+                    || read_res.as_ref().is_err_and(|e| !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    )),
+                "peer should observe EOF/shutdown: {read_res:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "use_internal={use_internal}: expected wake < 1s, took {elapsed:?}"
+            );
+            drop(watch);
+        }
+    }
+
+    #[test]
+    fn transfer_error_kind_classifies_all_four_structured_kinds() {
+        assert_eq!(
+            TransferError::Local("a.txt changed since it was chosen".into()).kind(),
+            Some(TransferErrorKind::FileChanged)
+        );
+        assert_eq!(
+            TransferError::Local("a.txt grew while it was sent".into()).kind(),
+            Some(TransferErrorKind::FileChanged)
+        );
+        assert_eq!(
+            TransferError::Local("a.txt got shorter while it was sent".into()).kind(),
+            Some(TransferErrorKind::FileChanged)
+        );
+        assert_eq!(
+            TransferError::Remote("5 of the 10 bytes announced arrived".into()).kind(),
+            Some(TransferErrorKind::FileChanged)
+        );
+
+        assert_eq!(
+            TransferError::Remote("not enough free space for a.txt: 1 MiB free".into()).kind(),
+            Some(TransferErrorKind::NoSpace)
+        );
+        assert_eq!(
+            TransferError::Remote("this host's disk can take too few more files (3 left)".into())
+                .kind(),
+            Some(TransferErrorKind::NoSpace)
+        );
+        assert_eq!(
+            TransferError::Remote("cannot write part: No space left on device".into()).kind(),
+            Some(TransferErrorKind::NoSpace)
+        );
+        assert_eq!(
+            TransferError::Remote("cannot write part: Disk quota exceeded".into()).kind(),
+            Some(TransferErrorKind::NoSpace)
+        );
+
+        let disconnected = TransferError::from(ClientError::Disconnected);
+        assert!(matches!(&disconnected, TransferError::Remote(_)));
+        assert_eq!(disconnected.kind(), Some(TransferErrorKind::Disconnected));
+        assert_eq!(
+            TransferError::Remote("the upload stalled".into()).kind(),
+            Some(TransferErrorKind::Disconnected)
+        );
+        assert_eq!(
+            TransferError::Remote("Broken pipe (os error 32)".into()).kind(),
+            Some(TransferErrorKind::Disconnected)
+        );
+
+        assert_eq!(
+            TransferError::Remote("This terminal has closed.".into()).kind(),
+            Some(TransferErrorKind::TerminalClosed)
+        );
+        assert_eq!(
+            TransferError::Remote("no such pane: 42".into()).kind(),
+            Some(TransferErrorKind::TerminalClosed)
+        );
+
+        assert_eq!(TransferError::Cancelled.kind(), None);
+        assert_eq!(TransferError::Unsupported.kind(), None);
+        assert_eq!(TransferError::Folder("dir".into()).kind(), None);
+        assert_eq!(TransferError::Remote("something else".into()).kind(), None);
     }
 }

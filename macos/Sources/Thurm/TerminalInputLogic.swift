@@ -216,10 +216,10 @@ enum TerminalRenderPolicy {
 enum TerminalUploadPlan: Equatable {
     /// Nothing: text, a link, or nothing usable.
     case none
-    /// Files on this Mac.
+    /// Regular files on this Mac.
     case files([URL])
-    /// A folder is among the files: nothing is sent.
-    case folder(String)
+    /// A non-regular file (directory, symlink, FIFO, socket, device) is among the files.
+    case invalidFile(String)
     /// Image data (a screenshot, an image dragged out of a browser).
     case image
 }
@@ -360,15 +360,23 @@ enum TerminalTextInputLogic {
         return nil
     }
 
+    static func isFinderFilenameText(_ text: String, fileURLs: [URL]) -> Bool {
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+        let lines = text.trimmingCharacters(in: .newlines)
+            .split(whereSeparator: \.isNewline)
+            .map(String.init)
+        return lines == fileURLs.map(\.lastPathComponent) || lines == fileURLs.map(\.path)
+    }
+
     static func uploadPlan(fileURLs: [URL], hasImage: Bool, stringValue: String?, pasting: Bool,
-                           isDirectory: (URL) -> Bool) -> TerminalUploadPlan {
-        if pasting, let text = stringValue,
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .none
-        }
+                           isRegularFile: (URL) -> Bool) -> TerminalUploadPlan {
         if !fileURLs.isEmpty {
-            for url in fileURLs where isDirectory(url) {
-                return .folder(url.lastPathComponent)
+            if pasting, let text = stringValue, !isFinderFilenameText(text, fileURLs: fileURLs) {
+                return .none
+            }
+            for url in fileURLs where !isRegularFile(url) {
+                let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+                return .invalidFile(name)
             }
             return .files(fileURLs)
         }
@@ -376,5 +384,17 @@ enum TerminalTextInputLogic {
             return .image
         }
         return .none
+    }
+
+    static func uploadToastTitle(fileCount: Int, totalBytes: UInt64, fraction: Double? = nil) -> String {
+        let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: totalBytes), countStyle: .file)
+        let base = fileCount <= 1 ? "Uploading \(size)" : "Uploading \(fileCount) files, \(size)"
+        if let fraction {
+            let pct = Int((min(1, max(0, fraction)) * 100).rounded())
+            if pct > 0 {
+                return "\(base) · \(pct)%"
+            }
+        }
+        return base
     }
 }

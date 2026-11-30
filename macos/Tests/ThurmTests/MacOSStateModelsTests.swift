@@ -408,15 +408,40 @@ final class MacOSStateModelsTests: XCTestCase {
         XCTAssertNil(TerminalTextInputLogic.plainURLMatch(in: line, columnMap: cols, at: 1))
         XCTAssertNil(TerminalTextInputLogic.plainURLMatch(in: "", columnMap: [], at: 0))
 
-        // uploadPlan
+        // uploadPlan + Finder filename detection + uploadToastTitle
         let fileA = URL(fileURLWithPath: "/tmp/a.txt")
+        let fileB = URL(fileURLWithPath: "/tmp/b.txt")
         let dirB = URL(fileURLWithPath: "/tmp/folder")
-        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [fileA], hasImage: true, stringValue: "hello", pasting: true, isDirectory: { _ in false }), .none)
-        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [fileA], hasImage: false, stringValue: "hello", pasting: false, isDirectory: { _ in false }), .files([fileA]))
-        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [fileA, dirB], hasImage: false, stringValue: nil, pasting: true, isDirectory: { $0 == dirB }), .folder("folder"))
-        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [], hasImage: true, stringValue: nil, pasting: true, isDirectory: { _ in false }), .image)
-        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [], hasImage: true, stringValue: "   ", pasting: false, isDirectory: { _ in false }), .image)
-        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [], hasImage: true, stringValue: "   ", pasting: true, isDirectory: { _ in false }), .none)
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [fileA], hasImage: true, stringValue: "hello", pasting: true, isRegularFile: { _ in true }), .none)
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [fileA], hasImage: false, stringValue: "a.txt", pasting: true, isRegularFile: { _ in true }), .files([fileA]))
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [fileA, fileB], hasImage: false, stringValue: "a.txt\rb.txt", pasting: true, isRegularFile: { _ in true }), .files([fileA, fileB]))
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [fileA, fileB], hasImage: false, stringValue: "/tmp/a.txt\n/tmp/b.txt", pasting: true, isRegularFile: { _ in true }), .files([fileA, fileB]))
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [fileA], hasImage: false, stringValue: "hello", pasting: false, isRegularFile: { _ in true }), .files([fileA]))
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [fileA, dirB], hasImage: false, stringValue: nil, pasting: true, isRegularFile: { $0 != dirB }), .invalidFile("folder"))
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [], hasImage: true, stringValue: nil, pasting: true, isRegularFile: { _ in true }), .image)
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [], hasImage: true, stringValue: "   ", pasting: false, isRegularFile: { _ in true }), .image)
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [], hasImage: true, stringValue: "   ", pasting: true, isRegularFile: { _ in true }), .none)
+
+        XCTAssertTrue(TerminalTextInputLogic.isFinderFilenameText("", fileURLs: [fileA]))
+        XCTAssertTrue(TerminalTextInputLogic.isFinderFilenameText("a.txt\nb.txt", fileURLs: [fileA, fileB]))
+        XCTAssertFalse(TerminalTextInputLogic.isFinderFilenameText("make test", fileURLs: [fileA]))
+
+        let leadSpace = URL(fileURLWithPath: "/tmp/ leading.txt")
+        let trailSpace = URL(fileURLWithPath: "/tmp/trailing.txt ")
+        XCTAssertTrue(TerminalTextInputLogic.isFinderFilenameText(" leading.txt", fileURLs: [leadSpace]))
+        XCTAssertTrue(TerminalTextInputLogic.isFinderFilenameText("trailing.txt ", fileURLs: [trailSpace]))
+        XCTAssertTrue(TerminalTextInputLogic.isFinderFilenameText(" leading.txt\r\ntrailing.txt \r\n", fileURLs: [leadSpace, trailSpace]))
+        XCTAssertTrue(TerminalTextInputLogic.isFinderFilenameText("/tmp/ leading.txt\r\n/tmp/trailing.txt ", fileURLs: [leadSpace, trailSpace]))
+        XCTAssertFalse(TerminalTextInputLogic.isFinderFilenameText(" make test ", fileURLs: [leadSpace]))
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [leadSpace], hasImage: false, stringValue: " leading.txt", pasting: true, isRegularFile: { _ in true }), .files([leadSpace]))
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [trailSpace], hasImage: false, stringValue: "trailing.txt ", pasting: true, isRegularFile: { _ in true }), .files([trailSpace]))
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [leadSpace, trailSpace], hasImage: false, stringValue: " leading.txt\r\ntrailing.txt ", pasting: true, isRegularFile: { _ in true }), .files([leadSpace, trailSpace]))
+        XCTAssertEqual(TerminalTextInputLogic.uploadPlan(fileURLs: [leadSpace], hasImage: false, stringValue: " make test ", pasting: true, isRegularFile: { _ in true }), .none)
+
+        let oneSize = ByteCountFormatter.string(fromByteCount: 1500, countStyle: .file)
+        XCTAssertEqual(TerminalTextInputLogic.uploadToastTitle(fileCount: 1, totalBytes: 1500), "Uploading \(oneSize)")
+        XCTAssertEqual(TerminalTextInputLogic.uploadToastTitle(fileCount: 1, totalBytes: 1500, fraction: 0.4), "Uploading \(oneSize) · 40%")
+        XCTAssertEqual(TerminalTextInputLogic.uploadToastTitle(fileCount: 3, totalBytes: 1500), "Uploading 3 files, \(oneSize)")
     }
 
     // MARK: - SplitLayoutModel

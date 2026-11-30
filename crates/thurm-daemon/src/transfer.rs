@@ -80,11 +80,12 @@ const PARTS: &str = ".parts";
 /// is aged from, by this daemon and the next.
 const DONE: &str = ".done";
 
-/// A kept batch: since when it is aged, what it takes on disk, and in files.
+/// A kept batch: since when it is aged, what it takes on disk, in reclaimable disk bytes, and in files.
 #[derive(Clone)]
 struct Kept {
     since: SystemTime,
     size: u64,
+    reclaimable: u64,
     files: u64,
     dir: PathBuf,
 }
@@ -413,11 +414,26 @@ impl Transfers {
             .saturating_add(pending)
             .saturating_add(MIN_FREE);
         // Drops past their time go first (`kept` deletes them): the space and files they leave
-        // count before any are found missing. What the rest would give back if deleted is what
-        // admitting this file may still take from them.
+        // count before any are found missing. Only kept drops that can actually be deleted count
+        // toward what admitting this file may still reclaim from them.
         let kept_now = self.kept(&mut st);
-        let recoverable: u64 = kept_now.iter().map(|k| k.size).sum();
-        let recoverable_files: u64 = kept_now.iter().map(|k| k.files).sum();
+        let kept_checked: Vec<(Kept, bool)> = kept_now
+            .into_iter()
+            .map(|k| {
+                let can_delete = deletable(&k.dir);
+                (k, can_delete)
+            })
+            .collect();
+        let recoverable: u64 = kept_checked
+            .iter()
+            .filter(|(_, del)| *del)
+            .map(|(k, _)| k.reclaimable)
+            .sum();
+        let recoverable_files: u64 = kept_checked
+            .iter()
+            .filter(|(_, del)| *del)
+            .map(|(k, _)| k.files)
+            .sum();
         // A new batch's directory and its parts directory (and its pane's, for the pane's first),
         // and its record of being complete; the file and its part.
         let new_dirs = if existing.is_none() {
@@ -502,13 +518,26 @@ impl Transfers {
         // The drops looked at above, not walked again: the new batch is not among them.
         // Drops on their way count toward the drops kept, this new one included.
         let busy = st.batches.values().filter(|b| b.busy()).count();
-        let (room, deleted) = self.make_room(kept_now, busy, incoming, short, files_short);
+        let (room, deleted) =
+            self.make_room_checked(kept_checked, busy, incoming, short, files_short);
         // The walk stands for the next file unless something in it went.
         if deleted {
             st.kept_seen = None;
         }
         if !room {
             undo(&mut st);
+            if files_short > 0
+                && let Ok(files) = free_files(&self.root)
+                && files < MIN_FREE_FILES + files_needed
+            {
+                return Err(too_few_files(files));
+            }
+            if short > 0
+                && let Ok(free) = free_space(&self.root)
+                && free < need
+            {
+                return Err(no_space(free));
+            }
             return Err(too_much());
         }
         if files_short > 0 {
@@ -979,6 +1008,7 @@ impl Transfers {
                         kept.push(Kept {
                             since,
                             size: seen.size,
+                            reclaimable: seen.reclaimable,
                             files: seen.files + 1,
                             dir,
                         });
@@ -1005,7 +1035,25 @@ impl Transfers {
         free: u64,
         files: u64,
     ) -> (bool, bool) {
-        let mut total: u64 = kept.iter().map(|k| k.size).sum();
+        let checked = kept
+            .into_iter()
+            .map(|k| {
+                let can_delete = deletable(&k.dir);
+                (k, can_delete)
+            })
+            .collect();
+        self.make_room_checked(checked, busy, incoming, free, files)
+    }
+
+    fn make_room_checked(
+        &self,
+        kept: Vec<(Kept, bool)>,
+        busy: usize,
+        incoming: u64,
+        free: u64,
+        files: u64,
+    ) -> (bool, bool) {
+        let mut total: u64 = kept.iter().map(|(k, _)| k.size).sum();
         let (mut freed, mut freed_files) = (0u64, 0u64);
         let mut count = kept.len();
         let fits = |total: u64, freed: u64, freed_files: u64, count: usize| {
@@ -1017,13 +1065,13 @@ impl Transfers {
         // Planned first, oldest first, from the drops that can be deleted: if they are not
         // enough, nothing is deleted for a file that is refused all the same.
         let mut doomed = Vec::new();
-        for k in kept {
+        for (k, can_delete) in kept {
             if fits(total, freed, freed_files, count) {
                 break;
             }
-            if deletable(&k.dir) {
+            if can_delete {
                 total = total.saturating_sub(k.size);
-                freed += k.size;
+                freed += k.reclaimable;
                 freed_files += k.files;
                 count -= 1;
                 doomed.push(k);
@@ -1452,6 +1500,14 @@ fn names(path: &Path, file: &File) -> bool {
     }
 }
 
+fn write_part_error(part: &Path, e: std::io::Error) -> String {
+    if matches!(e.raw_os_error(), Some(libc::ENOSPC) | Some(libc::EDQUOT)) {
+        format!("not enough free space on this host: {e}")
+    } else {
+        format!("cannot write {}: {e}", part.display())
+    }
+}
+
 /// Writes the stream's data to `file` (`part` in errors) until `End`: exactly `size` bytes.
 fn receive_into<R: Read>(
     reader: &mut R,
@@ -1469,7 +1525,7 @@ fn receive_into<R: Read>(
                     return Err(format!("more than the {size} bytes announced arrived"));
                 }
                 file.write_all(&data)
-                    .map_err(|e| format!("cannot write {}: {e}", part.display()))?;
+                    .map_err(|e| write_part_error(part, e))?;
                 if !progress() {
                     return Err("the upload was cancelled".into());
                 }
@@ -1478,9 +1534,7 @@ fn receive_into<R: Read>(
                 if written != size {
                     return Err(format!("{written} of the {size} bytes announced arrived"));
                 }
-                return file
-                    .sync_all()
-                    .map_err(|e| format!("cannot write {}: {e}", part.display()));
+                return file.sync_all().map_err(|e| write_part_error(part, e));
             }
             Ok(Some(StreamFrame::Close(_))) => return Err("the upload was cancelled".into()),
             Ok(None) | Err(_) => return Err("the connection was lost".into()),
@@ -1705,18 +1759,30 @@ fn done_at(dir: &Path) -> Option<SystemTime> {
 }
 
 /// What a directory holds, found in one pass: what it takes on disk (as [`dir_size`] counts),
-/// the files and directories in it, and when it or anything in it was last written.
+/// what deleting it would actually reclaim on disk, the files and directories in it, and when
+/// it or anything in it was last written.
 struct Survey {
     size: u64,
+    reclaimable: u64,
     files: u64,
     latest: SystemTime,
 }
 
 fn survey(dir: &Path) -> Survey {
+    let test_free = block() < 512 || std::env::var_os("THURM_TRANSFER_FREE_BYTES").is_some();
+    let dir_meta = std::fs::metadata(dir);
+    let dir_reclaimable = if test_free {
+        block()
+    } else {
+        dir_meta
+            .as_ref()
+            .map_or(0, |m| m.blocks().saturating_mul(512))
+    };
     let mut seen = Survey {
         size: block(),
+        reclaimable: dir_reclaimable,
         files: 0,
-        latest: std::fs::metadata(dir)
+        latest: dir_meta
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH),
     };
@@ -1731,10 +1797,17 @@ fn survey(dir: &Path) -> Survey {
         if m.is_dir() {
             let inner = survey(&e.path());
             seen.size += inner.size;
+            seen.reclaimable += inner.reclaimable;
             seen.files += inner.files;
             seen.latest = seen.latest.max(inner.latest);
         } else {
-            seen.size += file_charge(&e.file_name(), &m);
+            let sz = file_charge(&e.file_name(), &m);
+            seen.size += sz;
+            seen.reclaimable += if test_free {
+                sz
+            } else {
+                m.blocks().saturating_mul(512)
+            };
             seen.latest = seen
                 .latest
                 .max(m.modified().unwrap_or(SystemTime::UNIX_EPOCH));
@@ -1954,6 +2027,7 @@ mod tests {
             vec![Kept {
                 since: SystemTime::UNIX_EPOCH,
                 size: 10,
+                reclaimable: 10,
                 files: 1,
                 dir: old.clone(),
             }]
@@ -2042,5 +2116,25 @@ mod tests {
         assert!(resolve("a.txt", None, home).is_err());
         assert!(resolve("~/x", cwd, None).is_err());
         assert!(resolve("", cwd, home).is_err());
+    }
+
+    #[test]
+    fn write_part_error_tags_enospc_and_edquot_as_no_space() {
+        let part = Path::new("/tmp/part");
+        let enospc = write_part_error(part, std::io::Error::from_raw_os_error(libc::ENOSPC));
+        assert!(
+            enospc.contains("not enough free space"),
+            "expected free space tag for ENOSPC, got: {enospc}"
+        );
+        let edquot = write_part_error(part, std::io::Error::from_raw_os_error(libc::EDQUOT));
+        assert!(
+            edquot.contains("not enough free space"),
+            "expected free space tag for EDQUOT, got: {edquot}"
+        );
+        let eio = write_part_error(part, std::io::Error::from_raw_os_error(libc::EIO));
+        assert!(
+            eio.contains("cannot write /tmp/part"),
+            "expected generic cannot write error for EIO, got: {eio}"
+        );
     }
 }

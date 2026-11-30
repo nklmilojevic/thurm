@@ -1,14 +1,93 @@
 import AppKit
+import Darwin
+import PhotosUI
 import QuickLookUI
+import UniformTypeIdentifiers
 
-/// A transfer a pane's toast shows: what it says, and what Cancel does.
+/// A transfer a pane's toast shows: what it says, progress fraction, and what Cancel does.
 @MainActor
 final class PaneTransfer {
     var text: String
+    var fraction: Double = 0
+    var revealed: Bool
     var cancel: () -> Void = {}
 
-    init(text: String) {
+    init(text: String, revealed: Bool = true) {
         self.text = text
+        self.revealed = revealed
+    }
+}
+
+private final class PhotoExportCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var urls: [URL?]
+    private var failures = 0
+
+    init(count: Int) {
+        urls = Array(repeating: nil, count: count)
+    }
+
+    func set(_ url: URL?, at index: Int) {
+        lock.lock()
+        if let url {
+            urls[index] = url
+        } else {
+            failures += 1
+        }
+        lock.unlock()
+    }
+
+    func finish() -> ([URL], Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (urls.compactMap { $0 }, failures)
+    }
+}
+
+@MainActor
+final class PhotoPickerCoordinator: NSObject, PHPickerViewControllerDelegate {
+    private weak var hostWindow: NSWindow?
+    private weak var sheetWindow: NSWindow?
+    private let completion: @MainActor @Sendable ([URL], Int) -> Void
+
+    init(hostWindow: NSWindow?, sheetWindow: NSWindow?,
+         completion: @escaping @MainActor @Sendable ([URL], Int) -> Void) {
+        self.hostWindow = hostWindow
+        self.sheetWindow = sheetWindow
+        self.completion = completion
+    }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        if let hostWindow, let sheetWindow {
+            hostWindow.endSheet(sheetWindow)
+        } else {
+            picker.dismiss(nil)
+        }
+        guard !results.isEmpty else {
+            completion([], 0)
+            return
+        }
+        let collector = PhotoExportCollector(count: results.count)
+        let group = DispatchGroup()
+        for (index, result) in results.enumerated() {
+            group.enter()
+            let provider = result.itemProvider
+            let typeID = provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+                ? UTType.image.identifier
+                : (provider.registeredTypeIdentifiers.first ?? UTType.image.identifier)
+            provider.loadFileRepresentation(forTypeIdentifier: typeID) { srcURL, _ in
+                defer { group.leave() }
+                let dest = srcURL.flatMap { TerminalView.exportPhotoFile(from: $0) }
+                collector.set(dest, at: index)
+            }
+        }
+        let done = completion
+        group.notify(queue: .main) {
+            let (urls, failures) = collector.finish()
+            MainActor.assumeIsolated {
+                done(urls, failures)
+            }
+        }
     }
 }
 
@@ -95,63 +174,38 @@ extension TerminalView {
         Core.shared.paste(pane, text: text)
     }
 
-    /// "Send 2 files to devbox?", naming every one of them.
-    static func askToSend(_ urls: [URL], _ host: HostId) -> Bool {
-        sendAlert(urls, host).runModal() == .alertFirstButtonReturn
-    }
-
-    /// The question `askToSend` asks: every file it would send is listed, in a list that
-    /// scrolls, none left out.
-    static func sendAlert(_ urls: [URL], _ host: HostId) -> NSAlert {
-        let alert = NSAlert()
-        alert.messageText = urls.count == 1 ? "Send \(urls[0].lastPathComponent) to \(host)?"
-            : "Send \(urls.count) files to \(host)?"
-        alert.informativeText = "These files are copied to the host and their paths there typed."
-        let list = NSTextView(frame: NSRect(x: 0, y: 0, width: 420, height: 0))
-        list.isEditable = false
-        list.isSelectable = true
-        list.drawsBackground = false
-        list.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
-        list.string = urls.map(\.path).joined(separator: "\n")
-        list.isVerticallyResizable = true
-        list.textContainer?.widthTracksTextView = true
-        list.sizeToFit()
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420,
-                                                height: min(160, max(40, list.frame.height + 8))))
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-        scroll.documentView = list
-        alert.accessoryView = scroll
-        alert.addButton(withTitle: "Send")
-        alert.addButton(withTitle: "Cancel")
-        return alert
-    }
-
     var hostTakesFiles: Bool {
         pane.isRemote && (transfersFiles ?? Core.shared.canTransfer(pane.host))
     }
 
+    static func regularFileSize(_ url: URL) -> UInt64? {
+        guard url.isFileURL,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attrs[.type] as? FileAttributeType) == .typeRegular
+        else { return nil }
+        return (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+    }
+
     func paste(from pb: NSPasteboard) {
         if isOffline { return }
-        // Files and images copied here go to a remote pane's host as files. Files only once
-        // asked: any app can put a file's address on the pasteboard.
         if hostTakesFiles {
             switch Self.uploadPlan(pb, pasting: true) {
             case .none: break
-            case .files(let urls):
-                if (confirmSend ?? Self.askToSend)(urls, pane.host) {
-                    startUpload(.files(urls), from: pb)
-                }
+            case let plan:
+                startUpload(plan, from: pb)
                 return
-            case let plan: return startUpload(plan, from: pb)
             }
         }
-        if PasteboardCache.shared.string(pb) == nil, PasteboardCache.shared.hasImage(pb) {
-            // An image: its file's path (on the pane's host).
-            if pane.isRemote {
+        if pane.isRemote {
+            if !hostTakesFiles, !Self.hasCopiedFiles(pb),
+               PasteboardCache.shared.string(pb) == nil,
+               PasteboardCache.shared.hasImage(pb) {
                 guard let png = Self.pngData(pb) else { return }
                 uploadRemoteTempImage(png)
-            } else if let path = Self.saveDroppedImage(pb), let escaped = Self.shellEscape(path) {
+                return
+            }
+        } else if PasteboardCache.shared.string(pb) == nil, PasteboardCache.shared.hasImage(pb) {
+            if let path = Self.saveDroppedImage(pb), let escaped = Self.shellEscape(path) {
                 type(escaped + " ")
             }
             return
@@ -188,7 +242,21 @@ extension TerminalView {
     // MARK: Drag and drop
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        dropText(sender.draggingPasteboard) == nil ? [] : .copy
+        if isOffline { return [] }
+        let pb = sender.draggingPasteboard
+        if pane.isRemote {
+            if hostTakesFiles {
+                switch Self.uploadPlan(pb, pasting: false) {
+                case .files, .invalidFile, .image: return .copy
+                case .none: break
+                }
+            } else if Self.hasCopiedFiles(pb) {
+                return []
+            } else if PasteboardCache.shared.hasImage(pb) {
+                return .copy
+            }
+        }
+        return dropText(pb) == nil ? [] : .copy
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
@@ -198,18 +266,9 @@ extension TerminalView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         if isOffline { return false }
         let pb = sender.draggingPasteboard
-        // Files dropped on a remote pane go to its host, and their paths there are typed. Files
-        // only once asked, by name: the app a drag comes from may put a file's address in it
-        // beside what it shows.
         if hostTakesFiles {
             switch Self.uploadPlan(pb, pasting: false) {
             case .none: break
-            case .files(let urls):
-                window?.makeKeyAndOrderFront(nil)
-                window?.makeFirstResponder(self)
-                guard (confirmSend ?? Self.askToSend)(urls, pane.host) else { return false }
-                startUpload(.files(urls), from: pb)
-                return true
             case let plan:
                 window?.makeKeyAndOrderFront(nil)
                 window?.makeFirstResponder(self)
@@ -217,11 +276,14 @@ extension TerminalView {
                 return true
             }
         }
-        if pane.isRemote, PasteboardCache.shared.hasImage(pb), let png = Self.pngData(pb) {
-            window?.makeKeyAndOrderFront(nil)
-            window?.makeFirstResponder(self)
-            uploadRemoteTempImage(png)
-            return true
+        if pane.isRemote {
+            if Self.hasCopiedFiles(pb) { return false }
+            if PasteboardCache.shared.hasImage(pb), let png = Self.pngData(pb) {
+                window?.makeKeyAndOrderFront(nil)
+                window?.makeFirstResponder(self)
+                uploadRemoteTempImage(png)
+                return true
+            }
         }
         guard let text = dropText(pb, materialize: true) else { return false }
         window?.makeKeyAndOrderFront(nil)
@@ -231,14 +293,15 @@ extension TerminalView {
         return true
     }
 
-    /// What a drop inserts: shell-escaped paths for files, the URL for links, image data saved to
+    /// What a drop inserts: shell-escaped paths for local files, the URL for links, image data saved to
     /// a temporary PNG (e.g. an image dragged out of a browser), or plain text. `materialize`
     /// writes that PNG; without it only the kind of content is checked.
     func dropText(_ pb: NSPasteboard, materialize: Bool = false) -> String? {
-        // Mac paths mean nothing on a remote host: files dropped on a remote pane go by name only
-        // when they are images (copied over), else as their paths as text.
         let urls = PasteboardCache.shared.fileURLs(pb)
-        if !urls.isEmpty, !pane.isRemote || !PasteboardCache.shared.hasImage(pb) {
+        if !urls.isEmpty {
+            if pane.isRemote {
+                return hostTakesFiles ? "" : nil
+            }
             let paths = urls.compactMap { Self.shellEscape($0.path) }
             return paths.isEmpty ? "" : paths.joined(separator: " ") + " "
         }
@@ -255,24 +318,19 @@ extension TerminalView {
         return nil
     }
 
-    /// What `pb` sends to a remote pane's host. A paste with text pastes the text, whatever
-    /// else is there: any app may put a file's address beside the text it copied, and nothing
-    /// on the pasteboard tells such a file from one the user meant to send. Files copied with
-    /// their names as text (Finder's) go with **Send Copied Files**, asked for by name.
+    /// What `pb` sends to a remote pane's host. Files copied with Finder's filename text or
+    /// dropped directly upload as regular files; explicit non-filename text pastes as text.
     static func uploadPlan(_ pb: NSPasteboard, pasting: Bool) -> UploadPlan {
         TerminalTextInputLogic.uploadPlan(
             fileURLs: PasteboardCache.shared.fileURLs(pb),
             hasImage: PasteboardCache.shared.hasImage(pb),
             stringValue: PasteboardCache.shared.string(pb),
-            pasting: pasting
-        ) { url in
-            var isDir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
-        }
+            pasting: pasting,
+            isRegularFile: { regularFileSize($0) != nil }
+        )
     }
 
-    /// **Send Copied Files**: the files on the pasteboard go to the host, asked for by name,
-    /// its text aside. What a user picks to send files they copied, where a paste pastes text.
+    /// **Send Copied Files**: the files on the pasteboard go to the host.
     @objc func sendCopiedFiles(_ sender: Any?) {
         sendCopiedFiles(from: NSPasteboard.general)
     }
@@ -281,11 +339,9 @@ extension TerminalView {
         guard !isOffline, hostTakesFiles else { return }
         switch Self.uploadPlan(pb, pasting: false) {
         case .files(let urls):
-            if (confirmSend ?? Self.askToSend)(urls, pane.host) {
-                startUpload(.files(urls), from: pb)
-            }
-        case .folder(let name):
-            startUpload(.folder(name), from: pb)
+            startUpload(.files(urls), from: pb)
+        case .invalidFile(let name):
+            startUpload(.invalidFile(name), from: pb)
         case .image, .none:
             showToast("No files were copied.")
         }
@@ -296,61 +352,113 @@ extension TerminalView {
         !PasteboardCache.shared.fileURLs(pb).isEmpty
     }
 
+    static func uploadErrorMessage(_ outcome: TransferOutcome, host: HostId) -> String? {
+        if let kind = outcome.errorKind {
+            switch kind {
+            case .fileChanged:
+                return "Could not upload to \(host): a file was modified during upload."
+            case .noSpace:
+                return "Could not upload to \(host): not enough free space on the host."
+            case .disconnected:
+                return "Could not upload to \(host): connection interrupted."
+            case .terminalClosed:
+                return "Could not upload: this terminal has closed."
+            }
+        }
+        guard let e = outcome.error else { return nil }
+        return "Could not upload to \(host): \(e)"
+    }
+
     /// Sends what `plan` names to the pane's host as one batch, with a toast that shows how far
     /// it got and can cancel it.
-    func startUpload(_ plan: UploadPlan, from pb: NSPasteboard) {
-        let host = pane.host
+    func startUpload(_ plan: UploadPlan, from pb: NSPasteboard, owned ownedURLs: [URL] = []) {
+        let cleanup = {
+            for url in ownedURLs { try? FileManager.default.removeItem(at: url) }
+        }
         var files: [(path: String, name: String?)] = []
-        var owned: URL?
+        var totalBytes: UInt64 = 0
+        var owned = ownedURLs
         switch plan {
         case .none:
+            cleanup()
             return
-        case .folder(let name):
-            showToast("\(name) is a folder: only files are sent to \(host).", duration: 5)
+        case .invalidFile(let name):
+            cleanup()
+            showToast("\"\(name)\" can't be uploaded. Select regular files.", duration: 5)
             return
         case .files(let urls):
+            for url in urls {
+                guard let size = Self.regularFileSize(url) else {
+                    cleanup()
+                    let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+                    showToast("\"\(name)\" can't be uploaded. Select regular files.", duration: 5)
+                    return
+                }
+                let (sum, overflow) = totalBytes.addingReportingOverflow(size)
+                totalBytes = overflow ? .max : sum
+            }
             files = urls.map { ($0.path, nil) }
         case .image:
             guard let path = Self.saveDroppedImage(pb) else {
+                cleanup()
                 showToast("Could not read the image.", duration: 5)
                 return
             }
-            files = [(path, (path as NSString).lastPathComponent)]
-            owned = URL(fileURLWithPath: path)
+            let url = URL(fileURLWithPath: path)
+            totalBytes = Self.regularFileSize(url) ?? 0
+            files = [(path, url.lastPathComponent)]
+            owned = [url] + ownedURLs
         }
-        let what = files.count == 1 ? (files[0].name ?? (files[0].path as NSString).lastPathComponent)
-            : "\(files.count) files"
-        // A batch dropped while another is sent waits for it: neither is given up. Waiting, it
-        // is behind the one being sent in the toast; its Cancel comes once it is sent.
-        let item = PaneTransfer(text: "Waiting to send \(what) to \(host)…")
-        uploadQueue.append((files, what, item, owned))
-        beginTransfer(item)
+        let item = PaneTransfer(
+            text: TerminalTextInputLogic.uploadToastTitle(fileCount: files.count, totalBytes: totalBytes),
+            revealed: false
+        )
+        uploadQueue.append((files, totalBytes, item, owned))
+        beginTransfer(item, revealDelay: transferRevealDelay)
         sendNextUpload()
     }
 
     /// Starts the first waiting batch, unless one is being sent.
     func sendNextUpload() {
         guard !uploading, !uploadQueue.isEmpty else { return }
-        let (files, what, item, owned) = uploadQueue.removeFirst()
+        if isDetached || isOffline || !hostTakesFiles || SessionManager.shared.panes[pane]?.alive == false {
+            let closed = isDetached || SessionManager.shared.panes[pane]?.alive == false
+            let host = pane.host
+            let remaining = uploadQueue
+            uploadQueue.removeAll()
+            for batch in remaining {
+                for url in batch.owned { try? FileManager.default.removeItem(at: url) }
+                endTransfer(batch.item)
+            }
+            if !isDetached {
+                showToast(closed ? "This terminal has closed." : "Not connected to \(host).", duration: 5)
+            }
+            return
+        }
+        let (files, totalBytes, item, owned) = uploadQueue.removeFirst()
         let host = pane.host
         uploading = true
         var finished = false
-        updateTransfer(item, "Sending \(what) to \(host)…")
+        updateTransfer(item, TerminalTextInputLogic.uploadToastTitle(fileCount: files.count, totalBytes: totalBytes))
         let cancel = uploader(pane, files, { [weak self] p in
             guard !finished else { return }
-            self?.updateTransfer(item, "Sending \(what) to \(host)… \(Int(p.fraction * 100))%")
+            let shownTotal = p.total > 0 ? p.total : totalBytes
+            self?.updateTransfer(
+                item,
+                TerminalTextInputLogic.uploadToastTitle(fileCount: files.count, totalBytes: shownTotal, fraction: p.fraction),
+                fraction: p.fraction
+            )
         }, { [weak self] outcome in
             finished = true
-            // The image made for it is on the host now, or not wanted.
-            if let owned { try? FileManager.default.removeItem(at: owned) }
+            for url in owned { try? FileManager.default.removeItem(at: url) }
             guard let self else { return }
             self.endTransfer(item)
             if outcome.cancelled {
-                self.showToast("Upload of \(what) cancelled")
+                // Silent cancel: dismiss progress notice with no error toast.
             } else if outcome.folder {
                 self.showToast("Only files are sent to \(host), not folders.", duration: 5)
-            } else if let e = outcome.error {
-                self.showToast("Could not send \(what) to \(host): \(e)", duration: 6)
+            } else if let msg = Self.uploadErrorMessage(outcome, host: host) {
+                self.showToast(msg, duration: 6)
             }
             self.uploading = false
             self.sendNextUpload()
@@ -365,12 +473,13 @@ extension TerminalView {
                   reveal: @escaping (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }) {
         let name = (path as NSString).lastPathComponent
         let host = pane.host
-        let item = PaneTransfer(text: "Downloading \(name) from \(host)…")
+        let item = PaneTransfer(text: "Downloading \(name) from \(host)…", revealed: true)
         beginTransfer(item)
         var finished = false
         let cancel = start(pane, path, dir, name.isEmpty ? "file" : name, { [weak self] p in
             guard !finished else { return }
-            self?.updateTransfer(item, "Downloading \(name) from \(host)… \(Int(p.fraction * 100))%")
+            self?.updateTransfer(item, "Downloading \(name) from \(host)… \(Int(p.fraction * 100))%",
+                                 fraction: p.fraction)
         }, { [weak self] outcome in
             finished = true
             self?.endTransfer(item)
@@ -392,8 +501,10 @@ extension TerminalView {
     /// The pane's view is going: transfers under way are cancelled (their ends clean up after
     /// them), and batches still waiting are dropped with the images made for them.
     func endTransfers() {
+        transferRevealWork?.cancel()
+        transferRevealWork = nil
         for waiting in uploadQueue {
-            if let owned = waiting.owned { try? FileManager.default.removeItem(at: owned) }
+            for url in waiting.owned { try? FileManager.default.removeItem(at: url) }
         }
         uploadQueue.removeAll()
         for transfer in transfers { transfer.cancel() }
@@ -401,32 +512,61 @@ extension TerminalView {
 
     // MARK: Transfer toast
 
-    func beginTransfer(_ item: PaneTransfer) {
+    func beginTransfer(_ item: PaneTransfer, revealDelay: TimeInterval = 0) {
         transfers.append(item)
-        refreshTransferToast()
+        if revealDelay <= 0 {
+            item.revealed = true
+            refreshTransferToast()
+            return
+        }
+        if transferRevealWork == nil {
+            let work = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.transferRevealWork = nil
+                    var any = false
+                    for transfer in self.transfers where !transfer.revealed {
+                        transfer.revealed = true
+                        any = true
+                    }
+                    if any { self.refreshTransferToast() }
+                }
+            }
+            transferRevealWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + revealDelay, execute: work)
+        }
     }
 
-    func updateTransfer(_ item: PaneTransfer, _ text: String) {
+    func updateTransfer(_ item: PaneTransfer, _ text: String, fraction: Double? = nil) {
         item.text = text
-        if transfers.first === item { refreshTransferToast() }
+        if let fraction { item.fraction = fraction }
+        if item.revealed, transfers.first(where: \.revealed) === item {
+            refreshTransferToast()
+        }
     }
 
     func endTransfer(_ item: PaneTransfer) {
         transfers.removeAll { $0 === item }
+        if transfers.isEmpty {
+            transferRevealWork?.cancel()
+            transferRevealWork = nil
+        }
         refreshTransferToast()
     }
 
-    /// The first transfer, and how many more, or no toast once none is left. A message shown
+    /// The first revealed transfer, and how many more, or no toast once none is left. A message shown
     /// meanwhile (an error, a result) stays its time: the transfer comes back once it is gone
     /// (`removeToast`).
     func refreshTransferToast() {
-        guard let first = transfers.first else { return hideTransferToast() }
+        let revealed = transfers.filter(\.revealed)
+        guard let first = revealed.first else { return hideTransferToast() }
         if let shown = toastView, shown !== transferToast?.box {
             transferToast?.label.stringValue = first.text
             return
         }
-        let more = transfers.count - 1
-        showTransferToast(more > 0 ? "\(first.text) (\(more) more)" : first.text)
+        let more = revealed.count - 1
+        let text = more > 0 ? "\(first.text) (\(more) more)" : first.text
+        showTransferToast(text, fraction: first.fraction)
     }
 
     /// The message a toast shows now, other than the transfer toast's.
@@ -444,14 +584,19 @@ extension TerminalView {
 
     /// The transfer toast, made or updated: stays until the transfers end. A transient toast
     /// shown meanwhile must not take it down with its fade.
-    func showTransferToast(_ text: String) {
+    func showTransferToast(_ text: String, fraction: Double = 0) {
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(fadeToast), object: nil)
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(removeToast), object: nil)
+        let clamped = min(1, max(0, fraction))
         if let t = transferToast, t.box === toastView {
             t.box.alphaValue = 1
             t.label.stringValue = text
             t.label.sizeToFit()
             t.box.frame.size.width = t.label.frame.width + 90
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            t.progressBar.frame = CGRect(x: 0, y: 0, width: t.box.frame.width * CGFloat(clamped), height: 2)
+            CATransaction.commit()
             layoutOverlays()
             return
         }
@@ -471,6 +616,11 @@ extension TerminalView {
         box.wantsLayer = true
         box.layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.92).cgColor
         box.layer?.cornerRadius = ChromeRadius.control
+        box.layer?.masksToBounds = true
+        let bar = CALayer()
+        bar.backgroundColor = chrome.accent.cgColor
+        bar.frame = CGRect(x: 0, y: 0, width: box.frame.width * CGFloat(clamped), height: 2)
+        box.layer?.addSublayer(bar)
         label.frame.origin = NSPoint(x: 10, y: (height - label.frame.height) / 2)
         label.autoresizingMask = [.maxXMargin]
         cancel.frame.origin = NSPoint(x: box.frame.width - cancel.frame.width - 8,
@@ -480,7 +630,7 @@ extension TerminalView {
         box.addSubview(cancel)
         addSubview(box)
         toastView = box
-        transferToast = (box, label)
+        transferToast = (box, label, bar)
         layoutOverlays()
     }
 
@@ -494,7 +644,7 @@ extension TerminalView {
 
     /// The toast's Cancel: stops the transfer it shows.
     @objc func cancelShownTransfer(_ sender: Any?) {
-        transfers.first?.cancel()
+        transfers.first(where: \.revealed)?.cancel() ?? transfers.first?.cancel()
     }
 
     /// The pasteboard's image as PNG.
@@ -523,31 +673,279 @@ extension TerminalView {
         }
     }
 
-    static func saveDroppedImage(_ pb: NSPasteboard) -> String? {
-        guard let png = pngData(pb) else { return nil }
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("thurm-drops", isDirectory: true)
-        let file = dir.appendingPathComponent("image-\(UUID().uuidString.prefix(8)).png")
-        do {
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            pruneOldFiles(in: dir)
-            try png.write(to: file)
-        } catch {
+    nonisolated private static func ensurePrivateDropsDir() -> URL? {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("thurm-drops", isDirectory: true)
+        if let attrs = try? fm.attributesOfItem(atPath: dir.path) {
+            guard (attrs[.type] as? FileAttributeType) == .typeDirectory else { return nil }
+        } else {
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])
+            } catch {
+                return nil
+            }
+        }
+        var st = stat()
+        guard lstat(dir.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == getuid() else { return nil }
+        _ = chmod(dir.path, 0o700)
+        return dir
+    }
+
+    nonisolated private static func writePrivateDropFile(in dir: URL, filename: String, data: Data) -> URL? {
+        let file = dir.appendingPathComponent(filename)
+        let fd = Darwin.open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        let ok = data.withUnsafeBytes { buf -> Bool in
+            guard let base = buf.baseAddress else { return true }
+            var written = 0
+            while written < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        Darwin.close(fd)
+        guard ok else {
+            Darwin.unlink(file.path)
             return nil
         }
-        return file.path
+        return file
+    }
+
+    nonisolated static func exportPhotoFile(from srcURL: URL) -> URL? {
+        guard srcURL.isFileURL else { return nil }
+        var st = stat()
+        guard lstat(srcURL.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG
+        else { return nil }
+
+        let srcFD = Darwin.open(srcURL.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+        guard srcFD >= 0 else { return nil }
+        defer { _ = Darwin.close(srcFD) }
+
+        var fdStat = stat()
+        guard fstat(srcFD, &fdStat) == 0,
+              (fdStat.st_mode & S_IFMT) == S_IFREG
+        else { return nil }
+
+        guard let dir = ensurePrivateDropsDir() else { return nil }
+        let rawExt = srcURL.pathExtension.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        let ext = rawExt.isEmpty ? "png" : String(rawExt.prefix(10))
+        let file = dir.appendingPathComponent("photo-\(UUID().uuidString.prefix(8)).\(ext)")
+        let dstFD = Darwin.open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard dstFD >= 0 else { return nil }
+
+        var ok = true
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let n = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(srcFD, raw.baseAddress, raw.count)
+            }
+            if n > 0 {
+                var written = 0
+                let writeOK = buffer.withUnsafeBytes { raw -> Bool in
+                    guard let base = raw.baseAddress else { return false }
+                    while written < n {
+                        let w = Darwin.write(dstFD, base.advanced(by: written), n - written)
+                        if w > 0 {
+                            written += w
+                        } else if w < 0 && errno == EINTR {
+                            continue
+                        } else {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                if !writeOK {
+                    ok = false
+                    break
+                }
+            } else if n == 0 {
+                break
+            } else if errno == EINTR {
+                continue
+            } else {
+                ok = false
+                break
+            }
+        }
+        _ = Darwin.close(dstFD)
+        guard ok else {
+            _ = Darwin.unlink(file.path)
+            return nil
+        }
+        return file
+    }
+
+    static func saveDroppedImage(_ pb: NSPasteboard) -> String? {
+        guard let png = pngData(pb), let dir = ensurePrivateDropsDir() else { return nil }
+        pruneOldFiles(in: dir)
+        return writePrivateDropFile(in: dir, filename: "image-\(UUID().uuidString.prefix(8)).png", data: png)?.path
     }
 
     /// Dropped images are used by path for a moment, then never again: forget old ones.
     static func pruneOldFiles(in dir: URL, olderThan age: TimeInterval = 24 * 60 * 60) {
         let fm = FileManager.default
-        guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])
-        else { return }
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isSymbolicLinkKey]
+        ) else { return }
         for file in files {
-            if let date = try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
-               Date().timeIntervalSince(date) > age {
-                try? fm.removeItem(at: file)
-            }
+            guard let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .isSymbolicLinkKey]),
+                  values.isSymbolicLink != true,
+                  let date = values.contentModificationDate,
+                  Date().timeIntervalSince(date) > age else { continue }
+            try? fm.removeItem(at: file)
         }
+    }
+
+    @objc func insertFiles(_ sender: Any?) {
+        closeCompletion()
+        guard !isDetached, !isOffline, (!pane.isRemote || hostTakesFiles),
+              SessionManager.shared.panes[pane]?.alive != false
+        else { return }
+        let handle: @MainActor ([URL]) -> Void = { [weak self] urls in
+            self?.handlePickedFiles(urls)
+        }
+        if let pickFiles {
+            pickFiles(handle)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+        panel.resolvesAliases = false
+        panel.prompt = "Insert"
+        if let window {
+            panel.beginSheetModal(for: window) { response in
+                guard response == .OK else { return }
+                let urls = panel.urls
+                MainActor.assumeIsolated { handle(urls) }
+            }
+        } else if panel.runModal() == .OK {
+            handle(panel.urls)
+        }
+    }
+
+    func handlePickedFiles(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        guard !isDetached, !isOffline, SessionManager.shared.panes[pane]?.alive != false else {
+            showToast("This terminal has closed.", duration: 5)
+            return
+        }
+        if pane.isRemote {
+            guard hostTakesFiles else {
+                showToast("Not connected to \(pane.host).", duration: 5)
+                return
+            }
+            for url in urls where Self.regularFileSize(url) == nil {
+                let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+                showToast("\"\(name)\" can't be uploaded. Select regular files.", duration: 5)
+                return
+            }
+            startUpload(.files(urls), from: NSPasteboard.general)
+            return
+        }
+        let escaped = urls.compactMap { Self.shellEscape($0.path) }
+        guard escaped.count == urls.count else {
+            showToast("Selected file path cannot be safely inserted.", duration: 5)
+            return
+        }
+        let text = escaped.joined(separator: " ") + " "
+        guard pasteConfirmed(text) else { return }
+        type(text)
+    }
+
+    @objc func insertPhotos(_ sender: Any?) {
+        closeCompletion()
+        guard !isDetached, !isOffline, (!pane.isRemote || hostTakesFiles),
+              SessionManager.shared.panes[pane]?.alive != false
+        else { return }
+        if let pickPhotos {
+            pickPhotos { [weak self] urls in
+                self?.handlePickedPhotos(urls, failures: 0)
+            }
+            return
+        }
+        guard let window else {
+            showToast("Open a window to choose photos.", duration: 5)
+            return
+        }
+        var config = PHPickerConfiguration()
+        config.filter = .images
+        config.selectionLimit = 0
+        let picker = PHPickerViewController(configuration: config)
+        let sheet = NSWindow(contentViewController: picker)
+        sheet.setContentSize(NSSize(width: 640, height: 480))
+        let coordinator = PhotoPickerCoordinator(hostWindow: window, sheetWindow: sheet) { [weak self] urls, failures in
+            guard let self else {
+                for url in urls { try? FileManager.default.removeItem(at: url) }
+                return
+            }
+            self.photoPickerCoordinator = nil
+            self.handlePickedPhotos(urls, failures: failures)
+        }
+        photoPickerCoordinator = coordinator
+        picker.delegate = coordinator
+        window.beginSheet(sheet)
+    }
+
+    func handlePickedPhotos(_ urls: [URL], failures: Int) {
+        let cleanup = {
+            for url in urls { try? FileManager.default.removeItem(at: url) }
+        }
+        if urls.isEmpty {
+            if failures > 0 {
+                showToast("Could not read the selected photos.", duration: 5)
+            }
+            return
+        }
+        guard !isDetached, !isOffline, SessionManager.shared.panes[pane]?.alive != false else {
+            cleanup()
+            if !isDetached {
+                let closed = SessionManager.shared.panes[pane]?.alive == false
+                showToast(closed ? "This terminal has closed." : "Not connected to \(pane.host).", duration: 5)
+            }
+            return
+        }
+        if pane.isRemote {
+            guard hostTakesFiles else {
+                cleanup()
+                showToast("Not connected to \(pane.host).", duration: 5)
+                return
+            }
+            for url in urls where Self.regularFileSize(url) == nil {
+                cleanup()
+                let name = url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+                showToast("\"\(name)\" can't be uploaded. Select regular files.", duration: 5)
+                return
+            }
+            startUpload(.files(urls), from: NSPasteboard.general, owned: urls)
+            return
+        }
+        let escaped = urls.compactMap { Self.shellEscape($0.path) }
+        guard escaped.count == urls.count else {
+            cleanup()
+            showToast("Selected photo path cannot be safely inserted.", duration: 5)
+            return
+        }
+        let text = escaped.joined(separator: " ") + " "
+        guard pasteConfirmed(text) else {
+            cleanup()
+            return
+        }
+        type(text)
     }
 
     @objc override func selectAll(_ sender: Any?) {
@@ -664,12 +1062,13 @@ extension TerminalView {
         case .path(let path): name = (path as NSString).lastPathComponent
         case .fileURL(let url): name = url.lastPathComponent
         }
-        let item = PaneTransfer(text: "Fetching \(name) from \(host)…")
+        let item = PaneTransfer(text: "Fetching \(name) from \(host)…", revealed: true)
         beginTransfer(item)
         var finished = false
         let cancel = previewCache.fetch(reference, pane: pane, cwd: cwd, progress: { [weak self] p in
             guard !finished else { return }
-            self?.updateTransfer(item, "Fetching \(name) from \(host)… \(Int(p.fraction * 100))%")
+            self?.updateTransfer(item, "Fetching \(name) from \(host)… \(Int(p.fraction * 100))%",
+                                 fraction: p.fraction)
         }) { [weak self] result in
             finished = true
             guard let self else { return }
@@ -753,6 +1152,10 @@ extension TerminalView: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(explainLastCommand(_:)) {
             return SessionManager.shared.config.aiExplain
+        }
+        if menuItem.action == #selector(insertFiles(_:)) || menuItem.action == #selector(insertPhotos(_:)) {
+            return !isDetached && !isOffline && (!pane.isRemote || hostTakesFiles)
+                && SessionManager.shared.panes[pane]?.alive != false
         }
         return true
     }

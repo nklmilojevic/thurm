@@ -178,7 +178,15 @@ struct TransferProgress: Equatable, Sendable {
 
 /// How a transfer ended (`thurm_upload`, `thurm_download`).
 struct TransferOutcome: Sendable {
+    enum ErrorKind: String, Sendable {
+        case fileChanged = "file_changed"
+        case noSpace = "no_space"
+        case disconnected = "disconnected"
+        case terminalClosed = "terminal_closed"
+    }
+
     var error: String?
+    var errorKind: ErrorKind?
     var cancelled = false
     /// The host's daemon cannot take or send files.
     var unsupported = false
@@ -195,12 +203,14 @@ struct TransferOutcome: Sendable {
     /// Where a download into a folder was saved.
     var savedTo: String?
 
-    init(error: String? = nil) {
+    init(error: String? = nil, errorKind: ErrorKind? = nil) {
         self.error = error
+        self.errorKind = errorKind
     }
 
     init(json: [String: Any]) {
         error = json["error"] as? String
+        errorKind = (json["error_kind"] as? String).flatMap(ErrorKind.init(rawValue:))
         cancelled = json["cancelled"] as? Bool ?? false
         unsupported = json["unsupported"] as? Bool ?? false
         folder = json["folder"] as? Bool ?? false

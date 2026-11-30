@@ -151,6 +151,8 @@ the defaults alone.
 | `copy` | Edit > Copy |
 | `paste` | Edit > Paste |
 | `insert_path` | Edit > Insert Path… |
+| `insert_files` | Edit > Insert Files… |
+| `insert_photos` | Edit > Insert Photos… |
 | `select_all` | Edit > Select All |
 | `clear_screen` | Edit > Clear Screen |
 | `clear_scrollback` | Edit > Clear Scrollback |
