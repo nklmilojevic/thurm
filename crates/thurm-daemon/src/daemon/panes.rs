@@ -290,6 +290,7 @@ impl Daemon {
             pending_meta: Mutex::new(None),
             meta_flush_queued: AtomicBool::new(false),
             pipe: Arc::new(ReadAhead::default()),
+            clip_spool: Mutex::new(clip::ClipboardSpool::new(Arc::clone(&self.spool_bytes))),
             state: Mutex::new(PaneState {
                 term: p.term,
                 pty: p.pty,
@@ -759,9 +760,13 @@ impl Daemon {
                 .flatten();
             (c.notifications.clone(), shell)
         };
+        enum TermBroadcast {
+            Event(Box<Outgoing>),
+            ClipboardCopy(String),
+        }
         let mut info_changed = false;
         let mut resume_changed = false;
-        let mut outgoing: Vec<Outgoing> = Vec::new();
+        let mut outgoing: Vec<TermBroadcast> = Vec::new();
         let mut direct_events: Vec<(Arc<Client>, Event)> = Vec::new();
         {
             let mut st = pane.state.lock();
@@ -777,12 +782,11 @@ impl Daemon {
                             info_changed = true;
                         }
                     }
-                    TermEvent::Bell => outgoing.push(Outgoing::from(Event::Bell { pane: pane.id })),
+                    TermEvent::Bell => outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
+                        Event::Bell { pane: pane.id },
+                    )))),
                     TermEvent::ClipboardStore(text) => {
-                        outgoing.push(Outgoing::from(Event::ClipboardStore {
-                            pane: pane.id,
-                            text,
-                        }))
+                        outgoing.push(TermBroadcast::ClipboardCopy(text));
                     }
                     TermEvent::ClipboardLoad => match self.clipboard_ui(pane.id) {
                         Ok(ui) => {
@@ -805,13 +809,13 @@ impl Daemon {
                             } else {
                                 title
                             };
-                            outgoing.push(Outgoing::from(Event::Notify {
+                            outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(Event::Notify {
                                 pane: pane.id,
                                 title,
                                 body,
                                 permission: None,
                                 sound: None,
-                            }));
+                            }))));
                         }
                     }
                     TermEvent::Cwd(d) => {
@@ -875,13 +879,13 @@ impl Daemon {
                                     Some(0) | None => "finished".to_owned(),
                                     Some(c) => format!("failed (exit {c})"),
                                 };
-                                outgoing.push(Outgoing::from(Event::Notify {
+                                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(Event::Notify {
                                     pane: pane.id,
                                     title: format!("{what} {status}"),
                                     body: format!("after {}s", start.elapsed().as_secs()),
                                     permission: None,
                                     sound: None,
-                                }));
+                                }))));
                             }
                         }
                         let secs = started.map_or(0, |s| s.elapsed().as_secs());
@@ -909,7 +913,11 @@ impl Daemon {
                     TermEvent::ProgramStatus(records) => {
                         // Whose report: the group in the foreground when its bytes were read.
                         st.programs_pgrp = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
-                        outgoing.extend(self.sync_programs(pane.id, &mut st, records));
+                        outgoing.extend(
+                            self.sync_programs(pane.id, &mut st, records)
+                                .into_iter()
+                                .map(|ev| TermBroadcast::Event(Box::new(ev))),
+                        );
                         info_changed = true;
                     }
                     TermEvent::ProgramResume { body, total_len } => {
@@ -933,10 +941,15 @@ impl Daemon {
                 }
             }
             if info_changed {
-                outgoing.push(Outgoing::from(Event::PaneInfo(st.info.clone())));
+                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(Event::PaneInfo(
+                    st.info.clone(),
+                )))));
             }
-            for ev in outgoing {
-                self.broadcast_outgoing(ev, true);
+            for item in outgoing {
+                match item {
+                    TermBroadcast::Event(ev) => self.broadcast_outgoing(*ev, true),
+                    TermBroadcast::ClipboardCopy(text) => self.broadcast_clipboard_copy(pane, text),
+                }
             }
         }
         for (ui, ev) in direct_events {
@@ -1028,6 +1041,7 @@ impl Daemon {
         if hold {
         } else {
             self.panes.lock().remove(&pane.id);
+            pane.clip_spool.lock().clear();
             self.session_dirty.store(true, Ordering::Relaxed);
             self.broadcast(Event::PaneClosed { pane: pane.id }, false);
         }
@@ -1062,6 +1076,7 @@ impl Daemon {
         st.closed = true;
         st.pty.hangup();
         drop(st);
+        pane.clip_spool.lock().clear();
         self.broadcast(Event::PaneClosed { pane: id }, false);
         self.state_notify.notify();
         // Spec SHOULD: discard a record when the user closes the terminal on purpose. One save

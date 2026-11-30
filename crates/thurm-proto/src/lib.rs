@@ -93,6 +93,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_GIT_DIFF,
     CAP_AGENT_STREAM,
     CAP_DELTA_ATTACH,
+    CAP_CLIP_SPOOL,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -242,6 +243,17 @@ pub const CLIP_PNG: &str = "image/png";
 pub const CLIP_TARGETS: &str = "TARGETS";
 /// The most [`Request::ClipboardSet`] and [`Request::ClipboardAnswer`] carry.
 pub const CLIP_MAX: usize = 32 * 1024 * 1024;
+/// The daemon spools terminal clipboard copies ([`Event::ClipboardSpoolReady`]) and serves
+/// chunked reads via [`Request::ClipboardReadChunk`] / [`Response::ClipboardChunk`].
+pub const CAP_CLIP_SPOOL: &str = "clip-spool";
+/// Payloads up to this byte length are delivered inline in [`Event::ClipboardSpoolReady`].
+pub const CLIP_SPOOL_INLINE_MAX: usize = 48 * 1024;
+/// Default chunk size when [`Request::ClipboardReadChunk::max_bytes`] is `0`.
+pub const CLIP_SPOOL_CHUNK_DEFAULT: u32 = 48 * 1024;
+/// Maximum chunk size returned by [`Request::ClipboardReadChunk`].
+pub const CLIP_SPOOL_CHUNK_MAX: u32 = 960 * 1024;
+/// Maximum payload size retained per spooled clipboard blob (`16 MiB`).
+pub const CLIP_SPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// The clipboard tools `thurm` stands in for when run under their name.
 pub const CLIP_TOOLS: &[&str] = &["pbcopy", "pbpaste", "xclip", "xsel", "wl-copy", "wl-paste"];
 /// Where `thurm remote doctor` links [`CLIP_TOOLS`] to `thurm`, under the home directory.
@@ -751,6 +763,15 @@ pub enum Request {
         pane: PaneId,
         since_seq: u64,
     },
+    /// Read a byte chunk of a spooled clipboard payload ([`Event::ClipboardSpoolReady`]).
+    /// `max_bytes == 0` defaults to [`CLIP_SPOOL_CHUNK_DEFAULT`] (48 KiB) and clamps to
+    /// [`CLIP_SPOOL_CHUNK_MAX`] (960 KiB). Requires [`CAP_CLIP_SPOOL`].
+    ClipboardReadChunk {
+        pane: PaneId,
+        id: u64,
+        offset: u64,
+        max_bytes: u32,
+    },
 }
 
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
@@ -940,6 +961,12 @@ pub enum Response {
     Compressed {
         #[serde(with = "bytes")]
         data: Vec<u8>,
+    },
+    /// Chunk of a spooled clipboard payload for [`Request::ClipboardReadChunk`].
+    ClipboardChunk {
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+        eof: bool,
     },
 }
 
@@ -1196,6 +1223,16 @@ pub enum Event {
         seq: u64,
         #[serde(with = "bytes")]
         data: Vec<u8>,
+    },
+    /// Terminal clipboard copy (OSC 52 / OSC 5522 / `copy_on_select`) for [`CAP_CLIP_SPOOL`]
+    /// desktop UIs. Payloads `<= CLIP_SPOOL_INLINE_MAX` carry `inline: Some(text)` with
+    /// `id == 0`; larger payloads carry `inline: None` and a spooled blob `id > 0` fetchable
+    /// via [`Request::ClipboardReadChunk`].
+    ClipboardSpoolReady {
+        pane: PaneId,
+        id: u64,
+        bytes: u64,
+        inline: Option<String>,
     },
 }
 

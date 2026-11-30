@@ -249,6 +249,7 @@ fn write_of(rx: &Receiver<Event>) -> Option<(PaneId, u64, Option<String>)> {
         match ev {
             Event::ClipboardWrite { pane, id, text } => return Some((pane, id, text)),
             Event::ClipboardStore { text, .. } => panic!("stored {text:?} with no answer"),
+            Event::ClipboardSpoolReady { .. } => panic!("spooled clipboard with no answer"),
             _ => {}
         }
     }
@@ -263,6 +264,7 @@ fn nothing_asked(rx: &Receiver<Event>) {
                 Event::ClipboardQuery { .. }
                     | Event::ClipboardWrite { .. }
                     | Event::ClipboardStore { .. }
+                    | Event::ClipboardSpoolReady { .. }
             ),
             "{ev:?}"
         );
@@ -667,6 +669,7 @@ fn older_apps_and_phones_are_never_asked() {
                     Event::ClipboardQuery { .. }
                         | Event::ClipboardWrite { .. }
                         | Event::ClipboardStore { .. }
+                        | Event::ClipboardSpoolReady { .. }
                 )
             ),
             "{msg:?}"
@@ -957,18 +960,29 @@ fn clipboard_store_is_suppressed_for_mobile_clients() {
     let mut got_desktop = false;
     while Instant::now() < deadline {
         if let Ok(ev) = desktop_rx.recv_timeout(Duration::from_millis(100))
-            && matches!(ev, Event::ClipboardStore { pane: p, ref text } if p == pane && text == "hello")
+            && matches!(
+                ev,
+                Event::ClipboardSpoolReady {
+                    pane: p,
+                    id: 0,
+                    bytes: 5,
+                    inline: Some(ref text),
+                } if p == pane && text == "hello"
+            )
         {
             got_desktop = true;
             break;
         }
     }
-    assert!(got_desktop, "desktop UI should receive ClipboardStore");
+    assert!(got_desktop, "desktop UI should receive ClipboardSpoolReady");
 
     while let Ok(ev) = mobile_rx.recv_timeout(Duration::from_millis(250)) {
         assert!(
-            !matches!(ev, Event::ClipboardStore { .. }),
-            "mobile client must not receive ClipboardStore: {ev:?}"
+            !matches!(
+                ev,
+                Event::ClipboardStore { .. } | Event::ClipboardSpoolReady { .. }
+            ),
+            "mobile client must not receive clipboard store/spool: {ev:?}"
         );
     }
     drop(mobile);
@@ -1069,4 +1083,579 @@ fn clipboard_request_routes_to_clipboard_ui_and_reply_enforces_guards() {
         })
         .is_err()
     );
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+        out.push(TABLE[b0 >> 2] as char);
+        out.push(TABLE[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((b1 & 0x0f) << 2) | (b2 >> 6)] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[b2 & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn emit_osc52_via_file(client: &Client, env: &Env, pane: PaneId, name: &str, text: &str, marker: &str) {
+    let path = env.dir.join(name);
+    let b64 = encode_base64(text.as_bytes());
+    std::fs::write(&path, format!("\x1b]52;c;{b64}\x07")).unwrap();
+    let cmd = format!("set +m; cat '{}'; printf '{marker}\\n'\r", path.display());
+    send_until(client, pane, cmd.as_bytes(), marker);
+}
+
+fn legacy_ui_raw(env: &Env, name: &str) -> UnixStream {
+    let mut stream = UnixStream::connect(&env.socket).unwrap();
+    let hello = Request::Hello {
+        client: name.into(),
+        version: PROTOCOL_VERSION,
+        ui: true,
+        capabilities: vec![CAP_ACTIVE_SIZE.into(), CAP_CLIP_QUERY.into()],
+    };
+    stream
+        .write_all(
+            &codec::encode(&Envelope {
+                id: 1,
+                request: hello,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let frame = codec::read_frame(&mut stream).unwrap().unwrap();
+    let msg: ServerMessage = codec::decode(&frame).unwrap();
+    assert!(matches!(
+        msg,
+        ServerMessage::Response {
+            id: 1,
+            result: Ok(Response::Hello { .. })
+        }
+    ));
+    stream
+}
+
+fn next_raw_clipboard_store(stream: &mut UnixStream) -> Option<(PaneId, String)> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let Ok(Some(frame)) = codec::read_frame(stream) else {
+            break;
+        };
+        if let ServerMessage::Event(ev) = codec::decode(&frame).unwrap() {
+            match ev {
+                Event::ClipboardStore { pane, text } => return Some((pane, text)),
+                Event::ClipboardSpoolReady { .. } => {
+                    panic!("legacy UI without CAP_CLIP_SPOOL must not receive ClipboardSpoolReady")
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn clipboard_spool_streams_large_payloads_and_splits_legacy_mobile_and_non_ui() {
+    let env = clip_env("clip-spool-mixed", "copy-paste");
+    let _daemon = env.start();
+
+    let (spool_ui, spool_rx) = env.connect();
+    let mut legacy_ui = legacy_ui_raw(&env, "e2e-legacy");
+
+    let (mobile_tx, mobile_rx) = unbounded();
+    let mobile = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-ios",
+        true,
+        &[CAP_MOBILE],
+        move |ev| {
+            let _ = mobile_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+
+    let (non_ui_tx, non_ui_rx) = unbounded();
+    let non_ui = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-cli",
+        false,
+        &[thurm_proto::CAP_CLIP_SPOOL],
+        move |ev| {
+            let _ = non_ui_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+
+    let pane = create(&spool_ui, &env.dir);
+
+    // 1. Inline copy (<= CLIP_SPOOL_INLINE_MAX).
+    let inline_text = "x".repeat(thurm_proto::CLIP_SPOOL_INLINE_MAX);
+    emit_osc52_via_file(&spool_ui, &env, pane, "inline.osc52", &inline_text, "INLINE_DONE");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_spool_inline = false;
+    while Instant::now() < deadline {
+        if let Ok(Event::ClipboardSpoolReady {
+            pane: p,
+            id,
+            bytes,
+            inline,
+        }) = spool_rx.recv_timeout(Duration::from_millis(100))
+            && p == pane
+        {
+            assert_eq!(id, 0);
+            assert_eq!(bytes, inline_text.len() as u64);
+            assert_eq!(inline.as_deref(), Some(inline_text.as_str()));
+            got_spool_inline = true;
+            break;
+        }
+    }
+    assert!(got_spool_inline);
+
+    let (lp, lt) = next_raw_clipboard_store(&mut legacy_ui).expect("legacy inline ClipboardStore");
+    assert_eq!(lp, pane);
+    assert_eq!(lt, inline_text);
+
+    // 2. Spooled copy (> CLIP_SPOOL_INLINE_MAX) with multi-byte UTF-8 across chunk boundaries.
+    let large_text = "ab🚀cd".repeat(16 * 1024); // 131_072 bytes > 49_152
+    emit_osc52_via_file(&spool_ui, &env, pane, "large.osc52", &large_text, "LARGE_DONE");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut blob_id = None;
+    while Instant::now() < deadline {
+        if let Ok(Event::ClipboardSpoolReady {
+            pane: p,
+            id,
+            bytes,
+            inline,
+        }) = spool_rx.recv_timeout(Duration::from_millis(100))
+            && p == pane
+        {
+            assert!(id > 0);
+            assert_eq!(bytes, large_text.len() as u64);
+            assert!(inline.is_none());
+            blob_id = Some(id);
+            break;
+        }
+    }
+    let blob_id = blob_id.expect("expected spooled ClipboardSpoolReady");
+
+    // Legacy still gets ClipboardStore; mobile and non-UI get neither.
+    let (lp, lt) = next_raw_clipboard_store(&mut legacy_ui).expect("legacy large ClipboardStore");
+    assert_eq!(lp, pane);
+    assert_eq!(lt, large_text);
+
+    for rx in [&mobile_rx, &non_ui_rx] {
+        while let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            assert!(
+                !matches!(
+                    ev,
+                    Event::ClipboardStore { .. } | Event::ClipboardSpoolReady { .. }
+                ),
+                "unexpected clipboard event: {ev:?}"
+            );
+        }
+    }
+
+    // Reassemble multi-chunk blob from desktop UI (splitting mid-UTF-8).
+    let mut assembled = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        match spool_ui
+            .request(Request::ClipboardReadChunk {
+                pane,
+                id: blob_id,
+                offset,
+                max_bytes: 17_001,
+            })
+            .unwrap()
+        {
+            Response::ClipboardChunk { data, eof } => {
+                offset += data.len() as u64;
+                assembled.extend_from_slice(&data);
+                if eof {
+                    break;
+                }
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+    assert_eq!(String::from_utf8(assembled).unwrap(), large_text);
+
+    // Reject ClipboardReadChunk from non-UI, mobile, and ext::method::REQUEST.
+    assert!(
+        non_ui
+            .request(Request::ClipboardReadChunk {
+                pane,
+                id: blob_id,
+                offset: 0,
+                max_bytes: 0,
+            })
+            .is_err()
+    );
+    assert!(
+        mobile
+            .request(Request::ClipboardReadChunk {
+                pane,
+                id: blob_id,
+                offset: 0,
+                max_bytes: 0,
+            })
+            .is_err()
+    );
+    let ext_err = spool_ui
+        .request(Request::Ext {
+            method: ext::method::REQUEST.into(),
+            params: serde_json::json!({
+                "request": Request::ClipboardReadChunk {
+                    pane,
+                    id: blob_id,
+                    offset: 0,
+                    max_bytes: 0,
+                }
+            })
+            .to_string(),
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(ext_err.contains("not through `request`"), "{ext_err}");
+
+    // ClosePane clears spool immediately.
+    spool_ui.request(Request::ClosePane { pane }).unwrap();
+    assert!(
+        spool_ui
+            .request(Request::ClipboardReadChunk {
+                pane,
+                id: blob_id,
+                offset: 0,
+                max_bytes: 0,
+            })
+            .is_err()
+    );
+
+    // Tool RPCs still use Event::ClipboardWrite unchanged.
+    let pane2 = create(&spool_ui, &env.dir);
+    focus(&spool_ui, pane2);
+    let copied = ask(
+        &tool(&env),
+        Request::ClipboardSet {
+            pane: pane2,
+            text: "tool-copy".into(),
+        },
+    );
+    let (wpane, wid, wtext) = write_of(&spool_rx).expect("expected ClipboardWrite");
+    assert_eq!(wpane, pane2);
+    assert_eq!(wtext.as_deref(), Some("tool-copy"));
+    answer(&spool_ui, wid, Some(Vec::new())).unwrap();
+    assert!(copied.join().unwrap().is_ok());
+
+    drop(legacy_ui);
+    drop(mobile);
+    drop(non_ui);
+}
+
+#[test]
+fn copy_on_select_mouse_uses_spool_for_cap_clients_and_store_for_legacy() {
+    let env = Env::new("clip-spool-mouse");
+    std::fs::write(
+        env.dir.join("config/config.toml"),
+        "[terminal]\nshell = [\"/bin/sh\"]\ncopy_on_select = true\n",
+    )
+    .unwrap();
+    let _daemon = env.start();
+
+    let (spool_ui, spool_rx) = env.connect();
+    let mut legacy_ui = legacy_ui_raw(&env, "e2e-legacy-mouse");
+
+    let pane = create(&spool_ui, &env.dir);
+    send_until(&spool_ui, pane, b"printf 'selectme\\n'\r", "selectme");
+    let text = capture(&spool_ui, pane);
+    let row = text
+        .lines()
+        .position(|l| l.contains("selectme"))
+        .expect("row with selectme") as u16;
+    let col = text
+        .lines()
+        .nth(row as usize)
+        .unwrap()
+        .find("selectme")
+        .unwrap() as u16;
+
+    let mouse_events = [
+        MouseEvent {
+            kind: MouseKind::Press,
+            button: MouseButton::Left,
+            mods: 0,
+            clicks: 1,
+            col,
+            row,
+            right_half: false,
+            x: 0,
+            y: 0,
+        },
+        MouseEvent {
+            kind: MouseKind::Move,
+            button: MouseButton::Left,
+            mods: 0,
+            clicks: 1,
+            col: col + 7,
+            row,
+            right_half: true,
+            x: 0,
+            y: 0,
+        },
+        MouseEvent {
+            kind: MouseKind::Release,
+            button: MouseButton::Left,
+            mods: 0,
+            clicks: 1,
+            col: col + 7,
+            row,
+            right_half: true,
+            x: 0,
+            y: 0,
+        },
+    ];
+
+    for ev in mouse_events {
+        spool_ui.request(Request::Mouse { pane, event: ev }).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_spool = false;
+    while Instant::now() < deadline {
+        if let Ok(Event::ClipboardSpoolReady {
+            pane: p,
+            id: 0,
+            inline: Some(ref s),
+            ..
+        }) = spool_rx.recv_timeout(Duration::from_millis(100))
+            && p == pane
+            && s == "selectme"
+        {
+            got_spool = true;
+            break;
+        }
+    }
+    assert!(got_spool);
+
+    for (idx, ev) in mouse_events.into_iter().enumerate() {
+        legacy_ui
+            .write_all(
+                &codec::encode(&Envelope {
+                    id: 10 + idx as u64,
+                    request: Request::Mouse { pane, event: ev },
+                })
+                .unwrap(),
+            )
+            .unwrap();
+    }
+    let (lp, lt) = next_raw_clipboard_store(&mut legacy_ui).expect("legacy copy_on_select ClipboardStore");
+    assert_eq!(lp, pane);
+    assert_eq!(lt, "selectme");
+}
+
+#[test]
+fn clipboard_spool_falls_back_to_clipboard_store_when_global_cap_exhausted() {
+    let env = Env::new("clip-spool-fallback");
+    std::fs::write(
+        env.dir.join("config/config.toml"),
+        "[terminal]\nshell = [\"/bin/sh\"]\nosc52 = \"copy-paste\"\ncopy_on_select = true\n",
+    )
+    .unwrap();
+    let _daemon = env.start_with(&[("THURM_CLIP_SPOOL_GLOBAL_BYTES", Path::new("60000"))]);
+
+    let (spool_ui, spool_rx) = env.connect();
+    let pane1 = create(&spool_ui, &env.dir);
+
+    // 1. First 55_000-byte copy fits inside the 60_000-byte global spool budget.
+    let payload1 = "a".repeat(55_000);
+    emit_osc52_via_file(&spool_ui, &env, pane1, "p1.osc52", &payload1, "P1_DONE");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_spool = false;
+    while Instant::now() < deadline {
+        if let Ok(Event::ClipboardSpoolReady {
+            pane: p,
+            id,
+            bytes,
+            inline,
+        }) = spool_rx.recv_timeout(Duration::from_millis(100))
+            && p == pane1
+        {
+            assert!(id > 0);
+            assert_eq!(bytes, payload1.len() as u64);
+            assert!(inline.is_none());
+            got_spool = true;
+            break;
+        }
+    }
+    assert!(got_spool, "expected first copy to spool");
+
+    // 2. Second pane's 55_000-byte OSC 52 copy exceeds global cap: must fall back to ClipboardStore.
+    let pane2 = create(&spool_ui, &env.dir);
+    let payload2 = "b".repeat(55_000);
+    emit_osc52_via_file(&spool_ui, &env, pane2, "p2.osc52", &payload2, "P2_DONE");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_osc52_fallback = false;
+    while Instant::now() < deadline {
+        match spool_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Event::ClipboardStore { pane: p, text }) if p == pane2 => {
+                assert_eq!(text, payload2);
+                got_osc52_fallback = true;
+                break;
+            }
+            Ok(Event::ClipboardSpoolReady { pane: p, .. }) if p == pane2 => {
+                panic!("pane2 copy must not spool while global cap is exhausted");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        got_osc52_fallback,
+        "expected OSC 52 copy to fall back to ClipboardStore"
+    );
+
+    // 3. copy_on_select Mouse sibling also falls back to ClipboardStore when global cap is full.
+    let r = spool_ui
+        .request(Request::CreatePane(CreatePane {
+            cwd: Some(env.dir.display().to_string()),
+            size: PaneSize {
+                cols: 1000,
+                rows: 65,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            ..Default::default()
+        }))
+        .unwrap();
+    let Response::PaneCreated { pane: pane3 } = r else {
+        panic!("{r:?}")
+    };
+    wait_match(&spool_ui, pane3, r"\$");
+    send_until(
+        &spool_ui,
+        pane3,
+        b"set +m; i=0; while [ $i -lt 55 ]; do printf '%01000d\\n' 0 | tr 0 m; i=$((i+1)); done; printf 'SEL_%s\\n' READY\r",
+        "SEL_READY",
+    );
+    let screen = capture(&spool_ui, pane3);
+    let first_row = screen
+        .lines()
+        .position(|l| l.starts_with(&"m".repeat(1000)))
+        .expect("row of 1000 m's") as u16;
+    let last_row = first_row + 54;
+    assert!(last_row < 65, "rows overflowed screen: first={first_row}");
+    for ev in [
+        MouseEvent {
+            kind: MouseKind::Press,
+            button: MouseButton::Left,
+            mods: 0,
+            clicks: 1,
+            col: 0,
+            row: first_row,
+            right_half: false,
+            x: 0,
+            y: 0,
+        },
+        MouseEvent {
+            kind: MouseKind::Move,
+            button: MouseButton::Left,
+            mods: 0,
+            clicks: 1,
+            col: 999,
+            row: last_row,
+            right_half: true,
+            x: 0,
+            y: 0,
+        },
+        MouseEvent {
+            kind: MouseKind::Release,
+            button: MouseButton::Left,
+            mods: 0,
+            clicks: 1,
+            col: 999,
+            row: last_row,
+            right_half: true,
+            x: 0,
+            y: 0,
+        },
+    ] {
+        spool_ui.request(Request::Mouse { pane: pane3, event: ev }).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_mouse_fallback = false;
+    while Instant::now() < deadline {
+        match spool_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Event::ClipboardStore { pane: p, text }) if p == pane3 => {
+                assert!(
+                    text.len() > thurm_proto::CLIP_SPOOL_INLINE_MAX,
+                    "expected oversized selection, got {} bytes",
+                    text.len()
+                );
+                got_mouse_fallback = true;
+                break;
+            }
+            Ok(Event::ClipboardSpoolReady { pane: p, .. }) if p == pane3 => {
+                panic!("pane3 mouse selection must not spool while global cap is exhausted");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        got_mouse_fallback,
+        "expected copy_on_select to fall back to ClipboardStore"
+    );
+}
+
+#[test]
+fn legacy_desktop_ui_without_clip_caps_receives_clipboard_store() {
+    let env = clip_env("clip-legacy-store", "copy-paste");
+    let _daemon = env.start();
+
+    let (spool_ui, _spool_rx) = env.connect();
+    // Legacy desktop UI client advertising zero clipboard capabilities.
+    let mut legacy_stream = UnixStream::connect(&env.socket).unwrap();
+    legacy_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    legacy_stream
+        .write_all(
+            &codec::encode(&Envelope {
+                id: 1,
+                request: Request::Hello {
+                    client: "e2e-legacy-no-caps".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: Vec::new(),
+                },
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let frame = codec::read_frame(&mut legacy_stream).unwrap().unwrap();
+    assert!(matches!(
+        codec::decode(&frame).unwrap(),
+        ServerMessage::Response {
+            id: 1,
+            result: Ok(Response::Hello { .. })
+        }
+    ));
+
+    let pane = create(&spool_ui, &env.dir);
+    emit_osc52_via_file(&spool_ui, &env, pane, "legacy.osc52", "legacy-ok", "LEGACY_DONE");
+    let (lp, lt) = next_raw_clipboard_store(&mut legacy_stream).expect("legacy ClipboardStore");
+    assert_eq!(lp, pane);
+    assert_eq!(lt, "legacy-ok");
 }

@@ -983,4 +983,134 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn clip_spool_postcard_indices_and_deflate_roundtrip() {
+        assert_eq!(CAP_CLIP_SPOOL, "clip-spool");
+        assert!(CAPABILITIES.contains(&CAP_CLIP_SPOOL));
+        assert_eq!(CAPABILITIES.get(27), Some(&CAP_CLIP_SPOOL));
+
+        // Frozen tail indices from 2B/2C must not shift.
+        assert_eq!(
+            postcard::to_stdvec(&Request::SubscribeSince {
+                pane: 1,
+                since_seq: 1
+            })
+            .unwrap()[0],
+            90
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Response::Compressed { data: vec![1] }).unwrap()[0],
+            31
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Event::AttachChunk {
+                pane: 1,
+                size: PaneSize::default(),
+                seq: 0,
+                total: 1,
+                data: vec![1],
+            })
+            .unwrap()[0],
+            24
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Event::AttachDelta {
+                pane: 1,
+                seq: 1,
+                data: Vec::new(),
+            })
+            .unwrap()[0],
+            25
+        );
+
+        // New trailing variants: Request::ClipboardReadChunk = 91,
+        // Response::ClipboardChunk = 32, Event::ClipboardSpoolReady = 26.
+        let req = Request::ClipboardReadChunk {
+            pane: 7,
+            id: 42,
+            offset: 1024,
+            max_bytes: CLIP_SPOOL_CHUNK_DEFAULT,
+        };
+        let req_bytes = postcard::to_stdvec(&req).unwrap();
+        assert_eq!(req_bytes[0], 91);
+        assert!(matches!(
+            postcard::from_bytes::<Request>(&req_bytes).unwrap(),
+            Request::ClipboardReadChunk {
+                pane: 7,
+                id: 42,
+                offset: 1024,
+                max_bytes: CLIP_SPOOL_CHUNK_DEFAULT,
+            }
+        ));
+
+        let chunk_payload = b"clipboard-chunk-".repeat(60 * 1024); // 960 KiB
+        assert_eq!(chunk_payload.len(), CLIP_SPOOL_CHUNK_MAX as usize);
+        let resp = Response::ClipboardChunk {
+            data: chunk_payload.clone(),
+            eof: false,
+        };
+        assert_eq!(postcard::to_stdvec(&resp).unwrap()[0], 32);
+
+        for mode in [DeflateMode::Off, DeflateMode::V1, DeflateMode::V2] {
+            let msg = ServerMessage::Response {
+                id: 123,
+                result: Ok(resp.clone()),
+            };
+            let frame = encode_frame_mode(&msg, mode).unwrap();
+            assert_eq!(response_id(payload(&frame)), Some(123));
+            match decode_message(payload(&frame)).unwrap() {
+                ServerMessage::Response {
+                    id: 123,
+                    result: Ok(Response::ClipboardChunk { data, eof }),
+                } => {
+                    assert_eq!(data, chunk_payload);
+                    assert!(!eof);
+                }
+                other => panic!("unexpected response in {mode:?}: {other:?}"),
+            }
+        }
+
+        let inline_ev = Event::ClipboardSpoolReady {
+            pane: 7,
+            id: 0,
+            bytes: CLIP_SPOOL_INLINE_MAX as u64,
+            inline: Some("a".repeat(CLIP_SPOOL_INLINE_MAX)),
+        };
+        assert_eq!(postcard::to_stdvec(&inline_ev).unwrap()[0], 26);
+
+        let blob_ev = Event::ClipboardSpoolReady {
+            pane: 7,
+            id: 99,
+            bytes: 1_000_000,
+            inline: None,
+        };
+        assert_eq!(postcard::to_stdvec(&blob_ev).unwrap()[0], 26);
+
+        for ev in [inline_ev, blob_ev] {
+            for mode in [DeflateMode::Off, DeflateMode::V1, DeflateMode::V2] {
+                let msg = ServerMessage::Event(ev.clone());
+                let frame = encode_frame_mode(&msg, mode).unwrap();
+                match (decode_message(payload(&frame)).unwrap(), &ev) {
+                    (
+                        ServerMessage::Event(Event::ClipboardSpoolReady {
+                            pane: gp,
+                            id: gi,
+                            bytes: gb,
+                            inline: g_in,
+                        }),
+                        Event::ClipboardSpoolReady {
+                            pane: ep,
+                            id: ei,
+                            bytes: eb,
+                            inline: e_in,
+                        },
+                    ) => {
+                        assert_eq!((gp, gi, gb, g_in), (*ep, *ei, *eb, e_in.clone()));
+                    }
+                    other => panic!("unexpected event in {mode:?}: {other:?}"),
+                }
+            }
+        }
+    }
 }

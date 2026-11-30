@@ -4859,6 +4859,18 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_read_chunk_uses_normal_priority_and_budget() {
+        let req = Request::ClipboardReadChunk {
+            pane: 7,
+            id: 3,
+            offset: 0,
+            max_bytes: thurm_proto::CLIP_SPOOL_CHUNK_DEFAULT,
+        };
+        assert_eq!(request_priority(&req, 64), WritePriority::Normal);
+        assert_eq!(write_budget(&req, 64), WriteBudget::Normal);
+    }
+
+    #[test]
     fn large_clipboard_answer_does_not_block_or_disconnect_concurrent_input() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(1);

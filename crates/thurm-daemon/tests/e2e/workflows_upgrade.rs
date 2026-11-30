@@ -37,6 +37,7 @@ fn upgrade_keeps_pending_prompts_for_hooks_and_public_reports() {
         let daemon = env.start();
         let (client, _) = env.connect();
         let pane = create(&client, &env.dir);
+        wait_match(&client, pane, r"\$");
         client
             .request(Request::Input {
                 pane,
@@ -138,6 +139,7 @@ fn upgrade_restores_size_of_disconnected_terminal_attachment() {
     let daemon = env.start();
     let (client, _) = env.connect();
     let pane = create(&client, &env.dir);
+    wait_match(&client, pane, r"\$");
     let original = pane_info(&client, pane).size;
     let (attached, _) = env.connect();
     let temporary = PaneSize {
@@ -157,13 +159,16 @@ fn upgrade_restores_size_of_disconnected_terminal_attachment() {
     client
         .request(Request::Input {
             pane,
-            data: b"printf 'RESTORED:'; stty size\r".to_vec(),
+            // Disable job control (`set +m`) so macOS `/bin/sh` (bash 3.2) does not race
+            // `setpgid` on `stty` and print `sh: child setpgid: Operation not permitted`
+            // between `RESTORED:` and the size under parallel load.
+            data: b"set +m; printf 'RESTORED:'; stty size\r".to_vec(),
         })
         .unwrap();
     wait_match(
         &client,
         pane,
-        &format!("RESTORED:{} {}", original.rows, original.cols),
+        &format!(r"(?m)^RESTORED:{} {}\n\$$", original.rows, original.cols),
     );
     client
         .request(Request::AttachTerminal {

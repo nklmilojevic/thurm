@@ -68,9 +68,9 @@
 //! - `ReaderGate::state` (with `ReaderGate::changed` condvar) and `ReadAhead::state` (with
 //!   `ready`/`room` condvars) are leaf I/O synchronization locks; `quiesce_readers` checks
 //!   `pane.state` and `pane.pipe.state` sequentially (never nested).
-//! - `StateNotify::epoch` (`Daemon::state_notify`), `Daemon::shutdown_wake`, and
-//!   `WorkerPool::state` (`crate::worker_pool`) are **strictly leaf locks**: no other lock may
-//!   ever be acquired while holding any of them.
+//! - `StateNotify::epoch` (`Daemon::state_notify`), `Daemon::shutdown_wake`,
+//!   `WorkerPool::state` (`crate::worker_pool`), and `Pane::clip_spool` are **strictly leaf locks**:
+//!   no other lock may ever be acquired while holding any of them.
 
 mod active_size;
 mod agent_prompt;
@@ -1045,6 +1045,9 @@ pub struct Client {
     pub last_written: Arc<Mutex<Instant>>,
     /// Answers clipboard tools' pastes ([`thurm_proto::CAP_CLIP_QUERY`]).
     pub clip_query: AtomicBool,
+    /// Accepts spooled clipboard notifications and reads chunks via
+    /// [`thurm_proto::Request::ClipboardReadChunk`] ([`thurm_proto::CAP_CLIP_SPOOL`]).
+    pub clip_spool: AtomicBool,
     /// That client is this daemon's own app (see `ext::peer_is_our_app`): asked before others.
     pub clip_verified: AtomicBool,
     /// Clipboard bytes queued in `queue` (see [`clip::clip_weight`]); the writer subtracts what
@@ -1101,6 +1104,7 @@ impl Client {
             unflushed: AtomicUsize::new(0),
             last_written: Arc::new(Mutex::new(Instant::now())),
             clip_query: AtomicBool::new(false),
+            clip_spool: AtomicBool::new(false),
             clip_verified: AtomicBool::new(false),
             clip_queued: AtomicUsize::new(0),
             evicted: AtomicBool::new(false),
@@ -1445,7 +1449,13 @@ fn classify_outbound(client: &Client, msg: &ServerMessage, _is_output: bool, wei
         ServerMessage::Response {
             result: Ok(resp), ..
         } => {
-            if weight > 64 * 1024
+            if matches!(resp, Response::ClipboardChunk { .. }) {
+                if weight > 64 * 1024 {
+                    Lane::Bulk
+                } else {
+                    Lane::Normal
+                }
+            } else if weight > 64 * 1024
                 && matches!(
                     resp,
                     Response::GitDiff(_)
@@ -1475,6 +1485,7 @@ fn classify_outbound(client: &Client, msg: &ServerMessage, _is_output: bool, wei
             | Event::ClipboardRequest { .. }
             | Event::Ext { .. }
             | Event::PortsChanged { .. } => Lane::High,
+            Event::ClipboardSpoolReady { .. } => Lane::Normal,
             Event::AgentStream(_) | Event::ClipboardStore { .. } | Event::ClipboardWrite { .. } => {
                 Lane::Bulk
             }
@@ -1523,6 +1534,9 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
             Event::AttachChunk { data, .. } => (true, data.len()),
             Event::AttachDelta { data, .. } => (true, data.len()),
             Event::ClipboardStore { text, .. } => (false, text.len().max(256)),
+            Event::ClipboardSpoolReady { inline, .. } => {
+                (false, inline.as_ref().map_or(0, String::len).max(256))
+            }
             Event::ClipboardWrite { text, .. } => {
                 (false, text.as_ref().map_or(0, String::len).max(256))
             }
@@ -1660,6 +1674,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(d.version.as_ref().map_or(0, String::len))
                     .max(256),
                 Response::ClipboardData { data } => data.len().max(256),
+                Response::ClipboardChunk { data, .. } => data.len().max(256),
                 Response::CopyTicket { ticket, path, .. } => {
                     64usize.saturating_add(ticket.len()).saturating_add(path.len()).max(256)
                 }
@@ -1840,6 +1855,8 @@ pub struct Pane {
     pub(super) meta_flush_queued: AtomicBool,
     /// Read from the PTY, not parsed yet.
     pub(super) pipe: Arc<ReadAhead>,
+    /// Bounded per-pane spool for large clipboard payloads (strict leaf lock).
+    pub(super) clip_spool: Mutex<clip::ClipboardSpool>,
 }
 
 impl Drop for Pane {
@@ -2595,6 +2612,8 @@ pub struct Daemon {
     clip_slots: Arc<clip::Slots>,
     /// The clipboard bytes on their way, at most `clip::max_held()`.
     clip_bytes: Arc<clip::Slots>,
+    /// Total clipboard bytes currently spooled across all panes.
+    pub(super) spool_bytes: Arc<AtomicUsize>,
 }
 
 impl Drop for Daemon {
@@ -2701,6 +2720,7 @@ impl Daemon {
             pending_clips: Mutex::new(HashMap::new()),
             clip_slots: Arc::default(),
             clip_bytes: Arc::default(),
+            spool_bytes: Arc::default(),
         });
         daemon.ext_config_applied();
         daemon
@@ -2858,17 +2878,114 @@ impl Daemon {
         if state_changed {
             self.state_notify.notify();
         }
-        let desktop_only = matches!(event, Event::Ui(_) | Event::ClipboardStore { .. });
+        let is_clipboard = matches!(
+            event,
+            Event::ClipboardStore { .. } | Event::ClipboardSpoolReady { .. }
+        );
+        let desktop_only = matches!(event, Event::Ui(_)) || is_clipboard;
         let pane_info = matches!(event, Event::PaneInfo(_));
+        let verifies = is_clipboard && ext::verifies_its_app();
         for c in clients {
             let mobile = c.mobile.load(Ordering::Relaxed);
             let app = if desktop_only {
-                c.ui.load(Ordering::Relaxed) && !mobile
+                c.ui.load(Ordering::Relaxed)
+                    && !mobile
+                    && (!verifies || c.clip_verified.load(Ordering::Relaxed))
             } else {
                 c.ui.load(Ordering::Relaxed) || mobile
             };
             if !ui_only || app || (pane_info && c.state_events.load(Ordering::Relaxed)) {
                 c.send(ServerMessage::Event(event.clone()));
+            }
+        }
+    }
+
+    pub(super) fn broadcast_clipboard_copy(&self, pane: &Arc<Pane>, text: String) {
+        let verifies = ext::verifies_its_app();
+        let (spool_targets, legacy_targets): (Vec<Arc<Client>>, Vec<Arc<Client>>) = {
+            let clients = self.clients.lock();
+            clients
+                .values()
+                .filter(|c| {
+                    c.ui.load(Ordering::Relaxed)
+                        && !c.mobile.load(Ordering::Relaxed)
+                        && !c.gone.load(Ordering::Relaxed)
+                        && (!verifies || c.clip_verified.load(Ordering::Relaxed))
+                })
+                .cloned()
+                .partition(|c| c.clip_spool.load(Ordering::Relaxed))
+        };
+        if spool_targets.is_empty() && legacy_targets.is_empty() {
+            return;
+        }
+        let bytes = text.len() as u64;
+        if text.len() <= thurm_proto::CLIP_SPOOL_INLINE_MAX {
+            if !spool_targets.is_empty() {
+                let spool_text = if legacy_targets.is_empty() {
+                    text
+                } else {
+                    let copy = text.clone();
+                    for c in &legacy_targets {
+                        c.send(ServerMessage::Event(Event::ClipboardStore {
+                            pane: pane.id,
+                            text: text.clone(),
+                        }));
+                    }
+                    copy
+                };
+                for c in &spool_targets {
+                    c.send(ServerMessage::Event(Event::ClipboardSpoolReady {
+                        pane: pane.id,
+                        id: 0,
+                        bytes,
+                        inline: Some(spool_text.clone()),
+                    }));
+                }
+            } else {
+                for c in &legacy_targets {
+                    c.send(ServerMessage::Event(Event::ClipboardStore {
+                        pane: pane.id,
+                        text: text.clone(),
+                    }));
+                }
+            }
+            return;
+        }
+        let spool_text = if legacy_targets.is_empty() {
+            Some(text)
+        } else {
+            let copy = (!spool_targets.is_empty()).then(|| text.clone());
+            for c in &legacy_targets {
+                c.send(ServerMessage::Event(Event::ClipboardStore {
+                    pane: pane.id,
+                    text: text.clone(),
+                }));
+            }
+            copy
+        };
+        if !spool_targets.is_empty()
+            && let Some(spool_text) = spool_text
+        {
+            let inserted = { pane.clip_spool.lock().insert(spool_text, Instant::now()) };
+            match inserted {
+                Ok(id) => {
+                    for c in &spool_targets {
+                        c.send(ServerMessage::Event(Event::ClipboardSpoolReady {
+                            pane: pane.id,
+                            id,
+                            bytes,
+                            inline: None,
+                        }));
+                    }
+                }
+                Err(fallback_text) => {
+                    for c in &spool_targets {
+                        c.send(ServerMessage::Event(Event::ClipboardStore {
+                            pane: pane.id,
+                            text: fallback_text.clone(),
+                        }));
+                    }
+                }
             }
         }
     }

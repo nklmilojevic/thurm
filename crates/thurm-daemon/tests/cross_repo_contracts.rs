@@ -919,3 +919,138 @@ fn delta_attach_wire_and_json_contract() {
         25
     );
 }
+
+#[test]
+fn clip_spool_wire_and_json_contract() {
+    assert_eq!(thurm_proto::CAP_CLIP_SPOOL, "clip-spool");
+    assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_CLIP_SPOOL));
+
+    let req_json = r#"{"ClipboardReadChunk":{"pane":5,"id":42,"offset":49152,"max_bytes":983040}}"#;
+    let req: Request = serde_json::from_str(req_json).unwrap();
+    let env = Envelope { id: 88, request: req };
+    let back = postcard_roundtrip(&env);
+    assert_eq!(back.id, 88);
+    assert!(matches!(
+        back.request,
+        Request::ClipboardReadChunk {
+            pane: 5,
+            id: 42,
+            offset: 49_152,
+            max_bytes: 983_040,
+        }
+    ));
+
+    let resp = ServerMessage::Response {
+        id: 88,
+        result: Ok(Response::ClipboardChunk {
+            data: b"chunk-bytes".to_vec(),
+            eof: true,
+        }),
+    };
+    let resp_back: ServerMessage = postcard_roundtrip(&resp);
+    assert!(matches!(
+        resp_back,
+        ServerMessage::Response {
+            id: 88,
+            result: Ok(Response::ClipboardChunk { ref data, eof: true }),
+        } if data == b"chunk-bytes"
+    ));
+
+    for ev in [
+        Event::ClipboardSpoolReady {
+            pane: 5,
+            id: 0,
+            bytes: 11,
+            inline: Some("inline-text".into()),
+        },
+        Event::ClipboardSpoolReady {
+            pane: 5,
+            id: 42,
+            bytes: 131_072,
+            inline: None,
+        },
+    ] {
+        let json = serde_json::to_string(&ev).unwrap();
+        let parsed: Event = serde_json::from_str(&json).unwrap();
+        let wire: ServerMessage = postcard_roundtrip(&ServerMessage::Event(parsed));
+        assert!(matches!(
+            (wire, &ev),
+            (
+                ServerMessage::Event(Event::ClipboardSpoolReady {
+                    pane: gp,
+                    id: gi,
+                    bytes: gb,
+                    inline: g_in,
+                }),
+                Event::ClipboardSpoolReady {
+                    pane: ep,
+                    id: ei,
+                    bytes: eb,
+                    inline: e_in,
+                },
+            ) if (gp, gi, gb, g_in.as_ref()) == (*ep, *ei, *eb, e_in.as_ref())
+        ));
+    }
+
+    // Frozen 2B/2C indices and new 3B trailing enum indices (`codec::encode` has 4-byte len prefix).
+    assert_eq!(
+        codec::encode(&Request::SubscribeSince {
+            pane: 1,
+            since_seq: 1
+        })
+        .unwrap()[4],
+        90
+    );
+    assert_eq!(
+        codec::encode(&Request::ClipboardReadChunk {
+            pane: 1,
+            id: 1,
+            offset: 0,
+            max_bytes: 0,
+        })
+        .unwrap()[4],
+        91
+    );
+    assert_eq!(
+        codec::encode(&Response::Compressed { data: vec![1] }).unwrap()[4],
+        31
+    );
+    assert_eq!(
+        codec::encode(&Response::ClipboardChunk {
+            data: vec![1],
+            eof: true,
+        })
+        .unwrap()[4],
+        32
+    );
+    assert_eq!(
+        codec::encode(&Event::AttachChunk {
+            pane: 1,
+            size: PaneSize::default(),
+            seq: 0,
+            total: 1,
+            data: vec![1],
+        })
+        .unwrap()[4],
+        24
+    );
+    assert_eq!(
+        codec::encode(&Event::AttachDelta {
+            pane: 1,
+            seq: 1,
+            data: Vec::new(),
+        })
+        .unwrap()[4],
+        25
+    );
+    assert_eq!(
+        codec::encode(&Event::ClipboardSpoolReady {
+            pane: 1,
+            id: 0,
+            bytes: 3,
+            inline: Some("abc".into()),
+        })
+        .unwrap()[4],
+        26
+    );
+}

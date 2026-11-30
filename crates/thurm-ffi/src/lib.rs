@@ -29,6 +29,15 @@ use thurm_term::{ClientView, EngineConfig, MouseOutcome, TermEvent, Terminal};
 pub type thurm_event_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
 pub type thurm_frame_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, pane: u64)>;
 pub type thurm_ctx_drop_cb = Option<unsafe extern "C" fn(ctx: *mut c_void)>;
+pub type thurm_clipboard_chunk_cb = Option<
+    unsafe extern "C" fn(
+        ctx: *mut c_void,
+        data: *const u8,
+        len: usize,
+        eof: bool,
+        err: *const c_char,
+    ),
+>;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -883,6 +892,7 @@ unsafe fn connect_to(
     let mut capabilities = capabilities.to_vec();
     capabilities.push(thurm_proto::CAP_AGENT_ACTIVITY);
     capabilities.push(thurm_proto::CAP_PENDING_PROMPT);
+    capabilities.push(thurm_proto::CAP_CLIP_SPOOL);
     let streams_on = socket.clone();
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
         Client::connect_with_timeout(
@@ -1155,6 +1165,79 @@ fn write_temp_pool() -> &'static BoundedPool {
 fn clipboard_answer_pool() -> &'static BoundedPool {
     static POOL: OnceLock<BoundedPool> = OnceLock::new();
     POOL.get_or_init(|| BoundedPool::new("thurm-clip-answer", 2, 64))
+}
+
+fn clipboard_read_pool() -> &'static BoundedPool {
+    static POOL: OnceLock<BoundedPool> = OnceLock::new();
+    POOL.get_or_init(|| BoundedPool::new("thurm-clip-read", 4, 64))
+}
+
+const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Asynchronously reads a byte chunk of a spooled clipboard payload (`Event::ClipboardSpoolReady`).
+/// `max_bytes == 0` defaults to `CLIP_SPOOL_CHUNK_DEFAULT` (48 KiB) and clamps to
+/// `CLIP_SPOOL_CHUNK_MAX` (960 KiB). On success, invokes `cb` with a non-NULL borrowed `data`
+/// pointer (even when `len == 0`) and `err == NULL`. On failure, invokes `cb` with `data == NULL`
+/// and a borrowed `err` string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_clipboard_read_chunk_async(
+    client: *mut thurm_client,
+    pane: u64,
+    id: u64,
+    offset: u64,
+    max_bytes: u32,
+    cb: thurm_clipboard_chunk_cb,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let reply_err = move |ctx: Ctx, msg: &str| {
+        let cstr = CString::new(msg.replace('\0', " "))
+            .unwrap_or_else(|_| CString::new("clipboard read failed").expect("static"));
+        unsafe { cb(ctx.0, std::ptr::null(), 0, false, cstr.as_ptr()) };
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply_err(ctx, "not connected");
+    };
+    if !c.client.has_capability(thurm_proto::CAP_CLIP_SPOOL) {
+        return reply_err(ctx, "daemon does not support clip-spool");
+    }
+    let conn = c.client.clone();
+    let direct = direct_host(c);
+    let max_bytes = if max_bytes == 0 {
+        thurm_proto::CLIP_SPOOL_CHUNK_DEFAULT
+    } else {
+        max_bytes.min(thurm_proto::CLIP_SPOOL_CHUNK_MAX)
+    };
+    if let Err(e) = clipboard_read_pool().try_submit(move || {
+        if direct {
+            return reply_err(ctx, "not available on a host without Thurm");
+        }
+        match conn.request_timeout(
+            Request::ClipboardReadChunk {
+                pane,
+                id,
+                offset,
+                max_bytes,
+            },
+            Some(CLIPBOARD_READ_TIMEOUT),
+        ) {
+            Ok(Response::ClipboardChunk { data, eof }) => {
+                let ptr = if data.is_empty() {
+                    (&[] as &[u8]).as_ptr()
+                } else {
+                    data.as_ptr()
+                };
+                unsafe { cb(ctx.0, ptr, data.len(), eof, std::ptr::null()) };
+            }
+            Ok(other) => reply_err(ctx, &format!("unexpected response {other:?}")),
+            Err(e) => reply_err(ctx, &e.to_string()),
+        }
+    }) {
+        reply_err(ctx, &e);
+    }
 }
 
 /// Asynchronous variant of [`thurm_write_temp_file`]: copies `name` and `data` synchronously
@@ -7033,5 +7116,204 @@ mod tests {
         }
         assert_eq!(executed.load(Ordering::Acquire), total_accepted);
         assert!(pool.state.lock().queue.is_empty());
+    }
+
+    #[test]
+    fn clipboard_read_chunk_async_streams_raw_bytes_and_propagates_errors() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
+
+        #[derive(Debug)]
+        enum ChunkOutcome {
+            Ok {
+                data: Vec<u8>,
+                eof: bool,
+                non_null_ptr: bool,
+            },
+            Err(String),
+        }
+
+        unsafe extern "C" fn on_chunk(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            eof: bool,
+            err: *const c_char,
+        ) {
+            let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::Sender<ChunkOutcome>) };
+            let out = if !err.is_null() {
+                assert!(data.is_null());
+                assert_eq!(len, 0);
+                let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+                ChunkOutcome::Err(msg)
+            } else {
+                let non_null_ptr = !data.is_null();
+                let bytes = if len == 0 {
+                    Vec::new()
+                } else {
+                    unsafe { std::slice::from_raw_parts(data, len) }.to_vec()
+                };
+                ChunkOutcome::Ok {
+                    data: bytes,
+                    eof,
+                    non_null_ptr,
+                }
+            };
+            let _ = tx.send(out);
+        }
+
+        let call_chunk = |client: *mut thurm_client, pane: u64, id: u64, offset: u64, max_bytes: u32| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+            unsafe {
+                thurm_clipboard_read_chunk_async(
+                    client,
+                    pane,
+                    id,
+                    offset,
+                    max_bytes,
+                    Some(on_chunk),
+                    ctx,
+                );
+            }
+            rx.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+
+        // 1. Disconnected client returns synchronous error.
+        let err = call_chunk(std::ptr::null_mut(), 1, 1, 0, 0);
+        assert!(matches!(err, ChunkOutcome::Err(ref s) if s.contains("not connected")));
+
+        // 2. Client missing CAP_CLIP_SPOOL fails immediately.
+        let (c_nocap, mut s_nocap) = UnixStream::pair().unwrap();
+        let srv_nocap = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut s_nocap).unwrap().unwrap();
+            codec::write_message(
+                &mut s_nocap,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.into()],
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = codec::read_message::<_, Envelope>(&mut s_nocap);
+        });
+        let nocap_client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(c_nocap, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let err = call_chunk(nocap_client, 1, 1, 0, 0);
+        assert!(matches!(err, ChunkOutcome::Err(ref s) if s.contains("clip-spool")));
+        unsafe { thurm_disconnect(nocap_client) };
+        srv_nocap.join().unwrap();
+
+        // 3. Mock server with CAP_CLIP_SPOOL: multi-chunk raw bytes + empty EOF + error.
+        let payload = b"hello-\xF0\x9F\x9A\x80-spool".to_vec();
+        let payload_srv = payload.clone();
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                let result = match env.request {
+                    Request::Hello { .. } => Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: vec![
+                            thurm_proto::CAP_ACTIVE_SIZE.into(),
+                            thurm_proto::CAP_CLIP_SPOOL.into(),
+                        ],
+                    }),
+                    Request::ClipboardReadChunk {
+                        pane: 7,
+                        id: 5,
+                        offset,
+                        max_bytes,
+                    } => {
+                        let start = offset as usize;
+                        if start > payload_srv.len() {
+                            Err("clipboard offset out of range".into())
+                        } else {
+                            let end = start.saturating_add(max_bytes as usize).min(payload_srv.len());
+                            Ok(Response::ClipboardChunk {
+                                data: payload_srv[start..end].to_vec(),
+                                eof: end == payload_srv.len(),
+                            })
+                        }
+                    }
+                    Request::ClipboardReadChunk { .. } => {
+                        Err("clipboard blob expired or unavailable".into())
+                    }
+                    _ => Ok(Response::Ok),
+                };
+                codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response { id: env.id, result },
+                )
+                .unwrap();
+            }
+        });
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(
+                c_stream,
+                "test",
+                true,
+                &[thurm_proto::CAP_CLIP_SPOOL],
+                on_ev,
+                on_disc,
+            )
+            .map(|c| (c, None))
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        let mut reassembled = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            match call_chunk(client, 7, 5, offset, 5) {
+                ChunkOutcome::Ok {
+                    data,
+                    eof,
+                    non_null_ptr,
+                } => {
+                    assert!(non_null_ptr);
+                    offset += data.len() as u64;
+                    reassembled.extend_from_slice(&data);
+                    if eof {
+                        break;
+                    }
+                }
+                ChunkOutcome::Err(e) => panic!("unexpected chunk error: {e}"),
+            }
+        }
+        assert_eq!(reassembled, payload);
+
+        // Empty EOF slice still passes non-NULL data pointer when err == NULL.
+        match call_chunk(client, 7, 5, payload.len() as u64, 0) {
+            ChunkOutcome::Ok {
+                data,
+                eof,
+                non_null_ptr,
+            } => {
+                assert!(non_null_ptr);
+                assert!(data.is_empty());
+                assert!(eof);
+            }
+            ChunkOutcome::Err(e) => panic!("unexpected empty eof error: {e}"),
+        }
+
+        // Expired/missing blob propagates daemon error.
+        let expired = call_chunk(client, 7, 999, 0, 0);
+        assert!(matches!(expired, ChunkOutcome::Err(ref s) if s.contains("expired")));
+
+        unsafe { thurm_disconnect(client) };
+        srv.join().unwrap();
     }
 }
