@@ -53,14 +53,16 @@ pub fn resume_input(shell: &str, argv: &[String]) -> Result<Vec<u8>, String> {
             "automatic agent resume is not supported for shell {name}"
         ));
     }
-    let command = argv
-        .iter()
-        .map(|a| crate::shell::shell_quote(a))
-        .collect::<Vec<_>>()
-        .join(" ");
-    // A separate shell prevents reported names such as `exit` from closing the pane shell.
-    let script = format!("exec {command}");
-    Ok(format!("/bin/sh -c {}\r", crate::shell::shell_quote(&script)).into_bytes())
+    let mut quoted = Vec::with_capacity(argv.len());
+    for a in argv {
+        quoted.push(crate::shell::try_shell_quote(a)?);
+    }
+    let command = quoted.join(" ");
+    // A separate shell prevents reported names such as `exit` from closing the pane shell, and
+    // `POSIX_EXEC_SH` executes leading-`-` commands portably without `exec --`.
+    let script = format!("set -- {command}; {}", crate::shell::POSIX_EXEC_SH);
+    let outer = crate::shell::try_quote_for_shell(shell, &script)?;
+    Ok(format!("/bin/sh -c {outer}\r").into_bytes())
 }
 
 fn identifier(value: &str) -> bool {
@@ -776,10 +778,161 @@ mod tests {
                 .starts_with(b"/bin/sh -c ")
         );
         assert!(
+            resume_input("/bin/dash", &argv)
+                .unwrap()
+                .starts_with(b"/bin/sh -c ")
+        );
+        assert!(
             resume_input("/bin/sh", &["exit".into()])
                 .unwrap()
                 .starts_with(b"/bin/sh -c ")
         );
+    }
+
+    #[test]
+    fn resume_input_safely_quotes_payloads_for_fish_and_posix_shells() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::{Path, PathBuf};
+        let dir = std::env::temp_dir().join(format!("thurm-resume-inp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin_dir = dir.join("bin");
+        let rel_dir = dir.join("-dir");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        let dash_prog = bin_dir.join("-dashprog");
+        std::fs::write(&dash_prog, "#!/bin/sh\nprintf 'PATH|%s' \"$1\" > \"$2\"\n").unwrap();
+        std::fs::set_permissions(&dash_prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rel_prog = rel_dir.join("prog");
+        std::fs::write(&rel_prog, "#!/bin/sh\nprintf 'REL|%s' \"$1\" > \"$2\"\n").unwrap();
+        std::fs::set_permissions(&rel_prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = dir.join("pwned");
+        let out_file = dir.join("out");
+
+        let payloads = [
+            format!("foo\\' ; touch {} ; echo '", marker.display()),
+            "foo\\".to_owned(),
+            "a\\\\b".to_owned(),
+            "%self".to_owned(),
+            format!("$(touch {})", marker.display()),
+            String::new(),
+        ];
+
+        let mut shells = vec![PathBuf::from("/bin/sh")];
+        if Path::new("/bin/dash").is_file() {
+            shells.push(PathBuf::from("/bin/dash"));
+        }
+        if let Some(fish) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .chain([PathBuf::from("/bin"), PathBuf::from("/usr/bin")])
+            .map(|d| d.join("fish"))
+            .find(|p| p.is_file())
+        {
+            shells.push(fish);
+        }
+
+        let test_path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+        );
+
+        for shell in &shells {
+            let s = shell.to_str().unwrap();
+            let run_variant = |line: &str| {
+                std::process::Command::new(shell)
+                    .args(["-c", line])
+                    .current_dir(&dir)
+                    .env("PATH", &test_path)
+                    .env("HOME", &dir)
+                    .env("XDG_CONFIG_HOME", dir.join(".config"))
+                    .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+                    .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
+                    .output()
+                    .unwrap()
+            };
+            let make_variants = |line: &str| -> Vec<(&'static str, String)> {
+                let mut v = vec![("direct", line.to_owned())];
+                if shell == Path::new("/bin/dash") {
+                    // On macOS `/bin/sh` is bash; replace the outer `/bin/sh -c ` with
+                    // `/bin/dash -c ` so real `dash` executes `POSIX_EXEC_SH` too (like Linux CI).
+                    let rest = line.strip_prefix("/bin/sh -c ").unwrap();
+                    v.push(("inner-dash", format!("/bin/dash -c {rest}")));
+                }
+                v
+            };
+
+            for p in &payloads {
+                let argv = vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "printf '%s' \"$1\" > \"$2\"".to_owned(),
+                    "sh".to_owned(),
+                    p.clone(),
+                    out_file.display().to_string(),
+                ];
+                let bytes = resume_input(s, &argv).unwrap();
+                let line = std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .strip_suffix('\r')
+                    .unwrap();
+                for (mode, cmdline) in make_variants(line) {
+                    let _ = std::fs::remove_file(&out_file);
+                    let out = run_variant(&cmdline);
+                    assert!(out.status.success(), "{s} ({mode}): {cmdline} -> {out:?}");
+                    assert!(
+                        !marker.exists(),
+                        "{s} ({mode}) executed injection for {p:?}"
+                    );
+                    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), *p);
+                }
+            }
+
+            // `-u` and `FOO=bar` program names must fail cleanly rather than running later args.
+            for prog in ["-u", "FOO=bar"] {
+                let argv = vec![
+                    prog.to_owned(),
+                    "PATH".to_owned(),
+                    "/usr/bin/touch".to_owned(),
+                    marker.display().to_string(),
+                ];
+                let bytes = resume_input(s, &argv).unwrap();
+                let line = std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .strip_suffix('\r')
+                    .unwrap();
+                for (mode, cmdline) in make_variants(line) {
+                    let out = run_variant(&cmdline);
+                    assert!(!out.status.success(), "{s} ({mode}) succeeded for {prog}");
+                    assert!(!marker.exists(), "{s} ({mode}) ran via {prog}");
+                }
+            }
+
+            // Leading-`-` executables on `$PATH` and via relative `-dir/prog` run cleanly.
+            for (prog, arg, expected) in [
+                ("-dashprog", "arg with space", "PATH|arg with space"),
+                ("-dir/prog", "rel space", "REL|rel space"),
+            ] {
+                let argv = vec![
+                    prog.to_owned(),
+                    arg.to_owned(),
+                    out_file.display().to_string(),
+                ];
+                let bytes = resume_input(s, &argv).unwrap();
+                let line = std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .strip_suffix('\r')
+                    .unwrap();
+                for (mode, cmdline) in make_variants(line) {
+                    let _ = std::fs::remove_file(&out_file);
+                    let out = run_variant(&cmdline);
+                    assert!(
+                        out.status.success(),
+                        "{s} ({mode}) {prog}: {cmdline} -> {out:?}"
+                    );
+                    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), expected);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

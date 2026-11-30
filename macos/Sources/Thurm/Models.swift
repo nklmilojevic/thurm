@@ -389,7 +389,8 @@ struct PaneInfo {
         }
         if let g = d["git"] as? [String: Any], let root = jsonString(g["root"]) {
             git = GitInfo(root: root, branch: jsonString(g["branch"]) ?? "",
-                          added: UInt32(jsonInt(g["added"]) ?? 0), removed: UInt32(jsonInt(g["removed"]) ?? 0))
+                          added: UInt32(clamping: jsonInt(g["added"]) ?? 0),
+                          removed: UInt32(clamping: jsonInt(g["removed"]) ?? 0))
         } else {
             git = nil
         }
