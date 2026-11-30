@@ -179,9 +179,22 @@ fn a_settings_overlay_that_fails_to_load_turns_program_resume_off() {
 
 #[test]
 fn session_theme_overrides_the_file() {
-    let dir = std::env::temp_dir().join(format!("thurm-session-theme-{}", std::process::id()));
+    struct ResetSessionTheme(std::path::PathBuf);
+    impl Drop for ResetSessionTheme {
+        fn drop(&mut self) {
+            set_session_theme(None);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-session-theme-{}-{n}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    let _guard = ResetSessionTheme(dir.clone());
     let path = dir.join("config.toml");
     std::fs::write(&path, "[colors]\ntheme = \"nord\"").unwrap();
     let theme = |dark| {
@@ -194,7 +207,6 @@ fn session_theme_overrides_the_file() {
     set_session_theme(None);
     assert_eq!((dark.as_str(), light.as_str()), ("dracula", "thurm-light"));
     assert_eq!(theme(true), "nord");
-    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

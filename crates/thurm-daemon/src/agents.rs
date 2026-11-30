@@ -974,7 +974,7 @@ pub fn generic_title(title: Option<&str>, agent: &AgentState, cwd: Option<&str>)
     let t = t.trim_start_matches(|c: char| !c.is_alphanumeric()).trim();
     if t.is_empty()
         || t.eq_ignore_ascii_case(&agent.name)
-        || t.eq_ignore_ascii_case(&agent.kind)
+        || (!agent.kind.is_empty() && t.eq_ignore_ascii_case(&agent.kind))
         || (agent.kind == "pi" && t == "π")
     {
         return true;
@@ -990,33 +990,43 @@ pub fn generic_title(title: Option<&str>, agent: &AgentState, cwd: Option<&str>)
     }
     // Shells like fish set `<command> <cwd>` (e.g. `agy ~/d/p/thurm`, `pi ~/d/p/thurm`) and
     // agents that don't overwrite the window title leave it there.
-    let rest = strip_prefix_ignore_ascii_case(t, &agent.kind)
-        .or_else(|| strip_prefix_ignore_ascii_case(t, &agent.name))
-        .and_then(|r| {
-            let trimmed = r.trim_start();
-            (trimmed.len() < r.len()).then_some(trimmed)
-        });
-    if let Some(rest) = rest {
-        if rest.is_empty()
-            || rest == "~"
-            || rest == "."
-            || rest == ".."
-            || rest.starts_with("~/")
-            || rest.starts_with('/')
-        {
+    [agent.kind.as_str(), agent.name.as_str()]
+        .into_iter()
+        .filter_map(|candidate| strip_command_prefix(t, candidate))
+        .any(|rest| is_generic_command_rest(rest, cwd))
+}
+
+fn strip_command_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let after = strip_prefix_ignore_ascii_case(s, prefix)?;
+    let trimmed = after.trim_start();
+    (trimmed.len() < after.len()).then_some(trimmed)
+}
+
+fn is_generic_command_rest(rest: &str, cwd: Option<&str>) -> bool {
+    if rest.is_empty()
+        || rest == "~"
+        || rest == "."
+        || rest == ".."
+        || rest.starts_with("~/")
+        || rest.starts_with('/')
+    {
+        return true;
+    }
+    if let Some(cwd) = cwd.filter(|c| !c.is_empty()) {
+        let trimmed = cwd.trim_end_matches('/');
+        let clean_cwd = if trimmed.is_empty() { "/" } else { trimmed };
+        let base = cwd.rsplit('/').find(|s| !s.is_empty()).unwrap_or(cwd);
+        if rest == cwd || rest == clean_cwd || (!base.is_empty() && rest == base) {
             return true;
-        }
-        if let Some(cwd) = cwd {
-            let base = cwd.rsplit('/').find(|s| !s.is_empty()).unwrap_or(cwd);
-            if rest == cwd || rest == base {
-                return true;
-            }
         }
     }
     false
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if prefix.is_empty() {
+        return None;
+    }
     let head = s.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &s[prefix.len()..])
@@ -2020,7 +2030,26 @@ mod tests {
         assert!(generic_title(None, &claude, None));
         assert!(generic_title(Some("✳ Claude Code"), &claude, None));
         assert!(generic_title(Some("claude"), &claude, None));
+        assert!(generic_title(Some("Claude Code ~/proj"), &claude, None));
+        assert!(generic_title(
+            Some("Claude Code thurm"),
+            &claude,
+            Some("/Users/me/thurm/")
+        ));
+        assert!(!generic_title(
+            Some("Claude Code Fix login bug"),
+            &claude,
+            Some("/Users/me/thurm")
+        ));
         assert!(!generic_title(Some("✳ Fix login bug"), &claude, None));
+
+        // Empty kind does not short-circuit name matching, and trailing slashes on relative cwds match.
+        let empty_kind = agent("", "Claude Code");
+        assert!(generic_title(
+            Some("Claude Code ~/proj"),
+            &empty_kind,
+            None
+        ));
 
         // Shell-set `<cmd> <cwd>` titles (fish) are generic.
         let agy = agent("agy", "Antigravity");
@@ -2031,6 +2060,11 @@ mod tests {
             Some("agy thurm"),
             &agy,
             Some("/Users/me/thurm")
+        ));
+        assert!(generic_title(
+            Some("agy foo/bar"),
+            &agy,
+            Some("foo/bar/")
         ));
         assert!(!generic_title(
             Some("agy Fix login bug"),

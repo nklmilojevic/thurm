@@ -5,6 +5,7 @@
 //! empty or missing file is a valid configuration.
 
 mod agents;
+mod agy;
 mod edit;
 pub mod hooks;
 mod load;

@@ -10,6 +10,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+pub use crate::agy::{
+    agy_app_dir, agy_app_dir_with_home, is_agy_subagent, is_agy_subagent_with_home,
+    safe_agy_session_id,
+};
+
 /// How an agent stores Thurm's hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookFormat {

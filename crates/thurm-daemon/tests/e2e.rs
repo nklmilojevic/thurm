@@ -2660,3 +2660,256 @@ fn agent_reporting_missing_resume_keeps_pane() {
     assert_eq!(snapshot["panes"][0]["id"], pane);
     assert!(!env.dir.join("state/scrollback").exists());
 }
+
+#[test]
+fn agy_subagent_hooks_suppressed_end_to_end_over_socket() {
+    use std::os::unix::io::AsRawFd;
+
+    let env = Env::new("agy-subagent-e2e");
+    let home = env.dir.join("home");
+    let app_dir = home.join(".gemini/antigravity-cli");
+    let presence = app_dir.join("presence");
+    let annotations = app_dir.join("annotations");
+    std::fs::create_dir_all(&presence).unwrap();
+    std::fs::create_dir_all(&annotations).unwrap();
+
+    let lock_root = |conv_id: &str| {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(presence.join(format!("{conv_id}.lock")))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        f
+    };
+    let make_transcript = |conv_id: &str, body: &str| {
+        let path = app_dir
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+
+    let _daemon = env.start_clean(&[("HOME", &home)]);
+    let (c, rx) = env.connect();
+    let pane = create(&c, &env.dir);
+
+    // Run `/bin/cat` so foreground matches an unknown process and hooks drive agent state.
+    c.request(Request::Input {
+        pane,
+        data: b"/bin/cat\r".to_vec(),
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let fg = match c.request(Request::PaneInfo { pane }).unwrap() {
+            Response::PaneInfo(i) => i.foreground.map(|p| p.name),
+            _ => None,
+        };
+        if fg.as_deref() == Some("cat") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "cat never became the foreground ({fg:?})"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pgrp = fg_pgrp(&c, pane);
+
+    // 1. Root conversation holding `LOCK_EX` with annotation title and pathless hooks over socket.
+    let root_lock = lock_root("root-conv");
+    std::fs::write(
+        annotations.join("root-conv.pbtxt"),
+        "title: \"Root Session Title\"\n",
+    )
+    .unwrap();
+    make_transcript(
+        "root-conv",
+        concat!(
+            r#"{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\nFix login\n</USER_REQUEST>"}"#,
+            "\n",
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","content":"Working on root"}"#,
+            "\n"
+        ),
+    );
+
+    for (event, message) in [
+        ("session-start", Some("Fix login")),
+        ("prompt-submit", Some("Fix login")),
+        ("stop", None),
+    ] {
+        let r = c.request(Request::AgentHook {
+            pane,
+            agent: "agy".into(),
+            event: event.into(),
+            session_id: Some("root-conv".into()),
+            message: message.map(str::to_owned),
+            transcript_path: None,
+            pgrp,
+        });
+        assert!(matches!(r, Ok(Response::Ok)), "{r:?}");
+    }
+
+    let a = agent(&c, pane).expect("root agy agent");
+    assert_eq!(a.session_id.as_deref(), Some("root-conv"));
+    assert_eq!(a.topic.as_deref(), Some("Root Session Title"));
+    assert_eq!(a.turns, 1);
+    assert_eq!(a.status, AgentStatus::Done);
+
+    match c.request(Request::SubscribeAgent {
+        pane,
+        limit: Some(50),
+    }) {
+        Ok(Response::AgentStream(snap)) => {
+            assert!(
+                snap.items.iter().any(|item| matches!(
+                    &item.kind,
+                    AgentItemKind::Assistant { text } if text == "Working on root"
+                )),
+                "expected root-conv transcript items, got {:?}",
+                snap.items
+            );
+        }
+        other => panic!("expected AgentStream snapshot, got {other:?}"),
+    }
+    c.request(Request::UnsubscribeAgent { pane }).unwrap();
+
+    // `SubscribeAgent` above acknowledged the finished turn (`Done` -> `Idle`).
+    assert_eq!(agent(&c, pane).unwrap().status, AgentStatus::Idle);
+
+    // 2. Drain events, then send both pathless and path-bearing subagent hooks over socket.
+    while rx.try_recv().is_ok() {}
+    let sub2_tx = make_transcript(
+        "sub-2",
+        "{\"step_index\":0,\"type\":\"SYSTEM_SDK\",\"content\":\"subagent\"}\n",
+    );
+    for (sid, event, tx_path) in [
+        ("sub-1", "session-start", None),
+        ("sub-1", "prompt-submit", None),
+        ("sub-1", "stop", None),
+        (
+            "sub-2",
+            "session-start",
+            Some(sub2_tx.display().to_string()),
+        ),
+        ("sub-2", "stop", Some(sub2_tx.display().to_string())),
+    ] {
+        let r = c.request(Request::AgentHook {
+            pane,
+            agent: "agy".into(),
+            event: event.into(),
+            session_id: Some(sid.into()),
+            message: None,
+            transcript_path: tx_path,
+            pgrp,
+        });
+        assert!(matches!(r, Ok(Response::Ok)), "{r:?}");
+    }
+
+    let quiet_until = Instant::now() + Duration::from_millis(300);
+    while let Ok(ev) = rx.recv_deadline(quiet_until) {
+        match ev {
+            Event::PaneInfo(i) if i.id == pane => {
+                panic!("subagent hook must not emit Event::PaneInfo: {i:?}");
+            }
+            Event::Notify { pane: p, .. } | Event::NotifyPrompt { pane: p, .. } if p == pane => {
+                panic!("subagent hook must not emit Notify* event");
+            }
+            _ => {}
+        }
+    }
+
+    let preserved = agent(&c, pane).expect("root agy agent preserved");
+    assert_eq!(preserved.session_id.as_deref(), Some("root-conv"));
+    assert_eq!(preserved.topic.as_deref(), Some("Root Session Title"));
+    assert_eq!(preserved.turns, 1);
+    assert_eq!(preserved.status, AgentStatus::Idle);
+    match c.request(Request::SubscribeAgent {
+        pane,
+        limit: Some(50),
+    }) {
+        Ok(Response::AgentStream(snap)) => {
+            assert!(
+                snap.items.iter().any(|item| matches!(
+                    &item.kind,
+                    AgentItemKind::Assistant { text } if text == "Working on root"
+                )),
+                "subagent hooks clobbered AgentStream: {:?}",
+                snap.items
+            );
+        }
+        other => panic!("expected AgentStream snapshot, got {other:?}"),
+    }
+    c.request(Request::UnsubscribeAgent { pane }).unwrap();
+
+    // 3. Genuine `/new` root switch: release old lock, lock new root, verify Event::PaneInfo updates.
+    drop(root_lock);
+    let _new_lock = lock_root("new-root-conv");
+    std::fs::write(
+        annotations.join("new-root-conv.pbtxt"),
+        "title: \"Resumed Session Title\"\n",
+    )
+    .unwrap();
+    make_transcript(
+        "new-root-conv",
+        "{\"step_index\":0,\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nStart new task\\n</USER_REQUEST>\"}\n",
+    );
+    while rx.try_recv().is_ok() {}
+
+    let r = c.request(Request::AgentHook {
+        pane,
+        agent: "agy".into(),
+        event: "session-start".into(),
+        session_id: Some("new-root-conv".into()),
+        message: None,
+        transcript_path: None,
+        pgrp,
+    });
+    assert!(matches!(r, Ok(Response::Ok)), "{r:?}");
+
+    let switch_deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_switched = false;
+    while Instant::now() < switch_deadline {
+        if let Ok(Event::PaneInfo(i)) = rx.recv_deadline(switch_deadline)
+            && i.id == pane
+            && i.agent
+                .as_ref()
+                .is_some_and(|a| a.session_id.as_deref() == Some("new-root-conv"))
+        {
+            assert_eq!(
+                i.agent.as_ref().and_then(|a| a.topic.as_deref()),
+                Some("Resumed Session Title")
+            );
+            saw_switched = true;
+            break;
+        }
+    }
+    assert!(
+        saw_switched,
+        "did not observe Event::PaneInfo switching to new-root-conv"
+    );
+
+    match c.request(Request::SubscribeAgent {
+        pane,
+        limit: Some(50),
+    }) {
+        Ok(Response::AgentStream(snap)) => {
+            assert!(
+                snap.items.iter().any(|item| matches!(
+                    &item.kind,
+                    AgentItemKind::User { text } if text == "Start new task"
+                )),
+                "expected new-root-conv transcript item, got {:?}",
+                snap.items
+            );
+        }
+        other => panic!("expected AgentStream snapshot, got {other:?}"),
+    }
+}
