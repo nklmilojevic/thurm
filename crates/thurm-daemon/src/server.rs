@@ -314,6 +314,7 @@ fn handle_client_with_timeouts(daemon: Arc<Daemon>, stream: UnixStream, timeouts
     let counter = Arc::downgrade(&client);
     let last_written = client.last_written.clone();
     let deflate = client.deflate.clone();
+    let deflate_v2 = client.deflate_v2.clone();
     let Ok(writer) = std::thread::Builder::new()
         .name(format!("client-{}-writer", client.id))
         .spawn(move || {
@@ -323,32 +324,22 @@ fn handle_client_with_timeouts(daemon: Arc<Daemon>, stream: UnixStream, timeouts
                 at: last_written,
             };
             let mut w = BufWriter::with_capacity(256 * 1024, socket);
-            let written = |msg: &ServerMessage| {
-                let Some(counter) = counter.upgrade() else {
-                    return;
-                };
-                counter.queued.fetch_sub(
-                    crate::daemon::message_weight(msg).min(counter.queued.load(Ordering::Relaxed)),
-                    Ordering::Relaxed,
-                );
-                counter.clip_written(msg);
-            };
             let mut write_failed = false;
-            'write: while let Ok(msg) = rx.recv() {
-                if write_msg(&mut w, &msg, &deflate).is_err() {
-                    write_failed = true;
-                    break;
-                }
-                written(&msg);
-                let mut batch = 1;
-                // Drain whatever else is queued before flushing.
-                while let Ok(msg) = rx.try_recv() {
-                    if write_msg(&mut w, &msg, &deflate).is_err() {
+            let mut batch: Vec<ServerMessage> = Vec::with_capacity(64);
+            while rx.pop_batch(&mut batch, 64) {
+                let mut sent = 0usize;
+                for msg in batch.drain(..) {
+                    if write_msg(&mut w, &msg, &deflate, &deflate_v2).is_err() {
                         write_failed = true;
-                        break 'write;
+                        break;
                     }
-                    written(&msg);
-                    batch += 1;
+                    if let Some(counter) = counter.upgrade() {
+                        counter.mark_written(&msg);
+                    }
+                    sent += 1;
+                }
+                if write_failed {
+                    break;
                 }
                 if std::io::Write::flush(&mut w).is_err() {
                     write_failed = true;
@@ -356,7 +347,7 @@ fn handle_client_with_timeouts(daemon: Arc<Daemon>, stream: UnixStream, timeouts
                 }
                 if let Some(counter) = counter.upgrade() {
                     let pending = &counter.unflushed;
-                    let flushed = |n: usize| Some(n.saturating_sub(batch));
+                    let flushed = |n: usize| Some(n.saturating_sub(sent));
                     let _ = pending.try_update(Ordering::AcqRel, Ordering::Acquire, flushed);
                 }
             }
@@ -535,8 +526,10 @@ fn write_msg<W: std::io::Write>(
     w: &mut W,
     msg: &ServerMessage,
     deflate: &AtomicBool,
+    deflate_v2: &AtomicBool,
 ) -> std::io::Result<()> {
-    let buf = codec::encode_frame(msg, deflate.load(Ordering::Relaxed))?;
+    let mode = crate::daemon::deflate_mode_from(deflate, deflate_v2);
+    let buf = codec::encode_frame_mode(msg, mode)?;
     w.write_all(&buf)
 }
 

@@ -74,7 +74,59 @@ impl Drop for QueueGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WritePriority {
+    High,
+    Normal,
+    Bulk,
+}
+
+const HIGH_BURST_FRAMES: usize = 16;
+const HIGH_BURST_BYTES: usize = 256 * 1024;
+const NORMAL_BURST_FRAMES: usize = 8;
+const NORMAL_BURST_BYTES: usize = 512 * 1024;
+const BULK_BURST_BYTES: usize = 256 * 1024;
+
+fn request_priority(req: &Request) -> WritePriority {
+    match req {
+        Request::Input { .. }
+        | Request::Key { .. }
+        | Request::Resize { .. }
+        | Request::Ping
+        | Request::Mouse { .. }
+        | Request::Wheel { .. }
+        | Request::Paste { .. }
+        | Request::Scroll { .. }
+        | Request::Selection { .. }
+        | Request::ClearScrollback { .. }
+        | Request::ClearScreen { .. }
+        | Request::Reset { .. }
+        | Request::Focus { .. }
+        | Request::OwnPanes { .. }
+        | Request::DisownPanes { .. }
+        | Request::Subscribe { .. }
+        | Request::Unsubscribe { .. }
+        | Request::AttachTerminal { .. }
+        | Request::DetachTerminal { .. }
+        | Request::AnswerPermission { .. }
+        | Request::Hello { .. }
+        | Request::StreamOpen { .. }
+        | Request::ClipboardReply { .. }
+        | Request::Shutdown { .. } => WritePriority::High,
+        Request::WriteTempFile { .. }
+        | Request::GitDiff { .. }
+        | Request::AgentStreamPage { .. }
+        | Request::ApplyLayout { .. }
+        | Request::ClipboardSet { .. }
+        | Request::ClipboardClear { .. }
+        | Request::ClipboardAnswer { .. } => WritePriority::Bulk,
+        _ => WritePriority::Normal,
+    }
+}
+
 struct WriteJob {
+    seq: u64,
+    priority: WritePriority,
     buf: Vec<u8>,
     offset: usize,
     started: bool,
@@ -88,17 +140,193 @@ struct WriteJob {
     _guard: QueueGuard,
 }
 
-enum WriteCmd {
-    Job(WriteJob),
-    Flush(Sender<()>),
-    FlushAndShutdown(Sender<()>),
+struct FlushBarrier {
+    seq: u64,
+    shutdown: bool,
+    done: Sender<()>,
 }
 
 struct Outbox {
-    queue: VecDeque<WriteCmd>,
+    partial_front: Option<WriteJob>,
+    high: VecDeque<WriteJob>,
+    normal: VecDeque<WriteJob>,
+    bulk: VecDeque<WriteJob>,
+    flushes: VecDeque<FlushBarrier>,
+    next_seq: u64,
+    active_direct_seq: Option<u64>,
+    high_run_frames: usize,
+    high_run_bytes: usize,
+    normal_run_frames: usize,
+    normal_run_bytes: usize,
+    bulk_run_bytes: usize,
     writer_busy: bool,
     closed: bool,
     shutdown_now: bool,
+}
+
+impl Outbox {
+    fn alloc_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    fn is_completely_empty(&self) -> bool {
+        self.partial_front.is_none()
+            && self.high.is_empty()
+            && self.normal.is_empty()
+            && self.bulk.is_empty()
+            && self.flushes.is_empty()
+    }
+
+    fn clear_all(&mut self) {
+        self.partial_front = None;
+        self.high.clear();
+        self.normal.clear();
+        self.bulk.clear();
+        self.flushes.clear();
+    }
+
+    fn push_job(&mut self, priority: WritePriority, job: WriteJob) {
+        match priority {
+            WritePriority::High => self.high.push_back(job),
+            WritePriority::Normal => self.normal.push_back(job),
+            WritePriority::Bulk => self.bulk.push_back(job),
+        }
+    }
+
+    fn min_pending_seq(&self) -> Option<u64> {
+        [
+            self.active_direct_seq,
+            self.partial_front.as_ref().map(|j| j.seq),
+            self.high.front().map(|j| j.seq),
+            self.normal.front().map(|j| j.seq),
+            self.bulk.front().map(|j| j.seq),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    fn has_ready_flush(&self) -> bool {
+        let Some(barrier) = self.flushes.front() else {
+            return false;
+        };
+        self.min_pending_seq()
+            .is_none_or(|min_seq| barrier.seq < min_seq)
+    }
+
+    fn pop_ready_flush(&mut self) -> Option<FlushBarrier> {
+        if self.has_ready_flush() {
+            self.flushes.pop_front()
+        } else {
+            None
+        }
+    }
+
+    fn next_lane(&self) -> Option<WritePriority> {
+        let has_high = !self.high.is_empty();
+        let has_normal = !self.normal.is_empty();
+        let has_bulk = !self.bulk.is_empty();
+        if has_high
+            && ((!has_normal && !has_bulk)
+                || (self.high_run_frames < HIGH_BURST_FRAMES
+                    && self.high_run_bytes < HIGH_BURST_BYTES))
+        {
+            Some(WritePriority::High)
+        } else if has_normal
+            && (!has_bulk
+                || (self.normal_run_frames < NORMAL_BURST_FRAMES
+                    && self.normal_run_bytes < NORMAL_BURST_BYTES))
+        {
+            Some(WritePriority::Normal)
+        } else if has_bulk {
+            Some(WritePriority::Bulk)
+        } else {
+            None
+        }
+    }
+
+    fn peek_next_lane_and_job(&self) -> Option<(WritePriority, &WriteJob)> {
+        if let Some(job) = &self.partial_front {
+            return Some((job.priority, job));
+        }
+        match self.next_lane()? {
+            WritePriority::High => self.high.front().map(|j| (WritePriority::High, j)),
+            WritePriority::Normal => self.normal.front().map(|j| (WritePriority::Normal, j)),
+            WritePriority::Bulk => self.bulk.front().map(|j| (WritePriority::Bulk, j)),
+        }
+    }
+
+    fn pop_next_job(&mut self) -> Option<WriteJob> {
+        if let Some(job) = self.partial_front.take() {
+            return Some(job);
+        }
+        match self.next_lane()? {
+            WritePriority::High => {
+                let has_other = !self.normal.is_empty() || !self.bulk.is_empty();
+                let job = self.high.pop_front()?;
+                if has_other {
+                    self.high_run_frames += 1;
+                    self.high_run_bytes += job.buf.len();
+                } else {
+                    self.high_run_frames = 0;
+                    self.high_run_bytes = 0;
+                }
+                Some(job)
+            }
+            WritePriority::Normal => {
+                let has_high = !self.high.is_empty();
+                let has_bulk = !self.bulk.is_empty();
+                let job = self.normal.pop_front()?;
+                if !has_bulk && !has_high {
+                    self.high_run_frames = 0;
+                    self.high_run_bytes = 0;
+                    self.normal_run_frames = 0;
+                    self.normal_run_bytes = 0;
+                } else {
+                    self.normal_run_frames += 1;
+                    self.normal_run_bytes += job.buf.len();
+                    if !has_bulk
+                        && (self.normal.is_empty()
+                            || self.normal_run_frames >= NORMAL_BURST_FRAMES
+                            || self.normal_run_bytes >= NORMAL_BURST_BYTES)
+                    {
+                        self.high_run_frames = 0;
+                        self.high_run_bytes = 0;
+                        self.normal_run_frames = 0;
+                        self.normal_run_bytes = 0;
+                    }
+                }
+                Some(job)
+            }
+            WritePriority::Bulk => {
+                let job = self.bulk.pop_front()?;
+                self.bulk_run_bytes += job.buf.len();
+                if self.bulk.is_empty()
+                    || self.bulk_run_bytes >= BULK_BURST_BYTES
+                    || !self.high.is_empty()
+                    || !self.normal.is_empty()
+                {
+                    self.high_run_frames = 0;
+                    self.high_run_bytes = 0;
+                    self.normal_run_frames = 0;
+                    self.normal_run_bytes = 0;
+                    self.bulk_run_bytes = 0;
+                }
+                Some(job)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn total_queued_cmds(&self) -> usize {
+        usize::from(self.partial_front.is_some())
+            + self.high.len()
+            + self.normal.len()
+            + self.bulk.len()
+            + self.flushes.len()
+    }
 }
 
 struct OutboxState {
@@ -110,7 +338,18 @@ impl OutboxState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             mu: Mutex::new(Outbox {
-                queue: VecDeque::new(),
+                partial_front: None,
+                high: VecDeque::new(),
+                normal: VecDeque::new(),
+                bulk: VecDeque::new(),
+                flushes: VecDeque::new(),
+                next_seq: 1,
+                active_direct_seq: None,
+                high_run_frames: 0,
+                high_run_bytes: 0,
+                normal_run_frames: 0,
+                normal_run_bytes: 0,
+                bulk_run_bytes: 0,
                 writer_busy: false,
                 closed: false,
                 shutdown_now: false,
@@ -125,7 +364,8 @@ impl OutboxState {
         if immediate {
             ob.shutdown_now = true;
             ob.writer_busy = false;
-            ob.queue.clear();
+            ob.active_direct_seq = None;
+            ob.clear_all();
         }
         self.cv.notify_all();
     }
@@ -1275,7 +1515,12 @@ impl Client {
             if ob.closed {
                 return Err(ClientError::Disconnected);
             }
-            ob.queue.push_back(WriteCmd::Flush(done_tx));
+            let seq = ob.next_seq.saturating_sub(1);
+            ob.flushes.push_back(FlushBarrier {
+                seq,
+                shutdown: false,
+                done: done_tx,
+            });
             self.outbox.cv.notify_one();
         }
         match timeout {
@@ -1376,36 +1621,46 @@ impl Client {
 
     fn submit_write(
         &self,
+        priority: WritePriority,
         buf: Vec<u8>,
         deadline: Option<Instant>,
         done: Option<Sender<Result<(), ClientError>>>,
         state: Option<Arc<AtomicU8>>,
         mut guard: QueueGuard,
     ) -> Result<bool, ClientError> {
-        {
+        let seq = {
             let mut ob = self.outbox.mu.lock();
             if ob.closed {
                 return Err(ClientError::Disconnected);
             }
-            if !ob.writer_busy
-                && ob.queue.is_empty()
+            let seq = ob.alloc_seq();
+            if priority != WritePriority::Bulk
+                && !ob.writer_busy
+                && ob.is_completely_empty()
                 && deadline.is_none_or(|d| Instant::now() < d)
             {
                 ob.writer_busy = true;
+                ob.active_direct_seq = Some(seq);
+                seq
             } else {
-                ob.queue.push_back(WriteCmd::Job(WriteJob {
-                    buf,
-                    offset: 0,
-                    started: false,
-                    deadline,
-                    done,
-                    state,
-                    _guard: guard,
-                }));
+                ob.push_job(
+                    priority,
+                    WriteJob {
+                        seq,
+                        priority,
+                        buf,
+                        offset: 0,
+                        started: false,
+                        deadline,
+                        done,
+                        state,
+                        _guard: guard,
+                    },
+                );
                 self.outbox.cv.notify_one();
                 return Ok(false);
             }
-        }
+        };
 
         let mut offset = 0usize;
         let mut err: Option<std::io::Error> = None;
@@ -1434,8 +1689,9 @@ impl Client {
 
         if offset == buf.len() {
             let mut ob = self.outbox.mu.lock();
+            ob.active_direct_seq = None;
             ob.writer_busy = false;
-            if !ob.queue.is_empty() {
+            if !ob.is_completely_empty() {
                 self.outbox.cv.notify_one();
             }
             return Ok(true);
@@ -1444,8 +1700,9 @@ impl Client {
         if let Some(e) = err {
             if e.kind() == std::io::ErrorKind::TimedOut && offset == 0 {
                 let mut ob = self.outbox.mu.lock();
+                ob.active_direct_seq = None;
                 ob.writer_busy = false;
-                if !ob.queue.is_empty() {
+                if !ob.is_completely_empty() {
                     self.outbox.cv.notify_one();
                 }
                 return Err(ClientError::Timeout);
@@ -1454,10 +1711,11 @@ impl Client {
             let _ = self.closer.shutdown(std::net::Shutdown::Both);
             {
                 let mut ob = self.outbox.mu.lock();
+                ob.active_direct_seq = None;
                 ob.writer_busy = false;
                 ob.closed = true;
                 ob.shutdown_now = true;
-                ob.queue.clear();
+                ob.clear_all();
                 self.outbox.cv.notify_all();
             }
             return Err(if e.kind() == std::io::ErrorKind::TimedOut {
@@ -1467,7 +1725,8 @@ impl Client {
             });
         }
 
-        // Hit WouldBlock before finishing: hand remainder to writer thread at the front of the queue.
+        // Hit WouldBlock before finishing: pin remainder in `partial_front` so neither High nor
+        // Normal/Bulk frames can overtake a half-written frame on the wire.
         if offset > 0 {
             guard.counter.fetch_sub(offset, Ordering::AcqRel);
             guard.bytes -= offset;
@@ -1477,11 +1736,14 @@ impl Client {
         }
         let mut ob = self.outbox.mu.lock();
         if ob.closed {
+            ob.active_direct_seq = None;
             ob.writer_busy = false;
             self.outbox.cv.notify_all();
             return Err(ClientError::Disconnected);
         }
-        ob.queue.push_front(WriteCmd::Job(WriteJob {
+        ob.partial_front = Some(WriteJob {
+            seq,
+            priority,
             buf,
             offset,
             started: offset > 0,
@@ -1489,17 +1751,19 @@ impl Client {
             done,
             state,
             _guard: guard,
-        }));
+        });
+        ob.active_direct_seq = None;
         ob.writer_busy = false;
         self.outbox.cv.notify_one();
         Ok(false)
     }
 
-    /// Writes `env` directly if the socket is idle, else through the FIFO writer thread, giving
+    /// Writes `env` directly if the socket is idle, else through the priority writer thread, giving
     /// up at `deadline` (waiting in the queue included). A write cut off mid-message would leave
     /// the stream out of step, so a timeout once writing began closes the connection; one before
     /// (queued behind an earlier frame, or an expired deadline) only fails this request.
     fn write_by(&self, env: &Envelope, deadline: Option<Instant>) -> Result<(), ClientError> {
+        let priority = request_priority(&env.request);
         let buf = self.encode_checked(env)?;
         if let Some(d) = deadline
             && d.saturating_duration_since(Instant::now()).is_zero()
@@ -1509,7 +1773,7 @@ impl Client {
         let guard = self.reserve_write_bytes(buf.len())?;
         let (done_tx, done_rx) = bounded(1);
         let state = deadline.map(|_| Arc::new(AtomicU8::new(WRITE_QUEUED)));
-        if self.submit_write(buf, deadline, Some(done_tx), state.clone(), guard)? {
+        if self.submit_write(priority, buf, deadline, Some(done_tx), state.clone(), guard)? {
             return Ok(());
         }
         match deadline {
@@ -1581,9 +1845,11 @@ impl Client {
     /// caller on socket I/O, rejecting with [`ClientError::QueueFull`] if the outgoing byte
     /// budget ([`MAX_QUEUED_WRITE_BYTES`]) is exhausted.
     pub fn send(&self, request: Request) -> Result<(), ClientError> {
+        let priority = request_priority(&request);
         let buf = self.encode_checked(&Envelope { id: 0, request })?;
         let guard = self.reserve_write_bytes(buf.len())?;
-        self.submit_write(buf, None, None, None, guard).map(|_| ())
+        self.submit_write(priority, buf, None, None, None, guard)
+            .map(|_| ())
     }
 
     /// The daemon's capabilities, from its answer to the Hello.
@@ -1767,6 +2033,11 @@ fn run_writer(stream: UnixStream, outbox: Arc<OutboxState>, writer_alive: Arc<At
         }
     };
 
+    enum WriterWork {
+        Flush(FlushBarrier),
+        Job(WriteJob),
+    }
+
     loop {
         let mut current = {
             let mut ob = outbox.mu.lock();
@@ -1774,31 +2045,35 @@ fn run_writer(stream: UnixStream, outbox: Arc<OutboxState>, writer_alive: Arc<At
                 if ob.shutdown_now {
                     return;
                 }
-                if !ob.writer_busy
-                    && let Some(cmd) = ob.queue.pop_front()
-                {
-                    ob.writer_busy = true;
-                    break Some(cmd);
+                if !ob.writer_busy {
+                    if let Some(barrier) = ob.pop_ready_flush() {
+                        ob.writer_busy = true;
+                        break WriterWork::Flush(barrier);
+                    }
+                    if let Some(job) = ob.pop_next_job() {
+                        ob.writer_busy = true;
+                        break WriterWork::Job(job);
+                    }
                 }
                 outbox.cv.wait(&mut ob);
             }
         };
 
-        while let Some(cmd) = current.take() {
-            match cmd {
-                WriteCmd::Flush(done) => {
+        let mut batch_frames = 0usize;
+        loop {
+            match current {
+                WriterWork::Flush(barrier) => {
+                    batch_frames = 0;
                     let ok = flush_batch(&mut writer, &mut pending_dones, &mut pending_guards);
                     if !ok {
                         return;
                     }
-                    let _ = done.send(());
+                    let _ = barrier.done.send(());
+                    if barrier.shutdown {
+                        return;
+                    }
                 }
-                WriteCmd::FlushAndShutdown(done) => {
-                    let _ = flush_batch(&mut writer, &mut pending_dones, &mut pending_guards);
-                    let _ = done.send(());
-                    return;
-                }
-                WriteCmd::Job(mut job) => {
+                WriterWork::Job(mut job) => {
                     let cancelled = if !job.started {
                         if let Some(state) = &job.state {
                             if job.deadline.is_some_and(|d| Instant::now() >= d) {
@@ -1857,29 +2132,43 @@ fn run_writer(stream: UnixStream, outbox: Arc<OutboxState>, writer_alive: Arc<At
                                 pending_dones.push(done);
                             }
                             pending_guards.push(job._guard);
+                            batch_frames += 1;
 
-                            let next_batchable = {
+                            let has_pending_dones = !pending_dones.is_empty();
+                            let buf_rem = writer.capacity().saturating_sub(writer.buffer().len());
+                            let next_batchable = if has_pending_dones && batch_frames >= 16 {
+                                None
+                            } else {
                                 let mut ob = outbox.mu.lock();
                                 if ob.shutdown_now {
                                     return;
                                 }
-                                if matches!(
-                                    ob.queue.front(),
-                                    Some(WriteCmd::Job(j)) if j.deadline.is_none() && j.offset == 0
-                                ) {
-                                    ob.queue.pop_front()
+                                if !ob.has_ready_flush()
+                                    && matches!(
+                                        ob.peek_next_lane_and_job(),
+                                        Some((prio, j))
+                                            if j.deadline.is_none()
+                                                && j.offset == 0
+                                                && (!has_pending_dones
+                                                    || (prio != WritePriority::Bulk
+                                                        && j.buf.len() <= buf_rem))
+                                    )
+                                {
+                                    ob.pop_next_job()
                                 } else {
                                     None
                                 }
                             };
                             if let Some(next) = next_batchable {
-                                current = Some(next);
+                                current = WriterWork::Job(next);
                                 continue;
                             }
+                            batch_frames = 0;
                             if !flush_batch(&mut writer, &mut pending_dones, &mut pending_guards) {
                                 return;
                             }
                         } else {
+                            batch_frames = 0;
                             if !flush_batch(&mut writer, &mut pending_dones, &mut pending_guards) {
                                 if let Some(done) = job.done {
                                     let _ = done.send(Err(ClientError::Disconnected));
@@ -1912,8 +2201,10 @@ fn run_writer(stream: UnixStream, outbox: Arc<OutboxState>, writer_alive: Arc<At
             if ob.shutdown_now {
                 return;
             }
-            if let Some(next) = ob.queue.pop_front() {
-                current = Some(next);
+            if let Some(barrier) = ob.pop_ready_flush() {
+                current = WriterWork::Flush(barrier);
+            } else if let Some(next) = ob.pop_next_job() {
+                current = WriterWork::Job(next);
             } else {
                 ob.writer_busy = false;
                 break;
@@ -1991,7 +2282,12 @@ impl Drop for Client {
                     false
                 } else {
                     ob.closed = true;
-                    ob.queue.push_back(WriteCmd::FlushAndShutdown(done_tx));
+                    let seq = ob.next_seq.saturating_sub(1);
+                    ob.flushes.push_back(FlushBarrier {
+                        seq,
+                        shutdown: true,
+                        done: done_tx,
+                    });
                     self.outbox.cv.notify_all();
                     true
                 }
@@ -3300,7 +3596,7 @@ mod tests {
         let _ = send_ev_tx.send(());
         in_ev_rx.recv_timeout(Duration::from_secs(2)).unwrap();
         let wait_queued = Instant::now();
-        while client.outbox.mu.lock().queue.len() < 2 {
+        while client.outbox.mu.lock().total_queued_cmds() < 2 {
             assert!(
                 wait_queued.elapsed() < Duration::from_secs(2),
                 "expected flush + request queued behind stalled writer"
@@ -3337,7 +3633,7 @@ mod tests {
             let ob = client.outbox.mu.lock();
             assert!(ob.closed);
             assert!(!ob.writer_busy);
-            assert!(ob.queue.is_empty());
+            assert!(ob.is_completely_empty());
         }
         assert!(!client.is_alive());
 
@@ -3404,7 +3700,7 @@ mod tests {
         let flush_client = client.clone();
         let flush_thread = std::thread::spawn(move || flush_client.flush(None));
         let wait_queued = Instant::now();
-        while client.outbox.mu.lock().queue.is_empty() {
+        while client.outbox.mu.lock().is_completely_empty() {
             assert!(
                 wait_queued.elapsed() < Duration::from_secs(2),
                 "expected flush queued behind stalled writer"
@@ -3426,7 +3722,7 @@ mod tests {
             let ob = client.outbox.mu.lock();
             assert!(ob.closed);
             assert!(!ob.writer_busy);
-            assert!(ob.queue.is_empty());
+            assert!(ob.is_completely_empty());
         }
         assert!(!client.is_alive());
         assert!(matches!(
@@ -3594,5 +3890,848 @@ mod tests {
 
         let _ = stop_tx.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn high_priority_preempts_queued_bulk_without_starving_bulk() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (read_go_tx, read_go_rx) = crossbeam_channel::bounded::<()>(1);
+        let (received_tx, received_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = read_go_rx.recv();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = received_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(stream, "prio-test", false, &[], |_| {}, || {}).unwrap();
+        // Hold the writer in `writer_busy` with a large `High` write or stall socket first, then
+        // enqueue Bulk frames and High frames behind it.
+        // First saturate the socket buffer so `writer_busy` becomes true on a Bulk write,
+        // or fill `Bulk` directly while `writer_busy = true`.
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = true;
+        }
+        for i in 0..4u32 {
+            client
+                .send(Request::WriteTempFile {
+                    name: format!("bulk-{i}.bin"),
+                    data: vec![b'b'; 256 * 1024],
+                })
+                .unwrap();
+        }
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: b"urgent-key".to_vec(),
+            })
+            .unwrap();
+        client.send(Request::Ping).unwrap();
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = false;
+            client.outbox.cv.notify_one();
+        }
+        let _ = read_go_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        let order: Vec<Request> = received_rx.try_iter().collect();
+        assert_eq!(order.len(), 6);
+        assert!(matches!(order[0], Request::Input { .. }), "{order:?}");
+        assert!(matches!(order[1], Request::Ping), "{order:?}");
+        for req in &order[2..] {
+            assert!(matches!(req, Request::WriteTempFile { .. }), "{order:?}");
+        }
+    }
+
+    #[test]
+    fn direct_write_partial_wouldblock_stays_ahead_of_high() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (received_tx, received_rx) = crossbeam_channel::unbounded::<Request>();
+        let (read_go_tx, read_go_rx) = crossbeam_channel::bounded::<()>(1);
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = read_go_rx.recv();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = received_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(stream, "partial-test", false, &[], |_| {}, || {}).unwrap();
+        // Send a multi-MB `Normal` frame (`Subscribe` or `OwnPanes`? Use `RunCommand` which is
+        // `Normal` and can hold a huge command string to force direct-write `WouldBlock`).
+        let big_cmd = "x".repeat(4 * 1024 * 1024);
+        client
+            .send(Request::RunCommand {
+                pane: Some(9),
+                name: big_cmd.clone(),
+            })
+            .unwrap();
+        // Immediately queue a `High` frame (`Ping`) right after the partial `Normal` frame.
+        client.send(Request::Ping).unwrap();
+
+        let _ = read_go_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        let order: Vec<Request> = received_rx.try_iter().collect();
+        assert_eq!(order.len(), 2);
+        assert!(
+            matches!(&order[0], Request::RunCommand { pane: Some(9), name } if name.len() == big_cmd.len()),
+            "partial Normal frame must finish before High frame: {order:?}"
+        );
+        assert!(matches!(order[1], Request::Ping));
+    }
+
+    #[test]
+    fn flush_drains_all_three_priority_lanes() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (received_tx, received_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = received_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(stream, "flush-test", false, &[], |_| {}, || {}).unwrap();
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = true;
+        }
+        client
+            .send(Request::WriteTempFile {
+                name: "a.txt".into(),
+                data: vec![1; 1024],
+            })
+            .unwrap();
+        client.send(Request::ListPanes).unwrap();
+        client.send(Request::Ping).unwrap();
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = false;
+            client.outbox.cv.notify_one();
+        }
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        let order: Vec<Request> = received_rx.try_iter().collect();
+        assert_eq!(order.len(), 3);
+        assert!(matches!(order[0], Request::Ping));
+        assert!(matches!(order[1], Request::ListPanes));
+        assert!(matches!(order[2], Request::WriteTempFile { .. }));
+    }
+
+    #[test]
+    fn solo_high_pops_do_not_starve_high_against_normal_when_bulk_empty() {
+        let outbox = OutboxState::new();
+        let counter = Arc::new(AtomicUsize::new(0));
+        let make_job = |ob: &mut Outbox, priority: WritePriority| {
+            let seq = ob.alloc_seq();
+            WriteJob {
+                seq,
+                priority,
+                buf: vec![1; 16],
+                offset: 0,
+                started: false,
+                deadline: None,
+                done: None,
+                state: None,
+                _guard: QueueGuard {
+                    counter: counter.clone(),
+                    bytes: 0,
+                },
+            }
+        };
+
+        let mut ob = outbox.mu.lock();
+        // Pop 20 solo High jobs while Normal and Bulk are empty.
+        for _ in 0..20 {
+            let job = make_job(&mut ob, WritePriority::High);
+            ob.push_job(WritePriority::High, job);
+            let popped = ob.pop_next_job().unwrap();
+            assert_eq!(popped.priority, WritePriority::High);
+        }
+
+        // Now queue Normal and High with Bulk empty: High must still preempt Normal.
+        let n = make_job(&mut ob, WritePriority::Normal);
+        ob.push_job(WritePriority::Normal, n);
+        let h = make_job(&mut ob, WritePriority::High);
+        ob.push_job(WritePriority::High, h);
+        assert_eq!(ob.pop_next_job().unwrap().priority, WritePriority::High);
+        assert_eq!(ob.pop_next_job().unwrap().priority, WritePriority::Normal);
+
+        // Saturated High + Normal with empty Bulk must alternate 16 High : 8 Normal.
+        for _ in 0..40 {
+            let n = make_job(&mut ob, WritePriority::Normal);
+            ob.push_job(WritePriority::Normal, n);
+            let h = make_job(&mut ob, WritePriority::High);
+            ob.push_job(WritePriority::High, h);
+        }
+        let mut drained = Vec::new();
+        while let Some(job) = ob.pop_next_job() {
+            drained.push(job.priority);
+        }
+        assert_eq!(drained.len(), 80);
+        assert!(drained[0..16].iter().all(|&p| p == WritePriority::High));
+        assert!(drained[16..24].iter().all(|&p| p == WritePriority::Normal));
+        assert!(drained[24..40].iter().all(|&p| p == WritePriority::High));
+        assert!(drained[40..48].iter().all(|&p| p == WritePriority::Normal));
+        assert!(drained[48..56].iter().all(|&p| p == WritePriority::High));
+        assert!(drained[56..80].iter().all(|&p| p == WritePriority::Normal));
+    }
+
+    #[test]
+    fn request_ping_completes_promptly_under_bulk_flood() {
+        use std::os::fd::AsRawFd;
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let small: libc::c_int = 4096;
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&raw const small).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                peer.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&raw const small).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+
+        let (first_bulk_tx, first_bulk_rx) = crossbeam_channel::bounded::<()>(1);
+        let (ping_seen_tx, ping_seen_rx) = crossbeam_channel::bounded::<usize>(1);
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+
+            let mut first_bulk_tx = Some(first_bulk_tx);
+            let mut bulk_seen = 0usize;
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                match env.request {
+                    Request::Ping => {
+                        let _ = ping_seen_tx.send(bulk_seen);
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    Request::WriteTempFile { .. } => {
+                        bulk_seen += 1;
+                        if let Some(tx) = first_bulk_tx.take() {
+                            let _ = tx.send(());
+                        }
+                        // Slow peer read pace so `Bulk` stays queued across multiple frames.
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client =
+            Client::from_stream(stream, "bulk-stall-test", false, &[], |_| {}, || {}).unwrap();
+
+        for i in 0..32u32 {
+            client
+                .send(Request::WriteTempFile {
+                    name: format!("flood-{i}.bin"),
+                    data: vec![b'b'; 128 * 1024],
+                })
+                .unwrap();
+        }
+        first_bulk_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first bulk frame reached server");
+
+        let req_client = client.clone();
+        let (resp_tx, resp_rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let res = req_client.request(Request::Ping);
+            let remaining_bulk = req_client.outbox.mu.lock().bulk.len();
+            let _ = resp_tx.send((res, remaining_bulk));
+        });
+
+        let bulk_before_ping = ping_seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server must receive Ping ahead of Bulk backlog");
+        assert!(
+            bulk_before_ping < 20,
+            "Ping was delayed behind Bulk backlog: {bulk_before_ping}"
+        );
+        let (ping_res, remaining_bulk) = resp_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("Client::request(Ping) stalled behind Bulk flush");
+        assert!(matches!(ping_res, Ok(Response::Ok)), "{ping_res:?}");
+        assert!(
+            remaining_bulk > 0,
+            "Client::request(Ping) must return while Bulk frames remain queued"
+        );
+
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pane_lifecycle_requests_are_not_overtaken_by_resize_focus_or_input() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (read_go_tx, read_go_rx) = crossbeam_channel::bounded::<()>(1);
+        let (received_tx, received_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = read_go_rx.recv();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = received_tx.send(env.request);
+            }
+        });
+
+        let client =
+            Client::from_stream(stream, "lane-order-test", false, &[], |_| {}, || {}).unwrap();
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = true;
+        }
+        let size = thurm_proto::PaneSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        client
+            .send(Request::OwnPanes {
+                panes: vec![1],
+                mode: Default::default(),
+            })
+            .unwrap();
+        client.send(Request::Resize { pane: 1, size }).unwrap();
+        client.send(Request::Subscribe { pane: 1 }).unwrap();
+        client
+            .send(Request::Focus {
+                pane: 1,
+                focused: true,
+            })
+            .unwrap();
+        client
+            .send(Request::AttachTerminal { pane: 1, size })
+            .unwrap();
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: b"ls\n".to_vec(),
+            })
+            .unwrap();
+        client.send(Request::DetachTerminal { pane: 1 }).unwrap();
+        client
+            .send(Request::Focus {
+                pane: 1,
+                focused: false,
+            })
+            .unwrap();
+        client.send(Request::Unsubscribe { pane: 1 }).unwrap();
+        client
+            .send(Request::DisownPanes { panes: vec![1] })
+            .unwrap();
+
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = false;
+            client.outbox.cv.notify_one();
+        }
+        let _ = read_go_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        let order: Vec<Request> = received_rx.try_iter().collect();
+        assert_eq!(order.len(), 10, "{order:?}");
+        assert!(matches!(order[0], Request::OwnPanes { .. }), "{order:?}");
+        assert!(matches!(order[1], Request::Resize { pane: 1, .. }), "{order:?}");
+        assert!(matches!(order[2], Request::Subscribe { pane: 1 }), "{order:?}");
+        assert!(matches!(order[3], Request::Focus { pane: 1, focused: true }), "{order:?}");
+        assert!(matches!(order[4], Request::AttachTerminal { pane: 1, .. }), "{order:?}");
+        assert!(matches!(order[5], Request::Input { pane: 1, .. }), "{order:?}");
+        assert!(matches!(order[6], Request::DetachTerminal { pane: 1 }), "{order:?}");
+        assert!(matches!(order[7], Request::Focus { pane: 1, focused: false }), "{order:?}");
+        assert!(matches!(order[8], Request::Unsubscribe { pane: 1 }), "{order:?}");
+        assert!(matches!(order[9], Request::DisownPanes { .. }), "{order:?}");
+    }
+
+    #[test]
+    fn subscribe_agent_is_not_overtaken_by_unsubscribe_agent() {
+        assert_eq!(
+            request_priority(&Request::SubscribeAgent {
+                pane: 1,
+                limit: Some(10),
+            }),
+            WritePriority::Normal
+        );
+        assert_eq!(
+            request_priority(&Request::UnsubscribeAgent { pane: 1 }),
+            WritePriority::Normal
+        );
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (read_go_tx, read_go_rx) = crossbeam_channel::bounded::<()>(1);
+        let (received_tx, received_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = read_go_rx.recv();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = received_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(
+            stream,
+            "agent-sub-lane-order-test",
+            false,
+            &[],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = true;
+        }
+        client.send(Request::GitDiff { pane: 1 }).unwrap();
+        client
+            .send(Request::SubscribeAgent {
+                pane: 1,
+                limit: Some(25),
+            })
+            .unwrap();
+        client.send(Request::UnsubscribeAgent { pane: 1 }).unwrap();
+
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = false;
+            client.outbox.cv.notify_one();
+        }
+        let _ = read_go_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        let order: Vec<Request> = received_rx.try_iter().collect();
+        assert_eq!(order.len(), 3, "{order:?}");
+        assert!(
+            matches!(order[0], Request::SubscribeAgent { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[1], Request::UnsubscribeAgent { pane: 1 }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[2], Request::GitDiff { pane: 1 }),
+            "{order:?}"
+        );
+    }
+
+    #[test]
+    fn interactive_terminal_commands_are_not_overtaken_by_input_wheel_or_mouse() {
+        assert_eq!(
+            request_priority(&Request::ClearScreen { pane: 1 }),
+            WritePriority::High
+        );
+        assert_eq!(
+            request_priority(&Request::ClearScrollback { pane: 1 }),
+            WritePriority::High
+        );
+        assert_eq!(
+            request_priority(&Request::Reset { pane: 1 }),
+            WritePriority::High
+        );
+        assert_eq!(
+            request_priority(&Request::Scroll {
+                pane: 1,
+                scroll: thurm_proto::ScrollCmd::Top,
+            }),
+            WritePriority::High
+        );
+        assert_eq!(
+            request_priority(&Request::Selection {
+                pane: 1,
+                op: thurm_proto::SelectionOp::SelectAll,
+            }),
+            WritePriority::High
+        );
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (read_go_tx, read_go_rx) = crossbeam_channel::bounded::<()>(1);
+        let (received_tx, received_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = read_go_rx.recv();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = received_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(
+            stream,
+            "interactive-lane-order-test",
+            false,
+            &[],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = true;
+        }
+        client.send(Request::ListPanes).unwrap();
+        client.send(Request::ClearScreen { pane: 1 }).unwrap();
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: b"echo hi\n".to_vec(),
+            })
+            .unwrap();
+        client.send(Request::ClearScrollback { pane: 1 }).unwrap();
+        client
+            .send(Request::Key {
+                pane: 1,
+                key: thurm_proto::KeyEvent {
+                    key: thurm_proto::Key::Char('a'),
+                    mods: 0,
+                    action: thurm_proto::KeyAction::Press,
+                    text: "a".into(),
+                    shifted: None,
+                    base_layout: None,
+                },
+            })
+            .unwrap();
+        client.send(Request::Reset { pane: 1 }).unwrap();
+        client
+            .send(Request::Paste {
+                pane: 1,
+                text: "pwd\n".into(),
+            })
+            .unwrap();
+        client
+            .send(Request::Scroll {
+                pane: 1,
+                scroll: thurm_proto::ScrollCmd::Top,
+            })
+            .unwrap();
+        client
+            .send(Request::Wheel {
+                pane: 1,
+                lines: -3,
+                col: 1,
+                row: 1,
+                mods: 0,
+            })
+            .unwrap();
+        client
+            .send(Request::Selection {
+                pane: 1,
+                op: thurm_proto::SelectionOp::SelectAll,
+            })
+            .unwrap();
+        client
+            .send(Request::Mouse {
+                pane: 1,
+                event: thurm_proto::MouseEvent {
+                    kind: thurm_proto::MouseKind::Press,
+                    button: thurm_proto::MouseButton::Left,
+                    col: 1,
+                    row: 1,
+                    right_half: false,
+                    mods: 0,
+                    clicks: 1,
+                    x: 4,
+                    y: 8,
+                },
+            })
+            .unwrap();
+
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = false;
+            client.outbox.cv.notify_one();
+        }
+        let _ = read_go_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        let order: Vec<Request> = received_rx.try_iter().collect();
+        assert_eq!(order.len(), 11, "{order:?}");
+        assert!(
+            matches!(order[0], Request::ClearScreen { pane: 1 }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[1], Request::Input { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[2], Request::ClearScrollback { pane: 1 }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[3], Request::Key { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(matches!(order[4], Request::Reset { pane: 1 }), "{order:?}");
+        assert!(
+            matches!(order[5], Request::Paste { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[6], Request::Scroll { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[7], Request::Wheel { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[8], Request::Selection { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[9], Request::Mouse { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(matches!(order[10], Request::ListPanes), "{order:?}");
+    }
+
+    #[test]
+    fn clipboard_mutations_stay_ordered_in_bulk_lane() {
+        assert_eq!(
+            request_priority(&Request::ClipboardSet {
+                pane: 1,
+                text: "x".into(),
+            }),
+            WritePriority::Bulk
+        );
+        assert_eq!(
+            request_priority(&Request::ClipboardClear { pane: 1 }),
+            WritePriority::Bulk
+        );
+        assert_eq!(
+            request_priority(&Request::ClipboardAnswer { id: 1, data: None }),
+            WritePriority::Bulk
+        );
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (read_go_tx, read_go_rx) = crossbeam_channel::bounded::<()>(1);
+        let (received_tx, received_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = read_go_rx.recv();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = received_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(
+            stream,
+            "clipboard-bulk-order-test",
+            false,
+            &[],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = true;
+        }
+        client
+            .send(Request::ClipboardSet {
+                pane: 1,
+                text: "hello".into(),
+            })
+            .unwrap();
+        client.send(Request::ClipboardClear { pane: 1 }).unwrap();
+        client
+            .send(Request::ClipboardAnswer {
+                id: 7,
+                data: Some(b"ok".to_vec()),
+            })
+            .unwrap();
+        client.send(Request::Ping).unwrap();
+
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = false;
+            client.outbox.cv.notify_one();
+        }
+        let _ = read_go_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        let order: Vec<Request> = received_rx.try_iter().collect();
+        assert_eq!(order.len(), 4, "{order:?}");
+        assert!(matches!(order[0], Request::Ping), "{order:?}");
+        assert!(
+            matches!(order[1], Request::ClipboardSet { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[2], Request::ClipboardClear { pane: 1 }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[3], Request::ClipboardAnswer { id: 7, .. }),
+            "{order:?}"
+        );
     }
 }

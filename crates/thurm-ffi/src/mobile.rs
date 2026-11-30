@@ -29,6 +29,7 @@ const REMOTE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_DEFLATE,
+    thurm_proto::CAP_DEFLATE_V2,
 ];
 
 /// The device's ssh key, held by the app (a Secure Enclave P-256 key). `sign` writes the

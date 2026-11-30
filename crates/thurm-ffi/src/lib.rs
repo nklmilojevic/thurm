@@ -443,6 +443,7 @@ impl Subscriptions {
             };
             let was_subscribed = self.subscribed.remove(&old);
             shared.locals.lock().remove(&old);
+            shared.pending_attach_chunks.lock().remove(&old);
             sync_timer_worker().cancel_pane(shared.id, old);
             if was_subscribed {
                 self.note_unsubscribe_sent(old);
@@ -467,6 +468,14 @@ struct LockedImage {
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
+struct AttachChunks {
+    size: PaneSize,
+    next_seq: u32,
+    total: u32,
+    data: Vec<u8>,
+    before_gen: (u64, u64),
+}
+
 struct Shared {
     id: u64,
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
@@ -475,6 +484,7 @@ struct Shared {
     locked_images: Mutex<HashMap<ImageKey, LockedImage>>,
     locals: Mutex<HashMap<PaneId, Arc<LocalEntry>>>,
     subs: Mutex<Subscriptions>,
+    pending_attach_chunks: Mutex<HashMap<PaneId, AttachChunks>>,
     engine: Mutex<Engine>,
 }
 
@@ -488,6 +498,7 @@ impl Default for Shared {
             locked_images: Default::default(),
             locals: Default::default(),
             subs: Default::default(),
+            pending_attach_chunks: Default::default(),
             engine: Mutex::new(Engine {
                 cfg: thurm_config::Config::load().unwrap_or_default(),
                 dark: true,
@@ -706,7 +717,11 @@ pub unsafe extern "C" fn thurm_connect_socket(
 fn remote_capabilities() -> &'static [&'static str] {
     #[cfg(feature = "desktop")]
     {
-        &[thurm_proto::CAP_DEFLATE, thurm_proto::CAP_PORT_EVENTS]
+        &[
+            thurm_proto::CAP_DEFLATE,
+            thurm_proto::CAP_DEFLATE_V2,
+            thurm_proto::CAP_PORT_EVENTS,
+        ]
     }
     #[cfg(not(feature = "desktop"))]
     {
@@ -803,6 +818,7 @@ fn new_connection(
     let disc_ctx = ctx.clone();
     let on_disc = move || {
         disc_shared.subs.lock().clear();
+        disc_shared.pending_attach_chunks.lock().clear();
         disc_shared.locals.lock().clear();
         sync_timer_worker().cancel_client(disc_shared.id);
         emit_json(on_event, &disc_ctx, "\"Disconnected\"");
@@ -1272,6 +1288,100 @@ fn schedule_idle_compress(shared: &Arc<Shared>, pane: PaneId, local: &LocalEntry
     }
 }
 
+fn apply_attach(
+    shared: &Arc<Shared>,
+    pane: PaneId,
+    size: PaneSize,
+    state: Vec<u8>,
+    before_gen: (u64, u64),
+    on_frame: thurm_frame_cb,
+    ctx: &Arc<CallbackCtx>,
+) {
+    let mut term = Terminal::new(size, shared.engine.lock().engine_config());
+    // The daemon has read (and replaced) the pane's own transmissions; any left in the
+    // stream (an older or hostile remote daemon) must not read this Mac's files.
+    term.set_reads_media(false);
+    term.replay(&state);
+    let _ = term.drain_events();
+    let local = LocalEntry::new(LocalPane {
+        term,
+        view: ClientView::new(),
+    });
+    let should_fire = {
+        let mut subs = shared.subs.lock();
+        if subs.discard_attach.remove(&pane) || subs.gen_of(pane) != before_gen {
+            return;
+        }
+        subs.pending_attach.remove(&pane);
+        // Clear stale images before exposing the new LocalPane so a concurrent
+        // thurm_grid_lock that snapshots the new LocalPane cannot have its fresh
+        // images wiped out.
+        shared.images.lock().retain(|(p, _), _| *p != pane);
+        shared.locals.lock().insert(pane, local.clone());
+        !subs.is_warm(pane)
+    };
+    schedule_idle_compress(shared, pane, &local);
+    if should_fire {
+        fire_frame(on_frame, ctx, pane);
+    }
+}
+
+fn push_attach_chunk(
+    shared: &Shared,
+    pane: PaneId,
+    size: PaneSize,
+    seq: u32,
+    total: u32,
+    chunk: Vec<u8>,
+) -> Option<(Vec<u8>, (u64, u64))> {
+    if total == 0 || seq >= total || chunk.len() > thurm_proto::codec::MAX_ATTACH_BYTES {
+        shared.pending_attach_chunks.lock().remove(&pane);
+        return None;
+    }
+    if seq == 0 {
+        shared.pending_attach_chunks.lock().remove(&pane);
+        let before_gen = {
+            let mut subs = shared.subs.lock();
+            if subs.discard_attach.remove(&pane) {
+                return None;
+            }
+            subs.gen_of(pane)
+        };
+        if total == 1 {
+            return Some((chunk, before_gen));
+        }
+        shared.pending_attach_chunks.lock().insert(
+            pane,
+            AttachChunks {
+                size,
+                next_seq: 1,
+                total,
+                data: chunk,
+                before_gen,
+            },
+        );
+        return None;
+    }
+    let mut map = shared.pending_attach_chunks.lock();
+    let entry = map.get_mut(&pane)?;
+    if entry.next_seq != seq
+        || entry.total != total
+        || entry.size != size
+        || entry.data.len().saturating_add(chunk.len()) > thurm_proto::codec::MAX_ATTACH_BYTES
+    {
+        map.remove(&pane);
+        return None;
+    }
+    entry.data.extend_from_slice(&chunk);
+    entry.next_seq += 1;
+    if entry.next_seq == entry.total {
+        let finished = map.remove(&pane)?;
+        Some((finished.data, finished.before_gen))
+    } else {
+        None
+    }
+}
+
 fn handle_event(
     shared: &Arc<Shared>,
     ev: Event,
@@ -1281,6 +1391,7 @@ fn handle_event(
 ) {
     match ev {
         Event::Attach { pane, size, state } => {
+            shared.pending_attach_chunks.lock().remove(&pane);
             let before_gen = {
                 let mut subs = shared.subs.lock();
                 if subs.discard_attach.remove(&pane) {
@@ -1288,32 +1399,19 @@ fn handle_event(
                 }
                 subs.gen_of(pane)
             };
-            let mut term = Terminal::new(size, shared.engine.lock().engine_config());
-            // The daemon has read (and replaced) the pane's own transmissions; any left in the
-            // stream (an older or hostile remote daemon) must not read this Mac's files.
-            term.set_reads_media(false);
-            term.replay(&state);
-            let _ = term.drain_events();
-            let local = LocalEntry::new(LocalPane {
-                term,
-                view: ClientView::new(),
-            });
-            let should_fire = {
-                let mut subs = shared.subs.lock();
-                if subs.discard_attach.remove(&pane) || subs.gen_of(pane) != before_gen {
-                    return;
-                }
-                subs.pending_attach.remove(&pane);
-                // Clear stale images before exposing the new LocalPane so a concurrent
-                // thurm_grid_lock that snapshots the new LocalPane cannot have its fresh
-                // images wiped out.
-                shared.images.lock().retain(|(p, _), _| *p != pane);
-                shared.locals.lock().insert(pane, local.clone());
-                !subs.is_warm(pane)
-            };
-            schedule_idle_compress(shared, pane, &local);
-            if should_fire {
-                fire_frame(on_frame, ctx, pane);
+            apply_attach(shared, pane, size, state, before_gen, on_frame, ctx);
+        }
+        Event::AttachChunk {
+            pane,
+            size,
+            seq,
+            total,
+            data,
+        } => {
+            if let Some((state, before_gen)) =
+                push_attach_chunk(shared, pane, size, seq, total, data)
+            {
+                apply_attach(shared, pane, size, state, before_gen, on_frame, ctx);
             }
         }
         Event::Output { pane, data } => {
@@ -1385,6 +1483,7 @@ fn handle_event(
         other => {
             if let Event::PaneClosed { pane } = &other {
                 shared.subs.lock().remove_pane(*pane);
+                shared.pending_attach_chunks.lock().remove(pane);
                 shared.grids.lock().remove(pane);
                 shared.locals.lock().remove(pane);
                 shared.images.lock().retain(|(p, _), _| p != pane);
@@ -1672,6 +1771,7 @@ pub unsafe extern "C" fn thurm_subscribe(client: *mut thurm_client, pane: u64) {
             subs.remove_warm(pane);
             subs.subscribed.insert(pane);
             subs.note_subscribe_sent(pane);
+            c.shared.pending_attach_chunks.lock().remove(&pane);
             false
         } else {
             // Subscribe frame was not accepted (queue full -> disconnected, or already dead):
@@ -1706,6 +1806,7 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
         // Legacy behavior: drop copy immediately and unsubscribe on the daemon.
         let was_subscribed = subs.subscribed.remove(&pane);
         c.shared.locals.lock().remove(&pane);
+        c.shared.pending_attach_chunks.lock().remove(&pane);
         sync_timer_worker().cancel_pane(c.shared.id, pane);
         if was_subscribed {
             subs.note_unsubscribe_sent(pane);
@@ -1737,6 +1838,7 @@ pub unsafe extern "C" fn thurm_evict_pane(client: *mut thurm_client, pane: u64) 
     subs.remove_warm(pane);
     let was_subscribed = subs.subscribed.remove(&pane);
     c.shared.locals.lock().remove(&pane);
+    c.shared.pending_attach_chunks.lock().remove(&pane);
     sync_timer_worker().cancel_pane(c.shared.id, pane);
     if was_subscribed {
         subs.note_unsubscribe_sent(pane);
@@ -1756,6 +1858,7 @@ pub unsafe extern "C" fn thurm_prewarm_pane(client: *mut thurm_client, pane: u64
     if send_checked(&c.client, Request::Subscribe { pane }) {
         subs.subscribed.insert(pane);
         subs.note_subscribe_sent(pane);
+        c.shared.pending_attach_chunks.lock().remove(&pane);
         subs.warm_order.push_back(pane);
         subs.evict_excess(&c.shared, &c.client);
     }
@@ -4873,6 +4976,10 @@ mod tests {
         {
             assert!(seen.iter().any(|c| c == thurm_proto::CAP_DEFLATE), "{seen:?}");
             assert!(
+                seen.iter().any(|c| c == thurm_proto::CAP_DEFLATE_V2),
+                "{seen:?}"
+            );
+            assert!(
                 seen.iter().any(|c| c == thurm_proto::CAP_PORT_EVENTS),
                 "{seen:?}"
             );
@@ -4922,5 +5029,137 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn attach_chunk_reassembly_validates_order_bounds_and_cleanup() {
+        let shared = Arc::new(Shared::default());
+        let ctx = CallbackCtx::new(std::ptr::null_mut());
+        let size = PaneSize::default();
+
+        // 1. Valid multi-chunk attach reassembles and populates `locals`.
+        handle_event(
+            &shared,
+            Event::AttachChunk {
+                pane: 1,
+                size,
+                seq: 0,
+                total: 2,
+                data: b"hello ".to_vec(),
+            },
+            None,
+            None,
+            &ctx,
+        );
+        assert!(shared.locals.lock().get(&1).is_none());
+        handle_event(
+            &shared,
+            Event::AttachChunk {
+                pane: 1,
+                size,
+                seq: 1,
+                total: 2,
+                data: b"world".to_vec(),
+            },
+            None,
+            None,
+            &ctx,
+        );
+        let entry = shared.locals.lock().get(&1).cloned().expect("reassembled");
+        assert!(entry.pane.lock().term.screen_text().starts_with("hello world"));
+        assert!(shared.pending_attach_chunks.lock().is_empty());
+
+        // 2. Out-of-order chunk is rejected and clears partial state.
+        handle_event(
+            &shared,
+            Event::AttachChunk {
+                pane: 2,
+                size,
+                seq: 0,
+                total: 3,
+                data: b"part0".to_vec(),
+            },
+            None,
+            None,
+            &ctx,
+        );
+        handle_event(
+            &shared,
+            Event::AttachChunk {
+                pane: 2,
+                size,
+                seq: 2,
+                total: 3,
+                data: b"part2".to_vec(),
+            },
+            None,
+            None,
+            &ctx,
+        );
+        assert!(shared.pending_attach_chunks.lock().get(&2).is_none());
+        assert!(shared.locals.lock().get(&2).is_none());
+
+        // 3. total == 0 and > MAX_ATTACH_BYTES are rejected.
+        handle_event(
+            &shared,
+            Event::AttachChunk {
+                pane: 3,
+                size,
+                seq: 0,
+                total: 0,
+                data: b"bad".to_vec(),
+            },
+            None,
+            None,
+            &ctx,
+        );
+        assert!(shared.pending_attach_chunks.lock().get(&3).is_none());
+
+        handle_event(
+            &shared,
+            Event::AttachChunk {
+                pane: 4,
+                size,
+                seq: 0,
+                total: 2,
+                data: vec![0; thurm_proto::codec::MAX_ATTACH_BYTES],
+            },
+            None,
+            None,
+            &ctx,
+        );
+        handle_event(
+            &shared,
+            Event::AttachChunk {
+                pane: 4,
+                size,
+                seq: 1,
+                total: 2,
+                data: vec![1],
+            },
+            None,
+            None,
+            &ctx,
+        );
+        assert!(shared.pending_attach_chunks.lock().get(&4).is_none());
+        assert!(shared.locals.lock().get(&4).is_none());
+
+        // 4. PaneClosed clears partial chunks.
+        handle_event(
+            &shared,
+            Event::AttachChunk {
+                pane: 5,
+                size,
+                seq: 0,
+                total: 2,
+                data: b"partial".to_vec(),
+            },
+            None,
+            None,
+            &ctx,
+        );
+        assert!(shared.pending_attach_chunks.lock().get(&5).is_some());
+        handle_event(&shared, Event::PaneClosed { pane: 5 }, None, None, &ctx);
+        assert!(shared.pending_attach_chunks.lock().get(&5).is_none());
     }
 }

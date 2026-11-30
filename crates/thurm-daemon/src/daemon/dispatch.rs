@@ -333,7 +333,7 @@ impl Daemon {
         self.require_local_peer(client, &req)?;
         match req {
             Request::AttachTerminal { pane, size } => self.attach_terminal(client, pane, size),
-            Request::DetachTerminal { pane } => self.detach_terminal(client.id, pane),
+            Request::DetachTerminal { pane } => self.detach_terminal(client, pane),
             Request::Hello {
                 client: name,
                 version,
@@ -393,6 +393,10 @@ impl Daemon {
                     client.floating_minimize.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_DEFLATE) {
+                    client.deflate.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_DEFLATE_V2) {
+                    client.deflate_v2.store(true, Ordering::Relaxed);
                     client.deflate.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_EXT) {
@@ -587,11 +591,15 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::OwnPanes { panes, mode } => {
-                self.own_panes(client, &claim_list(panes)?, mode);
+                let panes = claim_list(panes)?;
+                client.add_owned(&panes);
+                self.own_panes(client, &panes, mode);
                 Ok(Response::Ok)
             }
             Request::DisownPanes { panes } => {
-                self.disown_panes(client, &claim_list(panes)?);
+                let panes = claim_list(panes)?;
+                client.remove_owned(&panes);
+                self.disown_panes(client, &panes);
                 Ok(Response::Ok)
             }
             Request::Input { pane, data } => {
@@ -720,6 +728,7 @@ impl Daemon {
             }
             Request::Focus { pane, focused } => {
                 self.with_input_pane(client.id, pane, |p, st| {
+                    client.set_focus(pane, focused);
                     if focused {
                         self.used_by(client, st);
                     }
@@ -751,22 +760,16 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::Subscribe { pane } => {
-                // Under the pane lock, so no output slips in between the state and the stream.
-                self.with_pane(pane, |_, st| {
-                    let state = st.attach_state();
-                    let size = st.term.size();
-                    client.send(ServerMessage::Event(Event::Attach { pane, size, state }));
-                    st.subscribers.insert(client.id, Subscriber::default());
-                    if client.pane_owner.load(Ordering::Relaxed) {
-                        client.send(ServerMessage::Event(Event::SizeOwner {
-                            pane,
-                            yours: st.size_owner == Some(client.id),
-                        }));
-                    }
+                let pending = self.with_pane(pane, |p, st| {
+                    st.prepare_attach(p, vec![(client.clone(), true)])
                 })?;
+                if let Some(pending) = pending {
+                    pending.commit();
+                }
                 Ok(Response::Ok)
             }
             Request::Unsubscribe { pane } => {
+                client.remove_pane(pane);
                 self.with_pane(pane, |p, st| {
                     self.flush_pending_meta(p, st);
                     st.subscribers.remove(&client.id);
@@ -1474,7 +1477,7 @@ impl Daemon {
                     None => self.all_panes(),
                 };
                 // A client still reading earlier answers gets no more (each can be large).
-                if client.queued.load(Ordering::Relaxed) > OUTPUT_BACKLOG_BYTES {
+                if client.total_queued_bytes() > OUTPUT_BACKLOG_BYTES {
                     return Err("busy: read the previous answers first".into());
                 }
                 let all = pane.is_none();

@@ -96,8 +96,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
-use parking_lot::{Mutex, RwLock};
+use crossbeam_channel::{Receiver, Sender};
+#[cfg(test)]
+use crossbeam_channel::unbounded;
+use parking_lot::{Condvar, Mutex, RwLock};
 
 use thurm_config::{AgentDef, Config, EventHook, HookEvent, NoticeState, ProgramDef};
 use thurm_proto::{
@@ -137,6 +139,31 @@ pub(super) const OUTPUT_BACKLOG: usize = 4096;
 /// Bytes of output queued for a client before its subscriptions switch to re-sync (an
 /// `Output` can be 256 KiB: counting messages alone let a stalled client pin a gigabyte).
 pub(super) const OUTPUT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling on non-output messages queued for a single client before evicting it.
+pub(super) const MAX_CLIENT_NON_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
+/// Hard ceiling on non-output message count queued for a single client before evicting it.
+pub(super) const MAX_CLIENT_NON_OUTPUT_MSGS: usize = 65_536;
+/// Hard ceiling on total queued bytes (output + non-output) for a single client.
+pub(super) const MAX_CLIENT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum queued bytes in a pane's PTY input outbox (`PtyOutbox`) before dropping excess.
+pub(super) const MAX_PTY_OUTBOX_BYTES: usize = 16 * 1024 * 1024;
+
+const CLIENT_HIGH_BURST_FRAMES: usize = 16;
+const CLIENT_HIGH_BURST_BYTES: usize = 256 * 1024;
+const CLIENT_NORMAL_BURST_FRAMES: usize = 8;
+const CLIENT_NORMAL_BURST_BYTES: usize = 512 * 1024;
+const CLIENT_BULK_BURST_BYTES: usize = 256 * 1024;
+
+fn default_max_client_queue_bytes() -> (usize, usize) {
+    match std::env::var("THURM_MAX_CLIENT_QUEUE_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+    {
+        Some(n) => (n, n),
+        None => (MAX_CLIENT_NON_OUTPUT_BYTES, MAX_CLIENT_TOTAL_BYTES),
+    }
+}
 /// The most record bytes one [`Request::ResumeRecords`] answer holds: every pane's records
 /// fit when a pane is named, a list of all panes past it is refused.
 pub(super) const RESUME_LIST_BYTES: usize = 8 * 1024 * 1024;
@@ -463,13 +490,469 @@ impl ReportScan {
 /// A client subscribed to a pane's output.
 #[derive(Default)]
 pub struct Subscriber {
-    /// Fell behind: waiting to be re-attached.
-    pub(super) resync: bool,
+    pub(super) state: SubState,
+    pub(super) pending_size_owner: bool,
+}
+
+#[derive(Default)]
+pub(super) enum SubState {
+    #[default]
+    Active,
+    /// Fell behind (or resized mid-attach): waiting to be re-attached.
+    Resync,
+    /// Snapshot captured under `pane.state`; serializing off-lock while buffering live output.
+    Attaching {
+        generation: u64,
+        pending: VecDeque<Vec<u8>>,
+        pending_bytes: usize,
+    },
+}
+
+pub(super) struct AttachTarget {
+    pub(super) client: Arc<Client>,
+    pub(super) generation: u64,
+    pub(super) send_size_owner: bool,
+}
+
+pub(super) struct PendingAttach {
+    pub(super) pane: Arc<Pane>,
+    pub(super) snap: thurm_term::AttachSnapshot,
+    pub(super) carry: Vec<u8>,
+    pub(super) size: PaneSize,
+    pub(super) targets: Vec<AttachTarget>,
+}
+
+impl PendingAttach {
+    /// Serializes `self.snap` completely off `pane.state`, then briefly re-acquires `pane.state`
+    /// to deliver `Event::Attach` (or `Event::AttachChunk`s) plus any output buffered while
+    /// serializing, discarding targets whose generation changed (e.g. `Unsubscribe`, `Resize`, or
+    /// `pending` overflow). If a target was bumped to `Resync` by a concurrent `Resize`, retries
+    /// up to a small bounded number of attempts so `Subscribe` returns with an up-to-date attach.
+    pub(super) fn commit(self) {
+        let mut current = self;
+        for attempt in 0..4usize {
+            let mut state = current.snap.serialize();
+            state.extend_from_slice(&current.carry);
+            let mut st = current.pane.state.lock();
+            if st.closed {
+                return;
+            }
+            let last = current.targets.len().saturating_sub(1);
+            let mut state = Some(state);
+            let mut retry = Vec::new();
+            for (i, target) in current.targets.into_iter().enumerate() {
+                if target.client.gone.load(Ordering::Acquire) {
+                    st.subscribers.remove(&target.client.id);
+                    continue;
+                }
+                let Some(sub) = st.subscribers.get_mut(&target.client.id) else {
+                    continue;
+                };
+                match &mut sub.state {
+                    SubState::Attaching {
+                        generation,
+                        pending,
+                        ..
+                    } if *generation == target.generation => {
+                        let buffered = std::mem::take(pending);
+                        let emit_size_owner = std::mem::take(&mut sub.pending_size_owner);
+                        sub.state = SubState::Active;
+                        let attach_bytes = if i == last {
+                            state.take().unwrap_or_default()
+                        } else {
+                            state.as_ref().cloned().unwrap_or_default()
+                        };
+                        Daemon::send_attach_event(
+                            &target.client,
+                            current.pane.id,
+                            current.size,
+                            attach_bytes,
+                        );
+                        if emit_size_owner && target.client.pane_owner.load(Ordering::Relaxed) {
+                            target.client.send(ServerMessage::Event(Event::SizeOwner {
+                                pane: current.pane.id,
+                                yours: st.size_owner == Some(target.client.id),
+                            }));
+                        }
+                        for chunk in buffered {
+                            target.client.send(ServerMessage::Event(Event::Output {
+                                pane: current.pane.id,
+                                data: chunk,
+                            }));
+                        }
+                    }
+                    SubState::Resync
+                        if attempt < 3
+                            && (target.send_size_owner || sub.pending_size_owner)
+                            && target.client.caught_up() =>
+                    {
+                        retry.push((
+                            target.client,
+                            target.send_size_owner || sub.pending_size_owner,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if retry.is_empty() {
+                return;
+            }
+            let Some(next) = st.prepare_attach(&current.pane, retry) else {
+                return;
+            };
+            drop(st);
+            current = next;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lane {
+    High,
+    Normal,
+    Bulk,
+}
+
+#[derive(Default)]
+pub(super) struct ActivePanes {
+    focused: Option<PaneId>,
+    owned: HashSet<PaneId>,
+    attached: HashSet<PaneId>,
+}
+
+struct QueuedMsg {
+    msg: ServerMessage,
+    is_output: bool,
+    weight: usize,
+    bulk_pane: Option<PaneId>,
+}
+
+#[derive(Default)]
+struct SendLanes {
+    high: VecDeque<QueuedMsg>,
+    normal: VecDeque<QueuedMsg>,
+    bulk: VecDeque<QueuedMsg>,
+    bulk_pane_counts: HashMap<PaneId, usize>,
+    output_bytes: usize,
+    output_msgs: usize,
+    non_output_bytes: usize,
+    non_output_msgs: usize,
+    high_run_frames: usize,
+    high_run_bytes: usize,
+    normal_run_frames: usize,
+    normal_run_bytes: usize,
+    bulk_run_bytes: usize,
+    closed: bool,
+}
+
+impl SendLanes {
+    fn is_empty(&self) -> bool {
+        self.high.is_empty() && self.normal.is_empty() && self.bulk.is_empty()
+    }
+
+    fn clear_all(&mut self) -> Vec<QueuedMsg> {
+        let mut drained = Vec::with_capacity(self.high.len() + self.normal.len() + self.bulk.len());
+        drained.extend(self.high.drain(..));
+        drained.extend(self.normal.drain(..));
+        drained.extend(self.bulk.drain(..));
+        self.bulk_pane_counts.clear();
+        self.output_bytes = 0;
+        self.output_msgs = 0;
+        self.non_output_bytes = 0;
+        self.non_output_msgs = 0;
+        self.high_run_frames = 0;
+        self.high_run_bytes = 0;
+        self.normal_run_frames = 0;
+        self.normal_run_bytes = 0;
+        self.bulk_run_bytes = 0;
+        self.closed = true;
+        drained
+    }
+
+    fn push(&mut self, mut lane: Lane, item: QueuedMsg) {
+        let pane_in_bulk = stream_pane_id(&item.msg);
+        if lane == Lane::Normal
+            && let Some(pane) = pane_in_bulk
+            && self.bulk_pane_counts.get(&pane).copied().unwrap_or(0) > 0
+        {
+            lane = Lane::Bulk;
+        }
+        if item.is_output {
+            self.output_bytes = self.output_bytes.saturating_add(item.weight);
+            self.output_msgs = self.output_msgs.saturating_add(1);
+        } else {
+            self.non_output_bytes = self.non_output_bytes.saturating_add(item.weight);
+            self.non_output_msgs = self.non_output_msgs.saturating_add(1);
+        }
+        match lane {
+            Lane::High => self.high.push_back(item),
+            Lane::Normal => self.normal.push_back(item),
+            Lane::Bulk => {
+                let mut item = item;
+                if let Some(pane) = pane_in_bulk {
+                    *self.bulk_pane_counts.entry(pane).or_insert(0) += 1;
+                    item.bulk_pane = Some(pane);
+                }
+                self.bulk.push_back(item);
+            }
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<ServerMessage> {
+        let has_high = !self.high.is_empty();
+        let has_normal = !self.normal.is_empty();
+        let has_bulk = !self.bulk.is_empty();
+        let item = if has_high
+            && ((!has_normal && !has_bulk)
+                || (self.high_run_frames < CLIENT_HIGH_BURST_FRAMES
+                    && self.high_run_bytes < CLIENT_HIGH_BURST_BYTES))
+        {
+            let has_other = has_normal || has_bulk;
+            let item = self.high.pop_front()?;
+            if has_other {
+                self.high_run_frames += 1;
+                self.high_run_bytes += item.weight;
+            } else {
+                self.high_run_frames = 0;
+                self.high_run_bytes = 0;
+            }
+            item
+        } else if has_normal
+            && (!has_bulk
+                || (self.normal_run_frames < CLIENT_NORMAL_BURST_FRAMES
+                    && self.normal_run_bytes < CLIENT_NORMAL_BURST_BYTES))
+        {
+            let item = self.normal.pop_front()?;
+            if !has_bulk && !has_high {
+                self.high_run_frames = 0;
+                self.high_run_bytes = 0;
+                self.normal_run_frames = 0;
+                self.normal_run_bytes = 0;
+            } else {
+                self.normal_run_frames += 1;
+                self.normal_run_bytes += item.weight;
+                if !has_bulk
+                    && (self.normal.is_empty()
+                        || self.normal_run_frames >= CLIENT_NORMAL_BURST_FRAMES
+                        || self.normal_run_bytes >= CLIENT_NORMAL_BURST_BYTES)
+                {
+                    self.high_run_frames = 0;
+                    self.high_run_bytes = 0;
+                    self.normal_run_frames = 0;
+                    self.normal_run_bytes = 0;
+                }
+            }
+            item
+        } else if has_bulk {
+            let item = self.bulk.pop_front()?;
+            self.bulk_run_bytes += item.weight;
+            if self.bulk.is_empty()
+                || self.bulk_run_bytes >= CLIENT_BULK_BURST_BYTES
+                || !self.high.is_empty()
+                || !self.normal.is_empty()
+            {
+                self.high_run_frames = 0;
+                self.high_run_bytes = 0;
+                self.normal_run_frames = 0;
+                self.normal_run_bytes = 0;
+                self.bulk_run_bytes = 0;
+            }
+            item
+        } else {
+            return None;
+        };
+
+        if item.is_output {
+            self.output_bytes = self.output_bytes.saturating_sub(item.weight);
+            self.output_msgs = self.output_msgs.saturating_sub(1);
+        } else {
+            self.non_output_bytes = self.non_output_bytes.saturating_sub(item.weight);
+            self.non_output_msgs = self.non_output_msgs.saturating_sub(1);
+        }
+        if let Some(pane) = item.bulk_pane
+            && let Some(count) = self.bulk_pane_counts.get_mut(&pane)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.bulk_pane_counts.remove(&pane);
+            }
+        }
+        Some(item.msg)
+    }
+}
+
+pub(super) struct ClientSendQueue {
+    lanes: Mutex<SendLanes>,
+    cv: Condvar,
+}
+
+impl ClientSendQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            lanes: Mutex::new(SendLanes::default()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn close_graceful(&self) {
+        let mut lanes = self.lanes.lock();
+        lanes.closed = true;
+        self.cv.notify_all();
+    }
+
+    fn close(&self) -> Vec<QueuedMsg> {
+        let mut lanes = self.lanes.lock();
+        let drained = lanes.clear_all();
+        self.cv.notify_all();
+        drained
+    }
+}
+
+pub struct ClientReceiver {
+    queue: Arc<ClientSendQueue>,
+}
+
+#[derive(Debug)]
+pub struct RecvError;
+
+impl std::fmt::Display for RecvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("receiving on a closed channel")
+    }
+}
+
+impl std::error::Error for RecvError {}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub enum TryRecvError {
+    Empty,
+    Disconnected,
+}
+
+#[cfg(test)]
+impl std::fmt::Display for TryRecvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("channel is empty"),
+            Self::Disconnected => f.write_str("receiving on a closed channel"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for TryRecvError {}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub enum RecvTimeoutError {
+    Timeout,
+    Disconnected,
+}
+
+#[cfg(test)]
+impl std::fmt::Display for RecvTimeoutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout => f.write_str("timed out waiting on channel"),
+            Self::Disconnected => f.write_str("receiving on a closed channel"),
+        }
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for RecvTimeoutError {}
+
+impl ClientReceiver {
+    pub fn recv(&self) -> Result<ServerMessage, RecvError> {
+        let mut lanes = self.queue.lanes.lock();
+        loop {
+            if let Some(msg) = lanes.pop_next() {
+                return Ok(msg);
+            }
+            if lanes.closed {
+                return Err(RecvError);
+            }
+            self.queue.cv.wait(&mut lanes);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<ServerMessage, RecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut lanes = self.queue.lanes.lock();
+        loop {
+            if let Some(msg) = lanes.pop_next() {
+                return Ok(msg);
+            }
+            if lanes.closed {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            if self.queue.cv.wait_until(&mut lanes, deadline).timed_out()
+                && lanes.is_empty()
+            {
+                return if lanes.closed {
+                    Err(RecvTimeoutError::Disconnected)
+                } else {
+                    Err(RecvTimeoutError::Timeout)
+                };
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn try_recv(&self) -> Result<ServerMessage, TryRecvError> {
+        let mut lanes = self.queue.lanes.lock();
+        if let Some(msg) = lanes.pop_next() {
+            return Ok(msg);
+        }
+        if lanes.closed {
+            Err(TryRecvError::Disconnected)
+        } else {
+            Err(TryRecvError::Empty)
+        }
+    }
+
+    /// Blocks for at least one message, then pops up to `max` messages total in priority order.
+    pub fn pop_batch(&self, out: &mut Vec<ServerMessage>, max: usize) -> bool {
+        out.clear();
+        let mut lanes = self.queue.lanes.lock();
+        loop {
+            if let Some(first) = lanes.pop_next() {
+                out.push(first);
+                while out.len() < max
+                    && let Some(next) = lanes.pop_next()
+                {
+                    out.push(next);
+                }
+                return true;
+            }
+            if lanes.closed {
+                return false;
+            }
+            self.queue.cv.wait(&mut lanes);
+        }
+    }
+}
+
+impl Iterator for ClientReceiver {
+    type Item = ServerMessage;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.recv().ok()
+    }
+}
+
+impl Drop for ClientReceiver {
+    fn drop(&mut self) {
+        let drained = self.queue.close();
+        drop(drained);
+    }
 }
 
 pub struct Client {
     pub id: u64,
-    pub tx: Sender<ServerMessage>,
+    pub(super) queue: Arc<ClientSendQueue>,
     pub ui: AtomicBool,
     /// The iOS app ([`thurm_proto::CAP_MOBILE`]).
     pub mobile: AtomicBool,
@@ -532,14 +1015,21 @@ pub struct Client {
     /// A remote client that takes deflated events ([`thurm_proto::CAP_DEFLATE`]). Shared with the
     /// client's writer thread, which encodes what it sends.
     pub deflate: Arc<AtomicBool>,
+    /// A remote client supporting v2 compression ([`thurm_proto::CAP_DEFLATE_V2`]).
+    pub deflate_v2: Arc<AtomicBool>,
     /// Who connected: a local peer, or a tailnet caller the Tailscale helper admitted.
     pub principal: Mutex<Option<thurm_proto::Principal>>,
     pub name: Mutex<String>,
-    /// Approximate bytes queued in `tx` (see [`message_weight`]); the writer subtracts what it
-    /// wrote.
-    pub queued: std::sync::atomic::AtomicUsize,
+    /// Output bytes queued (`Event::Output`, `Event::Attach`, `Event::AttachChunk`).
+    pub queued: AtomicUsize,
+    /// Output messages queued (`Event::Output`, `Event::Attach`, `Event::AttachChunk`).
+    pub output_msgs: AtomicUsize,
+    /// Non-output bytes queued (everything except `Output`/`Attach`/`AttachChunk`).
+    pub non_output_queued: AtomicUsize,
+    /// Non-output messages queued.
+    pub non_output_msgs: AtomicUsize,
     /// Messages sent but not yet flushed to the socket; the writer subtracts them after a flush.
-    pub unflushed: std::sync::atomic::AtomicUsize,
+    pub unflushed: AtomicUsize,
     /// When the socket last took bytes from the writer: a client it still takes output on is not
     /// gone, though it says nothing (see `mobile_silence`).
     pub last_written: Arc<Mutex<Instant>>,
@@ -547,13 +1037,155 @@ pub struct Client {
     pub clip_query: AtomicBool,
     /// That client is this daemon's own app (see `ext::peer_is_our_app`): asked before others.
     pub clip_verified: AtomicBool,
-    /// Clipboard bytes queued in `tx` (see [`clip::clip_weight`]); the writer subtracts what it
-    /// wrote. Counted against the clipboard data the daemon holds at once.
-    pub clip_queued: std::sync::atomic::AtomicUsize,
+    /// Clipboard bytes queued in `queue` (see [`clip::clip_weight`]); the writer subtracts what
+    /// it wrote. Counted against the clipboard data the daemon holds at once.
+    pub clip_queued: AtomicUsize,
+    /// Set once when the client is evicted for exceeding its queue ceiling.
+    pub evicted: AtomicBool,
+    pub(super) active_panes: Mutex<ActivePanes>,
+    max_non_output_bytes: AtomicUsize,
+    max_total_bytes: AtomicUsize,
 }
 
 impl Client {
+    pub(super) fn new_with_queue(id: u64, queue: Arc<ClientSendQueue>) -> Self {
+        let (max_non_out, max_total) = default_max_client_queue_bytes();
+        Self {
+            id,
+            queue,
+            ui: AtomicBool::new(false),
+            mobile: AtomicBool::new(false),
+            push_device: Mutex::new(None),
+            socket: Mutex::new(None),
+            revoked: AtomicBool::new(false),
+            active_size: AtomicBool::new(false),
+            pane_pager: AtomicBool::new(false),
+            pane_owner: AtomicBool::new(false),
+            state_events: AtomicBool::new(false),
+            agent_activity: AtomicBool::new(false),
+            pending_prompt: AtomicBool::new(false),
+            agent_stream: AtomicBool::new(false),
+            ui_layout: AtomicBool::new(false),
+            agent_wall: AtomicBool::new(false),
+            floating: AtomicBool::new(false),
+            floating_new: AtomicBool::new(false),
+            floating_place: AtomicBool::new(false),
+            floating_minimize: AtomicBool::new(false),
+            ext: AtomicBool::new(false),
+            ext_ui: AtomicBool::new(false),
+            ext_forwards: AtomicBool::new(false),
+            port_events: AtomicBool::new(false),
+            plugin: Mutex::new(None),
+            gone: AtomicBool::new(false),
+            exit: parking_lot::ReentrantMutex::new(()),
+            deflate: Arc::new(AtomicBool::new(false)),
+            deflate_v2: Arc::new(AtomicBool::new(false)),
+            principal: Mutex::new(None),
+            peer_pid: Mutex::new(None),
+            name: Mutex::new(String::new()),
+            queued: AtomicUsize::new(0),
+            output_msgs: AtomicUsize::new(0),
+            non_output_queued: AtomicUsize::new(0),
+            non_output_msgs: AtomicUsize::new(0),
+            unflushed: AtomicUsize::new(0),
+            last_written: Arc::new(Mutex::new(Instant::now())),
+            clip_query: AtomicBool::new(false),
+            clip_verified: AtomicBool::new(false),
+            clip_queued: AtomicUsize::new(0),
+            evicted: AtomicBool::new(false),
+            active_panes: Mutex::new(ActivePanes::default()),
+            max_non_output_bytes: AtomicUsize::new(max_non_out),
+            max_total_bytes: AtomicUsize::new(max_total),
+        }
+    }
+
+    pub fn total_queued_bytes(&self) -> usize {
+        self.queued
+            .load(Ordering::Relaxed)
+            .saturating_add(self.non_output_queued.load(Ordering::Relaxed))
+    }
+
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub fn set_max_non_output_bytes(&self, bytes: usize) {
+        self.max_non_output_bytes.store(bytes, Ordering::Relaxed);
+        self.max_total_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_focus(&self, pane: PaneId, focused: bool) {
+        let mut ap = self.active_panes.lock();
+        if focused {
+            ap.focused = Some(pane);
+        } else if ap.focused == Some(pane) {
+            ap.focused = None;
+        }
+    }
+
+    pub(super) fn add_owned(&self, panes: &[PaneId]) {
+        let mut ap = self.active_panes.lock();
+        ap.owned.extend(panes.iter().copied());
+    }
+
+    pub(super) fn remove_owned(&self, panes: &[PaneId]) {
+        let mut ap = self.active_panes.lock();
+        if panes.is_empty() {
+            ap.owned.clear();
+        } else {
+            for p in panes {
+                ap.owned.remove(p);
+            }
+        }
+    }
+
+    pub(super) fn add_attached(&self, pane: PaneId) {
+        self.active_panes.lock().attached.insert(pane);
+    }
+
+    pub(super) fn remove_attached(&self, pane: PaneId) {
+        self.active_panes.lock().attached.remove(&pane);
+    }
+
+    pub(super) fn remove_pane(&self, pane: PaneId) {
+        let mut ap = self.active_panes.lock();
+        if ap.focused == Some(pane) {
+            ap.focused = None;
+        }
+        ap.owned.remove(&pane);
+        ap.attached.remove(&pane);
+    }
+
+    pub(super) fn active_flags(&self, pane: PaneId) -> (bool, bool) {
+        let ap = self.active_panes.lock();
+        let active = ap.focused == Some(pane)
+            || ap.owned.contains(&pane)
+            || ap.attached.contains(&pane);
+        let empty = ap.focused.is_none() && ap.owned.is_empty() && ap.attached.is_empty();
+        (active, empty)
+    }
+
+    fn evict_slow_reader(&self, drained: Vec<QueuedMsg>) {
+        drop(drained);
+        if !self.evicted.swap(true, Ordering::AcqRel) {
+            log::warn!(
+                "client {} queue exceeded ceiling; evicting slow reader",
+                self.id
+            );
+        }
+        self.queued.store(0, Ordering::Relaxed);
+        self.output_msgs.store(0, Ordering::Relaxed);
+        self.non_output_queued.store(0, Ordering::Relaxed);
+        self.non_output_msgs.store(0, Ordering::Relaxed);
+        self.unflushed.store(0, Ordering::Release);
+        self.clip_queued.store(0, Ordering::SeqCst);
+        if let Some(s) = self.socket.lock().as_ref() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     pub fn send(&self, msg: ServerMessage) {
+        if self.evicted.load(Ordering::Acquire) || self.gone.load(Ordering::Acquire) {
+            return;
+        }
         let msg = match msg {
             ServerMessage::Event(Event::NotifyPrompt {
                 pane,
@@ -599,15 +1231,59 @@ impl Client {
         } else {
             msg
         };
-        self.queued
-            .fetch_add(message_weight(&msg), Ordering::Relaxed);
+
+        let (is_output, weight) = message_weights(&msg);
+        let lane = classify_outbound(self, &msg, is_output, weight);
         let clip = clip::clip_weight(&msg);
-        self.clip_queued.fetch_add(clip, Ordering::SeqCst);
-        self.unflushed.fetch_add(1, Ordering::AcqRel);
-        if self.tx.send(msg).is_err() {
-            self.queued.store(0, Ordering::Relaxed);
-            self.clip_give_back(clip);
-            self.unflushed.store(0, Ordering::Release);
+
+        let drained_on_evict = {
+            let mut lanes = self.queue.lanes.lock();
+            if lanes.closed {
+                return;
+            }
+            let max_non_out = self.max_non_output_bytes.load(Ordering::Relaxed);
+            let max_total = self.max_total_bytes.load(Ordering::Relaxed);
+            let exceeded = (!is_output
+                && (lanes.non_output_bytes.saturating_add(weight) > max_non_out
+                    || lanes.non_output_msgs >= MAX_CLIENT_NON_OUTPUT_MSGS))
+                || lanes
+                    .output_bytes
+                    .saturating_add(lanes.non_output_bytes)
+                    .saturating_add(weight)
+                    > max_total;
+            if exceeded {
+                let drained = lanes.clear_all();
+                self.queue.cv.notify_all();
+                Some(drained)
+            } else {
+                let was_empty = lanes.is_empty();
+                if is_output {
+                    self.queued.fetch_add(weight, Ordering::Relaxed);
+                    self.output_msgs.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    self.non_output_queued.fetch_add(weight, Ordering::Relaxed);
+                    self.non_output_msgs.fetch_add(1, Ordering::Relaxed);
+                }
+                self.clip_queued.fetch_add(clip, Ordering::SeqCst);
+                self.unflushed.fetch_add(1, Ordering::AcqRel);
+                lanes.push(
+                    lane,
+                    QueuedMsg {
+                        msg,
+                        is_output,
+                        weight,
+                        bulk_pane: None,
+                    },
+                );
+                if was_empty {
+                    self.queue.cv.notify_one();
+                }
+                None
+            }
+        };
+
+        if let Some(drained) = drained_on_evict {
+            self.evict_slow_reader(drained);
         }
     }
 
@@ -660,52 +1336,375 @@ impl Client {
         self.clip_give_back(clip::clip_weight(msg));
     }
 
+    /// Accounts for `msg` leaving the outgoing queue (either written to socket or consumed by a
+    /// plugin sink).
+    pub fn mark_written(&self, msg: &ServerMessage) {
+        let (is_output, weight) = message_weights(msg);
+        if is_output {
+            let _ = self
+                .queued
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(weight))
+                });
+            let _ = self
+                .output_msgs
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        } else {
+            let _ = self
+                .non_output_queued
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(weight))
+                });
+            let _ = self
+                .non_output_msgs
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+        self.clip_written(msg);
+    }
+
     /// The writer stopped and its queue (`rx`, dropped before this) went with it: nothing is
     /// queued any more, whatever its last message, the one it failed to write, or one sent
     /// while it stopped.
     pub fn writer_ended(&self) {
+        let drained = self.queue.close();
+        drop(drained);
+        self.queued.store(0, Ordering::Relaxed);
+        self.output_msgs.store(0, Ordering::Relaxed);
+        self.non_output_queued.store(0, Ordering::Relaxed);
+        self.non_output_msgs.store(0, Ordering::Relaxed);
         self.unflushed.store(0, Ordering::Release);
         self.clip_queued.store(0, Ordering::SeqCst);
     }
 
     /// The client is far enough behind that it should get fresh state instead of output.
     pub(super) fn backlogged(&self) -> bool {
-        self.tx.len() > OUTPUT_BACKLOG || self.queued.load(Ordering::Relaxed) > OUTPUT_BACKLOG_BYTES
+        self.output_msgs.load(Ordering::Relaxed) > OUTPUT_BACKLOG
+            || self.queued.load(Ordering::Relaxed) > OUTPUT_BACKLOG_BYTES
     }
 
     /// Caught up enough to be re-attached.
     pub(super) fn caught_up(&self) -> bool {
-        self.tx.len() < OUTPUT_BACKLOG / 2
+        self.output_msgs.load(Ordering::Relaxed) < OUTPUT_BACKLOG / 2
             && self.queued.load(Ordering::Relaxed) < OUTPUT_BACKLOG_BYTES / 2
     }
 }
 
-/// What a queued message costs, for [`Client::queued`]: its output or state bytes, else a
-/// little.
-pub fn message_weight(msg: &ServerMessage) -> usize {
-    match msg {
-        ServerMessage::Event(Event::Output { data, .. }) => data.len(),
-        ServerMessage::Event(Event::Attach { state, .. }) => state.len(),
-        ServerMessage::Event(Event::AgentStream(d)) => agent_items_weight(&d.items),
-        ServerMessage::Response {
-            result: Ok(Response::ResumeRecords(list)),
-            ..
-        } => resume_records_weight(list),
-        ServerMessage::Response {
-            result: Ok(Response::GitDiff(d)),
-            ..
-        } => d
-            .files
-            .iter()
-            .map(|f| 128 + f.path.len() + f.patch.len())
-            .sum::<usize>()
-            .max(256),
-        ServerMessage::Response {
-            result: Ok(Response::AgentStream(s)),
-            ..
-        } => agent_items_weight(&s.items),
-        _ => 256,
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.queue.close_graceful();
     }
+}
+
+pub(crate) fn deflate_mode_from(
+    deflate: &AtomicBool,
+    deflate_v2: &AtomicBool,
+) -> thurm_proto::codec::DeflateMode {
+    if deflate_v2.load(Ordering::Relaxed) {
+        thurm_proto::codec::DeflateMode::V2
+    } else if deflate.load(Ordering::Relaxed) {
+        thurm_proto::codec::DeflateMode::V1
+    } else {
+        thurm_proto::codec::DeflateMode::Off
+    }
+}
+
+fn stream_pane_id(msg: &ServerMessage) -> Option<PaneId> {
+    match msg {
+        ServerMessage::Event(
+            Event::Attach { pane, .. }
+            | Event::AttachChunk { pane, .. }
+            | Event::Output { pane, .. }
+            | Event::Resized { pane, .. }
+            | Event::SizeOwner { pane, .. }
+            | Event::PaneExited { pane, .. }
+            | Event::PaneClosed { pane },
+        ) => Some(*pane),
+        _ => None,
+    }
+}
+
+fn classify_outbound(client: &Client, msg: &ServerMessage, _is_output: bool, weight: usize) -> Lane {
+    match msg {
+        ServerMessage::Response { result: Err(_), .. } => Lane::High,
+        ServerMessage::Response {
+            result: Ok(resp), ..
+        } => {
+            if weight > 64 * 1024
+                && matches!(
+                    resp,
+                    Response::GitDiff(_)
+                        | Response::AgentStream(_)
+                        | Response::ResumeRecords(_)
+                        | Response::ClipboardData { .. }
+                        | Response::Panes(_)
+                        | Response::PanesWithActivity(_)
+                        | Response::Text(_)
+                )
+            {
+                Lane::Bulk
+            } else {
+                Lane::High
+            }
+        }
+        ServerMessage::Event(ev) => match ev {
+            Event::Notify { .. }
+            | Event::NotifyPrompt { .. }
+            | Event::Bell { .. }
+            | Event::PaneRead { .. }
+            | Event::Ui(_)
+            | Event::ConfigReloaded
+            | Event::LayoutChanged
+            | Event::TailscaleStatusChanged(_)
+            | Event::ClipboardQuery { .. }
+            | Event::ClipboardRequest { .. }
+            | Event::Ext { .. }
+            | Event::PortsChanged { .. } => Lane::High,
+            Event::AgentStream(_) | Event::ClipboardStore { .. } | Event::ClipboardWrite { .. } => {
+                Lane::Bulk
+            }
+            Event::Attach { pane, state, .. } | Event::AttachChunk { pane, data: state, .. } => {
+                let (active, empty) = client.active_flags(*pane);
+                if active || (empty && state.len() <= 64 * 1024) {
+                    Lane::Normal
+                } else {
+                    Lane::Bulk
+                }
+            }
+            Event::Output { pane, .. }
+            | Event::Resized { pane, .. }
+            | Event::SizeOwner { pane, .. }
+            | Event::PaneExited { pane, .. }
+            | Event::PaneClosed { pane } => {
+                let (active, empty) = client.active_flags(*pane);
+                if active || empty {
+                    Lane::Normal
+                } else {
+                    Lane::Bulk
+                }
+            }
+            Event::PaneInfo(info)
+            | Event::PaneActivity(thurm_proto::PaneActivity { info, .. }) => {
+                let (active, empty) = client.active_flags(info.id);
+                if active || empty {
+                    Lane::Normal
+                } else {
+                    Lane::Bulk
+                }
+            }
+            Event::Compressed { .. } => Lane::Normal,
+        },
+    }
+}
+
+/// Returns `(is_output, byte_weight)` for `msg`. Only `Event::{Output, Attach, AttachChunk}`
+/// count as output backlog; all other variants count toward the non-output queue ceiling.
+pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
+    match msg {
+        ServerMessage::Event(ev) => match ev {
+            Event::Output { data, .. } => (true, data.len()),
+            Event::Attach { state, .. } => (true, state.len()),
+            Event::AttachChunk { data, .. } => (true, data.len()),
+            Event::ClipboardStore { text, .. } => (false, text.len().max(256)),
+            Event::ClipboardWrite { text, .. } => {
+                (false, text.as_ref().map_or(0, String::len).max(256))
+            }
+            Event::AgentStream(d) => (false, agent_items_weight(&d.items)),
+            Event::PaneInfo(info) => (false, pane_info_weight(info)),
+            Event::PaneActivity(pa) => (false, pane_info_weight(&pa.info).saturating_add(16)),
+            Event::Ext { name, payload } => {
+                (false, name.len().saturating_add(payload.len()).max(256))
+            }
+            Event::PortsChanged { ports, .. } => (false, port_entries_weight(ports)),
+            Event::ClipboardQuery { mime, .. } => (false, 64usize.saturating_add(mime.len()).max(256)),
+            Event::Notify { title, body, sound, .. } => (
+                false,
+                128usize
+                    .saturating_add(title.len())
+                    .saturating_add(body.len())
+                    .saturating_add(sound.as_ref().map_or(0, String::len))
+                    .max(256),
+            ),
+            Event::NotifyPrompt {
+                title,
+                body,
+                sound,
+                request,
+                ..
+            } => (
+                false,
+                128usize
+                    .saturating_add(title.len())
+                    .saturating_add(body.len())
+                    .saturating_add(sound.as_ref().map_or(0, String::len))
+                    .saturating_add(request.as_ref().map_or(0, String::len))
+                    .max(256),
+            ),
+            Event::Ui(thurm_proto::UiCommand::OpenLayout { json, .. }) => {
+                (false, 64usize.saturating_add(json.len()).max(256))
+            }
+            Event::Compressed { data } => (false, data.len().max(256)),
+            Event::Resized { .. }
+            | Event::PaneExited { .. }
+            | Event::PaneClosed { .. }
+            | Event::Bell { .. }
+            | Event::ClipboardRequest { .. }
+            | Event::Ui(_)
+            | Event::ConfigReloaded
+            | Event::LayoutChanged
+            | Event::PaneRead { .. }
+            | Event::TailscaleStatusChanged(_)
+            | Event::SizeOwner { .. } => (false, 256),
+        },
+        ServerMessage::Response { result: Err(e), .. } => (false, e.len().max(256)),
+        ServerMessage::Response {
+            result: Ok(resp), ..
+        } => {
+            let w = match resp {
+                Response::Ok
+                | Response::PaneCreated { .. }
+                | Response::Wait(_)
+                | Response::Search { .. }
+                | Response::AgentPrompt(_)
+                | Response::LayoutResult(_)
+                | Response::TailscaleStatus(_)
+                | Response::Whoami(_)
+                | Response::PaneModes(_) => 256,
+                Response::Hello {
+                    build,
+                    capabilities,
+                    ..
+                } => 128usize
+                    .saturating_add(build.len())
+                    .saturating_add(capabilities.iter().map(|c| c.len() + 8).sum::<usize>())
+                    .max(256),
+                Response::Panes(panes) => {
+                    panes.iter().map(pane_info_weight).sum::<usize>().max(256)
+                }
+                Response::PaneInfo(info) => pane_info_weight(info),
+                Response::PanesWithActivity(list) => list
+                    .iter()
+                    .map(|p| pane_info_weight(&p.info).saturating_add(16))
+                    .sum::<usize>()
+                    .max(256),
+                Response::PaneActivity(pa) => pane_info_weight(&pa.info).saturating_add(16),
+                Response::Text(s) => s.len().max(256),
+                Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
+                Response::AgentPresets(presets) => presets
+                    .iter()
+                    .map(|p| 64 + p.name.len() + p.command.iter().map(|s| s.len() + 8).sum::<usize>())
+                    .sum::<usize>()
+                    .max(256),
+                Response::Processes(list) => list
+                    .iter()
+                    .map(|p| {
+                        32 + p
+                            .processes
+                            .iter()
+                            .map(|e| 32 + e.command.len() + e.ports.len() * 2)
+                            .sum::<usize>()
+                    })
+                    .sum::<usize>()
+                    .max(256),
+                Response::Completions(c) => 64usize
+                    .saturating_add(c.word.len())
+                    .saturating_add(
+                        c.items
+                            .iter()
+                            .map(|i| 32 + i.text.len() + i.description.as_ref().map_or(0, String::len))
+                            .sum::<usize>(),
+                    )
+                    .max(256),
+                Response::PathMatches(m) => 64usize
+                    .saturating_add(m.cwd.len())
+                    .saturating_add(
+                        m.items
+                            .iter()
+                            .map(|i| 32 + i.text.len() + i.description.as_ref().map_or(0, String::len))
+                            .sum::<usize>(),
+                    )
+                    .max(256),
+                Response::AgentExplanation(e) => 256usize
+                    .saturating_add(e.source.len())
+                    .saturating_add(e.screen_tail.len())
+                    .saturating_add(e.rules.iter().map(|r| r.len() + 8).sum::<usize>())
+                    .max(256),
+                Response::FocusHistory(v) => (v.len() * 32).max(256),
+                Response::Ticket { ticket, .. } => 64usize.saturating_add(ticket.len()).max(256),
+                Response::Ports(list) => list
+                    .iter()
+                    .map(|p| 32 + port_entries_weight(&p.ports))
+                    .sum::<usize>()
+                    .max(256),
+                Response::Download(d) => 128usize
+                    .saturating_add(d.ticket.as_ref().map_or(0, String::len))
+                    .saturating_add(d.name.len())
+                    .saturating_add(d.path.len())
+                    .saturating_add(d.version.as_ref().map_or(0, String::len))
+                    .max(256),
+                Response::ClipboardData { data } => data.len().max(256),
+                Response::CopyTicket { ticket, path, .. } => {
+                    64usize.saturating_add(ticket.len()).saturating_add(path.len()).max(256)
+                }
+                Response::PendingPrompt(p) => p
+                    .as_ref()
+                    .map_or(256, |p| {
+                        128usize
+                            .saturating_add(p.title.len())
+                            .saturating_add(p.body.len())
+                            .saturating_add(p.request.as_ref().map_or(0, String::len))
+                            .max(256)
+                    }),
+                Response::ResumeRecords(list) => resume_records_weight(list),
+                Response::GitDiff(d) => 128usize
+                    .saturating_add(d.root.len())
+                    .saturating_add(d.branch.len())
+                    .saturating_add(
+                        d.files
+                            .iter()
+                            .map(|f| 128 + f.path.len() + f.patch.len())
+                            .sum::<usize>(),
+                    )
+                    .max(256),
+                Response::AgentStream(s) => agent_items_weight(&s.items),
+                Response::Compressed { data } => data.len().max(256),
+            };
+            (false, w)
+        }
+    }
+}
+
+fn pane_info_weight(info: &PaneInfo) -> usize {
+    128usize
+        .saturating_add(info.title.len())
+        .saturating_add(info.cwd.as_ref().map_or(0, String::len))
+        .saturating_add(info.foreground.as_ref().map_or(0, |f| {
+            32 + f.name.len() + f.argv.iter().map(|s| s.len() + 8).sum::<usize>()
+        }))
+        .saturating_add(info.agent.as_ref().map_or(0, |a| {
+            64 + a.name.len()
+                + a.kind.len()
+                + a.session_id.as_ref().map_or(0, String::len)
+                + a.message.as_ref().map_or(0, String::len)
+        }))
+        .saturating_add(
+            info.git
+                .as_ref()
+                .map_or(0, |g| 64 + g.root.len() + g.branch.len()),
+        )
+        .saturating_add(info.programs.len() * 64)
+        .max(256)
+}
+
+fn port_entries_weight(ports: &[thurm_proto::PortEntry]) -> usize {
+    ports
+        .iter()
+        .map(|p| 32 + p.address.len() + p.command.len())
+        .sum::<usize>()
+        .max(256)
 }
 
 fn agent_items_weight(items: &[thurm_proto::AgentItem]) -> usize {
@@ -751,6 +1750,7 @@ pub(super) struct CachedAgentStream {
 #[derive(Default)]
 pub(super) struct PtyOutboxInner {
     pub(super) queue: VecDeque<(Vec<u8>, usize)>,
+    pub(super) queued_bytes: usize,
     pub(super) writer_busy: bool,
     pub(super) closed: bool,
 }
@@ -766,6 +1766,7 @@ impl PtyOutbox {
         let mut ob = self.mu.lock();
         ob.closed = true;
         ob.queue.clear();
+        ob.queued_bytes = 0;
         self.cv.notify_all();
     }
 }
@@ -839,6 +1840,15 @@ impl Pane {
     }
 
     pub(super) fn try_write(&self, data: Vec<u8>) -> bool {
+        self.try_write_inner(data, |_| {}, |_, _| {})
+    }
+
+    pub(super) fn try_write_inner(
+        &self,
+        data: Vec<u8>,
+        before_requeue: impl FnOnce(usize),
+        after_requeue: impl FnOnce(&PtyOutboxInner, usize),
+    ) -> bool {
         if data.is_empty() {
             return true;
         }
@@ -850,6 +1860,12 @@ impl Pane {
             if self.pty_nonblocking && !ob.writer_busy && ob.queue.is_empty() {
                 ob.writer_busy = true;
             } else {
+                if !ob.queue.is_empty()
+                    && ob.queued_bytes.saturating_add(data.len()) > MAX_PTY_OUTBOX_BYTES
+                {
+                    return false;
+                }
+                ob.queued_bytes = ob.queued_bytes.saturating_add(data.len());
                 ob.queue.push_back((data, 0));
                 self.pty_outbox.cv.notify_one();
                 return true;
@@ -888,16 +1904,31 @@ impl Pane {
             ob.writer_busy = false;
             ob.closed = true;
             ob.queue.clear();
+            ob.queued_bytes = 0;
             self.pty_outbox.cv.notify_all();
             return false;
         }
+        before_requeue(offset);
         let mut ob = self.pty_outbox.mu.lock();
         if ob.closed {
             ob.writer_busy = false;
             self.pty_outbox.cv.notify_all();
             return false;
         }
+        let rem = data.len() - offset;
+        if offset == 0
+            && !ob.queue.is_empty()
+            && ob.queued_bytes.saturating_add(rem) > MAX_PTY_OUTBOX_BYTES
+        {
+            ob.writer_busy = false;
+            if !ob.queue.is_empty() {
+                self.pty_outbox.cv.notify_one();
+            }
+            return false;
+        }
+        ob.queued_bytes = ob.queued_bytes.saturating_add(rem);
         ob.queue.push_front((data, offset));
+        after_requeue(&ob, offset);
         ob.writer_busy = false;
         self.pty_outbox.cv.notify_one();
         true
@@ -987,11 +2018,70 @@ pub struct PaneState {
     pub(super) resume: ProgramResumeState,
     pub(super) compress_activity: u64,
     pub(super) compress_done: bool,
+    pub(super) next_attach_gen: u64,
 }
 
 impl PaneState {
+    pub(super) fn next_gen(&mut self) -> u64 {
+        self.next_attach_gen = self.next_attach_gen.wrapping_add(1).max(1);
+        self.next_attach_gen
+    }
+
+    /// Captures an [`AttachSnapshot`] and transitions `targets` to [`SubState::Attaching`] so
+    /// the replay stream can be serialized off the `pane.state` lock.
+    pub(super) fn prepare_attach(
+        &mut self,
+        pane: &Arc<Pane>,
+        targets: Vec<(Arc<Client>, bool)>,
+    ) -> Option<PendingAttach> {
+        if self.closed || targets.is_empty() {
+            return None;
+        }
+        let mut attach_targets = Vec::with_capacity(targets.len());
+        for (client, send_size_owner) in targets {
+            if client.gone.load(Ordering::Acquire) {
+                self.subscribers.remove(&client.id);
+                continue;
+            }
+            let existing_pending_size_owner = self
+                .subscribers
+                .get(&client.id)
+                .is_some_and(|s| s.pending_size_owner);
+            let pending_size_owner = existing_pending_size_owner
+                || (send_size_owner && client.pane_owner.load(Ordering::Relaxed));
+            let generation = self.next_gen();
+            self.subscribers.insert(
+                client.id,
+                Subscriber {
+                    state: SubState::Attaching {
+                        generation,
+                        pending: VecDeque::new(),
+                        pending_bytes: 0,
+                    },
+                    pending_size_owner,
+                },
+            );
+            attach_targets.push(AttachTarget {
+                client,
+                generation,
+                send_size_owner: pending_size_owner,
+            });
+        }
+        if attach_targets.is_empty() {
+            return None;
+        }
+        Some(PendingAttach {
+            pane: pane.clone(),
+            snap: self.term.capture_attach_snapshot(),
+            carry: self.forwarded_carry.clone(),
+            size: self.term.size(),
+            targets: attach_targets,
+        })
+    }
+
     /// The state an attaching client rebuilds the terminal from, ending inside the sequence
     /// the forwarded output is in the middle of.
+    #[allow(dead_code)]
     pub(super) fn attach_state(&mut self) -> Vec<u8> {
         let mut state = self.term.serialize_state();
         state.extend_from_slice(&self.forwarded_carry);
@@ -1549,48 +2639,35 @@ impl Daemon {
     // Clients
     // -----------------------------------------------------------------------------------------
 
-    pub fn add_client(&self) -> (Arc<Client>, Receiver<ServerMessage>) {
-        let (tx, rx) = unbounded();
+    pub(super) fn send_attach_event(client: &Client, pane: PaneId, size: PaneSize, state: Vec<u8>) {
+        if client.deflate_v2.load(Ordering::Relaxed)
+            && state.len() > thurm_proto::codec::ATTACH_CHUNK_SIZE
+        {
+            let total = state.chunks(thurm_proto::codec::ATTACH_CHUNK_SIZE).len() as u32;
+            for (seq, chunk) in state
+                .chunks(thurm_proto::codec::ATTACH_CHUNK_SIZE)
+                .enumerate()
+            {
+                client.send(ServerMessage::Event(Event::AttachChunk {
+                    pane,
+                    size,
+                    seq: seq as u32,
+                    total,
+                    data: chunk.to_vec(),
+                }));
+            }
+        } else {
+            client.send(ServerMessage::Event(Event::Attach { pane, size, state }));
+        }
+    }
+
+    pub fn add_client(&self) -> (Arc<Client>, ClientReceiver) {
+        let queue = ClientSendQueue::new();
+        let rx = ClientReceiver {
+            queue: queue.clone(),
+        };
         let id = self.next_client.fetch_add(1, Ordering::Relaxed);
-        let client = Arc::new(Client {
-            id,
-            tx,
-            ui: AtomicBool::new(false),
-            mobile: AtomicBool::new(false),
-            push_device: Mutex::new(None),
-            socket: Mutex::new(None),
-            revoked: AtomicBool::new(false),
-            active_size: AtomicBool::new(false),
-            pane_pager: AtomicBool::new(false),
-            pane_owner: AtomicBool::new(false),
-            state_events: AtomicBool::new(false),
-            agent_activity: AtomicBool::new(false),
-            pending_prompt: AtomicBool::new(false),
-            agent_stream: AtomicBool::new(false),
-            ui_layout: AtomicBool::new(false),
-            agent_wall: AtomicBool::new(false),
-            floating: AtomicBool::new(false),
-            floating_new: AtomicBool::new(false),
-            floating_place: AtomicBool::new(false),
-            floating_minimize: AtomicBool::new(false),
-            ext: AtomicBool::new(false),
-            ext_ui: AtomicBool::new(false),
-            ext_forwards: AtomicBool::new(false),
-            port_events: AtomicBool::new(false),
-            plugin: Mutex::new(None),
-            gone: AtomicBool::new(false),
-            exit: parking_lot::ReentrantMutex::new(()),
-            deflate: Arc::new(AtomicBool::new(false)),
-            principal: Mutex::new(None),
-            peer_pid: Mutex::new(None),
-            name: Mutex::new(String::new()),
-            queued: std::sync::atomic::AtomicUsize::new(0),
-            unflushed: std::sync::atomic::AtomicUsize::new(0),
-            last_written: Arc::new(Mutex::new(Instant::now())),
-            clip_query: AtomicBool::new(false),
-            clip_verified: AtomicBool::new(false),
-            clip_queued: std::sync::atomic::AtomicUsize::new(0),
-        });
+        let client = Arc::new(Client::new_with_queue(id, queue));
         self.clients.lock().insert(id, client.clone());
         *self.last_activity.lock() = Instant::now();
         (client, rx)
@@ -1621,6 +2698,7 @@ impl Daemon {
             let _exit = c.exit.lock();
             self.clients.lock().remove(&id);
             c.gone.store(true, Ordering::SeqCst);
+            c.queue.close_graceful();
         }
         self.focus.lock().client_gone(id);
         self.cancel_pending_layouts_for(id);

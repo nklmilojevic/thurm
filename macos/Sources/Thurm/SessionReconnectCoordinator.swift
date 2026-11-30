@@ -259,6 +259,7 @@ extension SessionManager {
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         saveLayoutNow(force: true, blocking: true)
         isTerminating = true
+        cancelAllPrewarmScheduling()
         periodicTimer?.invalidate()
         periodicTimer = nil
         if config.quitTerminates {

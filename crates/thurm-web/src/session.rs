@@ -37,6 +37,13 @@ impl LocalPane {
     }
 }
 
+struct AttachChunks {
+    size: PaneSize,
+    next_seq: u32,
+    total: u32,
+    data: Vec<u8>,
+}
+
 pub struct Session {
     inbuf: Vec<u8>,
     out: Vec<u8>,
@@ -44,6 +51,7 @@ pub struct Session {
     next_id: u64,
     hello_id: u64,
     panes: HashMap<PaneId, LocalPane>,
+    pending_attach_chunks: HashMap<PaneId, AttachChunks>,
     engine: EngineConfig,
     last_sent: Instant,
 }
@@ -66,6 +74,7 @@ impl Session {
             next_id: 1,
             hello_id: 0,
             panes: HashMap::new(),
+            pending_attach_chunks: HashMap::new(),
             engine: EngineConfig::from_config(&thurm_config::Config::default(), dark),
             last_sent: Instant::now(),
         };
@@ -74,7 +83,11 @@ impl Session {
             version: PROTOCOL_VERSION,
             ui: false,
             // Notices and pane info like the phone, no desktop UI commands. Deflated events.
-            capabilities: vec![CAP_MOBILE.into(), CAP_DEFLATE.into()],
+            capabilities: vec![
+                CAP_MOBILE.into(),
+                CAP_DEFLATE.into(),
+                thurm_proto::CAP_DEFLATE_V2.into(),
+            ],
         });
         s
     }
@@ -176,23 +189,79 @@ impl Session {
         });
     }
 
+    fn apply_attach(&mut self, pane: PaneId, size: PaneSize, state: &[u8]) {
+        let mut term = Terminal::new(size, self.engine.clone());
+        // A browser reads no files; the daemon has replaced the pane's own media.
+        term.set_reads_media(false);
+        term.replay(state);
+        let _ = term.drain_events();
+        self.panes.insert(
+            pane,
+            LocalPane {
+                term,
+                view: ClientView::new(),
+                grid: Grid::default(),
+            },
+        );
+        self.frame_event(pane);
+    }
+
     fn event(&mut self, ev: Event) {
         match ev {
             Event::Attach { pane, size, state } => {
-                let mut term = Terminal::new(size, self.engine.clone());
-                // A browser reads no files; the daemon has replaced the pane's own media.
-                term.set_reads_media(false);
-                term.replay(&state);
-                let _ = term.drain_events();
-                self.panes.insert(
-                    pane,
-                    LocalPane {
-                        term,
-                        view: ClientView::new(),
-                        grid: Grid::default(),
-                    },
-                );
-                self.frame_event(pane);
+                self.pending_attach_chunks.remove(&pane);
+                self.apply_attach(pane, size, &state);
+            }
+            Event::AttachChunk {
+                pane,
+                size,
+                seq,
+                total,
+                data,
+            } => {
+                if total == 0
+                    || seq >= total
+                    || data.len() > codec::MAX_ATTACH_BYTES
+                {
+                    self.pending_attach_chunks.remove(&pane);
+                    return;
+                }
+                if seq == 0 {
+                    self.pending_attach_chunks.remove(&pane);
+                    if total == 1 {
+                        self.apply_attach(pane, size, &data);
+                    } else {
+                        self.pending_attach_chunks.insert(
+                            pane,
+                            AttachChunks {
+                                size,
+                                next_seq: 1,
+                                total,
+                                data,
+                            },
+                        );
+                    }
+                    return;
+                }
+                let finished = {
+                    let Some(entry) = self.pending_attach_chunks.get_mut(&pane) else {
+                        return;
+                    };
+                    if entry.next_seq != seq
+                        || entry.total != total
+                        || entry.size != size
+                        || entry.data.len().saturating_add(data.len()) > codec::MAX_ATTACH_BYTES
+                    {
+                        self.pending_attach_chunks.remove(&pane);
+                        return;
+                    }
+                    entry.data.extend_from_slice(&data);
+                    entry.next_seq += 1;
+                    entry.next_seq == entry.total
+                };
+                if finished && let Some(entry) = self.pending_attach_chunks.remove(&pane) {
+                    self.apply_attach(pane, entry.size, &entry.data);
+                }
             }
             // Inside a synchronized update, or at a prompt waiting for the shell's redraw after
             // a resize, the frame waits for its end or `tick` at the deadline.
@@ -216,6 +285,7 @@ impl Session {
             other => {
                 if let Event::PaneClosed { pane } = &other {
                     self.panes.remove(pane);
+                    self.pending_attach_chunks.remove(pane);
                 }
                 self.events.push(json!({"kind": "event", "event": other}));
             }
@@ -235,6 +305,7 @@ impl Session {
 
     pub fn unsubscribe(&mut self, pane: PaneId) {
         self.panes.remove(&pane);
+        self.pending_attach_chunks.remove(&pane);
         self.notify(Request::Unsubscribe { pane });
     }
 
@@ -529,7 +600,11 @@ mod tests {
                 );
                 assert_eq!(
                     capabilities,
-                    &[CAP_MOBILE.to_owned(), CAP_DEFLATE.to_owned()]
+                    &[
+                        CAP_MOBILE.to_owned(),
+                        CAP_DEFLATE.to_owned(),
+                        thurm_proto::CAP_DEFLATE_V2.to_owned(),
+                    ]
                 );
             }
             other => panic!("{other:?}"),
@@ -798,5 +873,67 @@ mod tests {
         })))
         .unwrap();
         assert_eq!(frames(&mut s), 1);
+    }
+
+    #[test]
+    fn attach_chunk_reassembly_handles_valid_invalid_and_cleanup() {
+        let mut s = Session::new(true);
+        let size = PaneSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        s.receive(&server(&ServerMessage::Event(Event::AttachChunk {
+            pane: 1,
+            size,
+            seq: 0,
+            total: 2,
+            data: b"abc ".to_vec(),
+        })))
+        .unwrap();
+        assert!(!s.panes.contains_key(&1));
+        s.receive(&server(&ServerMessage::Event(Event::AttachChunk {
+            pane: 1,
+            size,
+            seq: 1,
+            total: 2,
+            data: b"def".to_vec(),
+        })))
+        .unwrap();
+        assert_eq!(screen(&mut s, 1)[0], "abc def");
+
+        // Out-of-order chunk clears pending entry.
+        s.receive(&server(&ServerMessage::Event(Event::AttachChunk {
+            pane: 2,
+            size,
+            seq: 0,
+            total: 3,
+            data: b"0".to_vec(),
+        })))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Event(Event::AttachChunk {
+            pane: 2,
+            size,
+            seq: 2,
+            total: 3,
+            data: b"2".to_vec(),
+        })))
+        .unwrap();
+        assert!(!s.pending_attach_chunks.contains_key(&2));
+        assert!(!s.panes.contains_key(&2));
+
+        // Unsubscribe clears partial chunks.
+        s.receive(&server(&ServerMessage::Event(Event::AttachChunk {
+            pane: 3,
+            size,
+            seq: 0,
+            total: 2,
+            data: b"partial".to_vec(),
+        })))
+        .unwrap();
+        assert!(s.pending_attach_chunks.contains_key(&3));
+        s.unsubscribe(3);
+        assert!(!s.pending_attach_chunks.contains_key(&3));
     }
 }

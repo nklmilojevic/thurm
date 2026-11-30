@@ -512,3 +512,49 @@ func TestCloseListenerClosesOnlyTargetedListenerKeepAliveServer(t *testing.T) {
 	g.Close("cleanup")
 	<-done2
 }
+
+func TestWebSocketDeflateRequiresExplicitOptIn(t *testing.T) {
+	srv, d := newGateway(t, admit.Caller{UserID: 7, LoginName: "me@example.com", Node: "web"})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Default upgrade keeps permessage-deflate disabled even when client advertises it.
+	wsDefault, respDefault, err := websocket.Dial(ctx, wsURL(srv, ConnectPath), &websocket.DialOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
+	if err != nil {
+		t.Fatalf("default dial: %v", err)
+	}
+	if ext := respDefault.Header.Get("Sec-WebSocket-Extensions"); ext != "" {
+		t.Fatalf("expected default upgrade without permessage-deflate, got %q", ext)
+	}
+	wsDefault.CloseNow()
+	(<-d.conns).Close()
+
+	// 2. ?ws_deflate=1 enables stateless CompressionNoContextTakeover.
+	wsQuery, respQuery, err := websocket.Dial(ctx, wsURL(srv, ConnectPath+"?ws_deflate=1"), &websocket.DialOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+	})
+	if err != nil {
+		t.Fatalf("ws_deflate=1 dial: %v", err)
+	}
+	if ext := respQuery.Header.Get("Sec-WebSocket-Extensions"); !strings.Contains(ext, "permessage-deflate") {
+		t.Fatalf("expected permessage-deflate with ?ws_deflate=1, got %q", ext)
+	}
+	wsQuery.CloseNow()
+	(<-d.conns).Close()
+
+	// 3. X-Thurm-WS-Deflate: 1 header also enables CompressionNoContextTakeover.
+	wsHeader, respHeader, err := websocket.Dial(ctx, wsURL(srv, ConnectPath), &websocket.DialOptions{
+		CompressionMode: websocket.CompressionNoContextTakeover,
+		HTTPHeader:      http.Header{"X-Thurm-WS-Deflate": []string{"1"}},
+	})
+	if err != nil {
+		t.Fatalf("X-Thurm-WS-Deflate dial: %v", err)
+	}
+	if ext := respHeader.Header.Get("Sec-WebSocket-Extensions"); !strings.Contains(ext, "permessage-deflate") {
+		t.Fatalf("expected permessage-deflate with X-Thurm-WS-Deflate, got %q", ext)
+	}
+	wsHeader.CloseNow()
+	(<-d.conns).Close()
+}

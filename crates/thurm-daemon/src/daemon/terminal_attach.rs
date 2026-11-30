@@ -23,11 +23,11 @@ impl Daemon {
 
     pub(super) fn attach_terminal(
         &self,
-        client: &Client,
+        client: &Arc<Client>,
         pane: PaneId,
         size: PaneSize,
     ) -> Result<Response, String> {
-        self.with_pane(pane, |p, st| {
+        let pending = self.with_pane(pane, |p, st| -> Result<Option<PendingAttach>, String> {
             self.flush_pending_meta(p, st);
             if !st.info.alive {
                 return Err("cannot attach: the pane process has exited".into());
@@ -49,12 +49,15 @@ impl Daemon {
             st.term.resize(size);
             st.info.size = size;
             self.send_subscribers(st, Event::Resized { pane, size });
-            let state = st.attach_state();
-            client.send(ServerMessage::Event(Event::Attach { pane, size, state }));
-            st.subscribers.insert(client.id, Subscriber::default());
+            client.add_attached(pane);
+            let pending = st.prepare_attach(p, vec![(client.clone(), false)]);
             self.state_notify.notify();
-            Ok(Response::Ok)
-        })?
+            Ok(pending)
+        })??;
+        if let Some(pending) = pending {
+            pending.commit();
+        }
+        Ok(Response::Ok)
     }
 
     pub(super) fn release_terminal(&self, st: &mut PaneState, client: u64) {
@@ -79,16 +82,17 @@ impl Daemon {
         }
     }
 
-    pub(super) fn detach_terminal(&self, client: u64, pane: PaneId) -> Result<Response, String> {
+    pub(super) fn detach_terminal(&self, client: &Client, pane: PaneId) -> Result<Response, String> {
+        client.remove_attached(pane);
         self.with_pane(pane, |_, st| {
             if st
                 .terminal_attachment
-                .is_some_and(|(owner, _)| owner != client)
+                .is_some_and(|(owner, _)| owner != client.id)
             {
                 return Err("this connection does not own the terminal attachment".into());
             }
-            st.subscribers.remove(&client);
-            self.release_terminal(st, client);
+            st.subscribers.remove(&client.id);
+            self.release_terminal(st, client.id);
             Ok(Response::Ok)
         })?
     }

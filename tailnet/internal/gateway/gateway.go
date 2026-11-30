@@ -180,7 +180,17 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// The Origin check above is the only one, so the library's own is off.
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	// Browser clients (`web/*` + `thurm-web`) negotiate app-level deflate (`CAP_DEFLATE` /
+	// `CAP_DEFLATE_V2`), so WebSocket permessage-deflate stays disabled by default to avoid
+	// double-compression; peers without app-level deflate may opt in explicitly.
+	acceptOpts := &websocket.AcceptOptions{
+		InsecureSkipVerify: true,
+		CompressionMode:    websocket.CompressionDisabled,
+	}
+	if r.URL.Query().Get("ws_deflate") == "1" || r.Header.Get("X-Thurm-WS-Deflate") == "1" {
+		acceptOpts.CompressionMode = websocket.CompressionNoContextTakeover
+	}
+	ws, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		daemon.Close()
 		return

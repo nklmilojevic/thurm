@@ -324,6 +324,7 @@ impl Daemon {
                 resume: p.resume,
                 compress_activity: 0,
                 compress_done: false,
+                next_attach_gen: 0,
             }),
         });
         self.panes.lock().insert(id, pane.clone());
@@ -573,19 +574,24 @@ impl Daemon {
     /// `group` is the foreground process group when `bytes` were read.
     pub(super) fn parse_output(&self, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
         for slice in bytes.chunks(PARSE_SLICE) {
-            let events = {
+            let (events, pending_attach) = {
                 let mut st = pane.state.lock();
                 st.output_pgrp = group;
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
                 update_carry(&mut st.forwarded_carry, &data);
-                if !st.subscribers.is_empty() {
-                    self.forward_output(pane.id, &mut st, data);
-                }
+                let pending_attach = if !st.subscribers.is_empty() {
+                    self.forward_output(pane, &mut st, data)
+                } else {
+                    None
+                };
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
-                st.term.drain_events()
+                (st.term.drain_events(), pending_attach)
             };
+            if let Some(pending) = pending_attach {
+                pending.commit();
+            }
             pane.pipe.finish_slice(slice.len());
             if !slice.is_empty() {
                 self.state_notify.notify();
@@ -596,92 +602,113 @@ impl Daemon {
 
     /// Sends PTY output to the pane's subscribers, in stream order (called with the pane
     /// locked). A client that falls behind is re-attached with fresh state once it caught up,
-    /// rather than getting a stream with holes.
-    pub(super) fn forward_output(&self, pane: PaneId, st: &mut PaneState, data: Vec<u8>) {
-        let mut plan = Vec::new();
-        let mut need_state = false;
+    /// rather than getting a stream with holes; subscribers currently attaching off-lock buffer
+    /// output chunks in `pending` until serialization finishes.
+    pub(super) fn forward_output(
+        &self,
+        pane: &Arc<Pane>,
+        st: &mut PaneState,
+        data: Vec<u8>,
+    ) -> Option<PendingAttach> {
+        let mut output_targets = Vec::new();
+        let mut recover_targets = Vec::new();
         {
             let clients = self.clients.lock();
             for (cid, sub) in st.subscribers.iter_mut() {
                 let Some(c) = clients.get(cid) else { continue };
-                if sub.resync {
-                    if c.caught_up() {
-                        sub.resync = false;
-                        need_state = true;
-                        plan.push((c.clone(), true));
+                match &mut sub.state {
+                    SubState::Active => {
+                        if c.backlogged() {
+                            log::warn!("client {cid} fell behind on pane {}; re-syncing", pane.id);
+                            sub.state = SubState::Resync;
+                        } else if !data.is_empty() {
+                            output_targets.push(c.clone());
+                        }
                     }
-                } else if c.backlogged() {
-                    log::warn!("client {cid} fell behind on pane {pane}; re-syncing");
-                    sub.resync = true;
-                } else {
-                    plan.push((c.clone(), false));
+                    SubState::Resync => {
+                        if c.caught_up() {
+                            recover_targets.push((c.clone(), false));
+                        }
+                    }
+                    SubState::Attaching {
+                        pending,
+                        pending_bytes,
+                        ..
+                    } => {
+                        if !data.is_empty() {
+                            if pending.len() < OUTPUT_BACKLOG
+                                && pending_bytes.saturating_add(data.len()) <= OUTPUT_BACKLOG_BYTES
+                            {
+                                *pending_bytes += data.len();
+                                pending.push_back(data.clone());
+                            } else {
+                                log::warn!(
+                                    "client {cid} fell behind while attaching on pane {}; re-syncing",
+                                    pane.id
+                                );
+                                sub.state = SubState::Resync;
+                            }
+                        }
+                    }
                 }
             }
         }
-        // The state already includes this chunk.
-        let state = need_state.then(|| st.attach_state());
-        let size = st.term.size();
-        // The last output event takes the buffer; only the others copy it.
-        let last_output = plan.iter().rposition(|(_, attach)| !attach);
+        let pending_attach = st.prepare_attach(pane, recover_targets);
+        let last_output = output_targets.len().saturating_sub(1);
         let mut data = Some(data);
-        for (i, (c, attach)) in plan.into_iter().enumerate() {
-            let ev = if attach {
-                Event::Attach {
-                    pane,
-                    size,
-                    state: state.clone().unwrap_or_default(),
-                }
-            } else if data.as_ref().is_none_or(|d| d.is_empty()) {
-                continue;
+        for (i, c) in output_targets.into_iter().enumerate() {
+            let chunk = if i == last_output {
+                data.take().unwrap_or_default()
             } else {
-                let data = if Some(i) == last_output {
-                    data.take().unwrap_or_default()
-                } else {
-                    data.clone().unwrap_or_default()
-                };
-                Event::Output { pane, data }
+                data.as_ref().cloned().unwrap_or_default()
             };
-            c.send(ServerMessage::Event(ev));
+            c.send(ServerMessage::Event(Event::Output {
+                pane: pane.id,
+                data: chunk,
+            }));
         }
+        pending_attach
     }
 
-    /// Re-attaches `pane`'s subscribers that were switched to re-sync and have caught up.
-    pub(super) fn recover_subscribers(&self, pane: PaneId, st: &mut PaneState) {
-        if !st.subscribers.values().any(|s| s.resync) {
-            return;
+    /// Captures state to re-attach `pane`'s subscribers that were switched to re-sync and have
+    /// caught up; serialization runs off `pane.state` via [`PendingAttach::commit`].
+    pub(super) fn recover_subscribers(
+        &self,
+        pane: &Arc<Pane>,
+        st: &mut PaneState,
+    ) -> Option<PendingAttach> {
+        if !st
+            .subscribers
+            .values()
+            .any(|s| matches!(s.state, SubState::Resync))
+        {
+            return None;
         }
         let mut ready = Vec::new();
         {
             let clients = self.clients.lock();
-            for (cid, sub) in st.subscribers.iter_mut() {
+            for (cid, sub) in st.subscribers.iter() {
                 if let Some(c) = clients.get(cid)
-                    && sub.resync
+                    && matches!(sub.state, SubState::Resync)
                     && c.caught_up()
                 {
-                    sub.resync = false;
-                    ready.push(c.clone());
+                    ready.push((c.clone(), false));
                 }
             }
         }
-        if ready.is_empty() {
-            return;
-        }
-        let state = st.attach_state();
-        let size = st.term.size();
-        for c in ready {
-            c.send(ServerMessage::Event(Event::Attach {
-                pane,
-                size,
-                state: state.clone(),
-            }));
-        }
+        st.prepare_attach(pane, ready)
     }
 
     /// Re-sends the full state to a pane's subscribers after a change that isn't part of the
-    /// output stream (clearing the scrollback, a reset).
-    pub(super) fn send_subscribers(&self, st: &PaneState, ev: Event) {
+    /// output stream (clearing the scrollback, a reset, a resize).
+    pub(super) fn send_subscribers(&self, st: &mut PaneState, ev: Event) {
         let clients = self.clients.lock();
-        for cid in st.subscribers.keys() {
+        let is_resize = matches!(ev, Event::Resized { .. });
+        for (cid, sub) in st.subscribers.iter_mut() {
+            if is_resize && matches!(sub.state, SubState::Attaching { .. }) {
+                sub.state = SubState::Resync;
+                continue;
+            }
             if let Some(c) = clients.get(cid) {
                 c.send(ServerMessage::Event(ev.clone()));
             }
@@ -690,21 +717,23 @@ impl Daemon {
 
     pub(super) fn reattach(&self, pane: PaneId) {
         let Some(p) = self.pane(pane) else { return };
-        let mut st = p.state.lock();
-        if st.subscribers.is_empty() {
-            return;
-        }
-        let state = st.attach_state();
-        let size = st.term.size();
-        let clients = self.clients.lock();
-        for cid in st.subscribers.keys() {
-            if let Some(c) = clients.get(cid) {
-                c.send(ServerMessage::Event(Event::Attach {
-                    pane,
-                    size,
-                    state: state.clone(),
-                }));
+        let pending = {
+            let mut st = p.state.lock();
+            if st.subscribers.is_empty() {
+                return;
             }
+            let targets: Vec<(Arc<Client>, bool)> = {
+                let clients = self.clients.lock();
+                st.subscribers
+                    .keys()
+                    .filter_map(|cid| clients.get(cid).cloned())
+                    .map(|c| (c, false))
+                    .collect()
+            };
+            st.prepare_attach(&p, targets)
+        };
+        if let Some(pending) = pending {
+            pending.commit();
         }
     }
 
@@ -1280,6 +1309,9 @@ pub(super) fn spawn_writer(id: PaneId, mut writer: File, outbox: Arc<PtyOutbox>)
                         if !ob.writer_busy
                             && let Some(item) = ob.queue.pop_front()
                         {
+                            ob.queued_bytes = ob
+                                .queued_bytes
+                                .saturating_sub(item.0.len().saturating_sub(item.1));
                             ob.writer_busy = true;
                             break item;
                         }

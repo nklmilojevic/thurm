@@ -1,6 +1,7 @@
 import XCTest
 import Foundation
 import CoreGraphics
+import os
 @testable import Thurm
 
 final class MacOSStateModelsTests: XCTestCase {
@@ -977,5 +978,203 @@ final class MacOSStateModelsTests: XCTestCase {
         XCTAssertTrue(SessionStringLogic.prewarmPlan(
             hiddenWorkspaces: workspaces, filterHost: nil, limitPerHost: 0, isConnected: { _ in true }
         ).isEmpty)
+    }
+
+    @MainActor
+    func testRemotePrewarmGateWaitsForVisiblePanesThenStaggers() {
+        var currentEpoch = 1
+        var prewarmed: [PaneKey] = []
+        let planned = [
+            PaneKey("box", 10),
+            PaneKey("box", 11),
+            PaneKey("box", 12),
+            PaneKey("box", 13),
+        ]
+        let gate = RemotePrewarmGate(
+            isConnectionValid: { host, epoch in host == "box" && epoch == currentEpoch },
+            planForHost: { _ in planned },
+            prewarmPane: { prewarmed.append($0) },
+            fallbackDelayMs: 600,
+            batchSize: 2,
+            batchIntervalMs: 10
+        )
+
+        gate.schedule(for: "box", epoch: 1, waitingFor: [PaneKey("box", 1), PaneKey("box", 2)])
+        XCTAssertTrue(gate.hasPendingVisible)
+        XCTAssertTrue(prewarmed.isEmpty)
+
+        // Wrong epoch or unknown pane does not advance gate.
+        gate.notePaneFrameArrived(PaneKey("box", 1), epoch: 99)
+        gate.notePaneFrameArrived(PaneKey("box", 999), epoch: 1)
+        XCTAssertTrue(prewarmed.isEmpty)
+
+        // First visible pane arrives: still waiting for pane 2.
+        gate.notePaneFrameArrived(PaneKey("box", 1), epoch: 1)
+        XCTAssertTrue(gate.hasPendingVisible)
+        XCTAssertTrue(prewarmed.isEmpty)
+
+        // Second visible pane arrives: first batch (2 panes) fires immediately, remaining staggered.
+        gate.notePaneFrameArrived(PaneKey("box", 2), epoch: 1)
+        XCTAssertFalse(gate.hasPendingVisible)
+        XCTAssertEqual(prewarmed, [PaneKey("box", 10), PaneKey("box", 11)])
+
+        let exp = expectation(description: "remaining staggered batch completes")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) {
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2)
+        XCTAssertEqual(prewarmed, planned)
+        XCTAssertFalse(gate.isStaggering)
+        _ = currentEpoch
+    }
+
+    @MainActor
+    func testRemotePrewarmGateFallbackAndEpochCancellation() {
+        var currentEpoch = 1
+        var prewarmed: [PaneKey] = []
+        let gate = RemotePrewarmGate(
+            isConnectionValid: { host, epoch in host == "box" && epoch == currentEpoch },
+            planForHost: { _ in [PaneKey("box", 20), PaneKey("box", 21), PaneKey("box", 22)] },
+            prewarmPane: { prewarmed.append($0) },
+            fallbackDelayMs: 40,
+            batchSize: 1,
+            batchIntervalMs: 30
+        )
+
+        // 1. Silent visible pane triggers fallback timer.
+        gate.schedule(for: "box", epoch: 1, waitingFor: [PaneKey("box", 1)])
+        let fallbackExp = expectation(description: "fallback triggers prewarm")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(75)) {
+            fallbackExp.fulfill()
+        }
+        wait(for: [fallbackExp], timeout: 2)
+        XCTAssertFalse(prewarmed.isEmpty)
+
+        // 2. Cancelling / bumping epoch stops remaining batches immediately.
+        currentEpoch = 2
+        let countBeforeCancel = prewarmed.count
+        gate.cancel(for: "box")
+        let cancelExp = expectation(description: "cancelled stagger does not emit more")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(90)) {
+            cancelExp.fulfill()
+        }
+        wait(for: [cancelExp], timeout: 2)
+        XCTAssertEqual(prewarmed.count, countBeforeCancel)
+    }
+
+    @MainActor
+    func testMarkDirtyDoesNotQueueExtraMainHopsWhenNoPrewarmGateIsWaiting() {
+        let pane = PaneKey("steady", 501)
+        Core.shared.removeDirtyState(pane)
+        Core.shared.prewarmWaiters.clearAll()
+        defer {
+            Core.shared.removeDirtyState(pane)
+            Core.shared.prewarmWaiters.clearAll()
+        }
+
+        let hops = OSAllocatedUnfairLock<[@Sendable () -> Void]>(initialState: [])
+        var frameCallbacks = 0
+        var prewarmCallbacks = 0
+
+        for _ in 0..<10 {
+            Core.shared.markDirty(
+                pane,
+                epoch: 1,
+                enqueueMain: { work in hops.withLock { $0.append(work) } },
+                onFrameArrived: { _ in frameCallbacks += 1 },
+                onPrewarmFrameArrived: { _, _ in prewarmCallbacks += 1 }
+            )
+        }
+
+        let captured = hops.withLock { $0 }
+        XCTAssertEqual(captured.count, 1, "steady-state burst must coalesce to a single main-queue hop")
+        captured[0]()
+        XCTAssertEqual(frameCallbacks, 1)
+        XCTAssertEqual(prewarmCallbacks, 1)
+    }
+
+    @MainActor
+    func testMarkDirtyNotifiesPrewarmGatePromptlyWhenWaitingEvenIfAlreadyScheduled() {
+        let pane1 = PaneKey("reconnect", 502)
+        let pane2 = PaneKey("reconnect", 503)
+        Core.shared.removeDirtyState(pane1)
+        Core.shared.removeDirtyState(pane2)
+        Core.shared.prewarmWaiters.clearAll()
+        defer {
+            Core.shared.removeDirtyState(pane1)
+            Core.shared.removeDirtyState(pane2)
+            Core.shared.prewarmWaiters.clearAll()
+        }
+
+        var prewarmed: [PaneKey] = []
+        let planned = [PaneKey("reconnect", 600)]
+        let gate = RemotePrewarmGate(
+            waiters: Core.shared.prewarmWaiters,
+            isConnectionValid: { host, epoch in host == "reconnect" && (epoch == 1 || epoch == 2) },
+            planForHost: { _ in planned },
+            prewarmPane: { prewarmed.append($0) },
+            fallbackDelayMs: 30,
+            batchSize: 1,
+            batchIntervalMs: 0
+        )
+
+        let hops = OSAllocatedUnfairLock<[@Sendable () -> Void]>(initialState: [])
+        var frameCallbacks = 0
+
+        // Simulate an already-scheduled dirty hop before the prewarm gate registers.
+        Core.shared.markDirty(
+            pane1,
+            epoch: 1,
+            enqueueMain: { work in hops.withLock { $0.append(work) } },
+            onFrameArrived: { _ in frameCallbacks += 1 },
+            onPrewarmFrameArrived: { p, e in gate.notePaneFrameArrived(p, epoch: e) }
+        )
+        XCTAssertEqual(hops.withLock { $0.count }, 1)
+
+        gate.schedule(for: "reconnect", epoch: 1, waitingFor: [pane1])
+        XCTAssertTrue(gate.hasPendingVisible)
+        XCTAssertTrue(Core.shared.prewarmWaiters.isWaiting(for: pane1, epoch: 1))
+
+        // While the earlier hop is still pending (`entry.mark` returns false), the first arrival
+        // must still dispatch `notePaneFrameArrived`, while subsequent burst frames queue nothing.
+        for _ in 0..<5 {
+            Core.shared.markDirty(
+                pane1,
+                epoch: 1,
+                enqueueMain: { work in hops.withLock { $0.append(work) } },
+                onFrameArrived: { _ in frameCallbacks += 1 },
+                onPrewarmFrameArrived: { p, e in gate.notePaneFrameArrived(p, epoch: e) }
+            )
+        }
+        let captured = hops.withLock { $0 }
+        XCTAssertEqual(captured.count, 2)
+
+        captured[1]()
+        XCTAssertFalse(gate.hasPendingVisible)
+        XCTAssertEqual(prewarmed, planned)
+        XCTAssertFalse(Core.shared.prewarmWaiters.isWaiting(for: pane1, epoch: 1))
+
+        // Once the fallback timer expires for another pane, prewarmWaiters clears and repeated
+        // `markDirty` calls while already scheduled queue zero extra hops.
+        gate.schedule(for: "reconnect", epoch: 2, waitingFor: [pane2])
+        XCTAssertTrue(Core.shared.prewarmWaiters.isWaiting(for: pane2, epoch: 2))
+        let fallbackExp = expectation(description: "fallback clears active prewarm waiter")
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(70)) {
+            fallbackExp.fulfill()
+        }
+        wait(for: [fallbackExp], timeout: 2)
+        XCTAssertFalse(Core.shared.prewarmWaiters.isWaiting(for: pane2, epoch: 2))
+
+        hops.withLock { $0.removeAll() }
+        for _ in 0..<5 {
+            Core.shared.markDirty(
+                pane2,
+                epoch: 2,
+                enqueueMain: { work in hops.withLock { $0.append(work) } },
+                onFrameArrived: { _ in frameCallbacks += 1 },
+                onPrewarmFrameArrived: { p, e in gate.notePaneFrameArrived(p, epoch: e) }
+            )
+        }
+        XCTAssertEqual(hops.withLock { $0.count }, 1)
     }
 }

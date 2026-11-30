@@ -256,7 +256,7 @@ private let coreEventCallback: thurm_event_cb = { ctx, json in
 private let coreFrameCallback: thurm_frame_cb = { ctx, pane in
     guard let ctx = ctx else { return }
     let token = Unmanaged<ConnectionToken>.fromOpaque(ctx).takeUnretainedValue()
-    Core.shared.markDirty(PaneKey(token.host, pane))
+    Core.shared.markDirty(PaneKey(token.host, pane), epoch: token.epoch)
 }
 
 let coreTokenDropCallback: thurm_ctx_drop_cb = { ctx in
@@ -350,6 +350,69 @@ private final class DirtyTracker: Sendable {
     }
 }
 
+/// Thread-safe registry of visible panes currently awaited by `RemotePrewarmGate`, readable off
+/// `@MainActor` so `Core.markDirty` never schedules extra main-queue hops during steady-state output.
+final class ActivePrewarmWaiters: Sendable {
+    private struct HostWaiters: Sendable {
+        var epoch: Int
+        var panes: Set<PaneKey>
+    }
+
+    private let state = OSAllocatedUnfairLock<[HostId: HostWaiters]>(initialState: [:])
+
+    func setWaiting(for host: HostId, epoch: Int, panes: Set<PaneKey>) {
+        state.withLock { map in
+            if panes.isEmpty {
+                map.removeValue(forKey: host)
+            } else {
+                map[host] = HostWaiters(epoch: epoch, panes: panes)
+            }
+        }
+    }
+
+    func clear(for host: HostId) {
+        _ = state.withLock { $0.removeValue(forKey: host) }
+    }
+
+    func clearAll() {
+        state.withLock { $0.removeAll() }
+    }
+
+    func remove(_ pane: PaneKey, epoch: Int) {
+        state.withLock { map in
+            guard var entry = map[pane.host], entry.epoch == epoch else { return }
+            entry.panes.remove(pane)
+            if entry.panes.isEmpty {
+                map.removeValue(forKey: pane.host)
+            } else {
+                map[pane.host] = entry
+            }
+        }
+    }
+
+    /// Returns `true` at most once per `(pane, epoch)` while a prewarm gate is actively waiting
+    /// for `pane` at `epoch`, clearing that pane so burst arrivals queue at most one hop.
+    func claimWaiting(_ pane: PaneKey, epoch: Int) -> Bool {
+        state.withLock { map in
+            guard var entry = map[pane.host], entry.epoch == epoch else { return false }
+            guard entry.panes.remove(pane) != nil else { return false }
+            if entry.panes.isEmpty {
+                map.removeValue(forKey: pane.host)
+            } else {
+                map[pane.host] = entry
+            }
+            return true
+        }
+    }
+
+    func isWaiting(for pane: PaneKey, epoch: Int) -> Bool {
+        state.withLock { map in
+            guard let entry = map[pane.host], entry.epoch == epoch else { return false }
+            return entry.panes.contains(pane)
+        }
+    }
+}
+
 /// Thin Swift wrapper around the `thurm_*` C API exported by the Rust core: one connection
 /// per daemon (this Mac's, and each connected remote host's through its tunnel).
 @MainActor
@@ -367,6 +430,7 @@ final class Core {
     private(set) weak var lastCreatedToken: ConnectionToken?
 
     private nonisolated let dirtyTracker = DirtyTracker()
+    nonisolated let prewarmWaiters = ActivePrewarmWaiters()
 
     nonisolated private init() {}
 
@@ -556,6 +620,7 @@ final class Core {
             // Late events and in-flight connects from the old epoch are ignored.
             epochs[host] = (epochs[host] ?? 0) + 1
         }
+        SessionManager.shared.cancelPrewarmScheduling(for: host)
         guard let c else { return }
         thurm_disconnect(c)
         if host != localHost { Extensions.shared.remoteHostDisconnected(host) }
@@ -581,20 +646,52 @@ final class Core {
         }
     }
 
-    nonisolated fileprivate func markDirty(_ pane: PaneKey) {
+    nonisolated fileprivate func markDirty(_ pane: PaneKey, epoch: Int? = nil) {
+        markDirty(
+            pane,
+            epoch: epoch,
+            enqueueMain: { work in DispatchQueue.main.async(execute: work) },
+            onFrameArrived: { pane in
+                if let view = SessionManager.shared.view(for: pane) {
+                    view.frameArrived()
+                } else {
+                    Core.shared.clearScheduledDirty(pane)
+                }
+            },
+            onPrewarmFrameArrived: { pane, epoch in
+                SessionManager.shared.notePaneFrameArrived(pane, epoch: epoch)
+            }
+        )
+    }
+
+    nonisolated func markDirty(
+        _ pane: PaneKey,
+        epoch: Int? = nil,
+        enqueueMain: (@Sendable (@escaping @Sendable () -> Void) -> Void),
+        onFrameArrived: @escaping @MainActor @Sendable (PaneKey) -> Void,
+        onPrewarmFrameArrived: @escaping @MainActor @Sendable (PaneKey, Int) -> Void
+    ) {
         let record = Perf.enabled
         let now = record ? CACurrentMediaTime() : 0
         let entry = dirtyTracker.entry(for: pane)
         // Draw from the event rather than waiting for the view's next display tick. One hop
         // per batch: while the pane stays dirty, the pending hop (or the tick) picks it up.
         if entry.mark(now: now, recordArrival: record) {
-            DispatchQueue.main.async {
+            if let epoch {
+                _ = prewarmWaiters.claimWaiting(pane, epoch: epoch)
+            }
+            enqueueMain {
                 MainActor.assumeIsolated {
-                    if let view = SessionManager.shared.view(for: pane) {
-                        view.frameArrived()
-                    } else {
-                        entry.clearScheduled()
+                    if let epoch {
+                        onPrewarmFrameArrived(pane, epoch)
                     }
+                    onFrameArrived(pane)
+                }
+            }
+        } else if let epoch, prewarmWaiters.claimWaiting(pane, epoch: epoch) {
+            enqueueMain {
+                MainActor.assumeIsolated {
+                    onPrewarmFrameArrived(pane, epoch)
                 }
             }
         }

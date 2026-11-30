@@ -278,3 +278,189 @@ fn flood_measure() {
         plain_flood.text.len()
     );
 }
+
+#[test]
+fn deflate_v2_compresses_large_rpc_responses_and_chunked_attach() {
+    let env = Env::new("deflate-v2");
+    let _daemon = env.start();
+    let (c, pane) = filled_pane(&env);
+
+    // Fill > 8 MiB of serialized scrollback within the default 10,000-row scrollback by
+    // writing 5,000 rows of 80 distinct 24-bit RGB fg+bg cells (~2.5 KiB serialized per row ->
+    // ~12.5 MiB total) so `Event::Attach` exceeds `MAX_INFLATED` (`8 MiB`) and `ATTACH_CHUNK_SIZE`
+    // (`4 MiB`).
+    let mut sgr_line = String::with_capacity(2800);
+    for col in 0..80u8 {
+        use std::fmt::Write as _;
+        let r = col.wrapping_mul(3);
+        let g = col.wrapping_mul(7);
+        let b = col.wrapping_mul(11);
+        let _ = write!(
+            sgr_line,
+            "\x1b[38;2;{r};{g};{b};48;2;{b};{r};{g}m{}",
+            (b'A' + (col % 26)) as char
+        );
+    }
+    sgr_line.push_str("\x1b[0m\n");
+    let mut big_payload = String::with_capacity(sgr_line.len() * 5_500);
+    for _ in 0..5_500 {
+        big_payload.push_str(&sgr_line);
+    }
+    let script_path = env.dir.join("flood.txt");
+    std::fs::write(&script_path, big_payload.as_bytes()).unwrap();
+    c.request(Request::Input {
+        pane,
+        data: format!("cat {}; echo v2-ready-$((40+2))\n", script_path.display()).into_bytes(),
+    })
+    .unwrap();
+    wait_match(&c, pane, "v2-ready-42");
+
+    // 1. V2 client receives Response::Compressed on large Response::Text (`Capture` > 512 B) and
+    //    chunked compressed `Event::AttachChunk`s on `Subscribe`.
+    let mut v2 = Raw::hello(&env, &[CAP_DEFLATE, CAP_DEFLATE_V2]);
+    let v2_capture_id = v2.next_id;
+    v2.next_id += 1;
+    let req_frame = codec::encode(&Envelope {
+        id: v2_capture_id,
+        request: Request::Capture {
+            pane,
+            opts: CaptureOpts {
+                lines: Some(500),
+                scrollback: true,
+                ansi: false,
+            },
+        },
+    })
+    .unwrap();
+    v2.stream.write_all(&req_frame).unwrap();
+    let (v2_saw_compressed_resp, v2_text) = loop {
+        let frame = codec::read_frame(&mut v2.stream).unwrap().unwrap();
+        let raw_msg = codec::decode::<ServerMessage>(&frame).unwrap();
+        let msg = codec::decode_message(&frame).unwrap();
+        match msg {
+            ServerMessage::Response {
+                id,
+                result: Ok(Response::Text(text)),
+            } if id == v2_capture_id => {
+                let compressed = matches!(
+                    raw_msg,
+                    ServerMessage::Response {
+                        result: Ok(Response::Compressed { .. }),
+                        ..
+                    }
+                );
+                break (compressed, text);
+            }
+            ServerMessage::Event(ev) => v2.events.push_back((is_compressed(&frame), ev)),
+            _ => {}
+        }
+    };
+    assert!(v2_saw_compressed_resp, "expected Response::Compressed for CAP_DEFLATE_V2");
+
+    // V1 client receives plain Response::Text for the same Capture.
+    let mut v1 = Raw::hello(&env, &[CAP_DEFLATE]);
+    let v1_capture_id = v1.next_id;
+    v1.next_id += 1;
+    let v1_req = codec::encode(&Envelope {
+        id: v1_capture_id,
+        request: Request::Capture {
+            pane,
+            opts: CaptureOpts {
+                lines: Some(500),
+                scrollback: true,
+                ansi: false,
+            },
+        },
+    })
+    .unwrap();
+    v1.stream.write_all(&v1_req).unwrap();
+    let v1_text = loop {
+        let frame = codec::read_frame(&mut v1.stream).unwrap().unwrap();
+        let raw_msg = codec::decode::<ServerMessage>(&frame).unwrap();
+        let msg = codec::decode_message(&frame).unwrap();
+        match msg {
+            ServerMessage::Response {
+                id,
+                result: Ok(Response::Text(text)),
+            } if id == v1_capture_id => {
+                assert!(matches!(
+                    raw_msg,
+                    ServerMessage::Response {
+                        result: Ok(Response::Text(_)),
+                        ..
+                    }
+                ));
+                break text;
+            }
+            ServerMessage::Event(ev) => v1.events.push_back((is_compressed(&frame), ev)),
+            _ => {}
+        }
+    };
+    assert_eq!(v2_text, v1_text);
+
+    // Subscribe both V2 and V1 to the > 8 MiB pane:
+    // - V2 gets compressed `Event::AttachChunk`s that reassemble to the exact state V1 receives
+    //   as a single plain `Event::Attach`.
+    v2.request(Request::Subscribe { pane }).unwrap();
+    let mut v2_chunks: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+    let mut v2_compressed_chunks = 0usize;
+    loop {
+        let (deflated, ev) = match v2.events.pop_front() {
+            Some(queued) => queued,
+            None => {
+                let (_, deflated, msg) = v2.next_message();
+                match msg {
+                    ServerMessage::Event(ev) => (deflated, ev),
+                    ServerMessage::Response { .. } => continue,
+                }
+            }
+        };
+        match ev {
+            Event::AttachChunk {
+                seq, total, data, ..
+            } => {
+                if deflated {
+                    v2_compressed_chunks += 1;
+                }
+                v2_chunks.push((seq, total, data));
+                if seq + 1 == total {
+                    break;
+                }
+            }
+            Event::Attach { state, .. } => {
+                panic!(
+                    "expected Event::AttachChunk for large state, got single Event::Attach ({} bytes)",
+                    state.len()
+                );
+            }
+            _ => {}
+        }
+    }
+    assert!(v2_chunks.len() >= 2, "expected multi-chunk attach: {}", v2_chunks.len());
+    assert_eq!(v2_compressed_chunks, v2_chunks.len());
+    let mut reassembled = Vec::new();
+    for (i, (seq, total, data)) in v2_chunks.into_iter().enumerate() {
+        assert_eq!(seq, i as u32);
+        assert!(total >= 2);
+        reassembled.extend_from_slice(&data);
+    }
+
+    v1.request(Request::Subscribe { pane }).unwrap();
+    let v1_state = loop {
+        let (deflated, ev) = match v1.events.pop_front() {
+            Some(queued) => queued,
+            None => {
+                let (_, deflated, msg) = v1.next_message();
+                match msg {
+                    ServerMessage::Event(ev) => (deflated, ev),
+                    ServerMessage::Response { .. } => continue,
+                }
+            }
+        };
+        if let Event::Attach { state, .. } = ev {
+            assert!(!deflated, "V1 cannot compress > MAX_INFLATED Attach");
+            break state;
+        }
+    };
+    assert_eq!(reassembled, v1_state);
+}

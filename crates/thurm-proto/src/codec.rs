@@ -8,7 +8,7 @@ use flate2::write::DeflateEncoder;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{Event, ServerMessage};
+use crate::{Event, Response, ServerMessage};
 
 /// Upper bound for a single message; guards against garbage on the socket.
 pub const MAX_MESSAGE: usize = 256 * 1024 * 1024;
@@ -17,12 +17,34 @@ pub const MAX_MESSAGE: usize = 256 * 1024 * 1024;
 /// ([`crate::CAP_DEFLATE`]): smaller ones don't pay for the compressor.
 pub const DEFLATE_MIN: usize = 1024;
 
+/// Lower threshold for [`crate::CAP_DEFLATE_V2`] clients (`512 B` for events and responses).
+pub const DEFLATE_V2_MIN: usize = 512;
+
 /// The most a compressed event may inflate to, and the largest event deflated (a bigger one goes
 /// plain). Output is at most a parse slice (256 KiB, see the daemon's `PARSE_SLICE`) and a
 /// replay (`Attach`) is a pane's screen and scrollback, which is larger only with a big
 /// scrollback; that goes plain. A peer's compressed frame can be a few KiB and inflate to
 /// 1000 times that, so the bound keeps a client from allocating more than this per frame.
 pub const MAX_INFLATED: usize = 8 * 1024 * 1024;
+
+/// Maximum inflated payload for [`Response::Compressed`] (`64 MiB`), covering `CLIP_MAX`
+/// clipboard responses, diffs, and transcripts while still defending against zip bombs.
+pub const MAX_INFLATED_RESPONSE: usize = 64 * 1024 * 1024;
+
+/// Raw chunk size when splitting a large [`Event::Attach`] into [`Event::AttachChunk`]s for
+/// [`crate::CAP_DEFLATE_V2`] clients, keeping every chunk well under [`MAX_INFLATED`].
+pub const ATTACH_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+
+/// Client-side ceiling for reassembling [`Event::AttachChunk`] sequences.
+pub const MAX_ATTACH_BYTES: usize = 64 * 1024 * 1024;
+
+/// Compression mode negotiated with a client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeflateMode {
+    Off,
+    V1,
+    V2,
+}
 
 pub fn encode<T: Serialize>(msg: &T) -> io::Result<Vec<u8>> {
     let payload =
@@ -41,36 +63,106 @@ fn frame(payload: &[u8]) -> Vec<u8> {
 /// An event of at least [`DEFLATE_MIN`] bytes and at most [`MAX_INFLATED`] goes as an
 /// [`Event::Compressed`] when that is smaller; anything else goes as [`encode`] would send it.
 pub fn encode_frame(msg: &ServerMessage, deflate: bool) -> io::Result<Vec<u8>> {
-    let payload =
-        postcard::to_stdvec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if deflate
-        && matches!(msg, ServerMessage::Event(_))
-        && (DEFLATE_MIN..=MAX_INFLATED).contains(&payload.len())
-    {
-        let data = deflated(&payload)?;
-        if data.len() < payload.len() {
-            return encode(&ServerMessage::Event(Event::Compressed { data }));
-        }
-    }
-    Ok(frame(&payload))
+    encode_frame_mode(
+        msg,
+        if deflate {
+            DeflateMode::V1
+        } else {
+            DeflateMode::Off
+        },
+    )
 }
 
-/// Decodes a message frame, unwrapping an [`Event::Compressed`]. Fails on a frame this build
-/// can't read, on a compressed event inside a compressed one, and on one that inflates past
-/// [`MAX_INFLATED`].
+/// Encodes `msg` according to `mode`:
+/// - `Off`: plain postcard frame.
+/// - `V1` ([`crate::CAP_DEFLATE`]): deflates `ServerMessage::Event` in `DEFLATE_MIN..=MAX_INFLATED`.
+/// - `V2` ([`crate::CAP_DEFLATE_V2`]): deflates `Event` in `DEFLATE_V2_MIN..=MAX_INFLATED`, and
+///   deflates `Ok(Response)` in `DEFLATE_V2_MIN..=MAX_INFLATED_RESPONSE` as
+///   [`Response::Compressed`] while keeping the outer `Response` tag and `id` plaintext.
+pub fn encode_frame_mode(msg: &ServerMessage, mode: DeflateMode) -> io::Result<Vec<u8>> {
+    let payload =
+        postcard::to_stdvec(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    match mode {
+        DeflateMode::Off => Ok(frame(&payload)),
+        DeflateMode::V1 => {
+            if matches!(msg, ServerMessage::Event(_))
+                && (DEFLATE_MIN..=MAX_INFLATED).contains(&payload.len())
+            {
+                let data = deflated(&payload)?;
+                if data.len() < payload.len() {
+                    return encode(&ServerMessage::Event(Event::Compressed { data }));
+                }
+            }
+            Ok(frame(&payload))
+        }
+        DeflateMode::V2 => match msg {
+            ServerMessage::Event(_)
+                if (DEFLATE_V2_MIN..=MAX_INFLATED).contains(&payload.len()) =>
+            {
+                let data = deflated(&payload)?;
+                if data.len() < payload.len() {
+                    return encode(&ServerMessage::Event(Event::Compressed { data }));
+                }
+                Ok(frame(&payload))
+            }
+            ServerMessage::Response {
+                id,
+                result: Ok(resp),
+            } => {
+                let resp_bytes = postcard::to_stdvec(resp)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if (DEFLATE_V2_MIN..=MAX_INFLATED_RESPONSE).contains(&resp_bytes.len()) {
+                    let data = deflated(&resp_bytes)?;
+                    if data.len() < resp_bytes.len() {
+                        return encode(&ServerMessage::Response {
+                            id: *id,
+                            result: Ok(Response::Compressed { data }),
+                        });
+                    }
+                }
+                Ok(frame(&payload))
+            }
+            _ => Ok(frame(&payload)),
+        },
+    }
+}
+
+/// Decodes a message frame, unwrapping [`Event::Compressed`] and [`Response::Compressed`]. Fails
+/// on a frame this build can't read, on nested compressed envelopes, and on payloads that inflate
+/// past their bounds ([`MAX_INFLATED`] / [`MAX_INFLATED_RESPONSE`]).
 pub fn decode_message(frame: &[u8]) -> io::Result<ServerMessage> {
     let msg: ServerMessage = decode(frame)?;
-    let ServerMessage::Event(Event::Compressed { data }) = msg else {
-        return Ok(msg);
-    };
-    let inner: ServerMessage = decode(&inflated(&data, MAX_INFLATED)?)?;
-    if matches!(inner, ServerMessage::Event(Event::Compressed { .. })) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "compressed message inside a compressed one",
-        ));
+    match msg {
+        ServerMessage::Event(Event::Compressed { data }) => {
+            let inner: ServerMessage = decode(&inflated(&data, MAX_INFLATED)?)?;
+            match inner {
+                ServerMessage::Event(ev) if !matches!(ev, Event::Compressed { .. }) => {
+                    Ok(ServerMessage::Event(ev))
+                }
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "compressed event must contain a non-compressed event",
+                )),
+            }
+        }
+        ServerMessage::Response {
+            id,
+            result: Ok(Response::Compressed { data }),
+        } => {
+            let inner: Response = decode(&inflated(&data, MAX_INFLATED_RESPONSE)?)?;
+            if matches!(inner, Response::Compressed { .. }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "compressed response inside a compressed one",
+                ));
+            }
+            Ok(ServerMessage::Response {
+                id,
+                result: Ok(inner),
+            })
+        }
+        other => Ok(other),
     }
-    Ok(inner)
 }
 
 fn deflated(payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -623,5 +715,174 @@ mod tests {
             assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
             assert!(r.max_buf_len > 0 && r.max_buf_len <= 64 * 1024);
         }
+    }
+
+    #[test]
+    fn deflate_v2_compresses_512b_events_and_large_responses() {
+        let medium_out = output(700);
+        // V1 keeps < 1024 B events plain; V2 compresses >= 512 B events.
+        assert_eq!(
+            encode_frame_mode(&medium_out, DeflateMode::V1).unwrap(),
+            encode(&medium_out).unwrap()
+        );
+        let v2_event = encode_frame_mode(&medium_out, DeflateMode::V2).unwrap();
+        assert!(matches!(
+            decode::<ServerMessage>(payload(&v2_event)),
+            Ok(ServerMessage::Event(Event::Compressed { .. }))
+        ));
+        assert!(matches!(
+            decode_message(payload(&v2_event)).unwrap(),
+            ServerMessage::Event(Event::Output { pane: 4, .. })
+        ));
+
+        // Large Response compresses under V2, stays plain under V1/Off.
+        let large_text = ServerMessage::Response {
+            id: 19,
+            result: Ok(Response::Text("repeatable line\n".repeat(128))),
+        };
+        assert_eq!(
+            encode_frame_mode(&large_text, DeflateMode::V1).unwrap(),
+            encode(&large_text).unwrap()
+        );
+        let v2_resp = encode_frame_mode(&large_text, DeflateMode::V2).unwrap();
+        assert!(v2_resp.len() < encode(&large_text).unwrap().len());
+        assert!(matches!(
+            decode::<ServerMessage>(payload(&v2_resp)),
+            Ok(ServerMessage::Response {
+                id: 19,
+                result: Ok(Response::Compressed { .. }),
+            })
+        ));
+        match decode_message(payload(&v2_resp)).unwrap() {
+            ServerMessage::Response {
+                id: 19,
+                result: Ok(Response::Text(t)),
+            } => assert_eq!(t, "repeatable line\n".repeat(128)),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        // Small responses and Err responses stay plain even under V2.
+        let small_resp = ServerMessage::Response {
+            id: 20,
+            result: Ok(Response::Text("short".into())),
+        };
+        assert_eq!(
+            encode_frame_mode(&small_resp, DeflateMode::V2).unwrap(),
+            encode(&small_resp).unwrap()
+        );
+        let err_resp = ServerMessage::Response {
+            id: 21,
+            result: Err("error ".repeat(200)),
+        };
+        assert_eq!(
+            encode_frame_mode(&err_resp, DeflateMode::V2).unwrap(),
+            encode(&err_resp).unwrap()
+        );
+    }
+
+    #[test]
+    fn response_compressed_preserves_plaintext_response_id() {
+        let large_resp = ServerMessage::Response {
+            id: 777,
+            result: Ok(Response::Text("abc123 ".repeat(300))),
+        };
+        let frame = encode_frame_mode(&large_resp, DeflateMode::V2).unwrap();
+        assert_eq!(response_id(payload(&frame)), Some(777));
+
+        // Even with corrupt inner compressed payload, outer id remains readable.
+        let corrupt = encode(&ServerMessage::Response {
+            id: 888,
+            result: Ok(Response::Compressed {
+                data: vec![0xff, 0x00, 0xab],
+            }),
+        })
+        .unwrap();
+        assert_eq!(response_id(payload(&corrupt)), Some(888));
+        assert!(decode_message(payload(&corrupt)).is_err());
+    }
+
+    #[test]
+    fn nested_compressed_response_and_response_bomb_rejected() {
+        let inner = Response::Compressed {
+            data: deflated(&postcard::to_stdvec(&Response::Ok).unwrap()).unwrap(),
+        };
+        let nested = encode(&ServerMessage::Response {
+            id: 5,
+            result: Ok(Response::Compressed {
+                data: deflated(&postcard::to_stdvec(&inner).unwrap()).unwrap(),
+            }),
+        })
+        .unwrap();
+        assert!(decode_message(payload(&nested)).is_err());
+
+        // > MAX_INFLATED_RESPONSE bomb is rejected without full allocation.
+        let bomb = deflated(&vec![b'x'; MAX_INFLATED_RESPONSE + 1]).unwrap();
+        let frame = encode(&ServerMessage::Response {
+            id: 6,
+            result: Ok(Response::Compressed { data: bomb }),
+        })
+        .unwrap();
+        assert!(decode_message(payload(&frame)).is_err());
+    }
+
+    #[test]
+    fn attach_chunk_postcard_indices_are_additive() {
+        // Existing variant indices remain unchanged; new variants are at tail indices 31 and 24.
+        let agent_stream_resp = Response::AgentStream(AgentStreamSnapshot {
+            pane: 1,
+            ..Default::default()
+        });
+        assert_eq!(postcard::to_stdvec(&agent_stream_resp).unwrap()[0], 30);
+
+        let compressed_resp = Response::Compressed { data: vec![1, 2] };
+        assert_eq!(postcard::to_stdvec(&compressed_resp).unwrap()[0], 31);
+
+        let agent_stream_ev = Event::AgentStream(AgentStreamDelta {
+            pane: 1,
+            ..Default::default()
+        });
+        assert_eq!(postcard::to_stdvec(&agent_stream_ev).unwrap()[0], 23);
+
+        let attach_chunk_ev = Event::AttachChunk {
+            pane: 1,
+            size: PaneSize::default(),
+            seq: 0,
+            total: 2,
+            data: vec![3, 4],
+        };
+        assert_eq!(postcard::to_stdvec(&attach_chunk_ev).unwrap()[0], 24);
+    }
+
+    #[test]
+    fn compressed_event_rejects_smuggled_response() {
+        let smuggled_plain = encode(&ServerMessage::Event(Event::Compressed {
+            data: deflated(
+                &postcard::to_stdvec(&ServerMessage::Response {
+                    id: 99,
+                    result: Ok(Response::Ok),
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        }))
+        .unwrap();
+        let err = decode_message(payload(&smuggled_plain)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let smuggled_compressed = encode(&ServerMessage::Event(Event::Compressed {
+            data: deflated(
+                &postcard::to_stdvec(&ServerMessage::Response {
+                    id: 100,
+                    result: Ok(Response::Compressed {
+                        data: deflated(b"inner").unwrap(),
+                    }),
+                })
+                .unwrap(),
+            )
+            .unwrap(),
+        }))
+        .unwrap();
+        let err = decode_message(payload(&smuggled_compressed)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

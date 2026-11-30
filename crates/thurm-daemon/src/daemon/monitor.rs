@@ -45,7 +45,7 @@ impl Daemon {
             let daemon_stopping = self.stopping.load(Ordering::Relaxed);
             for pane in self.all_panes() {
                 let mut events: Vec<Outgoing> = Vec::new();
-                let (poll_agent_stream, transcript_poll, should_notify) = {
+                let (poll_agent_stream, transcript_poll, should_notify, recover_attach) = {
                     let mut st = pane.state.lock();
                     self.flush_pending_meta(&pane, &mut st);
                     // Before skipping dead panes: a held pane's records expire too.
@@ -71,8 +71,8 @@ impl Daemon {
                     // collected now (no zombie); its status is kept for when the pane ends.
                     let _ = st.pty.try_wait();
                     // Subscribers that fell behind get fresh state once they caught up, even if
-                    // the pane has no new output to carry it.
-                    self.recover_subscribers(pane.id, &mut st);
+                    // the pane has no new output to carry it (serialized after dropping `st`).
+                    let recover_attach = self.recover_subscribers(&pane, &mut st);
                     if st.term.sync_deadline().is_some_and(|d| d <= Instant::now()) {
                         st.term.flush_sync();
                     }
@@ -239,8 +239,12 @@ impl Daemon {
                         !st.agent_subscribers.is_empty(),
                         transcript_poll,
                         should_notify,
+                        recover_attach,
                     )
                 };
+                if let Some(pending) = recover_attach {
+                    pending.commit();
+                }
                 if should_notify {
                     self.state_notify.notify();
                 }
