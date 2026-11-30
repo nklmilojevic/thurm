@@ -440,10 +440,9 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(200));
         // Gone, or a zombie nobody reaps (a container's init may not).
-        let state = Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid.to_string()])
-            .output()
-            .unwrap();
+        let state =
+            pty::output_locked(Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]))
+                .unwrap();
         let state = String::from_utf8_lossy(&state.stdout).trim().to_owned();
         assert!(
             state.is_empty() || state.starts_with('Z'),
@@ -581,7 +580,7 @@ mod tests {
                     .env("XDG_CONFIG_HOME", dir.join(".config"))
                     .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
                     .env("__NIXOS_SET_ENVIRONMENT_DONE", "1");
-                cmd.output().unwrap()
+                pty::output_locked(&mut cmd).unwrap()
             };
 
             let make_variants = |line: String| -> Vec<(&'static str, String)> {

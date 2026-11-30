@@ -1284,14 +1284,15 @@ mod tests {
             ("/s:/a", ":0", "/a"),
             ("/s", "", "/s"),
         ] {
-            let out = std::process::Command::new("/bin/sh")
-                .args(["-c", &line])
-                .env_clear()
-                .env("PATH", path)
-                .env("DISPLAY", display)
-                .env("THURM_CLIP_SHIMS", "/s")
-                .output()
-                .unwrap();
+            let out = crate::pty::output_locked(
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", &line])
+                    .env_clear()
+                    .env("PATH", path)
+                    .env("DISPLAY", display)
+                    .env("THURM_CLIP_SHIMS", "/s"),
+            )
+            .unwrap();
             assert_eq!(
                 String::from_utf8_lossy(&out.stdout),
                 expected,
@@ -1357,7 +1358,7 @@ mod tests {
                 if let Some((k, v)) = display {
                     cmd.env(k, v);
                 }
-                let out = cmd.output().unwrap();
+                let out = crate::pty::output_locked(&mut cmd).unwrap();
                 let out = String::from_utf8_lossy(&out.stdout).into_owned();
                 let mut lines = out.lines();
                 let (found, new_path) = (lines.next().unwrap_or(""), lines.next().unwrap_or(""));
@@ -1457,12 +1458,13 @@ mod tests {
                         out_file.display().to_string(),
                     ];
                     let line = explicit_command_line(shell_str, &cmd, shims);
-                    let status = std::process::Command::new(shell)
-                        .args(["-c", &line])
-                        .env("THURM_CLIP_SHIMS", "/nonexistent")
-                        .env("HOME", &dir)
-                        .status()
-                        .unwrap();
+                    let status = crate::pty::status_locked(
+                        std::process::Command::new(shell)
+                            .args(["-c", &line])
+                            .env("THURM_CLIP_SHIMS", "/nonexistent")
+                            .env("HOME", &dir),
+                    )
+                    .unwrap();
                     assert!(status.success(), "{shell_str} shims={shims} failed: {line}");
                     assert!(
                         !marker.exists(),
@@ -1497,11 +1499,10 @@ mod tests {
         let ticket = "0123456789abcdef0123456789abcdef";
 
         for bash in &bashes {
-            let syn = std::process::Command::new(bash)
-                .arg("-n")
-                .arg(&bash_script)
-                .status()
-                .unwrap();
+            let syn = crate::pty::status_locked(
+                std::process::Command::new(bash).arg("-n").arg(&bash_script),
+            )
+            .unwrap();
             assert!(syn.success(), "{bash:?} -n failed");
 
             // 1. OSC 7 percent-encoding via `_thurm_urlencode` and `_thurm_prompt_end`.
@@ -1514,21 +1515,22 @@ mod tests {
                 HOSTNAME="testhost"
                 _thurm_prompt_end
             "#;
-            let out = std::process::Command::new(bash)
-                .args([
-                    "-c",
-                    probe_script,
-                    "bash",
-                    bash_script.to_str().unwrap(),
-                    "/tmp/a b%c#d?e'f\"g\\h\x07\x1b/café",
-                    weird_dir.to_str().unwrap(),
-                ])
-                .env_clear()
-                .env("PATH", "/bin:/usr/bin")
-                .env("HOME", &home)
-                .env("LC_ALL", "en_US.UTF-8")
-                .output()
-                .unwrap();
+            let out = crate::pty::output_locked(
+                std::process::Command::new(bash)
+                    .args([
+                        "-c",
+                        probe_script,
+                        "bash",
+                        bash_script.to_str().unwrap(),
+                        "/tmp/a b%c#d?e'f\"g\\h\x07\x1b/café",
+                        weird_dir.to_str().unwrap(),
+                    ])
+                    .env_clear()
+                    .env("PATH", "/bin:/usr/bin")
+                    .env("HOME", &home)
+                    .env("LC_ALL", "en_US.UTF-8"),
+            )
+            .unwrap();
             assert!(out.status.success(), "{bash:?}: {:?}", out);
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(
@@ -1549,8 +1551,8 @@ mod tests {
                 } else {
                     cmd.env("SHELLOPTS", "xtrace");
                 }
-                let out = cmd
-                    .args([
+                let out = crate::pty::output_locked(
+                    cmd.args([
                         "-c",
                         r#"source "$1"; was_x=0; [[ $- == *x* ]] && was_x=1; { builtin set +x; } 2>/dev/null; printf 'X=%s|T=%s|E=%s|ENV=%s:%s:%s\n' "$was_x" "${_thurm_resume_ticket-}" "${_thurm_resume_exec-}" "${THURM_RESUME_TICKET+set}" "${THURM_RESUME_EXEC+set}" "${THURM_RESUME_INIT+set}""#,
                         "bash",
@@ -1559,9 +1561,9 @@ mod tests {
                     .env("HOME", &home)
                     .env("THURM_RESUME_TICKET", ticket)
                     .env("THURM_RESUME_EXEC", "/bin/true")
-                    .env("THURM_RESUME_INIT", "/tmp/unused")
-                    .output()
-                    .unwrap();
+                    .env("THURM_RESUME_INIT", "/tmp/unused"),
+                )
+                .unwrap();
                 assert!(out.status.success());
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1579,19 +1581,20 @@ mod tests {
 
             // 3. Partial or empty env vars are still unconditionally unset.
             for (rt, re, ri) in [(ticket, "", ""), ("", "/bin/true", "/tmp/x"), ("", "", "")] {
-                let out = std::process::Command::new(bash)
-                    .args([
-                        "-c",
-                        r#"source "$1"; printf 'T=%s|E=%s|ENV=%s:%s:%s\n' "${_thurm_resume_ticket-}" "${_thurm_resume_exec-}" "${THURM_RESUME_TICKET+set}" "${THURM_RESUME_EXEC+set}" "${THURM_RESUME_INIT+set}""#,
-                        "bash",
-                        bash_script.to_str().unwrap(),
-                    ])
-                    .env("HOME", &home)
-                    .env("THURM_RESUME_TICKET", rt)
-                    .env("THURM_RESUME_EXEC", re)
-                    .env("THURM_RESUME_INIT", ri)
-                    .output()
-                    .unwrap();
+                let out = crate::pty::output_locked(
+                    std::process::Command::new(bash)
+                        .args([
+                            "-c",
+                            r#"source "$1"; printf 'T=%s|E=%s|ENV=%s:%s:%s\n' "${_thurm_resume_ticket-}" "${_thurm_resume_exec-}" "${THURM_RESUME_TICKET+set}" "${THURM_RESUME_EXEC+set}" "${THURM_RESUME_INIT+set}""#,
+                            "bash",
+                            bash_script.to_str().unwrap(),
+                        ])
+                        .env("HOME", &home)
+                        .env("THURM_RESUME_TICKET", rt)
+                        .env("THURM_RESUME_EXEC", re)
+                        .env("THURM_RESUME_INIT", ri),
+                )
+                .unwrap();
                 assert!(out.status.success());
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 assert!(
@@ -1682,20 +1685,21 @@ mod tests {
         // trace never prints the ticket, and the 0600 ticket file is unlinked afterwards.
         let opts1 = launch_fish();
         let ticket_file1 = only_ticket_file();
-        let out = std::process::Command::new(&fish)
-            .args(&opts1.args)
-            .stdin(std::process::Stdio::null())
-            .env_clear()
-            .envs(opts1.env.iter().cloned())
-            .env("PATH", "/bin:/usr/bin")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("fish_trace", "all")
-            .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
-            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
-            .output()
-            .unwrap();
+        let out = crate::pty::output_locked(
+            std::process::Command::new(&fish)
+                .args(&opts1.args)
+                .stdin(std::process::Stdio::null())
+                .env_clear()
+                .envs(opts1.env.iter().cloned())
+                .env("PATH", "/bin:/usr/bin")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", dir.join("xdg-data"))
+                .env("fish_trace", "all")
+                .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+                .env("__NIXOS_SET_ENVIRONMENT_DONE", "1"),
+        )
+        .unwrap();
         assert!(out.status.success(), "{out:?}");
         assert_eq!(
             std::fs::read_to_string(&config_env).unwrap().trim(),
@@ -1730,20 +1734,21 @@ mod tests {
         let _ = std::fs::remove_file(&config_full_env);
         let opts2 = launch_fish();
         let ticket_file2 = only_ticket_file();
-        let out2 = std::process::Command::new(&fish)
-            .args(&opts2.args)
-            .stdin(std::process::Stdio::null())
-            .env_clear()
-            .envs(opts2.env.iter().cloned())
-            .env("PATH", "/bin:/usr/bin")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_DATA_DIRS", "/nonexistent")
-            .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
-            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
-            .output()
-            .unwrap();
+        let out2 = crate::pty::output_locked(
+            std::process::Command::new(&fish)
+                .args(&opts2.args)
+                .stdin(std::process::Stdio::null())
+                .env_clear()
+                .envs(opts2.env.iter().cloned())
+                .env("PATH", "/bin:/usr/bin")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", dir.join("xdg-data"))
+                .env("XDG_DATA_DIRS", "/nonexistent")
+                .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+                .env("__NIXOS_SET_ENVIRONMENT_DONE", "1"),
+        )
+        .unwrap();
         assert!(out2.status.success(), "{out2:?}");
         let dumped2 = std::fs::read_to_string(&config_full_env).unwrap();
         assert!(!dumped2.contains(ticket), "env leaked ticket:\n{dumped2}");
@@ -1775,22 +1780,23 @@ mod tests {
             ),
         )
         .unwrap();
-        let out3 = std::process::Command::new(&fish)
-            .args(["-i"])
-            .stdin(std::process::Stdio::null())
-            .env_clear()
-            .env("PATH", "/bin:/usr/bin")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_DATA_DIRS", format!("{}:/usr/share", integ.display()))
-            .env("THURM_RESUME_TICKET", "")
-            .env("THURM_RESUME_EXEC", "")
-            .env("THURM_RESUME_INIT", "")
-            .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
-            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
-            .output()
-            .unwrap();
+        let out3 = crate::pty::output_locked(
+            std::process::Command::new(&fish)
+                .args(["-i"])
+                .stdin(std::process::Stdio::null())
+                .env_clear()
+                .env("PATH", "/bin:/usr/bin")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", dir.join("xdg-data"))
+                .env("XDG_DATA_DIRS", format!("{}:/usr/share", integ.display()))
+                .env("THURM_RESUME_TICKET", "")
+                .env("THURM_RESUME_EXEC", "")
+                .env("THURM_RESUME_INIT", "")
+                .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+                .env("__NIXOS_SET_ENVIRONMENT_DONE", "1"),
+        )
+        .unwrap();
         assert!(out3.status.success(), "{out3:?}");
         assert_eq!(std::fs::read_to_string(&config_env).unwrap().trim(), "");
 
@@ -1810,19 +1816,20 @@ mod tests {
             "set -g __thurm_resume_file {q_sym}; set -g __thurm_resume_ready 1; \
              builtin source -- {q_script}"
         );
-        let out4 = std::process::Command::new(&fish)
-            .args(["-i", "-C", &sym_init])
-            .stdin(std::process::Stdio::null())
-            .env_clear()
-            .env("PATH", "/bin:/usr/bin")
-            .env("HOME", &home)
-            .env("XDG_CONFIG_HOME", home.join(".config"))
-            .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_DATA_DIRS", "/nonexistent")
-            .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
-            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
-            .output()
-            .unwrap();
+        let out4 = crate::pty::output_locked(
+            std::process::Command::new(&fish)
+                .args(["-i", "-C", &sym_init])
+                .stdin(std::process::Stdio::null())
+                .env_clear()
+                .env("PATH", "/bin:/usr/bin")
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", home.join(".config"))
+                .env("XDG_DATA_HOME", dir.join("xdg-data"))
+                .env("XDG_DATA_DIRS", "/nonexistent")
+                .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+                .env("__NIXOS_SET_ENVIRONMENT_DONE", "1"),
+        )
+        .unwrap();
         assert!(out4.status.success(), "{out4:?}");
         assert!(!resumed_out.exists(), "thurm.fish followed symlink ticket");
         assert!(real_ticket.exists());

@@ -695,11 +695,12 @@ mod tests {
                 "{}::close_fds_from_keeps_listener_and_lock_fds_and_closes_extras",
                 module_path!().split_once("::").map_or("", |(_, rest)| rest)
             );
-            let output = std::process::Command::new(exe)
-                .args(["--exact", &test_name, "--nocapture"])
-                .env(SENTINEL, "1")
-                .output()
-                .expect("run subprocess test");
+            let output = pty::output_locked(
+                std::process::Command::new(exe)
+                    .args(["--exact", &test_name, "--nocapture"])
+                    .env(SENTINEL, "1"),
+            )
+            .expect("run subprocess test");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(

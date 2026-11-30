@@ -243,10 +243,8 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn children_and_job() {
-        let mut child = std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut child =
+            crate::pty::spawn_locked(std::process::Command::new("sleep").arg("30")).unwrap();
         let kids = children(std::process::id());
         let _ = child.kill();
         let _ = child.wait();
@@ -260,14 +258,13 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn stdin_device() {
-        use std::os::fd::{FromRawFd, OwnedFd};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::fs::MetadataExt;
         let device = |stdin: std::process::Stdio| {
-            let mut child = std::process::Command::new("sleep")
-                .arg("30")
-                .stdin(stdin)
-                .spawn()
-                .unwrap();
+            let mut child = crate::pty::spawn_locked(
+                std::process::Command::new("sleep").arg("30").stdin(stdin),
+            )
+            .unwrap();
             let device = stdin_tty(child.id());
             let _ = child.kill();
             let _ = child.wait();
@@ -277,21 +274,23 @@ mod tests {
         assert_eq!(device(std::process::Stdio::null()), Some(null));
         // A terminal's, as its own `stat` gives it.
         let (mut master, mut slave) = (0, 0);
-        let opened = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(opened, 0);
-        let (master, slave) = unsafe {
-            (
-                OwnedFd::from_raw_fd(master),
-                std::fs::File::from_raw_fd(slave),
-            )
+        let (master, slave) = {
+            let _spawning = crate::pty::SPAWN_LOCK.lock();
+            let opened = unsafe {
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(opened, 0);
+            let master = unsafe { OwnedFd::from_raw_fd(master) };
+            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+            crate::pty::set_cloexec(master.as_raw_fd(), true).unwrap();
+            crate::pty::set_cloexec(slave.as_raw_fd(), true).unwrap();
+            (master, slave)
         };
         let terminal = slave.metadata().unwrap().rdev();
         assert_eq!(device(slave.into()), Some(terminal));
@@ -822,7 +821,7 @@ mod proc_tests {
         // Another test forking while the copy was open can leave it busy for a moment.
         let mut tries = 0;
         let mut child = loop {
-            match std::process::Command::new(&exe).arg("30").spawn() {
+            match crate::pty::spawn_locked(std::process::Command::new(&exe).arg("30")) {
                 Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && tries < 50 => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -856,12 +855,23 @@ mod proc_tests {
                 unsafe { libc::pause() };
             }
         }
-        let pid = unsafe { libc::fork() };
+        let pid = {
+            let _spawning = crate::pty::SPAWN_LOCK.lock();
+            unsafe { libc::fork() }
+        };
         assert!(pid >= 0);
         if pid == 0 {
-            // The child's only thread is its leader: start a worker, then end the leader
-            // alone (what `pthread_exit` comes to, without unwinding through Rust frames).
+            // The child's only thread is its leader: close inherited descriptors so this non-exec
+            // child cannot hold sibling tests' listeners or PTYs open, then start a worker and end
+            // the leader alone (what `pthread_exit` comes to, without unwinding through Rust
+            // frames).
             unsafe {
+                let _ = libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_ulong,
+                    u32::MAX as libc::c_ulong,
+                    0 as libc::c_ulong,
+                );
                 let mut t: libc::pthread_t = std::mem::zeroed();
                 if libc::pthread_create(&mut t, std::ptr::null(), worker, std::ptr::null_mut()) != 0
                 {
@@ -900,10 +910,9 @@ mod proc_tests {
     fn live_birth_of_self_and_of_a_zombie() {
         assert!(live_process_birth(std::process::id()).is_some());
         // An exited child not reaped yet keeps its birth but is not live.
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 0"])
-            .spawn()
-            .unwrap();
+        let mut child =
+            crate::pty::spawn_locked(std::process::Command::new("/bin/sh").args(["-c", "exit 0"]))
+                .unwrap();
         let pid = child.id();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while live_process_birth(pid).is_some() {
@@ -1128,17 +1137,17 @@ mod proc_tests {
     #[test]
     fn ports_of_a_listener_in_another_network_namespace() {
         // A new user + network namespace; skipped where that is not allowed.
-        let mut child = match std::process::Command::new("unshare")
-            .args(["-rn", "python3", "-c"])
-            .arg(
-                "import socket,sys,time\n\
-                 s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen()\n\
-                 print(s.getsockname()[1], flush=True); time.sleep(30)",
-            )
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-        {
+        let mut child = match crate::pty::spawn_locked(
+            std::process::Command::new("unshare")
+                .args(["-rn", "python3", "-c"])
+                .arg(
+                    "import socket,sys,time\n\
+                     s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen()\n\
+                     print(s.getsockname()[1], flush=True); time.sleep(30)",
+                )
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null()),
+        ) {
             Ok(c) => c,
             Err(e) => {
                 assert!(

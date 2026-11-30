@@ -558,7 +558,15 @@ mod tests {
         // Two programs on the same port, one per loopback address.
         let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = v4.local_addr().unwrap().port();
-        let Ok(v6) = std::net::TcpListener::bind(("::1", port)) else {
+        // Hold `SPAWN_LOCK` around binding and dropping `v6`: on macOS, `TcpListener::bind`
+        // sets `FIOCLEX` after `socket()`, and in-flight `posix_spawn`/`fork` calls temporarily
+        // duplicate even `FD_CLOEXEC` descriptors until `exec` completes — either can keep
+        // `[::1]:port` listening past `drop(v6)`.
+        let v6 = {
+            let _spawning = crate::pty::SPAWN_LOCK.lock();
+            std::net::TcpListener::bind(("::1", port))
+        };
+        let Ok(v6) = v6 else {
             return; // No IPv6 here, or the port is taken there.
         };
         let peer_of = |at| dial_loopback(port, at).unwrap().peer_addr().unwrap();
@@ -566,7 +574,10 @@ mod tests {
         assert!(peer_of(Loopback::V4).is_ipv4());
         assert!(peer_of(Loopback::Any).is_ipv4());
         // Nothing on IPv6: a dial to it is refused, not sent to the IPv4 one.
-        drop(v6);
+        {
+            let _spawning = crate::pty::SPAWN_LOCK.lock();
+            drop(v6);
+        }
         assert!(dial_loopback(port, Loopback::V6).is_err());
         assert!(
             dial_loopback(port, Loopback::Any)
@@ -575,6 +586,77 @@ mod tests {
                 .unwrap()
                 .is_ipv4()
         );
+    }
+
+    #[test]
+    fn dropped_loopback_listener_is_immediately_refused_during_concurrent_spawns() {
+        let v6_available = {
+            let _spawning = crate::pty::SPAWN_LOCK.lock();
+            std::net::TcpListener::bind(("::1", 0)).is_ok()
+        };
+        if !v6_available {
+            return;
+        }
+
+        struct Spawners {
+            stop: Arc<AtomicBool>,
+            threads: Vec<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for Spawners {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                for t in self.threads.drain(..) {
+                    let _ = t.join();
+                }
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let mut cmd = std::process::Command::new("/bin/sh");
+                        cmd.args(["-c", ""])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
+                        if let Ok(mut child) = crate::pty::spawn_locked(&mut cmd) {
+                            let _ = child.wait();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let _spawners = Spawners { stop, threads };
+
+        for _ in 0..40 {
+            let v4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = v4.local_addr().unwrap().port();
+            let v6 = {
+                let _spawning = crate::pty::SPAWN_LOCK.lock();
+                std::net::TcpListener::bind(("::1", port))
+            };
+            let Ok(v6) = v6 else {
+                continue;
+            };
+            assert!(
+                dial_loopback(port, Loopback::V6)
+                    .unwrap()
+                    .peer_addr()
+                    .unwrap()
+                    .is_ipv6()
+            );
+            {
+                let _spawning = crate::pty::SPAWN_LOCK.lock();
+                drop(v6);
+            }
+            assert!(
+                dial_loopback(port, Loopback::V6).is_err(),
+                "dropped IPv6 listener on port {port} stayed reachable during concurrent spawns"
+            );
+        }
     }
 
     #[test]
