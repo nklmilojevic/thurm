@@ -12,16 +12,18 @@ mod transfer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use ::thurm_client::{Client, ClientError, ConnectOptions};
-use parking_lot::{ArcMutexGuard, Mutex, RawMutex};
+use parking_lot::{ArcMutexGuard, Condvar, Mutex, RawMutex};
 use thurm_proto::{
     Event, Frame, ImagePlacement, Key, KeyAction, KeyEvent, MouseButton, MouseEvent, MouseKind,
     NamedKey, PaneId, PaneSize, Request, Response,
 };
+use thurm_term::keys::{StandaloneKeyEncoder, key_mode};
+use thurm_term::vt::CompressOutcome;
 use thurm_term::{ClientView, EngineConfig, MouseOutcome, TermEvent, Terminal};
 
 pub type thurm_event_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
@@ -315,6 +317,34 @@ impl LocalPane {
     }
 }
 
+/// Per-pane local state with atomic keystroke mode cache and standalone encoder so `thurm_key`
+/// never contends with output parsing or snapshot locks in steady state.
+struct LocalEntry {
+    key_state: AtomicU32,
+    key_enc: Mutex<StandaloneKeyEncoder>,
+    pane: Mutex<LocalPane>,
+    compress_activity: AtomicU64,
+    compress_scheduled: AtomicBool,
+}
+
+impl LocalEntry {
+    fn new(mut local: LocalPane) -> Arc<Self> {
+        let state = local.term.key_state_bits();
+        let activity = local.term.compression_activity();
+        Arc::new(Self {
+            key_state: AtomicU32::new(state),
+            key_enc: Mutex::new(StandaloneKeyEncoder::new()),
+            pane: Mutex::new(local),
+            compress_activity: AtomicU64::new(activity),
+            compress_scheduled: AtomicBool::new(false),
+        })
+    }
+
+    fn sync_key_state(&self, term: &mut Terminal) {
+        self.key_state.store(term.key_state_bits(), Ordering::Release);
+    }
+}
+
 struct Engine {
     cfg: thurm_config::Config,
     dark: bool,
@@ -413,6 +443,7 @@ impl Subscriptions {
             };
             let was_subscribed = self.subscribed.remove(&old);
             shared.locals.lock().remove(&old);
+            sync_timer_worker().cancel_pane(shared.id, old);
             if was_subscribed {
                 self.note_unsubscribe_sent(old);
                 send_checked(client, Request::Unsubscribe { pane: old });
@@ -434,21 +465,23 @@ struct LockedImage {
     retained: Vec<Arc<ImageSlot>>,
 }
 
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
 struct Shared {
+    id: u64,
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
     locked: Mutex<HashMap<PaneId, LockedGrid>>,
     images: Mutex<HashMap<(PaneId, u32), Arc<ImageSlot>>>,
     locked_images: Mutex<HashMap<ImageKey, LockedImage>>,
-    locals: Mutex<HashMap<PaneId, Arc<Mutex<LocalPane>>>>,
+    locals: Mutex<HashMap<PaneId, Arc<LocalEntry>>>,
     subs: Mutex<Subscriptions>,
     engine: Mutex<Engine>,
-    /// A wake-up is scheduled for panes inside a synchronized update (so its timeout shows).
-    sync_timer: Mutex<HashSet<PaneId>>,
 }
 
 impl Default for Shared {
     fn default() -> Self {
         Self {
+            id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
             grids: Default::default(),
             locked: Default::default(),
             images: Default::default(),
@@ -460,13 +493,18 @@ impl Default for Shared {
                 dark: true,
                 preview: None,
             }),
-            sync_timer: Default::default(),
         }
     }
 }
 
+impl Drop for Shared {
+    fn drop(&mut self) {
+        sync_timer_worker().cancel_client(self.id);
+    }
+}
+
 impl Shared {
-    fn local(&self, pane: PaneId) -> Option<Arc<Mutex<LocalPane>>> {
+    fn local_entry(&self, pane: PaneId) -> Option<Arc<LocalEntry>> {
         self.locals.lock().get(&pane).cloned()
     }
 
@@ -502,10 +540,12 @@ impl Shared {
             }
             e.engine_config()
         };
-        for local in self.locals.lock().values() {
-            let mut l = local.lock();
+        let entries: Vec<Arc<LocalEntry>> = self.locals.lock().values().cloned().collect();
+        for entry in entries {
+            let mut l = entry.pane.lock();
             l.term.set_config(cfg.clone());
             l.view.invalidate();
+            entry.sync_key_state(&mut l.term);
         }
         self.active_panes()
     }
@@ -522,6 +562,12 @@ pub struct thurm_client {
     /// What carries the connection when it is not a plain socket (the iOS app's ssh session);
     /// dropped after `client`.
     _transport: Option<Box<dyn std::any::Any + Send>>,
+}
+
+impl Drop for thurm_client {
+    fn drop(&mut self) {
+        sync_timer_worker().cancel_client(self.shared.id);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -748,6 +794,7 @@ fn new_connection(
     let on_disc = move || {
         disc_shared.subs.lock().clear();
         disc_shared.locals.lock().clear();
+        sync_timer_worker().cancel_client(disc_shared.id);
         emit_json(on_event, &disc_ctx, "\"Disconnected\"");
     };
     let (client, transport) = match connect(Box::new(on_ev), Box::new(on_disc)) {
@@ -936,6 +983,262 @@ fn fire_frame(on_frame: thurm_frame_cb, ctx: &CallbackCtx, pane: PaneId) {
     }
 }
 
+const IDLE_COMPRESS_DELAY: Duration = Duration::from_millis(250);
+const IDLE_COMPRESS_RETRY: Duration = Duration::from_millis(15);
+const MAX_TIMERS: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TimerKind {
+    SyncFlush,
+    IdleCompress,
+}
+
+type TimerKey = (u64, PaneId, TimerKind);
+
+struct TimerEntry {
+    deadline: Instant,
+    shared: Weak<Shared>,
+    on_frame: thurm_frame_cb,
+    ctx: Option<Arc<CallbackCtx>>,
+}
+
+struct TimerWorkerInner {
+    mu: Mutex<HashMap<TimerKey, TimerEntry>>,
+    cv: Condvar,
+}
+
+struct SyncTimerWorker {
+    inner: Arc<TimerWorkerInner>,
+    started: bool,
+}
+
+impl SyncTimerWorker {
+    fn new() -> Self {
+        let inner = Arc::new(TimerWorkerInner {
+            mu: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+        });
+        let worker_inner = inner.clone();
+        let started = match std::thread::Builder::new()
+            .name("thurm-sync-timer".into())
+            .spawn(move || run_sync_timer_worker(worker_inner))
+        {
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("cannot start sync timer worker: {e}");
+                false
+            }
+        };
+        Self { inner, started }
+    }
+
+    fn schedule_sync(
+        &self,
+        shared: &Arc<Shared>,
+        pane: PaneId,
+        deadline: Instant,
+        on_frame: thurm_frame_cb,
+        ctx: Arc<CallbackCtx>,
+    ) {
+        if !self.started {
+            return;
+        }
+        let key = (shared.id, pane, TimerKind::SyncFlush);
+        let mut timers = self.inner.mu.lock();
+        if let Some(existing) = timers.get_mut(&key) {
+            if deadline < existing.deadline {
+                existing.deadline = deadline;
+                self.inner.cv.notify_one();
+            }
+            return;
+        }
+        if timers.len() >= MAX_TIMERS {
+            return;
+        }
+        timers.insert(
+            key,
+            TimerEntry {
+                deadline,
+                shared: Arc::downgrade(shared),
+                on_frame,
+                ctx: Some(ctx),
+            },
+        );
+        self.inner.cv.notify_one();
+    }
+
+    fn schedule_idle_compress(
+        &self,
+        shared: &Arc<Shared>,
+        pane: PaneId,
+        deadline: Instant,
+        local: &LocalEntry,
+    ) {
+        if !self.started {
+            local.compress_scheduled.store(false, Ordering::Release);
+            return;
+        }
+        let key = (shared.id, pane, TimerKind::IdleCompress);
+        let mut timers = self.inner.mu.lock();
+        if let Some(existing) = timers.get_mut(&key) {
+            if deadline < existing.deadline {
+                existing.deadline = deadline;
+                self.inner.cv.notify_one();
+            }
+            return;
+        }
+        if timers.len() >= MAX_TIMERS {
+            local.compress_scheduled.store(false, Ordering::Release);
+            return;
+        }
+        timers.insert(
+            key,
+            TimerEntry {
+                deadline,
+                shared: Arc::downgrade(shared),
+                on_frame: None,
+                ctx: None,
+            },
+        );
+        self.inner.cv.notify_one();
+    }
+
+    fn cancel_client(&self, client_id: u64) {
+        let mut removed = Vec::new();
+        {
+            let mut timers = self.inner.mu.lock();
+            let keys: Vec<TimerKey> = timers
+                .keys()
+                .copied()
+                .filter(|k| k.0 == client_id)
+                .collect();
+            for k in keys {
+                if let Some(v) = timers.remove(&k) {
+                    removed.push(v);
+                }
+            }
+        }
+        drop(removed);
+    }
+
+    fn cancel_pane(&self, client_id: u64, pane: PaneId) {
+        let mut removed = Vec::new();
+        {
+            let mut timers = self.inner.mu.lock();
+            for kind in [TimerKind::SyncFlush, TimerKind::IdleCompress] {
+                if let Some(v) = timers.remove(&(client_id, pane, kind)) {
+                    removed.push(v);
+                }
+            }
+        }
+        drop(removed);
+    }
+}
+
+fn sync_timer_worker() -> &'static SyncTimerWorker {
+    static WORKER: OnceLock<SyncTimerWorker> = OnceLock::new();
+    WORKER.get_or_init(SyncTimerWorker::new)
+}
+
+fn run_sync_timer_worker(inner: Arc<TimerWorkerInner>) {
+    loop {
+        let due: Vec<(TimerKey, TimerEntry)> = {
+            let mut timers = inner.mu.lock();
+            let Some(earliest) = timers.values().map(|e| e.deadline).min() else {
+                inner.cv.wait(&mut timers);
+                continue;
+            };
+            let now = Instant::now();
+            if earliest > now {
+                inner.cv.wait_for(&mut timers, earliest - now);
+                continue;
+            }
+            let ready_keys: Vec<TimerKey> = timers
+                .iter()
+                .filter_map(|(&k, v)| (v.deadline <= now).then_some(k))
+                .collect();
+            ready_keys
+                .into_iter()
+                .filter_map(|k| timers.remove(&k).map(|v| (k, v)))
+                .collect()
+        };
+        for ((_, pane, kind), entry) in due {
+            let Some(shared) = entry.shared.upgrade() else {
+                continue;
+            };
+            let Some(local) = shared.local_entry(pane) else {
+                continue;
+            };
+            match kind {
+                TimerKind::SyncFlush => {
+                    let next = {
+                        let mut l = local.pane.lock();
+                        match l.term.sync_deadline() {
+                            Some(d) if d > Instant::now() => Some(d),
+                            Some(_) => {
+                                l.term.flush_sync();
+                                l.drain(pane, &shared.images);
+                                local.sync_key_state(&mut l.term);
+                                l.term.sync_deadline()
+                            }
+                            None => None,
+                        }
+                    };
+                    match next {
+                        Some(d) => {
+                            if let Some(ctx) = entry.ctx {
+                                schedule_sync_flush(&shared, pane, d, entry.on_frame, ctx);
+                            }
+                        }
+                        None => {
+                            if !shared.is_warm(pane)
+                                && let Some(ctx) = entry.ctx
+                            {
+                                fire_frame(entry.on_frame, &ctx, pane);
+                            }
+                        }
+                    }
+                }
+                TimerKind::IdleCompress => {
+                    let reschedule = match local.pane.try_lock() {
+                        None => Some(Instant::now() + IDLE_COMPRESS_DELAY),
+                        Some(mut l) => {
+                            let elapsed = l.term.last_output.elapsed();
+                            if elapsed < IDLE_COMPRESS_DELAY {
+                                Some(Instant::now() + (IDLE_COMPRESS_DELAY - elapsed))
+                            } else {
+                                let act = l.term.compression_activity();
+                                let prev = local.compress_activity.swap(act, Ordering::AcqRel);
+                                if act != prev {
+                                    Some(Instant::now() + IDLE_COMPRESS_DELAY)
+                                } else {
+                                    match l.term.compress_incremental() {
+                                        CompressOutcome::Pending => {
+                                            Some(Instant::now() + IDLE_COMPRESS_RETRY)
+                                        }
+                                        CompressOutcome::Complete
+                                        | CompressOutcome::Unsupported => {
+                                            local
+                                                .compress_scheduled
+                                                .store(false, Ordering::Release);
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if let Some(deadline) = reschedule {
+                        sync_timer_worker().schedule_idle_compress(
+                            &shared, pane, deadline, &local,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Inside a synchronized update the copy shows nothing new until it ends or times out; make
 /// sure a frame is requested at the timeout even if no more output comes.
 fn schedule_sync_flush(
@@ -945,42 +1248,17 @@ fn schedule_sync_flush(
     on_frame: thurm_frame_cb,
     ctx: Arc<CallbackCtx>,
 ) {
-    if !shared.sync_timer.lock().insert(pane) {
-        return;
-    }
-    let owner = shared.clone();
-    let spawned = std::thread::Builder::new()
-        .name("sync-flush".into())
-        .spawn(move || {
-            let shared = owner;
-            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            shared.sync_timer.lock().remove(&pane);
-            let Some(local) = shared.local(pane) else {
-                return;
-            };
-            let next = {
-                let mut l = local.lock();
-                match l.term.sync_deadline() {
-                    Some(d) if d > Instant::now() => Some(d),
-                    Some(_) => {
-                        l.term.flush_sync();
-                        l.drain(pane, &shared.images);
-                        l.term.sync_deadline()
-                    }
-                    None => None,
-                }
-            };
-            match next {
-                Some(d) => schedule_sync_flush(&shared, pane, d, on_frame, ctx),
-                None => {
-                    if !shared.is_warm(pane) {
-                        fire_frame(on_frame, &ctx, pane);
-                    }
-                }
-            }
-        });
-    if spawned.is_err() {
-        shared.sync_timer.lock().remove(&pane);
+    sync_timer_worker().schedule_sync(shared, pane, deadline, on_frame, ctx);
+}
+
+fn schedule_idle_compress(shared: &Arc<Shared>, pane: PaneId, local: &LocalEntry) {
+    if !local.compress_scheduled.swap(true, Ordering::AcqRel) {
+        sync_timer_worker().schedule_idle_compress(
+            shared,
+            pane,
+            Instant::now() + IDLE_COMPRESS_DELAY,
+            local,
+        );
     }
 }
 
@@ -1006,10 +1284,10 @@ fn handle_event(
             term.set_reads_media(false);
             term.replay(&state);
             let _ = term.drain_events();
-            let local = LocalPane {
+            let local = LocalEntry::new(LocalPane {
                 term,
                 view: ClientView::new(),
-            };
+            });
             let should_fire = {
                 let mut subs = shared.subs.lock();
                 if subs.discard_attach.remove(&pane) || subs.gen_of(pane) != before_gen {
@@ -1020,26 +1298,26 @@ fn handle_event(
                 // thurm_grid_lock that snapshots the new LocalPane cannot have its fresh
                 // images wiped out.
                 shared.images.lock().retain(|(p, _), _| *p != pane);
-                shared
-                    .locals
-                    .lock()
-                    .insert(pane, Arc::new(Mutex::new(local)));
+                shared.locals.lock().insert(pane, local.clone());
                 !subs.is_warm(pane)
             };
+            schedule_idle_compress(shared, pane, &local);
             if should_fire {
                 fire_frame(on_frame, ctx, pane);
             }
         }
         Event::Output { pane, data } => {
-            let Some(local) = shared.local(pane) else {
+            let Some(local) = shared.local_entry(pane) else {
                 return;
             };
             let sync = {
-                let mut l = local.lock();
+                let mut l = local.pane.lock();
                 l.term.advance(&data);
                 l.drain(pane, &shared.images);
+                local.sync_key_state(&mut l.term);
                 l.term.sync_deadline()
             };
+            schedule_idle_compress(shared, pane, &local);
             match sync {
                 Some(deadline) => {
                     schedule_sync_flush(shared, pane, deadline, on_frame, ctx.clone())
@@ -1052,12 +1330,14 @@ fn handle_event(
             }
         }
         Event::Resized { pane, size } => {
-            if let Some(local) = shared.local(pane) {
+            if let Some(local) = shared.local_entry(pane) {
                 let held = {
-                    let mut l = local.lock();
+                    let mut l = local.pane.lock();
                     l.term.resize(size);
+                    local.sync_key_state(&mut l.term);
                     l.term.sync_deadline()
                 };
+                schedule_idle_compress(shared, pane, &local);
                 // The resized grid waits for the program's redraw (see `Terminal::resize`).
                 match held {
                     Some(deadline) => {
@@ -1098,6 +1378,7 @@ fn handle_event(
                 shared.grids.lock().remove(pane);
                 shared.locals.lock().remove(pane);
                 shared.images.lock().retain(|(p, _), _| p != pane);
+                sync_timer_worker().cancel_pane(shared.id, *pane);
             }
             let reloaded =
                 matches!(other, Event::ConfigReloaded).then(|| shared.reload_engine(true));
@@ -1302,10 +1583,11 @@ impl thurm_client {
             }
             _ => return Err(req),
         };
-        let Some(local) = self.shared.local(pane) else {
+        let Some(local) = self.shared.local_entry(pane) else {
             return Err(req);
         };
-        let mut l = local.lock();
+        let is_scroll_or_search = matches!(req, Request::Search { .. } | Request::Scroll { .. });
+        let mut l = local.pane.lock();
         let resp = match req {
             Request::Selection { op, .. } => {
                 l.term.selection(op);
@@ -1323,7 +1605,11 @@ impl thurm_client {
             }
             _ => unreachable!(),
         };
+        local.sync_key_state(&mut l.term);
         drop(l);
+        if is_scroll_or_search {
+            schedule_idle_compress(&self.shared, pane, &local);
+        }
         fire_frame(self.on_frame, &self.ctx, pane);
         Ok(resp)
     }
@@ -1410,12 +1696,14 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
         // Legacy behavior: drop copy immediately and unsubscribe on the daemon.
         let was_subscribed = subs.subscribed.remove(&pane);
         c.shared.locals.lock().remove(&pane);
+        sync_timer_worker().cancel_pane(c.shared.id, pane);
         if was_subscribed {
             subs.note_unsubscribe_sent(pane);
         }
         send_checked(&c.client, Request::Unsubscribe { pane });
     } else {
         c.shared.locals.lock().remove(&pane);
+        sync_timer_worker().cancel_pane(c.shared.id, pane);
     }
 }
 
@@ -1439,6 +1727,7 @@ pub unsafe extern "C" fn thurm_evict_pane(client: *mut thurm_client, pane: u64) 
     subs.remove_warm(pane);
     let was_subscribed = subs.subscribed.remove(&pane);
     c.shared.locals.lock().remove(&pane);
+    sync_timer_worker().cancel_pane(c.shared.id, pane);
     if was_subscribed {
         subs.note_unsubscribe_sent(pane);
         send_checked(&c.client, Request::Unsubscribe { pane });
@@ -1481,10 +1770,18 @@ fn clear_local_selection(client: *mut thurm_client, pane: PaneId) {
     let Some(c) = (unsafe { client_ref(client) }) else {
         return;
     };
-    let Some(local) = c.shared.local(pane) else {
+    let Some(local) = c.shared.local_entry(pane) else {
         return;
     };
-    if local.lock().term.clear_selection() {
+    let cleared = {
+        let mut l = local.pane.lock();
+        let cleared = l.term.clear_selection();
+        if cleared {
+            local.sync_key_state(&mut l.term);
+        }
+        cleared
+    };
+    if cleared {
         fire_frame(c.on_frame, &c.ctx, pane);
     }
 }
@@ -1596,6 +1893,16 @@ pub unsafe extern "C" fn thurm_key(
     let Some(ev) = (unsafe { ev.as_ref() }) else {
         return;
     };
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return;
+    };
+    let local_entry = c.shared.local_entry(pane);
+    if let Some(entry) = &local_entry {
+        let state = entry.key_state.load(Ordering::Acquire);
+        if ev.action == 2 && !key_mode::kitty_report_event_types(state) {
+            return;
+        }
+    }
     let key = if ev.kind == 1 {
         match named_key(ev.code) {
             Some(k) => Key::Named(k),
@@ -1624,19 +1931,33 @@ pub unsafe extern "C" fn thurm_key(
             .then(|| char::from_u32(ev.base_layout))
             .flatten(),
     };
-    let Some(c) = (unsafe { client_ref(client) }) else {
-        return;
-    };
-    match c.shared.local(pane) {
-        Some(local) => {
-            let (bytes, cleared) = {
-                let mut l = local.lock();
-                let had = l.term.has_selection();
-                let bytes = l.term.key(&key);
-                (bytes, had && !l.term.has_selection())
-            };
-            if cleared {
-                fire_frame(c.on_frame, &c.ctx, pane);
+    match local_entry {
+        Some(entry) => {
+            let state = entry.key_state.load(Ordering::Acquire);
+            if key.action == KeyAction::Release && !key_mode::kitty_report_event_types(state) {
+                return;
+            }
+            let bytes = entry.key_enc.lock().encode(state, &key);
+            if !bytes.is_empty() {
+                let types_input = thurm_term::keys::types_input(&key);
+                let need_pane_mut = (state & key_mode::SCROLLED_BACK) != 0
+                    || (types_input && (state & key_mode::HAS_SELECTION) != 0);
+                if need_pane_mut {
+                    let cleared = {
+                        let mut l = entry.pane.lock();
+                        l.term.scroll_to_bottom_if_needed();
+                        let cleared = if types_input {
+                            l.term.clear_selection()
+                        } else {
+                            false
+                        };
+                        entry.sync_key_state(&mut l.term);
+                        cleared
+                    };
+                    if cleared {
+                        fire_frame(c.on_frame, &c.ctx, pane);
+                    }
+                }
             }
             c.input(pane, bytes);
         }
@@ -1682,12 +2003,12 @@ pub unsafe extern "C" fn thurm_mouse(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return;
     };
-    let Some(local) = c.shared.local(pane) else {
+    let Some(local) = c.shared.local_entry(pane) else {
         send_checked(&c.client, Request::Mouse { pane, event });
         return;
     };
     let (should_fire, text, bytes) = {
-        let mut l = local.lock();
+        let mut l = local.pane.lock();
         let had = l.term.has_selection();
         let (outcome, bytes) = l.term.mouse(&event);
         let copy = outcome == MouseOutcome::SelectionDone
@@ -1695,6 +2016,7 @@ pub unsafe extern "C" fn thurm_mouse(
         let cleared = had && !l.term.has_selection();
         let should_fire =
             cleared || (outcome != MouseOutcome::None && outcome != MouseOutcome::Reported);
+        local.sync_key_state(&mut l.term);
         (should_fire, copy.then(|| l.term.selection_text()), bytes)
     };
     if should_fire {
@@ -1724,9 +2046,14 @@ pub unsafe extern "C" fn thurm_wheel(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return;
     };
-    match c.shared.local(pane) {
+    match c.shared.local_entry(pane) {
         Some(local) => {
-            let bytes = local.lock().term.wheel(lines, col, row, mods);
+            let bytes = {
+                let mut l = local.pane.lock();
+                let bytes = l.term.wheel(lines, col, row, mods);
+                local.sync_key_state(&mut l.term);
+                bytes
+            };
             if bytes.is_empty() {
                 // Scrolled the local viewport.
                 fire_frame(c.on_frame, &c.ctx, pane);
@@ -1764,9 +2091,9 @@ unsafe fn grid_lock_inner(
     };
     let slot = c.shared.grids.lock().entry(pane).or_default().clone();
     let mut guard = slot.lock_arc();
-    if let Some(local) = c.shared.local(pane) {
+    if let Some(local) = c.shared.local_entry(pane) {
         let snap = {
-            let mut l = local.lock();
+            let mut l = local.pane.lock();
             let l = &mut *l;
             l.term.snapshot(pane, &mut l.view)
         };
@@ -1990,6 +2317,29 @@ pub unsafe extern "C" fn thurm_grid_unlock(client: *mut thurm_client, pane: u64)
         if entry.active_locks == 0 {
             locked.remove(&pane);
         }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_grid_set_smooth_scroll(
+    client: *mut thurm_client,
+    pane: u64,
+    active: bool,
+) {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return;
+    };
+    let Some(entry) = c.shared.local_entry(pane) else {
+        return;
+    };
+    let flipped_on = {
+        let mut l = entry.pane.lock();
+        let was = l.view.smooth_scrolling;
+        l.view.smooth_scrolling = active;
+        !was && active
+    };
+    if flipped_on {
+        fire_frame(c.on_frame, &c.ctx, pane);
     }
 }
 
@@ -2272,10 +2622,10 @@ mod tests {
         term.resize(PaneSize { cols: 30, ..size });
         term.advance(b"\x1b[?2026h\x1b[H\x1b[2Jpartial");
         let deadline = term.sync_deadline().unwrap();
-        let local = Arc::new(Mutex::new(LocalPane {
+        let local = LocalEntry::new(LocalPane {
             term,
             view: ClientView::new(),
-        }));
+        });
         shared.locals.lock().insert(1, local.clone());
         // No output follows: the timer must flush both the short resize hold and the
         // longer synchronized update before announcing a drawable frame.
@@ -2287,7 +2637,7 @@ mod tests {
         let ctx = CallbackCtx::new(Box::into_raw(Box::new(tx)).cast());
         schedule_sync_flush(&shared, 1, deadline, Some(frame), ctx);
         rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        let mut l = local.lock();
+        let mut l = local.pane.lock();
         assert!(
             !l.term.in_sync(),
             "callback fired before the second hold expired"
@@ -2868,7 +3218,7 @@ mod tests {
             unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(1)
+                .local_entry(1)
                 .is_some()
         );
 
@@ -2878,7 +3228,7 @@ mod tests {
             unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(1)
+                .local_entry(1)
                 .is_none()
         );
 
@@ -2904,7 +3254,7 @@ mod tests {
             unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(7)
+                .local_entry(7)
                 .is_some()
         );
 
@@ -2949,8 +3299,9 @@ mod tests {
             let in_sync = unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(1)
+                .local_entry(1)
                 .unwrap()
+                .pane
                 .lock()
                 .term
                 .in_sync();
@@ -2994,20 +3345,20 @@ mod tests {
         unsafe { thurm_unsubscribe(d.client, 3) };
         assert_eq!(d.take_ops(), vec![SubOp::Sub(3), SubOp::Unsub(2)]);
         let shared = &unsafe { client_ref(d.client) }.unwrap().shared;
-        assert!(shared.local(1).is_some());
-        assert!(shared.local(2).is_none());
-        assert!(shared.local(3).is_some());
+        assert!(shared.local_entry(1).is_some());
+        assert!(shared.local_entry(2).is_none());
+        assert!(shared.local_entry(3).is_some());
 
         // Lowering limit to 1 immediately evicts oldest remaining warm pane (1).
         unsafe { thurm_set_warm_limit(d.client, 1) };
         assert_eq!(d.take_ops(), vec![SubOp::Unsub(1)]);
-        assert!(shared.local(1).is_none());
-        assert!(shared.local(3).is_some());
+        assert!(shared.local_entry(1).is_none());
+        assert!(shared.local_entry(3).is_some());
 
         // Lowering limit to 0 evicts the last warm pane (3).
         unsafe { thurm_set_warm_limit(d.client, 0) };
         assert_eq!(d.take_ops(), vec![SubOp::Unsub(3)]);
-        assert!(shared.local(3).is_none());
+        assert!(shared.local_entry(3).is_none());
     }
 
     #[test]
@@ -3029,7 +3380,7 @@ mod tests {
             unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(1)
+                .local_entry(1)
                 .is_none()
         );
 
@@ -3046,7 +3397,7 @@ mod tests {
             unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(2)
+                .local_entry(2)
                 .is_none()
         );
 
@@ -3060,7 +3411,7 @@ mod tests {
             unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(4)
+                .local_entry(4)
                 .is_none()
         );
         // Calling evict again is a no-op (no duplicate Unsubscribe).
@@ -3119,7 +3470,7 @@ mod tests {
             unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(5)
+                .local_entry(5)
                 .is_some()
         );
 
@@ -3130,7 +3481,7 @@ mod tests {
             unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(5)
+                .local_entry(5)
                 .is_none()
         );
     }
@@ -3161,7 +3512,7 @@ mod tests {
             unsafe { client_ref(d.client) }
                 .unwrap()
                 .shared
-                .local(9)
+                .local_entry(9)
                 .is_none()
         );
         assert!(d.take_frames().is_empty());
@@ -4156,7 +4507,203 @@ mod tests {
             state: b"clean".to_vec(),
         });
         d.sync();
-        assert!(shared.local(1).is_some());
+        assert!(shared.local_entry(1).is_some());
         assert!(shared.images.lock().get(&(1, 42)).is_none());
+    }
+
+    #[test]
+    fn thurm_key_encodes_without_locking_local_pane_and_skips_legacy_release() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                if let Request::Input { data, .. } = env.request {
+                    let _ = tx.send(data);
+                }
+            }
+        });
+
+        let client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let shared = &unsafe { client_ref(client) }.unwrap().shared;
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let entry = LocalEntry::new(LocalPane {
+            term: Terminal::new(size, EngineConfig::default()),
+            view: ClientView::new(),
+        });
+        shared.locals.lock().insert(1, entry.clone());
+
+        // Hold `entry.pane` lock across `thurm_key`: must still encode & send without deadlock!
+        let _held = entry.pane.lock();
+        let ev_press = thurm_key_event {
+            kind: 0,
+            code: 'x' as u32,
+            mods: 0,
+            action: 0,
+            text: c"x".as_ptr(),
+            shifted: 0,
+            base_layout: 0,
+        };
+        unsafe { thurm_key(client, 1, &ev_press) };
+        let got = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(got, b"x");
+
+        // Legacy release event must be skipped before allocating/sending anything.
+        let ev_rel = thurm_key_event {
+            kind: 0,
+            code: 'x' as u32,
+            mods: 0,
+            action: 2,
+            text: std::ptr::null(),
+            shifted: 0,
+            base_layout: 0,
+        };
+        unsafe { thurm_key(client, 1, &ev_rel) };
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+
+        drop(_held);
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn disconnect_cancels_pending_sync_timer_and_runs_ctx_drop() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            while codec::read_message::<_, Envelope>(&mut peer)
+                .ok()
+                .flatten()
+                .is_some()
+            {}
+        });
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let raw = Arc::into_raw(drops.clone()) as *mut c_void;
+        unsafe extern "C" fn on_drop(ctx: *mut c_void) {
+            let counter = unsafe { Arc::from_raw(ctx as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        let client = new_connection(None, None, raw, |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        unsafe { thurm_client_set_ctx_drop(client, Some(on_drop)) };
+
+        // Schedule a long sync timer (30 s) holding `c.ctx`.
+        let c = unsafe { client_ref(client) }.unwrap();
+        schedule_sync_flush(
+            &c.shared,
+            1,
+            Instant::now() + std::time::Duration::from_secs(30),
+            None,
+            c.ctx.clone(),
+        );
+
+        // Disconnecting must cancel the 30 s timer immediately so `on_drop` runs without waiting 30 s.
+        unsafe { thurm_disconnect(client) };
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while drops.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "ctx_drop was blocked by uncancelled sync timer"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn idle_compress_runs_after_250ms_without_blocking_pane_lock() {
+        let shared = Arc::new(Shared::default());
+        let size = PaneSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+        };
+        let mut term = Terminal::new(
+            size,
+            EngineConfig {
+                scrollback: 10_000,
+                ..EngineConfig::default()
+            },
+        );
+        let mut bulk = String::new();
+        for i in 0..5_000 {
+            use std::fmt::Write;
+            let _ = writeln!(bulk, "idle-compress-row-{i:05}\r");
+        }
+        term.advance(bulk.as_bytes());
+        let entry = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+        });
+        shared.locals.lock().insert(1, entry.clone());
+        schedule_idle_compress(&shared, 1, &entry);
+        assert!(entry.compress_scheduled.load(Ordering::Acquire));
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(3);
+        while entry.compress_scheduled.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "idle compression did not complete within 3s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 }

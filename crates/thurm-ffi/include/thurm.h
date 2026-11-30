@@ -481,6 +481,10 @@ size_t thurm_grid_images(thurm_client *client, thurm_pane_id pane, thurm_image_p
 
 void thurm_grid_unlock(thurm_client *client, thurm_pane_id pane);
 
+/* Inform the pane's local copy whether a trackpad smooth-scroll gesture is active so the
+ * peek row above the viewport can be skipped at display_offset == 0 when idle. */
+void thurm_grid_set_smooth_scroll(thurm_client *client, thurm_pane_id pane, bool active);
+
 /* RGBA8 (straight alpha) pixels of a kitty graphics image. Borrowed until
  * thurm_image_unlock(). Returns false if the image is not (yet) known. */
 bool thurm_image_lock(thurm_client *client, thurm_pane_id pane, uint32_t image,

@@ -9,20 +9,25 @@ fn setup_command(name: &str, command: &str) -> (Env, Daemon, Arc<Client>, PaneId
     let daemon = env.start();
     let (client, _) = env.connect();
     let pane = create(&client, &env.dir);
+    wait_match(&client, pane, r"\$");
     client
         .request(Request::Input {
             pane,
             data: command.as_bytes().to_vec(),
         })
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Response::PaneInfo(info) = client.request(Request::PaneInfo { pane }).unwrap()
             && info.foreground.is_some_and(|p| p.name == "cat")
         {
             break;
         }
-        assert!(Instant::now() < deadline, "cat did not start");
+        assert!(
+            Instant::now() < deadline,
+            "cat did not start\n{}",
+            capture(&client, pane)
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
     hook(&client, pane, "session-start", Some("prompt-test"));
@@ -207,20 +212,25 @@ fn prompt_respects_disabled_automatic_detection() {
     let _daemon = env.start();
     let (client, _) = env.connect();
     let pane = create(&client, &env.dir);
+    wait_match(&client, pane, r"\$");
     client
         .request(Request::Input {
             pane,
             data: b"/bin/cat\r".to_vec(),
         })
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Response::PaneInfo(info) = client.request(Request::PaneInfo { pane }).unwrap()
             && info.foreground.is_some_and(|p| p.name == "cat")
         {
             break;
         }
-        assert!(Instant::now() < deadline, "cat did not start");
+        assert!(
+            Instant::now() < deadline,
+            "cat did not start\n{}",
+            capture(&client, pane)
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
     let result = submit(&client, pane, "must-not-arrive", false, 1000);

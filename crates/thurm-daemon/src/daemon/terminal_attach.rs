@@ -16,6 +16,7 @@ impl Daemon {
             {
                 return Err("pane input belongs to an attached terminal".into());
             }
+            self.flush_pending_meta(p, st);
             Ok(f(p, st))
         })?
     }
@@ -26,7 +27,8 @@ impl Daemon {
         pane: PaneId,
         size: PaneSize,
     ) -> Result<Response, String> {
-        self.with_pane(pane, |_, st| {
+        self.with_pane(pane, |p, st| {
+            self.flush_pending_meta(p, st);
             if !st.info.alive {
                 return Err("cannot attach: the pane process has exited".into());
             }
@@ -43,6 +45,7 @@ impl Daemon {
                 .map_err(|e| format!("cannot resize pane: {e}"))?;
             st.agent.prompt.interrupted();
             st.terminal_attachment = Some((client.id, original));
+            st.attachment_owner_atomic.store(client.id, Ordering::Release);
             st.term.resize(size);
             st.info.size = size;
             self.send_subscribers(st, Event::Resized { pane, size });
@@ -59,6 +62,7 @@ impl Daemon {
             && owner == client
         {
             st.terminal_attachment = None;
+            st.attachment_owner_atomic.store(0, Ordering::Release);
             if let Err(e) = st.pty.resize(size) {
                 log::warn!("restore pane size after detach: {e}");
             }

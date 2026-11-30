@@ -232,7 +232,10 @@ final class TabContentView: NSView {
 
     private func panesChanged(from old: [PaneKey]) {
         let now = paneIds
-        if Set(old) != Set(now) { SessionManager.shared.tabHistory.tabChanged(from: old, to: now) }
+        if Set(old) != Set(now) {
+            SessionManager.shared.tabHistory.tabChanged(from: old, to: now)
+            SessionManager.shared.invalidateLiveTabIndex()
+        }
     }
     var isEmpty: Bool { views.isEmpty }
     var focusedView: TerminalView? { views[focusedPane] }
@@ -891,6 +894,7 @@ final class TabContentView: NSView {
             views[pane]?.detach()
             views[pane]?.removeFromSuperview()
             views.removeValue(forKey: pane)
+            SessionManager.shared.invalidateLiveTabIndex()
             return true
         }
         if SessionManager.shared.config.autoBalance { newRoot = newRoot.equalized() }

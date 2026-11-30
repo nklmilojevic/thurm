@@ -88,7 +88,7 @@ mod terminal_attach;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -119,10 +119,12 @@ use crate::worker_pool::{PoolPermit, WorkerPool};
 
 use agents::sweep_expired_agent_stream;
 #[allow(unused_imports)]
+pub(crate) use panes::interactive_qos;
+#[allow(unused_imports)]
 use panes::{
-    claim_list, command_name, command_word, ensure_hooks, interactive_qos, names_program,
-    pane_title, read_groups, same_invocation, sanitize_size, shell_token,
-    shell_took_the_terminal_back, spawn_writer, starts_command, update_carry, with_program_name,
+    claim_list, command_name, command_word, ensure_hooks, names_program, pane_title, read_groups,
+    same_invocation, sanitize_size, shell_token, shell_took_the_terminal_back, spawn_writer,
+    starts_command, update_carry, with_program_name,
 };
 #[allow(unused_imports)]
 use persistence::{
@@ -143,10 +145,16 @@ pub(super) const RESUME_LIST_BYTES: usize = 8 * 1024 * 1024;
 /// writes faster than we parse would stall on every chunk; with the read-ahead it keeps
 /// writing while the parser catches up, and still blocks once this much is pending.
 pub(super) const READ_AHEAD: usize = 8 * 1024 * 1024;
+/// Low-watermark hysteresis for `ReadAhead` so `reader_loop` stays parked until unparsed
+/// bytes drop to <= 2 MiB instead of bouncing around 8 MiB.
+pub(super) const READ_AHEAD_LOW: usize = 2 * 1024 * 1024;
 /// Read-ahead buffer capacity kept between bursts.
 pub(super) const KEEP_BUFFER: usize = 256 * 1024;
 /// Most output parsed (and forwarded) under one pane lock.
 pub(super) const PARSE_SLICE: usize = 256 * 1024;
+/// Minimum coalesced burst read target (above `codec::DEFLATE_MIN`) and max wait window.
+pub(super) const COALESCE_MIN: usize = 4 * 1024;
+pub(super) const COALESCE_WINDOW: Duration = Duration::from_millis(1);
 /// A read this long after the previous one is interactive output (an echo), which the reader
 /// parses itself instead of handing it to the parser thread; bulk output reads back to back.
 pub(super) const QUIET: Duration = Duration::from_millis(2);
@@ -325,6 +333,10 @@ pub(super) struct ReadAhead {
     pub(super) ready: parking_lot::Condvar,
     /// The reader has room again.
     pub(super) room: parking_lot::Condvar,
+    /// Bytes currently swapped out into `parser_loop`'s active batch.
+    pub(super) in_flight: AtomicUsize,
+    /// Whether `reader_loop` is parked waiting for `READ_AHEAD_LOW`.
+    pub(super) parked: AtomicBool,
 }
 
 #[derive(Default)]
@@ -336,6 +348,44 @@ pub(super) struct ReadAheadState {
     pub(super) eof: bool,
     /// The parser is working through a batch it took.
     pub(super) parsing: bool,
+    pub(super) parked: bool,
+}
+
+impl ReadAhead {
+    /// Returns whether `reader_loop` should park given `queued_len` plus in-flight bytes.
+    pub(super) fn should_park_for_len(&self, queued_len: usize) -> bool {
+        queued_len.saturating_add(self.in_flight.load(Ordering::Acquire)) >= READ_AHEAD
+    }
+
+    /// Unparks `reader_loop` under `self.state` once buffered plus remaining in-flight bytes
+    /// fall to `<= READ_AHEAD_LOW`.
+    pub(super) fn maybe_unpark_locked(&self, st: &mut ReadAheadState, in_flight_rem: usize) -> bool {
+        if st.parked && st.data.len().saturating_add(in_flight_rem) <= READ_AHEAD_LOW {
+            st.parked = false;
+            self.parked.store(false, Ordering::Release);
+            self.room.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Subtracts `consumed` bytes from `in_flight` after a parse slice and unparks the reader
+    /// once buffered plus remaining in-flight bytes fall to `<= READ_AHEAD_LOW`.
+    pub(super) fn finish_slice(&self, consumed: usize) -> usize {
+        let prev = self
+            .in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(consumed))
+            })
+            .unwrap_or(0);
+        let rem = prev.saturating_sub(consumed);
+        if self.parked.load(Ordering::Acquire) && rem <= READ_AHEAD_LOW {
+            let mut st = self.state.lock();
+            self.maybe_unpark_locked(&mut st, rem);
+        }
+        rem
+    }
 }
 
 /// Follows program reports (OSC 7501 status, OSC 7577 resume) through PTY reads, which split
@@ -698,6 +748,61 @@ pub(super) struct CachedAgentStream {
     pub(super) last_used: Instant,
 }
 
+#[derive(Default)]
+pub(super) struct PtyOutboxInner {
+    pub(super) queue: VecDeque<(Vec<u8>, usize)>,
+    pub(super) writer_busy: bool,
+    pub(super) closed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct PtyOutbox {
+    pub(super) mu: Mutex<PtyOutboxInner>,
+    pub(super) cv: parking_lot::Condvar,
+}
+
+impl PtyOutbox {
+    pub(super) fn close(&self) {
+        let mut ob = self.mu.lock();
+        ob.closed = true;
+        ob.queue.clear();
+        self.cv.notify_all();
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PendingInputMeta {
+    pub(super) non_empty: bool,
+    pub(super) submits: bool,
+    pub(super) answers: bool,
+    pub(super) client_id: u64,
+    pub(super) active_size: bool,
+}
+
+impl PendingInputMeta {
+    pub(super) fn from_bytes(client_id: u64, active_size: bool, data: &[u8]) -> Self {
+        let submits = data.iter().any(|b| matches!(b, b'\r' | b'\n'));
+        let answers = submits || matches!(data, [b'0'..=b'9' | b'y' | b'Y' | b'n' | b'N' | 0x1b]);
+        Self {
+            non_empty: !data.is_empty(),
+            submits,
+            answers,
+            client_id,
+            active_size,
+        }
+    }
+
+    pub(super) fn merge(&mut self, other: Self) {
+        self.non_empty |= other.non_empty;
+        self.submits |= other.submits;
+        self.answers |= other.answers;
+        if other.active_size {
+            self.client_id = other.client_id;
+            self.active_size = true;
+        }
+    }
+}
+
 pub struct Pane {
     pub id: PaneId,
     pub state: Mutex<PaneState>,
@@ -710,16 +815,104 @@ pub struct Pane {
     pub(super) transcript_poll_queued: AtomicBool,
     /// Deduplicates background `push_agent_stream_delta` offload tasks per pane on `agent_stream_pool`.
     pub(super) agent_stream_queued: AtomicBool,
-    pub(super) input: Sender<Vec<u8>>,
+    pub(super) pty_writer: File,
+    pub(super) pty_nonblocking: bool,
+    pub(super) pty_outbox: Arc<PtyOutbox>,
+    pub(super) attachment_owner: Arc<AtomicU64>,
+    pub(super) size_owner: Arc<AtomicU64>,
+    pub(super) typed_flag: AtomicBool,
+    pub(super) pending_meta: Mutex<Option<PendingInputMeta>>,
+    pub(super) meta_flush_queued: AtomicBool,
     /// Read from the PTY, not parsed yet.
     pub(super) pipe: Arc<ReadAhead>,
 }
 
+impl Drop for Pane {
+    fn drop(&mut self) {
+        self.pty_outbox.close();
+    }
+}
+
 impl Pane {
     pub fn write(&self, data: Vec<u8>) {
-        if !data.is_empty() {
-            let _ = self.input.send(data);
+        let _ = self.try_write(data);
+    }
+
+    pub(super) fn try_write(&self, data: Vec<u8>) -> bool {
+        if data.is_empty() {
+            return true;
         }
+        {
+            let mut ob = self.pty_outbox.mu.lock();
+            if ob.closed {
+                return false;
+            }
+            if self.pty_nonblocking && !ob.writer_busy && ob.queue.is_empty() {
+                ob.writer_busy = true;
+            } else {
+                ob.queue.push_back((data, 0));
+                self.pty_outbox.cv.notify_one();
+                return true;
+            }
+        }
+
+        use std::io::Write;
+        let mut offset = 0usize;
+        let mut err = false;
+        let mut f = &self.pty_writer;
+        while offset < data.len() {
+            match f.write(&data[offset..]) {
+                Ok(0) => {
+                    err = true;
+                    break;
+                }
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    err = true;
+                    break;
+                }
+            }
+        }
+        if offset == data.len() {
+            let mut ob = self.pty_outbox.mu.lock();
+            ob.writer_busy = false;
+            if !ob.queue.is_empty() {
+                self.pty_outbox.cv.notify_one();
+            }
+            return true;
+        }
+        if err {
+            let mut ob = self.pty_outbox.mu.lock();
+            ob.writer_busy = false;
+            ob.closed = true;
+            ob.queue.clear();
+            self.pty_outbox.cv.notify_all();
+            return false;
+        }
+        let mut ob = self.pty_outbox.mu.lock();
+        if ob.closed {
+            ob.writer_busy = false;
+            self.pty_outbox.cv.notify_all();
+            return false;
+        }
+        ob.queue.push_front((data, offset));
+        ob.writer_busy = false;
+        self.pty_outbox.cv.notify_one();
+        true
+    }
+
+    pub(super) fn merge_pending_meta(&self, meta: PendingInputMeta) {
+        let mut guard = self.pending_meta.lock();
+        match &mut *guard {
+            Some(existing) => existing.merge(meta),
+            None => *guard = Some(meta),
+        }
+    }
+
+    pub(super) fn take_pending_meta(&self) -> Option<PendingInputMeta> {
+        self.pending_meta.lock().take()
     }
 }
 
@@ -736,10 +929,12 @@ pub struct PaneState {
     /// Clients subscribed to structured agent transcript deltas (`Request::SubscribeAgent`).
     pub agent_subscribers: HashSet<u64>,
     pub terminal_attachment: Option<(u64, PaneSize)>,
+    pub(super) attachment_owner_atomic: Arc<AtomicU64>,
     /// Per client, the size it shows the pane at (see `active_size`).
     pub wanted: HashMap<u64, active_size::Wanted>,
     /// The client whose size the pane has now.
     pub size_owner: Option<u64>,
+    pub(super) size_owner_atomic: Arc<AtomicU64>,
     /// The phone showing the pane: other clients' `Resize` waits until it lets go.
     pub size_held_by: Option<u64>,
     /// The holder claimed the pane with `OwnPanes`, rather than holding it as a phone.
@@ -790,6 +985,8 @@ pub struct PaneState {
     pub(super) output_pgrp: Option<u32>,
     /// Program Resume Protocol (OSC 7577) token, records, and replay tracking.
     pub(super) resume: ProgramResumeState,
+    pub(super) compress_activity: u64,
+    pub(super) compress_done: bool,
 }
 
 impl PaneState {
@@ -1434,6 +1631,7 @@ impl Daemon {
         self.streams.client_gone(id);
         for p in self.all_panes() {
             let mut st = p.state.lock();
+            self.flush_pending_meta(&p, &mut st);
             st.subscribers.remove(&id);
             st.agent_subscribers.remove(&id);
             self.release_terminal(&mut st, id);

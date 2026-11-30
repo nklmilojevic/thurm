@@ -65,6 +65,14 @@ pub use ffi::RenderStateDirty as RenderDirty;
 pub use ffi::SelectionGestureBehavior as SelectBy;
 pub use ffi::SelectionGestureGeometry as SelectGeometry;
 
+/// Result of an idle scrollback compression step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressOutcome {
+    Unsupported,
+    Pending,
+    Complete,
+}
+
 /// Where the pointer is for a selection gesture: its cell (column, row from the top of the
 /// scrollback) and pixel position in the grid.
 #[derive(Clone, Copy, Debug)]
@@ -484,6 +492,46 @@ impl Vt {
 
     pub fn reset(&mut self) {
         unsafe { ffi::ghostty_terminal_reset(self.raw) }
+    }
+
+    pub fn compression_activity(&self) -> u64 {
+        let mut out = 0u64;
+        let r = unsafe { ffi::ghostty_terminal_compression_activity(self.raw, &mut out) };
+        if r == ffi::Result::SUCCESS { out } else { 0 }
+    }
+
+    pub fn compress_step(&mut self, full: bool) -> CompressOutcome {
+        let mode = if full {
+            ffi::TerminalCompressionMode::FULL
+        } else {
+            ffi::TerminalCompressionMode::INCREMENTAL
+        };
+        let mut res = ffi::TerminalCompressionResult::UNSUPPORTED;
+        let r = unsafe { ffi::ghostty_terminal_compress(self.raw, mode, &mut res) };
+        if r != ffi::Result::SUCCESS {
+            return CompressOutcome::Unsupported;
+        }
+        match res {
+            ffi::TerminalCompressionResult::PENDING => CompressOutcome::Pending,
+            ffi::TerminalCompressionResult::COMPLETE => CompressOutcome::Complete,
+            _ => CompressOutcome::Unsupported,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn memory_usage(&self) -> ffi::TerminalMemoryUsage {
+        let mut out = ffi::TerminalMemoryUsage {
+            size: std::mem::size_of::<ffi::TerminalMemoryUsage>(),
+            ..Default::default()
+        };
+        unsafe {
+            ffi::ghostty_terminal_get(
+                self.raw,
+                ffi::TerminalData::MEMORY_USAGE,
+                (&mut out as *mut ffi::TerminalMemoryUsage).cast(),
+            );
+        }
+        out
     }
 
     fn get<T: Copy>(&self, data: ffi::TerminalData::Type) -> Option<T> {

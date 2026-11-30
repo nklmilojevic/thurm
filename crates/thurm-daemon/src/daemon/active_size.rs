@@ -36,7 +36,7 @@ impl Daemon {
         size: PaneSize,
     ) -> Result<(), String> {
         let size = sanitize_size(size);
-        self.with_input_pane(client.id, pane, |_, st| {
+        self.with_input_pane(client.id, pane, |_, st| -> Result<(), String> {
             if client.active_size.load(Ordering::Relaxed) {
                 let used = TICK.fetch_add(1, Ordering::Relaxed);
                 st.wanted.insert(client.id, Wanted { size, used });
@@ -51,9 +51,10 @@ impl Daemon {
                         size.cols,
                         size.rows
                     );
-                    return;
+                    return Ok(());
                 }
             }
+            self.try_set_size(st, size)?;
             self.take_size(st, client);
             log::info!(
                 "pane {pane}: client {} wants {}x{}",
@@ -61,8 +62,8 @@ impl Daemon {
                 size.cols,
                 size.rows
             );
-            self.set_size(st, size);
-        })
+            Ok(())
+        })?
     }
 
     /// `client` typed into, focused or answered in the pane: its size applies again.
@@ -124,12 +125,17 @@ impl Daemon {
     pub(super) fn disown_panes(&self, client: &Client, panes: &[PaneId]) {
         if panes.is_empty() {
             for p in self.all_panes() {
-                self.disown(&mut p.state.lock(), client.id);
+                let mut st = p.state.lock();
+                self.flush_pending_meta(&p, &mut st);
+                self.disown(&mut st, client.id);
             }
             return;
         }
         for &pane in panes {
-            let _ = self.with_pane(pane, |_, st| self.disown(st, client.id));
+            let _ = self.with_pane(pane, |p, st| {
+                self.flush_pending_meta(p, st);
+                self.disown(st, client.id);
+            });
         }
     }
 
@@ -256,6 +262,23 @@ impl Daemon {
         true
     }
 
+    /// Updates `wanted` usage timestamp for the current owner (or falls back to `used_by` if
+    /// ownership changed while `pane.state` was contended).
+    pub(super) fn touch_used_for_client(&self, client_id: u64, st: &mut PaneState) {
+        if st.size_owner == Some(client_id)
+            && let Some(w) = st.wanted.get_mut(&client_id)
+            && (st.size_held_by.is_none() || st.size_held_by == Some(client_id))
+            && st.info.size == w.size
+        {
+            w.used = TICK.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let client = self.clients.lock().get(&client_id).cloned();
+        if let Some(client) = client {
+            self.used_by(&client, st);
+        }
+    }
+
     /// `client` takes the pane's size: it holds it when it pages (the phone) or claimed it, and
     /// no longer asks for it.
     fn take_size(&self, st: &mut PaneState, client: &Client) {
@@ -286,6 +309,8 @@ impl Daemon {
         if old == owner {
             return;
         }
+        st.size_owner_atomic
+            .store(owner.unwrap_or(0), Ordering::Release);
         let clients = self.clients.lock();
         for cid in [old, owner].into_iter().flatten() {
             if !st.subscribers.contains_key(&cid) {
@@ -309,11 +334,17 @@ fn holds(client: &Client) -> bool {
 }
 
 impl Daemon {
-    pub(super) fn set_size(&self, st: &mut PaneState, size: PaneSize) {
+    pub(super) fn try_set_size(&self, st: &mut PaneState, size: PaneSize) -> Result<(), String> {
         if st.info.size == size {
-            return;
+            return Ok(());
         }
         if let Err(e) = st.pty.resize(size) {
+            if st.info.alive {
+                return Err(format!(
+                    "pane {}: resize to {}x{}: {e}",
+                    st.info.id, size.cols, size.rows
+                ));
+            }
             log::warn!(
                 "pane {}: resize to {}x{}: {e}",
                 st.info.id,
@@ -330,5 +361,12 @@ impl Daemon {
                 size,
             },
         );
+        Ok(())
+    }
+
+    pub(super) fn set_size(&self, st: &mut PaneState, size: PaneSize) {
+        if let Err(e) = self.try_set_size(st, size) {
+            log::warn!("{e}");
+        }
     }
 }

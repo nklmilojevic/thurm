@@ -25,7 +25,11 @@ final class SessionManager: NSObject, CoreDelegate {
     var sessionTheme = false
     var effectiveFontSize: CGFloat { fontSizeOverride ?? config.fontSize }
 
-    private(set) var controllers: [TerminalWindowController] = []
+    private(set) var controllers: [TerminalWindowController] = [] {
+        didSet { invalidateLiveTabIndex() }
+    }
+    private var liveTabByPane: [PaneKey: TabItem] = [:]
+    private var liveTabIndexDirty = true
     /// Every workspace (see Workspaces.swift).
     var workspaces: [Workspace] = []
     var tabHistory = TabHistory()
@@ -256,8 +260,26 @@ final class SessionManager: NSObject, CoreDelegate {
         return regularControllers.last
     }
 
+    func invalidateLiveTabIndex() {
+        liveTabIndexDirty = true
+        liveTabByPane.removeAll(keepingCapacity: true)
+    }
+
+    private func ensureLiveTabIndex() -> [PaneKey: TabItem] {
+        if liveTabIndexDirty {
+            liveTabByPane.removeAll(keepingCapacity: true)
+            for tab in liveTabs {
+                for pane in tab.content.paneIds where liveTabByPane[pane] == nil {
+                    liveTabByPane[pane] = tab
+                }
+            }
+            liveTabIndexDirty = false
+        }
+        return liveTabByPane
+    }
+
     func tab(for pane: PaneKey) -> TabItem? {
-        liveTabs.first { $0.content.contains(pane) }
+        ensureLiveTabIndex()[pane]
     }
 
     func controller(for pane: PaneKey) -> TerminalWindowController? {

@@ -98,7 +98,7 @@ impl Daemon {
             bytes.push(b'\r');
             let token = st.agent.prompt.reserve(status)?;
             st.agent.user_input();
-            if p.input.send(bytes).is_err() {
+            if !p.try_write(bytes) {
                 st.agent.prompt.reset();
                 return Err("the pane input channel is closed".into());
             }
@@ -129,6 +129,7 @@ impl Daemon {
             };
             {
                 let mut st = pane.state.lock();
+                self.flush_pending_meta(&pane, &mut st);
                 if st.terminal_attachment.is_some() {
                     return Err("pane input belongs to an attached terminal".into());
                 }

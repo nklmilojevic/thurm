@@ -2891,3 +2891,284 @@ fn wide_large_scrollback_is_not_pruned_at_64_mib() {
         "widening a populated 80-col pane to 1,000 cols must not prune scrollback"
     );
 }
+
+#[test]
+fn standalone_key_encoder_matches_terminal_key_across_all_modes() {
+    use thurm_proto::{Key, KeyAction, KeyEvent, NamedKey, mods};
+    let mut standalone = keys::StandaloneKeyEncoder::new();
+    let sample_events = vec![
+        KeyEvent {
+            key: Key::Char('a'),
+            mods: 0,
+            action: KeyAction::Press,
+            text: "a".into(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Char('a'),
+            mods: 0,
+            action: KeyAction::Release,
+            text: String::new(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Char('a'),
+            mods: mods::ALT,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Char('a'),
+            mods: mods::SHIFT,
+            action: KeyAction::Press,
+            text: "A".into(),
+            shifted: Some('A'),
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Named(NamedKey::Up),
+            mods: 0,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Named(NamedKey::Enter),
+            mods: 0,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Named(NamedKey::Enter),
+            mods: mods::SHIFT,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Named(NamedKey::Backspace),
+            mods: 0,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Named(NamedKey::Kp5),
+            mods: 0,
+            action: KeyAction::Press,
+            text: "5".into(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Named(NamedKey::KpEnter),
+            mods: 0,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Named(NamedKey::F(26)),
+            mods: mods::CTRL,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: None,
+        },
+        KeyEvent {
+            key: Key::Named(NamedKey::F(35)),
+            mods: mods::SHIFT,
+            action: KeyAction::Release,
+            text: String::new(),
+            shifted: None,
+            base_layout: None,
+        },
+    ];
+
+    let configs: &[(&[u8], bool, &str)] = &[
+        (b"", true, "legacy default"),
+        (b"\x1b[?1h", true, "APP_CURSOR"),
+        (b"\x1b=", true, "APP_KEYPAD"),
+        (b"\x1b[?67h", true, "DECBKM"),
+        (b"\x1b[?1035h", true, "mode 1035"),
+        (b"\x1b[?1036h", true, "mode 1036"),
+        (b"\x1b[20h", true, "LNM"),
+        (b"\x1b[>4;1m", true, "modifyOtherKeys=1"),
+        (b"\x1b[>4;2m", true, "modifyOtherKeys=2"),
+        (b"\x1b[?1036l\x1b[>4;2m", true, "no-1036 + modifyOtherKeys=2"),
+        (b"\x1b[=1;1u", true, "kitty flag 1"),
+        (b"\x1b[=3;1u", true, "kitty flag 1+2 (events)"),
+        (b"\x1b[=15;1u", true, "kitty flag 1+2+4+8"),
+        (b"\x1b[=31;1u", true, "kitty all 31 flags"),
+        (b"\x1b[=31;1u", false, "kitty disabled in config"),
+        (
+            b"\x1b[?1h\x1b=\x1b[?67h\x1b[?1035h\x1b[?1036h\x1b[20h\x1b[>4;2m",
+            true,
+            "all legacy+modifyOtherKeys combined",
+        ),
+    ];
+
+    for &(seq, kitty_cfg, label) in configs {
+        let mut t = Terminal::new(
+            PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            EngineConfig {
+                kitty_keyboard: kitty_cfg,
+                ..EngineConfig::default()
+            },
+        );
+        t.advance(seq);
+        let bits = t.key_state_bits();
+        for ev in &sample_events {
+            let expected = t.key(ev);
+            let actual = standalone.encode(bits, ev);
+            assert_eq!(
+                actual, expected,
+                "mismatch for {label} (bits={bits:#x}) on {ev:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn snapshot_skips_peek_at_offset_zero_unless_smooth_scrolling() {
+    let mut t = term(20, 5);
+    for i in 0..30 {
+        t.advance(format!("line {i}\r\n").as_bytes());
+    }
+    let mut view = ClientView::new();
+    let f0 = t.snapshot(1, &mut view).unwrap().frame;
+    assert_eq!(f0.display_offset, 0);
+    assert!(f0.history_size > 0);
+    assert!(!f0.has_peek, "peek skipped at offset 0 without smooth_scrolling");
+    assert!(f0.peek.is_none());
+
+    // Enabling smooth_scrolling at offset 0 must emit a frame with peek enabled.
+    view.smooth_scrolling = true;
+    let f1 = t.snapshot(1, &mut view).unwrap().frame;
+    assert!(f1.has_peek);
+    assert!(f1.peek.is_some());
+
+    // Disabling smooth_scrolling must emit a transition frame clearing has_peek.
+    view.smooth_scrolling = false;
+    let f2 = t.snapshot(1, &mut view).unwrap().frame;
+    assert!(!f2.has_peek);
+    assert!(f2.peek.is_none());
+}
+
+#[test]
+fn scrollback_compression_preserves_content_search_and_scrollback() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            scrollback: 20_000,
+            ..EngineConfig::default()
+        },
+    );
+    let mut out = String::new();
+    for i in 0..10_000 {
+        use std::fmt::Write;
+        let _ = writeln!(out, "scrollback-line-{i:05}-needle-payload\r");
+    }
+    t.advance(out.as_bytes());
+    let before_capture = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    let activity_before = t.compression_activity();
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        match t.compress_incremental() {
+            vt::CompressOutcome::Pending => assert!(steps < 10_000, "compression did not finish"),
+            vt::CompressOutcome::Complete | vt::CompressOutcome::Unsupported => break,
+        }
+    }
+    let mem = t.vt.memory_usage();
+    if mem.compression_supported {
+        assert!(
+            mem.primary_compressed_pages > 0,
+            "expected at least one compressed page after 10k lines"
+        );
+    }
+    assert_eq!(t.compression_activity(), activity_before);
+    let after_capture = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert_eq!(after_capture, before_capture);
+
+    assert!(t.search(Some("scrollback-line-00042"), SearchDirection::Backward));
+    t.scroll(ScrollCmd::PageUp);
+    let mut view = ClientView::new();
+    let f = t.snapshot(1, &mut view).unwrap().frame;
+    assert!(f.display_offset > 0);
+}
+
+#[test]
+fn key_state_bits_caches_modify_other_keys_2_and_skips_probe_on_plain_output() {
+    use crate::keys::key_mode as km;
+
+    let mut t = term(80, 24);
+    assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+    assert_eq!(t.modify_other_keys_probes, 0);
+
+    // Ordinary non-ESC output chunks must not invoke `probe_modify_other_keys_2`.
+    for _ in 0..50 {
+        t.advance(b"plain output line without escapes\r\n");
+        assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+    }
+    assert_eq!(t.modify_other_keys_probes, 0);
+
+    // Enabling modifyOtherKeys=2 via CSI > 4 ; 2 m sets the cached bit on one probe.
+    t.advance(b"\x1b[>4;2m");
+    assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+    assert_eq!(t.modify_other_keys_probes, 1);
+
+    // Subsequent non-ESC chunks preserve the cached bit with zero additional probes.
+    for _ in 0..50 {
+        t.advance(b"more output without escapes\r\n");
+        assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+    }
+    assert_eq!(t.modify_other_keys_probes, 1);
+
+    // Disabling modifyOtherKeys via CSI > 4 ; 0 m clears the bit on one probe.
+    t.advance(b"\x1b[>4;0m");
+    assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+    assert_eq!(t.modify_other_keys_probes, 2);
+
+    // Split CSI across byte-by-byte chunks (even with intermediate `key_state_bits` calls)
+    // must still detect the completion of `CSI > 4 ; 2 m`.
+    for &b in b"\x1b[>4;2m" {
+        t.advance(&[b]);
+        let _ = t.key_state_bits();
+    }
+    assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+
+    // Resetting the terminal invalidates the cache and clears the bit.
+    let probes_before_reset = t.modify_other_keys_probes;
+    t.reset();
+    assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+    assert_eq!(t.modify_other_keys_probes, probes_before_reset + 1);
+}

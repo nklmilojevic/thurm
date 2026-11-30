@@ -258,7 +258,6 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn stdin_device() {
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::os::unix::fs::MetadataExt;
         let device = |stdin: std::process::Stdio| {
             let mut child = crate::pty::spawn_locked(
@@ -273,25 +272,8 @@ mod tests {
         let null = std::fs::metadata("/dev/null").unwrap().rdev();
         assert_eq!(device(std::process::Stdio::null()), Some(null));
         // A terminal's, as its own `stat` gives it.
-        let (mut master, mut slave) = (0, 0);
-        let (master, slave) = {
-            let _spawning = crate::pty::SPAWN_LOCK.lock();
-            let opened = unsafe {
-                libc::openpty(
-                    &mut master,
-                    &mut slave,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            };
-            assert_eq!(opened, 0);
-            let master = unsafe { OwnedFd::from_raw_fd(master) };
-            let slave = unsafe { std::fs::File::from_raw_fd(slave) };
-            crate::pty::set_cloexec(master.as_raw_fd(), true).unwrap();
-            crate::pty::set_cloexec(slave.as_raw_fd(), true).unwrap();
-            (master, slave)
-        };
+        let (master, slave) = crate::pty::open_pty_pair(None).unwrap();
+        let slave = std::fs::File::from(slave);
         let terminal = slave.metadata().unwrap().rdev();
         assert_eq!(device(slave.into()), Some(terminal));
         drop(master);

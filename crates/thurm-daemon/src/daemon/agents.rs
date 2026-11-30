@@ -194,6 +194,7 @@ impl Daemon {
     ) {
         let Some(p) = self.pane(pane) else { return };
         let mut st = p.state.lock();
+        self.flush_pending_meta(&p, &mut st);
         let events = f(&mut st);
         if let Some(new) = st.agent.refresh() {
             st.info.agent = new;

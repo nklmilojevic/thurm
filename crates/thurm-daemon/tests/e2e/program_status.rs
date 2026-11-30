@@ -223,12 +223,14 @@ fn a_quick_job_reports_and_exits_leaves_no_status() {
     let _d = env.start();
     let (c, rx) = env.connect();
     let pane = create(&c, &env.dir);
-    run(
-        &c,
-        pane,
-        r#"sh -c "printf '\\033]7501;state=working:app=x\\033\\\\'""#,
+    let release = env.dir.join("release");
+    let cmd = format!(
+        r#"sh -c "printf '\\033]7501;state=working:app=x\\033\\\\'; while [ ! -f '{}' ]; do sleep 0.02; done""#,
+        release.display()
     );
-    // The report was parsed: an empty pane at the start proves nothing.
+    run(&c, pane, &cmd);
+    // Wait until the job's report has been parsed while the child still owns the terminal,
+    // then release it so it exits normally and the shell reclaims the terminal.
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -238,6 +240,7 @@ fn a_quick_job_reports_and_exits_leaves_no_status() {
             Err(e) => panic!("the quick job's report was not seen: {e}"),
         }
     }
+    std::fs::write(&release, b"").unwrap();
     wait_info(&c, pane, "the quick job's status ended", |i| {
         i.programs.is_empty() && i.agent.is_none()
     });

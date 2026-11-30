@@ -152,10 +152,14 @@ fn filled_pane(env: &Env) -> (Arc<Client>, PaneId) {
     wait_match(&c, pane, r"\$");
     c.request(Request::Input {
         pane,
-        data: b"yes 'line of terminal output' | head -c 8192; echo marker-$((40+2))\n".to_vec(),
+        // Disable job control (`set +m`) so macOS `/bin/sh` (bash 3.2) does not race
+        // `setpgid` on `seq` and print `sh: child setpgid: Operation not permitted` into
+        // the PTY stream under parallel load, and wait for the prompt to settle before flooding.
+        data: b"set +m; yes 'line of terminal output' | head -c 8192; echo marker-$((40+2))\n"
+            .to_vec(),
     })
     .unwrap();
-    wait_match(&c, pane, "marker-42");
+    wait_match(&c, pane, r"(?m)marker-42\n\$$");
     (c, pane)
 }
 
