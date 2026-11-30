@@ -9,6 +9,105 @@ use thurm_proto::{Key, KeyAction, KeyEvent, MouseButton, MouseEvent, MouseKind, 
 
 use crate::vt::Vt;
 
+/// Atomic bitfield encoding all terminal state needed for zero-lock keystroke encoding and
+/// fast-path checks in `thurm_key`.
+pub mod key_mode {
+    pub const KITTY_FLAGS_MASK: u32 = 0x1F;
+    pub const APP_CURSOR: u32 = 1 << 5;
+    pub const APP_KEYPAD: u32 = 1 << 6;
+    pub const IGNORE_KEYPAD_WITH_NUMLOCK: u32 = 1 << 7;
+    pub const ALT_ESC_PREFIX: u32 = 1 << 8;
+    pub const MODIFY_OTHER_KEYS_2: u32 = 1 << 9;
+    pub const BACKARROW_KEY_MODE: u32 = 1 << 10;
+    pub const LINE_FEED_NEW_LINE: u32 = 1 << 11;
+    pub const HAS_SELECTION: u32 = 1 << 12;
+    pub const SCROLLED_BACK: u32 = 1 << 13;
+
+    #[inline]
+    pub const fn kitty_report_event_types(bits: u32) -> bool {
+        (bits & 0x2) != 0
+    }
+}
+
+/// Standalone key encoder configured purely from a `key_mode` bitmask, decoupling keystroke
+/// encoding from `Vt` / `Terminal` locks.
+pub struct StandaloneKeyEncoder {
+    key: ffi::KeyEncoder,
+    key_event: ffi::KeyEvent,
+}
+
+unsafe impl Send for StandaloneKeyEncoder {}
+
+impl Default for StandaloneKeyEncoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for StandaloneKeyEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::ghostty_key_event_free(self.key_event);
+            ffi::ghostty_key_encoder_free(self.key);
+        }
+    }
+}
+
+impl StandaloneKeyEncoder {
+    pub fn new() -> Self {
+        let mut e = Self {
+            key: ptr::null_mut(),
+            key_event: ptr::null_mut(),
+        };
+        unsafe {
+            ffi::ghostty_key_encoder_new(ptr::null(), &mut e.key);
+            ffi::ghostty_key_event_new(ptr::null(), &mut e.key_event);
+        }
+        e
+    }
+
+    pub fn encode(&mut self, mode_bits: u32, ev: &KeyEvent) -> Vec<u8> {
+        let flags = (mode_bits & key_mode::KITTY_FLAGS_MASK) as u8;
+        let lnm = (mode_bits & key_mode::LINE_FEED_NEW_LINE) != 0;
+        encode_with_key_encoder(self.key, self.key_event, ev, flags, lnm, |encoder| unsafe {
+            use ffi::KeyEncoderOption as O;
+            let set_bool = |opt: O::Type, val: bool| {
+                ffi::ghostty_key_encoder_set(encoder, opt, (&val as *const bool).cast());
+            };
+            set_bool(
+                O::CURSOR_KEY_APPLICATION,
+                (mode_bits & key_mode::APP_CURSOR) != 0,
+            );
+            set_bool(
+                O::KEYPAD_KEY_APPLICATION,
+                (mode_bits & key_mode::APP_KEYPAD) != 0,
+            );
+            set_bool(
+                O::IGNORE_KEYPAD_WITH_NUMLOCK,
+                (mode_bits & key_mode::IGNORE_KEYPAD_WITH_NUMLOCK) != 0,
+            );
+            set_bool(
+                O::ALT_ESC_PREFIX,
+                (mode_bits & key_mode::ALT_ESC_PREFIX) != 0,
+            );
+            set_bool(
+                O::MODIFY_OTHER_KEYS_STATE_2,
+                (mode_bits & key_mode::MODIFY_OTHER_KEYS_2) != 0,
+            );
+            set_bool(
+                O::BACKARROW_KEY_MODE,
+                (mode_bits & key_mode::BACKARROW_KEY_MODE) != 0,
+            );
+            let kitty_flags: ffi::KittyKeyFlags = flags as ffi::KittyKeyFlags;
+            ffi::ghostty_key_encoder_set(
+                encoder,
+                O::KITTY_FLAGS,
+                (&kitty_flags as *const ffi::KittyKeyFlags).cast(),
+            );
+        })
+    }
+}
+
 /// libghostty-vt's key and mouse encoders, with an event of each kind to fill.
 pub struct Encoders {
     key: ffi::KeyEncoder,
@@ -67,99 +166,52 @@ impl Encoders {
     /// keyboard protocol is enabled in the config (off: keys stay legacy whatever the program
     /// pushed).
     pub fn key(&mut self, vt: &Vt, ev: &KeyEvent, kitty: bool) -> Vec<u8> {
-        // libghostty-vt's keys stop at F25; the kitty protocol numbers F26-F35 on.
-        if let Key::Named(NamedKey::F(n @ 26..=35)) = ev.key {
-            return kitty_function_key(n, ev, if kitty { vt.kitty_flags() } else { 0 });
-        }
-        let (key, unshifted) = match ev.key {
-            Key::Char(c) => (physical_key(ev.base_layout.unwrap_or(c)), c as u32),
-            Key::Named(k) => (named_key(k), 0),
-        };
-        let m = ghostty_mods(ev.mods);
-        let had_text = !ev.text.is_empty() && !ev.text.chars().all(char::is_control);
-        // The key's text as the encoder wants it: use `ev.text` when printable, else `ev.shifted`
-        // when Shift (without Ctrl) is held and the caller omitted `text`, else the key itself
-        // (Ctrl combinations). Keypad keys that make no text (Enter's "\r", the navigation
-        // keys) are reported as keypad keys under the kitty protocol, which the encoder only
-        // does without text; keypad keys that make text ("5" with NumLock on) send it, until
-        // "report all keys as escape codes", where every key is an escape code already and the
-        // text goes along as associated text.
         let flags = if kitty { vt.kitty_flags() } else { 0 };
-        let kitty_active = flags != 0 && flags & KITTY_REPORT_ALL == 0;
-        let text = match ev.key {
-            Key::Char(c) if !had_text => {
-                if ev.mods & mods::SHIFT != 0 && ev.mods & mods::CTRL == 0 {
-                    ev.shifted.unwrap_or(c).to_string()
-                } else {
-                    c.to_string()
-                }
-            }
-            Key::Named(k) if kitty_active && !had_text && is_keypad(k) => String::new(),
-            _ => ev.text.clone(),
-        };
-        // Shift is used up producing a shifted character ("A", "!"); the encoder reports it
-        // only where the protocol wants it. Platforms like iOS also pass an already-shifted
-        // character as `code` alongside `SHIFT` (e.g. `code = '!'`, `mods = SHIFT`, `text = "!"`),
-        // or pass `shifted = Some('!')` with `code = '1'`: treat Shift as consumed there too
-        // (except Space, where Shift+Space is a distinct key, and Ctrl combinations).
-        let consumed = match ev.key {
-            Key::Char(c) if ev.mods & mods::SHIFT != 0 && ev.mods & mods::CTRL == 0 => {
-                let shifted_diff = text != c.to_string() && (had_text || ev.shifted.is_some());
-                let already_shifted = c != ' '
-                    && (ev.shifted == Some(c)
-                        || (had_text
-                            && (c.is_uppercase()
-                                || (!c.is_alphanumeric() && !c.is_whitespace()))));
-                if shifted_diff || already_shifted {
-                    ffi::MODS_SHIFT
-                } else {
-                    0
-                }
-            }
-            _ => 0,
-        };
-        let action = match ev.action {
-            KeyAction::Press => ffi::KeyAction::PRESS,
-            KeyAction::Repeat => ffi::KeyAction::REPEAT,
-            KeyAction::Release => ffi::KeyAction::RELEASE,
-        };
-        let mut out = unsafe {
-            ffi::ghostty_key_encoder_set_from_terminal(self.key, vt.raw());
+        let lnm = vt.mode(crate::vt::mode(20, true));
+        encode_with_key_encoder(self.key, self.key_event, ev, flags, lnm, |encoder| unsafe {
+            ffi::ghostty_key_encoder_set_from_terminal(encoder, vt.raw());
             if !kitty {
                 let none: ffi::KittyKeyFlags = 0;
                 ffi::ghostty_key_encoder_set(
-                    self.key,
+                    encoder,
                     ffi::KeyEncoderOption::KITTY_FLAGS,
                     (&none as *const ffi::KittyKeyFlags).cast(),
                 );
             }
-            // Option-as-Alt is decided by the app: ALT only arrives when it applies.
+        })
+    }
+
+    pub fn probe_modify_other_keys_2(&mut self, vt: &Vt) -> bool {
+        let ev = self.key_event;
+        let out = unsafe {
+            ffi::ghostty_key_encoder_set_from_terminal(self.key, vt.raw());
+            let none: ffi::KittyKeyFlags = 0;
+            ffi::ghostty_key_encoder_set(
+                self.key,
+                ffi::KeyEncoderOption::KITTY_FLAGS,
+                (&none as *const ffi::KittyKeyFlags).cast(),
+            );
             let alt = ffi::OptionAsAlt::TRUE;
             ffi::ghostty_key_encoder_set(
                 self.key,
                 ffi::KeyEncoderOption::MACOS_OPTION_AS_ALT,
                 (&alt as *const ffi::OptionAsAlt::Type).cast(),
             );
-            let ev_ = self.key_event;
-            ffi::ghostty_key_event_set_action(ev_, action);
-            ffi::ghostty_key_event_set_key(ev_, key);
-            ffi::ghostty_key_event_set_mods(ev_, m);
-            ffi::ghostty_key_event_set_consumed_mods(ev_, consumed);
-            ffi::ghostty_key_event_set_unshifted_codepoint(ev_, unshifted);
+            ffi::ghostty_key_event_set_action(ev, ffi::KeyAction::PRESS);
+            ffi::ghostty_key_event_set_key(ev, ffi::Key::A);
+            ffi::ghostty_key_event_set_mods(ev, ffi::MODS_ALT);
+            ffi::ghostty_key_event_set_consumed_mods(ev, 0);
+            ffi::ghostty_key_event_set_unshifted_codepoint(ev, 'a' as u32);
             ffi::ghostty_key_event_set_utf8(
-                ev_,
+                ev,
                 ffi::String {
-                    ptr: text.as_ptr(),
-                    len: text.len(),
+                    ptr: b"a".as_ptr(),
+                    len: 1,
                 },
             );
-            encode(|buf, len, out| ffi::ghostty_key_encoder_encode(self.key, ev_, buf, len, out))
+            encode(|buf, len, out| ffi::ghostty_key_encoder_encode(self.key, ev, buf, len, out))
         };
-        // Line feed/new line mode (LNM): Return sends CR LF.
-        if out == b"\r" && vt.mode(crate::vt::mode(20, true)) {
-            out.push(b'\n');
-        }
-        out
+        out == b"\x1b[27;3;97~"
     }
 
     /// Mouse press/release/motion for an application that grabbed the mouse, if its mode
@@ -311,6 +363,87 @@ impl Encoders {
         };
         (!out.is_empty()).then_some(out)
     }
+}
+
+fn encode_with_key_encoder(
+    encoder: ffi::KeyEncoder,
+    ev_: ffi::KeyEvent,
+    ev: &KeyEvent,
+    flags: u8,
+    lnm: bool,
+    configure: impl FnOnce(ffi::KeyEncoder),
+) -> Vec<u8> {
+    // libghostty-vt's keys stop at F25; the kitty protocol numbers F26-F35 on.
+    if let Key::Named(NamedKey::F(n @ 26..=35)) = ev.key {
+        return kitty_function_key(n, ev, flags);
+    }
+    let (key, unshifted) = match ev.key {
+        Key::Char(c) => (physical_key(ev.base_layout.unwrap_or(c)), c as u32),
+        Key::Named(k) => (named_key(k), 0),
+    };
+    let m = ghostty_mods(ev.mods);
+    let had_text = !ev.text.is_empty() && !ev.text.chars().all(char::is_control);
+    let kitty_active = flags != 0 && flags & KITTY_REPORT_ALL == 0;
+    let text = match ev.key {
+        Key::Char(c) if !had_text => {
+            if ev.mods & mods::SHIFT != 0 && ev.mods & mods::CTRL == 0 {
+                ev.shifted.unwrap_or(c).to_string()
+            } else {
+                c.to_string()
+            }
+        }
+        Key::Named(k) if kitty_active && !had_text && is_keypad(k) => String::new(),
+        _ => ev.text.clone(),
+    };
+    let consumed = match ev.key {
+        Key::Char(c) if ev.mods & mods::SHIFT != 0 && ev.mods & mods::CTRL == 0 => {
+            let shifted_diff = text != c.to_string() && (had_text || ev.shifted.is_some());
+            let already_shifted = c != ' '
+                && (ev.shifted == Some(c)
+                    || (had_text
+                        && (c.is_uppercase()
+                            || (!c.is_alphanumeric() && !c.is_whitespace()))));
+            if shifted_diff || already_shifted {
+                ffi::MODS_SHIFT
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    };
+    let action = match ev.action {
+        KeyAction::Press => ffi::KeyAction::PRESS,
+        KeyAction::Repeat => ffi::KeyAction::REPEAT,
+        KeyAction::Release => ffi::KeyAction::RELEASE,
+    };
+    let mut out = unsafe {
+        configure(encoder);
+        // Option-as-Alt is decided by the app: ALT only arrives when it applies.
+        let alt = ffi::OptionAsAlt::TRUE;
+        ffi::ghostty_key_encoder_set(
+            encoder,
+            ffi::KeyEncoderOption::MACOS_OPTION_AS_ALT,
+            (&alt as *const ffi::OptionAsAlt::Type).cast(),
+        );
+        ffi::ghostty_key_event_set_action(ev_, action);
+        ffi::ghostty_key_event_set_key(ev_, key);
+        ffi::ghostty_key_event_set_mods(ev_, m);
+        ffi::ghostty_key_event_set_consumed_mods(ev_, consumed);
+        ffi::ghostty_key_event_set_unshifted_codepoint(ev_, unshifted);
+        ffi::ghostty_key_event_set_utf8(
+            ev_,
+            ffi::String {
+                ptr: text.as_ptr(),
+                len: text.len(),
+            },
+        );
+        encode(|buf, len, out| ffi::ghostty_key_encoder_encode(encoder, ev_, buf, len, out))
+    };
+    // Line feed/new line mode (LNM): Return sends CR LF.
+    if out == b"\r" && lnm {
+        out.push(b'\n');
+    }
+    out
 }
 
 pub fn types_input(ev: &KeyEvent) -> bool {

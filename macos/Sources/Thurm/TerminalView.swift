@@ -139,6 +139,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var completionRefresh: DispatchWorkItem?
     /// Numbers completion refreshes, so only the answer to the latest one is shown.
     var completionQuery = 0
+    /// Test hooks for exercising async tab completion without a live daemon or key window.
+    var completionRequester: ((PaneKey, @escaping @MainActor @Sendable (Any?) -> Void) -> Void)?
+    var fallbackTabSender: ((PaneKey, UInt8) -> Void)?
+    var completionFocusOverrideForTesting: Bool?
 
     // Mouse / scroll state.
     var wheelState = TerminalWheelState()
@@ -487,6 +491,11 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
 
     /// Stops rendering and unsubscribes (pane closed or tab closing).
     func detach() {
+        closeCompletion()
+        if smoothScroll.active {
+            smoothScroll.reset()
+            Core.shared.setSmoothScroll(pane, active: false)
+        }
         if subscribed {
             subscribed = false
             Core.shared.unsubscribe(pane)
@@ -837,6 +846,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             let info = renderer.snapshot.info
             if let want = smoothScroll.step(now: CACurrentMediaTime(), displayOffset: Int(info.display_offset)) {
                 Core.shared.send(object: ["Scroll": ["pane": pane.number, "scroll": ["Offset": want]]], host: pane.host)
+            }
+            if !smoothScroll.active {
+                Core.shared.setSmoothScroll(pane, active: false)
             }
             render = true
         }

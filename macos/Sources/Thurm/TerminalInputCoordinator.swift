@@ -2,6 +2,20 @@ import AppKit
 import QuartzCore
 
 extension TerminalView {
+    /// Matches `TermMode::REPORT_EVENT_TYPES` (`1 << 19`) in `thurm-term`.
+    private static let kittyReportEventTypesMode: UInt32 = 1 << 19
+
+    static func shouldForwardKeyRelease(modes: UInt32, hasCommand: Bool, hasMarkedText: Bool) -> Bool {
+        !hasCommand && !hasMarkedText && (modes & kittyReportEventTypesMode) != 0
+    }
+
+    func closeCompletion() {
+        completionRefresh?.cancel()
+        completionRefresh = nil
+        completionQuery &+= 1
+        completion.close()
+    }
+
     // MARK: Tab completion
 
     /// Tab and the menu's navigation keys. Returns true when the key was consumed.
@@ -21,7 +35,7 @@ extension TerminalView {
                 if let item = completion.selected { acceptCompletion(item) }
                 return true
             case 53: // escape
-                completion.close()
+                closeCompletion()
                 return true
             default:
                 // Typing goes to the shell; the menu follows what is typed.
@@ -30,39 +44,66 @@ extension TerminalView {
             }
         }
         guard event.keyCode == 48, mods.isEmpty, !hasMarkedText() else { return false }
-        return startCompletion()
+        let action: UInt8 = event.isARepeat ? KeyActionCode.repeating : KeyActionCode.press
+        return startCompletion(action: action)
     }
 
-    /// Asks the daemon for candidates. False (Tab goes to the shell) when there are none, when
-    /// not at a prompt, or in full-screen apps.
-    func startCompletion() -> Bool {
-        guard config.tabCompletion, (snapshotModes & TermMode.altScreen) == 0,
-              SessionManager.shared.panes[pane]?.atPrompt == true,
-              let (word, items) = fetchCompletions(), !items.isEmpty
+    /// Asks the daemon for candidates asynchronously without blocking the main thread. Returns
+    /// `false` synchronously when completion is disabled or ineligible so Tab goes straight to
+    /// the shell; otherwise forwards literal Tab if the reply is empty and no newer input
+    /// superseded this query.
+    func startCompletion(action: UInt8 = KeyActionCode.press) -> Bool {
+        guard !isOffline, config.tabCompletion, (snapshotModes & TermMode.altScreen) == 0,
+              SessionManager.shared.panes[pane]?.atPrompt == true
         else { return false }
-        if items.count == 1 {
-            insertCompletion(items[0].text, replacing: word, final: !items[0].isDirectory)
-            return true
+        completionRefresh?.cancel()
+        completionRefresh = nil
+        completionQuery &+= 1
+        let query = completionQuery
+        let expectedPane = pane
+        let request: (PaneKey, @escaping @MainActor @Sendable (Any?) -> Void) -> Void = completionRequester ?? { pane, cb in
+            Core.shared.requestAsync(object: ["Complete": ["pane": pane.number]], host: pane.host,
+                                     timeout: 1, completion: cb)
         }
-        // Complete the common prefix, then offer the rest.
-        let common = TerminalTextInputLogic.commonCompletionPrefix(items.map(\.text))
-        var typed = word
-        if common.count > word.count {
-            insertCompletion(common, replacing: word, final: false)
-            typed = common
+        request(expectedPane) { [weak self] resp in
+            guard let self,
+                  !self.isOffline,
+                  self.window != nil,
+                  self.pane == expectedPane,
+                  query == self.completionQuery,
+                  self.completionFocusOverrideForTesting ?? self.isKeyFocused,
+                  !self.hasMarkedText()
+            else { return }
+            guard (self.snapshotModes & TermMode.altScreen) == 0,
+                  SessionManager.shared.panes[expectedPane]?.atPrompt == true,
+                  let (word, items) = self.parseCompletions(resp), !items.isEmpty
+            else {
+                self.sendFallbackTab(pane: expectedPane, action: action)
+                return
+            }
+            if items.count == 1 {
+                self.insertCompletion(items[0].text, replacing: word, final: !items[0].isDirectory)
+                return
+            }
+            // Complete the common prefix, then offer the rest.
+            let common = TerminalTextInputLogic.commonCompletionPrefix(items.map(\.text))
+            var typed = word
+            if common.count > word.count {
+                self.insertCompletion(common, replacing: word, final: false)
+                typed = common
+            }
+            self.showCompletions(items, word: typed)
         }
-        showCompletions(items, word: typed)
         return true
     }
 
-    /// Tab has to know right away whether it completes or goes to the shell: a short timeout,
-    /// and nothing while the host is offline.
-    func fetchCompletions() -> (String, [CompletionCandidate])? {
-        guard !isOffline,
-              let resp = Core.shared.request(object: ["Complete": ["pane": pane.number]], host: pane.host,
-                                             timeout: 1)
-        else { return nil }
-        return parseCompletions(resp)
+    private func sendFallbackTab(pane: PaneKey, action: UInt8) {
+        if let sender = fallbackTabSender {
+            sender(pane, action)
+            return
+        }
+        Core.shared.key(pane, kind: KeyKind.named, code: KeyMapping.tab, mods: 0,
+                        action: action, text: nil, shifted: 0, baseLayout: 0)
     }
 
     func parseCompletions(_ resp: Any?) -> (String, [CompletionCandidate])? {
@@ -87,7 +128,7 @@ extension TerminalView {
     func scheduleCompletionRefresh() {
         completionRefresh?.cancel()
         // Every key makes answers to earlier queries stale, also the one still on its way.
-        completionQuery += 1
+        completionQuery &+= 1
         let query = completionQuery
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.completion.isVisible, !self.isOffline else { return }
@@ -109,7 +150,7 @@ extension TerminalView {
 
     func acceptCompletion(_ item: CompletionCandidate) {
         let word = completion.word
-        completion.close()
+        closeCompletion()
         insertCompletion(item.text, replacing: word, final: !item.continuesWord)
     }
 
@@ -184,8 +225,12 @@ extension TerminalView {
         if Perf.enabled { Perf.shared.key(pane: pane) }
         accessibilityModel.lastKey = CACurrentMediaTime()
         NSCursor.setHiddenUntilMouseMoves(true)
-        smoothScroll.reset()
+        if smoothScroll.active {
+            smoothScroll.reset()
+            Core.shared.setSmoothScroll(pane, active: false)
+        }
         resetBlink()
+        completionQuery &+= 1
         let flags = event.modifierFlags
         if handleCompletionKey(event) { return }
         let action = event.isARepeat ? KeyActionCode.repeating : KeyActionCode.press
@@ -247,7 +292,11 @@ extension TerminalView {
 
     override func keyUp(with event: NSEvent) {
         if isOffline { return }
-        if event.modifierFlags.contains(.command) || hasMarkedText() { return }
+        guard Self.shouldForwardKeyRelease(
+            modes: snapshotModes,
+            hasCommand: event.modifierFlags.contains(.command),
+            hasMarkedText: hasMarkedText()
+        ) else { return }
         let optionIsAlt = KeyMapping.optionActsAsAlt(event, setting: config.optionAsAlt)
         sendKey(event, action: KeyActionCode.release, text: nil, optionIsAlt: optionIsAlt)
     }
@@ -343,8 +392,10 @@ extension TerminalView {
         } else {
             return
         }
-        markedText = NSMutableAttributedString()
-        updateMarkedTextOverlay()
+        if markedText.length > 0 {
+            markedText.mutableString.setString("")
+            updateMarkedTextOverlay()
+        }
         if keyTextAccumulator != nil {
             keyTextAccumulator?.append(text)
             return
@@ -370,8 +421,10 @@ extension TerminalView {
     }
 
     func unmarkText() {
-        markedText = NSMutableAttributedString()
-        updateMarkedTextOverlay()
+        if markedText.length > 0 {
+            markedText.mutableString.setString("")
+            updateMarkedTextOverlay()
+        }
     }
 
     func selectedRange() -> NSRange {
@@ -461,7 +514,7 @@ extension TerminalView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        completion.close()
+        closeCompletion()
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
@@ -505,7 +558,7 @@ extension TerminalView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        completion.close()
+        closeCompletion()
         let reporting = (snapshotModes & TermMode.mouseAny) != 0
         if reporting && !event.modifierFlags.contains(.shift) {
             rightPressReported = true
@@ -597,6 +650,7 @@ extension TerminalView {
         let altScreen = (snapshotModes & TermMode.altScreen) != 0
         if !raw && !altScreen && config.smoothScroll && event.hasPreciseScrollingDeltas && renderer.snapshot.valid {
             let info = renderer.snapshot.info
+            let wasActive = smoothScroll.active
             smoothScroll.applyTrackpadDelta(
                 delta,
                 multiplier: config.scrollMultiplier,
@@ -604,6 +658,9 @@ extension TerminalView {
                 historySize: Int(info.history_size),
                 now: CACurrentMediaTime()
             )
+            if smoothScroll.active != wasActive {
+                Core.shared.setSmoothScroll(pane, active: smoothScroll.active)
+            }
             needsRender = true
             return
         }

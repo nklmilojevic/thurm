@@ -43,6 +43,7 @@ impl Daemon {
                 .map_err(|e| format!("cannot resize pane: {e}"))?;
             st.agent.prompt.interrupted();
             st.terminal_attachment = Some((client.id, original));
+            st.attachment_owner_atomic.store(client.id, Ordering::Release);
             st.term.resize(size);
             st.info.size = size;
             self.send_subscribers(st, Event::Resized { pane, size });
@@ -59,6 +60,7 @@ impl Daemon {
             && owner == client
         {
             st.terminal_attachment = None;
+            st.attachment_owner_atomic.store(0, Ordering::Release);
             if let Err(e) = st.pty.resize(size) {
                 log::warn!("restore pane size after detach: {e}");
             }

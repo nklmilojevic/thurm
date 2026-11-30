@@ -178,16 +178,20 @@ impl AgentTracker {
     /// Input that answers a request: Enter, a digit or y/n (a menu choice), Esc (declining).
     /// Moving through a menu with the arrow keys doesn't.
     pub fn user_answer(&mut self, bytes: &[u8]) {
-        self.user_input();
         let submits = bytes.iter().any(|b| matches!(b, b'\r' | b'\n'));
+        let answers = submits || matches!(bytes, [b'0'..=b'9' | b'y' | b'Y' | b'n' | b'N' | 0x1b]);
+        self.apply_input_meta(submits, answers);
+    }
+
+    pub fn apply_input_meta(&mut self, submits: bool, answers: bool) {
+        self.user_input();
         if submits {
             // A prompt sent: a new turn, the screen speaks for it again.
             self.stop_signal = None;
         }
-        let answers = submits || matches!(bytes, [b'0'..=b'9' | b'y' | b'Y' | b'n' | b'N' | 0x1b]);
         if let Some(h) = &mut self.hook
             && h.status == AgentStatus::NeedsInput
-            && answers
+            && (submits || answers)
         {
             // Claude Code's next hook (PostToolUse) only comes once the approved tool finished.
             h.status = AgentStatus::Working;

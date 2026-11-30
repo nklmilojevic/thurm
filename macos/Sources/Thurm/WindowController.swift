@@ -65,7 +65,13 @@ final class TabItem {
     /// The window currently hosting this tab (nil while parked in a background workspace or closed).
     weak var windowController: TerminalWindowController?
     /// Set once this tab has closed and its views have been detached.
-    var isClosed = false
+    var isClosed = false {
+        didSet {
+            if isClosed != oldValue {
+                SessionManager.shared.invalidateLiveTabIndex()
+            }
+        }
+    }
     /// `SessionManager.configGeneration` last applied to `content`.
     var appliedConfigGeneration: UInt64
 
@@ -166,7 +172,9 @@ final class TabItem {
 @MainActor
 final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// The tabs hosted by this window, in tab order. Never empty while the window is alive.
-    private(set) var tabs: [TabItem]
+    private(set) var tabs: [TabItem] {
+        didSet { SessionManager.shared.invalidateLiveTabIndex() }
+    }
     private(set) var selectedTabIndex: Int = 0
 
     var selectedTab: TabItem { tabs[selectedTabIndex] }
@@ -224,7 +232,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// The daemon of the selected tab's panes.
     var host: HostId { selectedTab.host }
     /// Set once the window closed; the controller is about to be released.
-    var isClosed = false
+    var isClosed = false {
+        didSet {
+            if isClosed != oldValue {
+                SessionManager.shared.invalidateLiveTabIndex()
+            }
+        }
+    }
     /// The quick terminal (see QuickTerminal.swift): one tab in a borderless panel, outside
     /// the tab groups, workspaces and saved windows.
     let isQuick: Bool

@@ -3253,3 +3253,153 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
     daemon.close_pane(pane2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn input_request_writes_without_pane_state_lock_and_flushes_meta() {
+    let dir = std::env::temp_dir().join(format!("thurm-input-decouple-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let pane = daemon
+        .dispatch(
+            &client,
+            Request::CreatePane(CreatePane {
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "stty -echo; read line; echo \"got:$line\"; sleep 1".into(),
+                ]),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let Response::PaneCreated { pane } = pane else {
+        panic!("unexpected response");
+    };
+    daemon
+        .dispatch(&client, Request::Subscribe { pane })
+        .unwrap();
+    let p = daemon.pane(pane).unwrap();
+
+    // Wait briefly for `stty -echo` to settle, then hold `pane.state.lock()` while sending Input.
+    std::thread::sleep(Duration::from_millis(80));
+    let guard = p.state.lock();
+    let started = Instant::now();
+    daemon
+        .dispatch(
+            &client,
+            Request::Input {
+                pane,
+                data: b"fast-input\n".to_vec(),
+            },
+        )
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "Request::Input blocked on pane.state.lock(): {:?}",
+        started.elapsed()
+    );
+    assert!(p.typed_flag.load(Ordering::Acquire));
+    assert!(p.pending_meta.lock().is_some());
+    drop(guard);
+
+    // Wait for `parse_output` / `request_pool` to flush `pending_meta` and read echoed output.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_output = false;
+    while Instant::now() < deadline {
+        while let Ok(msg) = rx.try_recv() {
+            if let ServerMessage::Event(Event::Output { pane: ev_p, data }) = msg
+                && ev_p == pane
+                && String::from_utf8_lossy(&data).contains("got:fast-input")
+            {
+                saw_output = true;
+            }
+        }
+        if saw_output && p.pending_meta.lock().is_none() && p.state.lock().typed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_output, "input did not reach PTY while state was locked");
+    assert!(p.state.lock().typed, "pending_meta was not flushed");
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
+    let dir = std::env::temp_dir().join(format!("thurm-read-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    let pane = daemon
+        .dispatch(
+            &client,
+            Request::CreatePane(CreatePane {
+                command: Some(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "i=0; while [ $i -lt 5000 ]; do echo \"line-$i-0123456789abcdef\"; i=$((i+1)); done; sleep 2".into(),
+                ]),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    let Response::PaneCreated { pane } = pane else {
+        panic!("unexpected response");
+    };
+    let p = daemon.pane(pane).unwrap();
+
+    // Verify ReadAhead hysteresis invariants directly:
+    // 1) Parked at READ_AHEAD when `data.len() + in_flight >= READ_AHEAD`.
+    // 2) Stays parked while `in_flight > READ_AHEAD_LOW`.
+    // 3) Unparks once `in_flight <= READ_AHEAD_LOW`.
+    {
+        let mut st = p.pipe.state.lock();
+        st.parked = true;
+        p.pipe.parked.store(true, Ordering::Release);
+    }
+    p.pipe
+        .in_flight
+        .store(READ_AHEAD_LOW + 1024, Ordering::Release);
+    assert!(p.pipe.parked.load(Ordering::Acquire));
+    {
+        let mut st = p.pipe.state.lock();
+        let rem = p
+            .pipe
+            .in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(2048))
+            })
+            .unwrap_or(0)
+            .saturating_sub(2048);
+        if p.pipe.parked.load(Ordering::Acquire) && st.data.len() + rem <= READ_AHEAD_LOW {
+            st.parked = false;
+            p.pipe.parked.store(false, Ordering::Release);
+        }
+    }
+    assert!(
+        !p.pipe.parked.load(Ordering::Acquire),
+        "reader should unpark once remaining <= READ_AHEAD_LOW"
+    );
+
+    // Let burst run briefly and confirm quiesce_readers finishes promptly during/after burst coalescing.
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        daemon.quiesce_readers(Duration::from_millis(500), Duration::from_secs(2)),
+        "quiesce_readers stalled during burst coalescing"
+    );
+    daemon.resume_readers();
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}

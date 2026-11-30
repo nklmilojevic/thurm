@@ -4,16 +4,17 @@
 //! a callback). One writer thread drains outgoing frames in strict FIFO order so `send()` never
 //! blocks the caller on socket I/O.
 
-use std::collections::HashMap;
-use std::io::{BufReader, Write};
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{RecvTimeoutError, Sender, bounded, unbounded};
-use parking_lot::Mutex;
+use crossbeam_channel::{RecvTimeoutError, Sender, bounded};
+use parking_lot::{Condvar, Mutex};
 
 pub mod stream;
 
@@ -49,6 +50,8 @@ impl Drop for QueueGuard {
 
 struct WriteJob {
     buf: Vec<u8>,
+    offset: usize,
+    started: bool,
     deadline: Option<Instant>,
     /// Present for `request` / `request_timeout` so the caller gets the write result.
     /// `None` for fire-and-forget `send()`.
@@ -63,11 +66,48 @@ enum WriteCmd {
     Job(WriteJob),
     Flush(Sender<()>),
     FlushAndShutdown(Sender<()>),
-    Shutdown,
+}
+
+struct Outbox {
+    queue: VecDeque<WriteCmd>,
+    writer_busy: bool,
+    closed: bool,
+    shutdown_now: bool,
+}
+
+struct OutboxState {
+    mu: Mutex<Outbox>,
+    cv: Condvar,
+}
+
+impl OutboxState {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            mu: Mutex::new(Outbox {
+                queue: VecDeque::new(),
+                writer_busy: false,
+                closed: false,
+                shutdown_now: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn signal_shutdown(&self, immediate: bool) {
+        let mut ob = self.mu.lock();
+        ob.closed = true;
+        if immediate {
+            ob.shutdown_now = true;
+            ob.writer_busy = false;
+            ob.queue.clear();
+        }
+        self.cv.notify_all();
+    }
 }
 
 pub struct Client {
-    write_tx: Sender<WriteCmd>,
+    outbox: Arc<OutboxState>,
+    direct_stream: UnixStream,
     queued_bytes: Arc<AtomicUsize>,
     max_queued_bytes: AtomicUsize,
     closer: UnixStream,
@@ -76,6 +116,70 @@ pub struct Client {
     alive: Arc<AtomicBool>,
     forced_close: AtomicBool,
     pub hello: Mutex<Option<Response>>,
+}
+
+fn interactive_qos() {
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+fn poll_fd(fd: std::os::fd::RawFd, events: libc::c_short, timeout_ms: libc::c_int) -> std::io::Result<()> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    loop {
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc > 0 {
+            return Ok(());
+        }
+        if rc == 0 {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+struct PollReader(UnixStream);
+
+impl Read for PollReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            match self.0.read(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    poll_fd(self.0.as_raw_fd(), libc::POLLIN, -1)?;
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+struct PollWriter(UnixStream);
+
+impl Write for PollWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        loop {
+            match self.0.write(buf) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    poll_fd(self.0.as_raw_fd(), libc::POLLOUT, -1)?;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -767,82 +871,28 @@ impl Client {
         on_event: impl Fn(Event) + Send + 'static,
         on_disconnect: impl FnOnce() + Send + 'static,
     ) -> Result<Arc<Client>, ClientError> {
+        stream.set_nonblocking(true)?;
         let read_half = stream.try_clone()?;
         let closer = stream.try_clone()?;
         let client_closer = stream.try_clone()?;
+        let direct_stream = stream.try_clone()?;
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
-        let (write_tx, write_rx) = unbounded::<WriteCmd>();
+        let outbox = OutboxState::new();
 
         let writer_alive = alive.clone();
+        let writer_outbox = outbox.clone();
         std::thread::Builder::new()
             .name("thurm-client-writer".into())
             .spawn(move || {
-                let mut stream = stream;
-                while let Ok(cmd) = write_rx.recv() {
-                    match cmd {
-                        WriteCmd::Shutdown => break,
-                        WriteCmd::Flush(done) => {
-                            let _ = stream.flush();
-                            let _ = done.send(());
-                        }
-                        WriteCmd::FlushAndShutdown(done) => {
-                            let _ = stream.flush();
-                            let _ = done.send(());
-                            break;
-                        }
-                        WriteCmd::Job(job) => {
-                            if let Some(state) = &job.state {
-                                if job.deadline.is_some_and(|d| Instant::now() >= d) {
-                                    let _ = state.compare_exchange(
-                                        WRITE_QUEUED,
-                                        WRITE_CANCELLED,
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
-                                    );
-                                    if let Some(done) = job.done {
-                                        let _ = done.send(Err(ClientError::Timeout));
-                                    }
-                                    continue;
-                                }
-                                if state
-                                    .compare_exchange(
-                                        WRITE_QUEUED,
-                                        WRITE_STARTED,
-                                        Ordering::AcqRel,
-                                        Ordering::Acquire,
-                                    )
-                                    .is_err()
-                                {
-                                    // Cancelled by caller while waiting in the queue.
-                                    continue;
-                                }
-                            } else if job.deadline.is_some_and(|d| Instant::now() >= d) {
-                                if let Some(done) = job.done {
-                                    let _ = done.send(Err(ClientError::Timeout));
-                                }
-                                continue;
-                            }
-
-                            let (res, broken) = write_frame(&mut stream, &job.buf, job.deadline);
-                            if broken {
-                                writer_alive.store(false, Ordering::Relaxed);
-                                let _ = stream.shutdown(std::net::Shutdown::Both);
-                            }
-                            if let Some(done) = job.done {
-                                let _ = done.send(res);
-                            }
-                            if broken {
-                                break;
-                            }
-                        }
-                    }
-                }
+                interactive_qos();
+                run_writer(stream, writer_outbox, writer_alive);
             })?;
 
         let client = Arc::new(Client {
-            write_tx: write_tx.clone(),
+            outbox: outbox.clone(),
+            direct_stream,
             queued_bytes,
             max_queued_bytes: AtomicUsize::new(MAX_QUEUED_WRITE_BYTES),
             closer: client_closer,
@@ -856,20 +906,21 @@ impl Client {
         std::thread::Builder::new()
             .name("thurm-client-reader".into())
             .spawn(move || {
+                interactive_qos();
                 // However this thread ends (a panic in `on_event` too), requests still waiting
                 // get an error instead of waiting forever, and the writer thread exits too.
-                struct Finish(Arc<AtomicBool>, Pending, Sender<WriteCmd>);
+                struct Finish(Arc<AtomicBool>, Pending, Arc<OutboxState>);
                 impl Drop for Finish {
                     fn drop(&mut self) {
                         self.0.store(false, Ordering::Relaxed);
                         for (_, tx) in self.1.lock().drain() {
                             let _ = tx.send(Err("disconnected".into()));
                         }
-                        let _ = self.2.send(WriteCmd::Shutdown);
+                        self.2.signal_shutdown(true);
                     }
                 }
-                let finish = Finish(alive.clone(), pending.clone(), write_tx);
-                let mut reader = BufReader::with_capacity(256 * 1024, read_half);
+                let finish = Finish(alive.clone(), pending.clone(), outbox);
+                let mut reader = BufReader::with_capacity(256 * 1024, PollReader(read_half));
                 while let Ok(Some(frame)) = codec::read_frame(&mut reader) {
                     // A message of a newer daemon this client can't decode is skipped (the frames
                     // after it are intact); a response still ends its request, with an error.
@@ -962,9 +1013,14 @@ impl Client {
             return Err(ClientError::Disconnected);
         }
         let (done_tx, done_rx) = bounded(1);
-        self.write_tx
-            .send(WriteCmd::Flush(done_tx))
-            .map_err(|_| ClientError::Disconnected)?;
+        {
+            let mut ob = self.outbox.mu.lock();
+            if ob.closed {
+                return Err(ClientError::Disconnected);
+            }
+            ob.queue.push_back(WriteCmd::Flush(done_tx));
+            self.outbox.cv.notify_one();
+        }
         match timeout {
             None => done_rx.recv().map_err(|_| ClientError::Disconnected),
             Some(limit) => match done_rx.recv_timeout(limit) {
@@ -980,7 +1036,7 @@ impl Client {
     pub fn force_close(&self) {
         self.forced_close.store(true, Ordering::Release);
         self.alive.store(false, Ordering::Relaxed);
-        let _ = self.write_tx.send(WriteCmd::Shutdown);
+        self.outbox.signal_shutdown(true);
         let _ = self.closer.shutdown(std::net::Shutdown::Both);
     }
 
@@ -1058,10 +1114,131 @@ impl Client {
         Ok(codec::encode(env)?)
     }
 
-    /// Writes `env` through the FIFO writer thread, giving up at `deadline` (waiting in the
-    /// queue included). A write cut off mid-message would leave the stream out of step, so a
-    /// timeout once writing began closes the connection; one before (queued behind an earlier
-    /// frame, or an expired deadline) only fails this request.
+    fn submit_write(
+        &self,
+        buf: Vec<u8>,
+        deadline: Option<Instant>,
+        done: Option<Sender<Result<(), ClientError>>>,
+        state: Option<Arc<AtomicU8>>,
+        mut guard: QueueGuard,
+    ) -> Result<bool, ClientError> {
+        {
+            let mut ob = self.outbox.mu.lock();
+            if ob.closed {
+                return Err(ClientError::Disconnected);
+            }
+            if !ob.writer_busy
+                && ob.queue.is_empty()
+                && deadline.is_none_or(|d| Instant::now() < d)
+            {
+                ob.writer_busy = true;
+            } else {
+                ob.queue.push_back(WriteCmd::Job(WriteJob {
+                    buf,
+                    offset: 0,
+                    started: false,
+                    deadline,
+                    done,
+                    state,
+                    _guard: guard,
+                }));
+                self.outbox.cv.notify_one();
+                return Ok(false);
+            }
+        }
+
+        let mut offset = 0usize;
+        let mut err: Option<std::io::Error> = None;
+        let mut s = &self.direct_stream;
+        while offset < buf.len() {
+            if let Some(d) = deadline
+                && Instant::now() >= d
+            {
+                err = Some(std::io::ErrorKind::TimedOut.into());
+                break;
+            }
+            match s.write(&buf[offset..]) {
+                Ok(0) => {
+                    err = Some(std::io::ErrorKind::WriteZero.into());
+                    break;
+                }
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+
+        if offset == buf.len() {
+            let mut ob = self.outbox.mu.lock();
+            ob.writer_busy = false;
+            if !ob.queue.is_empty() {
+                self.outbox.cv.notify_one();
+            }
+            return Ok(true);
+        }
+
+        if let Some(e) = err {
+            if e.kind() == std::io::ErrorKind::TimedOut && offset == 0 {
+                let mut ob = self.outbox.mu.lock();
+                ob.writer_busy = false;
+                if !ob.queue.is_empty() {
+                    self.outbox.cv.notify_one();
+                }
+                return Err(ClientError::Timeout);
+            }
+            self.alive.store(false, Ordering::Relaxed);
+            let _ = self.closer.shutdown(std::net::Shutdown::Both);
+            {
+                let mut ob = self.outbox.mu.lock();
+                ob.writer_busy = false;
+                ob.closed = true;
+                ob.shutdown_now = true;
+                ob.queue.clear();
+                self.outbox.cv.notify_all();
+            }
+            return Err(if e.kind() == std::io::ErrorKind::TimedOut {
+                ClientError::Timeout
+            } else {
+                ClientError::Io(e)
+            });
+        }
+
+        // Hit WouldBlock before finishing: hand remainder to writer thread at the front of the queue.
+        if offset > 0 {
+            guard.counter.fetch_sub(offset, Ordering::AcqRel);
+            guard.bytes -= offset;
+            if let Some(st) = &state {
+                st.store(WRITE_STARTED, Ordering::Release);
+            }
+        }
+        let mut ob = self.outbox.mu.lock();
+        if ob.closed {
+            ob.writer_busy = false;
+            self.outbox.cv.notify_all();
+            return Err(ClientError::Disconnected);
+        }
+        ob.queue.push_front(WriteCmd::Job(WriteJob {
+            buf,
+            offset,
+            started: offset > 0,
+            deadline,
+            done,
+            state,
+            _guard: guard,
+        }));
+        ob.writer_busy = false;
+        self.outbox.cv.notify_one();
+        Ok(false)
+    }
+
+    /// Writes `env` directly if the socket is idle, else through the FIFO writer thread, giving
+    /// up at `deadline` (waiting in the queue included). A write cut off mid-message would leave
+    /// the stream out of step, so a timeout once writing began closes the connection; one before
+    /// (queued behind an earlier frame, or an expired deadline) only fails this request.
     fn write_by(&self, env: &Envelope, deadline: Option<Instant>) -> Result<(), ClientError> {
         let buf = self.encode_checked(env)?;
         if let Some(d) = deadline
@@ -1072,15 +1249,9 @@ impl Client {
         let guard = self.reserve_write_bytes(buf.len())?;
         let (done_tx, done_rx) = bounded(1);
         let state = deadline.map(|_| Arc::new(AtomicU8::new(WRITE_QUEUED)));
-        self.write_tx
-            .send(WriteCmd::Job(WriteJob {
-                buf,
-                deadline,
-                done: Some(done_tx),
-                state: state.clone(),
-                _guard: guard,
-            }))
-            .map_err(|_| ClientError::Disconnected)?;
+        if self.submit_write(buf, deadline, Some(done_tx), state.clone(), guard)? {
+            return Ok(());
+        }
         match deadline {
             None => done_rx.recv().map_err(|_| ClientError::Disconnected)?,
             Some(d) => match done_rx.recv_timeout(d.saturating_duration_since(Instant::now())) {
@@ -1145,21 +1316,14 @@ impl Client {
         result.map_err(ClientError::Daemon)
     }
 
-    /// Fire and forget (id 0: the daemon sends no response). Enqueues onto the FIFO writer
-    /// thread without blocking the caller on socket I/O, rejecting with [`ClientError::QueueFull`]
-    /// if the outgoing byte budget ([`MAX_QUEUED_WRITE_BYTES`]) is exhausted.
+    /// Fire and forget (id 0: the daemon sends no response). Attempts a non-blocking direct write
+    /// when the socket is idle, else enqueues onto the FIFO writer thread without blocking the
+    /// caller on socket I/O, rejecting with [`ClientError::QueueFull`] if the outgoing byte
+    /// budget ([`MAX_QUEUED_WRITE_BYTES`]) is exhausted.
     pub fn send(&self, request: Request) -> Result<(), ClientError> {
         let buf = self.encode_checked(&Envelope { id: 0, request })?;
         let guard = self.reserve_write_bytes(buf.len())?;
-        self.write_tx
-            .send(WriteCmd::Job(WriteJob {
-                buf,
-                deadline: None,
-                done: None,
-                state: None,
-                _guard: guard,
-            }))
-            .map_err(|_| ClientError::Disconnected)
+        self.submit_write(buf, None, None, None, guard).map(|_| ())
     }
 
     /// The daemon's capabilities, from its answer to the Hello.
@@ -1296,58 +1460,259 @@ impl Client {
     }
 }
 
-/// Writes one encoded frame to `stream`, respecting `deadline`. Returns `(result, broken)`
-/// where `broken` is true whenever the stream can no longer be used safely (partial write
-/// timeout or socket error).
+fn run_writer(stream: UnixStream, outbox: Arc<OutboxState>, writer_alive: Arc<AtomicBool>) {
+    // Ensure every exit path (write/flush error, shutdown, or panic) marks the writer dead,
+    // closes the outbox, clears `writer_busy`, drops queued commands, and wakes all waiters.
+    struct FinishWriter(Arc<OutboxState>, Arc<AtomicBool>);
+    impl Drop for FinishWriter {
+        fn drop(&mut self) {
+            self.1.store(false, Ordering::Relaxed);
+            self.0.signal_shutdown(true);
+        }
+    }
+    let _finish = FinishWriter(outbox.clone(), writer_alive.clone());
+    let mut writer = BufWriter::with_capacity(64 * 1024, PollWriter(stream));
+    let mut pending_dones: Vec<Sender<Result<(), ClientError>>> = Vec::new();
+    let mut pending_guards: Vec<QueueGuard> = Vec::new();
+
+    let flush_batch = |writer: &mut BufWriter<PollWriter>,
+                       pending_dones: &mut Vec<Sender<Result<(), ClientError>>>,
+                       pending_guards: &mut Vec<QueueGuard>|
+     -> bool {
+        if writer.buffer().is_empty() && pending_dones.is_empty() && pending_guards.is_empty() {
+            return true;
+        }
+        match writer.flush() {
+            Ok(()) => {
+                for tx in pending_dones.drain(..) {
+                    let _ = tx.send(Ok(()));
+                }
+                pending_guards.clear();
+                true
+            }
+            Err(e) => {
+                let kind = e.kind();
+                let msg = e.to_string();
+                writer_alive.store(false, Ordering::Relaxed);
+                let _ = writer.get_ref().0.shutdown(std::net::Shutdown::Both);
+                for tx in pending_dones.drain(..) {
+                    let _ = tx.send(Err(ClientError::Io(std::io::Error::new(
+                        kind,
+                        msg.clone(),
+                    ))));
+                }
+                pending_guards.clear();
+                false
+            }
+        }
+    };
+
+    loop {
+        let mut current = {
+            let mut ob = outbox.mu.lock();
+            loop {
+                if ob.shutdown_now {
+                    return;
+                }
+                if !ob.writer_busy
+                    && let Some(cmd) = ob.queue.pop_front()
+                {
+                    ob.writer_busy = true;
+                    break Some(cmd);
+                }
+                outbox.cv.wait(&mut ob);
+            }
+        };
+
+        while let Some(cmd) = current.take() {
+            match cmd {
+                WriteCmd::Flush(done) => {
+                    let ok = flush_batch(&mut writer, &mut pending_dones, &mut pending_guards);
+                    if !ok {
+                        return;
+                    }
+                    let _ = done.send(());
+                }
+                WriteCmd::FlushAndShutdown(done) => {
+                    let _ = flush_batch(&mut writer, &mut pending_dones, &mut pending_guards);
+                    let _ = done.send(());
+                    return;
+                }
+                WriteCmd::Job(mut job) => {
+                    let cancelled = if !job.started {
+                        if let Some(state) = &job.state {
+                            if job.deadline.is_some_and(|d| Instant::now() >= d) {
+                                let _ = state.compare_exchange(
+                                    WRITE_QUEUED,
+                                    WRITE_CANCELLED,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                );
+                                if let Some(done) = job.done.take() {
+                                    let _ = done.send(Err(ClientError::Timeout));
+                                }
+                                true
+                            } else {
+                                state
+                                    .compare_exchange(
+                                        WRITE_QUEUED,
+                                        WRITE_STARTED,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    )
+                                    .is_err()
+                            }
+                        } else if job.deadline.is_some_and(|d| Instant::now() >= d) {
+                            if let Some(done) = job.done.take() {
+                                let _ = done.send(Err(ClientError::Timeout));
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+
+                    if !cancelled {
+                        if job.deadline.is_none() && job.offset == 0 {
+                            if let Err(e) = writer.write_all(&job.buf) {
+                                let kind = e.kind();
+                                let msg = e.to_string();
+                                writer_alive.store(false, Ordering::Relaxed);
+                                let _ = writer.get_ref().0.shutdown(std::net::Shutdown::Both);
+                                for tx in pending_dones.drain(..) {
+                                    let _ = tx.send(Err(ClientError::Io(std::io::Error::new(
+                                        kind,
+                                        msg.clone(),
+                                    ))));
+                                }
+                                if let Some(done) = job.done {
+                                    let _ = done.send(Err(ClientError::Io(e)));
+                                }
+                                pending_guards.clear();
+                                return;
+                            }
+                            if let Some(done) = job.done {
+                                pending_dones.push(done);
+                            }
+                            pending_guards.push(job._guard);
+
+                            let next_batchable = {
+                                let mut ob = outbox.mu.lock();
+                                if ob.shutdown_now {
+                                    return;
+                                }
+                                if matches!(
+                                    ob.queue.front(),
+                                    Some(WriteCmd::Job(j)) if j.deadline.is_none() && j.offset == 0
+                                ) {
+                                    ob.queue.pop_front()
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(next) = next_batchable {
+                                current = Some(next);
+                                continue;
+                            }
+                            if !flush_batch(&mut writer, &mut pending_dones, &mut pending_guards) {
+                                return;
+                            }
+                        } else {
+                            if !flush_batch(&mut writer, &mut pending_dones, &mut pending_guards) {
+                                if let Some(done) = job.done {
+                                    let _ = done.send(Err(ClientError::Disconnected));
+                                }
+                                return;
+                            }
+                            let (res, broken) = write_frame(
+                                &mut writer.get_mut().0,
+                                &job.buf[job.offset..],
+                                job.started,
+                                job.deadline,
+                            );
+                            if broken {
+                                writer_alive.store(false, Ordering::Relaxed);
+                                let _ = writer.get_ref().0.shutdown(std::net::Shutdown::Both);
+                            }
+                            if let Some(done) = job.done {
+                                let _ = done.send(res);
+                            }
+                            drop(job._guard);
+                            if broken {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut ob = outbox.mu.lock();
+            if ob.shutdown_now {
+                return;
+            }
+            if let Some(next) = ob.queue.pop_front() {
+                current = Some(next);
+            } else {
+                ob.writer_busy = false;
+                break;
+            }
+        }
+    }
+}
+
+/// Writes one encoded frame to non-blocking `stream`, respecting `deadline`. Returns
+/// `(result, broken)` where `broken` is true whenever the stream can no longer be used safely
+/// (partial write timeout or socket error).
 fn write_frame(
     stream: &mut UnixStream,
     buf: &[u8],
+    mut started: bool,
     deadline: Option<Instant>,
 ) -> (Result<(), ClientError>, bool) {
-    let mut started = false;
-    let written = match deadline {
-        None => {
-            started = true;
-            stream.write_all(buf)
+    let mut rest = buf;
+    while !rest.is_empty() {
+        if let Some(d) = deadline
+            && d.saturating_duration_since(Instant::now()).is_zero()
+        {
+            return (Err(ClientError::Timeout), started);
         }
-        // Write by hand, giving each call only the time left: a peer that reads a little at a
-        // time must not stretch the request past its deadline.
-        Some(d) => (|| {
-            let mut rest = buf;
-            while !rest.is_empty() {
-                let left = d.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return Err(std::io::ErrorKind::TimedOut.into());
-                }
-                stream.set_write_timeout(Some(left))?;
-                // A write that times out may still have sent part of it (macOS reports EAGAIN
-                // then): from here on the stream can be out of step.
+        match stream.write(rest) {
+            Ok(0) => {
+                return (
+                    Err(ClientError::Io(std::io::ErrorKind::WriteZero.into())),
+                    true,
+                );
+            }
+            Ok(n) => {
                 started = true;
-                match stream.write(rest) {
-                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
-                    Ok(n) => rest = &rest[n..],
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
+                rest = &rest[n..];
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let timeout_ms = match deadline {
+                    None => -1,
+                    Some(d) => {
+                        let left = d.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return (Err(ClientError::Timeout), started);
+                        }
+                        left.as_millis().clamp(1, i32::MAX as u128) as i32
+                    }
+                };
+                match poll_fd(stream.as_raw_fd(), libc::POLLOUT, timeout_ms) {
+                    Ok(()) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        return (Err(ClientError::Timeout), started);
+                    }
+                    Err(e) => return (Err(e.into()), true),
                 }
             }
-            Ok(())
-        })(),
-    };
-    if deadline.is_some() {
-        let _ = stream.set_write_timeout(None);
-    }
-    match written {
-        Ok(()) => (Ok(()), false),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-            ) =>
-        {
-            (Err(ClientError::Timeout), started)
+            Err(e) => return (Err(e.into()), true),
         }
-        Err(e) => (Err(e.into()), true),
     }
+    (Ok(()), false)
 }
 
 impl Drop for Client {
@@ -1357,15 +1722,22 @@ impl Drop for Client {
         // teardown). Forced or already-dead connections shut down immediately.
         if !self.forced_close.load(Ordering::Acquire) && self.alive.load(Ordering::Relaxed) {
             let (done_tx, done_rx) = bounded(1);
-            if self
-                .write_tx
-                .send(WriteCmd::FlushAndShutdown(done_tx))
-                .is_ok()
-            {
+            let sent = {
+                let mut ob = self.outbox.mu.lock();
+                if ob.closed {
+                    false
+                } else {
+                    ob.closed = true;
+                    ob.queue.push_back(WriteCmd::FlushAndShutdown(done_tx));
+                    self.outbox.cv.notify_all();
+                    true
+                }
+            };
+            if sent {
                 let _ = done_rx.recv_timeout(DROP_FLUSH_TIMEOUT);
             }
         } else {
-            let _ = self.write_tx.send(WriteCmd::Shutdown);
+            self.outbox.signal_shutdown(true);
         }
         let _ = self.closer.shutdown(std::net::Shutdown::Both);
     }
@@ -2470,5 +2842,348 @@ mod tests {
         let body = std::fs::read_to_string(&out_file).unwrap();
         assert_eq!(body, "expected_env_value|closed\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_fast_path_send_and_write_by_preserve_framing_under_small_sndbuf() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let sndbuf: libc::c_int = 4096;
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&sndbuf as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        let (rx_tx, rx_rx) = crossbeam_channel::unbounded();
+        let server = std::thread::spawn(move || {
+            let mut r = BufReader::new(peer.try_clone().unwrap());
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut r) {
+                match env.request {
+                    Request::Hello { .. } => {
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Hello {
+                                    version: PROTOCOL_VERSION,
+                                    daemon_pid: 1,
+                                    restored: false,
+                                    build: "test".into(),
+                                    capabilities: thurm_proto::CAPABILITIES
+                                        .iter()
+                                        .map(|c| (*c).to_owned())
+                                        .collect(),
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    Request::Input { pane, data } => {
+                        rx_tx.send((pane, data)).unwrap();
+                    }
+                    Request::ListPanes => {
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Panes(vec![])),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let client = Client::from_stream(stream, "test", false, &[], |_| {}, || {}).unwrap();
+        let mut handles = Vec::new();
+        for tid in 0..4u64 {
+            let c = client.clone();
+            handles.push(std::thread::spawn(move || {
+                for seq in 0..25usize {
+                    let payload = vec![b'a' + (tid as u8); 2048 + seq * 137];
+                    c.send(Request::Input {
+                        pane: tid * 100 + seq as u64,
+                        data: payload,
+                    })
+                    .unwrap();
+                    if seq % 5 == 0 {
+                        assert!(matches!(
+                            c.request_timeout(Request::ListPanes, Some(Duration::from_secs(2)))
+                                .unwrap(),
+                            Response::Panes(_)
+                        ));
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        drop(client);
+        server.join().unwrap();
+
+        let received: Vec<(u64, Vec<u8>)> = rx_rx.try_iter().collect();
+        assert_eq!(received.len(), 100);
+        let mut per_thread: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (pane, data) in received {
+            let tid = pane / 100;
+            let seq = (pane % 100) as usize;
+            let expected_byte = b'a' + (tid as u8);
+            assert_eq!(data.len(), 2048 + seq * 137);
+            assert!(data.iter().all(|&b| b == expected_byte));
+            per_thread.entry(tid).or_default().push(seq);
+        }
+        for tid in 0..4u64 {
+            let seqs = per_thread.get(&tid).unwrap();
+            assert_eq!(seqs, &(0..25).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn writer_error_closes_outbox_and_unblocks_on_event_and_drop() {
+        use std::sync::OnceLock;
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (send_ev_tx, send_ev_rx) = crossbeam_channel::bounded::<()>(1);
+        let (drop_peer_tx, drop_peer_rx) = crossbeam_channel::bounded::<()>(1);
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+
+            // Wait until the client's writer thread is stalled in `write_frame` with `writer_busy`.
+            let _ = send_ev_rx.recv();
+            // Send an event while keeping `peer` open so `thurm-client-reader` enters `on_event`
+            // and blocks there (meaning `Finish::drop` cannot run until `on_event` returns).
+            codec::write_message(&mut peer, &ServerMessage::Event(Event::Bell { pane: 7 })).unwrap();
+
+            let _ = drop_peer_rx.recv();
+            // Closing `peer` causes `run_writer`'s stalled `POLLOUT`/`write` to fail with EPIPE /
+            // ECONNRESET while `thurm-client-reader` is still blocked inside `on_event`.
+            drop(peer);
+        });
+
+        let client_ref: Arc<OnceLock<Arc<Client>>> = Arc::new(OnceLock::new());
+        let client_in_ev = client_ref.clone();
+        let (in_ev_tx, in_ev_rx) = crossbeam_channel::bounded::<()>(1);
+        let (ev_res_tx, ev_res_rx) =
+            crossbeam_channel::bounded::<(Result<(), ClientError>, Result<Response, ClientError>, Result<(), ClientError>)>(1);
+
+        let client = Client::from_stream(
+            stream,
+            "test",
+            false,
+            &[],
+            move |_ev| {
+                let c = client_in_ev.get().expect("client initialized").clone();
+                let _ = in_ev_tx.send(());
+                // Blocks on `done_rx.recv()` behind the active writer job; must wake up with an
+                // error as soon as `run_writer` hits EPIPE and exits (even though `on_event` is
+                // still running on `thurm-client-reader`).
+                let queued_flush = c.flush(None);
+                // Subsequent calls after `run_writer` exited must fail immediately without
+                // deadlocking on `writer_busy == true`.
+                let post_req = c.request(Request::ListPanes);
+                let post_flush = c.flush(None);
+                let _ = ev_res_tx.send((queued_flush, post_req, post_flush));
+            },
+            || {},
+        )
+        .unwrap();
+        let _ = client_ref.set(client.clone());
+
+        // Fill the socket send buffer so `submit_write` hands off to `run_writer` (`writer_busy = true`).
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: vec![b'w'; 4 * 1024 * 1024],
+            })
+            .unwrap();
+        let wait_busy = Instant::now();
+        while !client.outbox.mu.lock().writer_busy {
+            assert!(
+                wait_busy.elapsed() < Duration::from_secs(2),
+                "run_writer did not become busy in time"
+            );
+            std::thread::yield_now();
+        }
+
+        // Also queue a `request()` on another thread behind the stalled write.
+        let req_client = client.clone();
+        let req_thread = std::thread::spawn(move || req_client.request(Request::ListPanes));
+
+        // Trigger `on_event` and wait until `on_event` AND `req_thread` have queued onto `ob.queue`.
+        let _ = send_ev_tx.send(());
+        in_ev_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let wait_queued = Instant::now();
+        while client.outbox.mu.lock().queue.len() < 2 {
+            assert!(
+                wait_queued.elapsed() < Duration::from_secs(2),
+                "expected flush + request queued behind stalled writer"
+            );
+            std::thread::yield_now();
+        }
+
+        // Drop `peer` -> `run_writer` hits EPIPE / ECONNRESET and returns while `on_event` is
+        // still blocked inside `c.flush(None)` on `thurm-client-reader`.
+        let _ = drop_peer_tx.send(());
+
+        let (queued_flush, post_req, post_flush) =
+            ev_res_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(queued_flush, Err(ClientError::Disconnected)),
+            "queued flush inside on_event should fail on writer error: {queued_flush:?}"
+        );
+        assert!(
+            matches!(post_req, Err(ClientError::Disconnected)),
+            "post-error request inside on_event should fail immediately: {post_req:?}"
+        );
+        assert!(
+            matches!(post_flush, Err(ClientError::Disconnected)),
+            "post-error flush inside on_event should fail immediately: {post_flush:?}"
+        );
+
+        let bg_req = req_thread.join().unwrap();
+        assert!(
+            matches!(bg_req, Err(ClientError::Disconnected | ClientError::Io(_))),
+            "queued background request should fail immediately: {bg_req:?}"
+        );
+
+        {
+            let ob = client.outbox.mu.lock();
+            assert!(ob.closed);
+            assert!(!ob.writer_busy);
+            assert!(ob.queue.is_empty());
+        }
+        assert!(!client.is_alive());
+
+        // `Client::drop()` must complete immediately without waiting `DROP_FLUSH_TIMEOUT` (250 ms).
+        let drop_started = Instant::now();
+        drop(client);
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(100),
+            "Client::drop stalled after writer error: {:?}",
+            drop_started.elapsed()
+        );
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn writer_error_with_live_reader_closes_outbox_and_avoids_drop_timeout() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (stop_tx, stop_rx) = crossbeam_channel::bounded::<()>(1);
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            // Keep `peer` alive and open so `thurm-client-reader` never receives EOF before
+            // `Client::drop()` runs.
+            let _ = stop_rx.recv();
+        });
+
+        let client = Client::from_stream(stream, "test", false, &[], |_| {}, || {}).unwrap();
+
+        // Stall `run_writer` in `write_frame` with `writer_busy == true`.
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: vec![b'w'; 4 * 1024 * 1024],
+            })
+            .unwrap();
+        let wait_busy = Instant::now();
+        while !client.outbox.mu.lock().writer_busy {
+            assert!(
+                wait_busy.elapsed() < Duration::from_secs(2),
+                "run_writer did not become busy in time"
+            );
+            std::thread::yield_now();
+        }
+
+        // Queue a `flush(None)` behind the stalled write, then break only the write half so
+        // `run_writer` hits EPIPE while `thurm-client-reader` is still blocked on `read_frame`.
+        let flush_client = client.clone();
+        let flush_thread = std::thread::spawn(move || flush_client.flush(None));
+        let wait_queued = Instant::now();
+        while client.outbox.mu.lock().queue.is_empty() {
+            assert!(
+                wait_queued.elapsed() < Duration::from_secs(2),
+                "expected flush queued behind stalled writer"
+            );
+            std::thread::yield_now();
+        }
+
+        client
+            .closer
+            .shutdown(std::net::Shutdown::Write)
+            .expect("shutdown write half");
+
+        let flush_res = flush_thread.join().unwrap();
+        assert!(
+            matches!(flush_res, Err(ClientError::Disconnected)),
+            "queued flush should fail immediately on writer error: {flush_res:?}"
+        );
+        {
+            let ob = client.outbox.mu.lock();
+            assert!(ob.closed);
+            assert!(!ob.writer_busy);
+            assert!(ob.queue.is_empty());
+        }
+        assert!(!client.is_alive());
+        assert!(matches!(
+            client.request(Request::ListPanes),
+            Err(ClientError::Disconnected)
+        ));
+        assert!(matches!(
+            client.flush(None),
+            Err(ClientError::Disconnected)
+        ));
+
+        let drop_started = Instant::now();
+        drop(client);
+        assert!(
+            drop_started.elapsed() < Duration::from_millis(100),
+            "Client::drop stalled for DROP_FLUSH_TIMEOUT: {:?}",
+            drop_started.elapsed()
+        );
+
+        let _ = stop_tx.send(());
+        server.join().unwrap();
     }
 }

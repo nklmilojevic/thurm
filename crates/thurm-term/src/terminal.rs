@@ -338,6 +338,8 @@ pub struct ClientView {
     last: Option<FrameMeta>,
     /// Hash of the last `Frame::peek` sent (0 = none).
     peek_hash: u64,
+    /// Client is in an active trackpad smooth-scroll gesture (needs peek row even at offset 0).
+    pub smooth_scrolling: bool,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -349,6 +351,7 @@ struct FrameMeta {
     colors: FrameColors,
     images: Vec<ImagePlacement>,
     title: String,
+    has_peek: bool,
 }
 
 impl ClientView {
@@ -360,6 +363,7 @@ impl ClientView {
     pub fn invalidate(&mut self) {
         *self = Self {
             images_sent: std::mem::take(&mut self.images_sent),
+            smooth_scrolling: self.smooth_scrolling,
             ..Self::default()
         };
     }
@@ -1521,7 +1525,7 @@ impl Terminal {
             .map(|c| &c.as_ref().expect("filled above").row)
             .collect();
 
-        let has_peek = display_offset < history;
+        let has_peek = (display_offset > 0 || view.smooth_scrolling) && display_offset < history;
         let mut peek = None;
         if has_peek {
             let line = -(display_offset as i32) - 1;
@@ -1629,6 +1633,7 @@ impl Terminal {
             colors: self.frame_colors(&colors),
             images,
             title: self.title.clone().unwrap_or_default(),
+            has_peek,
         };
         let links =
             if self.link_list.len() > view.links_sent || full || view.links_gen != self.links_gen {
@@ -1902,6 +1907,52 @@ impl Terminal {
         bytes
     }
 
+    pub fn key_state_bits(&mut self) -> u32 {
+        use keys::key_mode as km;
+        let flags = if self.cfg.kitty_keyboard {
+            self.vt.kitty_flags() & 0x1F
+        } else {
+            0
+        };
+        let mut bits = u32::from(flags);
+        if self.vt.mode(M_APP_CURSOR) {
+            bits |= km::APP_CURSOR;
+        }
+        if self.vt.mode(M_APP_KEYPAD) {
+            bits |= km::APP_KEYPAD;
+        }
+        if self.vt.mode(vt::mode(1035, false)) {
+            bits |= km::IGNORE_KEYPAD_WITH_NUMLOCK;
+        }
+        if self.vt.mode(vt::mode(1036, false)) {
+            bits |= km::ALT_ESC_PREFIX;
+        }
+        if flags == 0 && self.enc.probe_modify_other_keys_2(&self.vt) {
+            bits |= km::MODIFY_OTHER_KEYS_2;
+        }
+        if self.vt.mode(vt::mode(67, false)) {
+            bits |= km::BACKARROW_KEY_MODE;
+        }
+        if self.vt.mode(M_LINE_FEED) {
+            bits |= km::LINE_FEED_NEW_LINE;
+        }
+        if self.has_selection() {
+            bits |= km::HAS_SELECTION;
+        }
+        if self.display_offset() != 0 {
+            bits |= km::SCROLLED_BACK;
+        }
+        bits
+    }
+
+    pub fn compression_activity(&self) -> u64 {
+        self.vt.compression_activity()
+    }
+
+    pub fn compress_incremental(&mut self) -> vt::CompressOutcome {
+        self.vt.compress_step(false)
+    }
+
     pub fn paste(&mut self, text: &str) -> Vec<u8> {
         self.scroll_to_bottom();
         self.clear_selection();
@@ -1926,11 +1977,18 @@ impl Terminal {
         }
     }
 
-    fn scroll_to_bottom(&mut self) {
+    pub fn scroll_to_bottom_if_needed(&mut self) -> bool {
         if self.display_offset() != 0 {
             self.vt.scroll_bottom();
             self.generation += 1;
+            true
+        } else {
+            false
         }
+    }
+
+    fn scroll_to_bottom(&mut self) {
+        self.scroll_to_bottom_if_needed();
     }
 
     fn viewport_point(&self, col: u16, row: u16) -> Point {

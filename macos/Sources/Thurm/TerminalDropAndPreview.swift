@@ -64,7 +64,7 @@ extension TerminalView {
     }
 
     @objc func insertPath(_ sender: Any?) {
-        completion.close()
+        closeCompletion()
         InsertPathPicker.shared.show(for: self)
     }
 
@@ -83,6 +83,7 @@ extension TerminalView {
     }
 
     @objc func paste(_ sender: Any?) {
+        closeCompletion()
         paste(from: NSPasteboard.general)
     }
 

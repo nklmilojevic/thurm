@@ -47,6 +47,7 @@ impl Daemon {
                 let mut events: Vec<Outgoing> = Vec::new();
                 let (poll_agent_stream, transcript_poll, should_notify) = {
                     let mut st = pane.state.lock();
+                    self.flush_pending_meta(&pane, &mut st);
                     // Before skipping dead panes: a held pane's records expire too.
                     if !daemon_stopping && st.resume.poll_liveness(resume_now_ms) {
                         resume_expired = true;
@@ -55,6 +56,16 @@ impl Daemon {
                         drop(st);
                         sweep_expired_agent_stream(&pane);
                         continue;
+                    }
+                    if st.term.last_output.elapsed() >= Duration::from_millis(250) {
+                        let act = st.term.compression_activity();
+                        if !st.compress_done || st.compress_activity != act {
+                            st.compress_activity = act;
+                            st.compress_done = !matches!(
+                                st.term.compress_incremental(),
+                                thurm_term::vt::CompressOutcome::Pending
+                            );
+                        }
                     }
                     // A shell that exited while a background job still holds the terminal is
                     // collected now (no zombie); its status is kept for when the pane ends.
@@ -294,9 +305,10 @@ impl Daemon {
                 procinfo::is_shell(&p.name)
                     && (st.info.pid == Some(p.pid) || procinfo::parent(p.pid) == st.info.pid)
             });
-            if shell_waits && !st.typed {
+            let typed = st.typed || pane.typed_flag.load(Ordering::Acquire);
+            if shell_waits && !typed {
                 pane.write(input);
-            } else if !st.typed && st.pending_waits < PENDING_INPUT_WAITS {
+            } else if !typed && st.pending_waits < PENDING_INPUT_WAITS {
                 // The shell isn't up yet (slow startup files run something in the
                 // foreground): wait for it, or for its first prompt.
                 st.pending_waits += 1;

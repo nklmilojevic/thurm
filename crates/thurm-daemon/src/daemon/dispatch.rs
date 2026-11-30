@@ -3,6 +3,32 @@
 use super::*;
 
 impl Daemon {
+    pub(super) fn apply_input_meta(
+        &self,
+        pane: &Arc<Pane>,
+        st: &mut PaneState,
+        meta: PendingInputMeta,
+    ) {
+        if meta.active_size {
+            self.touch_used_for_client(meta.client_id, st);
+        }
+        if meta.non_empty {
+            st.typed = true;
+            st.agent.prompt.interrupted();
+        }
+        st.agent.apply_input_meta(meta.submits, meta.answers);
+        self.acknowledge_programs(pane.id, st);
+        if meta.non_empty {
+            self.state_notify.notify();
+        }
+    }
+
+    pub(super) fn flush_pending_meta(&self, pane: &Arc<Pane>, st: &mut PaneState) {
+        if let Some(meta) = pane.take_pending_meta() {
+            self.apply_input_meta(pane, st, meta);
+        }
+    }
+
     fn require_local_peer(&self, client: &Client, req: &Request) -> Result<(), String> {
         let privileged = matches!(
             req,
@@ -569,20 +595,61 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::Input { pane, data } => {
-                self.with_input_pane(client.id, pane, |p, st| {
-                    self.used_by(client, st);
-                    if !data.is_empty() {
-                        st.typed = true;
-                        st.agent.prompt.interrupted();
-                        self.state_notify.notify();
-                    }
-                    st.agent.user_answer(&data);
-                    self.acknowledge_programs(pane, st);
-                    if !data.is_empty() {
-                        self.pane_read(pane);
-                    }
+                let p = self.pane(pane).ok_or_else(|| format!("no such pane: {pane}"))?;
+                let att = p.attachment_owner.load(Ordering::Acquire);
+                if att != 0 && att != client.id {
+                    return Err("pane input belongs to an attached terminal".into());
+                }
+                let active_size = client.active_size.load(Ordering::Relaxed);
+                if active_size && p.size_owner.load(Ordering::Acquire) != client.id {
+                    self.with_input_pane(client.id, pane, |p, st| {
+                        self.flush_pending_meta(p, st);
+                        self.used_by(client, st);
+                        if !data.is_empty() {
+                            st.typed = true;
+                            p.typed_flag.store(true, Ordering::Release);
+                            st.agent.prompt.interrupted();
+                            self.state_notify.notify();
+                        }
+                        st.agent.user_answer(&data);
+                        self.acknowledge_programs(pane, st);
+                        if !data.is_empty() {
+                            self.pane_read(pane);
+                        }
+                        p.write(data);
+                    })?;
+                    return Ok(Response::Ok);
+                }
+                let meta = PendingInputMeta::from_bytes(client.id, active_size, &data);
+                if meta.non_empty {
+                    p.typed_flag.store(true, Ordering::Release);
                     p.write(data);
-                })?;
+                    self.pane_read(pane);
+                    self.state_notify.notify();
+                }
+                if let Some(mut st) = p.state.try_lock() {
+                    self.flush_pending_meta(&p, &mut st);
+                    self.apply_input_meta(&p, &mut st, meta);
+                } else {
+                    p.merge_pending_meta(meta);
+                    if let Some(mut st) = p.state.try_lock() {
+                        self.flush_pending_meta(&p, &mut st);
+                    } else if !p.meta_flush_queued.swap(true, Ordering::AcqRel) {
+                        let daemon = self.clone();
+                        let pane_ref = p.clone();
+                        if self
+                            .request_pool
+                            .try_submit(move || {
+                                pane_ref.meta_flush_queued.store(false, Ordering::Release);
+                                let mut st = pane_ref.state.lock();
+                                daemon.flush_pending_meta(&pane_ref, &mut st);
+                            })
+                            .is_err()
+                        {
+                            p.meta_flush_queued.store(false, Ordering::Release);
+                        }
+                    }
+                }
                 Ok(Response::Ok)
             }
             Request::Paste { pane, text } => {
@@ -597,6 +664,7 @@ impl Daemon {
                     self.used_by(client, st);
                     if !bytes.is_empty() {
                         st.typed = true;
+                        p.typed_flag.store(true, Ordering::Release);
                         st.agent.prompt.interrupted();
                         st.agent.user_answer(&bytes);
                         self.acknowledge_programs(pane, st);
@@ -1481,7 +1549,7 @@ impl Daemon {
                 // hook comes here; the typed line checks `typed` itself.
                 if let Some(pane) = self.pane(pane) {
                     let mut st = pane.state.lock();
-                    if st.typed {
+                    if st.typed || pane.typed_flag.load(Ordering::Acquire) {
                         st.term
                             .print("\r\n[automatic resume skipped: the terminal was busy]\r\n");
                         return Err("skipped: input was typed before the shell was ready".into());

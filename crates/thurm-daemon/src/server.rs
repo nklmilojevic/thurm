@@ -203,6 +203,7 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
 }
 
 fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: Duration) {
+    crate::daemon::interactive_qos();
     if !thurm_config::peer_may_use_daemon(&stream) {
         log::warn!("rejecting connection from another user");
         return;
@@ -265,6 +266,7 @@ fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: 
     let Ok(writer) = std::thread::Builder::new()
         .name(format!("client-{}-writer", client.id))
         .spawn(move || {
+            crate::daemon::interactive_qos();
             let socket = Progress {
                 inner: write_stream,
                 at: last_written,

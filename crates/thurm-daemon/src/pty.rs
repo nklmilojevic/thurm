@@ -581,6 +581,50 @@ pub fn read_pty(f: &mut File, buf: &mut [u8], wake: RawFd) -> io::Result<Option<
     }
 }
 
+/// Readiness outcome for [`wait_readable_or_wake_timeout`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollReady {
+    Readable,
+    Wake,
+    Timeout,
+}
+
+/// Waits until `f` is readable, `wake` is readable, or `timeout_ms` elapses (`-1` = forever).
+pub fn wait_readable_or_wake_timeout(
+    f: &File,
+    wake: RawFd,
+    timeout_ms: libc::c_int,
+) -> io::Result<PollReady> {
+    let mut p = [
+        libc::pollfd {
+            fd: f.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    loop {
+        let rc = unsafe { libc::poll(p.as_mut_ptr(), 2, timeout_ms) };
+        if rc > 0 {
+            if p[1].revents & libc::POLLIN != 0 {
+                return Ok(PollReady::Wake);
+            }
+            return Ok(PollReady::Readable);
+        }
+        if rc == 0 {
+            return Ok(PollReady::Timeout);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
 /// Waits until `f` is readable or `wake` is; true for `wake`.
 fn wait_readable_or_wake(f: &File, wake: RawFd) -> io::Result<bool> {
     let mut p = [

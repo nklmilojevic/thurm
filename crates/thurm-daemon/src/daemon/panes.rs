@@ -265,13 +265,26 @@ impl Daemon {
         let id = p.info.id;
         let reader = p.pty.reader()?;
         let writer = p.pty.writer()?;
-        let (input_tx, input_rx) = unbounded::<Vec<u8>>();
+        if let Err(e) = pty::set_nonblocking(&writer) {
+            log::warn!("pane {id}: PTY writer stays blocking: {e}");
+        }
+        let pty_writer = writer.try_clone()?;
+        let pty_outbox = Arc::new(PtyOutbox::default());
+        let attachment_owner = Arc::new(AtomicU64::new(0));
+        let size_owner = Arc::new(AtomicU64::new(0));
+        let typed_init = p.typed;
         let pane = Arc::new(Pane {
             id,
             agent_stream: Mutex::new(None),
             transcript_poll_queued: AtomicBool::new(false),
             agent_stream_queued: AtomicBool::new(false),
-            input: input_tx,
+            pty_writer,
+            pty_outbox: pty_outbox.clone(),
+            attachment_owner: attachment_owner.clone(),
+            size_owner: size_owner.clone(),
+            typed_flag: AtomicBool::new(typed_init),
+            pending_meta: Mutex::new(None),
+            meta_flush_queued: AtomicBool::new(false),
             pipe: Arc::new(ReadAhead::default()),
             state: Mutex::new(PaneState {
                 term: p.term,
@@ -283,8 +296,10 @@ impl Daemon {
                 subscribers: HashMap::new(),
                 agent_subscribers: HashSet::new(),
                 terminal_attachment: None,
+                attachment_owner_atomic: attachment_owner,
                 wanted: HashMap::new(),
                 size_owner: None,
+                size_owner_atomic: size_owner,
                 size_held_by: None,
                 size_claimed_by: None,
                 size_requested_by: Vec::new(),
@@ -308,13 +323,15 @@ impl Daemon {
                 programs_pgrp: p.programs_pgrp,
                 output_pgrp: None,
                 resume: p.resume,
+                compress_activity: 0,
+                compress_done: false,
             }),
         });
         self.panes.lock().insert(id, pane.clone());
         self.session_dirty.store(true, Ordering::Relaxed);
         self.ports.poke();
 
-        spawn_writer(id, writer, input_rx);
+        spawn_writer(id, writer, pty_outbox);
         if read {
             let daemon = self.clone();
             std::thread::Builder::new()
@@ -350,10 +367,27 @@ impl Daemon {
         if let Err(e) = pty::set_nonblocking(&reader) {
             log::warn!("pane {}: PTY stays blocking: {e}", pane.id);
         }
+        const PGRP_THROTTLE: Duration = Duration::from_millis(50);
         let mut buf = vec![0u8; 64 * 1024];
         let mut last_read = Instant::now();
         let mut reports = ReportScan::new(ReportScan::STATUS);
         let mut resumes = ReportScan::new(ReportScan::RESUME);
+        let mut cached_group: Option<u32> = None;
+        let mut last_pgrp_at = Instant::now() - PGRP_THROTTLE;
+        let mut resolve_group = |reader: &File, chunk: &[u8], quiet: bool| -> Option<u32> {
+            let has_report = reports.read(chunk) | resumes.read(chunk);
+            if has_report || quiet || last_pgrp_at.elapsed() >= PGRP_THROTTLE {
+                let mut g = pty::foreground_of(reader);
+                cached_group = g;
+                last_pgrp_at = Instant::now();
+                if has_report {
+                    g = g.map(procinfo::behind_proxy);
+                }
+                g
+            } else {
+                cached_group
+            }
+        };
         loop {
             self.readers.park_if_paused();
             let n = match pty::read_pty(&mut reader, &mut buf, self.readers.wake_fd()) {
@@ -366,43 +400,100 @@ impl Daemon {
                     break;
                 }
             };
-            // Who wrote it, as near the write as the daemon gets: a program that reports and
-            // exits at once has usually not given the terminal back yet, while the parser may
-            // only reach its bytes after the shell has.
-            let mut group = pty::foreground_of(&reader);
-            // Behind a PTY proxy, the reporting program is on the proxy's terminal. Looking
-            // there takes a few more calls, so only for reads with a report in them.
-            // Both scanned every read: each follows its reports across reads.
-            if reports.read(&buf[..n]) | resumes.read(&buf[..n]) {
-                group = group.map(procinfo::behind_proxy);
-            }
             let quiet = last_read.elapsed() >= QUIET;
+            let group = resolve_group(&reader, &buf[..n], quiet);
             last_read = Instant::now();
-            let mut st = pipe.state.lock();
-            if quiet && st.data.is_empty() && !st.parsing {
-                // Output after a pause (an echo, a prompt): parse it right here rather than
-                // waking the parser, which is idle and has nothing queued. Nothing else can be
-                // appended meanwhile, so the order holds.
-                drop(st);
-                self.parse_guarded(&pane, &buf[..n], &[(0, group)]);
-                continue;
+            {
+                let st = pipe.state.lock();
+                if quiet && st.data.is_empty() && !st.parsing {
+                    // Output after a pause (an echo, a prompt): parse it right here rather than
+                    // waking the parser, which is idle and has nothing queued. Nothing else can be
+                    // appended meanwhile, so the order holds.
+                    drop(st);
+                    self.parse_guarded(&pane, &buf[..n], &[(0, group)]);
+                    continue;
+                }
             }
-            while st.data.len() >= READ_AHEAD {
-                pipe.room.wait(&mut st);
+
+            // Active burst: coalesce small non-blocking PTY chunks (at least COALESCE_MIN within
+            // COALESCE_WINDOW) so downstream deflation and frame batching see full reads.
+            let mut filled = n;
+            let mut chunk_groups = vec![(0usize, group)];
+            let mut hit_eof = false;
+            let deadline = Instant::now() + COALESCE_WINDOW;
+            while filled < buf.len() {
+                use std::io::Read;
+                match reader.read(&mut buf[filled..]) {
+                    Ok(0) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Ok(m) => {
+                        let g = resolve_group(&reader, &buf[filled..filled + m], false);
+                        if chunk_groups.last().is_none_or(|&(_, prev)| prev != g) {
+                            chunk_groups.push((filled, g));
+                        }
+                        filled += m;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                        hit_eof = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if filled >= COALESCE_MIN {
+                            break;
+                        }
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        let ms = remaining.as_millis().clamp(1, 1) as libc::c_int;
+                        match pty::wait_readable_or_wake_timeout(
+                            &reader,
+                            self.readers.wake_fd(),
+                            ms,
+                        ) {
+                            Ok(pty::PollReady::Readable) => continue,
+                            Ok(pty::PollReady::Wake | pty::PollReady::Timeout) | Err(_) => break,
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("pane {} read error: {e}", pane.id);
+                        hit_eof = true;
+                        break;
+                    }
+                }
+            }
+            last_read = Instant::now();
+
+            let mut st = pipe.state.lock();
+            if st.data.len() + pipe.in_flight.load(Ordering::Acquire) >= READ_AHEAD {
+                st.parked = true;
+                pipe.parked.store(true, Ordering::Release);
+                while st.parked {
+                    pipe.room.wait(&mut st);
+                }
             }
             // A burst outgrew the small buffer: go straight to the full size in one allocation
             // (doubling would leave a trail of freed blocks the allocator keeps; one big block
             // is its own mapping, returned to the system when freed).
-            if st.data.len() + n > st.data.capacity() && st.data.capacity() >= KEEP_BUFFER {
+            if st.data.len() + filled > st.data.capacity() && st.data.capacity() >= KEEP_BUFFER {
                 let len = st.data.len();
-                st.data.reserve_exact(READ_AHEAD + buf.len() - len);
+                st.data
+                    .reserve_exact((READ_AHEAD + buf.len()).saturating_sub(len));
             }
-            if st.groups.last().is_none_or(|&(_, g)| g != group) {
-                let at = st.data.len();
-                st.groups.push((at, group));
+            let base = st.data.len();
+            for (off, g) in chunk_groups {
+                if st.groups.last().is_none_or(|&(_, prev)| prev != g) {
+                    st.groups.push((base + off, g));
+                }
             }
-            st.data.extend_from_slice(&buf[..n]);
+            st.data.extend_from_slice(&buf[..filled]);
             pipe.ready.notify_one();
+            if hit_eof {
+                break;
+            }
         }
         pipe.state.lock().eof = true;
         pipe.ready.notify_one();
@@ -411,14 +502,33 @@ impl Daemon {
     /// Parses what the reader collected, a batch at a time.
     pub(super) fn parser_loop(self: Arc<Self>, pane: Arc<Pane>, pipe: Arc<ReadAhead>) {
         interactive_qos();
+        const IDLE_BUFFER_RECLAIM: Duration = Duration::from_millis(50);
         let mut batch = Vec::new();
         let mut groups = Vec::new();
         loop {
             {
                 let mut st = pipe.state.lock();
                 st.parsing = false;
-                while st.data.is_empty() && !st.eof {
-                    pipe.ready.wait(&mut st);
+                if st.parked && st.data.len() <= READ_AHEAD_LOW {
+                    st.parked = false;
+                    pipe.parked.store(false, Ordering::Release);
+                    pipe.room.notify_one();
+                }
+                if st.data.is_empty() && !st.eof {
+                    if batch.capacity() > KEEP_BUFFER || st.data.capacity() > KEEP_BUFFER {
+                        let _ = pipe.ready.wait_for(&mut st, IDLE_BUFFER_RECLAIM);
+                        if st.data.is_empty() && !st.eof {
+                            let old_batch = std::mem::take(&mut batch);
+                            let old_data = (st.data.capacity() > KEEP_BUFFER)
+                                .then(|| std::mem::take(&mut st.data));
+                            drop(st);
+                            drop((old_batch, old_data));
+                            st = pipe.state.lock();
+                        }
+                    }
+                    while st.data.is_empty() && !st.eof {
+                        pipe.ready.wait(&mut st);
+                    }
                 }
                 if st.data.is_empty() {
                     break;
@@ -427,16 +537,17 @@ impl Daemon {
                 std::mem::swap(&mut st.data, &mut batch);
                 std::mem::swap(&mut st.groups, &mut groups);
                 st.parsing = true;
-                pipe.room.notify_one();
+                pipe.in_flight.store(batch.len(), Ordering::Release);
+                if st.parked && st.data.len() + batch.len() <= READ_AHEAD_LOW {
+                    st.parked = false;
+                    pipe.parked.store(false, Ordering::Release);
+                    pipe.room.notify_one();
+                }
             }
             self.parse_guarded(&pane, &batch, &groups);
+            pipe.in_flight.store(0, Ordering::Release);
             batch.clear();
             groups.clear();
-            // After a burst, give the memory back rather than keep megabytes per pane (the
-            // reader's buffer is this one after the next swap).
-            if batch.capacity() > KEEP_BUFFER {
-                batch = Vec::new();
-            }
         }
         self.pane_exited(&pane);
     }
@@ -478,8 +589,25 @@ impl Daemon {
                     self.forward_output(pane.id, &mut st, data);
                 }
                 update_carry(&mut st.carry, slice);
+                self.flush_pending_meta(pane, &mut st);
                 st.term.drain_events()
             };
+            let rem = pane
+                .pipe
+                .in_flight
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(slice.len()))
+                })
+                .unwrap_or(0)
+                .saturating_sub(slice.len());
+            if pane.pipe.parked.load(Ordering::Acquire) && rem <= READ_AHEAD_LOW {
+                let mut st = pane.pipe.state.lock();
+                if st.parked && st.data.len() + rem <= READ_AHEAD_LOW {
+                    st.parked = false;
+                    pane.pipe.parked.store(false, Ordering::Release);
+                    pane.pipe.room.notify_one();
+                }
+            }
             if !slice.is_empty() {
                 self.state_notify.notify();
             }
@@ -491,22 +619,24 @@ impl Daemon {
     /// locked). A client that falls behind is re-attached with fresh state once it caught up,
     /// rather than getting a stream with holes.
     pub(super) fn forward_output(&self, pane: PaneId, st: &mut PaneState, data: Vec<u8>) {
-        let clients = self.clients.lock().clone();
         let mut plan = Vec::new();
         let mut need_state = false;
-        for (cid, sub) in st.subscribers.iter_mut() {
-            let Some(c) = clients.get(cid) else { continue };
-            if sub.resync {
-                if c.caught_up() {
-                    sub.resync = false;
-                    need_state = true;
-                    plan.push((c.clone(), true));
+        {
+            let clients = self.clients.lock();
+            for (cid, sub) in st.subscribers.iter_mut() {
+                let Some(c) = clients.get(cid) else { continue };
+                if sub.resync {
+                    if c.caught_up() {
+                        sub.resync = false;
+                        need_state = true;
+                        plan.push((c.clone(), true));
+                    }
+                } else if c.backlogged() {
+                    log::warn!("client {cid} fell behind on pane {pane}; re-syncing");
+                    sub.resync = true;
+                } else {
+                    plan.push((c.clone(), false));
                 }
-            } else if c.backlogged() {
-                log::warn!("client {cid} fell behind on pane {pane}; re-syncing");
-                sub.resync = true;
-            } else {
-                plan.push((c.clone(), false));
             }
         }
         // The state already includes this chunk.
@@ -541,15 +671,17 @@ impl Daemon {
         if !st.subscribers.values().any(|s| s.resync) {
             return;
         }
-        let clients = self.clients.lock().clone();
         let mut ready = Vec::new();
-        for (cid, sub) in st.subscribers.iter_mut() {
-            if let Some(c) = clients.get(cid)
-                && sub.resync
-                && c.caught_up()
-            {
-                sub.resync = false;
-                ready.push(c.clone());
+        {
+            let clients = self.clients.lock();
+            for (cid, sub) in st.subscribers.iter_mut() {
+                if let Some(c) = clients.get(cid)
+                    && sub.resync
+                    && c.caught_up()
+                {
+                    sub.resync = false;
+                    ready.push(c.clone());
+                }
             }
         }
         if ready.is_empty() {
@@ -679,7 +811,7 @@ impl Daemon {
                         if let Some((_, input)) = st.pending_input.take() {
                             // At its prompt the shell reads it, unless someone started typing
                             // a line it would join.
-                            if st.typed {
+                            if st.typed || pane.typed_flag.load(Ordering::Acquire) {
                                 self.resume_tickets.lock().retain(|t| t.pane != pane.id);
                                 st.term.print(
                                     "\r\n[automatic resume skipped: the terminal was busy]\r\n",
@@ -961,6 +1093,7 @@ impl Daemon {
         self.used_by(client, st);
         if !text.is_empty() {
             st.typed = true;
+            p.typed_flag.store(true, Ordering::Release);
             st.agent.prompt.interrupted();
             self.state_notify.notify();
         }
@@ -1003,10 +1136,10 @@ pub(super) fn shell_token() -> anyhow::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// PTY threads run at interactive priority: on macOS a daemon's threads otherwise may land on
-/// efficiency cores and throttle output.
-pub(super) fn interactive_qos() {
-    #[cfg(target_os = "macos")]
+/// PTY/socket threads run at interactive priority: on Apple Silicon, daemon threads otherwise may
+/// land on efficiency cores and throttle output.
+pub(crate) fn interactive_qos() {
+    #[cfg(target_vendor = "apple")]
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }
@@ -1152,17 +1285,41 @@ pub(super) fn sanitize_size(mut s: PaneSize) -> PaneSize {
     s
 }
 
-pub(super) fn spawn_writer(id: PaneId, mut writer: File, rx: Receiver<Vec<u8>>) {
-    let _ = std::thread::Builder::new()
+pub(super) fn spawn_writer(id: PaneId, mut writer: File, outbox: Arc<PtyOutbox>) {
+    let worker_outbox = outbox.clone();
+    let spawned = std::thread::Builder::new()
         .name(format!("pane-{id}-writer"))
         .spawn(move || {
-            while let Ok(data) = rx.recv() {
-                if let Err(e) = pty::write_all(&mut writer, &data) {
+            interactive_qos();
+            loop {
+                let (data, offset) = {
+                    let mut ob = worker_outbox.mu.lock();
+                    loop {
+                        if ob.closed && ob.queue.is_empty() {
+                            return;
+                        }
+                        if !ob.writer_busy
+                            && let Some(item) = ob.queue.pop_front()
+                        {
+                            ob.writer_busy = true;
+                            break item;
+                        }
+                        worker_outbox.cv.wait(&mut ob);
+                    }
+                };
+                if let Err(e) = pty::write_all(&mut writer, &data[offset..]) {
                     log::debug!("pane {id} write failed: {e}");
-                    break;
+                    worker_outbox.close();
+                    worker_outbox.mu.lock().writer_busy = false;
+                    return;
                 }
+                worker_outbox.mu.lock().writer_busy = false;
             }
         });
+    if let Err(e) = spawned {
+        log::warn!("pane {id}: failed to spawn writer: {e}");
+        outbox.close();
+    }
 }
 
 /// Before an agent starts (`claude`, `codex`): its status hooks, so a host where the agent

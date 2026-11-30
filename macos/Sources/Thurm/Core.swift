@@ -758,6 +758,11 @@ final class Core {
                     UInt16(clamping: max(0, col)), UInt16(clamping: max(0, row)), mods)
     }
 
+    func setSmoothScroll(_ pane: PaneKey, active: Bool) {
+        guard let c = clients[pane.host] else { return }
+        thurm_grid_set_smooth_scroll(c, pane.id, active)
+    }
+
     /// Writes `data` to a new private file on `host` (in its daemon's runtime directory).
     /// Returns the path there, or the error.
     func writeTempFile(host: HostId, name: String, data: Data) -> (path: String?, error: String?) {

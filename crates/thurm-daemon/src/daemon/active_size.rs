@@ -256,6 +256,23 @@ impl Daemon {
         true
     }
 
+    /// Updates `wanted` usage timestamp for the current owner (or falls back to `used_by` if
+    /// ownership changed while `pane.state` was contended).
+    pub(super) fn touch_used_for_client(&self, client_id: u64, st: &mut PaneState) {
+        if st.size_owner == Some(client_id)
+            && let Some(w) = st.wanted.get_mut(&client_id)
+            && (st.size_held_by.is_none() || st.size_held_by == Some(client_id))
+            && st.info.size == w.size
+        {
+            w.used = TICK.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let client = self.clients.lock().get(&client_id).cloned();
+        if let Some(client) = client {
+            self.used_by(&client, st);
+        }
+    }
+
     /// `client` takes the pane's size: it holds it when it pages (the phone) or claimed it, and
     /// no longer asks for it.
     fn take_size(&self, st: &mut PaneState, client: &Client) {
@@ -286,6 +303,8 @@ impl Daemon {
         if old == owner {
             return;
         }
+        st.size_owner_atomic
+            .store(owner.unwrap_or(0), Ordering::Release);
         let clients = self.clients.lock();
         for cid in [old, owner].into_iter().flatten() {
             if !st.subscribers.contains_key(&cid) {
