@@ -67,8 +67,9 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertTrue(devices[0].line.hasPrefix("restrict,port-forwarding ecdsa-sha2-nistp256 "))
         let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path),
-                       ["authorized_keys"], "no temporary file left behind")
+        let dirEntries = try FileManager.default.contentsOfDirectory(atPath: file.deletingLastPathComponent().path)
+            .filter { $0 != ".authorized_keys.thurm-lock" }
+        XCTAssertEqual(dirEntries, ["authorized_keys"], "no temporary file left behind")
 
         try PhonePairing.revoke(devices[0], in: file)
         devices = PhonePairing.devices(in: file)
@@ -502,5 +503,181 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertTrue(why2.contains("can't be read"), why2)
         XCTAssertEqual(try Data(contentsOf: dir.appendingPathComponent("pending.json")), garbage)
         XCTAssertEqual(PhonePairing.devices(in: file).map(\.line), [line(key2)])
+    }
+
+    func testRevokeLocalWithPushCleanupRecordsFirstPersistsAcrossFailureAndFlushes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let file = dir.appendingPathComponent(".ssh/authorized_keys")
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
+
+        let (key, deviceName) = try XCTUnwrap(PhonePairing.validDeviceKey(deviceKey))
+        try PhonePairing.add(key: key, device: deviceName, to: file)
+        let device = try XCTUnwrap(PhonePairing.devices(in: file).first)
+
+        // RevokePhone fails (daemon offline): pending cleanup recorded BEFORE key removal stays.
+        var revokeResult: PhonePairing.RevokeResult?
+        PhonePairing.revokeLocalWithPushCleanup(
+            device: device,
+            in: file,
+            pendingStore: store,
+            revokePhone: { name, done in
+                XCTAssertEqual(try? store.contains(name, host: localHost), true,
+                               "pending cleanup must be recorded before authorized_keys mutation")
+                XCTAssertTrue(PhonePairing.devices(in: file).isEmpty, "SSH key must already be removed")
+                done(.failure("daemon disconnected"))
+            },
+            completion: { revokeResult = $0 }
+        )
+        guard case .revokedKeyPushPending(let warn) = revokeResult else {
+            return XCTFail("expected revokedKeyPushPending, got \(String(describing: revokeResult))")
+        }
+        XCTAssertTrue(warn.contains("daemon disconnected"), warn)
+        XCTAssertEqual(store.pending(for: localHost), [deviceName])
+
+        // Once the daemon connects, flushPendingPushRevokes clears it on "Ok".
+        var flushed: [String] = []
+        let doneExp = expectation(description: "flushed local pending revokes")
+        PhonePairing.flushPendingPushRevokes(
+            for: localHost,
+            pendingStore: store,
+            isConnected: { $0 == localHost },
+            revokePhone: { host, name, done in
+                XCTAssertEqual(host, localHost)
+                flushed.append(name)
+                done(.success)
+            },
+            completion: { doneExp.fulfill() }
+        )
+        wait(for: [doneExp], timeout: 2)
+        XCTAssertEqual(flushed, [deviceName])
+        XCTAssertFalse(try store.contains(deviceName, host: localHost))
+    }
+
+    func testRevokeRemoteWithPushCleanupRecordsPerHostAndFlushesOnConnect() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
+
+        var result: PhonePairing.RevokeResult?
+        PhonePairing.revokeRemoteWithPushCleanup(
+            host: "devbox",
+            device: "iPhone",
+            pendingStore: store,
+            revokeRemoteKey: { host, name, done in
+                XCTAssertEqual(try? store.contains(name, host: host), true,
+                               "remote pending cleanup must be recorded before revoke_device")
+                done(.success(()))
+            },
+            revokePhone: { _, _, done in
+                done(.failure("offline"))
+            },
+            completion: { result = $0 }
+        )
+        guard case .revokedKeyPushPending = result else {
+            return XCTFail("expected revokedKeyPushPending, got \(String(describing: result))")
+        }
+        XCTAssertEqual(store.pending(for: "devbox"), ["iPhone"])
+        XCTAssertEqual(store.pending(for: localHost), [])
+
+        // Disconnected flush leaves it pending.
+        let offlineExp = expectation(description: "offline flush")
+        PhonePairing.flushPendingPushRevokes(
+            for: "devbox",
+            pendingStore: store,
+            isConnected: { _ in false },
+            revokePhone: { _, _, _ in XCTFail("must not revoke while disconnected") },
+            completion: { offlineExp.fulfill() }
+        )
+        wait(for: [offlineExp], timeout: 2)
+        XCTAssertEqual(store.pending(for: "devbox"), ["iPhone"])
+
+        // Connected flush completes and clears it.
+        var flushed: [(HostId, String)] = []
+        let onlineExp = expectation(description: "online flush")
+        PhonePairing.flushPendingPushRevokes(
+            for: "devbox",
+            pendingStore: store,
+            isConnected: { $0 == "devbox" },
+            revokePhone: { host, name, done in
+                flushed.append((host, name))
+                done(.success)
+            },
+            completion: { onlineExp.fulfill() }
+        )
+        wait(for: [onlineExp], timeout: 2)
+        XCTAssertEqual(flushed.count, 1)
+        XCTAssertEqual(flushed.first?.0, "devbox")
+        XCTAssertEqual(flushed.first?.1, "iPhone")
+        XCTAssertEqual(store.pending(for: "devbox"), [])
+    }
+
+    func testPendingPushRevokesStoreDecodesLegacyAndPersistsMultiHost0600() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("pending.json")
+        try Data(#"["OldPhone","SecondPhone"]"#.utf8).write(to: file)
+
+        let store = PhonePairing.PendingPushRevokesStore(file: file)
+        XCTAssertTrue(try store.contains("OldPhone"))
+        XCTAssertTrue(try store.contains("SecondPhone", host: localHost))
+        XCTAssertEqual(store.pending(for: localHost), ["OldPhone", "SecondPhone"])
+
+        try store.insert("iPad", host: "studio")
+        let reloaded = PhonePairing.PendingPushRevokesStore(file: file)
+        XCTAssertEqual(reloaded.pending(for: localHost), ["OldPhone", "SecondPhone"])
+        XCTAssertEqual(reloaded.pending(for: "studio"), ["iPad"])
+        let mode = try FileManager.default.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+        XCTAssertEqual(mode, 0o600)
+    }
+
+    func testAddAndRevokeRefuseSymlinkAndLeaveTargetUntouched() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let ssh = dir.appendingPathComponent(".ssh")
+        try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let target = dir.appendingPathComponent("victim.txt")
+        let (key, device) = try XCTUnwrap(PhonePairing.validDeviceKey(deviceKey))
+        let line = "\(PhonePairing.keyOptions) \(key) \(PhonePairing.commentPrefix)\(device)"
+        try (line + "\n").write(to: target, atomically: true, encoding: .utf8)
+
+        let symlink = ssh.appendingPathComponent("authorized_keys")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: target)
+
+        XCTAssertThrowsError(try PhonePairing.add(key: key, device: "AnotherPhone", to: symlink))
+        XCTAssertThrowsError(try PhonePairing.revoke(.init(name: device, line: line), in: symlink))
+        XCTAssertTrue(PhonePairing.devices(in: symlink).isEmpty, "devices(in:) must not follow symlinks")
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: symlink.path)
+        XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeSymbolicLink)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), line + "\n")
+    }
+
+    func testRunProcessOutputTimesOutCleanly() {
+        let start = Date()
+        let out = PhonePairing.runProcessOutput(executable: "/bin/sleep", arguments: ["10"], timeout: 0.2)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertNil(out)
+        XCTAssertLessThan(elapsed, 1.0)
+    }
+
+    func testWithFileLockRejectsNonRegularLockFileWithEINVAL() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let ssh = dir.appendingPathComponent(".ssh")
+        try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = ssh.appendingPathComponent("authorized_keys")
+        let lockFile = ssh.appendingPathComponent(".authorized_keys.thurm-lock")
+        XCTAssertEqual(mkfifo(lockFile.path, 0o600), 0)
+
+        let (key, device) = try XCTUnwrap(PhonePairing.validDeviceKey(deviceKey))
+        XCTAssertThrowsError(try PhonePairing.add(key: key, device: device, to: file)) { err in
+            XCTAssertEqual((err as? POSIXError)?.code, .EINVAL)
+        }
     }
 }

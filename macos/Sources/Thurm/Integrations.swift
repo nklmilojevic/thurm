@@ -12,16 +12,34 @@ final class Integrations: NSObject, NSMenuDelegate {
     private var nvim: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/thurm-nvim") }
     private var launchAgent: URL { home.appendingPathComponent("Library/LaunchAgents/com.thurm.daemon.plist") }
 
+    private var cachedHooks: [HookAgent] = []
+    private var cachedSkills: [SkillTarget] = []
+    private var statusRefreshInFlight = false
+    private weak var activeMenu: NSMenu?
+
     /// Migrates an existing LaunchAgent that still points at this bundle's old flat
     /// `Contents/Helpers/thurmd` to the nested `Thurm Daemon.app` executable and adds
-    /// `AssociatedBundleIdentifiers` for macOS Local Network Privacy. Only touches a plist
-    /// belonging to this app bundle; does not bootout (the running daemon upgrades in place).
+    /// `AssociatedBundleIdentifiers` for macOS Local Network Privacy. Only touches a regular
+    /// plist belonging to this app bundle (refuses symlinks).
+    ///
+    /// Note: `launchctl bootout`/`bootstrap` is intentionally NOT called during automatic launch
+    /// migration because `bootout` kills the running `thurmd` and every live terminal PTY.
+    /// Instead, the running daemon upgrades in place (`upgradeDaemonInPlace`) and `launchd` picks
+    /// up the migrated plist on next login (or on explicit `install-launchd`).
     func migrateLaunchAgentIfNeeded() {
         let oldPath = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/thurmd").path
         let newPath = Bundle.main.bundleURL
             .appendingPathComponent("Contents/Helpers/\(Core.bundledDaemonRelativePath)").path
+        migrateLaunchAgentIfNeeded(oldPath: oldPath, newPath: newPath, launchAgent: launchAgent,
+                                   bundleId: Bundle.main.bundleIdentifier)
+        if fm.isExecutableFile(atPath: cli.path) {
+            refreshStatusAsync()
+        }
+    }
+
+    func migrateLaunchAgentIfNeeded(oldPath: String, newPath: String, launchAgent: URL, bundleId: String?) {
         guard fm.isExecutableFile(atPath: newPath),
-              let data = fm.contents(atPath: launchAgent.path),
+              let data = try? PhonePairing.readRegularFileData(launchAgent),
               var plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
               var args = plist["ProgramArguments"] as? [String],
               args.first == oldPath
@@ -29,9 +47,10 @@ final class Integrations: NSObject, NSMenuDelegate {
         args[0] = newPath
         plist["ProgramArguments"] = args
         if plist["AssociatedBundleIdentifiers"] == nil {
-            plist["AssociatedBundleIdentifiers"] = [Bundle.main.bundleIdentifier ?? "com.thurm.terminal"]
+            plist["AssociatedBundleIdentifiers"] = [bundleId ?? "com.thurm.terminal"]
         }
         do {
+            try PhonePairing.ensureNotSymlink(launchAgent)
             let updated = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             try updated.write(to: launchAgent, options: .atomic)
             tlog("migrated LaunchAgent \(launchAgent.lastPathComponent) to Thurm Daemon.app")
@@ -47,13 +66,25 @@ final class Integrations: NSObject, NSMenuDelegate {
     // MARK: Menu
 
     func menuNeedsUpdate(_ menu: NSMenu) {
+        activeMenu = menu
+        populateMenu(menu)
+        refreshStatusAsync()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        if activeMenu === menu {
+            activeMenu = nil
+        }
+    }
+
+    private func populateMenu(_ menu: NSMenu) {
         menu.removeAllItems()
         let cliLink = installedCLILink()
         add(menu, cliLink == nil ? "Install Command-Line Tool" : "Uninstall Command-Line Tool",
             on: cliLink != nil, tip: cliLink.map { "Linked at \($0.path)" }) { [self] in
             cliLink == nil ? installCLI() : uninstallCLI(cliLink!)
         }
-        for agent in hookStatus() where agent.present {
+        for agent in cachedHooks where agent.present {
             let complete = agent.installed == agent.total
             let title = complete ? "Uninstall \(agent.name) Hooks" : "Install \(agent.name) Hooks"
             add(menu, title, on: complete, tip: "Agent status in tabs and the sidebar (\(agent.path))") { [self] in
@@ -61,7 +92,7 @@ final class Integrations: NSObject, NSMenuDelegate {
             }
         }
         // A skill of the user's own by that name is theirs to keep.
-        let skills = skillStatus().filter { $0.present && $0.state != "other" }
+        let skills = cachedSkills.filter { $0.present && $0.state != "other" }
         if !skills.isEmpty {
             let on = skills.allSatisfy { $0.state == "current" }
             let names = skills.map(\.name).joined(separator: ", ")
@@ -74,6 +105,24 @@ final class Integrations: NSObject, NSMenuDelegate {
         add(menu, agentOn ? "Don't Start Daemon at Login" : "Start Daemon at Login", on: agentOn,
             tip: "Sessions are running before Thurm is opened") { [self] in
             run(["daemon", agentOn ? "uninstall-launchd" : "install-launchd"], title: "Daemon at Login")
+        }
+    }
+
+    private func refreshStatusAsync() {
+        guard !statusRefreshInFlight else { return }
+        statusRefreshInFlight = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let hooks = self.hookStatus()
+            let skills = self.skillStatus()
+            DispatchQueue.main.async {
+                self.statusRefreshInFlight = false
+                self.cachedHooks = hooks
+                self.cachedSkills = skills
+                if let menu = self.activeMenu {
+                    self.populateMenu(menu)
+                }
+            }
         }
     }
 
@@ -116,10 +165,16 @@ final class Integrations: NSObject, NSMenuDelegate {
         }
         let global = cliLinkCandidates[1]
         let globalNvim = global.deletingLastPathComponent().appendingPathComponent("thurm-nvim")
-        admin("mkdir -p /usr/local/bin && ln -sf \(quoted(cli.path)) \(quoted(global.path))"
-              + " && { [ ! -e \(quoted(globalNvim.path)) ] || [ -L \(quoted(globalNvim.path)) ]; }"
-              + " && ln -sf \(quoted(nvim.path)) \(quoted(globalNvim.path))",
+        admin(Self.globalInstallScript(cli: cli.path, global: global.path, nvim: nvim.path, globalNvim: globalNvim.path),
               done: "Linked \(global.path) → \(cli.path).")
+    }
+
+    static func globalInstallScript(cli: String, global: String, nvim: String, globalNvim: String) -> String {
+        let dir = URL(fileURLWithPath: global).deletingLastPathComponent().path
+        return "mkdir -p \(quoted(dir))"
+            + " && { [ ! -e \(quoted(global)) ] || [ -L \(quoted(global)) ]; }"
+            + " && ln -sfn \(quoted(cli)) \(quoted(global))"
+            + " && if [ ! -e \(quoted(globalNvim)) ] || [ -L \(quoted(globalNvim)) ]; then ln -sfn \(quoted(nvim)) \(quoted(globalNvim)); fi"
     }
 
     /// `thurm-nvim` next to the CLI's link `link`, unless a file of the user's own is there.
@@ -208,22 +263,34 @@ final class Integrations: NSObject, NSMenuDelegate {
 
     // MARK: Running things
 
-    private func capture(_ args: [String]) -> (ok: Bool, output: String) {
-        let p = Process()
-        p.executableURL = cli
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        do { try p.run() } catch { return (false, error.localizedDescription) }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return (p.terminationStatus == 0, String(decoding: data, as: UTF8.self))
+    private func capture(_ args: [String], timeout: TimeInterval = 3) -> (ok: Bool, output: String) {
+        switch BoundedProcess.run(executable: cli.path, arguments: args, combineStderr: true, timeout: timeout) {
+        case .exited(let status, let data):
+            return (status == 0, String(decoding: data, as: UTF8.self))
+        case .timedOut:
+            return (false, "Timed out.")
+        case .outputLimitExceeded:
+            return (false, "Output exceeded limit.")
+        case .launchFailed(let message):
+            return (false, message)
+        }
     }
 
     private func run(_ args: [String], title: String) {
-        let (ok, out) = capture(args)
-        report(title, out.trimmingCharacters(in: .whitespacesAndNewlines), ok: ok)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let (ok, out) = self.capture(args, timeout: 15)
+            let hooks = self.hookStatus()
+            let skills = self.skillStatus()
+            DispatchQueue.main.async {
+                self.cachedHooks = hooks
+                self.cachedSkills = skills
+                if let menu = self.activeMenu {
+                    self.populateMenu(menu)
+                }
+                self.report(title, out.trimmingCharacters(in: .whitespacesAndNewlines), ok: ok)
+            }
+        }
     }
 
     private func admin(_ script: String, done: String) {
@@ -237,8 +304,12 @@ final class Integrations: NSObject, NSMenuDelegate {
         }
     }
 
-    private func quoted(_ s: String) -> String {
+    static func quoted(_ s: String) -> String {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func quoted(_ s: String) -> String {
+        Self.quoted(s)
     }
 
     private func report(_ title: String, _ message: String, ok: Bool) {

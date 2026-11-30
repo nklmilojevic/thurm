@@ -25,13 +25,26 @@ struct TailscaleStatus: Equatable {
     var controlURL: String
     var serveSocket: String?
 
+    static func isAllowedWebURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host, !host.isEmpty
+        else { return false }
+        return true
+    }
+
+    static func validWebURL(_ string: String) -> URL? {
+        guard let url = URL(string: string), isAllowedWebURL(url) else { return nil }
+        return url
+    }
+
     init?(json: Any?) {
         guard let d = json as? [String: Any], let state = jsonString(d["state"]) else { return nil }
         self.state = state
         error = jsonString(d["error"])
         hostname = jsonString(d["hostname"]) ?? ""
         dnsName = jsonString(d["dns_name"])
-        authURL = jsonString(d["auth_url"]).flatMap(URL.init(string:))
+        authURL = jsonString(d["auth_url"]).flatMap(TailscaleStatus.validWebURL)
         let account = d["account"] as? [String: Any]
         self.account = jsonString(account?["login_name"])
         tailnet = jsonString(d["tailnet_name"])
@@ -183,12 +196,14 @@ final class TailscaleService: ObservableObject {
     }
 
     func signIn() {
-        if let url = status?.authURL {
+        if let url = status?.authURL, TailscaleStatus.isAllowedWebURL(url) {
             NSWorkspace.shared.open(url)
             return
         }
         run("TailscaleLogin", busy: "Asking Tailscale for a sign-in link\u{2026}") { status in
-            if let url = status.authURL { NSWorkspace.shared.open(url) }
+            if let url = status.authURL, TailscaleStatus.isAllowedWebURL(url) {
+                NSWorkspace.shared.open(url)
+            }
         }
     }
 
@@ -243,9 +258,10 @@ final class TailscaleService: ObservableObject {
         guard notices.shouldPost(s, enabled: SessionManager.shared.config.notificationsEnabled) else { return }
         switch s.state {
         case "needs_login":
+            let url = s.authURL.flatMap { TailscaleStatus.isAllowedWebURL($0) ? $0 : nil }
             Notifications.shared.post(id: "tailscale", title: "Sign in to Tailscale",
                                       body: "Thurm needs you to sign in before your devices can reach \(s.hostname) over the tailnet.",
-                                      url: s.authURL)
+                                      url: url)
         case "needs_machine_auth":
             Notifications.shared.post(id: "tailscale", title: "Approve \(s.hostname) in \(s.serverName)",
                                       body: "Your tailnet requires an admin to approve new devices.",

@@ -10,13 +10,156 @@ protocol CoreDelegate: AnyObject {
 /// Identifies one connection. Passed as the C callback context so that events from an old,
 /// already replaced connection (e.g. its late "Disconnected") can be ignored, and so events
 /// and frames reach the right host's model.
-/// Tokens are intentionally never freed: the Rust side may still hold the pointer.
+/// Owned by the Rust client context and released by `coreTokenDropCallback` via
+/// `thurm_client_set_ctx_drop`.
 final class ConnectionToken {
     let host: HostId
     let epoch: Int
     init(host: HostId, epoch: Int) {
         self.host = host
         self.epoch = epoch
+    }
+}
+
+enum BoundedProcessResult: Equatable {
+    case exited(status: Int32, output: Data)
+    case timedOut
+    case outputLimitExceeded
+    case launchFailed(String)
+}
+
+/// Runs a subprocess off any pipe-buffer deadlock with a hard wall-clock timeout
+/// (`SIGTERM`, then `SIGKILL` after 100 ms) and a bounded stdout/stderr byte limit.
+enum BoundedProcess {
+    private final class OutputBuffer {
+        private let lock = NSLock()
+        private var data = Data()
+        private var exceeded = false
+
+        var isExceeded: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return exceeded
+        }
+
+        func append(bytes: UnsafePointer<UInt8>, count: Int, maxBytes: Int) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if data.count + count > maxBytes {
+                exceeded = true
+                return false
+            }
+            data.append(bytes, count: count)
+            return true
+        }
+
+        func get() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return data
+        }
+    }
+
+    private static func terminateProcess(_ process: Process, pid: Int32, exited: DispatchSemaphore) {
+        process.terminate()
+        if exited.wait(timeout: .now() + 0.1) == .timedOut, process.isRunning, pid > 0 {
+            kill(pid, SIGKILL)
+            _ = exited.wait(timeout: .now() + 0.2)
+        }
+    }
+
+    static func run(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        combineStderr: Bool = false,
+        timeout: TimeInterval,
+        maxBytes: Int = 4 * 1024 * 1024
+    ) -> BoundedProcessResult {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = arguments
+        if let environment { p.environment = environment }
+        let pipe = Pipe()
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = pipe
+        p.standardError = combineStderr ? pipe : FileHandle.nullDevice
+
+        let exited = DispatchSemaphore(value: 0)
+        let readDone = DispatchSemaphore(value: 0)
+        let wakeup = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in
+            exited.signal()
+            wakeup.signal()
+        }
+
+        do {
+            try p.run()
+        } catch {
+            p.terminationHandler = nil
+            return .launchFailed(error.localizedDescription)
+        }
+
+        let pid = p.processIdentifier
+        let limit = max(0, maxBytes)
+        let buffer = OutputBuffer()
+        let reader = pipe.fileHandleForReading
+        DispatchQueue.global(qos: .utility).async {
+            let fd = reader.fileDescriptor
+            var chunk = [UInt8](repeating: 0, count: 8192)
+            var remaining = limit
+            var hitLimit = false
+            while true {
+                let toRead = remaining < chunk.count ? remaining + 1 : chunk.count
+                let n = chunk.withUnsafeMutableBytes { raw in
+                    Darwin.read(fd, raw.baseAddress, toRead)
+                }
+                if n > 0 {
+                    let appended = chunk.withUnsafeBufferPointer { ptr in
+                        guard let base = ptr.baseAddress else { return false }
+                        return buffer.append(bytes: base, count: n, maxBytes: limit)
+                    }
+                    if !appended {
+                        hitLimit = true
+                        break
+                    }
+                    remaining -= n
+                } else if n == 0 {
+                    break
+                } else if errno != EINTR {
+                    break
+                }
+            }
+            try? reader.close()
+            readDone.signal()
+            if hitLimit {
+                wakeup.signal()
+            }
+        }
+
+        if wakeup.wait(timeout: .now() + max(0, timeout)) == .timedOut {
+            terminateProcess(p, pid: pid, exited: exited)
+            _ = readDone.wait(timeout: .now() + 0.2)
+            return buffer.isExceeded ? .outputLimitExceeded : .timedOut
+        }
+
+        if buffer.isExceeded {
+            if exited.wait(timeout: .now() + 0.05) == .timedOut {
+                terminateProcess(p, pid: pid, exited: exited)
+            }
+            _ = readDone.wait(timeout: .now() + 0.2)
+            if !p.isRunning { p.waitUntilExit() }
+            return .outputLimitExceeded
+        }
+
+        p.waitUntilExit()
+        if readDone.wait(timeout: .now() + max(0.5, timeout)) == .timedOut {
+            return buffer.isExceeded ? .outputLimitExceeded : .timedOut
+        }
+        if buffer.isExceeded {
+            return .outputLimitExceeded
+        }
+        return .exited(status: p.terminationStatus, output: buffer.get())
     }
 }
 
@@ -108,6 +251,11 @@ private let coreFrameCallback: thurm_frame_cb = { ctx, pane in
     Core.shared.markDirty(PaneKey(token.host, pane))
 }
 
+let coreTokenDropCallback: thurm_ctx_drop_cb = { ctx in
+    guard let ctx else { return }
+    Unmanaged<ConnectionToken>.fromOpaque(ctx).release()
+}
+
 /// Thin Swift wrapper around the `thurm_*` C API exported by the Rust core: one connection
 /// per daemon (this Mac's, and each connected remote host's through its tunnel).
 final class Core {
@@ -120,7 +268,7 @@ final class Core {
     var lastError: String?
 
     private var epochs: [HostId: Int] = [:]
-    private var tokens: [ConnectionToken] = []
+    private(set) weak var lastCreatedToken: ConnectionToken?
 
     private let dirtyLock = NSLock()
     private var dirtyPanes = Set<PaneKey>()
@@ -135,6 +283,8 @@ final class Core {
     var isConnected: Bool { clients[localHost] != nil }
 
     func isConnected(_ host: HostId) -> Bool { clients[host] != nil }
+
+    func connectionEpoch(for host: HostId) -> Int { epochs[host] ?? 0 }
 
     /// Remote hosts with a live connection.
     var connectedRemotes: [HostId] { clients.keys.filter { $0 != localHost }.sorted() }
@@ -185,8 +335,8 @@ final class Core {
         let epoch = (epochs[host] ?? 0) + 1
         epochs[host] = epoch
         let token = ConnectionToken(host: host, epoch: epoch)
-        tokens.append(token)
-        return Unmanaged.passUnretained(token).toOpaque()
+        lastCreatedToken = token
+        return Unmanaged.passRetained(token).toOpaque()
     }
 
     /// Maximum number of recently hidden panes kept subscribed & warm per daemon connection.
@@ -213,9 +363,11 @@ final class Core {
             thurm_string_free(e)
         }
         guard let c = result else {
+            Unmanaged<ConnectionToken>.fromOpaque(ctx).release()
             tlog("connect failed: \(lastError ?? "unknown error")")
             return false
         }
+        thurm_client_set_ctx_drop(c, coreTokenDropCallback)
         thurm_set_warm_limit(c, Core.warmPaneLimit)
         clients[localHost] = c
         lastError = nil
@@ -236,7 +388,11 @@ final class Core {
             message = String(cString: e)
             thurm_string_free(e)
         }
-        guard let c = result else { return message ?? "cannot connect" }
+        guard let c = result else {
+            Unmanaged<ConnectionToken>.fromOpaque(ctx).release()
+            return message ?? "cannot connect"
+        }
+        thurm_client_set_ctx_drop(c, coreTokenDropCallback)
         thurm_set_warm_limit(c, Core.warmPaneLimit)
         clients[host] = c
         return nil

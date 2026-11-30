@@ -273,6 +273,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             DispatchQueue.main.async { self?.content.needsLayout = true }
         }
         applyConfig()
+        syncTabMetadata(selectedTab)
         updateTitle()
     }
 
@@ -300,6 +301,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
         tab.applyConfigIfNeeded()
         syncRemoteOverlays(in: tab)
+        syncTabMetadata(tab)
         tabSplit?.setContent(tab.content)
 
         if focus, let window, let view = tab.content.focusedView,
@@ -369,6 +371,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             let next = selectedTab
             next.applyConfigIfNeeded()
             syncRemoteOverlays(in: next)
+            syncTabMetadata(next)
             tabSplit?.setContent(next.content)
             if let window, let view = next.content.focusedView,
                !((window.firstResponder as? NSView)?.isDescendant(of: next.content) ?? false) {
@@ -429,6 +432,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let active = selectedTab
         active.applyConfigIfNeeded()
         syncRemoteOverlays(in: active)
+        syncTabMetadata(active)
         tabSplit?.setContent(active.content)
         if let window, let view = active.content.focusedView,
            !((window.firstResponder as? NSView)?.isDescendant(of: active.content) ?? false) {
@@ -453,6 +457,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             }
         }
         selectedTab.applyConfigIfNeeded()
+        syncRemoteOverlays(in: selectedTab)
+        syncTabMetadata(selectedTab)
         tabSplit?.setContent(selectedTab.content)
         if let window, let view = selectedTab.content.focusedView,
            !((window.firstResponder as? NSView)?.isDescendant(of: selectedTab.content) ?? false) {
@@ -488,6 +494,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private func syncRemoteOverlays(in tab: TabItem) {
         for view in tab.content.views.values where view.pane.isRemote {
             view.setOffline(Remotes.shared.offlineMessage(view.pane.host))
+        }
+    }
+
+    private func syncTabMetadata(_ tab: TabItem) {
+        tab.content.refreshHeaders()
+        for (key, view) in tab.content.views {
+            view.setProgress(TerminalView.shownProgress(SessionManager.shared.panes[key]))
         }
     }
 
@@ -568,6 +581,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         (window as? TerminalWindow)?.hidesTitle = cfg.sidebarTabs && cfg.paneHeaders
         (window as? TerminalWindow)?.sidebarActiveOnly = cfg.sidebarActiveOnly
         sidebar?.backgroundColor = cfg.sidebarColor
+        sidebar?.syncAgeTimer()
         // The quick terminal's rounded corners need a transparent window.
         if opacity < 1 || isQuick {
             window.isOpaque = false

@@ -757,4 +757,168 @@ final class FastWorkspaceSwitchTests: XCTestCase {
         XCTAssertNotNil(c.tabSplit)
         XCTAssertEqual(c.content.focusedPane, pane(1))
     }
+
+    func testFastPathWorkspaceSwitchUpdatesElsewhereAndWorkspaceInAllWorkspacesAndByHost() throws {
+        let wsA = manager.makeWorkspace(name: "alpha")
+        let wsB = manager.makeWorkspace(name: "beta")
+        wsB.hiddenTabs = [
+            TabLayout(title: "b1", root: .pane(pane(21)), focused: 21, zoomed: nil),
+        ]
+        for id: UInt64 in [1, 21] {
+            manager.panes[pane(id)] = PaneInfo(json: ["id": id, "title": "pane-\(id)"])
+        }
+
+        let c = makeSingleWindow(workspace: wsA, paneIDs: [1])
+        let sidebar = try XCTUnwrap(c.sidebar)
+        let outline = try XCTUnwrap(findOutline(in: sidebar.view))
+
+        func verify(modeName: String) throws {
+            // Cold switch A -> B so A becomes cached/parked, then back B -> A so BOTH are cached/visited!
+            manager.switchWorkspace(in: c, to: wsB)
+            sidebar.reload()
+            manager.switchWorkspace(in: c, to: wsA)
+            sidebar.reload()
+
+            func group(named name: String) throws -> SidebarGroup {
+                let groups = (0..<outline.numberOfRows).compactMap { outline.item(atRow: $0) as? SidebarGroup }
+                return try XCTUnwrap(groups.first { $0.name == name }, "\(modeName): missing group \(name)")
+            }
+
+            // On A: A's group is local (elsewhere == false), B's group is elsewhere with workspace == wsB.id.
+            let gA1 = try group(named: "alpha")
+            let gB1 = try group(named: "beta")
+            XCTAssertFalse(gA1.elsewhere, modeName)
+            XCTAssertNil(gA1.workspace, modeName)
+            XCTAssertTrue(gB1.elsewhere, modeName)
+            XCTAssertEqual(gB1.workspace, wsB.id, modeName)
+            XCTAssertTrue(TabSidebarViewController.allowsDrop(into: gA1, at: 0, pinned: false, ownPinnedRows: 0))
+            XCTAssertFalse(TabSidebarViewController.allowsDrop(into: gB1, at: 0, pinned: false, ownPinnedRows: 0))
+
+            // Fast-path switch to visited wsB (same outline identities and group names!).
+            manager.switchWorkspace(in: c, to: wsB)
+            sidebar.reload()
+
+            let gA2 = try group(named: "alpha")
+            let gB2 = try group(named: "beta")
+            XCTAssertTrue(gA2 === gA1, "\(modeName): fast path should keep retained SidebarGroup identity")
+            XCTAssertTrue(gB2 === gB1, "\(modeName): fast path should keep retained SidebarGroup identity")
+            XCTAssertTrue(gA2.elsewhere, modeName)
+            XCTAssertEqual(gA2.workspace, wsA.id, modeName)
+            XCTAssertFalse(gB2.elsewhere, modeName)
+            XCTAssertNil(gB2.workspace, modeName)
+            XCTAssertFalse(TabSidebarViewController.allowsDrop(into: gA2, at: 0, pinned: false, ownPinnedRows: 0))
+            XCTAssertTrue(TabSidebarViewController.allowsDrop(into: gB2, at: 0, pinned: false, ownPinnedRows: 0))
+
+            // Switch back to A before testing next mode.
+            manager.switchWorkspace(in: c, to: wsA)
+            sidebar.reload()
+        }
+
+        manager.config.sidebarAllWorkspaces = true
+        manager.config.sidebarByHost = false
+        try verify(modeName: "sidebarAllWorkspaces")
+
+        manager.config.sidebarAllWorkspaces = false
+        manager.config.sidebarByHost = true
+        try verify(modeName: "sidebarByHost")
+    }
+
+    func testAgeTimerRunsOnlyWhenSidebarActiveOnlyAndVisible() throws {
+        let ws = manager.makeWorkspace(name: "main")
+        let c = makeSingleWindow(workspace: ws, paneIDs: [1])
+        let window = try XCTUnwrap(c.window)
+        let split = try XCTUnwrap(c.tabSplit)
+        let sidebar = try XCTUnwrap(c.sidebar)
+
+        // Ensure window is visible and sidebar expanded.
+        split.splitViewItems[0].isCollapsed = false
+        window.makeKeyAndOrderFront(nil)
+        sidebar.reload()
+        XCTAssertFalse(sidebar.isAgeTimerRunning, "ageTimer must not run when sidebarActiveOnly is false")
+
+        // Enable sidebarActiveOnly: timer starts with tolerance 0.25.
+        manager.config.sidebarActiveOnly = true
+        sidebar.reload()
+        XCTAssertTrue(sidebar.isAgeTimerRunning, "ageTimer must run when sidebarActiveOnly is true and visible")
+
+        // Collapsing / hiding sidebar stops timer immediately.
+        sidebar.view.isHidden = true
+        XCTAssertFalse(sidebar.isAgeTimerRunning, "ageTimer must stop when sidebar view is hidden")
+        sidebar.view.isHidden = false
+        XCTAssertTrue(sidebar.isAgeTimerRunning, "ageTimer must resume when sidebar view unhides")
+
+        split.splitViewItems[0].isCollapsed = true
+        XCTAssertFalse(sidebar.isAgeTimerRunning, "ageTimer must stop when sidebar split item collapses")
+        split.splitViewItems[0].isCollapsed = false
+        XCTAssertTrue(sidebar.isAgeTimerRunning, "ageTimer must resume when sidebar split item expands")
+
+        // Disabling sidebarActiveOnly stops timer immediately.
+        manager.config.sidebarActiveOnly = false
+        sidebar.reload()
+        XCTAssertFalse(sidebar.isAgeTimerRunning, "ageTimer must stop when sidebarActiveOnly is disabled")
+
+        // Re-enable then close/hide window -> timer stops.
+        manager.config.sidebarActiveOnly = true
+        sidebar.reload()
+        XCTAssertTrue(sidebar.isAgeTimerRunning)
+        window.orderOut(nil)
+        sidebar.syncAgeTimer()
+        XCTAssertFalse(sidebar.isAgeTimerRunning, "ageTimer must stop when window is not visible")
+    }
+
+    func testParkedWorkspaceSidebarHeaderAndProgressRefreshOnUpdateAndRestore() throws {
+        let savedHeaders = manager.config.paneHeaders
+        defer { manager.config.paneHeaders = savedHeaders }
+        manager.config.paneHeaders = true
+        manager.config.sidebarAllWorkspaces = true
+
+        let wsA = manager.makeWorkspace(name: "alpha")
+        let wsB = manager.makeWorkspace(name: "beta")
+        wsB.hiddenTabs = [
+            TabLayout(title: nil, root: .pane(pane(20)), focused: 20, zoomed: nil),
+        ]
+        manager.panes[pane(1)] = PaneInfo(json: ["id": 1, "title": "local-initial"])
+        manager.panes[pane(20)] = PaneInfo(json: ["id": 20, "title": "parked-initial", "cwd": "/tmp/one"])
+
+        let c = makeSingleWindow(workspace: wsA, paneIDs: [1])
+        c.applyConfig()
+        let sidebar = try XCTUnwrap(c.sidebar)
+        let outline = try XCTUnwrap(findOutline(in: sidebar.view))
+
+        // Visit wsB so its TabItem/TabContentView/TerminalView are parked warm, then switch back to wsA.
+        manager.switchWorkspace(in: c, to: wsB)
+        let parkedTab = try XCTUnwrap(c.tabs.first)
+        let parkedView = try XCTUnwrap(parkedTab.content.views[pane(20)])
+        manager.switchWorkspace(in: c, to: wsA)
+        sidebar.reload()
+
+        // Update the parked pane's title, cwd, git, and progress while wsB is parked!
+        let updated = try XCTUnwrap(PaneInfo(json: [
+            "id": 20,
+            "title": "parked-updated",
+            "cwd": "/tmp/two",
+            "git": ["root": "/tmp/two", "branch": "feat/parked", "added": 7, "removed": 2],
+            "progress": ["state": "normal", "percent": 65],
+        ]))
+        manager.paneInfoUpdated(updated)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        let parkedBoxes = (0..<outline.numberOfRows).compactMap { outline.item(atRow: $0) as? TabBox }
+        let parkedRow = try XCTUnwrap(parkedBoxes.first { $0.tab.tab === parkedTab })
+        XCTAssertEqual(parkedRow.tab.title, "parked-updated")
+        XCTAssertEqual(parkedRow.tab.subtitle, "/t/two")
+        XCTAssertEqual(parkedRow.tab.branch, "feat/parked")
+        XCTAssertEqual(parkedRow.tab.added, 7)
+        XCTAssertEqual(parkedRow.tab.removed, 2)
+        XCTAssertEqual(parkedRow.tab.progress, ProgressReport(state: .normal, percent: 65))
+
+        // Switch back to wsB: cached TabItem's PaneHeader and TerminalView ProgressBarView must reflect updated info!
+        manager.switchWorkspace(in: c, to: wsB)
+        XCTAssertTrue(c.selectedTab === parkedTab)
+        let headers = parkedTab.content.subviews.compactMap { $0 as? PaneHeader }
+        let headerLabels = headers.flatMap { $0.subviews.compactMap { $0 as? NSTextField } }.map(\.stringValue)
+        XCTAssertTrue(headerLabels.contains("parked-updated"), "pane header must refresh: \(headerLabels)")
+        let progressBars = parkedView.subviews.compactMap { $0 as? ProgressBarView }
+        XCTAssertEqual(progressBars.first?.report, ProgressReport(state: .normal, percent: 65))
+    }
 }
