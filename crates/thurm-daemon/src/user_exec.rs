@@ -2,7 +2,7 @@
 //! a key, and `[[on]]` hooks on events.
 
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ pub struct Launch<'a> {
 /// Starts `launch` and returns once it runs. A thread waits for it; when it fails, `on_failure`
 /// gets the exit status and the end of its stderr.
 pub fn start(launch: Launch, on_failure: impl FnOnce(String) + Send + 'static) -> io::Result<()> {
-    let mut cmd = command(&launch);
+    let mut cmd = command(&launch)?;
     cmd.stdin(if launch.stdin.is_some() {
         Stdio::piped()
     } else {
@@ -73,7 +73,7 @@ pub fn start(launch: Launch, on_failure: impl FnOnce(String) + Send + 'static) -
 /// Starts `launch` with its standard input, output and error piped, in a process group of
 /// its own (the child's pid), and returns it: for a program that runs alongside the daemon.
 pub fn spawn_piped(launch: Launch) -> io::Result<std::process::Child> {
-    let mut cmd = command(&launch);
+    let mut cmd = command(&launch)?;
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -98,7 +98,7 @@ pub fn run(
     timeout: Option<Duration>,
     cancel: &dyn Fn() -> bool,
 ) -> io::Result<ExecResult> {
-    let mut cmd = command(&launch);
+    let mut cmd = command(&launch)?;
     cmd.stdin(if launch.stdin.is_some() {
         Stdio::piped()
     } else {
@@ -240,31 +240,51 @@ fn tail(r: &mut impl Read) -> Vec<u8> {
     kept.into()
 }
 
-fn command(launch: &Launch) -> Command {
-    let mut words = launch.argv.iter().enumerate().map(|(i, a)| {
-        // The program may be written from home, like a path in the config.
-        if i == 0 && a.starts_with("~/") {
-            shell::shell_quote(&thurm_config::expand_home(a).display().to_string())
-        } else {
-            shell::shell_quote(a)
-        }
-    });
-    let program = words.next().unwrap_or_default();
-    let args: Vec<String> = words.collect();
+fn build_command_line(shell: &str, argv: &[String], cli_dir: Option<&Path>) -> io::Result<String> {
+    let Some((first, rest)) = argv.split_first() else {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
+    };
+    if first.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty command"));
+    }
+    let map_err = |e| io::Error::new(io::ErrorKind::InvalidInput, e);
+    // The program may be written from home, like a path in the config.
+    let expanded;
+    let prog_raw = if first.starts_with("~/") {
+        expanded = thurm_config::expand_home(first).display().to_string();
+        expanded.as_str()
+    } else {
+        first.as_str()
+    };
+    let program = shell::try_quote_for_shell(shell, prog_raw).map_err(map_err)?;
+    let mut args = Vec::with_capacity(rest.len());
+    for a in rest {
+        args.push(shell::try_quote_for_shell(shell, a).map_err(map_err)?);
+    }
     // The login shell sets the user's PATH; the `thurm` CLI next to the daemon goes after it,
-    // as it does in panes. `env` keeps the line the same in every shell, fish included.
-    let path = match shell::cli_dir() {
+    // as it does in panes. `env` updates PATH identically across POSIX shells and fish, and
+    // `/bin/sh -c '<POSIX_EXEC_SH>' sh` keeps `-u` / `FOO=bar` program names out of `env` while
+    // running leading-`-` commands portably across `dash` and other POSIX shells without `exec --`.
+    let path = match cli_dir {
         Some(dir) => format!(
             "PATH=\"$PATH\":{}",
-            shell::shell_quote(&dir.display().to_string())
+            shell::try_quote_for_shell(shell, &dir.display().to_string()).map_err(map_err)?
         ),
         None => "PATH=\"$PATH\"".to_owned(),
     };
-    let line = std::iter::once(format!("exec env {path} {program}"))
-        .chain(args)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let mut cmd = Command::new(shell::user_shell());
+    let mut parts = Vec::with_capacity(args.len() + 1);
+    parts.push(format!(
+        "exec env {path} /bin/sh -c '{}' sh {program}",
+        shell::POSIX_EXEC_SH
+    ));
+    parts.extend(args);
+    Ok(parts.join(" "))
+}
+
+fn command(launch: &Launch) -> io::Result<Command> {
+    let shell = shell::user_shell();
+    let line = build_command_line(&shell, launch.argv, shell::cli_dir().as_deref())?;
+    let mut cmd = Command::new(shell);
     cmd.args(["-l", "-c", &line]);
     cmd.env_remove(thurm_proto::ENV_OSC7577_TOKEN);
     let cwd = launch
@@ -278,7 +298,7 @@ fn command(launch: &Launch) -> Command {
     cmd.envs(launch.env.iter().map(|(k, v)| (k, v)));
     // Its own process group: a signal for the daemon's group is not for it.
     std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    cmd
+    Ok(cmd)
 }
 
 #[cfg(test)]
@@ -462,5 +482,183 @@ mod tests {
         assert!(!r.ok);
         assert_eq!(r.stdout, "started\n");
         assert!(at.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn build_command_line_rejects_empty_and_nul_and_protects_env_and_fish() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for shell in ["/bin/sh", "/bin/dash", "/usr/bin/fish"] {
+            let err = build_command_line(shell, &[], None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let err = build_command_line(shell, &[String::new()], None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let err = build_command_line(shell, &["a\0b".into()], None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let err = build_command_line(shell, &["echo".into(), "x\0y".into()], None).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            let err = build_command_line(shell, &["echo".into()], Some(Path::new("/tmp/bad\0dir")))
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+            let line_u = build_command_line(shell, &["-u".into(), "PATH".into()], None).unwrap();
+            assert!(line_u.contains(shell::POSIX_EXEC_SH), "{shell}: {line_u}");
+            assert!(line_u.contains("' sh -u PATH"), "{shell}: {line_u}");
+            assert!(!line_u.contains("exec --"), "{shell}: {line_u}");
+            let line_eq =
+                build_command_line(shell, &["FOO=bar".into(), "id".into()], None).unwrap();
+            assert!(line_eq.contains(shell::POSIX_EXEC_SH), "{shell}: {line_eq}");
+            assert!(line_eq.contains("' sh FOO=bar id"), "{shell}: {line_eq}");
+        }
+
+        // `start` fails cleanly with InvalidInput on empty argv.
+        let err = start(
+            Launch {
+                argv: &[],
+                cwd: None,
+                env: vec![],
+                stdin: None,
+            },
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
+        // Execute against real `/bin/sh`, `/bin/dash` (when available), and `fish` (when available).
+        let dir = std::env::temp_dir().join(format!("thurm-uexec-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cli_dir = dir.join("cli dir'with\\quote");
+        let bin_dir = dir.join("bin");
+        let rel_dir = dir.join("-dir");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&rel_dir).unwrap();
+        let dash_prog = bin_dir.join("-dashprog");
+        std::fs::write(&dash_prog, "#!/bin/sh\nprintf 'PATH|%s' \"$1\" > \"$2\"\n").unwrap();
+        std::fs::set_permissions(&dash_prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let rel_prog = rel_dir.join("prog");
+        std::fs::write(&rel_prog, "#!/bin/sh\nprintf 'REL|%s' \"$1\" > \"$2\"\n").unwrap();
+        std::fs::set_permissions(&rel_prog, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let marker = dir.join("pwned");
+        let out_file = dir.join("out");
+
+        let payloads = [
+            format!("foo\\' ; touch {} ; echo '", marker.display()),
+            "foo\\".to_owned(),
+            "a\\\\b".to_owned(),
+            "%self".to_owned(),
+            format!("$(touch {})", marker.display()),
+            String::new(),
+        ];
+
+        let mut shells = vec![PathBuf::from("/bin/sh")];
+        if Path::new("/bin/dash").is_file() {
+            shells.push(PathBuf::from("/bin/dash"));
+        }
+        if let Some(fish) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .chain([PathBuf::from("/bin"), PathBuf::from("/usr/bin")])
+            .map(|d| d.join("fish"))
+            .find(|p| p.is_file())
+        {
+            shells.push(fish);
+        }
+
+        let test_path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into())
+        );
+
+        for shell in &shells {
+            let s = shell.to_str().unwrap();
+            let mut variants: Vec<(&str, String)> = Vec::new();
+            let run_variant = |shell: &Path, line: &str| {
+                let mut cmd = Command::new(shell);
+                cmd.args(["-c", line])
+                    .current_dir(&dir)
+                    .env("PATH", &test_path)
+                    .env("HOME", &dir)
+                    .env("XDG_CONFIG_HOME", dir.join(".config"))
+                    .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+                    .env("__NIXOS_SET_ENVIRONMENT_DONE", "1");
+                cmd.output().unwrap()
+            };
+
+            let make_variants = |line: String| -> Vec<(&'static str, String)> {
+                let mut v = vec![("direct", line.clone())];
+                if shell == Path::new("/bin/dash") {
+                    // On macOS `/bin/sh` is bash; rewrite the wrapper to `/bin/dash` so we
+                    // exercise real `dash` as the inner `/bin/sh` too (matching Linux CI).
+                    let inner = line.replacen(" /bin/sh -c '", " /bin/dash -c '", 1);
+                    assert_ne!(inner, line);
+                    v.push(("inner-dash", inner));
+                }
+                v
+            };
+
+            // Payload injection round-trip.
+            for p in &payloads {
+                let argv = vec![
+                    "/bin/sh".to_owned(),
+                    "-c".to_owned(),
+                    "printf '%s' \"$1\" > \"$2\"".to_owned(),
+                    "sh".to_owned(),
+                    p.clone(),
+                    out_file.display().to_string(),
+                ];
+                let line = build_command_line(s, &argv, Some(&cli_dir)).unwrap();
+                variants.clear();
+                variants.extend(make_variants(line));
+                for (mode, cmdline) in &variants {
+                    let _ = std::fs::remove_file(&out_file);
+                    let out = run_variant(shell, cmdline);
+                    assert!(out.status.success(), "{s} ({mode}): {cmdline} -> {out:?}");
+                    assert!(
+                        !marker.exists(),
+                        "{s} ({mode}) executed injection for {p:?}"
+                    );
+                    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), *p);
+                }
+            }
+
+            // `-u` and `FOO=bar` program names never act as `env` flags/assignments.
+            for prog in ["-u", "FOO=bar"] {
+                let argv = vec![
+                    prog.to_owned(),
+                    "PATH".to_owned(),
+                    "/usr/bin/touch".to_owned(),
+                    marker.display().to_string(),
+                ];
+                let line = build_command_line(s, &argv, Some(&cli_dir)).unwrap();
+                for (mode, cmdline) in make_variants(line) {
+                    let out = run_variant(shell, &cmdline);
+                    assert!(!out.status.success(), "{s} ({mode}) succeeded for {prog}");
+                    assert!(!marker.exists(), "{s} ({mode}) ran via {prog}");
+                }
+            }
+
+            // Leading-`-` executables on `$PATH` and via relative `-dir/prog` run cleanly.
+            for (prog, arg, expected) in [
+                ("-dashprog", "arg with space", "PATH|arg with space"),
+                ("-dir/prog", "rel space", "REL|rel space"),
+            ] {
+                let argv = vec![
+                    prog.to_owned(),
+                    arg.to_owned(),
+                    out_file.display().to_string(),
+                ];
+                let line = build_command_line(s, &argv, Some(&cli_dir)).unwrap();
+                for (mode, cmdline) in make_variants(line) {
+                    let _ = std::fs::remove_file(&out_file);
+                    let out = run_variant(shell, &cmdline);
+                    assert!(
+                        out.status.success(),
+                        "{s} ({mode}) {prog}: {cmdline} -> {out:?}"
+                    );
+                    assert_eq!(std::fs::read_to_string(&out_file).unwrap(), expected);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
