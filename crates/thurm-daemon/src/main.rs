@@ -576,9 +576,10 @@ mod tests {
         drop(l1);
 
         // Replacing the socket changes its identity and prevents stale cleanup from removing it.
+        // Keep `l1` open across rebinding and stale cleanup so the old inode stays pinned
+        // (mirroring a live old daemon when replaced) instead of being recycled for `l2`.
         let l1 = UnixListener::bind(&sock).unwrap();
         let old_id = socket_identity(&sock).unwrap();
-        drop(l1);
         std::fs::remove_file(&sock).unwrap();
         let l2 = UnixListener::bind(&sock).unwrap();
         let new_id = socket_identity(&sock).unwrap();
@@ -586,6 +587,7 @@ mod tests {
         std::fs::write(&pid_path, "222\n").unwrap();
 
         cleanup_socket_if_ours(&sock, &pid_path, Some(old_id));
+        drop(l1);
         assert!(sock.exists(), "newer daemon's socket must stay intact");
         assert!(
             pid_path.exists(),
