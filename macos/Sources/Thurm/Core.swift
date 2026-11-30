@@ -534,9 +534,9 @@ final class Core {
             thurm_request_async(c, json, UInt64(max(0, timeout) * 1000), { ctx, raw in
                 guard let ctx else { return }
                 let box = Unmanaged<ResponseBox>.fromOpaque(ctx).takeRetainedValue()
-                let text: String? = raw.map {
-                    defer { thurm_string_free($0) }
-                    return String(cString: $0)
+                let text: String? = raw.map { ptr in
+                    defer { thurm_string_free(ptr) }
+                    return String(cString: ptr)
                 }
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {

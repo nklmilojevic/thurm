@@ -174,7 +174,7 @@ final class WorkspacePicker: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         var y: CGFloat = 0
         let width = Self.width - Self.inset * 2
         func row(_ title: String, symbol: String, shortcut: String = "", current: Bool = false,
-                 action: @escaping () -> Void) {
+                 action: @escaping @MainActor () -> Void) {
             let button = WorkspacePickerRow(title: title, symbol: symbol, shortcut: shortcut,
                                             current: current, chrome: chrome)
             button.frame = NSRect(x: 0, y: y, width: width, height: 28)

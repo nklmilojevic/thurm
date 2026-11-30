@@ -29,6 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.diff.outputs.rust }}
+      macos: ${{ steps.diff.outputs.macos }}
       release-scripts: ${{ steps.diff.outputs.release-scripts }}
       app-icon: ${{ steps.diff.outputs.app-icon }}
       docs: ${{ steps.diff.outputs.docs }}
@@ -60,6 +61,7 @@ jobs:
           # Everything the crates build, embed or test with, and this workflow.
           rust='crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|shell-integration/|completions/|skills/|licenses/|config\.example\.toml$|macos/Resources/fonts/|scripts/third-party-licenses\.py$|\.github/workflows/ci\.yml$'
           area rust "^($rust)"
+          area macos '^(macos/(Sources/|Tests/|Package\.(swift|resolved)$)|crates/thurm-ffi/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
           area release-scripts '^(macos/build\.sh$|macos/compile-icon\.sh$|macos/package-dmg\.sh$|macos/release/|\.github/workflows/ci\.yml$)'
           area app-icon '^(macos/Resources/AppIcon\.icon/|macos/compile-icon\.sh$|macos/build\.sh$|\.github/workflows/ci\.yml$)'
           area docs '^(docs/|config\.example\.toml$|\.github/workflows/ci\.yml$)'
@@ -100,6 +102,40 @@ jobs:
         run: python3 scripts/third-party-licenses.py
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  macos:
+    # The macOS Swift front end and test target build, on the same runner image as Release so
+    # Swift toolchain differences surface on PRs rather than when tagging a release.
+    name: macOS
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.100.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: macos-ffi
+      - name: Rust FFI library
+        run: |
+          cargo build --locked -p thurm-ffi
+          mkdir -p macos/Sources/CThurm/include
+          cp crates/thurm-ffi/include/thurm.h macos/Sources/CThurm/include/thurm.h
+      - name: Build (release)
+        working-directory: macos
+        env:
+          THURM_LIB_DIR: ${{ github.workspace }}/target/debug
+        run: |
+          swift --version
+          THURM_SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)" swift build -c release --arch arm64
+      - name: Build tests
+        working-directory: macos
+        env:
+          THURM_LIB_DIR: ${{ github.workspace }}/target/debug
+        run: swift build --build-tests
 
   linux:
     # The tests of what thurmd and thurm do on Linux remote hosts, on x86_64 only. Release
