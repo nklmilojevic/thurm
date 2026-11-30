@@ -37,6 +37,17 @@ impl Daemon {
                 Duration::from_millis(cfg.agents.idle_after_ms),
             )
         };
+        let polled_transcript = if detect {
+            let snap = self
+                .pane(pane)
+                .and_then(|p| p.state.lock().agent.snapshot_transcript_for_poll());
+            snap.map(|(generation, mut reader)| {
+                reader.poll();
+                (generation, reader)
+            })
+        } else {
+            None
+        };
         self.with_pane(pane, |p, st| {
             if !st.info.alive || st.pending_input.is_some() || st.terminal_attachment.is_some() {
                 return Err("pane is not ready for an agent prompt".into());
@@ -51,13 +62,21 @@ impl Daemon {
             }
             let birth = procinfo::process_birth(process.pid)
                 .ok_or("cannot identify the foreground process start time")?;
-            let tail = agents::tail(&st.term.screen_text(), 20);
+            if let Some((generation, reader)) = polled_transcript {
+                st.agent.apply_polled_transcript(generation, reader, false);
+            }
+            let tail = crate::agents::tail(&st.term.screen_text(), 20);
             let idle = st.term.last_output.elapsed();
             st.agent.saw_title(st.term.title());
             let invalidated = st.agent.invalidate_dead_report_owner();
             let changed = if detect {
-                st.agent
-                    .update(&defs, Some(&process), &tail, idle, idle_after)
+                st.agent.update_without_transcript_io(
+                    &defs,
+                    Some(&process),
+                    &tail,
+                    idle,
+                    idle_after,
+                )
             } else {
                 st.agent.update_report_foreground(Some(&process))
             }
@@ -83,6 +102,7 @@ impl Daemon {
                 st.agent.prompt.reset();
                 return Err("the pane input channel is closed".into());
             }
+            self.state_notify.notify();
             Ok(PromptTicket {
                 token,
                 process,
@@ -98,7 +118,9 @@ impl Daemon {
         pane: PaneId,
         ticket: PromptTicket,
     ) -> Result<AgentPromptOutcome, String> {
+        let _waiter = self.state_notify.register();
         loop {
+            let seen = self.state_notify.snapshot();
             if !self.clients.lock().contains_key(&client) || Instant::now() >= ticket.deadline {
                 return Ok(AgentPromptOutcome::Timeout);
             }
@@ -131,7 +153,12 @@ impl Daemon {
                     return Ok(outcome);
                 }
             }
-            std::thread::sleep(Duration::from_millis(25));
+            let now = Instant::now();
+            if now >= ticket.deadline {
+                return Ok(AgentPromptOutcome::Timeout);
+            }
+            let wake_at = ticket.deadline.min(now + Duration::from_millis(250));
+            self.state_notify.wait_until(seen, wake_at);
         }
     }
 }

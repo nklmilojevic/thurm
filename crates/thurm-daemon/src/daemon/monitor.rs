@@ -1,0 +1,416 @@
+//! Periodic monitor loop, pending resume typing, and event-driven pane waits.
+
+use super::*;
+
+impl Daemon {
+    pub fn monitor(self: Arc<Self>) {
+        let mut last_save = Instant::now();
+        let mut tick: u64 = 0;
+        loop {
+            {
+                let mut stop = self.shutdown_wake.0.lock();
+                if !*stop
+                    && !self.shutdown.load(Ordering::Acquire)
+                    && !self.shutting_down.load(Ordering::Acquire)
+                {
+                    let _ = self
+                        .shutdown_wake
+                        .1
+                        .wait_for(&mut stop, Duration::from_millis(500));
+                }
+            }
+            if self.shutdown.load(Ordering::Acquire) || self.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            tick += 1;
+            if !self.stopping.load(Ordering::Relaxed) {
+                self.just_exited
+                    .lock()
+                    .retain(|(_, at)| at.elapsed() < TEARDOWN_GRACE);
+            }
+            let (idle_after, interval, detect, ai_cfg, programs) = {
+                let c = self.config.read();
+                (
+                    Duration::from_millis(c.agents.idle_after_ms),
+                    Duration::from_secs(c.session.snapshot_interval_secs.max(1)),
+                    c.agents.detect,
+                    c.ai.clone(),
+                    c.programs.clone(),
+                )
+            };
+            let defs = self.agent_defs.read().clone();
+            let program_defs = self.program_defs.read().clone();
+            let mut resume_expired = false;
+            let resume_now_ms = program_resume::monotonic_ms();
+            let daemon_stopping = self.stopping.load(Ordering::Relaxed);
+            for pane in self.all_panes() {
+                let mut events: Vec<Outgoing> = Vec::new();
+                let (poll_agent_stream, transcript_poll, should_notify) = {
+                    let mut st = pane.state.lock();
+                    // Before skipping dead panes: a held pane's records expire too.
+                    if !daemon_stopping && st.resume.poll_liveness(resume_now_ms) {
+                        resume_expired = true;
+                    }
+                    if !st.info.alive {
+                        drop(st);
+                        sweep_expired_agent_stream(&pane);
+                        continue;
+                    }
+                    // A shell that exited while a background job still holds the terminal is
+                    // collected now (no zombie); its status is kept for when the pane ends.
+                    let _ = st.pty.try_wait();
+                    // Subscribers that fell behind get fresh state once they caught up, even if
+                    // the pane has no new output to carry it.
+                    self.recover_subscribers(pane.id, &mut st);
+                    if st.term.sync_deadline().is_some_and(|d| d <= Instant::now()) {
+                        st.term.flush_sync();
+                    }
+                    let mut programs_changed = false;
+                    if shell_took_the_terminal_back(&st) {
+                        st.programs_pgrp = None;
+                        if st.term.foreground_returned() {
+                            let records = st.term.program_status();
+                            events.extend(self.sync_programs(pane.id, &mut st, records));
+                            programs_changed = true;
+                        }
+                    }
+                    let before = st.info.clone();
+                    let invalidated = st.agent.invalidate_dead_report_owner();
+                    if invalidated {
+                        st.info.agent = st.agent.state().cloned();
+                    }
+                    let fg = st.pty.foreground_pgrp().and_then(procinfo::process_info);
+                    st.info.password_input = st.pty.password_mode();
+                    if (st.osc_cwd.is_none() || !st.shell_integration_seen)
+                        && let Some(pid) = st.info.pid
+                    {
+                        // The shell's cwd (login(1) on macOS execs into the shell, same pid).
+                        if let Some(c) = procinfo::cwd(pid) {
+                            st.info.cwd = Some(c);
+                        }
+                    }
+                    let idle = st.term.last_output.elapsed();
+                    st.info.idle_ms = idle.as_millis().min(u64::MAX as u128) as u64;
+                    let mut agent_changed = false;
+                    let transcript_poll = if detect {
+                        let is_agent = fg
+                            .as_ref()
+                            .is_some_and(|p| defs.iter().any(|d| d.matches(&p.name, &p.argv)));
+                        let screen = if is_agent || st.agent.state().is_some() {
+                            st.term.screen_text()
+                        } else {
+                            String::new()
+                        };
+                        let tail = crate::agents::tail(&screen, 20);
+                        let pane_st = &mut *st;
+                        pane_st.agent.saw_title(pane_st.term.title());
+                        if let Some(new) = st.agent.update_without_transcript_io(
+                            &defs,
+                            fg.as_ref(),
+                            &tail,
+                            idle,
+                            idle_after,
+                        ) {
+                            events.extend(self.agent_notifications(
+                                pane.id,
+                                &st,
+                                before.agent.as_ref(),
+                                new.as_ref(),
+                            ));
+                            st.info.agent = new;
+                            agent_changed = true;
+                        }
+                        if ai_cfg.enabled {
+                            self.queue_ai(pane.id, &mut st, &ai_cfg, &screen);
+                        }
+                        st.agent.snapshot_transcript_for_poll()
+                    } else {
+                        if let Some(new) = st.agent.update_report_foreground(fg.as_ref()) {
+                            st.info.agent = new;
+                            agent_changed = true;
+                        }
+                        None
+                    };
+                    if let Some(p) = &fg {
+                        if !procinfo::is_shell(&p.name) {
+                            st.info.at_prompt = false;
+                        } else if !st.shell_integration_seen {
+                            st.info.at_prompt = true;
+                        }
+                    }
+                    if let Some(cwd) = st.info.cwd.clone()
+                        && !st.git_pending
+                    {
+                        // Re-probe on a directory change, else every 5 s in a repository
+                        // (the diff moves while agents edit) and every 30 s elsewhere.
+                        let every = Duration::from_secs(if st.info.git.is_some() { 5 } else { 30 });
+                        let due = match &st.git_probe {
+                            Some((at, dir)) => dir != &cwd || at.elapsed() >= every,
+                            None => true,
+                        };
+                        if due && self.git_tx.try_send((pane.id, cwd.clone())).is_ok() {
+                            st.git_pending = true;
+                            st.git_probe = Some((Instant::now(), cwd));
+                        }
+                    }
+                    let executable = fg.as_ref().map(procinfo::executable);
+                    let program = fg
+                        .as_ref()
+                        .zip(executable.as_deref())
+                        .filter(|_| programs.detect)
+                        .and_then(|(p, exe)| thurm_config::identify(&program_defs, exe, &p.argv));
+                    st.info.program = program.map(ProgramDef::to_match);
+                    st.program_name = program.filter(|_| programs.names).map(|d| d.name.clone());
+                    let word = st.term.title().map(command_word).unwrap_or("").to_owned();
+                    st.program_command =
+                        match (program.filter(|_| programs.names), &fg, &executable) {
+                            // The command line the shell ran: its word started the program, an
+                            // alias or a function included (`lg` for lazygit). Only a program the
+                            // shell itself runs: lazygit's editor is not `lg`.
+                            (Some(_), Some(p), Some(_))
+                                if st
+                                    .command_line
+                                    .as_deref()
+                                    .is_some_and(|c| starts_command(c, &word))
+                                    && st
+                                        .info
+                                        .pid
+                                        .is_some_and(|sh| procinfo::parent(p.pid) == Some(sh)) =>
+                            {
+                                Some(word)
+                            }
+                            (Some(def), Some(p), Some(exe)) => {
+                                let key = (word.clone(), def.id.clone());
+                                let named = match &st.command_check {
+                                    Some((k, named)) if *k == key => *named,
+                                    _ => {
+                                        // The shell's PATH when it started, where it looked the word up.
+                                        let path = st
+                                            .info
+                                            .pid
+                                            .and_then(|pid| procinfo::env_var(pid, "PATH"))
+                                            .or_else(|| std::env::var("PATH").ok());
+                                        let named = names_program(
+                                            &word,
+                                            def,
+                                            p,
+                                            exe,
+                                            &program_defs,
+                                            path.as_deref(),
+                                        );
+                                        st.command_check = Some((key, named));
+                                        named
+                                    }
+                                };
+                                named.then_some(word)
+                            }
+                            _ => None,
+                        };
+                    st.info.title = pane_title(&st, fg.as_ref());
+                    st.info.foreground = fg;
+                    self.type_pending_input(&pane, &mut st);
+                    // idle_ms changes every tick; only report it along with other changes, or
+                    // every 2 s for clients that display it.
+                    let mut cmp = st.info.clone();
+                    cmp.idle_ms = before.idle_ms;
+                    let info_changed = cmp != before;
+                    if info_changed || programs_changed || tick.is_multiple_of(4) {
+                        events.push(Outgoing::from(Event::PaneInfo(st.info.clone())));
+                    }
+                    // Under the pane's lock, as everywhere: a state taken before a hook's must
+                    // not reach clients after it.
+                    for ev in events {
+                        self.broadcast_outgoing(ev, true);
+                    }
+                    let should_notify =
+                        invalidated || agent_changed || info_changed || programs_changed;
+                    (
+                        !st.agent_subscribers.is_empty(),
+                        transcript_poll,
+                        should_notify,
+                    )
+                };
+                if should_notify {
+                    self.state_notify.notify();
+                }
+                if let Some((generation, reader)) = transcript_poll {
+                    self.schedule_transcript_poll(&pane, generation, reader);
+                }
+                if poll_agent_stream {
+                    self.schedule_agent_stream_delta(&pane);
+                } else {
+                    sweep_expired_agent_stream(&pane);
+                }
+            }
+            let resume_due = self.resume_save_due.swap(false, Ordering::Relaxed);
+            {
+                let now = Instant::now();
+                self.resume_tickets.lock().retain(|t| t.expires > now);
+            }
+            if self.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
+            if self.store.is_some() && (resume_expired || resume_due) {
+                // A record came or went: saved now, and again a second later if that fails.
+                self.schedule_save(true);
+                last_save = Instant::now();
+            } else if self.store.is_some()
+                && (self.session_dirty.load(Ordering::Relaxed)
+                    && last_save.elapsed() > Duration::from_secs(1)
+                    || last_save.elapsed() > interval)
+            {
+                self.schedule_save(false);
+                last_save = Instant::now();
+            }
+            let idle_exit = self.config.read().session.daemon_idle_exit_secs;
+            if idle_exit > 0
+                && self.panes.lock().is_empty()
+                && self.clients.lock().is_empty()
+                && self.last_activity.lock().elapsed() > Duration::from_secs(idle_exit)
+            {
+                log::info!("idle, exiting");
+                self.shutdown.store(true, Ordering::Release);
+                self.wake_shutdown_waiters();
+                self.state_notify.notify();
+            }
+        }
+    }
+
+    /// Types a restored pane's pending resume line once it is due (see `pending_input`). Not
+    /// while an upgrade hands the panes over (the next image resumes nothing pending); it
+    /// stays for this monitor if the upgrade gives up.
+    pub(super) fn type_pending_input(&self, pane: &Arc<Pane>, st: &mut PaneState) {
+        if self.handing_over.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Some((due, _)) = &st.pending_input
+            && Instant::now() >= *due
+            && let Some((_, input)) = st.pending_input.take()
+        {
+            // Typed only into the pane's own shell, waiting in the foreground, and
+            // never after someone typed: a startup job would read it as input, and
+            // a half-typed line would run with it.
+            let shell_waits = st.info.foreground.as_ref().is_some_and(|p| {
+                procinfo::is_shell(&p.name)
+                    && (st.info.pid == Some(p.pid) || procinfo::parent(p.pid) == st.info.pid)
+            });
+            if shell_waits && !st.typed {
+                pane.write(input);
+            } else if !st.typed && st.pending_waits < PENDING_INPUT_WAITS {
+                // The shell isn't up yet (slow startup files run something in the
+                // foreground): wait for it, or for its first prompt.
+                st.pending_waits += 1;
+                st.pending_input = Some((Instant::now() + Duration::from_secs(1), input));
+            } else {
+                self.resume_tickets.lock().retain(|t| t.pane != pane.id);
+                st.term
+                    .print("\r\n[automatic resume skipped: the terminal was busy]\r\n");
+            }
+        }
+    }
+
+    pub(super) fn wait(
+        &self,
+        client: u64,
+        pane: PaneId,
+        until: WaitCondition,
+        timeout_ms: Option<u64>,
+    ) -> Result<WaitOutcome, String> {
+        let deadline =
+            timeout_ms.and_then(|t| Instant::now().checked_add(Duration::from_millis(t)));
+        let regex = match &until {
+            WaitCondition::Match { regex } => {
+                Some(regex::Regex::new(regex).map_err(|e| e.to_string())?)
+            }
+            _ => None,
+        };
+        // Conditions about "becoming" free need the pane to have been busy first, otherwise
+        // `wait --prompt` right after `send` would return before the command even started.
+        let started = Instant::now();
+        // The screen is only searched again after new output.
+        let mut matched: Option<(u64, bool)> = None;
+        let _waiter = self.state_notify.register();
+        loop {
+            let seen = self.state_notify.snapshot();
+            // Nobody is left to tell (the client disconnected).
+            if !self.clients.lock().contains_key(&client) {
+                return Ok(WaitOutcome::Timeout);
+            }
+            let Some(p) = self.pane(pane) else {
+                return Ok(WaitOutcome::Exited { code: None });
+            };
+            let hint_wake: Option<Instant> = {
+                let st = p.state.lock();
+                if !st.info.alive {
+                    return Ok(WaitOutcome::Exited {
+                        code: st.info.exit_code,
+                    });
+                }
+                let settle = started.elapsed() > Duration::from_millis(300);
+                let mut wake = None;
+                let ok = match &until {
+                    WaitCondition::Idle { quiet_ms } => {
+                        let quiet = Duration::from_millis(*quiet_ms);
+                        if st.term.last_output.elapsed() >= quiet {
+                            true
+                        } else {
+                            wake = st.term.last_output.checked_add(quiet);
+                            false
+                        }
+                    }
+                    WaitCondition::Prompt => {
+                        if !settle {
+                            wake = started.checked_add(Duration::from_millis(301));
+                        }
+                        settle && st.info.at_prompt
+                    }
+                    WaitCondition::Exit => false,
+                    WaitCondition::Match { .. } => {
+                        let generation = st.term.generation();
+                        match matched {
+                            Some((g, hit)) if g == generation => hit,
+                            _ => {
+                                let hit = regex
+                                    .as_ref()
+                                    .is_some_and(|r| r.is_match(&st.term.screen_text()));
+                                matched = Some((generation, hit));
+                                hit
+                            }
+                        }
+                    }
+                    WaitCondition::AgentStatus(want) => st.agent.state().is_some_and(|a| {
+                        // Finished either way.
+                        a.status == *want
+                            || (*want == AgentStatus::Done && a.status == AgentStatus::Error)
+                    }),
+                    WaitCondition::AgentFree => {
+                        if !settle {
+                            wake = started.checked_add(Duration::from_millis(301));
+                        }
+                        settle
+                            && match st.agent.state() {
+                                Some(a) => a.status != AgentStatus::Working,
+                                None => st.info.at_prompt,
+                            }
+                    }
+                };
+                if ok {
+                    return Ok(WaitOutcome::Satisfied);
+                }
+                wake
+            };
+            let now = Instant::now();
+            if deadline.is_some_and(|d| now >= d) {
+                return Ok(WaitOutcome::Timeout);
+            }
+            let mut wake_at = now + Duration::from_millis(500);
+            if let Some(d) = deadline {
+                wake_at = wake_at.min(d);
+            }
+            if let Some(h) = hint_wake {
+                wake_at = wake_at.min(h);
+            }
+            self.state_notify.wait_until(seen, wake_at);
+        }
+    }
+}

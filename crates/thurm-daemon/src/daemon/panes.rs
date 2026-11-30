@@ -1,0 +1,1182 @@
+//! Pane lifecycle, PTY I/O loops, terminal event processing, paste, and title helpers.
+
+use super::*;
+
+/// `len` bytes read in parts, each with the foreground process group when it was read (from
+/// its offset on), as `(start, end, group)`. Bytes before the first part have no group.
+pub(super) fn read_groups(
+    len: usize,
+    groups: &[(usize, Option<u32>)],
+) -> Vec<(usize, usize, Option<u32>)> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut group = None;
+    for &(at, g) in groups {
+        let at = at.min(len);
+        if at > start {
+            out.push((start, at, group));
+        }
+        start = start.max(at);
+        group = g;
+    }
+    if len > start || out.is_empty() {
+        out.push((start, len, group));
+    }
+    out
+}
+
+/// A shell without integration sends no prompt mark when a program it started ends (Ctrl+C),
+/// so the terminal coming back to the shell (the pane's, or the one behind its PTY proxy) ends
+/// what the program reported. Not for a program that is the pane's process itself, nor for
+/// records the shell reported itself.
+pub(super) fn shell_took_the_terminal_back(st: &PaneState) -> bool {
+    let is_shell = |pgrp: Option<u32>| {
+        pgrp.and_then(procinfo::process_info)
+            .is_some_and(|p| procinfo::is_shell(&p.name))
+    };
+    let shell = st.pty.foreground_pgrp();
+    st.programs_pgrp.is_some()
+        && st.programs_pgrp != st.info.pid
+        && st.programs_pgrp != shell
+        && st.pty.terminal_pgrp() == st.info.pid
+        && is_shell(shell)
+        && is_shell(st.info.pid)
+}
+
+/// Whether the pane command `cmd` starts the same program with the same arguments as `program`
+/// `args` (the configured shell): the same file, whether named by path or looked up on `PATH`,
+/// by the same name (a shell reads its name: `sh` linked to Bash runs Bash as a POSIX shell).
+pub(super) fn same_invocation(cmd: &[String], program: &str, args: &[String]) -> bool {
+    let name = |prog: &str| Path::new(prog).file_name().map(|n| n.to_owned());
+    let resolve = |prog: &str| -> Option<std::path::PathBuf> {
+        let found = if prog.contains('/') {
+            std::path::PathBuf::from(prog)
+        } else {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path)
+                .filter(|d| d.is_absolute())
+                .map(|d| d.join(prog))
+                .find(|c| c.is_file())?
+        };
+        std::fs::canonicalize(found).ok()
+    };
+    match cmd.split_first() {
+        Some((first, rest)) => {
+            rest == args
+                && name(first).is_some()
+                && name(first) == name(program)
+                && resolve(first).is_some_and(|a| resolve(program) == Some(a))
+        }
+        None => false,
+    }
+}
+
+impl Daemon {
+    // -----------------------------------------------------------------------------------------
+
+    /// The command forking the agent session in pane `src`, and that pane's directory.
+    pub(super) fn fork_command(
+        &self,
+        src: PaneId,
+    ) -> anyhow::Result<(Vec<String>, Option<String>)> {
+        let pane = self
+            .pane(src)
+            .ok_or_else(|| anyhow::anyhow!("no such pane: {src}"))?;
+        let (agent, cwd) = {
+            let st = pane.state.lock();
+            (st.info.agent.clone(), st.info.cwd.clone())
+        };
+        let agent = agent.ok_or_else(|| anyhow::anyhow!("no agent is running in pane {src}"))?;
+        let session = agent.session_id.clone().ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} hasn't reported its session id; install the hooks with `thurm hooks install`",
+                agent.name
+            )
+        })?;
+        let template = self
+            .agent_defs
+            .read()
+            .iter()
+            .find(|d| d.kind == agent.kind)
+            .and_then(|d| d.fork_session.clone())
+            .ok_or_else(|| anyhow::anyhow!("{} can't fork sessions", agent.name))?;
+        let cmd = template
+            .iter()
+            .map(|a| a.replace("{session}", &session))
+            .collect();
+        Ok((cmd, cwd))
+    }
+
+    pub(super) fn resolve_command(&self, req: &CreatePane) -> Option<Vec<String>> {
+        if let Some(name) = &req.agent_preset {
+            let cfg = self.config.read();
+            if let Some(p) = cfg.agent_presets().into_iter().find(|p| &p.name == name) {
+                return Some(p.command);
+            }
+            if let Some(d) = cfg
+                .agent_defs()
+                .into_iter()
+                .find(|d| &d.kind == name || &d.name == name)
+            {
+                return d.launch;
+            }
+        }
+        req.command.clone()
+    }
+
+    /// Create a pane. `restore` carries the id when restoring a session.
+    pub fn create_pane(
+        self: &Arc<Self>,
+        req: CreatePane,
+        restore: Option<PaneId>,
+    ) -> anyhow::Result<PaneId> {
+        self.create_pane_with_resume(req, restore, RestoreLaunch::Normal)
+    }
+
+    pub(super) fn create_pane_with_resume(
+        self: &Arc<Self>,
+        req: CreatePane,
+        restore: Option<PaneId>,
+        resume_launch: RestoreLaunch<'_>,
+    ) -> anyhow::Result<PaneId> {
+        let id = match restore {
+            Some(id) => {
+                self.next_pane.fetch_max(id + 1, Ordering::Relaxed);
+                id
+            }
+            None => self.next_pane.fetch_add(1, Ordering::Relaxed),
+        };
+        let mut req = req;
+        if let Some(src) = req.fork_from {
+            let (cmd, cwd) = self.fork_command(src)?;
+            req.command = Some(cmd);
+            req.agent_preset = None;
+            if req.cwd.is_none() {
+                req.cwd = cwd;
+            }
+        }
+        let command = self.resolve_command(&req);
+        let cwd = req.cwd.clone().or_else(|| {
+            let from = self.pane(req.inherit_cwd_from?)?;
+            let st = from.state.lock();
+            st.info.cwd.clone()
+        });
+        let size = sanitize_size(req.size);
+        let cfg = self.config.read().clone();
+        if restore.is_none() && cfg.agents.install_hooks {
+            ensure_hooks(command.as_deref());
+        }
+        let token = shell_token()?;
+        let resume_token = (!program_resume::is_root())
+            .then(program_resume::generate_token)
+            .transpose()?;
+        let (spawn_command, resume_hook, title_override) = match resume_launch {
+            RestoreLaunch::Normal => (command.clone(), None, None),
+            RestoreLaunch::Hook { exec, ticket } => (None, Some((exec, ticket)), None),
+            RestoreLaunch::FirstProcess {
+                exec,
+                ticket,
+                title,
+                shell,
+            } => (
+                Some(
+                    vec![
+                        exec.display().to_string(),
+                        "--exec-resume".into(),
+                        ticket.to_owned(),
+                        "--or-shell".into(),
+                    ]
+                    .into_iter()
+                    .chain(shell.iter().cloned())
+                    .collect(),
+                ),
+                None,
+                Some(title),
+            ),
+        };
+        let opts = shell::spawn_options(shell::PaneLaunch {
+            id,
+            command: spawn_command,
+            cwd: cwd.clone(),
+            extra_env: req.env.clone(),
+            size,
+            config: &cfg,
+            socket: &self.socket,
+            integration_dir: self.integration_dir.as_deref(),
+            token: &token,
+            resume_token: resume_token.as_deref(),
+            resume_hook,
+        });
+        let mut term = Terminal::new(size, self.engine.read().clone());
+        term.set_shell_token(Some(token));
+        let restored = restore.is_some();
+        if restored {
+            term.print(&format!(
+                "\r\n\x1b[2m── session restored · {} ──\x1b[0m\r\n",
+                cwd.as_deref().unwrap_or("~")
+            ));
+        }
+        let pty = Pty::spawn(opts)?;
+        let pid = pty.pid();
+        let info = PaneInfo {
+            id,
+            title: title_override
+                .or_else(|| command.as_ref().and_then(|c| c.first().cloned()))
+                .unwrap_or_else(|| "shell".into()),
+            cwd: cwd.clone(),
+            pid: Some(pid),
+            alive: true,
+            size,
+            restored,
+            ..Default::default()
+        };
+        self.install_pane(
+            InstallPane {
+                term,
+                pty,
+                info,
+                command,
+                hold: req.hold,
+                osc_cwd: None,
+                shell_integration_seen: false,
+                carry: Vec::new(),
+                forwarded_carry: Vec::new(),
+                programs_pgrp: None,
+                resume: ProgramResumeState::with_token(resume_token),
+                pending_input: None,
+                pending_waits: 0,
+                typed: false,
+            },
+            true,
+        )?;
+        log::info!("pane {id} created (pid {pid})");
+        if restore.is_none()
+            && let Some(p) = self.pane(id)
+        {
+            let info = p.state.lock().info.clone();
+            self.emit("pane_created", Some(&info), serde_json::json!({}));
+        }
+        Ok(id)
+    }
+
+    /// Registers a pane around its terminal and PTY and starts its threads (the reader only
+    /// when `read` is set: an exited pane has nothing left to read).
+    pub(super) fn install_pane(self: &Arc<Self>, p: InstallPane, read: bool) -> anyhow::Result<()> {
+        let id = p.info.id;
+        let reader = p.pty.reader()?;
+        let writer = p.pty.writer()?;
+        let (input_tx, input_rx) = unbounded::<Vec<u8>>();
+        let pane = Arc::new(Pane {
+            id,
+            agent_stream: Mutex::new(None),
+            transcript_poll_queued: AtomicBool::new(false),
+            agent_stream_queued: AtomicBool::new(false),
+            input: input_tx,
+            pipe: Arc::new(ReadAhead::default()),
+            state: Mutex::new(PaneState {
+                term: p.term,
+                pty: p.pty,
+                info: p.info,
+                command: p.command,
+                hold: p.hold,
+                closed: false,
+                subscribers: HashMap::new(),
+                agent_subscribers: HashSet::new(),
+                terminal_attachment: None,
+                wanted: HashMap::new(),
+                size_owner: None,
+                size_held_by: None,
+                size_claimed_by: None,
+                size_requested_by: Vec::new(),
+                agent: AgentTracker::with_titles(self.config.read().agents.session_titles),
+                osc_cwd: p.osc_cwd,
+                command_started: None,
+                command_line: None,
+                carry: p.carry,
+                forwarded_carry: p.forwarded_carry,
+                pending_input: p.pending_input,
+                pending_waits: p.pending_waits,
+                typed: p.typed,
+                shell_integration_seen: p.shell_integration_seen,
+                git_probe: None,
+                git_pending: false,
+                osc_progress: None,
+                program_alerts: Vec::new(),
+                program_name: None,
+                program_command: None,
+                command_check: None,
+                programs_pgrp: p.programs_pgrp,
+                output_pgrp: None,
+                resume: p.resume,
+            }),
+        });
+        self.panes.lock().insert(id, pane.clone());
+        self.session_dirty.store(true, Ordering::Relaxed);
+        self.ports.poke();
+
+        spawn_writer(id, writer, input_rx);
+        if read {
+            let daemon = self.clone();
+            std::thread::Builder::new()
+                .name(format!("pane-{id}-reader"))
+                .spawn(move || daemon.reader_loop(pane, reader))?;
+        }
+        Ok(())
+    }
+
+    /// Reads the PTY as fast as it delivers, into the read-ahead; parsing happens on a
+    /// second thread, so the program never waits for the parser.
+    pub(super) fn reader_loop(self: Arc<Self>, pane: Arc<Pane>, mut reader: File) {
+        interactive_qos();
+        self.readers.enter();
+        struct Leave<'a>(&'a ReaderGate);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.leave();
+            }
+        }
+        let _leave = Leave(&self.readers);
+        let pipe = pane.pipe.clone();
+        let parser = {
+            let (daemon, pane, pipe) = (self.clone(), pane.clone(), pipe.clone());
+            std::thread::Builder::new()
+                .name(format!("pane-{}-parser", pane.id))
+                .spawn(move || daemon.parser_loop(pane, pipe))
+        };
+        if let Err(e) = parser {
+            log::warn!("pane {}: cannot start parser: {e}", pane.id);
+            return self.pane_exited(&pane);
+        }
+        if let Err(e) = pty::set_nonblocking(&reader) {
+            log::warn!("pane {}: PTY stays blocking: {e}", pane.id);
+        }
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut last_read = Instant::now();
+        let mut reports = ReportScan::new(ReportScan::STATUS);
+        let mut resumes = ReportScan::new(ReportScan::RESUME);
+        loop {
+            self.readers.park_if_paused();
+            let n = match pty::read_pty(&mut reader, &mut buf, self.readers.wake_fd()) {
+                // Woken by the gate: park.
+                Ok(None) => continue,
+                Ok(Some(0)) => break,
+                Ok(Some(n)) => n,
+                Err(e) => {
+                    log::warn!("pane {} read error: {e}", pane.id);
+                    break;
+                }
+            };
+            // Who wrote it, as near the write as the daemon gets: a program that reports and
+            // exits at once has usually not given the terminal back yet, while the parser may
+            // only reach its bytes after the shell has.
+            let mut group = pty::foreground_of(&reader);
+            // Behind a PTY proxy, the reporting program is on the proxy's terminal. Looking
+            // there takes a few more calls, so only for reads with a report in them.
+            // Both scanned every read: each follows its reports across reads.
+            if reports.read(&buf[..n]) | resumes.read(&buf[..n]) {
+                group = group.map(procinfo::behind_proxy);
+            }
+            let quiet = last_read.elapsed() >= QUIET;
+            last_read = Instant::now();
+            let mut st = pipe.state.lock();
+            if quiet && st.data.is_empty() && !st.parsing {
+                // Output after a pause (an echo, a prompt): parse it right here rather than
+                // waking the parser, which is idle and has nothing queued. Nothing else can be
+                // appended meanwhile, so the order holds.
+                drop(st);
+                self.parse_guarded(&pane, &buf[..n], &[(0, group)]);
+                continue;
+            }
+            while st.data.len() >= READ_AHEAD {
+                pipe.room.wait(&mut st);
+            }
+            // A burst outgrew the small buffer: go straight to the full size in one allocation
+            // (doubling would leave a trail of freed blocks the allocator keeps; one big block
+            // is its own mapping, returned to the system when freed).
+            if st.data.len() + n > st.data.capacity() && st.data.capacity() >= KEEP_BUFFER {
+                let len = st.data.len();
+                st.data.reserve_exact(READ_AHEAD + buf.len() - len);
+            }
+            if st.groups.last().is_none_or(|&(_, g)| g != group) {
+                let at = st.data.len();
+                st.groups.push((at, group));
+            }
+            st.data.extend_from_slice(&buf[..n]);
+            pipe.ready.notify_one();
+        }
+        pipe.state.lock().eof = true;
+        pipe.ready.notify_one();
+    }
+
+    /// Parses what the reader collected, a batch at a time.
+    pub(super) fn parser_loop(self: Arc<Self>, pane: Arc<Pane>, pipe: Arc<ReadAhead>) {
+        interactive_qos();
+        let mut batch = Vec::new();
+        let mut groups = Vec::new();
+        loop {
+            {
+                let mut st = pipe.state.lock();
+                st.parsing = false;
+                while st.data.is_empty() && !st.eof {
+                    pipe.ready.wait(&mut st);
+                }
+                if st.data.is_empty() {
+                    break;
+                }
+                // Swap buffers: the reader keeps appending into the (emptied) previous batch.
+                std::mem::swap(&mut st.data, &mut batch);
+                std::mem::swap(&mut st.groups, &mut groups);
+                st.parsing = true;
+                pipe.room.notify_one();
+            }
+            self.parse_guarded(&pane, &batch, &groups);
+            batch.clear();
+            groups.clear();
+            // After a burst, give the memory back rather than keep megabytes per pane (the
+            // reader's buffer is this one after the next swap).
+            if batch.capacity() > KEEP_BUFFER {
+                batch = Vec::new();
+            }
+        }
+        self.pane_exited(&pane);
+    }
+
+    /// [`Daemon::parse_output`], surviving a panic in the terminal code: the pane goes on with
+    /// the next output instead of freezing with a dead parser thread.
+    pub(super) fn parse_guarded(
+        &self,
+        pane: &Arc<Pane>,
+        bytes: &[u8],
+        groups: &[(usize, Option<u32>)],
+    ) {
+        let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for (start, end, group) in read_groups(bytes.len(), groups) {
+                self.parse_output(pane, &bytes[start..end], group);
+            }
+        }));
+        if parsed.is_err() {
+            log::error!(
+                "pane {}: the terminal panicked on {} bytes of output",
+                pane.id,
+                bytes.len()
+            );
+        }
+    }
+
+    /// Feeds PTY output to the pane's terminal and forwards it to subscribers, a slice per
+    /// lock so that requests for the pane are not held up by a long batch.
+    /// `group` is the foreground process group when `bytes` were read.
+    pub(super) fn parse_output(&self, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
+        for slice in bytes.chunks(PARSE_SLICE) {
+            let events = {
+                let mut st = pane.state.lock();
+                st.output_pgrp = group;
+                // Forwarded even without subscribers: one may attach inside a sequence.
+                let data = st.term.advance_forward(slice);
+                update_carry(&mut st.forwarded_carry, &data);
+                if !st.subscribers.is_empty() {
+                    self.forward_output(pane.id, &mut st, data);
+                }
+                update_carry(&mut st.carry, slice);
+                st.term.drain_events()
+            };
+            if !slice.is_empty() {
+                self.state_notify.notify();
+            }
+            self.handle_term_events(pane, events);
+        }
+    }
+
+    /// Sends PTY output to the pane's subscribers, in stream order (called with the pane
+    /// locked). A client that falls behind is re-attached with fresh state once it caught up,
+    /// rather than getting a stream with holes.
+    pub(super) fn forward_output(&self, pane: PaneId, st: &mut PaneState, data: Vec<u8>) {
+        let clients = self.clients.lock().clone();
+        let mut plan = Vec::new();
+        let mut need_state = false;
+        for (cid, sub) in st.subscribers.iter_mut() {
+            let Some(c) = clients.get(cid) else { continue };
+            if sub.resync {
+                if c.caught_up() {
+                    sub.resync = false;
+                    need_state = true;
+                    plan.push((c.clone(), true));
+                }
+            } else if c.backlogged() {
+                log::warn!("client {cid} fell behind on pane {pane}; re-syncing");
+                sub.resync = true;
+            } else {
+                plan.push((c.clone(), false));
+            }
+        }
+        // The state already includes this chunk.
+        let state = need_state.then(|| st.attach_state());
+        let size = st.term.size();
+        // The last output event takes the buffer; only the others copy it.
+        let last_output = plan.iter().rposition(|(_, attach)| !attach);
+        let mut data = Some(data);
+        for (i, (c, attach)) in plan.into_iter().enumerate() {
+            let ev = if attach {
+                Event::Attach {
+                    pane,
+                    size,
+                    state: state.clone().unwrap_or_default(),
+                }
+            } else if data.as_ref().is_none_or(|d| d.is_empty()) {
+                continue;
+            } else {
+                let data = if Some(i) == last_output {
+                    data.take().unwrap_or_default()
+                } else {
+                    data.clone().unwrap_or_default()
+                };
+                Event::Output { pane, data }
+            };
+            c.send(ServerMessage::Event(ev));
+        }
+    }
+
+    /// Re-attaches `pane`'s subscribers that were switched to re-sync and have caught up.
+    pub(super) fn recover_subscribers(&self, pane: PaneId, st: &mut PaneState) {
+        if !st.subscribers.values().any(|s| s.resync) {
+            return;
+        }
+        let clients = self.clients.lock().clone();
+        let mut ready = Vec::new();
+        for (cid, sub) in st.subscribers.iter_mut() {
+            if let Some(c) = clients.get(cid)
+                && sub.resync
+                && c.caught_up()
+            {
+                sub.resync = false;
+                ready.push(c.clone());
+            }
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let state = st.attach_state();
+        let size = st.term.size();
+        for c in ready {
+            c.send(ServerMessage::Event(Event::Attach {
+                pane,
+                size,
+                state: state.clone(),
+            }));
+        }
+    }
+
+    /// Re-sends the full state to a pane's subscribers after a change that isn't part of the
+    /// output stream (clearing the scrollback, a reset).
+    pub(super) fn send_subscribers(&self, st: &PaneState, ev: Event) {
+        let clients = self.clients.lock();
+        for cid in st.subscribers.keys() {
+            if let Some(c) = clients.get(cid) {
+                c.send(ServerMessage::Event(ev.clone()));
+            }
+        }
+    }
+
+    pub(super) fn reattach(&self, pane: PaneId) {
+        let Some(p) = self.pane(pane) else { return };
+        let mut st = p.state.lock();
+        if st.subscribers.is_empty() {
+            return;
+        }
+        let state = st.attach_state();
+        let size = st.term.size();
+        let clients = self.clients.lock();
+        for cid in st.subscribers.keys() {
+            if let Some(c) = clients.get(cid) {
+                c.send(ServerMessage::Event(Event::Attach {
+                    pane,
+                    size,
+                    state: state.clone(),
+                }));
+            }
+        }
+    }
+
+    pub(super) fn handle_term_events(&self, pane: &Arc<Pane>, events: Vec<TermEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let (cfg, configured_shell) = {
+            let c = self.config.read();
+            let shell = events
+                .iter()
+                .any(|e| matches!(e, TermEvent::ProgramResume { .. }))
+                .then(|| c.terminal.shell.as_ref().and_then(|s| s.first()).cloned())
+                .flatten();
+            (c.notifications.clone(), shell)
+        };
+        let mut info_changed = false;
+        let mut resume_changed = false;
+        let mut outgoing: Vec<Outgoing> = Vec::new();
+        {
+            let mut st = pane.state.lock();
+            for ev in events {
+                match ev {
+                    TermEvent::PtyWrite(b) => pane.write(b),
+                    TermEvent::Title(_) => {
+                        // Through `pane_title`: an agent's session topic stays put while the
+                        // agent repaints its own title ("◑ Fix login bug") with every frame.
+                        let title = pane_title(&st, st.info.foreground.as_ref());
+                        if title != st.info.title {
+                            st.info.title = title;
+                            info_changed = true;
+                        }
+                    }
+                    TermEvent::Bell => outgoing.push(Outgoing::from(Event::Bell { pane: pane.id })),
+                    TermEvent::ClipboardStore(text) => {
+                        outgoing.push(Outgoing::from(Event::ClipboardStore {
+                            pane: pane.id,
+                            text,
+                        }))
+                    }
+                    TermEvent::ClipboardLoad => {
+                        outgoing.push(Outgoing::from(Event::ClipboardRequest { pane: pane.id }))
+                    }
+                    TermEvent::Notify { title, body } => {
+                        st.agent.flag_attention();
+                        if cfg.enabled && cfg.program_notifications {
+                            let title = if title.is_empty() {
+                                st.agent
+                                    .state()
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_else(|| st.info.title.clone())
+                            } else {
+                                title
+                            };
+                            outgoing.push(Outgoing::from(Event::Notify {
+                                pane: pane.id,
+                                title,
+                                body,
+                                permission: None,
+                                sound: None,
+                            }));
+                        }
+                    }
+                    TermEvent::Cwd(d) => {
+                        st.shell_integration_seen = true;
+                        if st.osc_cwd.as_deref() != Some(&d) {
+                            st.osc_cwd = Some(d.clone());
+                            st.info.cwd = Some(d);
+                            info_changed = true;
+                        }
+                    }
+                    TermEvent::PromptStart => {
+                        st.shell_integration_seen = true;
+                        if !st.info.at_prompt {
+                            st.info.at_prompt = true;
+                            info_changed = true;
+                        }
+                        // Whatever reported progress is done (or died without clearing it).
+                        if st.osc_progress.take().is_some() {
+                            st.info.progress = None;
+                            info_changed = true;
+                        }
+                        if let Some((_, input)) = st.pending_input.take() {
+                            // At its prompt the shell reads it, unless someone started typing
+                            // a line it would join.
+                            if st.typed {
+                                self.resume_tickets.lock().retain(|t| t.pane != pane.id);
+                                st.term.print(
+                                    "\r\n[automatic resume skipped: the terminal was busy]\r\n",
+                                );
+                            } else {
+                                pane.write(input);
+                            }
+                        }
+                    }
+                    TermEvent::CommandStart => {
+                        self.ports.poke();
+                        st.info.at_prompt = false;
+                        st.command_started = Some(Instant::now());
+                        info_changed = true;
+                    }
+                    TermEvent::CommandLine(c) => st.command_line = Some(c),
+                    TermEvent::CommandFinished(code) => {
+                        self.ports.poke();
+                        st.info.last_exit_status = code;
+                        info_changed = true;
+                        let started = st.command_started.take();
+                        if let Some(start) = started {
+                            let secs = cfg.command_finished_secs;
+                            if cfg.enabled
+                                && secs > 0
+                                && start.elapsed() >= Duration::from_secs(secs)
+                            {
+                                // Only the command's name: its arguments can hold secrets.
+                                let what = st
+                                    .command_line
+                                    .as_deref()
+                                    .and_then(command_name)
+                                    .unwrap_or("Command");
+                                let status = match code {
+                                    Some(0) | None => "finished".to_owned(),
+                                    Some(c) => format!("failed (exit {c})"),
+                                };
+                                outgoing.push(Outgoing::from(Event::Notify {
+                                    pane: pane.id,
+                                    title: format!("{what} {status}"),
+                                    body: format!("after {}s", start.elapsed().as_secs()),
+                                    permission: None,
+                                    sound: None,
+                                }));
+                            }
+                        }
+                        let secs = started.map_or(0, |s| s.elapsed().as_secs());
+                        // The command line goes to the user's own hooks only: it may hold a
+                        // secret typed as an argument.
+                        self.emit_with_private(
+                            HookEvent::CommandFinished.name(),
+                            Some(&st.info),
+                            serde_json::json!({
+                                "exit_code": code,
+                                "duration_secs": secs,
+                            }),
+                            serde_json::json!({ "command": st.command_line }),
+                        );
+                        st.command_line = None;
+                    }
+                    TermEvent::Progress(p) => {
+                        st.osc_progress = p;
+                        st.info.progress =
+                            p.or_else(|| crate::agents::program::progress(&st.info.programs));
+                        info_changed = true;
+                    }
+                    // Each report in turn: a request answered within the same read still
+                    // notifies.
+                    TermEvent::ProgramStatus(records) => {
+                        // Whose report: the group in the foreground when its bytes were read.
+                        st.programs_pgrp = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
+                        outgoing.extend(self.sync_programs(pane.id, &mut st, records));
+                        info_changed = true;
+                    }
+                    TermEvent::ProgramResume { body, total_len } => {
+                        let ctx = program_resume::PaneContext {
+                            leader: st.pty.live_leader(),
+                            tty_rdev: st.pty.slave_rdev(),
+                            tty_session: st.pty.terminal_session(),
+                            // Who is in front when the report's bytes were read.
+                            foreground_pgrp: st.output_pgrp.or_else(|| st.pty.foreground_pgrp()),
+                            has_explicit_command: st.command.is_some(),
+                            trusted_shells: program_resume::PaneContext::resolve_trusted_shells(
+                                configured_shell.as_deref(),
+                            ),
+                        };
+                        if st.resume.handle_report(&body, total_len, &ctx) {
+                            resume_changed = true;
+                        }
+                    }
+                    // Subscribers run their own copy of the terminal and free images there.
+                    TermEvent::ImageFreed(_) => {}
+                }
+            }
+            if info_changed {
+                outgoing.push(Outgoing::from(Event::PaneInfo(st.info.clone())));
+            }
+            for ev in outgoing {
+                self.broadcast_outgoing(ev, true);
+            }
+        }
+        if resume_changed
+            && self.config.read().session.resume_programs != thurm_config::ResumeProgramsMode::Off
+        {
+            // Spec SHOULD: save each resume record and each removal when it happens. The
+            // monitor does it within a tick, so this thread never waits on the disk.
+            self.session_dirty.store(true, Ordering::Relaxed);
+            self.resume_save_due.store(true, Ordering::Relaxed);
+        }
+        self.state_notify.notify();
+    }
+
+    pub(super) fn pane_exited(&self, pane: &Arc<Pane>) {
+        // Give the kernel a moment to deliver the exit status, without holding the pane's
+        // lock while waiting.
+        let mut code = None;
+        for _ in 0..50 {
+            if let Some(c) = pane.state.lock().pty.try_wait() {
+                code = c;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if self.stopping.load(Ordering::Relaxed) || self.shutting_down.load(Ordering::Relaxed) {
+            log::info!("pane {} ended with the daemon", pane.id);
+            return;
+        }
+        let (hold, info, closed) = {
+            let mut st = pane.state.lock();
+            st.info.alive = false;
+            st.info.exit_code = code;
+            // Closed explicitly: a PaneInfo or a notification now would bring the pane back to
+            // clients that already dropped it.
+            if st.term.program_exited() && !st.closed {
+                let records = st.term.program_status();
+                let events = self.sync_programs(pane.id, &mut st, records);
+                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                for ev in events {
+                    self.broadcast_outgoing(ev, true);
+                }
+            }
+            if st.hold {
+                let msg = match code {
+                    Some(c) => format!("\r\n\x1b[2m[process exited with code {c}]\x1b[0m"),
+                    None => "\r\n\x1b[2m[process exited]\x1b[0m".to_owned(),
+                };
+                st.term.print(&msg);
+            }
+            // The exit hook hears what exited, agent included.
+            let info = st.info.clone();
+            // A held pane outlives its process, not its agent: its state would hold the badge
+            // and the agent lists with nothing left to answer. The title stays what it was at
+            // the exit (the session's topic, say), not what the agent last set on the terminal.
+            if st.hold && !st.closed && st.info.agent.is_some() {
+                st.agent = AgentTracker::default();
+                st.info.agent = None;
+                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+            }
+            (st.hold, info, st.closed)
+        };
+        // A close that took the pane out of the map may not have taken its lock yet.
+        if closed || self.pane(pane.id).is_none() {
+            // Closed explicitly; ClosePane already notified clients.
+            return;
+        }
+        log::info!("pane {} exited ({code:?})", pane.id);
+        self.emit(
+            HookEvent::PaneExited.name(),
+            Some(&info),
+            serde_json::json!({ "exit_code": code }),
+        );
+        {
+            let mut recent = self.just_exited.lock();
+            recent.retain(|(_, at)| at.elapsed() < TEARDOWN_GRACE);
+            recent.push((pane.clone(), Instant::now()));
+        }
+        self.broadcast(
+            Event::PaneExited {
+                pane: pane.id,
+                code,
+            },
+            false,
+        );
+        if hold {
+        } else {
+            self.panes.lock().remove(&pane.id);
+            self.session_dirty.store(true, Ordering::Relaxed);
+            self.broadcast(Event::PaneClosed { pane: pane.id }, false);
+        }
+        self.state_notify.notify();
+    }
+
+    /// Panes whose shell died within `TEARDOWN_GRACE` of a SIGTERM/SIGINT: part of the
+    /// teardown, so they stay in the saved session. Empty unless the daemon is stopping.
+    pub(super) fn teardown_exits(&self) -> Vec<Arc<Pane>> {
+        if !self.stopping.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let stopped = *self.stopped_at.get_or_init(Instant::now);
+        self.just_exited
+            .lock()
+            .iter()
+            .filter(|(_, at)| stopped.saturating_duration_since(*at) < TEARDOWN_GRACE)
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    pub fn close_pane(&self, id: PaneId) -> bool {
+        let Some(pane) = self.panes.lock().remove(&id) else {
+            return false;
+        };
+        self.just_exited.lock().retain(|(p, _)| p.id != id);
+        self.resume_tickets.lock().retain(|t| t.pane != id);
+        self.session_dirty.store(true, Ordering::Relaxed);
+        // Under the pane's lock, as `pane_exited` broadcasts: its exit's PaneInfo comes before
+        // PaneClosed or not at all.
+        let mut st = pane.state.lock();
+        st.closed = true;
+        st.pty.hangup();
+        drop(st);
+        self.broadcast(Event::PaneClosed { pane: id }, false);
+        self.state_notify.notify();
+        // Spec SHOULD: discard a record when the user closes the terminal on purpose. One save
+        // on the monitor's next tick covers every pane of a closed tab.
+        self.resume_save_due.store(true, Ordering::Relaxed);
+        true
+    }
+
+    pub(super) fn hangup_all_panes(&self) {
+        for pane in self.all_panes() {
+            pane.state.lock().pty.hangup();
+        }
+    }
+
+    /// Pastes `text` into `pane` as [`Request::Paste`] does, for `client`, unless it has gone
+    /// since it asked: files it uploaded, once they landed.
+    pub(crate) fn paste_for(&self, client: u64, pane: PaneId, text: &str) -> Result<(), String> {
+        self.paste_for_then(client, pane, text, || {})
+    }
+
+    /// [`Daemon::paste_for`], running `between` after the client is checked and before the
+    /// write (tests).
+    pub(super) fn paste_for_then(
+        &self,
+        client: u64,
+        pane: PaneId,
+        text: &str,
+        between: impl FnOnce(),
+    ) -> Result<(), String> {
+        let gone = || "the app sending the files went away".to_owned();
+        let asker = self.clients.lock().get(&client).cloned().ok_or_else(gone)?;
+        // The client stays from this check through the write: `remove_client` waits for it. A
+        // client that went away asked for nothing more (it is marked before its uploads fail).
+        let _exit = asker.exit.lock();
+        if asker.gone.load(Ordering::SeqCst) {
+            return Err(gone());
+        }
+        between();
+        self.with_input_pane(client, pane, |p, st| {
+            // A program that ended while its files came has nothing to type them to.
+            if !st.info.alive {
+                return Err("This terminal has closed.".to_owned());
+            }
+            self.paste_text(&asker, pane, p, st, text);
+            Ok(())
+        })?
+    }
+
+    /// Types `text` into pane `pane` as a paste for `client`: what [`Request::Paste`] and the
+    /// paste of uploaded files' paths both do.
+    pub(super) fn paste_text(
+        &self,
+        client: &Client,
+        pane: PaneId,
+        p: &Arc<Pane>,
+        st: &mut PaneState,
+        text: &str,
+    ) {
+        self.used_by(client, st);
+        if !text.is_empty() {
+            st.typed = true;
+            st.agent.prompt.interrupted();
+            self.state_notify.notify();
+        }
+        st.agent.user_input();
+        self.acknowledge_programs(pane, st);
+        if !text.is_empty() {
+            self.pane_read(pane);
+        }
+        p.write(st.term.paste(text));
+    }
+}
+
+/// Keeps the unterminated end of the output parsed so far in `carry`, given the next `slice`.
+pub(super) fn update_carry(carry: &mut Vec<u8>, slice: &[u8]) {
+    if carry.is_empty() {
+        let start = thurm_term::filter::unterminated_tail(slice);
+        if slice.len() - start <= MAX_CARRY {
+            carry.extend_from_slice(&slice[start..]);
+        }
+        return;
+    }
+    // The sequence may go on (or end) in this slice.
+    carry.extend_from_slice(slice);
+    let start = thurm_term::filter::unterminated_tail(carry);
+    if carry.len() - start > MAX_CARRY {
+        carry.clear();
+    } else {
+        carry.drain(..start);
+    }
+}
+
+/// A random token for a pane's shell integration (see `Terminal::set_shell_token`). No pane
+/// is created without one: a guessable token would let program output set the PATH again.
+pub(super) fn shell_token() -> anyhow::Result<String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| anyhow::anyhow!("no random source for the shell token: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// PTY threads run at interactive priority: on macOS a daemon's threads otherwise may land on
+/// efficiency cores and throttle output.
+pub(super) fn interactive_qos() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}
+
+pub(super) fn pane_title(st: &PaneState, fg: Option<&thurm_proto::ProcessInfo>) -> String {
+    // What the agent session is about beats the agent's own generic title ("✳ Claude Code").
+    if let Some(topic) = st.agent.state().and_then(|a| a.topic.as_ref()) {
+        return topic.clone();
+    }
+    let program = st
+        .program_name
+        .as_deref()
+        .filter(|_| st.agent.state().is_none());
+    if let Some(t) = st.term.title().filter(|t| !t.trim().is_empty()) {
+        return match (program, fg) {
+            (Some(name), Some(p)) => with_program_name(t, p, name, st.program_command.as_deref()),
+            _ => t.to_owned(),
+        };
+    }
+    if let Some(a) = st.agent.state() {
+        return a.name.clone();
+    }
+    if let Some(p) = fg
+        && !procinfo::is_shell(&p.name)
+    {
+        return program.unwrap_or(&p.name).to_owned();
+    }
+    match &st.info.cwd {
+        Some(c) => {
+            let home = std::env::var("HOME").unwrap_or_default();
+            if !home.is_empty() && c == &home {
+                "~".into()
+            } else {
+                c.rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(c)
+                    .to_owned()
+            }
+        }
+        None => fg.map(|p| p.name.clone()).unwrap_or_else(|| "shell".into()),
+    }
+}
+
+/// The command a title starts with, as the shell shows what runs ("nvim" in "nvim ~/src").
+pub(super) fn command_word(title: &str) -> &str {
+    let first = title.split_whitespace().next().unwrap_or("");
+    first.rsplit('/').next().unwrap_or(first)
+}
+
+/// The command the shell's command line `line` runs, past variable assignments (`FOO=1 lg`).
+pub(super) fn command_name(line: &str) -> Option<&str> {
+    line.split_whitespace()
+        .find(|w| {
+            !w.split_once('=')
+                .is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))
+        })
+        .map(command_word)
+}
+
+/// Whether the shell's command line `line` runs `word` (a title's command).
+pub(super) fn starts_command(line: &str, word: &str) -> bool {
+    !word.is_empty() && command_name(line) == Some(word)
+}
+
+/// Whether `word` (a title's command) starts the foreground program `def`, which runs as
+/// `executable`: one of the process' own names, another of the program's commands, or a
+/// command on `path` that resolves to the same executable (a `vim` linked to Neovim, or a
+/// wrapper script beside the binary it runs).
+pub(super) fn names_program(
+    word: &str,
+    def: &ProgramDef,
+    fg: &thurm_proto::ProcessInfo,
+    executable: &str,
+    programs: &[ProgramDef],
+    path: Option<&str>,
+) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let own = [Some(fg.name.as_str()), fg.argv.first().map(String::as_str)];
+    if own.into_iter().flatten().any(|n| command_word(n) == word) {
+        return true;
+    }
+    if thurm_config::identify(programs, word, &[]).is_some_and(|d| d.id == def.id) {
+        return true;
+    }
+    let executable = thurm_config::executable_name(executable);
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join(word))
+        .find(|p| p.is_file())
+        .and_then(|p| std::fs::canonicalize(p).ok())
+        .is_some_and(|p| {
+            p.file_name()
+                .is_some_and(|n| thurm_config::executable_name(&n.to_string_lossy()) == executable)
+        })
+}
+
+/// `title` with its leading command word replaced by the foreground program's display name,
+/// when that word is the program (`command`, see `names_program`) or the process itself.
+pub(super) fn with_program_name(
+    title: &str,
+    fg: &thurm_proto::ProcessInfo,
+    name: &str,
+    command: Option<&str>,
+) -> String {
+    let (first, rest) = title.split_at(title.find(char::is_whitespace).unwrap_or(title.len()));
+    let first_base = first.rsplit('/').next().unwrap_or(first);
+    let is_process = [Some(fg.name.as_str()), fg.argv.first().map(String::as_str)]
+        .into_iter()
+        .flatten()
+        .any(|p| p.rsplit('/').next() == Some(first_base));
+    if (is_process || command == Some(first_base)) && !first_base.is_empty() {
+        format!("{name}{rest}")
+    } else {
+        title.to_owned()
+    }
+}
+
+/// The panes of an `OwnPanes` or `DisownPanes`, each once, in the order first named.
+pub(super) fn claim_list(panes: Vec<PaneId>) -> Result<Vec<PaneId>, String> {
+    if panes.len() > MAX_CLAIMED_PANES {
+        return Err(format!(
+            "too many panes: {} (at most {MAX_CLAIMED_PANES})",
+            panes.len()
+        ));
+    }
+    let mut seen = HashSet::new();
+    Ok(panes.into_iter().filter(|p| seen.insert(*p)).collect())
+}
+
+pub(super) fn sanitize_size(mut s: PaneSize) -> PaneSize {
+    s.cols = s.cols.clamp(2, 2000);
+    s.rows = s.rows.clamp(1, 1000);
+    if s.cell_width == 0 {
+        s.cell_width = 8;
+    }
+    if s.cell_height == 0 {
+        s.cell_height = 16;
+    }
+    s
+}
+
+pub(super) fn spawn_writer(id: PaneId, mut writer: File, rx: Receiver<Vec<u8>>) {
+    let _ = std::thread::Builder::new()
+        .name(format!("pane-{id}-writer"))
+        .spawn(move || {
+            while let Ok(data) = rx.recv() {
+                if let Err(e) = pty::write_all(&mut writer, &data) {
+                    log::debug!("pane {id} write failed: {e}");
+                    break;
+                }
+            }
+        });
+}
+
+/// Before an agent starts (`claude`, `codex`): its status hooks, so a host where the agent
+/// was installed after Thurm reports Working / Needs input without `thurm hooks install`.
+/// Only adds our entries (a backup of the file is kept); `agents.install_hooks = false`
+/// turns it off.
+pub(super) fn ensure_hooks(command: Option<&[String]>) {
+    let Some(agent) = command.and_then(thurm_config::hooks::agent_for_command) else {
+        return;
+    };
+    let path = agent.settings_path();
+    match thurm_config::hooks::ensure_at(agent, &path) {
+        Ok(true) => log::info!("installed {} hooks in {}", agent.name, path.display()),
+        Ok(false) => {}
+        Err(e) => log::warn!("{} hooks: {e}", agent.name),
+    }
+}

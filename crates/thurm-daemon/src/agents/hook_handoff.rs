@@ -104,6 +104,7 @@ impl AgentTracker {
             turn_ms: saved.turn_ms,
             turns: saved.turns,
             transcript,
+            transcript_gen: super::next_transcript_gen(),
             answered: saved.answered,
             pgrp: Some(saved.pgrp),
             permission: None,

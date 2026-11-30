@@ -1,0 +1,1072 @@
+//! Session snapshots, in-place upgrade handoff/adoption, restore, user command execution, and temp files.
+
+use super::*;
+
+/// Whether `exe` is the `thurm` CLI (by name: see [`Client::is_local_cli`]).
+pub(super) fn is_cli_executable(exe: &std::path::Path) -> bool {
+    exe.file_name().is_some_and(|n| n == "thurm")
+}
+
+/// A digest of what decides which programs resume (`resume_programs` and the effective
+/// rules): a ticket issued under one policy is not redeemed under another.
+pub(crate) fn resume_policy(cfg: &Config) -> String {
+    use sha2::Digest;
+    let json =
+        serde_json::to_vec(&(cfg.session.resume_programs, cfg.resume_rules())).unwrap_or_default();
+    sha2::Sha256::digest(&json)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+impl Daemon {
+    pub(super) fn schedule_save(self: &Arc<Self>, urgent: bool) {
+        if urgent {
+            self.session_dirty.store(true, Ordering::Relaxed);
+        }
+        if self
+            .save_queued
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            struct Reset<'a>(&'a AtomicBool);
+            impl Drop for Reset<'_> {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let weak = Arc::downgrade(self);
+            if self
+                .save_pool
+                .try_submit(move || {
+                    let Some(d) = weak.upgrade() else { return };
+                    let _reset = Reset(&d.save_queued);
+                    if d.shutting_down.load(Ordering::Acquire) || d.shutdown.load(Ordering::Acquire)
+                    {
+                        return;
+                    }
+                    let _ = d.save_session();
+                })
+                .is_err()
+            {
+                self.save_queued.store(false, Ordering::Release);
+                if urgent {
+                    self.resume_save_due.store(true, Ordering::Relaxed);
+                }
+            }
+        } else if urgent {
+            self.resume_save_due.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Persistence
+    // -----------------------------------------------------------------------------------------
+
+    /// The layout without the panes that are gone, except those in `keep`.
+    pub(super) fn sanitized_layout(&self, keep: &[Arc<Pane>]) -> Option<String> {
+        let raw = self.layout.lock().clone()?;
+        let mut layout: Layout = serde_json::from_str(&raw).ok()?;
+        let panes = self.panes.lock();
+        layout.retain_panes(&|id| panes.contains_key(&id) || keep.iter().any(|p| p.id == id));
+        serde_json::to_string(&layout).ok()
+    }
+
+    /// [`Daemon::save_session`] for a change that must reach the disk (a resume record that
+    /// came or went): the session stays dirty when the write fails, so the next tick retries.
+    #[cfg(test)]
+    pub(super) fn save_session_now(&self) -> std::io::Result<()> {
+        self.session_dirty.store(true, Ordering::Relaxed);
+        self.save_session()
+    }
+
+    /// Writes the layout and each pane's cwd, command and agent. Scrollback stays in memory:
+    /// it never reaches the disk, so a restart restores the panes without their history.
+    pub fn save_session(&self) -> std::io::Result<()> {
+        let Some(store) = &self.store else {
+            return Ok(());
+        };
+        if self.loading.load(Ordering::Relaxed) {
+            self.session_dirty.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        let _saving = self.save_lock.lock();
+        // Changes from here on (a hook during the save) make the session dirty again.
+        let was_dirty = self.session_dirty.swap(false, Ordering::Relaxed);
+        let mut panes = Vec::new();
+        let teardown = self.teardown_exits();
+        let mut saving = self.all_panes();
+        for p in &teardown {
+            if !saving.iter().any(|s| s.id == p.id) {
+                saving.push(p.clone());
+            }
+        }
+        saving.sort_by_key(|p| p.id);
+        let (resume_mode, resume_rules) = {
+            let cfg = self.config.read();
+            (cfg.session.resume_programs, cfg.resume_rules())
+        };
+        for pane in saving {
+            let mut st = pane.state.lock();
+            if !st.info.alive && !teardown.iter().any(|p| p.id == pane.id) {
+                continue;
+            }
+            let foreground = st.pty.foreground_pgrp();
+            let program_resume = st
+                .resume
+                .chosen_for_save(foreground, resume_mode, &resume_rules);
+            panes.push(PaneSnapshot {
+                id: pane.id,
+                cwd: st.info.cwd.clone(),
+                title: st.info.title.clone(),
+                command: st.command.clone(),
+                agent: st.agent.state().map(|a| a.kind.clone()),
+                agent_session: st
+                    .agent
+                    .state()
+                    .and(st.agent.session_id())
+                    .map(str::to_owned),
+                agent_resume: st.agent.resume_argv().map(<[String]>::to_vec),
+                program_resume,
+                size: st.info.size.into(),
+            });
+        }
+        let snap = SessionSnapshot {
+            version: persist::SNAPSHOT_VERSION,
+            saved_at: persist::now_secs(),
+            layout: self.sanitized_layout(&teardown),
+            panes,
+            next_pane_id: self.next_pane.load(Ordering::Relaxed),
+        };
+        store.save(&snap).inspect_err(|e| {
+            log::warn!("failed to save session: {e}");
+            if was_dirty {
+                self.session_dirty.store(true, Ordering::Relaxed);
+            }
+        })
+    }
+
+    /// Everything the next image needs to carry on (see `upgrade.rs`). The PTY fds stay owned
+    /// by the panes; they only become the new image's through exec.
+    /// Stops every pane's reader and waits until each pane parsed everything already read, so
+    /// the terminals can be serialized with nothing lost: the rest of the output waits in the
+    /// kernel for the next image. False when a reader didn't stop within `stall`, or a parser
+    /// made no progress for `stall` (or everything took longer than `limit`).
+    pub fn quiesce_readers(&self, stall: Duration, limit: Duration) -> bool {
+        let end = Instant::now() + limit;
+        if !self.readers.pause(stall) {
+            return false;
+        }
+        for pane in self.all_panes() {
+            let mut generation = pane.state.lock().term.generation();
+            let mut progress = Instant::now();
+            loop {
+                {
+                    let st = pane.pipe.state.lock();
+                    if st.data.is_empty() && !st.parsing {
+                        break;
+                    }
+                }
+                let now = Instant::now();
+                let g = pane.state.lock().term.generation();
+                if g != generation {
+                    generation = g;
+                    progress = now;
+                }
+                if now >= end || now - progress >= stall {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        true
+    }
+
+    /// Lets the readers go on (the upgrade did not happen).
+    pub fn resume_readers(&self) {
+        self.readers.resume();
+    }
+
+    /// Whether a restored pane still waits to resume its program: a resume line not yet typed,
+    /// or a ticket its shell has not redeemed. An upgrade waits a little for these, then hands
+    /// the panes over without them (see [`Daemon::handoff`]). They come only from restoring,
+    /// which is done before the daemon serves or upgrades, so none appear later.
+    pub fn resumes_pending(&self) -> bool {
+        let now = Instant::now();
+        !self.resume_tickets.lock().iter().all(|t| t.expires <= now)
+            || self
+                .all_panes()
+                .iter()
+                .any(|p| p.state.lock().pending_input.is_some())
+    }
+
+    /// Set before [`Daemon::handoff`] captures the panes, and cleared if the upgrade gives up:
+    /// meanwhile nothing pending resumes here (see `handing_over`). Under the tickets' lock,
+    /// so a redemption either took its ticket before (and the hand-off doesn't list its pane
+    /// as skipped) or waits for the outcome: redeemed if the upgrade gives up; if it goes
+    /// ahead, the helper's connection ends with this image and it starts the shell.
+    pub fn set_handing_over(&self, on: bool) {
+        let _tickets = self.resume_tickets.lock();
+        self.handing_over.store(on, Ordering::SeqCst);
+        if !on {
+            self.handover_ended.notify_all();
+        }
+    }
+
+    /// What the next image takes over. Resumes still pending are left out, and stay pending
+    /// here in case the upgrade gives up: input that should cancel one could end with this
+    /// image, unseen (keystrokes get no reply), while the next resumed the program anyway. The
+    /// next image only notes them as skipped in their panes (`resumes_skipped`).
+    pub fn handoff(&self, listener_fd: RawFd, log_to_file: bool) -> upgrade::Handoff {
+        let now = Instant::now();
+        let mut resumes_skipped: Vec<PaneId> = self
+            .resume_tickets
+            .lock()
+            .iter()
+            .filter(|t| t.expires > now)
+            .map(|t| t.pane)
+            .collect();
+        let mut panes = Vec::new();
+        for pane in self.all_panes() {
+            let mut st = pane.state.lock();
+            if st.pending_input.is_some() && !resumes_skipped.contains(&pane.id) {
+                resumes_skipped.push(pane.id);
+            }
+            let exited = st.pty.try_wait().or(st.pty.exit_status());
+            let state = st.term.serialize_state();
+            panes.push(upgrade::PaneHandoff {
+                id: pane.id,
+                fd: st.pty.master_fd(),
+                pid: st.pty.pid(),
+                size: st.info.size.into(),
+                title: st.info.title.clone(),
+                cwd: st.info.cwd.clone(),
+                command: st.command.clone(),
+                hold: st.hold,
+                restored: st.info.restored,
+                exited: exited.or((!st.info.alive).then_some(st.info.exit_code)),
+                osc_cwd: st.osc_cwd.clone(),
+                shell_integration_seen: st.shell_integration_seen,
+                state: upgrade::PaneHandoff::encode_state(&state),
+                pending: upgrade::PaneHandoff::encode_state(&st.carry),
+                shell_token: st.term.shell_token().map(str::to_owned),
+                shell_path: st.term.shell_path().map(str::to_owned),
+                agent_report: st.agent.report_handoff(),
+                agent_prompt: st.agent.pending_prompt_handoff(),
+                agent_hook: st.agent.hook_handoff(),
+                terminal_size_after_detach: st.terminal_attachment.map(|(_, size)| size.into()),
+                programs: st.term.program_status_handoff(),
+                programs_pgrp: st.programs_pgrp,
+                slave_rdev: st.pty.slave_rdev(),
+                resume_token: st.resume.token().map(str::to_owned),
+                resume_state: Some(st.resume.handoff()),
+                typed: st.typed,
+                osc_7577_discard: st.term.osc_7577_discard(),
+            });
+        }
+        upgrade::Handoff {
+            version: upgrade::HANDOFF_VERSION,
+            listener_fd,
+            lock_fd: None,
+            log_to_file,
+            layout: self.layout.lock().clone(),
+            next_pane_id: self.next_pane.load(Ordering::Relaxed),
+            restored: self.restored.load(Ordering::Relaxed),
+            panes,
+            tailnet: self.tailnet.handoff(),
+            resumes_skipped,
+        }
+    }
+
+    /// Starts serving over Tailscale as configured, taking over the previous image's helper
+    /// (`adopt`: its pid and control socket) after an in-place upgrade.
+    pub fn start_tailnet(self: &Arc<Self>, adopt: Option<(i32, RawFd)>) {
+        let weak = Arc::downgrade(self);
+        self.tailnet.on_change(move |status| {
+            if let Some(d) = weak.upgrade() {
+                d.broadcast(Event::TailscaleStatusChanged(status), false);
+            }
+        });
+        if let Some((pid, fd)) = adopt {
+            self.tailnet.adopt(pid, fd);
+        }
+        let cfg = self.config.read().tailscale.clone();
+        self.tailnet.configure(&cfg);
+    }
+
+    /// Takes over the panes of the image we replaced.
+    pub fn adopt(self: &Arc<Self>, h: upgrade::Handoff) {
+        self.loading.store(true, Ordering::Relaxed);
+        let mut adopted = 0;
+        for p in h.panes {
+            let mut size = sanitize_size(p.size.into());
+            let pty = match Pty::adopt(p.fd, p.pid, p.exited, p.slave_rdev) {
+                Ok(pty) => pty,
+                Err(e) => {
+                    log::warn!("pane {}: cannot adopt fd {}: {e}", p.id, p.fd);
+                    continue;
+                }
+            };
+            let mut term = Terminal::new(size, self.engine.read().clone());
+            term.replay(&p.state_bytes());
+            // The start of a sequence the old image had parsed; the rest follows from the PTY.
+            let pending = p.pending_bytes();
+            let mut forwarded_carry = Vec::new();
+            if !pending.is_empty() {
+                update_carry(&mut forwarded_carry, &term.advance_forward(&pending));
+                let _ = term.drain_events();
+            }
+            if let Some(original) = p.terminal_size_after_detach {
+                size = sanitize_size(original.into());
+                if let Err(error) = pty.resize(size) {
+                    log::warn!("pane {}: cannot restore size after upgrade: {error}", p.id);
+                }
+                term.resize(size);
+            }
+            term.set_shell_token(p.shell_token.clone());
+            term.set_shell_path(p.shell_path.clone());
+            // Last, after the replay: the rest of an oversized OSC 7577 is still discarded.
+            term.restore_osc_7577_discard(p.osc_7577_discard);
+            term.restore_program_status(p.programs.clone());
+            if h.resumes_skipped.contains(&p.id) {
+                term.print("\r\n[automatic resume skipped: the daemon was upgraded]\r\n");
+            }
+            let alive = p.exited.is_none();
+            let info = PaneInfo {
+                id: p.id,
+                title: p.title,
+                cwd: p.cwd,
+                pid: Some(p.pid),
+                alive,
+                exit_code: p.exited.flatten(),
+                size,
+                restored: p.restored,
+                ..Default::default()
+            };
+            self.next_pane.fetch_max(p.id + 1, Ordering::Relaxed);
+            let mut resume = ProgramResumeState::with_token(p.resume_token.clone());
+            if let Some(rs) = p.resume_state {
+                resume.restore_handoff(rs);
+            }
+            let installed = self.install_pane(
+                InstallPane {
+                    term,
+                    pty,
+                    info,
+                    command: p.command,
+                    hold: p.hold,
+                    osc_cwd: p.osc_cwd,
+                    shell_integration_seen: p.shell_integration_seen,
+                    // Still the start of a sequence if the next upgrade comes before its end.
+                    carry: pending,
+                    forwarded_carry,
+                    programs_pgrp: p.programs_pgrp,
+                    resume,
+                    pending_input: None,
+                    pending_waits: 0,
+                    typed: p.typed,
+                },
+                alive,
+            );
+            match installed {
+                Ok(()) => {
+                    adopted += 1;
+                    if let Some(pane) = self.pane(p.id) {
+                        let mut st = pane.state.lock();
+                        let fg = st.pty.foreground_pgrp();
+                        st.agent.saw_foreground(fg);
+                        if let Some(report) = p.agent_report {
+                            st.agent.restore_report_handoff(report);
+                        }
+                        if let Some(hook) = p.agent_hook {
+                            st.agent.titles = self.config.read().agents.session_titles;
+                            st.agent.restore_hook_handoff(hook);
+                        }
+                        if let Some(prompt) = p.agent_prompt {
+                            st.agent.restore_pending_prompt(prompt);
+                        }
+                        st.info.agent = st.agent.state().cloned();
+                        // Old news: notified by the image we replaced.
+                        let records = st.term.program_status();
+                        self.apply_programs(&mut st, records);
+                    }
+                }
+                Err(e) => log::warn!("pane {}: {e}", p.id),
+            }
+        }
+        self.next_pane.fetch_max(h.next_pane_id, Ordering::Relaxed);
+        *self.layout.lock() = h.layout;
+        self.restored.store(h.restored, Ordering::Relaxed);
+        self.loading.store(false, Ordering::Relaxed);
+        log::info!("adopted {adopted} panes from the previous daemon");
+    }
+
+    /// Recreate panes from the last snapshot (after a reboot or daemon restart).
+    pub fn restore_session(self: &Arc<Self>) {
+        let Some(store) = &self.store else { return };
+        let Some(mut snap) = store.load() else { return };
+        self.loading.store(true, Ordering::Relaxed);
+        let cfg = self.config.read().clone();
+        let defs = cfg.agent_defs();
+        let resume_rules = cfg.resume_rules();
+        let policy = resume_policy(&cfg);
+        let my_uid = unsafe { libc::geteuid() };
+        let thurmd_exe = std::env::current_exe().ok();
+        let use_hook = shell::uses_hook_resume(&cfg, self.integration_dir.as_deref());
+        let (shell_prog, shell_args) = shell::interactive_shell(&cfg);
+        let shell_argv: Vec<String> = std::iter::once(shell_prog.clone())
+            .chain(shell_args.iter().cloned())
+            .collect();
+
+        struct PlannedResume {
+            spec: ResumeExecSpec,
+            cwd: Option<String>,
+            first_process: bool,
+            program_label: String,
+            rule: Option<String>,
+        }
+
+        // With OSC 7577 resume off, a saved record is as good as absent: the pane's command
+        // and `resume_agents` apply as if it had never been reported.
+        if program_resume::is_root()
+            || cfg.session.resume_programs == thurm_config::ResumeProgramsMode::Off
+        {
+            for p in &mut snap.panes {
+                p.program_resume = None;
+            }
+        }
+
+        // First pass: validate every saved OSC 7577 record against current config, UID, canonical
+        // paths, directory existence, and shell support; mark accepted ones `attempted = true` on
+        // disk BEFORE spawning so a crash or failed command never retries.
+        // Saved launch evidence is digested with this key: without it, rules fail closed.
+        let evidence_key = snap
+            .panes
+            .iter()
+            .any(|p| p.program_resume.is_some())
+            .then(program_resume::evidence_key)
+            .flatten();
+        let mut plans: Vec<Option<PlannedResume>> = Vec::with_capacity(snap.panes.len());
+        let mut marked_attempted = false;
+        // Records an earlier start already tried: their pane gets a plain shell, since the
+        // program (or its resume) may be what failed.
+        let tried_before: Vec<bool> = snap
+            .panes
+            .iter()
+            .map(|p| p.program_resume.as_ref().is_some_and(|r| r.attempted))
+            .collect();
+        for p in &mut snap.panes {
+            let Some(rec) = p.program_resume.as_mut() else {
+                plans.push(None);
+                continue;
+            };
+            let prog = rec
+                .argv
+                .first()
+                .map(|a| program_resume::escape_display(a))
+                .unwrap_or_default();
+            let skip = |reason: &str| {
+                log::info!(
+                    "pane {}: not resuming saved program {prog} (reason={reason})",
+                    p.id
+                );
+            };
+            if rec.attempted {
+                skip("already_tried");
+                plans.push(None);
+                continue;
+            }
+            if rec.uid != my_uid {
+                log::warn!(
+                    "pane {}: discarding saved program {prog} (reason=uid_mismatch)",
+                    p.id
+                );
+                p.program_resume = None;
+                marked_attempted = true;
+                plans.push(None);
+                continue;
+            }
+            // The directory the command will actually start in: the report's `cwd` (which must
+            // still exist), else the owner's directory if it still exists, else the pane's.
+            let resolved_cwd = if rec.cwd_from_report {
+                match &rec.cwd {
+                    Some(dir) if Path::new(dir).is_dir() => Some(dir.clone()),
+                    _ => {
+                        skip("dir_gone");
+                        plans.push(None);
+                        continue;
+                    }
+                }
+            } else {
+                rec.cwd
+                    .as_ref()
+                    .filter(|d| Path::new(d).is_dir())
+                    .cloned()
+                    .or_else(|| p.cwd.clone())
+            };
+            // Resolved once, here: the rules check the directory the ticket pins below, not one
+            // a symlink swapped in between could lead elsewhere. Kept exactly: a canonical path
+            // that isn't UTF-8 (the ticket's text can't hold it) isn't resumed into, rather
+            // than spelled as another directory's name.
+            let resolved_cwd = match resolved_cwd.map(|dir| match std::fs::canonicalize(&dir) {
+                Ok(c) => c.into_os_string().into_string().ok(),
+                Err(_) => Some(dir),
+            }) {
+                Some(None) => {
+                    skip("dir_unrepresentable");
+                    plans.push(None);
+                    continue;
+                }
+                other => other.flatten(),
+            };
+            let trust = program_resume::evaluate_trust(
+                &TrustSubject {
+                    argv: &rec.argv,
+                    cwd: resolved_cwd.as_deref(),
+                    process_exe: &rec.process_exe,
+                    launch: program_resume::Launch::Saved {
+                        evidence: rec.launch.as_ref(),
+                        key: evidence_key.as_ref(),
+                    },
+                    wrapped: rec.wrapped,
+                },
+                cfg.session.resume_programs,
+                &resume_rules,
+                true,
+            );
+            let (rule, dir_restricted, pin_exe) = match trust {
+                TrustVerdict::Trusted {
+                    rule,
+                    dirs_restricted,
+                    pin_exe,
+                } => (rule, dirs_restricted, pin_exe),
+                TrustVerdict::Untrusted(reason) => {
+                    skip(&format!("not_trusted trust_reason={reason}"));
+                    plans.push(None);
+                    continue;
+                }
+            };
+            // The rule that trusted it limits the program to some directories: it may only
+            // start in one that exists.
+            if dir_restricted
+                && !resolved_cwd
+                    .as_deref()
+                    .is_some_and(|d| Path::new(d).is_dir())
+            {
+                skip("dir_gone");
+                plans.push(None);
+                continue;
+            }
+            // A job of the shell resumes only in the default shell, the one the hook and the
+            // typed line are made for: a pane made with another command (`thurm new -- bash`
+            // under zsh, or another shell of the same name) is restored with that command, and
+            // its program isn't resumed.
+            if !rec.first_process
+                && p.command
+                    .as_ref()
+                    .is_some_and(|c| !same_invocation(c, &shell_prog, &shell_args))
+            {
+                skip("own_command");
+                plans.push(None);
+                continue;
+            }
+            // A job of the shell runs from the shell's own first-prompt hook, or else is typed
+            // into a POSIX shell once its startup files had time to run.
+            if !rec.first_process
+                && !use_hook
+                && !program_resume::shell_supports_job_resume(&shell_prog)
+            {
+                skip("shell_unsupported");
+                plans.push(None);
+                continue;
+            }
+            if thurmd_exe.is_none() {
+                log::warn!(
+                    "pane {}: not resuming saved program {prog} (cannot locate thurmd binary)",
+                    p.id
+                );
+                plans.push(None);
+                continue;
+            }
+            let require_cwd = rec.cwd_from_report || dir_restricted;
+            // A directory it must start in is pinned to the one checked here: its canonical
+            // path (as checked: one that resolves elsewhere now is not it), entered only while
+            // it is still the same directory.
+            let (spec_cwd, cwd_id) = match resolved_cwd.as_deref() {
+                Some(dir) if require_cwd => {
+                    let canon = std::fs::canonicalize(dir)
+                        .ok()
+                        .and_then(|d| d.into_os_string().into_string().ok())
+                        .filter(|c| c == dir);
+                    let id = canon.as_deref().and_then(program_resume::dir_identity);
+                    match (canon, id) {
+                        (Some(canon), Some(id)) => (Some(canon), Some(id)),
+                        _ => {
+                            skip("dir_gone");
+                            plans.push(None);
+                            continue;
+                        }
+                    }
+                }
+                _ => (resolved_cwd.clone(), None),
+            };
+            // A rule that trusted the owner by its executable also decides which program runs:
+            // only one found where that executable (or its script) is. Taken from the verdict,
+            // not looked up by the rule's name: a rule need not have one.
+            let exe_dirs = if pin_exe {
+                let dirs = program_resume::saved_pin_dirs(&rec.process_exe, rec.launch.as_ref());
+                if dirs.is_empty() {
+                    skip("program_gone");
+                    plans.push(None);
+                    continue;
+                }
+                dirs
+            } else {
+                Vec::new()
+            };
+            rec.attempted = true;
+            marked_attempted = true;
+            let title = rec
+                .argv
+                .first()
+                .map(|a| program_resume::escape_display(a.rsplit('/').next().unwrap_or(a)))
+                .unwrap_or_else(|| "shell".into());
+            plans.push(Some(PlannedResume {
+                spec: ResumeExecSpec {
+                    argv: rec.argv.clone(),
+                    // Entered by the helper itself, after the shell's startup files (which may
+                    // change directory) ran.
+                    cwd: spec_cwd,
+                    require_cwd,
+                    cwd_id,
+                    exe_dirs,
+                },
+                cwd: resolved_cwd,
+                first_process: rec.first_process,
+                program_label: title,
+                rule,
+            }));
+        }
+        // Nothing runs unless the snapshot says it was tried: a crash afterwards must not run it
+        // again on the next start.
+        if marked_attempted && let Err(e) = store.save(&snap) {
+            log::warn!("not resuming saved programs: cannot record the attempt: {e}");
+            for plan in &mut plans {
+                *plan = None;
+            }
+        }
+
+        let mut restored = 0;
+        for ((p, plan), tried_before) in snap.panes.iter().zip(plans).zip(tried_before) {
+            if let Some(plan) = plan {
+                let exe = thurmd_exe.as_ref().expect("checked above");
+                // The pane's shell redeems the ticket for the command; the command itself
+                // stays in this process. In place before the shell starts.
+                let ticket = match program_resume::generate_ticket() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        log::warn!("pane {}: cannot resume {}: {e}", p.id, plan.program_label);
+                        String::new()
+                    }
+                };
+                if !ticket.is_empty() {
+                    self.resume_tickets.lock().push(ResumeTicket {
+                        ticket: ticket.clone(),
+                        pane: p.id,
+                        spec: plan.spec.clone(),
+                        expires: Instant::now() + program_resume::TICKET_TTL,
+                        policy: policy.clone(),
+                    });
+                    let req = CreatePane {
+                        // The pane's own command (the default shell, for a job of it).
+                        command: p.command.clone(),
+                        cwd: plan.cwd.clone(),
+                        size: p.size.into(),
+                        ..Default::default()
+                    };
+                    let launch = if plan.first_process {
+                        RestoreLaunch::FirstProcess {
+                            exec: exe,
+                            ticket: &ticket,
+                            title: plan.program_label.clone(),
+                            shell: &shell_argv,
+                        }
+                    } else if use_hook {
+                        RestoreLaunch::Hook {
+                            exec: exe,
+                            ticket: &ticket,
+                        }
+                    } else {
+                        RestoreLaunch::Normal
+                    };
+                    match self.create_pane_with_resume(req, Some(p.id), launch) {
+                        Ok(id) => {
+                            restored += 1;
+                            log::info!(
+                                "pane {id}: resuming saved program {} (rule={})",
+                                plan.program_label,
+                                plan.rule.as_deref().unwrap_or("all")
+                            );
+                            if !plan.first_process
+                                && !use_hook
+                                && let Some(pane) = self.pane(id)
+                            {
+                                // No hook: typed like `resume_agents` does, once the shell
+                                // holds the terminal and nobody typed (see `pending_input`). A
+                                // leading space keeps it out of history where configured; only
+                                // the helper's path and the ticket are typed, never `argv`.
+                                let line = format!(
+                                    " {} --exec-resume {}\r",
+                                    shell::shell_quote(&exe.display().to_string()),
+                                    ticket,
+                                );
+                                pane.state.lock().pending_input = Some((
+                                    Instant::now() + Duration::from_millis(2500),
+                                    line.into_bytes(),
+                                ));
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            self.resume_tickets.lock().retain(|t| t.pane != p.id);
+                            log::warn!(
+                                "pane {}: cannot resume {}, starting a shell: {e}",
+                                p.id,
+                                plan.program_label
+                            );
+                        }
+                    }
+                }
+            }
+
+            // A record an earlier start already tried gets a plain shell in the pane's saved cwd,
+            // not `p.command` or `agent_resume`: never run what may have failed twice. Any other
+            // record not resumed here (untrusted, dir_gone, shell_unsupported, or a failed
+            // launch) leaves the pane as if it had never been reported.
+            if tried_before {
+                let req = CreatePane {
+                    command: None,
+                    cwd: p.cwd.clone(),
+                    size: p.size.into(),
+                    ..Default::default()
+                };
+                match self.create_pane(req, Some(p.id)) {
+                    Ok(_) => restored += 1,
+                    Err(e) => log::warn!("failed to restore pane {}: {e}", p.id),
+                }
+                continue;
+            }
+
+            let reported_resume = p.agent_resume.as_ref().filter(|argv| {
+                cfg.session.resume_agents
+                    && p.agent_session.is_some()
+                    && crate::agents::reporting::validate_resume(argv).is_ok()
+            });
+            let req = CreatePane {
+                // A reported resume runs inside a shell. Keep the pane if it fails or exits.
+                command: if reported_resume.is_some() {
+                    None
+                } else {
+                    p.command.clone()
+                },
+                cwd: p.cwd.clone(),
+                size: p.size.into(),
+                ..Default::default()
+            };
+            match self.create_pane(req, Some(p.id)) {
+                Ok(id) => {
+                    restored += 1;
+                    if let Some(argv) = reported_resume {
+                        if let Some(pane) = self.pane(id) {
+                            let shell = cfg
+                                .terminal
+                                .shell
+                                .as_ref()
+                                .and_then(|s| s.first())
+                                .cloned()
+                                .unwrap_or_else(shell::user_shell);
+                            let mut st = pane.state.lock();
+                            match crate::agents::reporting::resume_input(&shell, argv) {
+                                Ok(input) => {
+                                    st.pending_input =
+                                        Some((Instant::now() + Duration::from_millis(2500), input))
+                                }
+                                Err(error) => {
+                                    log::warn!("pane {id}: {error}");
+                                    st.term
+                                        .print(&format!("\r\n[agent resume skipped: {error}]\r\n"));
+                                }
+                            }
+                        }
+                    } else if cfg.session.resume_agents && p.command.is_none() {
+                        let def = p
+                            .agent
+                            .as_ref()
+                            .and_then(|k| defs.iter().find(|d| &d.kind == k));
+                        // "The last one here" is only this pane's while no other pane ran
+                        // the same agent in the same directory.
+                        let shared = snap
+                            .panes
+                            .iter()
+                            .filter(|o| o.agent == p.agent && o.cwd == p.cwd)
+                            .count()
+                            > 1;
+                        // The exact session when hooks reported one, else "the last one here".
+                        let resume =
+                            def.and_then(|d| match (&d.resume_session, &p.agent_session) {
+                                (Some(cmd), Some(id)) => {
+                                    Some(cmd.iter().map(|a| a.replace("{session}", id)).collect())
+                                }
+                                _ if shared => {
+                                    if d.resume.is_some()
+                                        && let Some(pane) = self.pane(id)
+                                    {
+                                        pane.state.lock().term.print(&format!(
+                                            "\r\n[{} not resumed: its session is unknown and \
+                                             other panes ran it here]\r\n",
+                                            d.name
+                                        ));
+                                    }
+                                    None
+                                }
+                                _ => d.resume.clone(),
+                            });
+                        if let (Some(cmd), Some(pane)) = (resume, self.pane(id)) {
+                            let line = cmd
+                                .iter()
+                                .map(|a| shell::shell_quote(a))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            pane.state.lock().pending_input = Some((
+                                Instant::now() + Duration::from_millis(2500),
+                                format!("{line}\r").into_bytes(),
+                            ));
+                        }
+                    }
+                }
+                Err(e) => log::warn!("failed to restore pane {}: {e}", p.id),
+            }
+        }
+        self.next_pane
+            .fetch_max(snap.next_pane_id, Ordering::Relaxed);
+        *self.layout.lock() = snap.layout;
+        self.loading.store(false, Ordering::Relaxed);
+        if restored > 0 {
+            self.restored.store(true, Ordering::Relaxed);
+            log::info!("restored {restored} panes from snapshot");
+        }
+    }
+
+    /// Starts the `[[commands]]` entry `name` for `pane`. Its failure shows as a notification
+    /// in that pane, since nothing else would tell the user who picked it.
+    pub(super) fn run_command(
+        self: &Arc<Self>,
+        name: &str,
+        pane: Option<PaneId>,
+    ) -> Result<Response, String> {
+        let command = self
+            .config
+            .read()
+            .command(name)
+            .cloned()
+            .ok_or_else(|| format!("no command named {name:?} in the config"))?;
+        let info = pane
+            .and_then(|id| self.pane(id))
+            .map(|p| p.state.lock().info.clone());
+        let daemon = Arc::downgrade(self);
+        let title = command.name.clone();
+        user_exec::start(
+            user_exec::Launch {
+                argv: &command.exec,
+                cwd: info.as_ref().and_then(|i| i.cwd.as_deref()),
+                env: self.user_exec_env(info.as_ref(), None),
+                stdin: None,
+            },
+            move |error| {
+                log::warn!("command {title:?} failed: {error}");
+                if let (Some(daemon), Some(pane)) = (daemon.upgrade(), pane) {
+                    daemon.broadcast(
+                        Event::Notify {
+                            pane,
+                            title: format!("{title} failed"),
+                            body: error,
+                            permission: None,
+                            sound: None,
+                        },
+                        true,
+                    );
+                }
+            },
+        )
+        .map_err(|e| format!("cannot run {:?}: {e}", command.exec[0]))?;
+        Ok(Response::Ok)
+    }
+
+    /// Runs the `[[on]]` hooks for `event` in the pane `info` describes, with `payload` (see
+    /// `emit`) on their stdin. A finished command's `duration_secs` is checked against
+    /// `min_secs`, which other events ignore.
+    pub(super) fn run_hooks(&self, event: HookEvent, info: &PaneInfo, payload: &serde_json::Value) {
+        let secs = payload
+            .get("duration_secs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let hooks: Vec<EventHook> = self
+            .config
+            .read()
+            .hooks(event)
+            .filter(|h| event != HookEvent::CommandFinished || secs >= h.min_secs)
+            .cloned()
+            .collect();
+        if hooks.is_empty() {
+            return;
+        }
+        let mut stdin = payload.to_string().into_bytes();
+        stdin.push(b'\n');
+        let env = self.user_exec_env(Some(info), Some(event));
+        let cwd = info.cwd.clone();
+        // Callers hold the pane's lock: starting a login shell is not for under it.
+        if let Err(e) = self.hook_pool.try_submit(move || {
+            for hook in hooks {
+                let label = format!("[[on]] {} {:?}", hook.event, hook.exec[0]);
+                let started = user_exec::start(
+                    user_exec::Launch {
+                        argv: &hook.exec,
+                        cwd: cwd.as_deref(),
+                        env: env.clone(),
+                        stdin: Some(stdin.clone()),
+                    },
+                    {
+                        let label = label.clone();
+                        move |error| log::warn!("{label} failed: {error}")
+                    },
+                );
+                if let Err(e) = started {
+                    log::warn!("{label} did not start: {e}");
+                }
+            }
+        }) {
+            log::warn!("skipping hooks for {}: {e}", event.name());
+        }
+    }
+
+    /// What a user command learns from its environment: the pane, how to reach this daemon,
+    /// and for a hook its event.
+    pub(super) fn user_exec_env(
+        &self,
+        info: Option<&PaneInfo>,
+        event: Option<HookEvent>,
+    ) -> Vec<(String, String)> {
+        let mut env = vec![(
+            thurm_proto::ENV_SOCKET.to_owned(),
+            self.socket.display().to_string(),
+        )];
+        if let Some(i) = info {
+            env.push((thurm_proto::ENV_PANE_ID.to_owned(), i.id.to_string()));
+        }
+        if let Some(e) = event {
+            env.push(("THURM_EVENT".to_owned(), e.name().to_owned()));
+        }
+        env
+    }
+}
+
+/// Writes `data` to a new file in `dir` (0700, created if needed) named after `name`'s
+/// extension, readable by the owner only.
+/// Deletes the files in `dir` older than `age` (pasted and dropped files are referred to by
+/// path for a moment, then never again).
+pub(super) fn prune_old_files(dir: &Path, age: Duration) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let old = e
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|elapsed| elapsed > age);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+pub(super) fn dir_regular_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| std::fs::symlink_metadata(e.path()).ok())
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
+pub(super) fn write_temp_file(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<PathBuf> {
+    write_temp_file_with_caps(dir, name, data, MAX_TEMP_FILE_BYTES, MAX_TEMP_DIR_BYTES)
+}
+
+pub(super) fn write_temp_file_with_caps(
+    dir: &Path,
+    name: &str,
+    data: &[u8],
+    max_file_bytes: usize,
+    max_dir_bytes: u64,
+) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if data.len() > max_file_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("temp file exceeds {max_file_bytes} bytes"),
+        ));
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    thurm_config::ensure_private_dir(dir)?;
+    prune_old_files(dir, Duration::from_secs(24 * 60 * 60));
+    let dir_bytes = dir_regular_bytes(dir);
+    if dir_bytes.saturating_add(data.len() as u64) > max_dir_bytes {
+        return Err(std::io::Error::other(format!(
+            "temp directory exceeds {max_dir_bytes} bytes"
+        )));
+    }
+    let ext: String = Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("bin")
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .take(8)
+        .collect();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    for n in 0..100u32 {
+        let filename = if ext.is_empty() {
+            format!("paste-{stamp}-{n}")
+        } else {
+            format!("paste-{stamp}-{n}.{ext}")
+        };
+        let path = dir.join(filename);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(data)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free file name"))
+}

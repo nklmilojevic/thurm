@@ -1,0 +1,3042 @@
+use super::*;
+
+#[test]
+fn claim_lists_are_bounded_and_name_each_pane_once() {
+    assert_eq!(claim_list(vec![3, 4, 3, 3, 5, 4]).unwrap(), [3, 4, 5]);
+    assert_eq!(claim_list(vec![7; MAX_CLAIMED_PANES]).unwrap(), [7]);
+    let err = claim_list(vec![7; MAX_CLAIMED_PANES + 1]).unwrap_err();
+    assert!(err.contains("too many panes"), "{err}");
+}
+
+fn agent(status: AgentStatus, permission: Option<u64>) -> AgentState {
+    AgentState {
+        updated_at_ms: None,
+        status_since_ms: None,
+        name: "Claude Code".into(),
+        kind: "claude".into(),
+        status,
+        session_id: None,
+        message: None,
+        turn_ms: None,
+        turns: 0,
+        hooked: false,
+        topic: None,
+        permission,
+    }
+}
+
+#[test]
+fn output_keeps_the_group_it_was_read_under() {
+    // A job's report, then the shell's prompt, read in one batch.
+    assert_eq!(
+        read_groups(10, &[(0, Some(7)), (6, Some(100))]),
+        vec![(0, 6, Some(7)), (6, 10, Some(100))]
+    );
+    assert_eq!(read_groups(4, &[(0, Some(7))]), vec![(0, 4, Some(7))]);
+    // Nothing recorded: no group, and the report falls back to the terminal's now.
+    assert_eq!(read_groups(4, &[]), vec![(0, 4, None)]);
+    assert_eq!(read_groups(0, &[]), vec![(0, 0, None)]);
+}
+
+/// A client leaving while files are pasted for it waits for the paste: nothing is typed for
+/// a client after it is gone.
+#[test]
+fn a_client_leaves_only_after_a_paste_for_it() {
+    let dir = std::env::temp_dir().join(format!("thurm-paste-exit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let (client, _rx) = daemon.add_client();
+    let id = client.id;
+    let (checked_tx, checked) = crossbeam_channel::bounded(1);
+    let (release_tx, release) = crossbeam_channel::bounded::<()>(1);
+    let pasting = {
+        let daemon = daemon.clone();
+        std::thread::spawn(move || {
+            daemon.paste_for_then(id, pane, "a.txt ", || {
+                checked_tx.send(()).unwrap();
+                let _ = release.recv();
+            })
+        })
+    };
+    checked.recv().unwrap();
+    let (left_tx, left) = crossbeam_channel::bounded(1);
+    {
+        let daemon = daemon.clone();
+        std::thread::spawn(move || {
+            daemon.remove_client(id);
+            let _ = left_tx.send(());
+        });
+    }
+    // The paste holds the client: its leaving waits.
+    assert!(
+        left.recv_timeout(Duration::from_millis(300)).is_err(),
+        "the client left while a paste for it was being written"
+    );
+    release_tx.send(()).unwrap();
+    assert!(pasting.join().unwrap().is_ok());
+    left.recv_timeout(Duration::from_secs(5))
+        .expect("the client never left");
+    // Gone, it is pasted for no more.
+    assert!(daemon.paste_for(id, pane, "b.txt ").is_err());
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An upload asked for by a client that has gone by the time it is handled admits nothing.
+#[test]
+fn an_upload_handled_after_its_client_left_is_refused() {
+    let dir = std::env::temp_dir().join(format!("thurm-upload-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let (client, _rx) = daemon.add_client();
+    daemon.remove_client(client.id);
+    let got = daemon.dispatch(
+        &client,
+        Request::UploadBegin {
+            pane,
+            name: "a.txt".into(),
+            size: 1,
+            batch: None,
+        },
+    );
+    assert!(matches!(&got, Err(e) if e.contains("went away")), "{got:?}");
+    assert!(!dir.join("state/drops").join(pane.to_string()).exists());
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A job that reports and exits at once can have given the terminal back by the time its
+/// bytes are parsed: the report is the group's that had it when they were read.
+#[test]
+fn a_report_belongs_to_the_group_it_was_read_under() {
+    let dir = std::env::temp_dir().join(format!("thurm-report-group-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    // A pane that prints nothing, so its own parser doesn't run meanwhile.
+    let id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sleep".into(), "30".into()]),
+                size: PaneSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(id).unwrap();
+    let job = 1_000_000;
+    assert_ne!(pane.state.lock().pty.foreground_pgrp(), Some(job));
+    daemon.parse_output(&pane, b"\x1b]7501;state=working:app=x\x1b\\", Some(job));
+    assert_eq!(pane.state.lock().programs_pgrp, Some(job));
+    daemon.close_pane(id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Closing a pane hangs up its pty, and its reader then sees the program end. Clients have
+/// dropped the pane by then: a PaneInfo would bring it back to them, with its agent still
+/// counted on the Dock badge.
+#[test]
+fn a_closed_pane_is_not_heard_of_again() {
+    let dir = std::env::temp_dir().join(format!("thurm-closed-quiet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sleep".into(), "30".into()]),
+                size: PaneSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(id).unwrap();
+    daemon.parse_output(&pane, b"\x1b]7501;state=working:app=x\x1b\\", None);
+    let (client, rx) = daemon.add_client();
+    client.ui.store(true, Ordering::Relaxed);
+    daemon.close_pane(id);
+    let mut closed = false;
+    let mut after = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(ServerMessage::Event(Event::PaneClosed { pane })) if pane == id => closed = true,
+            Ok(ServerMessage::Event(ev)) if closed => after.push(ev),
+            _ => {}
+        }
+    }
+    assert!(closed);
+    assert!(after.is_empty(), "heard after PaneClosed: {after:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The exit can have looked at the pane before a close took it away: whether it speaks is
+/// decided under the pane's lock, where the close marks it, not by the pane map.
+#[test]
+fn an_exit_that_saw_the_pane_before_its_close_stays_quiet() {
+    let dir = std::env::temp_dir().join(format!("thurm-closed-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sleep".into(), "30".into()]),
+                size: PaneSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(id).unwrap();
+    daemon.parse_output(&pane, b"\x1b]7501;state=working:app=x\x1b\\", None);
+    let (client, rx) = daemon.add_client();
+    client.ui.store(true, Ordering::Relaxed);
+    daemon.close_pane(id);
+    // The map as the exit saw it before the close.
+    daemon.panes.lock().insert(id, pane.clone());
+    daemon.pane_exited(&pane);
+    daemon.panes.lock().remove(&id);
+    let mut closed = false;
+    let mut after = Vec::new();
+    while let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
+        match msg {
+            ServerMessage::Event(Event::PaneClosed { pane }) if pane == id && !closed => {
+                closed = true
+            }
+            ServerMessage::Event(ev) if closed => after.push(ev),
+            _ => {}
+        }
+    }
+    assert!(closed);
+    assert!(after.is_empty(), "heard after PaneClosed: {after:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The program in front of a pane whose shell runs behind a PTY proxy (`atuin pty-proxy`,
+/// here `script`) is the one on the proxy's terminal, not the proxy.
+#[test]
+fn the_foreground_is_seen_through_a_pty_proxy() {
+    let dir = std::env::temp_dir().join(format!("thurm-pty-proxy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let foreground = |script: &str| {
+        let id = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), script.into()]),
+                    size: PaneSize {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane = daemon.pane(id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut name = None;
+        while Instant::now() < deadline {
+            name = pane
+                .state
+                .lock()
+                .pty
+                .foreground_pgrp()
+                .and_then(procinfo::process_info)
+                .map(|p| p.name);
+            if name.as_deref() == Some("sleep") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        daemon.close_pane(id);
+        name
+    };
+    #[cfg(target_os = "macos")]
+    let proxied = "script -q /dev/null /bin/sleep 30";
+    #[cfg(not(target_os = "macos"))]
+    let proxied = "script -qc 'exec /bin/sleep 30' /dev/null";
+    assert_eq!(foreground(proxied).as_deref(), Some("sleep"));
+    // Without job control the shell's job is in the shell's group: no proxy, the shell.
+    let plain = foreground("/bin/sleep 30; :");
+    assert!(
+        plain.as_deref().is_some_and(procinfo::is_shell),
+        "{plain:?}"
+    );
+    // A proxy in the shell's group but in the background, its input a pipe: the shell
+    // still reads the pane, and is what is in front.
+    #[cfg(target_os = "macos")]
+    let background = "/bin/sleep 30 | script -q /dev/null /bin/sleep 30 & wait";
+    #[cfg(not(target_os = "macos"))]
+    let background = "/bin/sleep 30 | script -qc 'exec /bin/sleep 30' /dev/null & wait";
+    let behind = foreground(background);
+    assert!(
+        behind.as_deref().is_some_and(procinfo::is_shell),
+        "{behind:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// However the reads split a report, the read its end is in (where the terminal sees it)
+/// is looked at; output without reports never is.
+#[test]
+fn reports_are_found_across_reads() {
+    let stream = b"ab\x1b]7501;state=working:app=x\x1b\\cd\x1b]7501;app=y\x07ef";
+    // Where each report is complete (and parsed): its BEL, or the backslash of its ST
+    // (`ESC \`), which a read may split from the ESC.
+    let ends: Vec<usize> = memchr::memmem::find_iter(stream, ReportScan::STATUS)
+        .map(|m| {
+            let at = m + stream[m..]
+                .iter()
+                .position(|&b| b == 0x1b || b == 0x07)
+                .unwrap();
+            if stream[at] == 0x1b { at + 1 } else { at }
+        })
+        .collect();
+    assert_eq!(ends.len(), 2);
+    let check = |cuts: &[usize]| {
+        let mut scan = ReportScan::new(ReportScan::STATUS);
+        let mut start = 0;
+        for &end in cuts.iter().chain([&stream.len()]) {
+            let touched = scan.read(&stream[start..end]);
+            for &e in &ends {
+                if (start..end).contains(&e) {
+                    assert!(
+                        touched,
+                        "report end {e} missed in {start}..{end} ({cuts:?})"
+                    );
+                }
+            }
+            start = end;
+        }
+    };
+    for a in 0..=stream.len() {
+        check(&[a]);
+        for b in a..=stream.len() {
+            check(&[a, b]);
+        }
+    }
+    let mut scan = ReportScan::new(ReportScan::STATUS);
+    for chunk in b"plain ]750 output\x1b]0;title\x07 and 1;7501;".chunks(3) {
+        assert!(!scan.read(chunk), "{chunk:?}");
+    }
+    // Program resume reports are followed alike, each kind by its own scan.
+    let mut resume = ReportScan::new(ReportScan::RESUME);
+    let mut status = ReportScan::new(ReportScan::STATUS);
+    let parts: [&[u8]; 3] = [b"x\x1b]75", b"77;v=1;pid=4;argv=", b"YQ==\x07y"];
+    let touched: Vec<bool> = parts.iter().map(|p| resume.read(p)).collect();
+    assert_eq!(touched, [false, true, true]);
+    assert!(parts.iter().all(|p| !status.read(p)));
+}
+
+/// A program behind a PTY proxy reports, then ends without a prompt mark: its report is
+/// over once the shell behind the proxy has the terminal back.
+#[test]
+fn a_report_behind_a_pty_proxy_ends_with_its_program() {
+    let dir = std::env::temp_dir().join(format!("thurm-proxy-report-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let report = dir.join("report.sh");
+    std::fs::write(
+        &report,
+        "printf '\\033]7501;state=working:app=x\\033\\\\'\nsleep 1\n",
+    )
+    .unwrap();
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    // An interactive shell (job control) behind `script`.
+    #[cfg(target_os = "macos")]
+    let proxied = "script -q /dev/null /bin/sh -i; :";
+    #[cfg(not(target_os = "macos"))]
+    let proxied = "script -qc '/bin/sh -i' /dev/null; :";
+    let id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), proxied.into()]),
+                size: PaneSize {
+                    cols: 80,
+                    rows: 24,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(id).unwrap();
+    let wait_for = |what: &str, done: &dyn Fn(&PaneState) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(&pane.state.lock()) {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let pane_pid = pane.state.lock().info.pid;
+    let inner_shell = |st: &PaneState| {
+        let fg = st.pty.foreground_pgrp();
+        fg != pane_pid
+            && fg
+                .and_then(procinfo::process_info)
+                .is_some_and(|p| procinfo::is_shell(&p.name))
+    };
+    wait_for("the shell behind the proxy", &inner_shell);
+    pane.write(format!("sh {}\n", report.display()).into_bytes());
+    wait_for("the report", &|st| {
+        st.programs_pgrp.is_some() && st.programs_pgrp != pane_pid
+    });
+    assert!(!shell_took_the_terminal_back(&pane.state.lock()));
+    wait_for("the shell to have the terminal back", &|st| {
+        shell_took_the_terminal_back(st)
+    });
+    daemon.close_pane(id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_prompt_going_away_while_still_waiting_is_news() {
+    let blocked = agent(AgentStatus::NeedsInput, Some(7));
+    let waiting = agent(AgentStatus::NeedsInput, None);
+    assert!(Daemon::is_agent_news(Some(&blocked), &waiting));
+    assert!(!Daemon::is_agent_news(Some(&waiting), &waiting));
+    assert!(Daemon::is_agent_news(Some(&waiting), &blocked));
+    // A different prompt while already blocked is news; the same one is not.
+    assert!(Daemon::is_agent_news(
+        Some(&blocked),
+        &agent(AgentStatus::NeedsInput, Some(8))
+    ));
+    assert!(!Daemon::is_agent_news(Some(&blocked), &blocked));
+    let working = agent(AgentStatus::Working, None);
+    assert!(Daemon::is_agent_news(Some(&working), &waiting));
+    assert!(!Daemon::is_agent_news(
+        Some(&working),
+        &agent(AgentStatus::Working, None)
+    ));
+}
+
+#[test]
+fn program_name_replaces_the_command_word() {
+    let fg = thurm_proto::ProcessInfo {
+        pid: 1,
+        name: "nvim".into(),
+        argv: vec!["/opt/homebrew/bin/nvim".into(), "package.json".into()],
+    };
+    let t = |title| with_program_name(title, &fg, "Neovim", Some("vim"));
+    assert_eq!(t("nvim ~/apps/replay-web"), "Neovim ~/apps/replay-web");
+    assert_eq!(t("nvim"), "Neovim");
+    assert_eq!(t("/opt/homebrew/bin/nvim x"), "Neovim x");
+    // The program's own title is left alone.
+    assert_eq!(
+        t("package.json (~/apps) - NVIM"),
+        "package.json (~/apps) - NVIM"
+    );
+    assert_eq!(t("nvimx y"), "nvimx y");
+    // The command that started Neovim (see names_program).
+    assert_eq!(t("vim -R Cargo.toml ~/src"), "Neovim -R Cargo.toml ~/src");
+    // Other words stay, another program's included (a title Neovim set).
+    assert_eq!(t("cd ~/src"), "cd ~/src");
+    assert_eq!(t("git status"), "git status");
+}
+
+#[test]
+fn command_line_names_its_command() {
+    assert!(starts_command("lg", "lg"));
+    assert!(starts_command("lg --debug", "lg"));
+    assert!(starts_command("FOO=1 BAR=x lg", "lg"));
+    assert!(starts_command("~/bin/lg", "lg"));
+    assert!(!starts_command("git status", "lg"));
+    assert!(!starts_command("", ""));
+    assert!(!starts_command("lg", ""));
+    assert_eq!(
+        command_name("TOKEN=s3cret curl -H 'Authorization: x' url"),
+        Some("curl")
+    );
+    assert_eq!(command_name("FOO=1"), None);
+}
+
+#[test]
+fn title_commands_name_only_the_foreground_program() {
+    let programs = thurm_config::builtin_programs();
+    let neovim = programs.iter().find(|d| d.id == "neovim").unwrap();
+    let fg = thurm_proto::ProcessInfo {
+        pid: 1,
+        name: "nvim".into(),
+        argv: vec!["/nix/store/x-neovim-unwrapped/bin/nvim".into()],
+    };
+    // A PATH where vim is a link to a wrapper named nvim (as Nix installs Neovim).
+    let dir = std::env::temp_dir().join(format!("thurm-names-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
+    std::fs::write(dir.join("nvim"), "#!/bin/sh\n").unwrap();
+    std::os::unix::fs::symlink(dir.join("nvim"), dir.join("bin/vim")).unwrap();
+    std::fs::write(dir.join("bin/vi"), "#!/bin/sh\n").unwrap();
+    let path = dir.join("bin").display().to_string();
+    let names = |word| names_program(word, neovim, &fg, "nvim", &programs, Some(&path));
+    assert!(names("nvim"));
+    assert!(names("vim"));
+    // A vi of its own, another program, or a word no program has.
+    assert!(!names("vi"));
+    assert!(!names("git"));
+    assert!(!names("cd"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn client_backlog_counts_bytes() {
+    let (tx, _rx) = unbounded();
+    let c = Client {
+        id: 1,
+        tx,
+        ui: AtomicBool::new(false),
+        mobile: AtomicBool::new(false),
+        push_device: Mutex::new(None),
+        socket: Mutex::new(None),
+        revoked: AtomicBool::new(false),
+        active_size: AtomicBool::new(false),
+        pane_pager: AtomicBool::new(false),
+        pane_owner: AtomicBool::new(false),
+        state_events: AtomicBool::new(false),
+        agent_activity: AtomicBool::new(false),
+        pending_prompt: AtomicBool::new(false),
+        agent_stream: AtomicBool::new(false),
+        ui_layout: AtomicBool::new(false),
+        agent_wall: AtomicBool::new(false),
+        floating: AtomicBool::new(false),
+        floating_new: AtomicBool::new(false),
+        floating_place: AtomicBool::new(false),
+        floating_minimize: AtomicBool::new(false),
+        ext: AtomicBool::new(false),
+        ext_ui: AtomicBool::new(false),
+        ext_forwards: AtomicBool::new(false),
+        port_events: AtomicBool::new(false),
+        plugin: Mutex::new(None),
+        gone: AtomicBool::new(false),
+        exit: parking_lot::ReentrantMutex::new(()),
+        deflate: Arc::new(AtomicBool::new(false)),
+        principal: Mutex::new(None),
+        peer_pid: Mutex::new(None),
+        name: Mutex::new(String::new()),
+        queued: std::sync::atomic::AtomicUsize::new(0),
+        unflushed: std::sync::atomic::AtomicUsize::new(0),
+        last_written: Arc::new(Mutex::new(Instant::now())),
+        clip_query: AtomicBool::new(false),
+        clip_verified: AtomicBool::new(false),
+        clip_queued: std::sync::atomic::AtomicUsize::new(0),
+    };
+    // A few big outputs are a backlog, not only thousands of messages.
+    for _ in 0..70 {
+        c.send(ServerMessage::Event(Event::Output {
+            pane: 1,
+            data: vec![0; 256 * 1024],
+        }));
+    }
+    assert!(c.backlogged() && !c.caught_up());
+    c.queued.store(0, Ordering::Relaxed);
+    assert!(!c.backlogged());
+}
+
+/// A large copy queued for a client counts against the clipboard bytes held, not its output
+/// backlog: its panes do not fall back to re-sync because of it.
+#[test]
+fn a_large_copy_is_no_output_backlog() {
+    let dir = std::env::temp_dir().join(format!("thurm-clip-backlog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    client.send(ServerMessage::Event(Event::ClipboardWrite {
+        pane: 1,
+        id: 1,
+        text: Some("x".repeat(thurm_proto::CLIP_MAX)),
+    }));
+    assert!(!client.backlogged());
+    assert_eq!(
+        client.clip_queued.load(Ordering::SeqCst),
+        thurm_proto::CLIP_MAX
+    );
+    // An OSC 52 copy, sent to every app and phone, is not the tools' to count: a phone
+    // that stops reading must not stop them.
+    client.send(ServerMessage::Event(Event::ClipboardStore {
+        pane: 1,
+        text: "y".repeat(1000),
+    }));
+    assert_eq!(
+        client.clip_queued.load(Ordering::SeqCst),
+        thurm_proto::CLIP_MAX
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Clipboard bytes queued for a client are counted until written, and once its writer has
+/// stopped, none are: a send failing after that cannot take the count below zero.
+#[test]
+fn clipboard_bytes_queued_are_counted_once() {
+    let dir = std::env::temp_dir().join(format!("thurm-clip-queued-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let data = |n| ServerMessage::Response {
+        id: 1,
+        result: Ok(Response::ClipboardData { data: vec![0; n] }),
+    };
+    client.send(data(100));
+    client.send(ServerMessage::Event(Event::ClipboardWrite {
+        pane: 1,
+        id: 2,
+        text: Some("x".repeat(30)),
+    }));
+    assert_eq!(client.clip_queued.load(Ordering::SeqCst), 130);
+    let first = rx.recv().unwrap();
+    client.clip_written(&first);
+    assert_eq!(client.clip_queued.load(Ordering::SeqCst), 30);
+    // The writer stops with a message still queued, and a send fails after it.
+    drop(rx);
+    client.writer_ended();
+    client.send(data(50));
+    assert_eq!(
+        client.clip_queued.load(Ordering::SeqCst),
+        0,
+        "not wrapped, not 50"
+    );
+    client.clip_written(&data(10));
+    assert_eq!(
+        client.clip_queued.load(Ordering::SeqCst),
+        0,
+        "never below zero"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The main loop exits soon after it sees `shutdown`, waiting only for queued replies, so the
+/// flag must not go up before the reply to the shutdown request is queued.
+#[test]
+fn shutdown_reply_is_queued_before_the_flag() {
+    let dir = std::env::temp_dir().join(format!("thurm-shutdown-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let watcher = {
+        let daemon = daemon.clone();
+        let client = client.clone();
+        std::thread::spawn(move || {
+            while !daemon.shutdown.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            client.unflushed.load(Ordering::Acquire)
+        })
+    };
+    daemon.handle(&client, 7, Request::Shutdown { kill_panes: false });
+    assert!(
+        watcher.join().unwrap() > 0,
+        "shutdown was visible before its reply"
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ServerMessage::Response {
+            id: 7,
+            result: Ok(Response::Ok)
+        })
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The last plugin to hear of ports unsubscribes: the watch stops at once, not at its next
+/// look (seconds or minutes away).
+#[test]
+fn the_port_watch_stops_when_its_last_subscriber_leaves() {
+    let dir = std::env::temp_dir().join(format!("thurm-ports-leave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    client.ext.store(true, Ordering::SeqCst);
+    let ext = |method: &str| Request::Ext {
+        method: method.into(),
+        params: r#"{"names":["ports_changed"]}"#.into(),
+    };
+    let wait = |idle: bool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while daemon.ports.idle() != idle {
+            assert!(Instant::now() < deadline, "the watch is not idle={idle}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    daemon.handle(&client, 1, ext(thurm_proto::ext::method::EVENTS_SUBSCRIBE));
+    wait(false);
+    // Its first look is done: the next is the shortest wait away.
+    std::thread::sleep(Duration::from_millis(500));
+    daemon.handle(
+        &client,
+        2,
+        ext(thurm_proto::ext::method::EVENTS_UNSUBSCRIBE),
+    );
+    wait(true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The watch stops as soon as its last subscriber goes without unsubscribing, too.
+#[test]
+fn the_port_watch_stops_when_its_last_subscriber_goes() {
+    let dir = std::env::temp_dir().join(format!("thurm-ports-gone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    client.ext.store(true, Ordering::SeqCst);
+    let wait = |idle: bool| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while daemon.ports.idle() != idle {
+            assert!(Instant::now() < deadline, "the watch is not idle={idle}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    daemon.handle(
+        &client,
+        1,
+        Request::Ext {
+            method: thurm_proto::ext::method::EVENTS_SUBSCRIBE.into(),
+            params: r#"{"names":["ports_changed"]}"#.into(),
+        },
+    );
+    wait(false);
+    // Its first look is done: the next is the shortest wait away.
+    std::thread::sleep(Duration::from_millis(500));
+    daemon.remove_client(client.id);
+    wait(true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An older version's plain-text scrollback goes at start-up even when sessions are not
+/// saved.
+#[test]
+fn old_scrollback_is_removed_without_persistence() {
+    let dir = std::env::temp_dir().join(format!("thurm-old-scrollback-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let old = dir.join("state").join("scrollback");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(old.join("3.ansi"), b"export TOKEN=secret\r\n").unwrap();
+    let mut config = Config::default();
+    config.session.persist = false;
+    let daemon = Daemon::new(
+        config,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert!(daemon.store.is_none());
+    assert!(!old.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Only agent notices go to phones: a program's own notification (OSC 9 / 99 / 777) and a
+/// finished command have no state sound and stay on the desktop.
+#[test]
+fn only_agent_notices_are_pushed() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = std::env::temp_dir().join(format!("thurm-push-agent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (tx, posts) = unbounded();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = reader.read_exact(&mut body);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+        }
+    });
+    let mut config = Config::default();
+    config.push.relay = "https://push.example.net".into();
+    let daemon = Daemon::new(
+        config,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    daemon
+        .push
+        .register(crate::push::Device {
+            device: "d1".into(),
+            relay,
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+        })
+        .unwrap();
+    let notify = |pane, sound: Option<&str>| Event::Notify {
+        pane,
+        title: "Build".into(),
+        body: "done".into(),
+        permission: None,
+        sound: sound.map(str::to_owned),
+    };
+    daemon.broadcast(notify(1, None), true);
+    daemon.broadcast(notify(2, Some("default")), true);
+    let body: serde_json::Value =
+        serde_json::from_str(&posts.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+    assert_eq!(body["pane"], 2, "{body}");
+    assert!(
+        posts.recv_timeout(Duration::from_millis(500)).is_err(),
+        "a program notification was pushed"
+    );
+    // Both are unread all the same: reading the pane takes either down on the desktops.
+    assert!(
+        daemon.unread.lock().contains(&1),
+        "a program notification is not unread"
+    );
+    assert!(daemon.unread.lock().contains(&2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A program's notification is unread until its pane is read, once.
+#[test]
+fn a_program_notification_is_unread_until_read() {
+    let dir = std::env::temp_dir().join(format!("thurm-unread-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    daemon.broadcast(
+        Event::Notify {
+            pane: 1,
+            title: "make finished".into(),
+            body: "after 20s".into(),
+            permission: None,
+            sound: None,
+        },
+        true,
+    );
+    assert!(daemon.unread.lock().contains(&1));
+    daemon.pane_read(1);
+    assert!(!daemon.unread.lock().contains(&1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn old_temporary_files_are_pruned() {
+    let dir = std::env::temp_dir().join(format!("thurm-prune-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("old.png");
+    let new = dir.join("new.png");
+    std::fs::write(&old, "x").unwrap();
+    std::fs::write(&new, "x").unwrap();
+    let two_days_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(two_days_ago)
+        .unwrap();
+    prune_old_files(&dir, Duration::from_secs(24 * 60 * 60));
+    assert!(!old.exists() && new.exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn get_pending_prompt_returns_active_prompt_and_none_after_answer() {
+    let dir = std::env::temp_dir().join(format!("thurm-get-prompt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    assert!(matches!(
+        daemon
+            .dispatch(&client, Request::GetPendingPrompt { pane })
+            .unwrap(),
+        Response::PendingPrompt(None)
+    ));
+
+    {
+        let p = daemon.pane(pane).unwrap();
+        let mut st = p.state.lock();
+        st.agent.saw_foreground(Some(1));
+        st.agent.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("s1".into()),
+            Some("Bash: cargo check".into()),
+        );
+        st.agent.refresh();
+    }
+
+    let resp = daemon
+        .dispatch(&client, Request::GetPendingPrompt { pane })
+        .unwrap();
+    let Response::PendingPrompt(Some(prompt)) = resp else {
+        panic!("expected PendingPrompt(Some), got {resp:?}");
+    };
+    assert_eq!(prompt.pane, pane);
+    assert_eq!(prompt.title, "Claude Code");
+    assert_eq!(prompt.body, "Bash: cargo check");
+    assert_eq!(prompt.request.as_deref(), Some("Bash: cargo check"));
+
+    // Verify Hello advertises CAP_PENDING_PROMPT and NotifyPrompt downgrades for legacy clients.
+    let (legacy, legacy_rx) = daemon.add_client();
+    legacy.ui.store(true, Ordering::Relaxed);
+    let (modern, modern_rx) = daemon.add_client();
+    modern.ui.store(true, Ordering::Relaxed);
+    let hello = daemon
+        .dispatch(
+            &modern,
+            Request::Hello {
+                client: "test".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![thurm_proto::CAP_PENDING_PROMPT.into()],
+            },
+        )
+        .unwrap();
+    let Response::Hello { capabilities, .. } = hello else {
+        panic!("expected Hello");
+    };
+    assert!(
+        capabilities
+            .iter()
+            .any(|c| c == thurm_proto::CAP_PENDING_PROMPT)
+    );
+    daemon.broadcast(
+        Event::NotifyPrompt {
+            pane,
+            title: "Claude Code".into(),
+            body: "Bash: cargo check".into(),
+            permission: Some(prompt.prompt),
+            sound: Some("default".into()),
+            request: Some("Bash: cargo check".into()),
+        },
+        true,
+    );
+    assert!(matches!(
+        legacy_rx.try_recv(),
+        Ok(ServerMessage::Event(Event::Notify {
+            pane: p,
+            permission: Some(id),
+            ..
+        })) if p == pane && id == prompt.prompt
+    ));
+    assert!(matches!(
+        modern_rx.try_recv(),
+        Ok(ServerMessage::Event(Event::NotifyPrompt {
+            pane: p,
+            permission: Some(id),
+            request: Some(ref r),
+            ..
+        })) if p == pane && id == prompt.prompt && r == "Bash: cargo check"
+    ));
+
+    assert!(matches!(
+        daemon
+            .dispatch(
+                &client,
+                Request::AnswerPermission {
+                    pane,
+                    prompt: prompt.prompt,
+                    allow: true,
+                },
+            )
+            .unwrap(),
+        Response::Ok
+    ));
+    assert!(matches!(
+        daemon
+            .dispatch(&client, Request::GetPendingPrompt { pane })
+            .unwrap(),
+        Response::PendingPrompt(None)
+    ));
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn notify_prompt_downgrades_for_legacy_clients_and_get_pending_prompt_answers() {
+    let dir = std::env::temp_dir().join(format!("thurm-pending-prompt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (legacy, legacy_rx) = daemon.add_client();
+    legacy.ui.store(true, Ordering::Relaxed);
+    let (modern, modern_rx) = daemon.add_client();
+    modern.ui.store(true, Ordering::Relaxed);
+    modern.pending_prompt.store(true, Ordering::Relaxed);
+
+    // Hello advertises CAP_PENDING_PROMPT.
+    let hello = daemon
+        .dispatch(
+            &modern,
+            Request::Hello {
+                client: "test".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![thurm_proto::CAP_PENDING_PROMPT.into()],
+            },
+        )
+        .unwrap();
+    let Response::Hello { capabilities, .. } = hello else {
+        panic!("expected Hello");
+    };
+    assert!(
+        capabilities
+            .iter()
+            .any(|c| c == thurm_proto::CAP_PENDING_PROMPT)
+    );
+
+    // NotifyPrompt downgrades to Notify for clients without CAP_PENDING_PROMPT.
+    daemon.broadcast(
+        Event::NotifyPrompt {
+            pane: 3,
+            title: "Claude Code".into(),
+            body: "Bash: git status".into(),
+            permission: Some(7),
+            sound: Some("default".into()),
+            request: Some("Bash: git status".into()),
+        },
+        true,
+    );
+    assert!(matches!(
+        legacy_rx.try_recv(),
+        Ok(ServerMessage::Event(Event::Notify {
+            pane: 3,
+            permission: Some(7),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        modern_rx.try_recv(),
+        Ok(ServerMessage::Event(Event::NotifyPrompt {
+            pane: 3,
+            permission: Some(7),
+            request: Some(ref r),
+            ..
+        })) if r == "Bash: git status"
+    ));
+
+    // GetPendingPrompt returns active prompt for a real pane, then None once cleared.
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    {
+        let p = daemon.pane(pane).unwrap();
+        let mut st = p.state.lock();
+        st.agent.saw_foreground(Some(1));
+        st.agent.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("s1".into()),
+            Some("Bash: cargo check".into()),
+        );
+        st.agent.refresh();
+    }
+    let resp = daemon
+        .dispatch(&modern, Request::GetPendingPrompt { pane })
+        .unwrap();
+    let Response::PendingPrompt(Some(prompt)) = resp else {
+        panic!("expected PendingPrompt(Some)");
+    };
+    assert_eq!(prompt.pane, pane);
+    assert_eq!(prompt.request.as_deref(), Some("Bash: cargo check"));
+
+    {
+        let p = daemon.pane(pane).unwrap();
+        let mut st = p.state.lock();
+        st.agent.user_input();
+        st.agent.refresh();
+    }
+    assert!(matches!(
+        daemon
+            .dispatch(&modern, Request::GetPendingPrompt { pane })
+            .unwrap(),
+        Response::PendingPrompt(None)
+    ));
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn push_relay_notice_omits_private_agent_topic() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = std::env::temp_dir().join(format!("thurm-push-priv-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (tx, rx) = crossbeam_channel::unbounded::<String>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.push.relay = relay.clone();
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    daemon
+        .push
+        .register(crate::push::Device {
+            device: "d1".into(),
+            relay,
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone-7f3a".into(),
+        })
+        .unwrap();
+
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let events = {
+        let p = daemon.pane(pane).unwrap();
+        let mut st = p.state.lock();
+        st.info.title = "previous-secret-shell-title".into();
+        st.agent.saw_foreground(Some(1));
+        st.agent.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "session-title",
+            Some("s1".into()),
+            Some("Deploy API_KEY=supersecret".into()),
+        );
+        st.agent.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("s1".into()),
+            Some("Bash: curl -H 'Authorization: Bearer supersecret'".into()),
+        );
+        let new = st.agent.refresh().flatten();
+        daemon.agent_notifications(pane, &st, None, new.as_ref())
+    };
+    assert!(!events.is_empty());
+    for ev in events {
+        daemon.broadcast_outgoing(ev, true);
+    }
+
+    let raw = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("push posted");
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(
+        json.get("topic").is_none(),
+        "relay payload leaked topic: {raw}"
+    );
+    assert!(
+        !raw.contains("supersecret"),
+        "relay payload leaked secret: {raw}"
+    );
+    assert!(
+        !raw.contains("previous-secret-shell-title"),
+        "relay payload leaked pane title: {raw}"
+    );
+    assert_eq!(json["body"], "asks for permission");
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("thurm-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn cat_pane(daemon: &Arc<Daemon>) -> PaneId {
+    daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap()
+}
+
+fn ticket_for(pane: PaneId, ticket: &str, policy: String) -> ResumeTicket {
+    ResumeTicket {
+        ticket: ticket.to_owned(),
+        pane,
+        spec: ResumeExecSpec {
+            argv: vec!["/bin/true".into()],
+            cwd: None,
+            require_cwd: false,
+            cwd_id: None,
+            exe_dirs: Vec::new(),
+        },
+        expires: Instant::now() + Duration::from_secs(60),
+        policy,
+    }
+}
+
+/// A pane command names the configured shell only when it is the same file with the same
+/// arguments: another shell of the same name is not interchangeable with it.
+#[test]
+fn a_shell_of_the_same_name_elsewhere_is_another_command() {
+    let dir = test_dir("same-invocation");
+    for d in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let a = dir.join("a/sh");
+    let b = dir.join("b/sh");
+    std::fs::write(&a, "#!/bin/sh\n").unwrap();
+    std::fs::write(&b, "#!/bin/sh\n").unwrap();
+    std::os::unix::fs::symlink(&a, dir.join("c/sh")).unwrap();
+    let s = |p: &Path| p.display().to_string();
+    let a_s = s(&a);
+    assert!(same_invocation(std::slice::from_ref(&a_s), &a_s, &[]));
+    // The same file by another path.
+    assert!(same_invocation(&[s(&dir.join("c/sh"))], &a_s, &[]));
+    // The same file by another name (`sh` linked to `bash`): it may run differently.
+    std::os::unix::fs::symlink(&a, dir.join("c/bash")).unwrap();
+    assert!(!same_invocation(&[s(&dir.join("c/bash"))], &a_s, &[]));
+    assert!(!same_invocation(
+        std::slice::from_ref(&a_s),
+        &s(&dir.join("c/bash")),
+        &[]
+    ));
+    assert!(!same_invocation(&[s(&b)], &a_s, &[]));
+    // The configured arguments must come along, and nothing else.
+    assert!(!same_invocation(
+        std::slice::from_ref(&a_s),
+        &a_s,
+        &["-l".into()]
+    ));
+    assert!(same_invocation(
+        &[a_s.clone(), "-l".into()],
+        &a_s,
+        &["-l".into()]
+    ));
+    assert!(!same_invocation(&[a_s.clone(), "-x".into()], &a_s, &[]));
+    assert!(!same_invocation(&[], &a_s, &[]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A resume record's change that fails to save stays to be saved: the next tick retries
+/// instead of waiting for the snapshot interval.
+#[test]
+fn a_resume_save_that_fails_is_retried() {
+    let dir = test_dir("resume-save-retry");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert!(daemon.store.is_some());
+    // Nothing can replace a non-empty directory where the snapshot goes.
+    std::fs::create_dir_all(dir.join("state/session.json/x")).unwrap();
+    daemon.session_dirty.store(false, Ordering::Relaxed);
+    assert!(daemon.save_session_now().is_err());
+    assert!(daemon.session_dirty.load(Ordering::Relaxed));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A ticket is redeemed only under the resume settings it was issued under: a reload that
+/// changes them forgets it (and its line to type), and one from another configuration (an
+/// upgrade's previous image) is refused.
+#[test]
+fn resume_tickets_follow_the_resume_settings() {
+    let dir = test_dir("ticket-policy");
+    let mut cfg = Config::default();
+    cfg.session.resume_programs = thurm_config::ResumeProgramsMode::All;
+    let daemon = Daemon::new(
+        cfg.clone(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let id = cat_pane(&daemon);
+    let pane = daemon.pane(id).unwrap();
+    let t1 = "a1".repeat(16);
+    daemon
+        .resume_tickets
+        .lock()
+        .push(ticket_for(id, &t1, resume_policy(&cfg)));
+    pane.state.lock().pending_input = Some((
+        Instant::now() + Duration::from_secs(600),
+        b" thurmd --exec-resume x\r".to_vec(),
+    ));
+    // A reload that leaves them alone keeps it.
+    daemon.apply_config(cfg.clone());
+    assert_eq!(daemon.resume_tickets.lock().len(), 1);
+    assert!(pane.state.lock().pending_input.is_some());
+    let mut off = cfg.clone();
+    off.session.resume_programs = thurm_config::ResumeProgramsMode::Off;
+    daemon.apply_config(off.clone());
+    assert!(daemon.resume_tickets.lock().is_empty());
+    assert!(pane.state.lock().pending_input.is_none());
+    // Redeemed from the pane itself: its `cat` stands for the shell's helper.
+    let (client, _rx) = daemon.add_client();
+    *client.peer_pid.lock() = pane.state.lock().info.pid;
+    let got = daemon.dispatch(&client, Request::TakeResume { ticket: t1 });
+    assert!(got.is_err(), "{got:?}");
+
+    // Issued under other settings than these: refused when redeemed.
+    let t2 = "b2".repeat(16);
+    daemon
+        .resume_tickets
+        .lock()
+        .push(ticket_for(id, &t2, resume_policy(&cfg)));
+    let got = daemon.dispatch(&client, Request::TakeResume { ticket: t2 });
+    assert!(
+        matches!(&got, Err(e) if e.contains("settings changed")),
+        "{got:?}"
+    );
+    // Under these settings: redeemed.
+    let t3 = "c3".repeat(16);
+    daemon
+        .resume_tickets
+        .lock()
+        .push(ticket_for(id, &t3, resume_policy(&off)));
+    let got = daemon.dispatch(&client, Request::TakeResume { ticket: t3 });
+    assert!(matches!(&got, Ok(Response::Text(_))), "{got:?}");
+    daemon.close_pane(id);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A resume ticket is redeemed only from its own pane: a process on another terminal, one
+/// on none (a socket forwarded over SSH comes from `sshd`) or an unknown one is refused,
+/// and the ticket stays for the pane's shell.
+#[test]
+fn a_resume_ticket_is_redeemed_only_from_its_pane() {
+    let dir = test_dir("ticket-pane");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let id = cat_pane(&daemon);
+    let other = cat_pane(&daemon);
+    let ticket = "f6".repeat(16);
+    let policy = resume_policy(&daemon.config.read());
+    daemon
+        .resume_tickets
+        .lock()
+        .push(ticket_for(id, &ticket, policy));
+    let take = |client: &Arc<Client>| {
+        daemon.dispatch(
+            client,
+            Request::TakeResume {
+                ticket: ticket.clone(),
+            },
+        )
+    };
+    let refused = |got: &Result<Response, String>| matches!(got, Err(e) if e == "not allowed");
+    let (unknown, _rx) = daemon.add_client();
+    assert!(refused(&take(&unknown)));
+    let (elsewhere, _rx2) = daemon.add_client();
+    *elsewhere.peer_pid.lock() = daemon.pane(other).unwrap().state.lock().info.pid;
+    assert!(refused(&take(&elsewhere)));
+    let (no_terminal, _rx3) = daemon.add_client();
+    *no_terminal.peer_pid.lock() = Some(std::process::id());
+    if crate::procinfo::controlling_tty(std::process::id()).is_none() {
+        assert!(refused(&take(&no_terminal)));
+    }
+    assert_eq!(daemon.resume_tickets.lock().len(), 1);
+    let (in_pane, _rx4) = daemon.add_client();
+    *in_pane.peer_pid.lock() = daemon.pane(id).unwrap().state.lock().info.pid;
+    let got = take(&in_pane);
+    assert!(matches!(&got, Ok(Response::Text(_))), "{got:?}");
+    for p in [id, other] {
+        daemon.close_pane(p);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The resume records hold programs' arguments (credentials too): only the `thurm` CLI of
+/// this user on this machine may list them; not a tailnet or mobile client, nor a same-user
+/// connection from another program (an SSH socket forward comes from `sshd`).
+#[test]
+fn resume_records_are_for_the_local_cli_only() {
+    use std::path::Path;
+    assert!(is_cli_executable(Path::new("/usr/local/bin/thurm")));
+    assert!(is_cli_executable(Path::new(
+        "/Applications/Thurm.app/Contents/MacOS/thurm"
+    )));
+    assert!(!is_cli_executable(Path::new("/usr/sbin/sshd")));
+    assert!(!is_cli_executable(Path::new("/usr/libexec/sshd-session")));
+    assert!(!is_cli_executable(Path::new("/opt/thurm/thurmd")));
+
+    let dir = test_dir("records-local");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let records =
+        |client: &Arc<Client>| daemon.dispatch(client, Request::ResumeRecords { pane: None });
+    let refused = |got: &Result<Response, String>| matches!(got, Err(e) if e == "not allowed");
+    // A local peer whose process is unknown, or is not the CLI (this test binary).
+    let (unknown, _rx) = daemon.add_client();
+    assert!(refused(&records(&unknown)));
+    let (other, _rx2) = daemon.add_client();
+    *other.peer_pid.lock() = Some(std::process::id());
+    assert!(refused(&records(&other)));
+    // A tailnet caller, whatever its process.
+    let (remote, _rx3) = daemon.add_client();
+    *remote.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        ..Default::default()
+    });
+    *remote.peer_pid.lock() = Some(std::process::id());
+    assert!(refused(&records(&remote)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An upgrade hands over no pending resume: the next image only notes it as skipped. They
+/// stay pending here, untouched while the panes are handed over, so an upgrade that gives
+/// up after capturing them leaves them to resume as before.
+#[test]
+fn pending_resumes_stay_here_and_are_not_handed_over() {
+    let dir = test_dir("upgrade-resumes");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let waiting = cat_pane(&daemon);
+    let ticketed = cat_pane(&daemon);
+    let plain = cat_pane(&daemon);
+    assert!(!daemon.resumes_pending());
+    // An expired ticket waits for nothing.
+    let mut stale = ticket_for(plain, &"e5".repeat(16), String::new());
+    stale.expires = Instant::now();
+    daemon.resume_tickets.lock().push(stale);
+    assert!(!daemon.resumes_pending());
+    let due = Instant::now();
+    daemon.pane(waiting).unwrap().state.lock().pending_input = Some((due, b"x\r".to_vec()));
+    let policy = resume_policy(&daemon.config.read());
+    daemon
+        .resume_tickets
+        .lock()
+        .push(ticket_for(ticketed, &"d4".repeat(16), policy));
+    assert!(daemon.resumes_pending());
+
+    daemon.set_handing_over(true);
+    let h = daemon.handoff(-1, false);
+    let mut skipped = h.resumes_skipped.clone();
+    skipped.sort_unstable();
+    assert_eq!(skipped, vec![waiting, ticketed]);
+    // Nothing resumes here meanwhile: the due line stays untyped.
+    let pane = daemon.pane(waiting).unwrap();
+    daemon.type_pending_input(&pane, &mut pane.state.lock());
+    let line = Some((due, b"x\r".to_vec()));
+    assert_eq!(pane.state.lock().pending_input, line);
+
+    // A redemption meanwhile waits for the outcome, however long the hand-off takes.
+    let (client, _rx) = daemon.add_client();
+    *client.peer_pid.lock() = daemon.pane(ticketed).unwrap().state.lock().info.pid;
+    std::thread::scope(|s| {
+        let redeem = s.spawn(|| {
+            daemon.dispatch(
+                &client,
+                Request::TakeResume {
+                    ticket: "d4".repeat(16),
+                },
+            )
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!redeem.is_finished());
+        let tickets = daemon.resume_tickets.lock();
+        assert!(tickets.iter().any(|t| t.pane == ticketed));
+        drop(tickets);
+
+        // The upgrade gave up: the redemption goes on, and the rest is serviced again.
+        daemon.set_handing_over(false);
+        let got = redeem.join().unwrap();
+        assert!(matches!(&got, Ok(Response::Text(_))), "{got:?}");
+    });
+    let tickets = daemon.resume_tickets.lock();
+    assert!(!tickets.iter().any(|t| t.pane == ticketed));
+    drop(tickets);
+    assert!(daemon.resumes_pending());
+    daemon.type_pending_input(&pane, &mut pane.state.lock());
+    {
+        // `cat` is no shell: the line waits for one.
+        let st = pane.state.lock();
+        assert_eq!(st.pending_waits, 1);
+        assert!(st.pending_input.as_ref().is_some_and(|(d, _)| *d > due));
+    }
+    for id in [waiting, ticketed, plain] {
+        daemon.close_pane(id);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn subscribe_agent_streams_transcript_without_taking_size_owner() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("thurm-agent-stream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("session.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","isSidechain":false,"message":{"role":"user","content":"Hello agent"}}"#, "\n",
+            r#"{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"Hi there!"}]}}"#, "\n",
+        ),
+    )
+    .unwrap();
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("thurmd.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sleep".into(), "30".into()]),
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    // Desktop owns the pane size first.
+    let (desktop, _drx) = daemon.add_client();
+    let _ = daemon
+        .dispatch(
+            &desktop,
+            Request::Hello {
+                client: "desktop".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_ACTIVE_SIZE.into(),
+                    thurm_proto::CAP_PANE_OWNER.into(),
+                ],
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &desktop,
+            Request::OwnPanes {
+                panes: vec![pane],
+                mode: thurm_proto::OwnMode::Take,
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &desktop,
+            Request::Resize {
+                pane,
+                size: PaneSize {
+                    cols: 140,
+                    rows: 40,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+            },
+        )
+        .unwrap();
+
+    // Hook attaches transcript path & Done status.
+    let _ = daemon
+        .dispatch(
+            &desktop,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-42".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &desktop,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "stop".into(),
+                session_id: Some("sess-42".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+
+    // Mobile connects with CAP_AGENT_STREAM and subscribes to the agent stream.
+    let (mobile, mrx) = daemon.add_client();
+    let Response::Hello { capabilities, .. } = daemon
+        .dispatch(
+            &mobile,
+            Request::Hello {
+                client: "ios".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    thurm_proto::CAP_MOBILE.into(),
+                    thurm_proto::CAP_PANE_OWNER.into(),
+                    thurm_proto::CAP_AGENT_STREAM.into(),
+                ],
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Hello");
+    };
+    assert!(
+        capabilities
+            .iter()
+            .any(|c| c == thurm_proto::CAP_AGENT_STREAM)
+    );
+    assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_GIT_DIFF));
+
+    let Response::AgentStream(snap) = daemon
+        .dispatch(
+            &mobile,
+            Request::SubscribeAgent {
+                pane,
+                limit: Some(1),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected AgentStream");
+    };
+    assert!(snap.supported);
+    assert_eq!(snap.agent_kind.as_deref(), Some("claude"));
+    assert_eq!(snap.session_id.as_deref(), Some("sess-42"));
+    assert_eq!(snap.items.len(), 1);
+    assert_eq!(snap.items[0].seq, 2);
+    assert!(snap.has_more);
+
+    // Desktop still owns the pane size (SubscribeAgent did NOT steal OwnPanes!).
+    {
+        let p = daemon.pane(pane).unwrap();
+        let st = p.state.lock();
+        assert_eq!(st.size_owner, Some(desktop.id));
+        assert_eq!(st.size_claimed_by, Some(desktop.id));
+    }
+
+    // Load older history upward.
+    let Response::AgentStream(older) = daemon
+        .dispatch(
+            &mobile,
+            Request::AgentStreamPage {
+                pane,
+                before_seq: Some(2),
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected AgentStream page");
+    };
+    assert_eq!(older.items.len(), 1);
+    assert_eq!(older.items[0].seq, 1);
+    assert!(!older.has_more);
+
+    // Drain any prior events (e.g. PaneInfo from Done->Idle acknowledge).
+    while mrx.try_recv().is_ok() {}
+
+    // Append a new assistant entry and fire a hook: mobile receives an incremental delta.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"Next reply"}}]}}}}"#
+        )
+        .unwrap();
+    }
+    let _ = daemon
+        .dispatch(
+            &desktop,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "stop".into(),
+                session_id: Some("sess-42".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: None,
+            },
+        )
+        .unwrap();
+    let mut got_delta = None;
+    while let Ok(msg) = mrx.try_recv() {
+        if let ServerMessage::Event(Event::AgentStream(delta)) = msg {
+            got_delta = Some(delta);
+        }
+    }
+    let delta = got_delta.expect("expected live AgentStream delta");
+    assert!(!delta.reset);
+    assert_eq!(delta.items.len(), 1);
+    assert_eq!(delta.items[0].seq, 3);
+
+    // Unsubscribe removes the subscriber while keeping the cached stream warm until TTL.
+    assert!(matches!(
+        daemon.dispatch(&mobile, Request::UnsubscribeAgent { pane }),
+        Ok(Response::Ok)
+    ));
+    {
+        let p = daemon.pane(pane).unwrap();
+        assert!(p.state.lock().agent_subscribers.is_empty());
+        assert!(p.agent_stream.lock().is_some());
+        // Expire the cache and verify the sweep reclaims it cleanly.
+        if let Some(cached) = p.agent_stream.lock().as_mut() {
+            cached.last_used = Instant::now() - AGENT_STREAM_CACHE_TTL - Duration::from_secs(1);
+        }
+        sweep_expired_agent_stream(&p);
+        assert!(p.agent_stream.lock().is_none());
+    }
+
+    // Unsubscribed AgentStreamPage warms the cache rather than discarding it each page.
+    let Response::AgentStream(page_unsub) = daemon
+        .dispatch(
+            &mobile,
+            Request::AgentStreamPage {
+                pane,
+                before_seq: Some(3),
+                limit: Some(1),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected unsubscribed AgentStream page");
+    };
+    assert_eq!(page_unsub.items.len(), 1);
+    assert_eq!(page_unsub.items[0].seq, 2);
+    {
+        let p = daemon.pane(pane).unwrap();
+        assert!(p.agent_stream.lock().is_some());
+    }
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ext_ui_and_forwards_remain_false_when_client_socket_is_none() {
+    let dir = std::env::temp_dir().join(format!("thurm-ext-ui-none-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    assert!(client.socket.lock().is_none());
+    let resp = daemon
+        .dispatch(
+            &client,
+            Request::Hello {
+                client: "desktop".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_EXT_UI.into(),
+                    thurm_proto::CAP_EXT_FORWARDS.into(),
+                ],
+            },
+        )
+        .unwrap();
+    assert!(matches!(resp, Response::Hello { .. }));
+    assert!(!client.ext_ui.load(Ordering::Relaxed));
+    assert!(!client.ext_forwards.load(Ordering::Relaxed));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tailnet_principal_is_denied_privileged_requests_but_allowed_safe_requests() {
+    let dir = std::env::temp_dir().join(format!("thurm-tailnet-auth-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "remote@example.com".into(),
+        user_id: Some(99),
+        ..Default::default()
+    });
+
+    let denied = || {
+        vec![
+            Request::RunCommand {
+                name: "build".into(),
+                pane: None,
+            },
+            Request::SetSetting {
+                key: "font.size".into(),
+                value: "14".into(),
+            },
+            Request::ReloadConfig,
+            Request::Shutdown { kill_panes: true },
+            Request::RevokePhone {
+                name: "iPhone".into(),
+            },
+            Request::TailscaleStatus,
+            Request::TailscaleEnable {
+                hostname: None,
+                allow_tailnet_members: false,
+                advertise_tags: vec![],
+                auth_key: None,
+            },
+            Request::TailscaleDisable,
+            Request::TailscaleLogin,
+            Request::TailscaleLogout,
+            Request::TailscaleRename {
+                hostname: "evil".into(),
+            },
+        ]
+    };
+
+    for req in denied() {
+        assert!(
+            daemon.dispatch(&client, req).is_err(),
+            "dispatch should deny tailnet privileged request"
+        );
+    }
+    assert!(!daemon.shutdown.load(Ordering::Acquire));
+
+    for (i, req) in [
+        Request::Shutdown { kill_panes: true },
+        Request::RevokePhone {
+            name: "iPhone".into(),
+        },
+        Request::TailscaleEnable {
+            hostname: None,
+            allow_tailnet_members: false,
+            advertise_tags: vec![],
+            auth_key: None,
+        },
+        Request::TailscaleDisable,
+        Request::TailscaleLogin,
+        Request::TailscaleLogout,
+        Request::TailscaleRename {
+            hostname: "evil".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = (i + 1) as u64;
+        daemon.handle(&client, id, req);
+        let msg = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("handle reply");
+        assert!(
+            matches!(msg, ServerMessage::Response { id: got, result: Err(_) } if got == id),
+            "expected Err response for id {id}, got {msg:?}"
+        );
+    }
+    assert!(!daemon.shutdown.load(Ordering::Acquire));
+
+    // Legitimate tailnet requests continue to succeed.
+    assert!(matches!(
+        daemon.dispatch(&client, Request::Ping),
+        Ok(Response::Ok)
+    ));
+    assert!(matches!(
+        daemon.dispatch(&client, Request::ListPanes),
+        Ok(Response::Panes(_))
+    ));
+    assert!(matches!(
+        daemon.dispatch(&client, Request::Whoami),
+        Ok(Response::Whoami(p)) if p.kind == thurm_proto::PrincipalKind::Tailscale
+    ));
+
+    // Tailnet caller cannot register arbitrary loopback HTTP relays even in test mode.
+    daemon.push.set_enabled(true);
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::RegisterPushDevice {
+                    device: "d-remote".into(),
+                    relay: "http://127.0.0.1:8080".into(),
+                    secret: "s".repeat(32),
+                    host: "studio".into(),
+                    name: "Phone".into(),
+                }
+            )
+            .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscribe_agent_and_page_broadcast_sync_deltas_and_order_snapshot_before_live_deltas() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("thurm-stream-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("claude.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"one\"}}\n",
+    )
+    .unwrap();
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let (desktop, _) = daemon.add_client();
+    daemon
+        .dispatch(
+            &desktop,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-order".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+
+    let (sub1, rx1) = daemon.add_client();
+    sub1.agent_stream.store(true, Ordering::Relaxed);
+    let Response::AgentStream(snap1) = daemon
+        .dispatch(
+            &sub1,
+            Request::SubscribeAgent {
+                pane,
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected AgentStream snapshot");
+    };
+    assert_eq!(snap1.items.len(), 1);
+    while rx1.try_recv().is_ok() {}
+
+    // Append line 2, then a second client calls SubscribeAgent: sub1 must receive delta for seq 2.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"two"}}]}}}}"#
+        )
+        .unwrap();
+    }
+    let (sub2, rx2) = daemon.add_client();
+    sub2.agent_stream.store(true, Ordering::Relaxed);
+    daemon.handle(
+        &sub2,
+        42,
+        Request::SubscribeAgent {
+            pane,
+            limit: Some(10),
+        },
+    );
+    let reply2 = rx2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("sub2 SubscribeAgent reply");
+    assert!(matches!(
+        reply2,
+        ServerMessage::Response {
+            id: 42,
+            result: Ok(Response::AgentStream(ref s))
+        } if s.items.len() == 2 && s.items[1].seq == 2
+    ));
+    let delta_to_sub1 = loop {
+        match rx1.recv_timeout(Duration::from_secs(2)) {
+            Ok(ServerMessage::Event(Event::AgentStream(d))) => break d,
+            Ok(_) => continue,
+            Err(e) => panic!("sub1 did not receive delta from sub2 SubscribeAgent: {e}"),
+        }
+    };
+    assert_eq!(delta_to_sub1.items.len(), 1);
+    assert_eq!(delta_to_sub1.items[0].seq, 2);
+    // sub2 already received seq 2 in its snapshot, so it must NOT get a duplicate delta.
+    assert!(rx2.try_recv().is_err());
+
+    // Append line 3, then call AgentStreamPage: ALL subscribers (including requester) get delta 3.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","isSidechain":false,"message":{{"role":"user","content":"three"}}}}"#
+        )
+        .unwrap();
+    }
+    let Response::AgentStream(page) = daemon
+        .dispatch(
+            &sub2,
+            Request::AgentStreamPage {
+                pane,
+                before_seq: Some(2),
+                limit: Some(10),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected AgentStream page");
+    };
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].seq, 1);
+    for (label, rx) in [("sub1", &rx1), ("sub2", &rx2)] {
+        let d = loop {
+            match rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(ServerMessage::Event(Event::AgentStream(d))) => break d,
+                Ok(_) => continue,
+                Err(e) => panic!("{label} missing delta from AgentStreamPage: {e}"),
+            }
+        };
+        assert_eq!(d.items.len(), 1);
+        assert_eq!(d.items[0].seq, 3);
+    }
+
+    // Verify snapshot precedes live delta even when push_agent_stream_delta races with SubscribeAgent.
+    let p = daemon.pane(pane).unwrap();
+    let (sub3, rx3) = daemon.add_client();
+    sub3.agent_stream.store(true, Ordering::Relaxed);
+    let guard = p.agent_stream.lock();
+    daemon.handle(
+        &sub3,
+        99,
+        Request::SubscribeAgent {
+            pane,
+            limit: Some(10),
+        },
+    );
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"four"}}]}}}}"#
+        )
+        .unwrap();
+    }
+    let pusher = {
+        let daemon = daemon.clone();
+        let p = p.clone();
+        std::thread::spawn(move || daemon.push_agent_stream_delta(&p, false))
+    };
+    std::thread::sleep(Duration::from_millis(30));
+    drop(guard);
+    pusher.join().unwrap();
+
+    // Append line 5 after both had a chance to run and push again.
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"user","isSidechain":false,"message":{{"role":"user","content":"five"}}}}"#
+        )
+        .unwrap();
+    }
+    daemon.push_agent_stream_delta(&p, false);
+
+    let mut saw_snap = false;
+    let mut saw_delta_after_snap = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !saw_delta_after_snap {
+        match rx3.recv_timeout(Duration::from_millis(200)) {
+            Ok(ServerMessage::Response {
+                id: 99,
+                result: Ok(Response::AgentStream(_)),
+            }) => {
+                saw_snap = true;
+            }
+            Ok(ServerMessage::Event(Event::AgentStream(_))) => {
+                assert!(
+                    saw_snap,
+                    "received Event::AgentStream before Response::AgentStream snapshot"
+                );
+                saw_delta_after_snap = true;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(saw_snap && saw_delta_after_snap);
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn write_temp_file_enforces_private_dir_caps_and_extension_formatting() {
+    let base = std::env::temp_dir().join(format!("thurm-temp-caps-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // Symlinked temp directory is rejected.
+    let target = base.join("real");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(write_temp_file(&link, "a.png", b"hi").is_err());
+
+    let paste_dir = base.join("paste");
+    // Empty filtered extension omits trailing dot.
+    let no_dot = write_temp_file(&paste_dir, "foo.---", b"hello").unwrap();
+    assert!(!no_dot.to_string_lossy().ends_with('.'));
+    assert!(no_dot.extension().is_none());
+
+    let dot_only = write_temp_file(&paste_dir, "foo.", b"hello").unwrap();
+    assert!(!dot_only.to_string_lossy().ends_with('.'));
+
+    let png = write_temp_file(&paste_dir, "img.png", b"png").unwrap();
+    assert_eq!(png.extension().and_then(|e| e.to_str()), Some("png"));
+
+    let bin = write_temp_file(&paste_dir, "noext", b"bin").unwrap();
+    assert_eq!(bin.extension().and_then(|e| e.to_str()), Some("bin"));
+
+    // Per-file cap rejects oversized payloads.
+    assert!(write_temp_file_with_caps(&paste_dir, "big.bin", &[0u8; 64], 32, 1024).is_err());
+
+    // Total directory cap rejects payloads that push usage over the limit.
+    assert!(write_temp_file_with_caps(&paste_dir, "over.bin", &[0u8; 20], 100, 25).is_err());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn shutdown_honors_kill_panes_flag() {
+    let dir = std::env::temp_dir().join(format!("thurm-shutdown-kill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _) = daemon.add_client();
+
+    // kill_panes = false leaves running pane alive.
+    let p_keep = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sleep".into(), "60".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    daemon
+        .dispatch(&client, Request::Shutdown { kill_panes: false })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    {
+        let pane = daemon.pane(p_keep).unwrap();
+        assert!(pane.state.lock().pty.try_wait().is_none());
+    }
+    daemon.shutting_down.store(false, Ordering::Release);
+    daemon.close_pane(p_keep);
+
+    // kill_panes = true hangs up running panes.
+    let p_kill = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sleep".into(), "60".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    daemon
+        .dispatch(&client, Request::Shutdown { kill_panes: true })
+        .unwrap();
+    let pane = daemon.pane(p_kill).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pane.state.lock().pty.try_wait().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "pane was not hung up by Shutdown {{ kill_panes: true }}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wait_pool_caps_concurrency_and_agent_prompt_checks_before_submit() {
+    let pool = WorkerPool::new("cap-test", 2, 0);
+    let p1 = pool.try_reserve().unwrap();
+    let p2 = pool.try_reserve().unwrap();
+    assert!(matches!(
+        pool.try_reserve(),
+        Err(crate::worker_pool::PoolError::Full { capacity: 2, .. })
+    ));
+    drop(p1);
+    let _p3 = pool.try_reserve().unwrap();
+    drop(p2);
+
+    // Verify panic safety releases permit.
+    let panic_pool = Arc::new(WorkerPool::new("panic-test", 1, 0));
+    let p_clone = Arc::clone(&panic_pool);
+    let j = std::thread::spawn(move || {
+        let _permit = p_clone.try_reserve().unwrap();
+        panic!("intentional");
+    });
+    let _ = j.join();
+    assert!(panic_pool.try_reserve().is_ok());
+
+    // When wait_pool is full, AgentPrompt { wait: true } rejects before submitting input.
+    let dir = std::env::temp_dir().join(format!("thurm-prompt-cap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let (client, rx) = daemon.add_client();
+    let mut held = Vec::new();
+    while let Ok(permit) = daemon.wait_pool.try_reserve() {
+        held.push(permit);
+    }
+    assert_eq!(held.len(), daemon.wait_pool.capacity());
+    daemon.handle(
+        &client,
+        55,
+        Request::AgentPrompt {
+            pane,
+            text: "should not be sent".into(),
+            wait: true,
+            timeout_ms: 1000,
+        },
+    );
+    let msg = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        msg,
+        ServerMessage::Response {
+            id: 55,
+            result: Err(ref e)
+        } if e.contains("worker pool \"wait\" is full")
+    ));
+    {
+        let p = daemon.pane(pane).unwrap();
+        assert!(
+            !p.state
+                .lock()
+                .term
+                .screen_text()
+                .contains("should not be sent")
+        );
+    }
+    drop(held);
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn setup_hooked_cat_pane(daemon: &Arc<Daemon>, client: &Arc<Client>) -> (PaneId, u32) {
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p = daemon.pane(pane).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let fg = loop {
+        if let Some(fg) = p.state.lock().pty.foreground_pgrp()
+            && procinfo::process_info(fg).is_some_and(|info| !procinfo::is_shell(&info.name))
+        {
+            break fg;
+        }
+        assert!(Instant::now() < deadline, "cat foreground process missing");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    daemon
+        .dispatch(
+            client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("s-condvar".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+    (pane, fg)
+}
+
+fn recv_response(
+    rx: &Receiver<ServerMessage>,
+    expected_id: u64,
+    timeout: Duration,
+) -> Result<Response, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem) {
+            Ok(ServerMessage::Response { id, result }) if id == expected_id => return result,
+            Ok(ServerMessage::Event(_)) => continue,
+            Ok(other) => panic!("unexpected server message for id {expected_id}: {other:?}"),
+            Err(e) => panic!("timed out waiting for response id {expected_id}: {e}"),
+        }
+    }
+}
+
+fn wait_for_state_waiter(daemon: &Daemon, rx: &Receiver<ServerMessage>, min_waiters: usize) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while daemon.state_notify.waiters.load(Ordering::SeqCst) < min_waiters {
+        if let Ok(ServerMessage::Response { id, result }) = rx.try_recv() {
+            panic!("waiter returned early with response id={id}: {result:?}");
+        }
+        assert!(Instant::now() < deadline, "waiter did not register in time");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn wait_agent_prompt_wakes_immediately_via_condvar() {
+    const CONDVAR_WAKE_BOUND: Duration = Duration::from_millis(1500);
+    let dir = test_dir("condvar-prompt-wake");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let (pane, fg) = setup_hooked_cat_pane(&daemon, &client);
+
+    // 1) Wakeup on agent state change (prompt-submit -> stop).
+    daemon.handle(
+        &client,
+        1,
+        Request::AgentPrompt {
+            pane,
+            text: "hello".into(),
+            wait: true,
+            timeout_ms: 5000,
+        },
+    );
+    wait_for_state_waiter(&daemon, &rx, 1);
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "prompt-submit".into(),
+                session_id: Some("s-condvar".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "stop".into(),
+                session_id: Some("s-condvar".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+    let res = recv_response(&rx, 1, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
+    assert!(matches!(
+        res,
+        Ok(Response::AgentPrompt(
+            thurm_proto::AgentPromptOutcome::Completed
+        ))
+    ));
+
+    // 2) Wakeup on prompt interrupt (Input).
+    daemon.handle(
+        &client,
+        2,
+        Request::AgentPrompt {
+            pane,
+            text: "two".into(),
+            wait: true,
+            timeout_ms: 5000,
+        },
+    );
+    wait_for_state_waiter(&daemon, &rx, 1);
+    let t0 = Instant::now();
+    daemon
+        .dispatch(
+            &client,
+            Request::Input {
+                pane,
+                data: b"x".to_vec(),
+            },
+        )
+        .unwrap();
+    let res = recv_response(&rx, 2, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
+    assert!(res.is_err());
+
+    // Clear `pending` after the input interrupt before starting the next submission.
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("s-condvar".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+
+    // 3) Wakeup on terminal attach (after prompt-submit clears pending).
+    let (attacher, _) = daemon.add_client();
+    daemon.handle(
+        &client,
+        3,
+        Request::AgentPrompt {
+            pane,
+            text: "three".into(),
+            wait: true,
+            timeout_ms: 5000,
+        },
+    );
+    wait_for_state_waiter(&daemon, &rx, 1);
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "prompt-submit".into(),
+                session_id: Some("s-condvar".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+    let t0 = Instant::now();
+    daemon
+        .dispatch(
+            &attacher,
+            Request::AttachTerminal {
+                pane,
+                size: PaneSize {
+                    cols: 80,
+                    rows: 24,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let res = recv_response(&rx, 3, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
+    assert!(matches!(res, Err(ref e) if e.contains("attached terminal")));
+    daemon
+        .dispatch(&attacher, Request::DetachTerminal { pane })
+        .unwrap();
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "stop".into(),
+                session_id: Some("s-condvar".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+
+    // 4) Wakeup on client disconnect (direct wait_agent_prompt call returns Timeout).
+    let (ephemeral, erx) = daemon.add_client();
+    let ticket = daemon.submit_agent_prompt(pane, "four", 5000).unwrap();
+    let (tx4, rx4) = crossbeam_channel::bounded(1);
+    {
+        let d = Arc::clone(&daemon);
+        let cid = ephemeral.id;
+        std::thread::spawn(move || {
+            let _ = tx4.send(d.wait_agent_prompt(cid, pane, ticket));
+        });
+    }
+    wait_for_state_waiter(&daemon, &erx, 1);
+    let t0 = Instant::now();
+    daemon.remove_client(ephemeral.id);
+    let res = rx4.recv_timeout(CONDVAR_WAKE_BOUND).unwrap();
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
+    assert_eq!(res, Ok(thurm_proto::AgentPromptOutcome::Timeout));
+
+    // Reset pending prompt before testing pane exit wakeup.
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("s-condvar".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+
+    // 5) Wakeup on pane exit.
+    daemon.handle(
+        &client,
+        5,
+        Request::AgentPrompt {
+            pane,
+            text: "five".into(),
+            wait: true,
+            timeout_ms: 5000,
+        },
+    );
+    wait_for_state_waiter(&daemon, &rx, 1);
+    let t0 = Instant::now();
+    assert!(daemon.close_pane(pane));
+    let res = recv_response(&rx, 5, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
+    assert!(matches!(
+        res,
+        Ok(Response::AgentPrompt(
+            thurm_proto::AgentPromptOutcome::Exited
+        ))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn request_wait_wakes_immediately_via_condvar() {
+    const CONDVAR_WAKE_BOUND: Duration = Duration::from_millis(1500);
+    let dir = test_dir("condvar-wait-wake");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let (pane, fg) = setup_hooked_cat_pane(&daemon, &client);
+    let p = daemon.pane(pane).unwrap();
+
+    // 1) Wakeup on WaitCondition::Match via parse_output.
+    daemon.handle(
+        &client,
+        10,
+        Request::Wait {
+            pane,
+            until: WaitCondition::Match {
+                regex: "CONDVAR_MATCH_TOKEN".into(),
+            },
+            timeout_ms: Some(5000),
+        },
+    );
+    wait_for_state_waiter(&daemon, &rx, 1);
+    let t0 = Instant::now();
+    daemon.parse_output(&p, b"CONDVAR_MATCH_TOKEN\r\n", None);
+    let res = recv_response(&rx, 10, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
+    assert!(matches!(res, Ok(Response::Wait(WaitOutcome::Satisfied))));
+
+    // 2) Wakeup on WaitCondition::AgentStatus via AgentHook.
+    daemon.handle(
+        &client,
+        11,
+        Request::Wait {
+            pane,
+            until: WaitCondition::AgentStatus(AgentStatus::Done),
+            timeout_ms: Some(5000),
+        },
+    );
+    wait_for_state_waiter(&daemon, &rx, 1);
+    let t0 = Instant::now();
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "stop".into(),
+                session_id: Some("s-condvar".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+    let res = recv_response(&rx, 11, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
+    assert!(matches!(res, Ok(Response::Wait(WaitOutcome::Satisfied))));
+
+    // 3) Wakeup on client disconnect (direct wait call returns Timeout).
+    let (ephemeral, erx) = daemon.add_client();
+    let (tx3, rx3) = crossbeam_channel::bounded(1);
+    {
+        let d = Arc::clone(&daemon);
+        let cid = ephemeral.id;
+        std::thread::spawn(move || {
+            let _ = tx3.send(d.wait(cid, pane, WaitCondition::Exit, Some(5000)));
+        });
+    }
+    wait_for_state_waiter(&daemon, &erx, 1);
+    let t0 = Instant::now();
+    daemon.remove_client(ephemeral.id);
+    let res = rx3.recv_timeout(CONDVAR_WAKE_BOUND).unwrap();
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
+    assert_eq!(res, Ok(WaitOutcome::Timeout));
+
+    // 4) Wakeup on WaitCondition::Exit via close_pane.
+    daemon.handle(
+        &client,
+        12,
+        Request::Wait {
+            pane,
+            until: WaitCondition::Exit,
+            timeout_ms: Some(5000),
+        },
+    );
+    wait_for_state_waiter(&daemon, &rx, 1);
+    let t0 = Instant::now();
+    assert!(daemon.close_pane(pane));
+    let res = recv_response(&rx, 12, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
+    assert!(matches!(
+        res,
+        Ok(Response::Wait(WaitOutcome::Exited { code: None }))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn push_toggle_off_then_read_clears_last_notice_and_notified() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = test_dir("push-toggle-read");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (tx, posts) = unbounded::<(String, serde_json::Value)>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if first.is_empty() {
+                    first = line.clone();
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0; len];
+            let _ = reader.read_exact(&mut body);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let path = first.split(' ').nth(1).unwrap_or("").to_owned();
+            let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let _ = tx.send((path, val));
+        }
+    });
+    let mut config = Config::default();
+    config.push.relay = "https://push.example.net".into();
+    let daemon = Daemon::new(
+        config,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    daemon
+        .push
+        .register(crate::push::Device {
+            device: "d1".into(),
+            relay,
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+        })
+        .unwrap();
+    assert!(daemon.push.has_active_devices());
+    assert!(daemon.push.has_registered_devices());
+
+    let notify = || Event::Notify {
+        pane: 1,
+        title: "Claude Code".into(),
+        body: "done".into(),
+        permission: None,
+        sound: Some("default".into()),
+    };
+    daemon.broadcast(notify(), true);
+    let (path, val) = posts.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(path, "/v1/push");
+    assert_eq!(val["pane"], 1);
+
+    // Toggle push off, read the pane while off, wait for push_pool to process `read`.
+    daemon.push.set_enabled(false);
+    assert!(!daemon.push.has_active_devices());
+    assert!(daemon.push.has_registered_devices());
+    daemon.pane_read(1);
+    let (barrier_tx, barrier_rx) = crossbeam_channel::bounded(1);
+    daemon
+        .push_pool
+        .try_submit(move || {
+            let _ = barrier_tx.send(());
+        })
+        .unwrap();
+    barrier_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        posts.recv_timeout(Duration::from_millis(150)).is_err(),
+        "read while disabled must not post to relay"
+    );
+
+    // Toggle push back on within 30s: the cleared `last_notice` allows the next notice at once.
+    daemon.push.set_enabled(true);
+    daemon.broadcast(notify(), true);
+    let (path, val) = posts.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(path, "/v1/push");
+    assert_eq!(val["pane"], 1);
+
+    daemon.push.settle();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_hook_phase_1_broadcasts_dead_report_owner_invalidation_before_poll() {
+    let dir = test_dir("hook-phase1-invalidate");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let pid_file = dir.join("child.pid");
+    let pid_tmp = dir.join("child.pid.tmp");
+    let script = format!(
+        "sh -c 'printf \"%s\" \"$$\" > \"$1\" && mv \"$1\" \"$2\" && exec /bin/sleep 60' _ {} {}; exec /bin/sleep 60",
+        crate::shell::shell_quote(&pid_tmp.display().to_string()),
+        crate::shell::shell_quote(&pid_file.display().to_string()),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), script]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let sh_pid = daemon.pane(pane).unwrap().state.lock().info.pid.unwrap();
+
+    // Wait for the inner `sh` to atomically publish its PID and exec `/bin/sleep 60`.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let child_pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+            && procinfo::process_info(pid).is_some_and(|p| p.name == "sleep")
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "sleep child did not exec");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentReport {
+                pane,
+                report: thurm_proto::AgentReport {
+                    agent: "codex".into(),
+                    owner_pid: child_pid,
+                    instance: "inst-1".into(),
+                    sequence: 1,
+                    status: AgentStatus::Working,
+                    session_id: None,
+                    message: Some("running".into()),
+                    resume_argv: None,
+                },
+            },
+        )
+        .unwrap();
+    assert!(daemon.pane(pane).unwrap().state.lock().info.agent.is_some());
+
+    // Kill the reporting child while `sh` moves to the second `sleep 60` so the pane stays alive.
+    unsafe { libc::kill(child_pid as libc::pid_t, libc::SIGKILL) };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while procinfo::live_process_birth(child_pid).is_some() {
+        assert!(Instant::now() < deadline, "dead report owner lingered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    while rx.try_recv().is_ok() {}
+
+    // A hook that enters `HookPhase::Poll` (transcript_path present) must still broadcast the
+    // invalidated dead report owner's `PaneInfo(agent: None)` immediately in Phase 1.
+    let transcript = dir.join("claude-session.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"summary\",\"summary\":\"Topic\"}\n",
+    )
+    .unwrap();
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("s-phase1".into()),
+                message: None,
+                transcript_path: Some(transcript.display().to_string()),
+                pgrp: Some(sh_pid),
+            },
+        )
+        .unwrap();
+
+    let mut pane_infos = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        if let ServerMessage::Event(Event::PaneInfo(info)) = msg
+            && info.id == pane
+        {
+            pane_infos.push(info.agent.map(|a| a.kind));
+        }
+    }
+    assert!(
+        pane_infos.len() >= 2
+            && pane_infos[0].is_none()
+            && pane_infos[1].as_deref() == Some("claude"),
+        "expected Phase 1 invalidation PaneInfo(None) before Phase 2 PaneInfo(Some(claude)), got {pane_infos:?}"
+    );
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}

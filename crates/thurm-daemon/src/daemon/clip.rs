@@ -119,6 +119,7 @@ type Held = (Vec<u8>, Slot);
 
 pub(super) struct PendingClip {
     ui: u64,
+    caller: u64,
     reply: Sender<Result<Held, String>>,
     /// What the tool hears when the app answers `None`.
     refused: &'static str,
@@ -302,6 +303,7 @@ impl Daemon {
                 id,
                 PendingClip {
                     ui: ui.id,
+                    caller,
                     reply,
                     refused,
                 },
@@ -335,26 +337,35 @@ impl Daemon {
         answer: crossbeam_channel::Receiver<Result<Held, String>>,
     ) -> Result<Held, String> {
         let deadline = Instant::now() + answer_timeout();
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                return Err("the Thurm app did not answer in time".to_string());
+        {
+            let clients = self.clients.lock();
+            if !clients.contains_key(&ui) {
+                return Err("the Thurm app disconnected".into());
             }
-            {
-                let clients = self.clients.lock();
-                if !clients.contains_key(&ui) {
-                    return Err("the Thurm app disconnected".into());
-                }
-                if !clients.contains_key(&caller) {
-                    return Err("the caller disconnected".into());
-                }
+            if !clients.contains_key(&caller) {
+                return Err("the caller disconnected".into());
             }
-            match answer.recv_timeout((deadline - now).min(Duration::from_millis(250))) {
-                Ok(answer) => return answer,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    return Err("the clipboard request was dropped".into());
-                }
+        }
+        match answer.recv_deadline(deadline) {
+            Ok(answer) => answer,
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                Err("the Thurm app did not answer in time".to_string())
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                Err("the clipboard request was dropped".into())
+            }
+        }
+    }
+
+    /// Wakes any pending clipboard wait involving `client` (either UI or caller) on disconnect.
+    /// Must be called without holding `self.clients` lock.
+    pub(super) fn cancel_pending_clips_for(&self, client: u64) {
+        let pending = self.pending_clips.lock();
+        for req in pending.values() {
+            if req.ui == client {
+                let _ = req.reply.try_send(Err("the Thurm app disconnected".into()));
+            } else if req.caller == client {
+                let _ = req.reply.try_send(Err("the caller disconnected".into()));
             }
         }
     }
@@ -476,6 +487,7 @@ mod tests {
             7,
             super::PendingClip {
                 ui: 1,
+                caller: 2,
                 reply,
                 refused: "",
             },

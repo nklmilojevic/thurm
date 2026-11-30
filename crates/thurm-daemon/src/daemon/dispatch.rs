@@ -1,0 +1,1568 @@
+//! Request admission, thread-pool routing, and protocol request dispatch.
+
+use super::*;
+
+impl Daemon {
+    fn require_local_peer(&self, client: &Client, req: &Request) -> Result<(), String> {
+        let privileged = matches!(
+            req,
+            Request::RunCommand { .. }
+                | Request::SetSetting { .. }
+                | Request::ReloadConfig
+                | Request::Shutdown { .. }
+                | Request::RevokePhone { .. }
+                | Request::TailscaleStatus
+                | Request::TailscaleEnable { .. }
+                | Request::TailscaleDisable
+                | Request::TailscaleLogin
+                | Request::TailscaleLogout
+                | Request::TailscaleRename { .. }
+        );
+        if privileged && !client.is_local_peer() {
+            return Err("not allowed over the tailnet".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn spawn_pool_request<F>(
+        &self,
+        pool: &WorkerPool,
+        client: &Arc<Client>,
+        id: u64,
+        f: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<Response, String> + Send + 'static,
+    {
+        let client = client.clone();
+        pool.try_submit(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
+            if id != 0 {
+                client.send(ServerMessage::Response { id, result });
+            }
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    pub(super) fn spawn_request<F>(&self, client: &Arc<Client>, id: u64, f: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<Response, String> + Send + 'static,
+    {
+        self.spawn_pool_request(&self.request_pool, client, id, f)
+    }
+
+    pub(super) fn spawn_wait<F>(&self, client: &Arc<Client>, id: u64, f: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<Response, String> + Send + 'static,
+    {
+        self.spawn_pool_request(&self.wait_pool, client, id, f)
+    }
+
+    pub(super) fn spawn_wait_with_permit<F>(
+        &self,
+        permit: PoolPermit,
+        client: &Arc<Client>,
+        id: u64,
+        f: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<Response, String> + Send + 'static,
+    {
+        let client = client.clone();
+        self.wait_pool
+            .submit_with_permit(permit, move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                    .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
+                if id != 0 {
+                    client.send(ServerMessage::Response { id, result });
+                }
+            })
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn handle(self: &Arc<Self>, client: &Arc<Client>, id: u64, req: Request) {
+        *self.last_activity.lock() = Instant::now();
+        if let Err(e) = self.require_local_peer(client, &req) {
+            if id != 0 {
+                client.send(ServerMessage::Response { id, result: Err(e) });
+            }
+            return;
+        }
+        let shutting_down = matches!(req, Request::Shutdown { .. });
+        let result = match req {
+            // Answered once no post to the forgotten devices can still be on its way, which can
+            // take the relay's timeout: off this client's request thread.
+            req @ (Request::UnregisterPushDevice { .. } | Request::RevokePhone { .. }) => {
+                let daemon = self.clone();
+                let c = client.clone();
+                match self.spawn_request(client, id, move || {
+                    let result = daemon.dispatch(&c, req);
+                    daemon.push.settle();
+                    result
+                }) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
+            // The app may ask the user first. Admitted (a slot taken) before the pool task.
+            req if req.is_clipboard_tool() => {
+                let Some((pane, ask)) = clip::Ask::of(req) else {
+                    unreachable!("a clipboard request")
+                };
+                match self.clipboard_admit(client, pane, &ask) {
+                    Err(e) => Err(e),
+                    Ok((slot, bytes)) => {
+                        let daemon = self.clone();
+                        let client = client.clone();
+                        let submitted = self.clipboard_pool.try_submit(move || {
+                            let asked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                daemon.clipboard_ask(client.id, pane, ask, bytes)
+                            }));
+                            let (result, held) = asked.unwrap_or_else(|_| {
+                                (Err("the daemon hit an internal error".into()), None)
+                            });
+                            drop(slot);
+                            if id != 0 {
+                                client.send(ServerMessage::Response { id, result });
+                            }
+                            // Counted in the client's queue from here.
+                            drop(held);
+                        });
+                        // Pool rejected: slot and held bytes drop with the closure.
+                        if let Err(e) = submitted {
+                            Err(e.to_string())
+                        } else {
+                            return;
+                        }
+                    }
+                }
+            }
+            // The Tailscale helper can take a while (starting the node, signing out).
+            req @ (Request::TailscaleEnable { .. }
+            | Request::TailscaleDisable
+            | Request::TailscaleLogin
+            | Request::TailscaleLogout
+            | Request::TailscaleRename { .. }) => {
+                let daemon = self.clone();
+                let c = client.clone();
+                match self.spawn_request(client, id, move || daemon.dispatch(&c, req)) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
+            Request::AgentPrompt {
+                pane,
+                text,
+                wait,
+                timeout_ms,
+            } => {
+                let permit = if wait {
+                    Some(self.wait_pool.try_reserve().map_err(|e| e.to_string()))
+                } else {
+                    None
+                };
+                match permit {
+                    Some(Err(e)) => Err(e),
+                    permit => match self.submit_agent_prompt(pane, &text, timeout_ms) {
+                        Err(error) => Err(error),
+                        Ok(ticket) if !wait => {
+                            let _ = ticket;
+                            Ok(Response::AgentPrompt(
+                                thurm_proto::AgentPromptOutcome::Submitted,
+                            ))
+                        }
+                        Ok(ticket) => {
+                            let permit = permit.expect("wait permit reserved").expect("ok");
+                            let daemon = self.clone();
+                            let client_id = client.id;
+                            match self.spawn_wait_with_permit(permit, client, id, move || {
+                                daemon
+                                    .wait_agent_prompt(client_id, pane, ticket)
+                                    .map(Response::AgentPrompt)
+                            }) {
+                                Ok(()) => return,
+                                Err(e) => Err(e),
+                            }
+                        }
+                    },
+                }
+            }
+            Request::Wait {
+                pane,
+                until,
+                timeout_ms,
+            } => {
+                let daemon = self.clone();
+                let client_id = client.id;
+                match self.spawn_wait(client, id, move || {
+                    daemon.wait(client_id, pane, until, timeout_ms).map(Response::Wait)
+                }) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
+            Request::Explain { pane } => {
+                let daemon = self.clone();
+                match self.spawn_request(client, id, move || {
+                    daemon.explain(pane).map(Response::Text)
+                }) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
+            Request::Ext { method, params } if ext::blocks(&method) => {
+                let daemon = self.clone();
+                let c = client.clone();
+                match self.spawn_wait(client, id, move || daemon.ext_request(&c, &method, &params)) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
+            req @ Request::ApplyLayout { .. } => {
+                let daemon = self.clone();
+                let c = client.clone();
+                match self.spawn_wait(client, id, move || daemon.dispatch(&c, req)) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
+            Request::SubscribeAgent { pane, limit } => {
+                let daemon = self.clone();
+                let client_inner = client.clone();
+                let reply_client = client.clone();
+                let submitted = self.request_pool.try_submit(move || {
+                    let replied = AtomicBool::new(false);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        daemon.subscribe_agent_inner(&client_inner, pane, limit, |snap| {
+                            replied.store(true, Ordering::Release);
+                            if id != 0 {
+                                reply_client.send(ServerMessage::Response {
+                                    id,
+                                    result: Ok(Response::AgentStream(snap)),
+                                });
+                            }
+                        })
+                    }))
+                    .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
+                    if let Err(e) = result
+                        && id != 0
+                        && !replied.load(Ordering::Acquire)
+                    {
+                        client_inner.send(ServerMessage::Response { id, result: Err(e) });
+                    }
+                });
+                match submitted {
+                    Ok(()) => return,
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            // Slow queries must not block later requests, including the desktop client's reply.
+            // Responses carry their request ID.
+            slow @ (Request::Complete { .. }
+            | Request::SearchPaths { .. }
+            | Request::GitDiff { .. }
+            | Request::AgentStreamPage { .. }
+            | Request::Processes { .. }
+            | Request::Ports { .. }
+            // An upload's admission may walk and prune the kept drops.
+            | Request::UploadBegin { .. }
+            | Request::DownloadBegin { .. }
+            | Request::CopyTo { .. }
+            | Request::CopyFrom { .. }) => {
+                let daemon = self.clone();
+                let c = client.clone();
+                match self.spawn_request(client, id, move || daemon.dispatch(&c, slow)) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
+            other => {
+                // A panic answers the request with an error instead of leaving the client
+                // waiting forever.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.dispatch(client, other)
+                }))
+                .unwrap_or_else(|_| Err("the daemon hit an internal error".into()))
+            }
+        };
+        let ok = result.is_ok();
+        if id != 0 {
+            client.send(ServerMessage::Response { id, result });
+        }
+        // Only once the reply is queued: the main loop exits soon after it sees the flag, and
+        // waits only for replies already queued (see `wait_clients_flushed`).
+        if shutting_down && ok {
+            self.shutdown.store(true, Ordering::Release);
+            self.wake_shutdown_waiters();
+            self.state_notify.notify();
+        }
+    }
+
+    pub(super) fn dispatch(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        req: Request,
+    ) -> Result<Response, String> {
+        self.require_local_peer(client, &req)?;
+        match req {
+            Request::AttachTerminal { pane, size } => self.attach_terminal(client, pane, size),
+            Request::DetachTerminal { pane } => self.detach_terminal(client.id, pane),
+            Request::Hello {
+                client: name,
+                version,
+                ui,
+                capabilities,
+            } => {
+                if !thurm_proto::protocol_compatible(version) {
+                    return Err(format!(
+                        "protocol mismatch: daemon {PROTOCOL_VERSION}, client {version}"
+                    ));
+                }
+                let has = |cap: &str| capabilities.iter().any(|c| c == cap);
+                client.ui.store(ui, Ordering::Relaxed);
+                // Capabilities belong to the client's build: a later Hello on the same connection
+                // (the Mac app asks again to read the daemon's version, without listing them)
+                // must not drop them.
+                if has(thurm_proto::CAP_MOBILE) {
+                    client.mobile.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_ACTIVE_SIZE) {
+                    client.active_size.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_PANE_PAGER) {
+                    client.pane_pager.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_PANE_OWNER) {
+                    client.pane_owner.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_STATE_EVENTS) {
+                    client.state_events.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_AGENT_ACTIVITY) {
+                    client.agent_activity.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_PENDING_PROMPT) {
+                    client.pending_prompt.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_AGENT_STREAM) {
+                    client.agent_stream.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_UI_LAYOUT) {
+                    client.ui_layout.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_AGENT_WALL) {
+                    client.agent_wall.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_FLOATING) {
+                    client.floating.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_FLOATING_NEW) {
+                    client.floating_new.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_FLOATING_PLACE) {
+                    client.floating_place.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_FLOATING_MINIMIZE) {
+                    client.floating_minimize.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_DEFLATE) {
+                    client.deflate.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_EXT) {
+                    client.ext.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_PORT_EVENTS) {
+                    client.port_events.store(true, Ordering::Relaxed);
+                    self.ports.subscribed(self.clone(), client.id);
+                }
+                if has(thurm_proto::CAP_CLIP_QUERY) {
+                    client.clip_query.store(true, Ordering::Relaxed);
+                    let verified = client
+                        .socket
+                        .lock()
+                        .as_ref()
+                        .is_some_and(ext::peer_is_our_app);
+                    client.clip_verified.store(verified, Ordering::Relaxed);
+                }
+                // Plugins' questions go only to a desktop app of this user on this machine:
+                // a tailnet caller or a phone saying so is not trusted with them.
+                if has(thurm_proto::CAP_EXT_UI) {
+                    let local = client.is_local_peer();
+                    let desktop = ui && !client.mobile.load(Ordering::Relaxed);
+                    let app = client
+                        .socket
+                        .lock()
+                        .as_ref()
+                        .is_some_and(ext::peer_is_our_app);
+                    client
+                        .ext_ui
+                        .store(local && desktop && app, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_EXT_FORWARDS) {
+                    let trusted = client.ext_ui.load(Ordering::Relaxed);
+                    client.ext_forwards.store(trusted, Ordering::Relaxed);
+                    if trusted {
+                        self.ext_forwarding_app_came(client.id);
+                    }
+                }
+                log::info!(
+                    "client {} hello: {name} (protocol {version}{}{}{}{}{})",
+                    client.id,
+                    if has(thurm_proto::CAP_MOBILE) {
+                        ", mobile"
+                    } else {
+                        ""
+                    },
+                    if has(thurm_proto::CAP_ACTIVE_SIZE) {
+                        ", active size"
+                    } else {
+                        ""
+                    },
+                    if has(thurm_proto::CAP_PANE_PAGER) {
+                        ", pane pager"
+                    } else {
+                        ""
+                    },
+                    if has(thurm_proto::CAP_PANE_OWNER) {
+                        ", pane owner"
+                    } else {
+                        ""
+                    },
+                    if has(thurm_proto::CAP_STATE_EVENTS) {
+                        ", state events"
+                    } else {
+                        ""
+                    },
+                );
+                *client.name.lock() = name;
+                Ok(Response::Hello {
+                    version: PROTOCOL_VERSION,
+                    daemon_pid: std::process::id(),
+                    restored: self.restored.load(Ordering::Relaxed),
+                    build: thurm_proto::BUILD.to_owned(),
+                    capabilities: thurm_proto::CAPABILITIES
+                        .iter()
+                        .copied()
+                        .chain(std::iter::once(thurm_proto::CAP_PENDING_PROMPT))
+                        .map(str::to_owned)
+                        .collect(),
+                })
+            }
+            Request::CreatePane(req) => self
+                .create_pane(req, None)
+                .map(|pane| Response::PaneCreated { pane })
+                .map_err(|e| e.to_string()),
+            Request::ClosePane { pane } => {
+                if self.close_pane(pane) {
+                    Ok(Response::Ok)
+                } else {
+                    Err(format!("no such pane: {pane}"))
+                }
+            }
+            Request::SearchPaths { pane, query } => {
+                let (cwd, pid, foreground, alive) = self.with_pane(pane, |_, st| {
+                    (
+                        st.info.cwd.clone(),
+                        st.info.pid,
+                        st.info.foreground.clone(),
+                        st.info.alive,
+                    )
+                })?;
+                if !alive {
+                    return Err("This terminal has closed.".into());
+                }
+                if foreground
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.name.as_str(), "ssh" | "mosh" | "mosh-client"))
+                {
+                    return Err("Use a Thurm remote workspace to search this host.".into());
+                }
+                let cwd = cwd
+                    .filter(|s| Path::new(s).is_absolute())
+                    .ok_or("The terminal's working folder is not available.")?;
+                let home = pid
+                    .and_then(|pid| procinfo::env_var(pid, "HOME"))
+                    .or_else(|| std::env::var("HOME").ok());
+                crate::path_search::search(&query, Path::new(&cwd), home.as_deref())
+                    .map(Response::PathMatches)
+            }
+            Request::Complete { pane } => {
+                let (line, cwd, at_prompt, path, pid) = self.with_pane(pane, |_, st| {
+                    (
+                        st.term.input_line(),
+                        st.info.cwd.clone(),
+                        st.info.at_prompt,
+                        st.term.shell_path().map(str::to_owned),
+                        st.info.pid,
+                    )
+                })?;
+                // Until the shell reports its PATH (or for a shell handed over by a daemon
+                // that gave it no token): the PATH it was started with.
+                let path = path.or_else(|| procinfo::env_var(pid?, "PATH"));
+                let Some(line) = line.filter(|_| at_prompt) else {
+                    return Ok(Response::Completions(thurm_proto::Completions::default()));
+                };
+                let cwd = cwd.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+                Ok(Response::Completions(crate::complete::complete(
+                    &line,
+                    &cwd,
+                    path.as_deref(),
+                )))
+            }
+            Request::Processes { pane } => {
+                let roots: Vec<(PaneId, u32)> = self
+                    .all_panes()
+                    .iter()
+                    .filter(|p| pane.is_none_or(|id| id == p.id))
+                    .filter_map(|p| Some((p.id, p.state.lock().info.pid?)))
+                    .collect();
+                let table = procinfo::process_table();
+                let trees: Vec<(PaneId, Vec<procinfo::ProcRow>)> = roots
+                    .iter()
+                    .map(|&(id, pid)| (id, procinfo::descendants(&table, pid)))
+                    .collect();
+                let pids: Vec<u32> = trees
+                    .iter()
+                    .flat_map(|(_, t)| t.iter().map(|p| p.0))
+                    .collect();
+                let ports = procinfo::listening_ports(&pids);
+                Ok(Response::Processes(
+                    trees
+                        .into_iter()
+                        .map(|(id, tree)| thurm_proto::PaneProcesses {
+                            pane: id,
+                            processes: tree
+                                .into_iter()
+                                .map(|(pid, ppid, command)| thurm_proto::ProcEntry {
+                                    pid,
+                                    ppid,
+                                    command,
+                                    ports: ports.get(&pid).cloned().unwrap_or_default(),
+                                })
+                                .collect(),
+                        })
+                        .collect(),
+                ))
+            }
+            Request::ListPanes => {
+                let panes = self
+                    .all_panes()
+                    .iter()
+                    .map(|p| p.state.lock().info.clone())
+                    .collect();
+                Ok(Response::Panes(panes))
+            }
+            Request::PaneInfo { pane } => {
+                self.with_pane(pane, |_, st| Response::PaneInfo(st.info.clone()))
+            }
+            Request::Resize { pane, size } => {
+                self.resize_for(client, pane, size)?;
+                Ok(Response::Ok)
+            }
+            Request::OwnPanes { panes, mode } => {
+                self.own_panes(client, &claim_list(panes)?, mode);
+                Ok(Response::Ok)
+            }
+            Request::DisownPanes { panes } => {
+                self.disown_panes(client, &claim_list(panes)?);
+                Ok(Response::Ok)
+            }
+            Request::Input { pane, data } => {
+                self.with_input_pane(client.id, pane, |p, st| {
+                    self.used_by(client, st);
+                    if !data.is_empty() {
+                        st.typed = true;
+                        st.agent.prompt.interrupted();
+                        self.state_notify.notify();
+                    }
+                    st.agent.user_answer(&data);
+                    self.acknowledge_programs(pane, st);
+                    if !data.is_empty() {
+                        self.pane_read(pane);
+                    }
+                    p.write(data);
+                })?;
+                Ok(Response::Ok)
+            }
+            Request::Paste { pane, text } => {
+                self.with_input_pane(client.id, pane, |p, st| {
+                    self.paste_text(client, pane, p, st, &text)
+                })?;
+                Ok(Response::Ok)
+            }
+            Request::Key { pane, key } => {
+                self.with_input_pane(client.id, pane, |p, st| {
+                    let bytes = st.term.key(&key);
+                    self.used_by(client, st);
+                    if !bytes.is_empty() {
+                        st.typed = true;
+                        st.agent.prompt.interrupted();
+                        st.agent.user_answer(&bytes);
+                        self.acknowledge_programs(pane, st);
+                        self.pane_read(pane);
+                        p.write(bytes);
+                        self.state_notify.notify();
+                    }
+                })?;
+                Ok(Response::Ok)
+            }
+            Request::Mouse { pane, event } => {
+                let copy_on_select = self.config.read().terminal.copy_on_select;
+                let text = self.with_input_pane(client.id, pane, |p, st| {
+                    self.used_by(client, st);
+                    let (outcome, bytes) = st.term.mouse(&event);
+                    if !bytes.is_empty() {
+                        st.agent.prompt.interrupted();
+                        self.state_notify.notify();
+                    }
+                    p.write(bytes);
+                    (outcome == MouseOutcome::SelectionDone && copy_on_select)
+                        .then(|| st.term.selection_text())
+                })?;
+                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                    client.send(ServerMessage::Event(Event::ClipboardStore { pane, text }));
+                }
+                Ok(Response::Ok)
+            }
+            Request::Wheel {
+                pane,
+                lines,
+                col,
+                row,
+                mods,
+            } => {
+                self.with_input_pane(client.id, pane, |p, st| {
+                    let bytes = st.term.wheel(lines, col, row, mods);
+                    if !bytes.is_empty() {
+                        st.agent.prompt.interrupted();
+                        self.state_notify.notify();
+                    }
+                    p.write(bytes);
+                })?;
+                Ok(Response::Ok)
+            }
+            Request::Scroll { pane, scroll } => {
+                // The viewport the user sees lives in the app.
+                self.with_pane(pane, |_, st| st.term.scroll(scroll))?;
+                self.broadcast(
+                    Event::Ui(thurm_proto::UiCommand::Scroll { pane, scroll }),
+                    false,
+                );
+                Ok(Response::Ok)
+            }
+            Request::Focus { pane, focused } => {
+                self.with_input_pane(client.id, pane, |p, st| {
+                    if focused {
+                        self.used_by(client, st);
+                    }
+                    if let Some(b) = st.term.focus(focused) {
+                        if !b.is_empty() {
+                            st.agent.prompt.interrupted();
+                            self.state_notify.notify();
+                        }
+                        p.write(b);
+                    }
+                    let mut log = self.focus.lock();
+                    log.focus(client.id, pane, focused, Instant::now());
+                    if focused && clip::shares_clipboard(client) {
+                        log.shown_by(client.id, pane);
+                    }
+                    drop(log);
+                    // Looking at a finished agent acknowledges it (Done → Idle).
+                    if focused {
+                        self.emit("pane_focused", Some(&st.info), serde_json::json!({}));
+                        self.pane_read(pane);
+                        st.agent.acknowledge();
+                        self.acknowledge_programs(pane, st);
+                        if let Some(new) = st.agent.refresh() {
+                            st.info.agent = new;
+                            self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        }
+                    }
+                })?;
+                Ok(Response::Ok)
+            }
+            Request::Subscribe { pane } => {
+                // Under the pane lock, so no output slips in between the state and the stream.
+                self.with_pane(pane, |_, st| {
+                    let state = st.attach_state();
+                    let size = st.term.size();
+                    client.send(ServerMessage::Event(Event::Attach { pane, size, state }));
+                    st.subscribers.insert(client.id, Subscriber::default());
+                    if client.pane_owner.load(Ordering::Relaxed) {
+                        client.send(ServerMessage::Event(Event::SizeOwner {
+                            pane,
+                            yours: st.size_owner == Some(client.id),
+                        }));
+                    }
+                })?;
+                Ok(Response::Ok)
+            }
+            Request::Unsubscribe { pane } => {
+                self.with_pane(pane, |_, st| {
+                    st.subscribers.remove(&client.id);
+                    // Not shown here any more: its size goes to a client still showing it.
+                    self.forget_size(st, client.id);
+                })?;
+                Ok(Response::Ok)
+            }
+            Request::Selection { pane, op } => {
+                self.with_pane(pane, |_, st| st.term.selection(op))?;
+                Ok(Response::Ok)
+            }
+            Request::CopySelection { pane } => {
+                self.with_pane(pane, |_, st| Response::Text(st.term.selection_text()))
+            }
+            Request::Search {
+                pane,
+                query,
+                direction,
+            } => {
+                let found =
+                    self.with_pane(pane, |_, st| st.term.search(query.as_deref(), direction))?;
+                Ok(Response::Search { found })
+            }
+            Request::Capture { pane, opts } => {
+                self.with_pane(pane, |_, st| Response::Text(st.term.capture(&opts)))
+            }
+            Request::Wait { .. } | Request::Explain { .. } | Request::AgentPrompt { .. } => {
+                unreachable!("handled in handle()")
+            }
+            // Spelt out, so a clipboard request added later is a compile error here.
+            Request::ClipboardGet { .. }
+            | Request::ClipboardSet { .. }
+            | Request::ClipboardClear { .. } => unreachable!("handled in handle()"),
+            Request::ClipboardAnswer { id, data } => self.clipboard_answer(client.id, id, data),
+            Request::SetLayout { json } => {
+                serde_json::from_str::<Layout>(&json)
+                    .map_err(|e| format!("invalid layout: {e}"))?;
+                *self.layout.lock() = Some(json);
+                self.broadcast(Event::LayoutChanged, false);
+                self.session_dirty.store(true, Ordering::Relaxed);
+                Ok(Response::Ok)
+            }
+            Request::GetLayout => Ok(Response::Layout(self.sanitized_layout(&[]))),
+            Request::ApplyLayout { json, timeout_ms } => {
+                let result = self
+                    .apply_layout(client.id, json, timeout_ms)
+                    .unwrap_or_else(|error| thurm_proto::LayoutResult {
+                        committed: false,
+                        error: Some(error),
+                    });
+                Ok(Response::LayoutResult(result))
+            }
+            Request::RegisterPushDevice {
+                device,
+                relay,
+                secret,
+                host,
+                name,
+            } => {
+                let _admission = self.push_admission.lock();
+                if client.revoked.load(Ordering::SeqCst) {
+                    return Err("this connection was closed: a phone was revoked".into());
+                }
+                let allow_local_http = client.is_local_peer()
+                    && (cfg!(test)
+                        || std::env::var_os("THURM_TRUST_UI_CLIENTS").is_some_and(|v| v == "1")
+                        || std::env::var_os("THURM_ALLOW_HTTP_RELAY").is_some_and(|v| v == "1"));
+                self.push.register_with_policy(
+                    crate::push::Device {
+                        device: device.clone(),
+                        relay,
+                        secret,
+                        host,
+                        name,
+                    },
+                    allow_local_http,
+                )?;
+                *client.push_device.lock() = Some(device);
+                Ok(Response::Ok)
+            }
+            Request::UnregisterPushDevice { device } => {
+                self.push.unregister(&device)?;
+                Ok(Response::Ok)
+            }
+            Request::RevokePhone { name } => {
+                // Revoking its key (or replacing it) leaves an ssh session already open, and
+                // which phone a connection is (the key it came in with) is not known here: drop
+                // them all, tailnet ones included, whatever they claim to be. The others
+                // reconnect and register again; the revoked one can no longer sign in. Dropped
+                // first, so nothing the revoked phone sends re-registers it after the forgetting
+                // below; `push_admission` orders this against registrations in flight.
+                let _admission = self.push_admission.lock();
+                let clients: Vec<_> = self.clients.lock().values().cloned().collect();
+                for c in clients.iter().filter(|c| c.mobile.load(Ordering::Relaxed)) {
+                    log::info!("client {}: a phone was revoked; dropping it", c.id);
+                    c.revoked.store(true, Ordering::SeqCst);
+                    if let Some(s) = c.socket.lock().as_ref() {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                }
+                let gone = self.push.revoke_named(&name)?;
+                log::info!("revoked {name}: {} push device(s) forgotten", gone.len());
+                Ok(Response::Ok)
+            }
+            Request::FollowAgent {
+                device,
+                pane,
+                token,
+            } => {
+                if client.revoked.load(Ordering::SeqCst) {
+                    return Err("this connection was closed: a phone was revoked".into());
+                }
+                log::info!("pane {pane}: a live activity follows it (device {device:.6}…)");
+                // Snapshot activity state and submit onto the single-threaded `push_pool` while
+                // holding `pane.state.lock()` so causal order vs `AgentChanged` is strictly
+                // preserved, then drop `pane.state.lock()` before waiting on `save_json`.
+                let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+                self.with_pane(pane, |_, st| {
+                    let state = crate::push::activity_state(&st.info);
+                    let push = Arc::clone(&self.push);
+                    let device_id = device.clone();
+                    self.push_pool
+                        .try_submit(move || {
+                            let res = push.follow(&device_id, pane, token, state);
+                            let _ = reply_tx.send(res);
+                        })
+                        .map_err(|e| e.to_string())
+                })??;
+                reply_rx
+                    .recv()
+                    .map_err(|_| "push worker stopped before follow completed".to_owned())??;
+                *client.push_device.lock() = Some(device);
+                Ok(Response::Ok)
+            }
+            Request::Ping => Ok(Response::Ok),
+            Request::TailscaleStatus => Ok(Response::TailscaleStatus(self.tailnet.status())),
+            Request::TailscaleEnable {
+                hostname,
+                allow_tailnet_members,
+                advertise_tags,
+                auth_key,
+            } => self
+                .tailnet
+                .enable(hostname, allow_tailnet_members, advertise_tags, auth_key)
+                .map(Response::TailscaleStatus),
+            Request::TailscaleDisable => self.tailnet.disable().map(Response::TailscaleStatus),
+            Request::TailscaleLogin => self.tailnet.login().map(Response::TailscaleStatus),
+            Request::TailscaleLogout => self.tailnet.logout().map(Response::TailscaleStatus),
+            Request::TailscaleRename { hostname } => {
+                self.tailnet.rename(hostname).map(Response::TailscaleStatus)
+            }
+            Request::Whoami => Ok(Response::Whoami(
+                client.principal.lock().clone().unwrap_or_default(),
+            )),
+            Request::UnfollowAgent { device, pane } => {
+                self.push.unfollow(&device, pane)?;
+                Ok(Response::Ok)
+            }
+            Request::CommitLayout { request_id } => {
+                self.commit_layout(client.id, request_id)?;
+                Ok(Response::Ok)
+            }
+            Request::LayoutApplied { request_id, error } => {
+                self.layout_applied(client.id, request_id, error)?;
+                Ok(Response::Ok)
+            }
+            Request::CheckUi => {
+                if !self.has_ui_clients() {
+                    return Err("no Thurm window is open".into());
+                }
+                Ok(Response::Ok)
+            }
+            Request::Ui(cmd) => {
+                if !self.has_ui_clients() {
+                    return Err("no Thurm window is open".into());
+                }
+                if matches!(cmd, thurm_proto::UiCommand::OpenLayout { .. }) {
+                    return Err("use ApplyLayout to wait for desktop confirmation".into());
+                }
+                if cmd.needs_ui_layout() {
+                    return self.layout_ui(cmd);
+                }
+                self.broadcast(Event::Ui(cmd), true);
+                Ok(Response::Ok)
+            }
+            Request::ClipboardReply { pane, text } => {
+                let events = self.with_input_pane(client.id, pane, |_, st| {
+                    st.term.clipboard_reply(&text);
+                    st.term.drain_events()
+                })?;
+                let pane = self.pane(pane).ok_or("pane vanished")?;
+                self.handle_term_events(&pane, events);
+                Ok(Response::Ok)
+            }
+            Request::FocusHistory => {
+                let at = Instant::now();
+                let history = self.focus.lock().history(|p| self.pane(p).is_some(), at);
+                Ok(Response::FocusHistory(history))
+            }
+            Request::PaneModes { pane } => {
+                use thurm_term::mode::TermMode;
+                let m = self.with_pane(pane, |_, st| st.term.mode())?;
+                Ok(Response::PaneModes(thurm_proto::PaneModes {
+                    alt_screen: m.contains(TermMode::ALT_SCREEN),
+                    mouse: m.intersects(TermMode::MOUSE_MODE),
+                    bracketed_paste: m.contains(TermMode::BRACKETED_PASTE),
+                    focus_reports: m.contains(TermMode::FOCUS_IN_OUT),
+                }))
+            }
+            Request::ClearScrollback { pane } => {
+                self.with_pane(pane, |_, st| st.term.clear_scrollback())?;
+                self.reattach(pane);
+                Ok(Response::Ok)
+            }
+            Request::ClearScreen { pane } => {
+                self.with_pane(pane, |_, st| st.term.clear_screen())?;
+                self.reattach(pane);
+                Ok(Response::Ok)
+            }
+            Request::Reset { pane } => {
+                self.with_pane(pane, |_, st| st.term.reset())?;
+                self.reattach(pane);
+                Ok(Response::Ok)
+            }
+            Request::ReloadConfig => {
+                let (cfg, warnings) = Config::load_with_warnings().map_err(|e| e.to_string())?;
+                for w in warnings {
+                    log::warn!("config: {w}");
+                }
+                self.apply_config(cfg);
+                self.sync_plugins(false);
+                Ok(Response::Ok)
+            }
+            Request::SaveSnapshot => self
+                .save_session()
+                .map(|()| Response::Ok)
+                .map_err(|e| format!("could not save the session: {e}")),
+            Request::Shutdown { kill_panes } => {
+                log::info!("shutdown requested (kill panes: {kill_panes})");
+                let _ = self.save_session();
+                self.shutting_down.store(true, Ordering::Release);
+                self.wake_shutdown_waiters();
+                self.state_notify.notify();
+                if kill_panes {
+                    self.hangup_all_panes();
+                }
+                // `handle` sets `shutdown` after queuing this reply.
+                Ok(Response::Ok)
+            }
+            Request::ListAgentPresets => {
+                Ok(Response::AgentPresets(self.config.read().agent_presets()))
+            }
+            Request::AgentHook {
+                pane,
+                agent,
+                event,
+                session_id,
+                message,
+                transcript_path,
+                pgrp,
+            } => {
+                enum HookPhase {
+                    Done(bool),
+                    Poll {
+                        generation: u64,
+                        reader: crate::transcript::TitleReader,
+                    },
+                }
+                let titles = self.config.read().agents.session_titles;
+                let name = self
+                    .agent_defs
+                    .read()
+                    .iter()
+                    .find(|d| d.kind == agent)
+                    .map_or_else(|| agent.clone(), |d| d.name.clone());
+                let phase = self.with_pane(pane, |_, st| {
+                    // Late from an agent that has exited with its (held) pane.
+                    if !st.info.alive {
+                        return HookPhase::Done(false);
+                    }
+                    let before = st.info.agent.clone();
+                    let invalidated = st.agent.invalidate_dead_report_owner();
+                    if invalidated {
+                        st.info.agent = st.agent.state().cloned();
+                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    }
+                    st.agent.saw_foreground(st.pty.foreground_pgrp());
+                    if st.agent.public_report_active() && event != "session-title" {
+                        if invalidated {
+                            self.state_notify.notify();
+                        }
+                        return HookPhase::Done(false);
+                    }
+                    st.agent
+                        .apply_hook(pgrp, &agent, &name, &event, session_id, message);
+                    st.agent.titles = titles;
+                    // Hooks without a path (Notification) keep following the current file.
+                    // Followed even without titles: it is where interrupts show up.
+                    if event != "session-title"
+                        && (transcript_path.is_some() || event == "session-start" || agent == "agy")
+                        && let Some((generation, reader)) =
+                            st.agent.prepare_transcript(transcript_path.as_deref())
+                    {
+                        return HookPhase::Poll { generation, reader };
+                    }
+                    if let Some(new) = st.agent.refresh() {
+                        let events =
+                            self.agent_notifications(pane, st, before.as_ref(), new.as_ref());
+                        st.info.agent = new;
+                        st.info.title = pane_title(st, st.info.foreground.as_ref());
+                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        for ev in events {
+                            self.broadcast_outgoing(ev, true);
+                        }
+                    }
+                    self.state_notify.notify();
+                    HookPhase::Done(!st.agent_subscribers.is_empty())
+                })?;
+                let has_agent_subs = match phase {
+                    HookPhase::Done(subs) => subs,
+                    HookPhase::Poll {
+                        generation,
+                        mut reader,
+                    } => {
+                        reader.poll();
+                        self.with_pane(pane, |_, st| {
+                            if !st.info.alive
+                                || (st.agent.public_report_active() && event != "session-title")
+                            {
+                                return false;
+                            }
+                            let before = st.info.agent.clone();
+                            st.agent.apply_polled_transcript(generation, reader, true);
+                            if let Some(new) = st.agent.refresh() {
+                                let events = self.agent_notifications(
+                                    pane,
+                                    st,
+                                    before.as_ref(),
+                                    new.as_ref(),
+                                );
+                                st.info.agent = new;
+                                st.info.title = pane_title(st, st.info.foreground.as_ref());
+                                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                                for ev in events {
+                                    self.broadcast_outgoing(ev, true);
+                                }
+                            }
+                            self.state_notify.notify();
+                            !st.agent_subscribers.is_empty()
+                        })?
+                    }
+                };
+                if has_agent_subs && let Some(p) = self.pane(pane) {
+                    self.push_agent_stream_delta(&p, false);
+                }
+                self.session_dirty.store(true, Ordering::Relaxed);
+                Ok(Response::Ok)
+            }
+            Request::AgentExplain { pane } => {
+                let defs = self.agent_defs.read().clone();
+                let cfg = self.config.read();
+                let idle_after = Duration::from_millis(cfg.agents.idle_after_ms);
+                let detect = cfg.agents.detect;
+                drop(cfg);
+                let polled_transcript = if detect {
+                    let snap = self
+                        .pane(pane)
+                        .and_then(|p| p.state.lock().agent.snapshot_transcript_for_poll());
+                    snap.map(|(generation, mut reader)| {
+                        reader.poll();
+                        (generation, reader)
+                    })
+                } else {
+                    None
+                };
+                let explanation = self.with_pane(pane, |_, st| {
+                    if st.agent.invalidate_dead_report_owner() {
+                        st.info.agent = st.agent.state().cloned();
+                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    }
+                    if let Some((generation, reader)) = polled_transcript {
+                        st.agent.apply_polled_transcript(generation, reader, false);
+                    }
+                    let fg = st.pty.foreground_pgrp().and_then(procinfo::process_info);
+                    let screen = crate::agents::tail(&st.term.screen_text(), 20);
+                    let idle = st.term.last_output.elapsed();
+                    st.agent.saw_title(st.term.title());
+                    if detect
+                        && let Some(new) = st.agent.update_without_transcript_io(
+                            &defs,
+                            fg.as_ref(),
+                            &screen,
+                            idle,
+                            idle_after,
+                        )
+                    {
+                        st.info.agent = new;
+                        st.info.title = pane_title(st, fg.as_ref());
+                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    }
+                    if !detect && let Some(new) = st.agent.update_report_foreground(fg.as_ref()) {
+                        st.info.agent = new;
+                        st.info.title = pane_title(st, fg.as_ref());
+                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    }
+                    let mut result = st.agent.explain(pane, &defs, fg, &screen, idle, idle_after);
+                    if !detect {
+                        result.rules.push("automatic detection is disabled".into());
+                    }
+                    result
+                })?;
+                Ok(Response::AgentExplanation(explanation))
+            }
+            Request::AgentReport { pane, report } => {
+                let name = self
+                    .agent_defs
+                    .read()
+                    .iter()
+                    .find(|d| d.kind == report.agent)
+                    .map_or_else(|| report.agent.clone(), |d| d.name.clone());
+                self.with_pane(pane, |_, st| -> Result<(), String> {
+                    if !st.info.alive {
+                        return Err("pane process has exited".into());
+                    }
+                    if st.agent.invalidate_dead_report_owner() {
+                        st.info.agent = st.agent.state().cloned();
+                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    }
+                    let fg = st.pty.foreground_pgrp();
+                    let (birth, pgrp) = procinfo::report_owner(report.owner_pid, fg)?;
+                    let before = st.info.agent.clone();
+                    st.agent.saw_foreground(fg);
+                    st.agent.apply_report(&report, birth, pgrp, &name)?;
+                    if let Some(new) = st.agent.refresh() {
+                        let events =
+                            self.agent_notifications(pane, st, before.as_ref(), new.as_ref());
+                        st.info.agent = new;
+                        st.info.title = pane_title(st, st.info.foreground.as_ref());
+                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        for ev in events {
+                            self.broadcast_outgoing(ev, true);
+                        }
+                    }
+                    self.state_notify.notify();
+                    Ok(())
+                })??;
+                self.session_dirty.store(true, Ordering::Relaxed);
+                Ok(Response::Ok)
+            }
+            Request::AgentRelease {
+                pane,
+                owner_pid,
+                instance,
+                sequence,
+            } => {
+                self.with_pane(pane, |_, st| -> Result<(), String> {
+                    if st.agent.invalidate_dead_report_owner() {
+                        st.info.agent = st.agent.state().cloned();
+                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    }
+                    let fg = st.pty.foreground_pgrp();
+                    let (birth, _) = procinfo::report_owner(owner_pid, fg)?;
+                    st.agent.saw_foreground(fg);
+                    st.agent
+                        .release_report(owner_pid, birth, &instance, sequence)?;
+                    st.info.agent = st.agent.state().cloned();
+                    st.info.title = pane_title(st, st.info.foreground.as_ref());
+                    self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    self.state_notify.notify();
+                    Ok(())
+                })??;
+                self.session_dirty.store(true, Ordering::Relaxed);
+                Ok(Response::Ok)
+            }
+            Request::SetAppearance { dark } => {
+                let changed = self.dark.swap(dark, Ordering::Relaxed) != dark;
+                let cfg = self.config.read().clone();
+                if changed && cfg.theme_spec().follows_appearance() {
+                    self.apply_config(cfg);
+                }
+                Ok(Response::Ok)
+            }
+            Request::SetSetting { key, value } => {
+                thurm_config::write_setting(&key, &value)?;
+                let cfg = Config::load().map_err(|e| e.to_string())?;
+                self.apply_config(cfg);
+                // Where it went: the daemon's config file, which a CLI with another
+                // environment may not know about.
+                Ok(Response::Text(
+                    thurm_config::config_path().display().to_string(),
+                ))
+            }
+            Request::AnswerPermission {
+                pane,
+                prompt,
+                allow,
+            } => {
+                let mut answered = false;
+                let mut attached = false;
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                self.update_agent(pane, |st| {
+                    if st
+                        .terminal_attachment
+                        .is_some_and(|(owner, _)| owner != client.id)
+                    {
+                        attached = true;
+                        return Vec::new();
+                    }
+                    if let Some(keys) = st.agent.answer_permission(prompt, allow) {
+                        self.used_by(client, st);
+                        p.write(keys.to_vec());
+                        answered = true;
+                    }
+                    Vec::new()
+                });
+                if attached {
+                    return Err("pane input belongs to an attached terminal".into());
+                }
+                if !answered {
+                    return Err("that permission prompt is no longer showing".into());
+                }
+                self.pane_read(pane);
+                Ok(Response::Ok)
+            }
+            Request::SetTheme { spec } => {
+                let spec = thurm_config::ThemeSpec::parse(&spec);
+                spec.validate()?;
+                thurm_config::write_theme(&spec)?;
+                let cfg = Config::load().map_err(|e| e.to_string())?;
+                self.apply_config(cfg);
+                Ok(Response::Ok)
+            }
+            Request::WriteTempFile { name, data } => {
+                let dir = self
+                    .socket
+                    .parent()
+                    .unwrap_or(Path::new("/tmp"))
+                    .join("paste");
+                write_temp_file(&dir, &name, &data)
+                    .map(|p| Response::Text(p.display().to_string()))
+                    .map_err(|e| format!("cannot write {}: {e}", dir.display()))
+            }
+            Request::RunCommand { name, pane } => self.run_command(&name, pane),
+            Request::Ext { method, params } => self.ext_request(client, &method, &params),
+            Request::DialBegin { port } => {
+                let principal = client.principal.lock().clone().unwrap_or_default();
+                self.streams
+                    .reserve(crate::streams::Kind::Tcp { port }, client.id, principal)
+                    .map(|(ticket, expires_ms)| Response::Ticket { ticket, expires_ms })
+            }
+            // Taken by the connection's reader (`server::handle_client`) when it may be.
+            Request::StreamOpen { .. } => {
+                Err("StreamOpen is only the first request after Hello on a new connection".into())
+            }
+            Request::Ports { pane } => {
+                self.ports.poke();
+                let roots: Vec<(PaneId, u32)> = crate::ports::Host::pane_roots(&**self)
+                    .into_iter()
+                    .filter(|(id, _)| pane.is_none_or(|p| p == *id))
+                    .collect();
+                if let Some(p) = pane
+                    && roots.is_empty()
+                    && self.pane(p).is_none()
+                {
+                    return Err(format!("no such pane: {p}"));
+                }
+                crate::ports::look(&roots)
+                    .map(|seen| Response::Ports(crate::ports::as_response(seen)))
+                    .ok_or_else(|| "could not list the processes".to_owned())
+            }
+            Request::DialAt { port, at } => {
+                let principal = client.principal.lock().clone().unwrap_or_default();
+                self.streams
+                    .reserve(
+                        crate::streams::Kind::TcpAt { port, at },
+                        client.id,
+                        principal,
+                    )
+                    .map(|(ticket, expires_ms)| Response::Ticket { ticket, expires_ms })
+            }
+            Request::UploadBegin {
+                pane,
+                name,
+                size,
+                batch,
+            } => {
+                // Admitted while the client is still here, or not at all: its leaving waits for
+                // this, then ends what was admitted. (The request runs off its connection, which
+                // may have closed while it waited to.)
+                let _exit = client.exit.lock();
+                if client.gone.load(Ordering::SeqCst) {
+                    return Err("the app sending the files went away".into());
+                }
+                // Its paths go to the program in the pane: a pane whose program ended (held
+                // open) takes no files,
+                // nor one whose input another client's attached terminal holds: refused now, not
+                // when the files have come and their paths cannot be typed.
+                if !self.with_input_pane(client.id, pane, |_, st| st.info.alive)? {
+                    return Err("This terminal has closed.".into());
+                }
+                let principal = client.principal.lock().clone().unwrap_or_default();
+                self.transfers
+                    .upload_begin(self, client.id, principal, pane, &name, size, batch)
+                    .map(|(ticket, expires_ms)| Response::Ticket { ticket, expires_ms })
+            }
+            Request::DownloadBegin {
+                pane,
+                path,
+                if_version,
+            } => {
+                let (cwd, pid) =
+                    self.with_pane(pane, |_, st| (st.info.cwd.clone(), st.info.pid))?;
+                let home = pid
+                    .and_then(|pid| procinfo::env_var(pid, "HOME"))
+                    .or_else(|| std::env::var("HOME").ok());
+                let principal = client.principal.lock().clone().unwrap_or_default();
+                self.transfers
+                    .download_begin(
+                        self,
+                        client.id,
+                        principal,
+                        pane,
+                        &path,
+                        cwd.as_deref(),
+                        home.as_deref(),
+                        if_version.as_deref(),
+                        None,
+                    )
+                    .map(Response::Download)
+            }
+            Request::CopyTo {
+                path,
+                name,
+                size,
+                mode,
+                replace,
+            } => {
+                let home = std::env::var("HOME").ok();
+                let principal = client.principal.lock().clone().unwrap_or_default();
+                self.transfers
+                    .copy_to_begin(
+                        self,
+                        client.id,
+                        principal,
+                        &path,
+                        &name,
+                        size,
+                        mode,
+                        replace,
+                        home.as_deref(),
+                    )
+                    .map(|(ticket, expires_ms, path)| Response::CopyTicket {
+                        ticket,
+                        expires_ms,
+                        path,
+                    })
+            }
+            Request::CopyFrom { path } => {
+                let home = std::env::var("HOME").ok();
+                let principal = client.principal.lock().clone().unwrap_or_default();
+                self.transfers
+                    .copy_from_begin(self, client.id, principal, &path, home.as_deref())
+                    .map(Response::Download)
+            }
+            Request::DaemonId => thurm_config::daemon_id()
+                .map(Response::Text)
+                .map_err(|e| format!("the daemon's identifier: {e}")),
+            Request::GetPendingPrompt { pane } => self.with_pane(pane, |_, st| {
+                Response::PendingPrompt(st.agent.pending_prompt(pane))
+            }),
+            Request::ResumeRecords { pane } => {
+                // The records hold programs' arguments, which can carry credentials (sealed on
+                // disk for that reason): only for the `thurm resume` CLI of this user on this
+                // machine, never a remote, mobile or SSH-forwarded client.
+                if !client.is_local_cli() {
+                    return Err("not allowed".into());
+                }
+                let (mode, rules) = {
+                    let cfg = self.config.read();
+                    (cfg.session.resume_programs, cfg.resume_rules())
+                };
+                let targets: Vec<Arc<Pane>> = match pane {
+                    Some(id) => vec![self.pane(id).ok_or_else(|| format!("unknown pane {id}"))?],
+                    None => self.all_panes(),
+                };
+                // A client still reading earlier answers gets no more (each can be large).
+                if client.queued.load(Ordering::Relaxed) > OUTPUT_BACKLOG_BYTES {
+                    return Err("busy: read the previous answers first".into());
+                }
+                let all = pane.is_none();
+                let mut list = Vec::with_capacity(targets.len());
+                let mut bytes = 0;
+                for p in targets {
+                    let records = {
+                        let st = p.state.lock();
+                        st.resume.inspect(st.pty.foreground_pgrp(), mode, &rules)
+                    };
+                    let entry = thurm_proto::PaneResumeRecords {
+                        pane: p.id,
+                        records,
+                    };
+                    bytes += resume_records_weight(std::slice::from_ref(&entry));
+                    if all && bytes > RESUME_LIST_BYTES {
+                        return Err(
+                            "too many program resume records to list at once: ask for one pane \
+                             (thurm resume --pane ID)"
+                                .into(),
+                        );
+                    }
+                    list.push(entry);
+                }
+                Ok(Response::ResumeRecords(list))
+            }
+            Request::TakeResume { ticket } => {
+                // Only this user's own processes on this machine (the pane's shell).
+                if !client.is_local_peer() {
+                    return Err("not allowed".into());
+                }
+                // Only from the ticket's own pane (see `Client::runs_on_terminal`), checked
+                // before anything of the ticket is used. The pane's lock is not taken under
+                // the tickets' (the monitor takes them the other way round).
+                let ticket_pane = {
+                    let now = Instant::now();
+                    self.resume_tickets
+                        .lock()
+                        .iter()
+                        .find(|t| t.expires > now && program_resume::ticket_eq(&t.ticket, &ticket))
+                        .map(|t| t.pane)
+                };
+                // The pane's terminal, and the one its shell runs on behind a PTY proxy
+                // (`script`, `atuin pty-proxy`): the terminal of the pane's foreground group,
+                // which `Pty::foreground_pgrp` follows only through proxies that read the
+                // pane's terminal (as the agent detection does).
+                let mut pane_ttys = Vec::new();
+                if let Some(p) = ticket_pane.and_then(|id| self.pane(id)) {
+                    let (slave, fg) = {
+                        let st = p.state.lock();
+                        (st.pty.slave_rdev(), st.pty.foreground_pgrp())
+                    };
+                    pane_ttys.extend(slave);
+                    pane_ttys.extend(fg.and_then(procinfo::controlling_tty));
+                }
+                if ticket_pane.is_some() && !client.runs_on_terminal(&pane_ttys) {
+                    return Err("not allowed".into());
+                }
+                let spec = {
+                    let mut tickets = self.resume_tickets.lock();
+                    // Not while an upgrade hands the panes over without it: waits for the
+                    // outcome, with no deadline of its own (see `set_handing_over`).
+                    while self.handing_over.load(Ordering::SeqCst) {
+                        self.handover_ended.wait(&mut tickets);
+                    }
+                    let now = Instant::now();
+                    let pos = tickets.iter().position(|t| {
+                        t.expires > now && program_resume::ticket_eq(&t.ticket, &ticket)
+                    });
+                    pos.map(|i| tickets.swap_remove(i))
+                };
+                let ResumeTicket {
+                    pane, spec, policy, ..
+                } = spec.ok_or("unknown or used resume ticket")?;
+                // Issued under other resume settings (reloaded, or another image's since an
+                // upgrade): what let it resume may no longer.
+                if policy != resume_policy(&self.config.read()) {
+                    if let Some(pane) = self.pane(pane) {
+                        pane.state
+                            .lock()
+                            .term
+                            .print("\r\n[automatic resume skipped: resume settings changed]\r\n");
+                    }
+                    return Err(
+                        "skipped: resume settings changed since the pane was restored".into(),
+                    );
+                }
+                // Someone typed before the shell's first prompt: what they typed would go to
+                // the resumed program (or join its line), so it isn't resumed. Every shell's
+                // hook comes here; the typed line checks `typed` itself.
+                if let Some(pane) = self.pane(pane) {
+                    let mut st = pane.state.lock();
+                    if st.typed {
+                        st.term
+                            .print("\r\n[automatic resume skipped: the terminal was busy]\r\n");
+                        return Err("skipped: input was typed before the shell was ready".into());
+                    }
+                }
+                serde_json::to_string(&spec)
+                    .map(Response::Text)
+                    .map_err(|e| e.to_string())
+            }
+            Request::GitDiff { pane } => {
+                let (cwd, foreground, alive) = self.with_pane(pane, |_, st| {
+                    (
+                        st.info.cwd.clone(),
+                        st.info.foreground.clone(),
+                        st.info.alive,
+                    )
+                })?;
+                if !alive {
+                    return Err("This terminal has closed.".into());
+                }
+                if foreground
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.name.as_str(), "ssh" | "mosh" | "mosh-client"))
+                {
+                    return Err("Use a Thurm remote workspace to view diffs on this host.".into());
+                }
+                let cwd = cwd
+                    .filter(|s| Path::new(s).is_absolute())
+                    .ok_or("The terminal's working folder is not available.")?;
+                crate::git::diff(&cwd).map(Response::GitDiff)
+            }
+            Request::SubscribeAgent { pane, limit } => self
+                .subscribe_agent_inner(client, pane, limit, |_| {})
+                .map(Response::AgentStream),
+            Request::UnsubscribeAgent { pane } => {
+                self.with_pane(pane, |_, st| {
+                    st.agent_subscribers.remove(&client.id);
+                })?;
+                Ok(Response::Ok)
+            }
+            Request::AgentStreamPage {
+                pane,
+                before_seq,
+                limit,
+            } => {
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                let (source, cwd) = self.resolve_pane_transcript(&p);
+                let snap = {
+                    let mut guard = p.agent_stream.lock();
+                    let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                        stream: crate::agent_stream::AgentStream::new(),
+                        last_used: Instant::now(),
+                    });
+                    let delta = cached.stream.sync(pane, source, cwd.as_deref());
+                    cached.last_used = Instant::now();
+                    let snap = cached.stream.page(pane, before_seq, limit, cwd.as_deref());
+                    if let Some(delta) = delta {
+                        self.broadcast_agent_stream_delta(&p, delta, None);
+                    }
+                    snap
+                };
+                Ok(Response::AgentStream(snap))
+            }
+        }
+    }
+
+    /// [`Request::Ext`]: a method of the extension API, its parameters and result as JSON text.
+    pub(super) fn ext_request(
+        self: &Arc<Self>,
+        client: &Arc<Client>,
+        method: &str,
+        params: &str,
+    ) -> Result<Response, String> {
+        let params = if params.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(params).map_err(|e| format!("parameters: {e}"))?
+        };
+        let result = self.ext_call(client, method, params)?;
+        Ok(Response::Text(result.to_string()))
+    }
+}
