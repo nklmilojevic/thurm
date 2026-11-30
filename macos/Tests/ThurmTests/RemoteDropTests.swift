@@ -3,20 +3,23 @@ import XCTest
 @testable import Thurm
 
 /// What a drop or paste on a remote pane sends to its host.
+@MainActor
 final class RemoteDropTests: XCTestCase {
     private var pb: NSPasteboard!
     private var dir: URL!
 
-    override func setUpWithError() throws {
+    override func setUp() async throws {
+        try await super.setUp()
         pb = NSPasteboard(name: NSPasteboard.Name("thurm-tests-\(UUID().uuidString)"))
         dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("thurm-drop-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         pb.releaseGlobally()
         try? FileManager.default.removeItem(at: dir)
+        try await super.tearDown()
     }
 
     private func file(_ name: String) throws -> URL {
@@ -468,7 +471,8 @@ final class RemoteDropTests: XCTestCase {
 }
 
 /// A drop of `draggingPasteboard`, for `performDragOperation`.
-private final class FakeDrag: NSObject, NSDraggingInfo {
+@MainActor
+private final class FakeDrag: NSObject, @preconcurrency NSDraggingInfo {
     let draggingPasteboard: NSPasteboard
 
     init(_ pb: NSPasteboard) {

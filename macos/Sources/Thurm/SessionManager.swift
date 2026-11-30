@@ -2,6 +2,7 @@ import AppKit
 
 /// Owns the connection lifecycle, every window/tab/split, pane metadata and layout
 /// persistence. All methods run on the main thread.
+@MainActor
 final class SessionManager: NSObject, CoreDelegate {
     static let shared = SessionManager()
 
@@ -68,7 +69,7 @@ final class SessionManager: NSObject, CoreDelegate {
         super.init()
     }
 
-    func withWorkspaceSwitchBatch<T>(_ body: () -> T) -> T {
+    func withWorkspaceSwitchBatch<T>(_ body: @MainActor () -> T) -> T {
         workspaceSwitchDepth += 1
         defer { workspaceSwitchDepth -= 1 }
         return body()

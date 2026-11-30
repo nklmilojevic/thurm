@@ -5,16 +5,19 @@ import XCTest
 @testable import Thurm
 
 /// What clipboard tools on a host (pbpaste, xclip -o, wl-paste) get from this Mac's clipboard.
+@MainActor
 final class ClipboardToolsTests: XCTestCase {
     private var pb: NSPasteboard!
 
-    override func setUp() {
+    override func setUp() async throws {
+        try await super.setUp()
         pb = NSPasteboard(name: NSPasteboard.Name("thurm-clip-tests-\(UUID().uuidString)"))
         pb.clearContents()
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         pb.releaseGlobally()
+        try await super.tearDown()
     }
 
     private func png() -> Data {

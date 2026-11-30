@@ -55,6 +55,7 @@ extension SidebarTab: Equatable {
 }
 
 /// Tabs sharing a repository (or "Terminals" for the rest), or a workspace's tabs.
+@MainActor
 final class SidebarGroup {
     let name: String
     /// What its collapsed state is kept under: the name, or for a workspace its id.
@@ -97,13 +98,14 @@ final class SidebarGroup {
 }
 
 /// "New Workspace on <host>", under a connected host that has none.
-final class NewWorkspaceBox {
+final class NewWorkspaceBox: Sendable {
     let host: HostId
     init(host: HostId) { self.host = host }
 
     var title: String { host == localHost ? "New Workspace" : "New Workspace on \(host)" }
 }
 
+@MainActor
 final class TabBox {
     var tab: SidebarTab
     /// The group it is listed under, also when that group shows no header.
@@ -114,6 +116,7 @@ final class TabBox {
     }
 }
 
+@MainActor
 final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource, NSOutlineViewDelegate {
     weak var controller: TerminalWindowController?
     var preferredWidth: CGFloat?
@@ -161,8 +164,9 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
     var restoringExpansion = false
     private let usage = UsagePanel()
     /// Moves the agents' "updated 20s ago" on while the activity list shows.
-    private var ageTimer: Timer?
-    private var windowObservers: [NSObjectProtocol] = []
+    // Timer and NotificationCenter teardown handles cleaned up in `deinit`.
+    private nonisolated(unsafe) var ageTimer: Timer?
+    private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
     private var observedWindowIsClosing = false
 
     var isAgeTimerRunning: Bool { ageTimer != nil }
@@ -305,12 +309,14 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         ]
         for name in names {
             windowObservers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
-                self?.syncAgeTimer()
+                MainActor.assumeIsolated { self?.syncAgeTimer() }
             })
         }
         windowObservers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
-            self?.observedWindowIsClosing = true
-            self?.syncAgeTimer()
+            MainActor.assumeIsolated {
+                self?.observedWindowIsClosing = true
+                self?.syncAgeTimer()
+            }
         })
     }
 
@@ -326,18 +332,20 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         if shouldRun {
             guard ageTimer == nil else { return }
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-                guard let self, TabSidebarModel.shouldRunAgeTimer(
-                    viewLoaded: self.isViewLoaded,
-                    windowClosing: self.observedWindowIsClosing,
-                    activeOnly: SessionManager.shared.config.sidebarActiveOnly,
-                    windowVisible: self.view.window?.isVisible == true,
-                    viewHidden: self.view.isHiddenOrHasHiddenAncestor,
-                    sidebarCollapsed: (self.parent as? TabSplitViewController)?.sidebarCollapsed == true
-                ) else {
-                    self?.syncAgeTimer()
-                    return
+                MainActor.assumeIsolated {
+                    guard let self, TabSidebarModel.shouldRunAgeTimer(
+                        viewLoaded: self.isViewLoaded,
+                        windowClosing: self.observedWindowIsClosing,
+                        activeOnly: SessionManager.shared.config.sidebarActiveOnly,
+                        windowVisible: self.view.window?.isVisible == true,
+                        viewHidden: self.view.isHiddenOrHasHiddenAncestor,
+                        sidebarCollapsed: (self.parent as? TabSplitViewController)?.sidebarCollapsed == true
+                    ) else {
+                        self?.syncAgeTimer()
+                        return
+                    }
+                    self.refreshAges()
                 }
-                self.refreshAges()
             }
             timer.tolerance = 0.25
             RunLoop.main.add(timer, forMode: .common)

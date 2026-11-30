@@ -39,6 +39,9 @@ let package = Package(
             name: "Thurm",
             dependencies: ["CThurm", "Sparkle"],
             path: "Sources/Thurm",
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency"),
+            ],
             linkerSettings: [
                 .unsafeFlags(["-L", libDir, "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]
                     + sdkVersionFlags),
@@ -61,13 +64,19 @@ let package = Package(
         .testTarget(
             name: "ThurmTests",
             dependencies: ["Thurm"],
-            path: "Tests/ThurmTests"
+            path: "Tests/ThurmTests",
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency"),
+            ]
         ),
         // Runs prompts on Apple Intelligence's on-device model for thurmd (`[ai]` in the
         // config). Weakly linked: the framework only exists on macOS 26 and later.
         .executableTarget(
             name: "ThurmIntelligence",
             path: "Sources/ThurmIntelligence",
+            swiftSettings: [
+                .enableExperimentalFeature("StrictConcurrency"),
+            ],
             linkerSettings: [
                 .unsafeFlags(sdkVersionFlags + ["-Xlinker", "-weak_framework", "-Xlinker", "FoundationModels"]),
             ]

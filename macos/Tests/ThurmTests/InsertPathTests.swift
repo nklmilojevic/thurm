@@ -2,6 +2,7 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class InsertPathTests: XCTestCase {
     func testPathsAreSingleShellWords() throws {
         let paths = ["file", "folder name/", "a'b\"c", "../two words/", "/tmp/a b", "-rf",
@@ -72,29 +73,32 @@ final class InsertPathTests: XCTestCase {
     }
 }
 
+@MainActor
 final class InsertPathPickerTests: XCTestCase {
     private var controller: TerminalWindowController?
-    private var palette = CommandPalette()
+    private var palette: CommandPalette!
     private var picker: InsertPathPicker?
-    private var replies: [String: (Any?) -> Void] = [:]
+    private var replies: [String: @MainActor @Sendable (Any?) -> Void] = [:]
     private var requested: XCTestExpectation?
     private var defaults: UserDefaults!
     private var suite = ""
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
+        palette = CommandPalette()
         suite = "InsertPathPickerTests-\(UUID().uuidString)"
         defaults = UserDefaults(suiteName: suite)!
     }
 
-    override func tearDown() {
-        palette.close()
+    override func tearDown() async throws {
+        palette?.close()
+        palette = nil
         picker = nil
         controller?.closingWithoutConfirmation = true
         controller?.window?.close()
         defaults.removePersistentDomain(forName: suite)
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func open() throws -> TerminalView {

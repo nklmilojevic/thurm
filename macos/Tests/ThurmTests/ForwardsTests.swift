@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class ForwardsTests: XCTestCase {
     func testTheForwardLinkAction() {
         XCTAssertEqual(LinkAction(json: ["action": "forward", "port": 5173]), .forward(port: 5173))

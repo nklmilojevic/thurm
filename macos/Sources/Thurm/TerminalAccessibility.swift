@@ -2,6 +2,7 @@ import AppKit
 
 /// The visible screen as VoiceOver reads it: a text area with one line per row, the cursor as
 /// the insertion point, and new output announced.
+@MainActor
 final class TerminalAccessibility {
     /// Rows joined by newlines, trailing blanks trimmed.
     private(set) var text = ""
@@ -129,15 +130,17 @@ final class TerminalAccessibility {
         guard !announceScheduled else { return }
         announceScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self, weak element] in
-            guard let self, let element else { return }
-            self.announceScheduled = false
-            let message = self.pending.joined(separator: "\n")
-            self.pending.removeAll()
-            guard !message.isEmpty else { return }
-            NSAccessibility.post(element: element, notification: .announcementRequested, userInfo: [
-                .announcement: String(message.prefix(1000)),
-                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
-            ])
+            MainActor.assumeIsolated {
+                guard let self, let element else { return }
+                self.announceScheduled = false
+                let message = self.pending.joined(separator: "\n")
+                self.pending.removeAll()
+                guard !message.isEmpty else { return }
+                NSAccessibility.post(element: element, notification: .announcementRequested, userInfo: [
+                    .announcement: String(message.prefix(1000)),
+                    .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+                ])
+            }
         }
     }
 }

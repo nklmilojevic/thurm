@@ -8,7 +8,7 @@ import AppKit
 // the map or the list goes to that pane.
 
 /// One pane as the card shows it.
-struct HoverCardPane: Equatable {
+struct HoverCardPane: Equatable, Sendable {
     let key: PaneKey
     var icon: PaneIcon
     var title: String
@@ -24,13 +24,13 @@ struct HoverCardPane: Equatable {
 }
 
 /// A pane's rectangle in the tab's layout, in the unit square (origin top left).
-struct HoverCardCell: Equatable {
+struct HoverCardCell: Equatable, Sendable {
     let key: PaneKey
     let rect: CGRect
 }
 
 /// What the card shows for one tab.
-struct HoverCardModel: Equatable {
+struct HoverCardModel: Equatable, Sendable {
     var title: String
     var subtitle: String?
     /// Every pane in layout order: the map shows them all.
@@ -121,6 +121,7 @@ struct HoverCardModel: Equatable {
 
 /// The tab's splits in miniature: each pane a rounded cell with its icon, the cell tinted by
 /// its agent's status, the focused one outlined.
+@MainActor
 final class HoverCardMinimap: NSView {
     var model: HoverCardModel? {
         didSet { if model != oldValue { invalidateIntrinsicContentSize(); needsDisplay = true } }
@@ -189,6 +190,7 @@ final class HoverCardMinimap: NSView {
 }
 
 /// The card's content: the header, the minimap, and a section per pane.
+@MainActor
 final class HoverCardView: NSView {
     private let stack = NSStackView()
     let minimap = HoverCardMinimap()
@@ -393,6 +395,7 @@ final class HoverCardView: NSView {
 }
 
 /// A thin progress bar with its percentage (OSC 9;4), colored like the pane's own bar.
+@MainActor
 private final class ProgressLine: NSView {
     private let report: ProgressReport
     private let width: CGFloat
@@ -431,10 +434,11 @@ private final class ProgressLine: NSView {
 /// Shows, moves and hides the one card. Tab rows and pills report the pointer entering and
 /// leaving them; the card appears after the pointer rests, and while it is up (or just after)
 /// moving to another tab switches it at once.
+@MainActor
 final class TabHoverCard {
     static let shared = TabHoverCard()
 
-    enum Edge {
+    enum Edge: Sendable {
         /// Beside a sidebar row.
         case right
         /// Under a tab strip pill.
@@ -480,10 +484,15 @@ final class TabHoverCard {
         }
         let center = NotificationCenter.default
         observers.append(center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil,
-                                            queue: .main) { [weak self] _ in self?.dismiss() })
+                                            queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismiss() }
+        })
         observers.append(center.addObserver(forName: NSWindow.didResignKeyNotification, object: nil,
                                             queue: .main) { [weak self] note in
-            if (note.object as? NSWindow) === self?.anchor?.window { self?.dismiss() }
+            let window = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                if window === self?.anchor?.window { self?.dismiss() }
+            }
         })
     }
 
@@ -562,8 +571,10 @@ final class TabHoverCard {
         guard panel.isVisible, !refreshPending else { return }
         refreshPending = true
         DispatchQueue.main.async {
-            self.refreshPending = false
-            if self.panel.isVisible { self.show() }
+            MainActor.assumeIsolated {
+                self.refreshPending = false
+                if self.panel.isVisible { self.show() }
+            }
         }
     }
 

@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// What the daemon reports of serving over Tailscale (`TailscaleStatus` in thurm-proto).
-struct TailscaleStatus: Equatable {
+struct TailscaleStatus: Equatable, Sendable {
     /// off, starting, needs_login, needs_machine_auth, running, stopped or error.
     var state: String
     var error: String?
@@ -165,6 +165,7 @@ struct TailscaleNotices {
 
 /// This Mac's daemon serving over Tailscale: its status (from `TailscaleStatusChanged`), the
 /// sign-in and sign-out requests, and the notifications when it needs something.
+@MainActor
 final class TailscaleService: ObservableObject {
     static let shared = TailscaleService()
 
@@ -275,6 +276,7 @@ final class TailscaleService: ObservableObject {
 
 /// Settings › Remotes › Tailscale: the Serve over Tailscale switch (`tailscale.enabled`), then
 /// what the daemon reports: its state, address, account, and Sign In / Sign Out.
+@MainActor
 struct TailscaleRows: View {
     let item: SettingItem
     @ObservedObject var store: SettingsStore

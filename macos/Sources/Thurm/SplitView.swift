@@ -2,6 +2,7 @@ import AppKit
 
 /// The content of one tab: terminal views laid out according to a split tree, with draggable
 /// dividers. Also hosts the find bar overlay.
+@MainActor
 final class TabContentView: NSView {
     weak var tab: TabItem?
     private weak var _controller: TerminalWindowController?
@@ -534,9 +535,11 @@ final class TabContentView: NSView {
     private var settledControls: CGFloat?
     private func recheckTitlebarControls() {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.titlebarControlsMaxX != self.settledControls else { return }
-            self.settledControls = self.titlebarControlsMaxX
-            self.layoutPanes()
+            MainActor.assumeIsolated {
+                guard let self, self.titlebarControlsMaxX != self.settledControls else { return }
+                self.settledControls = self.titlebarControlsMaxX
+                self.layoutPanes()
+            }
         }
     }
 
@@ -692,8 +695,10 @@ final class TabContentView: NSView {
         moveGeneration += 1
         let generation = moveGeneration
         DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
-            guard let self, self.moveGeneration == generation else { return }
-            self.finishLayoutMove()
+            MainActor.assumeIsolated {
+                guard let self, self.moveGeneration == generation else { return }
+                self.finishLayoutMove()
+            }
         }
     }
 

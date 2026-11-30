@@ -1,7 +1,7 @@
 import Foundation
 
 /// A solid rectangle inside a cell, in pixels relative to the cell's top-left corner.
-struct BoxRect {
+struct BoxRect: Sendable {
     var x: Int
     var y: Int
     var w: Int

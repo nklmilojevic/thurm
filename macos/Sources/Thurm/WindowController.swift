@@ -3,6 +3,7 @@ import QuartzCore
 
 /// Small colored dot shown in the native tab (window.tab.accessoryView) for agent status:
 /// Working = blue, Idle = gray, NeedsInput = orange, Done (unseen) = green, Error (unseen) = red.
+@MainActor
 final class AgentDotView: NSView {
     var status: AgentStatus? {
         didSet {
@@ -54,6 +55,7 @@ final class AgentDotView: NSView {
 ///
 /// In native-tab mode (`config.sidebarTabs == false`) and for the quick terminal (`isQuick`),
 /// each `TerminalWindowController` hosts a single `TabItem`.
+@MainActor
 final class TabItem {
     private static var nextDragID: UInt64 = 1
 
@@ -161,6 +163,7 @@ final class TabItem {
 /// - In sidebar mode (`config.sidebarTabs == true`, regular window): hosts 1..N `TabItem`s of the
 ///   active workspace and swaps `selectedTab.content` in place.
 /// - In native mode (`config.sidebarTabs == false`) and the quick terminal: hosts 1 `TabItem`.
+@MainActor
 final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// The tabs hosted by this window, in tab order. Never empty while the window is alive.
     private(set) var tabs: [TabItem]
@@ -269,8 +272,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         applyTabStyle()
         window.initialFirstResponder = content.focusedView
         // The safe area changes when the tab bar appears or on full screen.
-        layoutObservation = window.observe(\.contentLayoutRect) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.content.needsLayout = true }
+        let controller = self
+        layoutObservation = window.observe(\.contentLayoutRect) { [weak controller] _, _ in
+            let target = controller
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { target?.content.needsLayout = true }
+            }
         }
         applyConfig()
         syncTabMetadata(selectedTab)
@@ -770,7 +777,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             manager.sendClosePane(id)
         }
         if let handoffRemove {
-            DispatchQueue.main.async { manager.removeHandoffWorktree(handoffRemove) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { manager.removeHandoffWorktree(handoffRemove) }
+            }
         }
         // In single-window sidebar mode, closing one of several tabs switches to a neighbor tab
         // in place without closing the window.

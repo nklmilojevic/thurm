@@ -1,7 +1,28 @@
 import AppKit
 
+private final class WorkspaceTabTeardown: @unchecked Sendable {
+    // Synchronizes `cachedTabs` between MainActor mutations and `Workspace.deinit`.
+    private let lock = NSLock()
+    private var tabs: [TabItem]?
+
+    func set(_ tabs: [TabItem]?) {
+        lock.lock()
+        self.tabs = tabs
+        lock.unlock()
+    }
+
+    func take() -> [TabItem]? {
+        lock.lock()
+        defer { lock.unlock() }
+        let old = tabs
+        tabs = nil
+        return old
+    }
+}
+
 /// A named set of tabs, after tty7's workspaces: every window shows one workspace; the others
 /// keep their shells running in the daemon until a window switches to them.
+@MainActor
 final class Workspace {
     let id: UInt64
     var name: String
@@ -16,10 +37,13 @@ final class Workspace {
         }
     }
     var hiddenSelectedTab: Int
+    private nonisolated let cachedTabTeardown = WorkspaceTabTeardown()
     /// Live `TabItem`s parked while no window shows this workspace in sidebar mode, eliminating
     /// `TabContentView` / `TerminalView` reconstruction on workspace switches. When non-nil, its
     /// elements correspond 1:1 with `hiddenTabs`.
-    private(set) var cachedTabs: [TabItem]?
+    private(set) var cachedTabs: [TabItem]? {
+        didSet { cachedTabTeardown.set(cachedTabs) }
+    }
     private var syncingHiddenTabs = false
     /// Whose panes it shows: this Mac's daemon, or a `[[remote]]` host's (a remote workspace).
     let host: HostId
@@ -40,7 +64,24 @@ final class Workspace {
     }
 
     deinit {
-        invalidateCachedTabs()
+        guard let old = cachedTabTeardown.take() else { return }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                for tab in old {
+                    tab.content.detachAll()
+                    tab.isClosed = true
+                }
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    for tab in old {
+                        tab.content.detachAll()
+                        tab.isClosed = true
+                    }
+                }
+            }
+        }
     }
 
     var isRemote: Bool { host != localHost }
@@ -240,6 +281,7 @@ enum Codename {
 }
 
 /// An NSMenuItem that runs a closure.
+@MainActor
 final class BlockMenuItem: NSMenuItem {
     private let block: () -> Void
 
@@ -404,6 +446,7 @@ extension SessionManager {
         var selected: TerminalWindowController?
         withWorkspaceSwitchBatch {
             var anchor = selectedWindow
+            @MainActor
             func add(_ nc: TerminalWindowController) {
                 nc.workspaceID = target.id
                 guard let w = nc.window else { return }

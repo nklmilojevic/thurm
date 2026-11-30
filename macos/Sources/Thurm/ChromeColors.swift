@@ -4,7 +4,7 @@ import simd
 /// A chrome color as components in the theme's color space (sRGB, or Display P3 when the theme's
 /// colors are read as P3), each 0...1. The Mac makes `NSColor`s of them, the iPhone SwiftUI
 /// colors, so both apps draw the same chrome for a theme.
-struct ChromeRGBA: Equatable {
+struct ChromeRGBA: Equatable, Sendable {
     var red: Double
     var green: Double
     var blue: Double
@@ -65,7 +65,7 @@ struct ChromeRGBA: Equatable {
 /// Semantic colors of the chrome, derived from the terminal theme so the chrome follows it in
 /// light and dark alike. Colors the theme's 16 don't have (a short palette) are nil: the app
 /// uses the system's.
-struct ChromeColors: Equatable {
+struct ChromeColors: Equatable, Sendable {
     let isDark: Bool
     /// The terminal background, which everything sits on.
     let canvas: ChromeRGBA

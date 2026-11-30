@@ -3,6 +3,7 @@ import QuickLookUI
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class FilePreviewTests: XCTestCase {
     private func reference(_ text: String, at needle: String, link: URL? = nil) -> TerminalFileReference? {
         let range = (text as NSString).range(of: needle)

@@ -5,7 +5,7 @@ import Metal
 /// A texture atlas filled with a simple shelf packer. Glyph coordinates are stored in
 /// texel units and sampled with `coord::pixel`, so growing the atlas (which only adds rows at
 /// the bottom) never invalidates existing entries.
-final class GlyphAtlas {
+final class GlyphAtlas: MacOSMainActor {
     typealias TextureFactory = (MTLDevice, MTLPixelFormat, Int, Int) -> MTLTexture?
 
     let device: MTLDevice
@@ -26,9 +26,9 @@ final class GlyphAtlas {
     private(set) var epoch = 0
 
     #if os(iOS)
-    static let maxHeight = 4096
+    nonisolated static let maxHeight = 4096
     #else
-    static let maxHeight = 8192
+    nonisolated static let maxHeight = 8192
     #endif
 
     convenience init?(device: MTLDevice, pixelFormat: MTLPixelFormat, bytesPerPixel: Int, size: Int = 1024) {
@@ -65,8 +65,8 @@ final class GlyphAtlas {
         self.height = size
     }
 
-    private static func defaultMakeTexture(device: MTLDevice, format: MTLPixelFormat,
-                                           width: Int, height: Int) -> MTLTexture? {
+    nonisolated private static func defaultMakeTexture(device: MTLDevice, format: MTLPixelFormat,
+                                                       width: Int, height: Int) -> MTLTexture? {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height,
                                                             mipmapped: false)
         desc.usage = [.shaderRead]
@@ -181,7 +181,7 @@ final class GlyphAtlas {
 
 // MARK: - Glyph cache
 
-struct GlyphKey: Hashable {
+struct GlyphKey: Hashable, Sendable {
     let font: Int
     let glyph: CGGlyph
     /// Fit into this many cells (Nerd Font icons), 0 = natural size.
@@ -190,7 +190,7 @@ struct GlyphKey: Hashable {
 
 /// Box a constrained glyph is fitted into: `span` cells, with the baseline at `baseline`
 /// pixels from the cell top.
-struct CellBox {
+struct CellBox: Sendable {
     let width: Int
     let height: Int
     let baseline: Int
@@ -198,7 +198,7 @@ struct CellBox {
 
 /// Location of a rasterized glyph. `left`/`top` place the bitmap relative to the pen position
 /// on the baseline (top is measured upwards), in pixels.
-struct GlyphEntry {
+struct GlyphEntry: Sendable {
     let x: Float
     let y: Float
     let w: Float
@@ -214,7 +214,7 @@ struct GlyphEntry {
 
 /// Rasterizes glyphs with CoreGraphics into an R8 (coverage) atlas and a lazily allocated BGRA
 /// atlas for color (emoji) fonts.
-final class GlyphCache {
+final class GlyphCache: MacOSMainActor {
     typealias ContextFactory = (UnsafeMutableRawPointer?, Int, Int, Int, CGColorSpace, UInt32) -> CGContext?
 
     private let device: MTLDevice
@@ -257,9 +257,9 @@ final class GlyphCache {
         self.makeContext = contextFactory
     }
 
-    private static func defaultMakeContext(data: UnsafeMutableRawPointer?, width: Int, height: Int,
-                                           bytesPerRow: Int, space: CGColorSpace,
-                                           bitmapInfo: UInt32) -> CGContext? {
+    nonisolated private static func defaultMakeContext(data: UnsafeMutableRawPointer?, width: Int, height: Int,
+                                                       bytesPerRow: Int, space: CGColorSpace,
+                                                       bitmapInfo: UInt32) -> CGContext? {
         CGContext(data: data, width: width, height: height, bitsPerComponent: 8,
                   bytesPerRow: bytesPerRow, space: space, bitmapInfo: bitmapInfo)
     }

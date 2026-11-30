@@ -2,15 +2,16 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class HeldPaneTests: XCTestCase {
-    private let manager = SessionManager.shared
+    private var manager: SessionManager { SessionManager.shared }
     private let shell = PaneKey(localHost, 900_100)
     private let key = PaneKey(localHost, 900_101)
     private var savedWorkspaces: [Workspace] = []
     private var controller: TerminalWindowController!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
         savedWorkspaces = manager.workspaces
         manager.workspaces = []
@@ -20,14 +21,14 @@ final class HeldPaneTests: XCTestCase {
         controller = manager.makeController(root: root, focused: shell, zoomed: nil, title: nil, frame: nil)
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for c in manager.liveControllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
         }
         manager.workspaces = savedWorkspaces
         manager.panes[key] = nil
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private var pane: [String: Any] { ["pane": NSNumber(value: key.id)] }

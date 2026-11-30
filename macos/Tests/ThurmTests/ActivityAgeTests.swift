@@ -2,6 +2,7 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class ActivityAgeTests: XCTestCase {
     private let oldInfo: [String: Any] = ["id": 1, "agent": ["name": "Agent", "status": "Working"]]
 

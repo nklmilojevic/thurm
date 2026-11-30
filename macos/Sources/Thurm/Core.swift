@@ -3,6 +3,7 @@ import QuartzCore
 import CThurm
 
 /// Receives daemon events, always on the main thread.
+@MainActor
 protocol CoreDelegate: AnyObject {
     func coreDidReceiveEvent(_ name: String, payload: Any?, host: HostId)
 }
@@ -12,7 +13,7 @@ protocol CoreDelegate: AnyObject {
 /// and frames reach the right host's model.
 /// Owned by the Rust client context and released by `coreTokenDropCallback` via
 /// `thurm_client_set_ctx_drop`.
-final class ConnectionToken {
+final class ConnectionToken: Sendable {
     let host: HostId
     let epoch: Int
     init(host: HostId, epoch: Int) {
@@ -21,7 +22,7 @@ final class ConnectionToken {
     }
 }
 
-enum BoundedProcessResult: Equatable {
+enum BoundedProcessResult: Equatable, Sendable {
     case exited(status: Int32, output: Data)
     case timedOut
     case outputLimitExceeded
@@ -31,7 +32,8 @@ enum BoundedProcessResult: Equatable {
 /// Runs a subprocess off any pipe-buffer deadlock with a hard wall-clock timeout
 /// (`SIGTERM`, then `SIGKILL` after 100 ms) and a bounded stdout/stderr byte limit.
 enum BoundedProcess {
-    private final class OutputBuffer {
+    private final class OutputBuffer: @unchecked Sendable {
+        // Synchronizes `data` and `exceeded` across pipe readability callbacks and wait completion.
         private let lock = NSLock()
         private var data = Data()
         private var exceeded = false
@@ -166,7 +168,7 @@ enum BoundedProcess {
 // C callbacks. They run on a Rust background thread; they must not capture context.
 
 /// How far a transfer got.
-struct TransferProgress: Equatable {
+struct TransferProgress: Equatable, Sendable {
     var done: UInt64
     var total: UInt64
 
@@ -174,7 +176,7 @@ struct TransferProgress: Equatable {
 }
 
 /// How a transfer ended (`thurm_upload`, `thurm_download`).
-struct TransferOutcome {
+struct TransferOutcome: Sendable {
     var error: String?
     var cancelled = false
     /// The host's daemon cannot take or send files.
@@ -213,11 +215,12 @@ struct TransferOutcome {
     }
 }
 
-private final class TransferBox {
-    let onProgress: (TransferProgress) -> Void
-    let onFinish: (TransferOutcome) -> Void
+private final class TransferBox: Sendable {
+    let onProgress: @MainActor @Sendable (TransferProgress) -> Void
+    let onFinish: @MainActor @Sendable (TransferOutcome) -> Void
 
-    init(_ onProgress: @escaping (TransferProgress) -> Void, _ onFinish: @escaping (TransferOutcome) -> Void) {
+    init(_ onProgress: @escaping @MainActor @Sendable (TransferProgress) -> Void,
+         _ onFinish: @escaping @MainActor @Sendable (TransferOutcome) -> Void) {
         self.onProgress = onProgress
         self.onFinish = onFinish
     }
@@ -230,12 +233,16 @@ private let coreTransferCallback: thurm_transfer_cb = { ctx, json in
     if value["finished"] as? Bool == true {
         let box = Unmanaged<TransferBox>.fromOpaque(ctx).takeRetainedValue()
         let outcome = TransferOutcome(json: value)
-        DispatchQueue.main.async { box.onFinish(outcome) }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { box.onFinish(outcome) }
+        }
     } else {
         let box = Unmanaged<TransferBox>.fromOpaque(ctx).takeUnretainedValue()
         let progress = TransferProgress(done: (value["done"] as? NSNumber)?.uint64Value ?? 0,
                                         total: (value["total"] as? NSNumber)?.uint64Value ?? 0)
-        DispatchQueue.main.async { box.onProgress(progress) }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { box.onProgress(progress) }
+        }
     }
 }
 
@@ -256,10 +263,44 @@ let coreTokenDropCallback: thurm_ctx_drop_cb = { ctx in
     Unmanaged<ConnectionToken>.fromOpaque(ctx).release()
 }
 
+/// Lock-protected frame dirty/arrival state shared between Rust frame callbacks and `@MainActor`.
+private final class DirtyTracker: @unchecked Sendable {
+    // Synchronizes `dirtyPanes` and `arrivals` across Rust callback threads and the main actor.
+    private let lock = NSLock()
+    private var dirtyPanes = Set<PaneKey>()
+    private var arrivals: [PaneKey: (count: Int, first: CFTimeInterval, last: CFTimeInterval)] = [:]
+
+    func mark(_ pane: PaneKey) -> Bool {
+        let now = Perf.enabled ? CACurrentMediaTime() : 0
+        lock.lock()
+        let first = dirtyPanes.insert(pane).inserted
+        if Perf.enabled {
+            var a = arrivals[pane] ?? (0, now, now)
+            a = (a.count + 1, a.count == 0 ? now : a.first, now)
+            arrivals[pane] = a
+        }
+        lock.unlock()
+        return first
+    }
+
+    func takeArrivals(_ pane: PaneKey) -> (count: Int, first: CFTimeInterval, last: CFTimeInterval)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return arrivals.removeValue(forKey: pane)
+    }
+
+    func takeDirty(_ pane: PaneKey) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return dirtyPanes.remove(pane) != nil
+    }
+}
+
 /// Thin Swift wrapper around the `thurm_*` C API exported by the Rust core: one connection
 /// per daemon (this Mac's, and each connected remote host's through its tunnel).
+@MainActor
 final class Core {
-    static let shared = Core()
+    nonisolated static let shared = Core()
 
     weak var delegate: CoreDelegate?
 
@@ -270,10 +311,9 @@ final class Core {
     private var epochs: [HostId: Int] = [:]
     private(set) weak var lastCreatedToken: ConnectionToken?
 
-    private let dirtyLock = NSLock()
-    private var dirtyPanes = Set<PaneKey>()
+    private nonisolated let dirtyTracker = DirtyTracker()
 
-    private init() {}
+    nonisolated private init() {}
 
     /// The live connection to this Mac's daemon, nil while disconnected.
     var client: OpaquePointer? { clients[localHost] }
@@ -292,9 +332,9 @@ final class Core {
     /// Bundled `thurmd` inside `Contents/Helpers/Thurm Daemon.app` (a nested `.app` bundle so
     /// macOS Local Network Privacy and TCC recognize the detached daemon and its shells), or
     /// `$THURM_DAEMON`. Falls back to a flat `Contents/Helpers/thurmd`.
-    static let bundledDaemonRelativePath = "Thurm Daemon.app/Contents/MacOS/thurmd"
+    nonisolated static let bundledDaemonRelativePath = "Thurm Daemon.app/Contents/MacOS/thurmd"
 
-    static var daemonPath: String? {
+    nonisolated static var daemonPath: String? {
         let fm = FileManager.default
         if let env = ProcessInfo.processInfo.environment["THURM_DAEMON"], fm.isExecutableFile(atPath: env) {
             return env
@@ -310,7 +350,7 @@ final class Core {
 
     /// Where `thurm`, `Thurm Daemon.app` (or `thurmd`), and `thurm-tailnet` live, to copy onto
     /// another Mac.
-    static var helpersPath: String? {
+    nonisolated static var helpersPath: String? {
         let fm = FileManager.default
         if let env = ProcessInfo.processInfo.environment["THURM_DAEMON"], fm.isExecutableFile(atPath: env) {
             let dir = (env as NSString).deletingLastPathComponent
@@ -327,7 +367,7 @@ final class Core {
     }
 
     /// This build's identifier; a daemon reporting another one is replaced in place.
-    static let buildId = String(cString: thurm_build_id())
+    nonisolated static let buildId = String(cString: thurm_build_id())
 
     // MARK: Connection
 
@@ -412,54 +452,42 @@ final class Core {
 
     // MARK: Events
 
-    fileprivate func receiveEvent(_ text: String, host: HostId, epoch eventEpoch: Int) {
-        // Parse on the callback thread, dispatch on main.
-        guard let v = JSON.variant(JSON.decode(text)) else {
-            tlog("unparseable event: \(text.prefix(200))")
-            return
-        }
-        let name = v.name
-        let payload = v.payload
+    nonisolated fileprivate func receiveEvent(_ text: String, host: HostId, epoch eventEpoch: Int) {
         DispatchQueue.main.async {
-            let core = Core.shared
-            guard eventEpoch == core.epochs[host] else { return }
-            core.delegate?.coreDidReceiveEvent(name, payload: payload, host: host)
+            MainActor.assumeIsolated {
+                let core = Core.shared
+                guard eventEpoch == core.epochs[host] else { return }
+                guard let v = JSON.variant(JSON.decode(text)) else {
+                    tlog("unparseable event: \(text.prefix(200))")
+                    return
+                }
+                core.delegate?.coreDidReceiveEvent(v.name, payload: v.payload, host: host)
+            }
         }
     }
 
-    fileprivate func markDirty(_ pane: PaneKey) {
-        let now = Perf.enabled ? CACurrentMediaTime() : 0
-        dirtyLock.lock()
-        let first = dirtyPanes.insert(pane).inserted
-        if Perf.enabled {
-            var a = arrivals[pane] ?? (0, now, now)
-            a = (a.count + 1, a.count == 0 ? now : a.first, now)
-            arrivals[pane] = a
-        }
-        dirtyLock.unlock()
+    nonisolated fileprivate func markDirty(_ pane: PaneKey) {
+        let first = dirtyTracker.mark(pane)
         // Draw from the event rather than waiting for the view's next display tick. One hop
         // per batch: while the pane stays dirty, the pending hop (or the tick) picks it up.
         if first {
-            DispatchQueue.main.async { SessionManager.shared.view(for: pane)?.frameArrived() }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    SessionManager.shared.view(for: pane)?.frameArrived()
+                }
+            }
         }
     }
 
     /// Perf: daemon frames received for `pane` since the last call, with the first and last
     /// arrival times.
-    private var arrivals: [PaneKey: (count: Int, first: CFTimeInterval, last: CFTimeInterval)] = [:]
-
-    func takeArrivals(_ pane: PaneKey) -> (count: Int, first: CFTimeInterval, last: CFTimeInterval)? {
-        dirtyLock.lock()
-        defer { dirtyLock.unlock() }
-        return arrivals.removeValue(forKey: pane)
+    nonisolated func takeArrivals(_ pane: PaneKey) -> (count: Int, first: CFTimeInterval, last: CFTimeInterval)? {
+        dirtyTracker.takeArrivals(pane)
     }
 
     /// True (once) when a new frame arrived for `pane` since the last call.
-    func takeDirty(_ pane: PaneKey) -> Bool {
-        dirtyLock.lock()
-        let was = dirtyPanes.remove(pane) != nil
-        dirtyLock.unlock()
-        return was
+    nonisolated func takeDirty(_ pane: PaneKey) -> Bool {
+        dirtyTracker.takeDirty(pane)
     }
 
     // MARK: Requests
@@ -495,7 +523,7 @@ final class Core {
     /// response (nil when not connected). Resolves the connection here, on the main thread:
     /// the library keeps it open for the request even if it is disconnected meanwhile.
     func requestAsync(object: Any, host: HostId = localHost, timeout: TimeInterval,
-                      completion: @escaping (Any?) -> Void) {
+                      completion: @escaping @MainActor @Sendable (Any?) -> Void) {
         assert(Thread.isMainThread, "Core requests resolve connections on the main thread")
         guard let c = clients[host] else {
             completion(nil)
@@ -506,12 +534,15 @@ final class Core {
             thurm_request_async(c, json, UInt64(max(0, timeout) * 1000), { ctx, raw in
                 guard let ctx else { return }
                 let box = Unmanaged<ResponseBox>.fromOpaque(ctx).takeRetainedValue()
-                var value: Any?
-                if let raw {
-                    value = JSON.decode(String(cString: raw))
-                    thurm_string_free(raw)
+                let text: String? = raw.map {
+                    defer { thurm_string_free($0) }
+                    return String(cString: $0)
                 }
-                DispatchQueue.main.async { box.completion(value) }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        box.completion(text.flatMap(JSON.decode))
+                    }
+                }
             }, box)
         }
     }
@@ -687,8 +718,8 @@ final class Core {
     /// `cancelTransfer`, or nil when nothing started (`onFinish` has the reason).
     @discardableResult
     func upload(_ pane: PaneKey, files: [(path: String, name: String?)],
-                onProgress: @escaping (TransferProgress) -> Void,
-                onFinish: @escaping (TransferOutcome) -> Void) -> UInt64? {
+                onProgress: @escaping @MainActor @Sendable (TransferProgress) -> Void,
+                onFinish: @escaping @MainActor @Sendable (TransferOutcome) -> Void) -> UInt64? {
         guard let c = clients[pane.host] else {
             onFinish(TransferOutcome(error: "\(pane.host) is not connected"))
             return nil
@@ -709,8 +740,8 @@ final class Core {
     @discardableResult
     func download(_ pane: PaneKey, path: String, to dest: URL, ifVersion: String? = nil,
                   maxBytes: UInt64 = 0,
-                  onProgress: @escaping (TransferProgress) -> Void,
-                  onFinish: @escaping (TransferOutcome) -> Void) -> UInt64? {
+                  onProgress: @escaping @MainActor @Sendable (TransferProgress) -> Void,
+                  onFinish: @escaping @MainActor @Sendable (TransferOutcome) -> Void) -> UInt64? {
         guard let c = clients[pane.host] else {
             onFinish(TransferOutcome(error: "\(pane.host) is not connected"))
             return nil
@@ -735,8 +766,8 @@ final class Core {
     /// thread; returns the id for `cancelTransfer`.
     @discardableResult
     func download(_ pane: PaneKey, path: String, intoFolder dir: URL, name: String,
-                  onProgress: @escaping (TransferProgress) -> Void,
-                  onFinish: @escaping (TransferOutcome) -> Void) -> UInt64? {
+                  onProgress: @escaping @MainActor @Sendable (TransferProgress) -> Void,
+                  onFinish: @escaping @MainActor @Sendable (TransferOutcome) -> Void) -> UInt64? {
         guard let c = clients[pane.host] else {
             onFinish(TransferOutcome(error: "\(pane.host) is not connected"))
             return nil
@@ -753,16 +784,16 @@ final class Core {
     }
 
     /// Stops an upload (nothing is typed or kept on the host) or a download.
-    func cancelTransfer(_ id: UInt64) {
+    nonisolated func cancelTransfer(_ id: UInt64) {
         thurm_upload_cancel(id)
         thurm_download_cancel(id)
     }
 
     /// Starts a download (`download`), returning what cancels it; tests stand in for it.
-    typealias DownloadStarter = (_ pane: PaneKey, _ path: String, _ dest: URL, _ ifVersion: String?,
-                                 _ maxBytes: UInt64,
-                                 _ onProgress: @escaping (TransferProgress) -> Void,
-                                 _ onFinish: @escaping (TransferOutcome) -> Void) -> (() -> Void)?
+    typealias DownloadStarter = @MainActor (_ pane: PaneKey, _ path: String, _ dest: URL, _ ifVersion: String?,
+                                            _ maxBytes: UInt64,
+                                            _ onProgress: @escaping @MainActor @Sendable (TransferProgress) -> Void,
+                                            _ onFinish: @escaping @MainActor @Sendable (TransferOutcome) -> Void) -> (() -> Void)?
 
     /// What cancels transfer `id`, if it started.
     private static func cancelling(_ id: UInt64?) -> (() -> Void)? {
@@ -776,9 +807,9 @@ final class Core {
 
     /// Starts a download into a folder (`download(_:path:intoFolder:name:…)`), returning what
     /// cancels it; tests stand in for it.
-    typealias FolderDownloadStarter = (_ pane: PaneKey, _ path: String, _ dir: URL, _ name: String,
-                                       _ onProgress: @escaping (TransferProgress) -> Void,
-                                       _ onFinish: @escaping (TransferOutcome) -> Void) -> (() -> Void)?
+    typealias FolderDownloadStarter = @MainActor (_ pane: PaneKey, _ path: String, _ dir: URL, _ name: String,
+                                                  _ onProgress: @escaping @MainActor @Sendable (TransferProgress) -> Void,
+                                                  _ onFinish: @escaping @MainActor @Sendable (TransferOutcome) -> Void) -> (() -> Void)?
 
     static let startFolderDownload: FolderDownloadStarter = { pane, path, dir, name, onProgress, onFinish in
         cancelling(Core.shared.download(pane, path: path, intoFolder: dir, name: name,
@@ -786,9 +817,9 @@ final class Core {
     }
 
     /// Starts an upload of one batch (`upload`), returning what cancels it; tests stand in for it.
-    typealias UploadStarter = (_ pane: PaneKey, _ files: [(path: String, name: String?)],
-                               _ onProgress: @escaping (TransferProgress) -> Void,
-                               _ onFinish: @escaping (TransferOutcome) -> Void) -> (() -> Void)?
+    typealias UploadStarter = @MainActor (_ pane: PaneKey, _ files: [(path: String, name: String?)],
+                                          _ onProgress: @escaping @MainActor @Sendable (TransferProgress) -> Void,
+                                          _ onFinish: @escaping @MainActor @Sendable (TransferOutcome) -> Void) -> (() -> Void)?
 
     static let startUpload: UploadStarter = { pane, files, onProgress, onFinish in
         cancelling(Core.shared.upload(pane, files: files, onProgress: onProgress, onFinish: onFinish))
@@ -814,17 +845,22 @@ final class Core {
 
     // MARK: Remote operations
 
-    /// `thurm_remote_call`: blocking; ssh-backed operations belong off the main thread.
-    func remoteCall(_ object: [String: Any]) -> Any? {
-        let json = JSON.encode(object)
+    /// `thurm_remote_call` with a pre-encoded JSON request string: blocking; ssh-backed
+    /// operations belong off the main thread.
+    nonisolated func remoteCallRaw(_ json: String) -> String? {
         guard let raw = thurm_remote_call(json) else { return nil }
         defer { thurm_string_free(raw) }
-        return JSON.decode(String(cString: raw))
+        return String(cString: raw)
+    }
+
+    /// `thurm_remote_call`: blocking; ssh-backed operations belong off the main thread.
+    nonisolated func remoteCall(_ object: [String: Any]) -> Any? {
+        remoteCallRaw(JSON.encode(object)).flatMap(JSON.decode)
     }
 }
 
 /// Carries a `requestAsync` completion through the C callback.
-private final class ResponseBox {
-    let completion: (Any?) -> Void
-    init(_ completion: @escaping (Any?) -> Void) { self.completion = completion }
+private final class ResponseBox: Sendable {
+    let completion: @MainActor @Sendable (Any?) -> Void
+    init(_ completion: @escaping @MainActor @Sendable (Any?) -> Void) { self.completion = completion }
 }

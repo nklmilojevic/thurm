@@ -3,6 +3,7 @@ import QuartzCore
 
 /// Flat fills under the terminals (see `TabContentView.updateBackdrop`), one layer each.
 /// Clicks pass through.
+@MainActor
 final class SplitBackdrop: NSView {
     private var fills: [CALayer] = []
 
@@ -43,6 +44,7 @@ final class SplitBackdrop: NSView {
 
 /// The accent ring around the focused pane in splits without cards (`window.active_pane_border`),
 /// over the terminals, inside the pane's rectangle. Clicks pass through.
+@MainActor
 final class FocusRing: NSView {
     static let width: CGFloat = 1.5
 
@@ -91,6 +93,7 @@ final class FocusRing: NSView {
 /// corner follows the window's curve, so the two stay concentric. Shape layers, not a drawn
 /// view: a layout move changes their paths each frame, which the render server rasterizes,
 /// instead of the app repainting and uploading a window-sized bitmap.
+@MainActor
 final class CardChrome: NSView {
     var area: NSRect = .zero
     var cards: [(rect: NSRect, focused: Bool)] = []

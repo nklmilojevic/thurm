@@ -3,6 +3,7 @@ import AppKit
 /// Semantic colors of the window chrome (tab strip, sidebar, pane headers, find bar, popups,
 /// toasts, split dividers). All of them derive from the terminal theme here, so the chrome
 /// follows the theme in light and dark alike.
+@MainActor
 struct ChromePalette {
     let isDark: Bool
     /// The terminal background, which everything sits on.
@@ -118,16 +119,20 @@ struct ChromePalette {
 
 /// Redraws a view when its window becomes or resigns key and `when` holds (the view shows
 /// something that depends on it): call `track` from the view's `viewDidMoveToWindow`.
+@MainActor
 final class KeyWindowRedraw {
-    private var observers: [NSObjectProtocol] = []
+    // NotificationCenter observer tokens removed synchronously in `deinit`.
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
 
-    func track(_ view: NSView, when: @escaping () -> Bool) {
+    func track(_ view: NSView, when: @escaping @MainActor @Sendable () -> Bool) {
         stop()
         guard let window = view.window else { return }
         let nc = NotificationCenter.default
         observers = [NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification].map {
             nc.addObserver(forName: $0, object: window, queue: .main) { [weak view] _ in
-                if when() { view?.needsDisplay = true }
+                MainActor.assumeIsolated {
+                    if when() { view?.needsDisplay = true }
+                }
             }
         }
     }
@@ -137,13 +142,15 @@ final class KeyWindowRedraw {
         observers = []
     }
 
-    deinit { stop() }
+    deinit { observers.forEach(NotificationCenter.default.removeObserver) }
 }
 
+@MainActor
 extension AppConfig {
     var chrome: ChromePalette { ChromePalette(theme: theme) }
 }
 
+@MainActor
 extension NSColor {
     /// A chrome color, in the space the theme's colors are read in (see `colorFromRGB`).
     convenience init(chrome c: ChromeRGBA) {

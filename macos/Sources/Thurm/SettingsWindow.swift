@@ -6,6 +6,7 @@ import SwiftUI
 /// beside it (config.toml may be a read-only link), and apply at once. The window is SwiftUI
 /// (`SettingsView`) in an NSWindow; rules and values come from `SettingsModel`, and the Rust side
 /// is `thurm_settings_json` and `thurm_settings_set`.
+@MainActor
 final class SettingsWindow: NSObject {
     static let shared = SettingsWindow()
 
@@ -48,6 +49,7 @@ final class SettingsWindow: NSObject {
 }
 
 /// The settings the window shows, and the saves that go back to Rust.
+@MainActor
 final class SettingsStore: ObservableObject {
     @Published private(set) var doc: SettingsDocument?
     /// The section shown, or `nil` while searching, so that clicking any section (even the one

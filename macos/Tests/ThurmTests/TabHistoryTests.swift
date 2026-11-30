@@ -2,14 +2,15 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class TabHistoryTests: XCTestCase {
-    private let manager = SessionManager.shared
+    private var manager: SessionManager { SessionManager.shared }
     private var savedWorkspaces: [Workspace] = []
     private var savedHistory = TabHistory()
     private var savedSidebarTabs = true
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         savedWorkspaces = manager.workspaces
         savedHistory = manager.tabHistory
         savedSidebarTabs = manager.config.sidebarTabs
@@ -19,7 +20,7 @@ final class TabHistoryTests: XCTestCase {
         Remotes.shared.pendingCloses = [:]
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for c in manager.liveControllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
@@ -28,7 +29,7 @@ final class TabHistoryTests: XCTestCase {
         manager.workspaces = savedWorkspaces
         manager.tabHistory = savedHistory
         Remotes.shared.pendingCloses = [:]
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func pane(_ id: UInt64) -> PaneKey { PaneKey(localHost, id) }

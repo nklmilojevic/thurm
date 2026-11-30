@@ -2,7 +2,7 @@ import AppKit
 
 /// A pane running a coding agent, wherever it is: a window (`controller` / `tab`) or a workspace no
 /// window shows (`hidden`).
-struct AgentPane {
+struct AgentPane: Sendable {
     let pane: PaneKey
     let info: PaneInfo
     let agent: AgentState

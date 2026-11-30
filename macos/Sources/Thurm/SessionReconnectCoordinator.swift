@@ -13,7 +13,9 @@ extension SessionManager {
                                                name: SecureInput.didChangeNotification, object: nil)
         guard connectOrAsk() else { return }
         appearanceObservation = NSApp.observe(\.effectiveAppearance) { _, _ in
-            DispatchQueue.main.async { SessionManager.shared.appearanceChanged() }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { SessionManager.shared.appearanceChanged() }
+            }
         }
         // The reconnect timer keeps running during connectOrAsk's alerts: it may have restored
         // the session already (restoring twice opens every window twice).
@@ -158,17 +160,19 @@ extension SessionManager {
         DispatchQueue.global(qos: .userInitiated).async {
             let ok = restart ? thurm_terminate_daemon() : path.withCString { thurm_upgrade_daemon($0) } == 0
             DispatchQueue.main.async {
-                tlog(restart ? "restarting thurmd: \(ok ? "stopped" : "could not stop it")"
-                             : "thurmd upgrade retried: \(ok ? "upgraded" : "not possible")")
-                self.replacingDaemon = false
-                if !ok {
-                    let what = restart ? "The daemon could not be stopped" : "The daemon could not be replaced in place"
-                    self.currentController?.content.focusedView?.showToast("\(what) (see thurmd.log)", duration: 6)
-                }
-                // A replaced daemon dropped the connection; a new one starts if none runs.
-                if !Core.shared.isConnected {
-                    self.reconnectAttempt = 0
-                    self.attemptReconnect()
+                MainActor.assumeIsolated {
+                    tlog(restart ? "restarting thurmd: \(ok ? "stopped" : "could not stop it")"
+                                 : "thurmd upgrade retried: \(ok ? "upgraded" : "not possible")")
+                    self.replacingDaemon = false
+                    if !ok {
+                        let what = restart ? "The daemon could not be stopped" : "The daemon could not be replaced in place"
+                        self.currentController?.content.focusedView?.showToast("\(what) (see thurmd.log)", duration: 6)
+                    }
+                    // A replaced daemon dropped the connection; a new one starts if none runs.
+                    if !Core.shared.isConnected {
+                        self.reconnectAttempt = 0
+                        self.attemptReconnect()
+                    }
                 }
             }
         }

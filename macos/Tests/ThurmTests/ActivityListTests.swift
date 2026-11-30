@@ -2,6 +2,7 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class ActivityGroupsTests: XCTestCase {
     private func agents(_ statuses: [AgentStatus]) -> [SidebarTab] {
         statuses.enumerated().map { index, status in
@@ -69,15 +70,16 @@ final class ActivityGroupsTests: XCTestCase {
     }
 }
 
+@MainActor
 final class ActivityListViewTests: XCTestCase {
-    private let manager = SessionManager.shared
-    private var savedConfig = AppConfig()
+    private var manager: SessionManager { SessionManager.shared }
+    private var savedConfig: AppConfig?
     private var savedWorkspaces: [Workspace] = []
     private var savedPanes: [PaneKey: PaneInfo] = [:]
     private var controllers: [TerminalWindowController] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
         savedConfig = manager.config
         manager.config = AppConfig()
@@ -89,18 +91,21 @@ final class ActivityListViewTests: XCTestCase {
         manager.config.sidebarGroupByRepo = false
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for controller in controllers {
             controller.closingWithoutConfirmation = true
             controller.window?.close()
         }
         controllers = []
-        manager.config = savedConfig
+        if let savedConfig {
+            manager.config = savedConfig
+            self.savedConfig = nil
+        }
         manager.workspaces = savedWorkspaces
         manager.panes = savedPanes
         TabSidebarViewController.isConnected = { Core.shared.isConnected($0) }
         Remotes.shared.pendingCloses = [:]
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func setStatus(_ id: UInt64, _ status: AgentStatus) {

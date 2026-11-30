@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class UsageLimitsTests: XCTestCase {
     func testClaudeUsage() throws {
         let json = """

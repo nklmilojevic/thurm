@@ -1,7 +1,7 @@
 import AppKit
 
 /// A subscription whose limits the sidebar can show (`window.sidebar_usage_<rawValue>`).
-enum UsageProvider: String, CaseIterable {
+enum UsageProvider: String, CaseIterable, Sendable {
     case claude
     case codex
 
@@ -21,7 +21,7 @@ enum UsageProvider: String, CaseIterable {
 }
 
 /// One rate-limit window: Claude's and Codex's 5-hour and weekly limits.
-struct UsageWindow: Equatable {
+struct UsageWindow: Equatable, Sendable {
     var minutes: Int
     /// 0…100.
     var usedPercent: Double
@@ -51,7 +51,7 @@ struct UsageWindow: Equatable {
 }
 
 /// What is known of one provider's limits.
-struct UsageReport: Equatable {
+struct UsageReport: Equatable, Sendable {
     var windows: [UsageWindow]
     /// When `windows` were read (for Codex: when its session log recorded them).
     var updated: Date?
@@ -65,12 +65,13 @@ struct UsageReport: Equatable {
 /// sign-in Claude Code keeps in the keychain. It is only read: Claude Code renews it when it runs.
 /// Codex's come from the latest rate-limit snapshot Codex wrote to its session logs, so they
 /// cover what this Mac's Codex last saw. Each is read only when chosen in the config.
+@MainActor
 final class UsageLimits {
     static let shared = UsageLimits()
 
     private(set) var reports: [UsageProvider: UsageReport] = [:]
     private var timer: Timer?
-    private let queue = DispatchQueue(label: "com.thurm.usage-limits", qos: .utility)
+    private nonisolated let queue = DispatchQueue(label: "com.thurm.usage-limits", qos: .utility)
     private var lastTick = Date()
     private var claudeNext = Date.distantPast
     private var claudeLast = Date.distantPast
@@ -105,7 +106,9 @@ final class UsageLimits {
             timer?.invalidate()
             timer = nil
         } else if timer == nil {
-            let t = Timer(timeInterval: Self.tick, repeats: true) { [weak self] _ in self?.poll() }
+            let t = Timer(timeInterval: Self.tick, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.poll() }
+            }
             t.tolerance = 5
             RunLoop.main.add(t, forMode: .common)
             timer = t
@@ -139,17 +142,19 @@ final class UsageLimits {
             queue.async {
                 let found = Self.latestCodexSnapshot(unchangedSince: seen)
                 DispatchQueue.main.async {
-                    self.codexInFlight = false
-                    guard self.enabled.contains(.codex) else { return }
-                    switch found {
-                    case .unchanged: break
-                    case .none:
-                        self.codexSeen = nil
-                        self.set(.codex, UsageReport(windows: [], updated: nil, problem:
-                            "No Codex session with usage on this Mac yet; it shows after Codex's next answer"))
-                    case .snapshot(let path, let modified, let report):
-                        self.codexSeen = (path, modified)
-                        self.set(.codex, report)
+                    MainActor.assumeIsolated {
+                        self.codexInFlight = false
+                        guard self.enabled.contains(.codex) else { return }
+                        switch found {
+                        case .unchanged: break
+                        case .none:
+                            self.codexSeen = nil
+                            self.set(.codex, UsageReport(windows: [], updated: nil, problem:
+                                "No Codex session with usage on this Mac yet; it shows after Codex's next answer"))
+                        case .snapshot(let path, let modified, let report):
+                            self.codexSeen = (path, modified)
+                            self.set(.codex, report)
+                        }
                     }
                 }
             }
@@ -161,9 +166,11 @@ final class UsageLimits {
             queue.async {
                 Self.fetchClaude { result in
                     DispatchQueue.main.async {
-                        self.claudeInFlight = false
-                        guard self.enabled.contains(.claude) else { return }
-                        self.applyClaude(result)
+                        MainActor.assumeIsolated {
+                            self.claudeInFlight = false
+                            guard self.enabled.contains(.claude) else { return }
+                            self.applyClaude(result)
+                        }
                     }
                 }
             }
@@ -195,14 +202,14 @@ final class UsageLimits {
 
     // MARK: Claude
 
-    enum ClaudeResult: Equatable {
+    enum ClaudeResult: Equatable, Sendable {
         /// No Claude Code sign-in on this Mac.
         case signedOut
         case windows([UsageWindow])
         case failed(String, backOff: Bool)
     }
 
-    private static func fetchClaude(_ done: @escaping (ClaudeResult) -> Void) {
+    nonisolated private static func fetchClaude(_ done: @escaping @Sendable (ClaudeResult) -> Void) {
         guard let raw = claudeCredentials(), let credentials = parseClaudeCredentials(raw) else {
             return done(.signedOut)
         }
@@ -238,7 +245,7 @@ final class UsageLimits {
         }.resume()
     }
 
-    static func runProcessOutput(executable: String, arguments: [String], timeout: TimeInterval = 5) -> Data? {
+    nonisolated static func runProcessOutput(executable: String, arguments: [String], timeout: TimeInterval = 5) -> Data? {
         switch BoundedProcess.run(executable: executable, arguments: arguments, timeout: timeout) {
         case .exited(let status, let data) where status == 0:
             return data
@@ -247,7 +254,7 @@ final class UsageLimits {
         }
     }
 
-    static func claudeConfigDir(
+    nonisolated static func claudeConfigDir(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
@@ -257,7 +264,7 @@ final class UsageLimits {
         return home.appendingPathComponent(".claude")
     }
 
-    static func codexHomeDir(
+    nonisolated static func codexHomeDir(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> URL {
@@ -269,7 +276,7 @@ final class UsageLimits {
 
     /// Claude Code's stored sign-in: the keychain item it writes on macOS (read with `security`,
     /// which Claude Code itself uses, so no keychain prompt), else `~/.claude/.credentials.json`.
-    private static func claudeCredentials() -> Data? {
+    nonisolated private static func claudeCredentials() -> Data? {
         if let data = runProcessOutput(
             executable: "/usr/bin/security",
             arguments: ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
@@ -280,7 +287,7 @@ final class UsageLimits {
         return try? Data(contentsOf: claudeConfigDir().appendingPathComponent(".credentials.json"))
     }
 
-    static func parseClaudeCredentials(_ data: Data) -> (token: String, expiresAt: Date?)? {
+    nonisolated static func parseClaudeCredentials(_ data: Data) -> (token: String, expiresAt: Date?)? {
         var data = data
         // `security -w` prints a value it takes for binary as hex.
         if let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -297,7 +304,7 @@ final class UsageLimits {
 
     /// `/api/oauth/usage`: `five_hour` and `seven_day`, each `{utilization: 0…100, resets_at}`.
     /// Neither window: an answer this does not understand, not one with nothing to show.
-    static func parseClaudeUsage(_ data: Data) -> [UsageWindow]? {
+    nonisolated static func parseClaudeUsage(_ data: Data) -> [UsageWindow]? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         let windows = [("five_hour", 5 * 60), ("seven_day", 7 * 24 * 60)].compactMap { key, minutes -> UsageWindow? in
             guard let w = root[key] as? [String: Any],
@@ -311,13 +318,13 @@ final class UsageLimits {
 
     // MARK: Codex
 
-    enum CodexFound {
+    enum CodexFound: Sendable {
         case unchanged
         case snapshot(path: String, modified: Date, UsageReport)
     }
 
     /// Session logs written in the last days, newest first, for their latest `rate_limits`.
-    private static func latestCodexSnapshot(unchangedSince seen: (path: String, modified: Date)?) -> CodexFound? {
+    nonisolated private static func latestCodexSnapshot(unchangedSince seen: (path: String, modified: Date)?) -> CodexFound? {
         let fm = FileManager.default
         let home = codexHomeDir()
         let sessions = home.appendingPathComponent("sessions")
@@ -353,7 +360,7 @@ final class UsageLimits {
         return nil
     }
 
-    private static func tail(of url: URL, bytes: UInt64 = 512 * 1024) -> Data {
+    nonisolated private static func tail(of url: URL, bytes: UInt64 = 512 * 1024) -> Data {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
         defer { try? handle.close() }
         let size = (try? handle.seekToEnd()) ?? 0
@@ -364,7 +371,7 @@ final class UsageLimits {
     /// The last `token_count` event with Codex's `rate_limits` in a session log's lines:
     /// `primary` and `secondary`, each `{used_percent, window_minutes, resets_at}` (older Codex:
     /// `resets_in_seconds`, from the event's `timestamp`).
-    static func codexSnapshot(_ log: Data) -> UsageReport? {
+    nonisolated static func codexSnapshot(_ log: Data) -> UsageReport? {
         let lines = log.split(separator: UInt8(ascii: "\n"))
         for line in lines.reversed() {
             guard line.count < 64 * 1024,
@@ -394,7 +401,7 @@ final class UsageLimits {
         return nil
     }
 
-    private static func parseDate(_ s: String) -> Date? {
+    nonisolated private static func parseDate(_ s: String) -> Date? {
         let f = ISO8601DateFormatter()
         f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let d = f.date(from: s) { return d }
@@ -422,6 +429,7 @@ private extension Data {
 // MARK: - Sidebar
 
 /// The bottom of the sidebar: a row per provider, a ring and what is left for each window.
+@MainActor
 final class UsagePanel: NSView {
     private let separator = NSBox()
     private let stack = NSStackView()
@@ -493,8 +501,8 @@ final class UsagePanel: NSView {
 }
 
 /// What one row shows, compared to skip rebuilding a row that would look the same.
-struct UsageRowModel: Equatable {
-    struct Gauge: Equatable {
+struct UsageRowModel: Equatable, Sendable {
+    struct Gauge: Equatable, Sendable {
         var label: String
         var left: Int
     }
@@ -526,6 +534,7 @@ struct UsageRowModel: Equatable {
     }
 }
 
+@MainActor
 private final class UsageRow: NSStackView {
     init(_ model: UsageRowModel, chrome: ChromePalette) {
         super.init(frame: .zero)
@@ -569,6 +578,7 @@ private final class UsageRow: NSStackView {
 }
 
 /// A ring filled clockwise from the top by what is left.
+@MainActor
 final class UsageRing: NSView {
     let left: CGFloat
     private let color: NSColor

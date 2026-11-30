@@ -3,15 +3,16 @@ import XCTest
 @testable import Thurm
 
 /// A tab that becomes key types into its terminal, whatever it was left focusing.
+@MainActor
 final class TabFocusTests: XCTestCase {
-    private let manager = SessionManager.shared
+    private var manager: SessionManager { SessionManager.shared }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for c in manager.liveControllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
         }
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func becomeKey(_ c: TerminalWindowController) {

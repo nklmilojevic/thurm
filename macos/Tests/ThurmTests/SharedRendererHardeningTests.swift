@@ -55,6 +55,7 @@ private final class HardeningMetalLayer: CAMetalLayer {
     }
 }
 
+@MainActor
 private final class MockImageSource {
     struct Entry {
         var serial: UInt64
@@ -91,6 +92,7 @@ private final class MockImageSource {
     }
 }
 
+@MainActor
 final class SharedRendererHardeningTests: XCTestCase {
     private func requireMetal() throws -> MetalContext {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
@@ -438,15 +440,15 @@ final class SharedRendererHardeningTests: XCTestCase {
     func testImageTextureCacheConcurrentAccessMaintainsExactBytes() throws {
         let ctx = try requireMetal()
         let cache = ImageTextureCache(cap: 4096)
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba8Unorm, width: 16, height: 16, mipmapped: false
-        )
-        desc.usage = [.shaderRead]
 
         final class OwnerBox: @unchecked Sendable {}
         let owners = (0..<4).map { _ in OwnerBox() }
 
         DispatchQueue.concurrentPerform(iterations: 64) { i in
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba8Unorm, width: 16, height: 16, mipmapped: false
+            )
+            desc.usage = [.shaderRead]
             let owner = ObjectIdentifier(owners[i % owners.count])
             let image = UInt32((i / 4) % 6 + 1)
             let now = Double(i) * 0.1

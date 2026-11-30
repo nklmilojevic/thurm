@@ -1,17 +1,16 @@
 import AppKit
 
-/// Terminal window with macOS 26+ "tabs in the titlebar": the native NSTabBar is moved into the
+/// Terminal window with macOS 26+ "tabs in the titlebar": the native tab bar is moved into the
 /// unified-compact toolbar row next to the traffic lights (glass tab pills, round "+" button),
 /// and the titlebar is tinted with the terminal background. Without tabs, a centered title
 /// toolbar item is shown instead.
 ///
-/// AppKit has no public API for this. The approach follows Ghostty's
-/// `TitlebarTabsTahoeTerminalWindow`: intercept the tab bar's titlebar accessory, then re-anchor
-/// its private clip view inside `NSToolbarView` with constraints. Every lookup is by class name
-/// and fails soft: if AppKit's hierarchy changes, the stock tab bar below the titlebar remains.
+/// Private AppKit and QuartzCore lookups are isolated in `AppKitSPI`, which fails soft: if
+/// AppKit's hierarchy changes, the stock tab bar below the titlebar remains.
 ///
 /// On macOS 27 the tab strip also paints its own grey glass over the tinted titlebar; see
 /// `syncTabBarBackground`.
+@MainActor
 final class TerminalWindow: NSWindow, NSToolbarDelegate {
     private static let tabBarIdentifier = NSUserInterfaceItemIdentifier("thurmTabBar")
     private static let titleItem = NSToolbarItem.Identifier("thurmTitle")
@@ -136,13 +135,11 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     /// The tab bar lives in the toolbar row (see `setupTabBar`), outside the accessory's
     /// visibility: hide its container directly, and show the title instead.
     private func applyTabBarVisibility() {
-        guard let tabBar = titlebarView?.firstDescendant(className: "NSTabBar") else {
+        let updated = titlebarView.map { AppKitSPI.setTabBarHidden(hidesTabBar, in: $0) } ?? false
+        guard updated else {
             titleLabel.isHidden = hidesTitle || tabStrip != nil
             return
         }
-        let clip = tabBar.firstAncestor(className: "NSTitlebarAccessoryClipView")
-            ?? tabBar.firstAncestor(className: "NSTitlebarAccessoryContainerView")
-        (clip ?? tabBar).isHidden = hidesTabBar
         titleLabel.isHidden = !suppressTabBar || hidesTitle || tabStrip != nil
         if !hidesTabBar { scheduleTabBarBackgroundSync() }
     }
@@ -172,15 +169,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         return maxX
     }
 
-    /// The window's corner radius: AppKit's own (private `_cornerRadius`) when it answers, else
-    /// what macOS 27 draws (about 18pt); square in full screen.
+    /// The window's corner radius via `AppKitSPI.windowCornerRadius(for:)`: AppKit's own when
+    /// available, else `AppKitSPI.defaultCornerRadius` (18 pt); square in full screen.
     var cornerRadius: CGFloat {
-        if styleMask.contains(.fullScreen) { return 0 }
-        if responds(to: NSSelectorFromString("_cornerRadius")),
-           let r = value(forKey: "_cornerRadius") as? CGFloat, r > 0 {
-            return r
-        }
-        return 18
+        AppKitSPI.windowCornerRadius(for: self)
     }
 
     /// Terminal background used to tint the titlebar.
@@ -216,7 +208,8 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         ])
     }
 
-    private var tabBarObserver: NSObjectProtocol? {
+    // NotificationCenter observer token removed synchronously in `deinit`.
+    private nonisolated(unsafe) var tabBarObserver: NSObjectProtocol? {
         didSet {
             if let old = oldValue { NotificationCenter.default.removeObserver(old) }
         }
@@ -243,7 +236,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     }
 
     deinit {
-        tabBarObserver = nil
+        if let tabBarObserver { NotificationCenter.default.removeObserver(tabBarObserver) }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -251,11 +244,13 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     @objc private func fullScreenChanged(_ note: Notification) {
         tabBarObserver = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
-            self?.syncTitlebar()
-            self?.installTitleLabel()
-            self?.installTabStrip()
-            self?.setupTabBar()
-            self?.scheduleTabBarBackgroundSync()
+            MainActor.assumeIsolated {
+                self?.syncTitlebar()
+                self?.installTitleLabel()
+                self?.installTabStrip()
+                self?.setupTabBar()
+                self?.scheduleTabBarBackgroundSync()
+            }
         }
     }
 
@@ -429,7 +424,9 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         vc.isHidden = hidesTabBar
         super.addTitlebarAccessoryViewController(vc)
         // Wait a tick: with several restored tabs the bar is not fully populated yet.
-        DispatchQueue.main.async { [weak self] in self?.setupTabBar() }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated { self?.setupTabBar() }
+        }
     }
 
     override func removeTitlebarAccessoryViewController(at index: Int) {
@@ -443,43 +440,17 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     }
 
     private func isTabBar(_ vc: NSTitlebarAccessoryViewController) -> Bool {
-        if vc.identifier == Self.tabBarIdentifier { return true }
-        guard vc.identifier == nil else { return false }
-        if vc.view.firstDescendant(className: "NSTabBar") != nil { return true }
-        // A window joining an existing group first gets an empty placeholder view.
-        return vc.layoutAttribute == .bottom && vc.view.className == "NSView" && vc.view.subviews.isEmpty
+        AppKitSPI.isTabBarAccessory(vc, identifier: Self.tabBarIdentifier)
     }
 
-    /// Idempotent: only the main window of a tab group owns the NSTabBar, so this runs again
+    /// Idempotent: only the main window of a tab group owns the tab bar, so this runs again
     /// whenever the window becomes main or the bar is re-laid out.
     private func setupTabBar() {
         guard tabBarObserver == nil,
               let titlebarView,
-              let tabBar = titlebarView.firstDescendant(className: "NSTabBar"),
-              // macOS 26: NSTitlebarAccessoryClipView; macOS 27: NSTitlebarAccessoryContainerView.
-              let clip = tabBar.firstAncestor(className: "NSTitlebarAccessoryClipView")
-                ?? tabBar.firstAncestor(className: "NSTitlebarAccessoryContainerView"),
-              let accessory = clip.subviews.first,
-              let toolbarView = titlebarView.firstDescendant(className: "NSToolbarView"),
-              let newTabButton = titlebarView.firstDescendant(className: "NSTabBarNewTabButton")
+              let tabBar = AppKitSPI.reparentTabBarIntoToolbar(in: titlebarView)
         else { return }
 
-        tabBar.frame.size.height = newTabButton.frame.width
-        clip.translatesAutoresizingMaskIntoConstraints = false
-        accessory.translatesAutoresizingMaskIntoConstraints = false
-        // 70pt clears the traffic lights.
-        NSLayoutConstraint.activate([
-            clip.leftAnchor.constraint(equalTo: toolbarView.leftAnchor, constant: 70),
-            clip.rightAnchor.constraint(equalTo: toolbarView.rightAnchor),
-            clip.topAnchor.constraint(equalTo: toolbarView.topAnchor, constant: 2),
-            clip.heightAnchor.constraint(equalTo: toolbarView.heightAnchor),
-            accessory.leftAnchor.constraint(equalTo: clip.leftAnchor),
-            accessory.rightAnchor.constraint(equalTo: clip.rightAnchor),
-            accessory.topAnchor.constraint(equalTo: clip.topAnchor),
-            accessory.heightAnchor.constraint(equalTo: clip.heightAnchor),
-        ])
-        clip.needsLayout = true
-        accessory.needsLayout = true
         applyTabBarVisibility()
         // AppKit may have rebuilt the accessory container with its own material.
         syncTabBarBackground()
@@ -489,8 +460,12 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         tabBarObserver = NotificationCenter.default.addObserver(
             forName: NSView.frameDidChangeNotification, object: tabBar, queue: .main
         ) { [weak self] _ in
-            self?.tabBarObserver = nil
-            DispatchQueue.main.async { self?.setupTabBar() }
+            MainActor.assumeIsolated {
+                self?.tabBarObserver = nil
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated { self?.setupTabBar() }
+                }
+            }
         }
     }
 
@@ -499,33 +474,39 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         guard let group = tabGroup, group !== observedTabGroup else { return }
         observedTabGroup = group
         tabGroupObservation = group.observe(\.windows) { [weak self] _, _ in
-            guard !SessionManager.shared.isSwitchingWorkspace else { return }
-            DispatchQueue.main.async {
-                guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
-                self.syncTitlebar()
-                self.setupTabBar()
-                // Tabs were added, closed or reordered: save the layout now (was a 3 s poll)
-                // and refresh the Cmd+N hints and sidebars.
-                SessionManager.shared.scheduleLayoutSave()
-                SessionManager.shared.refreshSidebars()
-                for c in SessionManager.shared.liveControllers where c.window?.tabGroup === group {
-                    c.updateTitle()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
+                    self.syncTitlebar()
+                    self.setupTabBar()
+                    // Tabs were added, closed or reordered: save the layout now (was a 3 s poll)
+                    // and refresh the Cmd+N hints and sidebars.
+                    SessionManager.shared.scheduleLayoutSave()
+                    SessionManager.shared.refreshSidebars()
+                    if let currentGroup = self.tabGroup {
+                        for c in SessionManager.shared.liveControllers where c.window?.tabGroup === currentGroup {
+                            c.updateTitle()
+                        }
+                    }
                 }
             }
         }
         // Selecting a tab restyles the buttons over a short animation, recreating the glass
         // layers we neutralised; re-apply across it.
         tabSelectionObservation = group.observe(\.selectedWindow) { [weak self] _, _ in
-            guard !SessionManager.shared.isSwitchingWorkspace else { return }
-            DispatchQueue.main.async {
-                guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
-                SessionManager.shared.refreshSidebars()
-                guard !self.hidesTabBar else { return }
-                self.syncTabBarBackground()
-                for ms in [50, 150, 300, 600] {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
-                        guard let self, !SessionManager.shared.isSwitchingWorkspace, !self.hidesTabBar else { return }
-                        self.syncTabBarBackground()
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
+                    SessionManager.shared.refreshSidebars()
+                    guard !self.hidesTabBar else { return }
+                    self.syncTabBarBackground()
+                    for ms in [50, 150, 300, 600] {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in
+                            MainActor.assumeIsolated {
+                                guard let self, !SessionManager.shared.isSwitchingWorkspace, !self.hidesTabBar else { return }
+                                self.syncTabBarBackground()
+                            }
+                        }
                     }
                 }
             }
@@ -542,15 +523,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
 
     // MARK: Titlebar tint
 
-    /// In full screen the titlebar lives in a separate `NSToolbarFullScreenWindow` whose parent
-    /// is this window (as in Ghostty's `titlebarContainer`).
+    /// In full screen the titlebar lives in a separate auxiliary window whose parent is this
+    /// window; resolved via `AppKitSPI`.
     var titlebarView: NSView? {
-        if styleMask.contains(.fullScreen) {
-            for w in NSApp.windows where w.className == "NSToolbarFullScreenWindow" && w.parent === self {
-                if let v = w.contentView?.rootView.firstDescendant(className: "NSTitlebarView") { return v }
-            }
-        }
-        return contentView?.rootView.firstDescendant(className: "NSTitlebarView")
+        AppKitSPI.titlebarView(for: self)
     }
 
     private func syncTitlebar() {
@@ -560,7 +536,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         // its side, the window background (the terminal color) on the other.
         titlebarView.layer?.backgroundColor = suppressTabBar ? nil : titlebarColor?.cgColor
         // Its subviews paint the stock titlebar material over our color.
-        titlebarView.superview?.firstDescendant(className: "NSTitlebarBackgroundView")?.isHidden = true
+        AppKitSPI.hideTitlebarBackground(in: titlebarView)
         (windowController as? TerminalWindowController)?.refreshBlur()
         syncTabBarBackground()
     }
@@ -572,125 +548,28 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         guard !hidesTabBar, !SessionManager.shared.isSwitchingWorkspace else { return }
         syncTabBarBackground()
         DispatchQueue.main.async { [weak self] in
-            guard let self, !self.hidesTabBar, !SessionManager.shared.isSwitchingWorkspace else { return }
-            self.syncTabBarBackground()
+            MainActor.assumeIsolated {
+                guard let self, !self.hidesTabBar, !SessionManager.shared.isSwitchingWorkspace else { return }
+                self.syncTabBarBackground()
+            }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
-            guard let self, !self.hidesTabBar, !SessionManager.shared.isSwitchingWorkspace else { return }
-            self.syncTabBarBackground()
+            MainActor.assumeIsolated {
+                guard let self, !self.hidesTabBar, !SessionManager.shared.isSwitchingWorkspace else { return }
+                self.syncTabBarBackground()
+            }
         }
     }
 
-    /// On macOS 27 `NSTabBar` wraps its track in a glass view whose `NSTabBarTrackFilterHost`
-    /// layer holds a backdrop blur plus a grey material fill, and every `NSTabButton` renders
-    /// glass through a SwiftUI hosting view inside its `NSGlassEffectView`, with the title shown
-    /// through a `CAPortalLayer` from that renderer. None of it honours the titlebar color, so
-    /// the strip stays grey. Hide the material layers, let the portal source draw on its own,
-    /// and paint the selected tab from the terminal background. Idempotent; AppKit rebuilds the
-    /// bar often.
+    /// On macOS 27+ the native tab strip renders grey glass material over the tinted titlebar;
+    /// delegate suppression and selection highlight tinting to `AppKitSPI.syncTabBarGlass`.
     private func syncTabBarBackground() {
-        guard #available(macOS 27, *),
-              !hidesTabBar,
+        guard !hidesTabBar,
               let base = titlebarColor,
-              let tabBar = titlebarView?.firstDescendant(className: "NSTabBar")
+              let titlebarView
         else { return }
-
-        // Raw CALayer changes animate implicitly: a 250ms grey fade on every rebuild.
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-
-        // AppKit can keep several tracks around while animating: walk the whole bar. The track
-        // also carries a thin rim drawn by its accessibility border view.
-        for border in tabBar.descendants(className: "NSView")
-        where border.identifier?.rawValue == "_tabBarAccessibilityBorderView" {
-            border.isHidden = true
-        }
-        if let root = tabBar.layer {
-            Self.forEachLayer(in: root) { layer in
-                if layer.name == "NSTabBarTrackFilterHost" {
-                    layer.isHidden = true
-                    layer.opacity = 0
-                }
-            }
-        }
-
         let selectedIndex = tabGroup.flatMap { g in g.selectedWindow.flatMap { g.windows.firstIndex(of: $0) } }
-        let isLight = luminance(base.rgb) >= 0.5
-        let highlight = (isLight ? base.shadow(withLevel: 0.06) : base.highlight(withLevel: 0.08))?.cgColor
-            ?? base.cgColor
-        let coverID = NSUserInterfaceItemIdentifier("thurmTabGlassCover")
-
-        let buttons = tabBar.descendants(className: "NSTabButton").sorted { $0.frame.minX < $1.frame.minX }
-        for (index, button) in buttons.enumerated() {
-            guard let glass = button.firstDescendant(className: "NSGlassEffectView") else { continue }
-            // The renderer also portals the tab content, so only its material layers go.
-            for sub in glass.subviews where String(describing: type(of: sub)).hasPrefix("_NSCoreHostingView") {
-                if let layer = sub.layer {
-                    Self.hideGlassMaterial(in: layer)
-                    Self.releasePortalSources(in: layer)
-                }
-                sub.isHidden = true
-                sub.alphaValue = 0
-            }
-
-            // Our own selection highlight, beneath the tab content.
-            let cover: NSView
-            if let existing = glass.subviews.first(where: { $0.identifier == coverID }) {
-                cover = existing
-            } else {
-                cover = NSView(frame: glass.bounds)
-                cover.identifier = coverID
-                cover.wantsLayer = true
-                cover.translatesAutoresizingMaskIntoConstraints = false
-                glass.addSubview(cover, positioned: .below, relativeTo: glass.subviews.first)
-                NSLayoutConstraint.activate([
-                    cover.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
-                    cover.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
-                    cover.topAnchor.constraint(equalTo: glass.topAnchor),
-                    cover.bottomAnchor.constraint(equalTo: glass.bottomAnchor),
-                ])
-            }
-            if let coverLayer = cover.layer, let host = glass.layer, host.sublayers?.first !== coverLayer {
-                coverLayer.removeFromSuperlayer()
-                host.insertSublayer(coverLayer, at: 0)
-            }
-            cover.layer?.zPosition = -1
-            cover.layer?.cornerRadius = glass.bounds.height / 2
-            cover.layer?.backgroundColor = index == selectedIndex ? highlight : NSColor.clear.cgColor
-        }
-    }
-
-    private static func forEachLayer(in layer: CALayer, _ body: (CALayer) -> Void) {
-        body(layer)
-        for sub in layer.sublayers ?? [] { forEachLayer(in: sub, body) }
-    }
-
-    /// The portal hides its source; once the renderer is hidden the title would vanish with it.
-    private static func releasePortalSources(in layer: CALayer) {
-        if NSStringFromClass(type(of: layer)).hasSuffix("PortalLayer"),
-           layer.responds(to: NSSelectorFromString("setHidesSourceLayer:")) {
-            layer.setValue(false, forKey: "hidesSourceLayer")
-        }
-        for sub in layer.sublayers ?? [] { releasePortalSources(in: sub) }
-    }
-
-    /// Hides material layers under a glass renderer, keeping any subtree with a portal.
-    /// Returns true when `layer` or a descendant is a portal layer.
-    @discardableResult
-    private static func hideGlassMaterial(in layer: CALayer) -> Bool {
-        let name = NSStringFromClass(type(of: layer))
-        if name.hasSuffix("PortalLayer") { return true }
-        var hasPortal = false
-        for sub in layer.sublayers ?? [] where hideGlassMaterial(in: sub) {
-            hasPortal = true
-        }
-        if hasPortal { return true }
-        if name == "CABackdropLayer" || !(layer.filters ?? []).isEmpty || name.contains("SDF") {
-            layer.isHidden = true
-            layer.opacity = 0
-        }
-        return false
+        AppKitSPI.syncTabBarGlass(in: titlebarView, baseColor: base, selectedIndex: selectedIndex)
     }
 
     // MARK: NSToolbarDelegate
@@ -751,48 +630,6 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         item.toolTip = sidebarActiveOnly ? "Show All Tabs" : "Show Only Active Tabs"
     }
 }
-
-extension NSView {
-    /// The top of this view's hierarchy (the window's theme frame).
-    var rootView: NSView {
-        var v = self
-        while let s = v.superview { v = s }
-        return v
-    }
-
-    /// Also matches private Swift classes, whose `className` is mangled
-    /// (`_TtC6AppKit…24NSSubduedGlassEffectView`).
-    func isClass(named name: String) -> Bool {
-        className == name || String(describing: type(of: self)) == name
-    }
-
-    func firstDescendant(className: String) -> NSView? {
-        for sub in subviews {
-            if sub.isClass(named: className) { return sub }
-            if let found = sub.firstDescendant(className: className) { return found }
-        }
-        return nil
-    }
-
-    func descendants(className: String) -> [NSView] {
-        var out: [NSView] = []
-        for sub in subviews {
-            if sub.isClass(named: className) { out.append(sub) }
-            out += sub.descendants(className: className)
-        }
-        return out
-    }
-
-    func firstAncestor(className: String) -> NSView? {
-        var v = superview
-        while let s = v {
-            if s.isClass(named: className) { return s }
-            v = s.superview
-        }
-        return nil
-    }
-}
-
 
 extension NSColor {
     /// 0xRRGGBB of this color in sRGB.

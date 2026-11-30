@@ -1,7 +1,7 @@
 import AppKit
 
 /// One tab-completion candidate (`thurm_proto::CompletionItem`).
-struct CompletionCandidate {
+struct CompletionCandidate: Sendable {
     let text: String
     let kind: String
     let description: String?
@@ -25,6 +25,7 @@ struct CompletionCandidate {
 }
 
 /// Colors and font of the popup: the terminal's theme and font, so it reads as part of the grid.
+@MainActor
 struct PopupStyle {
     var font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
     var detailFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
@@ -52,6 +53,7 @@ struct PopupStyle {
 }
 
 /// Selected rows in the theme's selection color instead of the system accent.
+@MainActor
 final class ThemedRowView: NSTableRowView {
     var style = PopupStyle()
 
@@ -65,6 +67,7 @@ final class ThemedRowView: NSTableRowView {
 
 /// The completion list shown under the cursor, after tty7's completion menu. It never takes
 /// key focus: the terminal view forwards navigation keys (see `TerminalView.keyDown`).
+@MainActor
 final class CompletionPopup: NSObject, NSTableViewDataSource, NSTableViewDelegate {
     private let panel: NSPanel
     private let table = NSTableView()

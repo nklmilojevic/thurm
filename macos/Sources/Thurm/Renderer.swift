@@ -6,7 +6,7 @@ import CThurm
 // MARK: - GPU instance format
 
 /// One instanced quad. Must match `struct Quad` in the shader (64 bytes).
-struct QuadInstance {
+struct QuadInstance: Sendable {
     /// x, y, width, height in pixels (origin top-left).
     var rect: SIMD4<Float>
     /// Texture rectangle in texels (u0, v0, u1, v1), or kind specific parameters.
@@ -297,7 +297,7 @@ final class MetalContext: @unchecked Sendable {
 // MARK: - Grid snapshot
 
 /// A copy of a pane's grid, taken under `thurm_grid_lock` and released immediately.
-final class GridSnapshot {
+final class GridSnapshot: MacOSMainActor {
     private(set) var info = thurm_grid_info()
     private(set) var cells: [thurm_cell] = []
     /// Grapheme clusters per row: column → full cluster text.
@@ -490,7 +490,7 @@ final class GridSnapshot {
 
 /// How cell colors are adjusted before drawing (`[colors]`: improve_contrast, theme_palette,
 /// blend_backgrounds, display_p3).
-struct ColorAdjustments: Equatable {
+struct ColorAdjustments: Equatable, Sendable {
     /// WCAG contrast ratio text is raised to against its background; 1 = off.
     var minimumContrast: Double = 1
     /// The theme's 16 colors.
@@ -507,7 +507,7 @@ struct ColorAdjustments: Equatable {
 }
 
 /// Applies `ColorAdjustments`, caching results: a screen has few distinct color pairs.
-final class ColorAdjuster {
+final class ColorAdjuster: MacOSMainActor {
     private(set) var adjustments = ColorAdjustments()
     private var paletteLab: [SIMD3<Double>] = []
     private var themeColors: Set<UInt32> = []
@@ -576,29 +576,29 @@ final class ColorAdjuster {
 
     // MARK: Color math (as Rex does it)
 
-    private static let linear: [Double] = (0..<256).map {
+    nonisolated private static let linear: [Double] = (0..<256).map {
         let v = Double($0) / 255
         return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4)
     }
 
-    private static func channels(_ c: UInt32) -> (Int, Int, Int) {
+    nonisolated private static func channels(_ c: UInt32) -> (Int, Int, Int) {
         (Int((c >> 16) & 0xFF), Int((c >> 8) & 0xFF), Int(c & 0xFF))
     }
 
     /// Relative luminance, with the weights of the color space's primaries.
-    static func luminance(_ c: UInt32, p3: Bool) -> Double {
+    nonisolated static func luminance(_ c: UInt32, p3: Bool) -> Double {
         let (r, g, b) = channels(c)
         return p3 ? 0.2290 * linear[r] + 0.6917 * linear[g] + 0.0793 * linear[b]
             : 0.2126 * linear[r] + 0.7152 * linear[g] + 0.0722 * linear[b]
     }
 
-    private static func ratio(_ a: Double, _ b: Double) -> Double {
+    nonisolated private static func ratio(_ a: Double, _ b: Double) -> Double {
         (max(a, b) + 0.05) / (min(a, b) + 0.05)
     }
 
     /// `fg`, or the color nearest it (moved toward black or white) with at least `minimum`
     /// contrast over `bg`; black or white when neither direction gets there.
-    static func contrasted(_ fg: UInt32, over bg: UInt32, minimum: Double, p3: Bool) -> UInt32 {
+    nonisolated static func contrasted(_ fg: UInt32, over bg: UInt32, minimum: Double, p3: Bool) -> UInt32 {
         guard minimum > 1 else { return fg }
         let lb = luminance(bg, p3: p3)
         if ratio(luminance(fg, p3: p3), lb) >= minimum { return fg }
@@ -638,7 +638,7 @@ final class ColorAdjuster {
     }
 
     /// Oklab of a color; Display P3 colors are taken to linear sRGB first.
-    static func oklab(_ c: UInt32, p3: Bool) -> SIMD3<Double> {
+    nonisolated static func oklab(_ c: UInt32, p3: Bool) -> SIMD3<Double> {
         let (ri, gi, bi) = channels(c)
         var (r, g, b) = (linear[ri], linear[gi], linear[bi])
         if p3 {
@@ -658,7 +658,7 @@ final class ColorAdjuster {
 // MARK: - Renderer
 
 /// Everything besides the grid that affects a frame.
-struct RenderParams {
+struct RenderParams: MacOSMainActor {
     var pane: PaneKey
     var shaper: FontShaper
     var padX: Int
@@ -709,7 +709,7 @@ private struct DrawSegment {
 final class ImageTextureCache: @unchecked Sendable {
     static let shared = ImageTextureCache(cap: TerminalRenderer.imageTextureBudget)
 
-    struct Key: Hashable {
+    struct Key: Hashable, Sendable {
         let owner: ObjectIdentifier
         let image: UInt32
     }
@@ -760,7 +760,7 @@ final class ImageTextureCache: @unchecked Sendable {
         }
     }
 
-    struct Admission {
+    struct Admission: Sendable {
         let owner: ObjectIdentifier
         let replacing: UInt32?
         let reservedDelta: Int
@@ -1128,10 +1128,18 @@ enum ImageLookup {
     case invalid
 }
 
-struct ImageProvider {
-    var serial: (_ pane: PaneKey, _ image: UInt32) -> UInt64?
-    var withPixels: (_ pane: PaneKey, _ image: UInt32,
-                     _ body: (UInt32, UInt32, UnsafePointer<UInt8>?) -> ImageLookup) -> ImageLookup?
+struct ImageProvider: MacOSMainActor {
+    #if os(macOS)
+    typealias SerialLookup = @MainActor (_ pane: PaneKey, _ image: UInt32) -> UInt64?
+    typealias PixelReader = @MainActor (_ pane: PaneKey, _ image: UInt32,
+                                        _ body: (UInt32, UInt32, UnsafePointer<UInt8>?) -> ImageLookup) -> ImageLookup?
+    #else
+    typealias SerialLookup = (_ pane: PaneKey, _ image: UInt32) -> UInt64?
+    typealias PixelReader = (_ pane: PaneKey, _ image: UInt32,
+                             _ body: (UInt32, UInt32, UnsafePointer<UInt8>?) -> ImageLookup) -> ImageLookup?
+    #endif
+    var serial: SerialLookup
+    var withPixels: PixelReader
 
     static var live: ImageProvider {
         ImageProvider(
@@ -1152,7 +1160,7 @@ struct ImageProvider {
     }
 }
 
-final class TerminalRenderer {
+final class TerminalRenderer: MacOSMainActor {
     let snapshot = GridSnapshot()
     private let colors = ColorAdjuster()
     private let imageCache: ImageTextureCache
@@ -1193,10 +1201,10 @@ final class TerminalRenderer {
     private var overlay: [QuadInstance] = []
     /// Source pixels this draw may still box-filter.
     private var downsampleBudgetLeft = 0
-    private static let imageGrace: CFTimeInterval = 2
+    nonisolated private static let imageGrace: CFTimeInterval = 2
     /// Quad buffers reused round robin; `inFlight` keeps the CPU from rewriting one the GPU
     /// may still read.
-    private static let bufferCount = 3
+    nonisolated private static let bufferCount = 3
     private var quadBuffers: [MTLBuffer?] = Array(repeating: nil, count: bufferCount)
     private var quadBufferIndex = 0
     private let inFlight = DispatchSemaphore(value: bufferCount)
@@ -1208,8 +1216,8 @@ final class TerminalRenderer {
     /// so a device short of memory isn't redrawn every frame for it.
     private(set) var retryAt: CFTimeInterval?
     private var retryDelay: CFTimeInterval = TerminalRenderer.minRetryDelay
-    static let minRetryDelay: CFTimeInterval = 0.25
-    static let maxRetryDelay: CFTimeInterval = 4
+    nonisolated static let minRetryDelay: CFTimeInterval = 0.25
+    nonisolated static let maxRetryDelay: CFTimeInterval = 4
     /// Whether to draw again now. While a retry waits (`retryAt` not yet due) this is false; a
     /// view keeps its display link ticking while `retryAt` is set, without drawing.
     var wantsAnotherFrame: Bool {
@@ -1274,9 +1282,9 @@ final class TerminalRenderer {
     /// Clamps `full` and smooth-scroll `clip` scissor rects strictly inside
     /// `(0...drawableWidth, 0...drawableHeight)` so Metal validation never aborts during live
     /// resize, scale changes, or negative/oversized padding.
-    static func scissorRects(viewportWidth: Int, viewportHeight: Int,
-                             drawableWidth: Int, drawableHeight: Int,
-                             padY: Int, scrollY: Float, gridHeight: Int) -> (full: MTLScissorRect, clip: MTLScissorRect) {
+    nonisolated static func scissorRects(viewportWidth: Int, viewportHeight: Int,
+                                         drawableWidth: Int, drawableHeight: Int,
+                                         padY: Int, scrollY: Float, gridHeight: Int) -> (full: MTLScissorRect, clip: MTLScissorRect) {
         let dw = max(0, drawableWidth)
         let dh = max(0, drawableHeight)
         let maxW = min(max(0, viewportWidth), dw)
@@ -1488,7 +1496,7 @@ final class TerminalRenderer {
     }
 
     /// Box drawing, block elements, legacy computing symbols and powerline separators.
-    private static func isShape(_ ch: UInt32) -> Bool {
+    nonisolated private static func isShape(_ ch: UInt32) -> Bool {
         (0x2500...0x259F).contains(ch) || (0x1FB00...0x1FBFF).contains(ch) || (0xE0B0...0xE0D7).contains(ch)
     }
 
@@ -1889,15 +1897,15 @@ final class TerminalRenderer {
 
     /// The largest image texture side; bigger images are downscaled to fit.
     #if os(iOS)
-    static let maxImageTextureDim = 4096
-    static let imageTextureBudget = 128 * 1024 * 1024
+    nonisolated static let maxImageTextureDim = 4096
+    nonisolated static let imageTextureBudget = 128 * 1024 * 1024
     #else
-    static let maxImageTextureDim = 16384
-    static let imageTextureBudget = 256 * 1024 * 1024
+    nonisolated static let maxImageTextureDim = 16384
+    nonisolated static let imageTextureBudget = 256 * 1024 * 1024
     #endif
-    static let maxSingleImageTextureBytes = imageTextureBudget / 2
+    nonisolated static let maxSingleImageTextureBytes = imageTextureBudget / 2
 
-    private static func textureBytesExceed(_ w: Int, _ h: Int, maxBytes: Int) -> Bool {
+    nonisolated private static func textureBytesExceed(_ w: Int, _ h: Int, maxBytes: Int) -> Bool {
         let (px, ov1) = w.multipliedReportingOverflow(by: h)
         if ov1 { return true }
         let (bytes, ov2) = px.multipliedReportingOverflow(by: 4)
@@ -1906,8 +1914,8 @@ final class TerminalRenderer {
 
     /// Computes downscale target dimensions when an image exceeds `maxDim` on either side or
     /// `maxBytes` as uncompressed RGBA8, returning `nil` when direct upload fits both limits.
-    static func downscaleTarget(width: Int, height: Int,
-                                maxDim: Int, maxBytes: Int) -> (width: Int, height: Int)? {
+    nonisolated static func downscaleTarget(width: Int, height: Int,
+                                            maxDim: Int, maxBytes: Int) -> (width: Int, height: Int)? {
         guard width > 0, height > 0, maxDim > 0, maxBytes > 0 else { return nil }
         if width <= maxDim && height <= maxDim && !textureBytesExceed(width, height, maxBytes: maxBytes) {
             return nil
@@ -1936,8 +1944,8 @@ final class TerminalRenderer {
 
     /// Which `resident` textures to evict so `bytes` more fit under `cap`: the least recently
     /// drawn first, never one drawn this draw (`lastUsed == now`). Nil when it can't fit.
-    static func evictions(adding bytes: Int, resident: [(key: Int, bytes: Int, lastUsed: Double)],
-                          cap: Int, now: Double) -> [Int]? {
+    nonisolated static func evictions(adding bytes: Int, resident: [(key: Int, bytes: Int, lastUsed: Double)],
+                                      cap: Int, now: Double) -> [Int]? {
         var total = resident.reduce(bytes) { $0 + $1.bytes }
         var out: [Int] = []
         for r in resident.filter({ $0.lastUsed < now }).sorted(by: { $0.lastUsed < $1.lastUsed }) {
@@ -1950,7 +1958,7 @@ final class TerminalRenderer {
 
     /// Source pixels one destination row reads along x: each output pixel's footprint, edge
     /// pixels it shares with a neighbour counted for both (they are read twice).
-    static func horizontalVisits(srcWidth srcW: Int, dstWidth dstW: Int) -> Int {
+    nonisolated static func horizontalVisits(srcWidth srcW: Int, dstWidth dstW: Int) -> Int {
         var n = 0
         for x in 0..<dstW {
             let sx0 = x * srcW / dstW
@@ -1965,8 +1973,8 @@ final class TerminalRenderer {
     /// footprint's source rows. Stops before a row would exceed the budget. A row costs at most
     /// (srcW + dstW) × (srcH / dstH + 2), well under `downsampleBudget` for any image up to
     /// 16384² downscaled to 4096², so a fresh draw always makes progress.
-    static func rowsWithin(budget: Int, from y0: Int, maxRows: Int, srcHeight srcH: Int,
-                           dstHeight dstH: Int, horizontalVisits: Int) -> (rows: Int, cost: Int) {
+    nonisolated static func rowsWithin(budget: Int, from y0: Int, maxRows: Int, srcHeight srcH: Int,
+                                       dstHeight dstH: Int, horizontalVisits: Int) -> (rows: Int, cost: Int) {
         var rows = 0, cost = 0
         while rows < maxRows {
             let y = y0 + rows
@@ -1981,19 +1989,19 @@ final class TerminalRenderer {
     }
 
     /// The most scratch memory an oversized image's downscale holds at once.
-    static let downsampleBandBytes = 1 << 20
+    nonisolated static let downsampleBandBytes = 1 << 20
     /// The most source pixels one draw box-filters, over all images (a few ms on a phone); a
     /// larger image finishes over the next frames.
-    static let downsampleBudget = 2_000_000
+    nonisolated static let downsampleBudget = 2_000_000
 
     /// Box-filters straight (non-premultiplied) RGBA `src` (`width`×`height`) down to
     /// `toWidth`×`toHeight`, writing destination `rows` tightly packed into `dst`. Each output
     /// pixel averages the source area it covers, partly covered edge pixels weighted by their
     /// overlap, and colour weighted by alpha so transparent pixels don't darken it. That keeps
     /// detail (fine stripes, thin lines) a point sample would drop, at any ratio, 3:2 included.
-    static func downsample(_ src: UnsafePointer<UInt8>, width srcW: Int, height srcH: Int,
-                           toWidth dstW: Int, height dstH: Int, rows: Range<Int>,
-                           into dst: UnsafeMutablePointer<UInt8>) {
+    nonisolated static func downsample(_ src: UnsafePointer<UInt8>, width srcW: Int, height srcH: Int,
+                                       toWidth dstW: Int, height dstH: Int, rows: Range<Int>,
+                                       into dst: UnsafeMutablePointer<UInt8>) {
         // Exact integer geometry: along x, source pixel `sx` spans [sx·dstW, (sx+1)·dstW) and
         // output pixel `x` spans [x·srcW, (x+1)·srcW); likewise along y. Overlaps are the weights,
         // and an output pixel's whole footprint is srcW·srcH.

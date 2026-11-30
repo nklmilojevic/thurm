@@ -1,13 +1,13 @@
 import AppKit
-import UserNotifications
+@preconcurrency import UserNotifications
 
 /// The states of the notification matrix (`[notifications]` in config.toml).
-enum NoticeState: String, CaseIterable {
+enum NoticeState: String, CaseIterable, Sendable {
     case working, waiting, blocked, finished, failed, idle
 }
 
 /// One state's row of the matrix: its tab indicator, notification, Dock badge and sound.
-struct StateNotice: Equatable {
+struct StateNotice: Equatable, Sendable {
     var tabIndicator = true
     var notify = false
     var badge = false
@@ -34,13 +34,14 @@ extension AppConfig {
 /// Desktop notifications through UNUserNotificationCenter. Only works for a real, bundled and
 /// signed app; when run as a bare executable (e.g. `swift run`) everything is a no-op, because
 /// `UNUserNotificationCenter.current()` raises for processes without a bundle identifier.
+@MainActor
 final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifications()
 
-    static let paneKey = "pane"
-    static let hostKey = "host"
-    static let permissionKey = "permission"
-    static let urlKey = "url"
+    nonisolated static let paneKey = "pane"
+    nonisolated static let hostKey = "host"
+    nonisolated static let permissionKey = "permission"
+    nonisolated static let urlKey = "url"
 
     /// A coding agent's permission prompt, answerable from the notification.
     private static let permissionCategory = "agent-permission"
@@ -82,11 +83,13 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
                 tlog("notification authorization failed: \(error.localizedDescription)")
             }
             DispatchQueue.main.async {
-                let n = Notifications.shared
-                n.authorized = granted
-                let waiting = n.waitingForAuthorization ?? []
-                n.waitingForAuthorization = nil
-                if granted { waiting.forEach(n.add) }
+                MainActor.assumeIsolated {
+                    let n = Notifications.shared
+                    n.authorized = granted
+                    let waiting = n.waitingForAuthorization ?? []
+                    n.waitingForAuthorization = nil
+                    if granted { waiting.forEach(n.add) }
+                }
             }
         }
     }
@@ -178,14 +181,14 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 
     /// The identifiers of the notifications that belong to one of `panes`. Thurm's own (an
     /// update, a remote host) belong to no pane and stay.
-    static func identifiers(of notifications: [(identifier: String, userInfo: [AnyHashable: Any])],
-                            for panes: Set<PaneKey>) -> [String] {
+    nonisolated static func identifiers(of notifications: [(identifier: String, userInfo: [AnyHashable: Any])],
+                                        for panes: Set<PaneKey>) -> [String] {
         notifications
             .filter { pane(of: $0.userInfo).map(panes.contains) ?? false }
             .map(\.identifier)
     }
 
-    private static func pane(of info: [AnyHashable: Any]) -> PaneKey? {
+    nonisolated private static func pane(of info: [AnyHashable: Any]) -> PaneKey? {
         jsonUInt64(info[paneKey]).map { PaneKey((info[hostKey] as? String) ?? localHost, $0) }
     }
 
@@ -200,16 +203,37 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
                                    return resp != nil && (resp as? [String: Any])?["error"] == nil
                                },
                                focusPane: (PaneKey) -> Void = { SessionManager.shared.focusPane($0, activate: true) }) {
+        let urlString = info[Notifications.urlKey] as? String
+        let pane = info[Notifications.urlKey] == nil ? Notifications.pane(of: info) : nil
+        let permission = jsonUInt64(info[Notifications.permissionKey])
+        handleResponse(urlString: urlString, pane: pane, permission: permission, action: action,
+                       openURL: openURL, answerPermission: answerPermission, focusPane: focusPane)
+    }
+
+    private static func handleResponse(
+        urlString: String?,
+        pane: PaneKey?,
+        permission: UInt64?,
+        action: String,
+        openURL: (URL) -> Void = { NSWorkspace.shared.open($0) },
+        answerPermission: (PaneKey, UInt64, Bool) -> Bool = { pane, permission, allow in
+            let resp = Core.shared.request(object: ["AnswerPermission": [
+                "pane": pane.number, "prompt": NSNumber(value: permission),
+                "allow": allow,
+            ]], host: pane.host)
+            return resp != nil && (resp as? [String: Any])?["error"] == nil
+        },
+        focusPane: (PaneKey) -> Void = { SessionManager.shared.focusPane($0, activate: true) }
+    ) {
         guard action != UNNotificationDismissActionIdentifier else { return }
-        if info[Notifications.urlKey] != nil {
-            if let raw = info[Notifications.urlKey] as? String,
-               let url = TailscaleStatus.validWebURL(raw) {
+        if let urlString {
+            if let url = TailscaleStatus.validWebURL(urlString) {
                 openURL(url)
             }
             return
         }
-        guard let pane = Notifications.pane(of: info) else { return }
-        if let permission = jsonUInt64(info[Notifications.permissionKey]),
+        guard let pane else { return }
+        if let permission,
            action == Notifications.approveAction || action == Notifications.denyAction {
             // Answered in the terminal meanwhile, or the agent moved on: show what it is at.
             if answerPermission(pane, permission, action == Notifications.approveAction) { return }
@@ -219,20 +243,25 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 
     // MARK: UNUserNotificationCenterDelegate
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                willPresent notification: UNNotification,
-                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            willPresent notification: UNNotification,
+                                            withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void) {
         completionHandler([.banner, .sound])
     }
 
-    func userNotificationCenter(_ center: UNUserNotificationCenter,
-                                didReceive response: UNNotificationResponse,
-                                withCompletionHandler completionHandler: @escaping () -> Void) {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+                                            didReceive response: UNNotificationResponse,
+                                            withCompletionHandler completionHandler: @escaping @Sendable () -> Void) {
         let info = response.notification.request.content.userInfo
+        let urlString = info[Notifications.urlKey] as? String
+        let pane = info[Notifications.urlKey] == nil ? Notifications.pane(of: info) : nil
+        let permission = jsonUInt64(info[Notifications.permissionKey])
         let action = response.actionIdentifier
         DispatchQueue.main.async {
-            defer { completionHandler() }
-            Notifications.handleResponse(userInfo: info, action: action)
+            MainActor.assumeIsolated {
+                defer { completionHandler() }
+                Notifications.handleResponse(urlString: urlString, pane: pane, permission: permission, action: action)
+            }
         }
     }
 }

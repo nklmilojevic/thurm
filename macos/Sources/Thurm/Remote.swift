@@ -10,7 +10,7 @@ import CThurm
 // host is unreachable its tabs keep their last frame under a "reconnecting" overlay.
 
 /// A host's tunnel state, as `thurm_remotes_start` reports it.
-struct RemoteStatus {
+struct RemoteStatus: Sendable {
     var name: String
     var host: String
     /// connecting, connected, reconnecting, needs_attention, not_installed, upgrade_needed,
@@ -67,7 +67,7 @@ struct RemoteStatus {
 }
 
 /// What a cmd-click on a link does, as `policy::link` answers.
-enum LinkAction: Equatable {
+enum LinkAction: Equatable, Sendable {
     case open
     /// Through a forward of `port` from the pane's host.
     case forward(port: Int?)
@@ -90,7 +90,7 @@ enum LinkAction: Equatable {
 }
 
 /// A handoff (`thurm handoff`), as the registry keeps it.
-struct HandoffInfo {
+struct HandoffInfo: Sendable {
     var id: String
     var host: String
     /// The local repository.
@@ -120,10 +120,13 @@ struct HandoffInfo {
 private let remoteStatusCallback: thurm_remote_status_cb = { _, json in
     guard let json else { return }
     let text = String(cString: json)
-    DispatchQueue.main.async { Remotes.shared.statusChanged(JSON.decode(text)) }
+    DispatchQueue.main.async {
+        MainActor.assumeIsolated { Remotes.shared.statusChanged(JSON.decode(text)) }
+    }
 }
 
 /// Every remote host's state in the app. Main thread only.
+@MainActor
 final class Remotes {
     static let shared = Remotes()
 
@@ -200,6 +203,7 @@ final class Remotes {
     private var connectRetries: [HostId: Int] = [:]
     private var nextRetryToken = 0
     private var pathMonitor: NWPathMonitor?
+    private var sawInitialPath = false
     private var started = false
 
     private init() {}
@@ -216,15 +220,21 @@ final class Remotes {
             thurm_remote_kick(nil, true)
         }
         let monitor = NWPathMonitor()
-        var first = true
         monitor.pathUpdateHandler = { _ in
             DispatchQueue.main.async {
-                if first { first = false; return }
-                thurm_remote_kick(nil, true)
+                MainActor.assumeIsolated { Remotes.shared.handlePathUpdate() }
             }
         }
         monitor.start(queue: DispatchQueue.global(qos: .utility))
         pathMonitor = monitor
+    }
+
+    private func handlePathUpdate() {
+        if !sawInitialPath {
+            sawInitialPath = true
+            return
+        }
+        thurm_remote_kick(nil, true)
     }
 
     func stop() {
@@ -322,9 +332,11 @@ final class Remotes {
         updateOverlays(host)
         SessionManager.shared.refreshSidebars()
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
-            guard Remotes.shared.connectRetries[host] == token else { return }
-            Remotes.shared.connectRetries[host] = nil
-            thurm_remote_kick(host, true)
+            MainActor.assumeIsolated {
+                guard Remotes.shared.connectRetries[host] == token else { return }
+                Remotes.shared.connectRetries[host] = nil
+                thurm_remote_kick(host, true)
+            }
         }
     }
 
@@ -340,7 +352,7 @@ final class Remotes {
         let needed = started && statuses.contains { !Core.shared.isConnected($0.key) && $0.value.retryAt != nil }
         if needed, countdown == nil {
             countdown = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
-                Remotes.shared.tick()
+                MainActor.assumeIsolated { Remotes.shared.tick() }
             }
         } else if !needed, let timer = countdown {
             timer.invalidate()
@@ -450,9 +462,12 @@ final class Remotes {
             // Only this alert's own session is ended: while another modal is on top of it, the
             // timer tries again until it is the one in front. Expired, it no longer holds the
             // host's turn, so a later read from that host can ask though it is still up.
+            let alertWindow = alert.window
             let timer = Timer(timeInterval: Self.askTimeout, repeats: false) { [weak self] _ in
-                self?.asking.end(key.host, token)
-                Self.abortWhenFront(alert.window)
+                MainActor.assumeIsolated {
+                    self?.asking.end(key.host, token)
+                    Self.abortWhenFront(alertWindow)
+                }
             }
             RunLoop.main.add(timer, forMode: .modalPanel)
             defer { timer.invalidate() }
@@ -501,7 +516,9 @@ final class Remotes {
             NSApp.abortModal()
             return
         }
-        let retry = Timer(timeInterval: 0.5, repeats: false) { _ in abortWhenFront(window) }
+        let retry = Timer(timeInterval: 0.5, repeats: false) { _ in
+            MainActor.assumeIsolated { abortWhenFront(window) }
+        }
         RunLoop.main.add(retry, forMode: .modalPanel)
     }
 
@@ -741,8 +758,9 @@ extension SessionManager {
         // Its forwards learn which panes it has: a host back with no pane sends no port list,
         // and a forward listed before would otherwise never close on its own.
         let paneNumbers = infos.map { NSNumber(value: $0.id) }
+        let hostPanesJSON = JSON.encode(["op": "host_panes", "host": host, "panes": paneNumbers])
         DispatchQueue.global(qos: .utility).async {
-            _ = Core.shared.remoteCall(["op": "host_panes", "host": host, "panes": paneNumbers])
+            _ = Core.shared.remoteCallRaw(hostPanesJSON)
         }
         let listed = Set(infos.map(\.key))
         for key in panes.keys where key.host == host && !listed.contains(key) {
@@ -795,16 +813,18 @@ extension SessionManager {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let wasAdded = (Core.shared.remoteCall(["op": "added", "name": host]) as? Bool) == true
             guard wasAdded else { return }
-            DispatchQueue.main.async {
-                guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
-                let empty = !self.panes.keys.contains(where: { $0.host == host })
-                    && !self.workspaces.contains(where: { $0.host == host })
-                if !empty {
-                    DispatchQueue.global(qos: .utility).async {
-                        _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
+                    let empty = !self.panes.keys.contains(where: { $0.host == host })
+                        && !self.workspaces.contains(where: { $0.host == host })
+                    if !empty {
+                        DispatchQueue.global(qos: .utility).async {
+                            _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+                        }
+                    } else {
+                        self.openFirstWorkspaceAsync(on: host, epoch: epoch)
                     }
-                } else {
-                    self.openFirstWorkspaceAsync(on: host, epoch: epoch)
                 }
             }
         }
@@ -1016,25 +1036,32 @@ extension SessionManager {
     func startHandoff(host: HostId, repo: String, preset: String?) {
         currentController?.content.focusedView?.showToast("Handing off to \(host)…", duration: 20)
         DispatchQueue.global(qos: .userInitiated).async {
-            let v = Core.shared.remoteCall(["op": "handoff_prepare", "host": host, "path": repo, "branch": NSNull()])
+            let responseJSON = Core.shared.remoteCallRaw(JSON.encode(
+                ["op": "handoff_prepare", "host": host, "path": repo, "branch": NSNull()]))
             DispatchQueue.main.async {
-                let sm = SessionManager.shared
-                guard let h = HandoffInfo(json: v) else {
-                    sm.remoteError("Could not hand off to \(host)", v)
-                    return
+                MainActor.assumeIsolated {
+                    let v = responseJSON.flatMap(JSON.decode)
+                    let sm = SessionManager.shared
+                    guard let h = HandoffInfo(json: v) else {
+                        sm.remoteError("Could not hand off to \(host)", v)
+                        return
+                    }
+                    Remotes.shared.reloadHandoffs()
+                    // The window switches to the host's workspace: the task is typed there.
+                    guard let pane = sm.newTab(from: sm.currentController, preset: preset, cwd: h.worktree, host: host,
+                                               handoff: h.id, reveal: true)
+                    else { return }
+                    let setPaneJSON = JSON.encode(["op": "handoff_set_pane", "id": h.id, "pane": pane.number])
+                    DispatchQueue.global(qos: .utility).async {
+                        _ = Core.shared.remoteCallRaw(setPaneJSON)
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated { Remotes.shared.reloadHandoffs() }
+                        }
+                    }
+                    sm.view(for: pane)?.showToast("\(h.branch) on \(host): results come back as thurm-\(host)/\(h.branch)",
+                                                  duration: 5)
+                    sm.scheduleLayoutSave()
                 }
-                Remotes.shared.reloadHandoffs()
-                // The window switches to the host's workspace: the task is typed there.
-                guard let pane = sm.newTab(from: sm.currentController, preset: preset, cwd: h.worktree, host: host,
-                                           handoff: h.id, reveal: true)
-                else { return }
-                DispatchQueue.global(qos: .utility).async {
-                    _ = Core.shared.remoteCall(["op": "handoff_set_pane", "id": h.id, "pane": pane.number])
-                    DispatchQueue.main.async { Remotes.shared.reloadHandoffs() }
-                }
-                sm.view(for: pane)?.showToast("\(h.branch) on \(host): results come back as thurm-\(host)/\(h.branch)",
-                                              duration: 5)
-                sm.scheduleLayoutSave()
             }
         }
     }
@@ -1043,21 +1070,24 @@ extension SessionManager {
     func fetchHandoff(_ id: String, quiet: Bool) {
         let before = Remotes.shared.handoffs[id]?.fetched
         DispatchQueue.global(qos: .utility).async {
-            let v = Core.shared.remoteCall(["op": "handoff_fetch", "id": id])
+            let responseJSON = Core.shared.remoteCallRaw(JSON.encode(["op": "handoff_fetch", "id": id]))
             DispatchQueue.main.async {
-                let sm = SessionManager.shared
-                let view = sm.liveTabs.first { $0.handoffID == id }?.content.focusedView
-                if let e = (v as? [String: Any])?["error"] as? String {
-                    Remotes.shared.handoffErrors[id] = e
-                    view?.showToast("Fetching the handoff failed: \(e.split(separator: "\n").first ?? "")", duration: 5)
-                } else if let h = HandoffInfo(json: v) {
-                    Remotes.shared.handoffErrors.removeValue(forKey: id)
-                    if !quiet || (h.fetched != nil && h.fetched != before) {
-                        view?.showToast("Fetched \(h.branch) → thurm-\(h.host)/\(h.branch)")
+                MainActor.assumeIsolated {
+                    let v = responseJSON.flatMap(JSON.decode)
+                    let sm = SessionManager.shared
+                    let view = sm.liveTabs.first { $0.handoffID == id }?.content.focusedView
+                    if let e = (v as? [String: Any])?["error"] as? String {
+                        Remotes.shared.handoffErrors[id] = e
+                        view?.showToast("Fetching the handoff failed: \(e.split(separator: "\n").first ?? "")", duration: 5)
+                    } else if let h = HandoffInfo(json: v) {
+                        Remotes.shared.handoffErrors.removeValue(forKey: id)
+                        if !quiet || (h.fetched != nil && h.fetched != before) {
+                            view?.showToast("Fetched \(h.branch) → thurm-\(h.host)/\(h.branch)")
+                        }
                     }
+                    Remotes.shared.reloadHandoffs()
+                    sm.refreshSidebars()
                 }
-                Remotes.shared.reloadHandoffs()
-                sm.refreshSidebars()
             }
         }
     }
@@ -1101,28 +1131,34 @@ extension SessionManager {
     /// (otherwise it is kept and reported).
     private func cleanUpHandoff(_ id: String, confirmLoss: Bool) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let first = Core.shared.remoteCall(["op": "handoff_cleanup", "id": id, "force": false])
+            let firstJSON = Core.shared.remoteCallRaw(JSON.encode(["op": "handoff_cleanup", "id": id, "force": false]))
             DispatchQueue.main.async {
-                let sm = SessionManager.shared
-                if let e = (first as? [String: Any])?["error"] as? String {
-                    guard confirmLoss else {
-                        sm.currentController?.content.focusedView?.showToast("Handoff kept: \(e)", duration: 6)
+                MainActor.assumeIsolated {
+                    let first = firstJSON.flatMap(JSON.decode)
+                    let sm = SessionManager.shared
+                    if let e = (first as? [String: Any])?["error"] as? String {
+                        guard confirmLoss else {
+                            sm.currentController?.content.focusedView?.showToast("Handoff kept: \(e)", duration: 6)
+                            return
+                        }
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "Remove it anyway?"
+                        alert.informativeText = e
+                        alert.addButton(withTitle: "Remove")
+                        alert.addButton(withTitle: "Keep")
+                        guard alert.runModal() == .alertFirstButtonReturn else { return }
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            let forcedJSON = Core.shared.remoteCallRaw(
+                                JSON.encode(["op": "handoff_cleanup", "id": id, "force": true]))
+                            DispatchQueue.main.async {
+                                MainActor.assumeIsolated { sm.handoffCleanedUp(forcedJSON.flatMap(JSON.decode)) }
+                            }
+                        }
                         return
                     }
-                    let alert = NSAlert()
-                    alert.alertStyle = .warning
-                    alert.messageText = "Remove it anyway?"
-                    alert.informativeText = e
-                    alert.addButton(withTitle: "Remove")
-                    alert.addButton(withTitle: "Keep")
-                    guard alert.runModal() == .alertFirstButtonReturn else { return }
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        let forced = Core.shared.remoteCall(["op": "handoff_cleanup", "id": id, "force": true])
-                        DispatchQueue.main.async { sm.handoffCleanedUp(forced) }
-                    }
-                    return
+                    sm.handoffCleanedUp(first)
                 }
-                sm.handoffCleanedUp(first)
             }
         }
     }
@@ -1157,9 +1193,12 @@ extension SessionManager {
     /// Installs this build on `host` and upgrades its daemon in place, asking first.
     func installOnRemote(_ host: HostId) {
         let bins: Any = Core.helpersPath ?? NSNull()
+        let requestJSON = JSON.encode(["op": "plan", "name": host, "bins": bins])
         DispatchQueue.global(qos: .userInitiated).async {
-            let plan = Core.shared.remoteCall(["op": "plan", "name": host, "bins": bins])
-            DispatchQueue.main.async { SessionManager.shared.installWithPlan(host, plan: plan) }
+            let planJSON = Core.shared.remoteCallRaw(requestJSON)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { SessionManager.shared.installWithPlan(host, plan: planJSON.flatMap(JSON.decode)) }
+            }
         }
     }
 
@@ -1175,7 +1214,7 @@ extension SessionManager {
         let hostInfo = p["host"] as? [String: Any]
         let platform = [jsonString(hostInfo?["os"]), jsonString(hostInfo?["arch"])].compactMap { $0 }.joined(separator: " ")
 
-        let upgradeDaemon = {
+        let upgradeDaemon: @MainActor @Sendable () -> Void = {
             guard let d = daemon, jsonBool(d["running"]) == true,
                   jsonString(d["build"]) != Core.buildId else {
                 thurm_remote_kick(host, true)
@@ -1194,14 +1233,18 @@ extension SessionManager {
                 guard alert.runModal() == .alertFirstButtonReturn else { return }
             }
             DispatchQueue.global(qos: .userInitiated).async {
-                let r = Core.shared.remoteCall(["op": "upgrade_daemon", "name": host, "allow_restart": !hot])
+                let responseJSON = Core.shared.remoteCallRaw(
+                    JSON.encode(["op": "upgrade_daemon", "name": host, "allow_restart": !hot]))
                 DispatchQueue.main.async {
-                    if (r as? [String: Any])?["error"] != nil {
-                        SessionManager.shared.remoteError("Could not upgrade the daemon on \(host)", r)
+                    MainActor.assumeIsolated {
+                        let r = responseJSON.flatMap(JSON.decode)
+                        if (r as? [String: Any])?["error"] != nil {
+                            SessionManager.shared.remoteError("Could not upgrade the daemon on \(host)", r)
+                        }
+                        thurm_remote_kick(host, true)
+                        RemoteHosts.shared.reload()
+                        RemoteHosts.shared.recheck(host)
                     }
-                    thurm_remote_kick(host, true)
-                    RemoteHosts.shared.reload()
-                    RemoteHosts.shared.recheck(host)
                 }
             }
         }
@@ -1227,15 +1270,19 @@ extension SessionManager {
         let method = methods[choice]
         let bins: Any = Core.helpersPath ?? NSNull()
         RemoteHosts.shared.setBusy(host, "Installing…")
+        let installJSON = JSON.encode(["op": "install", "name": host, "method": method, "bins": bins])
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Core.shared.remoteCall(["op": "install", "name": host, "method": method, "bins": bins])
+            let responseJSON = Core.shared.remoteCallRaw(installJSON)
             DispatchQueue.main.async {
-                RemoteHosts.shared.setBusy(host, nil)
-                if (r as? [String: Any])?["error"] != nil {
-                    SessionManager.shared.remoteError("Could not install Thurm on \(host)", r)
-                    return
+                MainActor.assumeIsolated {
+                    let r = responseJSON.flatMap(JSON.decode)
+                    RemoteHosts.shared.setBusy(host, nil)
+                    if (r as? [String: Any])?["error"] != nil {
+                        SessionManager.shared.remoteError("Could not install Thurm on \(host)", r)
+                        return
+                    }
+                    upgradeDaemon()
                 }
-                upgradeDaemon()
             }
         }
     }
@@ -1244,7 +1291,7 @@ extension SessionManager {
 // MARK: - Remote hosts
 
 /// A sheet of Settings › Remotes.
-enum RemoteHostSheet: Hashable, Identifiable {
+enum RemoteHostSheet: Hashable, Identifiable, Sendable {
     case add
     case details(HostId)
     case pairPhone
@@ -1256,6 +1303,7 @@ enum RemoteHostSheet: Hashable, Identifiable {
 /// build, Add Host…, and for each host the checklist of `thurm remote doctor` (Thurm, daemon,
 /// lingering, PATH, agents, sign-in, hooks) with a Fix button per problem. This is its state
 /// and its calls; `RemoteHostsSection` shows it. Main thread only.
+@MainActor
 final class RemoteHosts: ObservableObject {
     static let shared = RemoteHosts()
 
@@ -1300,15 +1348,19 @@ final class RemoteHosts: ObservableObject {
         }
         checking.insert(host)
         let bins: Any = Core.helpersPath ?? NSNull()
+        let requestJSON = JSON.encode(["op": "doctor", "name": host, "bins": bins])
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Core.shared.remoteCall(["op": "doctor", "name": host, "bins": bins])
+            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
             DispatchQueue.main.async {
-                self.checking.remove(host)
-                if self.recheckAfter.remove(host) != nil {
-                    self.recheck(host)
-                    return
+                MainActor.assumeIsolated {
+                    let r = responseJSON.flatMap(JSON.decode)
+                    self.checking.remove(host)
+                    if self.recheckAfter.remove(host) != nil {
+                        self.recheck(host)
+                        return
+                    }
+                    self.reports[host] = (r as? [String: Any]) ?? ["error": "Unexpected answer."]
                 }
-                self.reports[host] = (r as? [String: Any]) ?? ["error": "Unexpected answer."]
             }
         }
     }
@@ -1329,23 +1381,27 @@ final class RemoteHosts: ObservableObject {
         }
         fixing[host] = id
         let bins: Any = Core.helpersPath ?? NSNull()
+        let requestJSON = JSON.encode(["op": "doctor_fix", "name": host, "id": id, "bins": bins])
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Core.shared.remoteCall(["op": "doctor_fix", "name": host, "id": id, "bins": bins])
+            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
             DispatchQueue.main.async {
-                self.fixing[host] = nil
-                if let e = (r as? [String: Any])?["error"] as? String {
-                    let alert = NSAlert()
-                    alert.alertStyle = .warning
-                    alert.messageText = "\(title) on \(host)"
-                    alert.informativeText = e
-                    alert.addButton(withTitle: "OK")
-                    if terminal != nil { alert.addButton(withTitle: "Run in a Tab…") }
-                    if alert.runModal() == .alertSecondButtonReturn, let terminal {
-                        self.runInTab(host, script: terminal, title: title)
+                MainActor.assumeIsolated {
+                    let r = responseJSON.flatMap(JSON.decode)
+                    self.fixing[host] = nil
+                    if let e = (r as? [String: Any])?["error"] as? String {
+                        let alert = NSAlert()
+                        alert.alertStyle = .warning
+                        alert.messageText = "\(title) on \(host)"
+                        alert.informativeText = e
+                        alert.addButton(withTitle: "OK")
+                        if terminal != nil { alert.addButton(withTitle: "Run in a Tab…") }
+                        if alert.runModal() == .alertSecondButtonReturn, let terminal {
+                            self.runInTab(host, script: terminal, title: title)
+                        }
                     }
+                    thurm_remote_kick(host, true)
+                    self.recheck(host)
                 }
-                thurm_remote_kick(host, true)
-                self.recheck(host)
             }
         }
     }
@@ -1353,21 +1409,25 @@ final class RemoteHosts: ObservableObject {
     /// Runs `script` on `host` in a tab of this Mac (`ssh -t`): for what needs you there, a
     /// sudo password or a sign-in.
     func runInTab(_ host: HostId, script: String, title: String) {
+        let requestJSON = JSON.encode(["op": "terminal_argv", "name": host, "script": script])
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Core.shared.remoteCall(["op": "terminal_argv", "name": host, "script": script])
+            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
             DispatchQueue.main.async {
-                guard let argv = r as? [String], !argv.isEmpty else {
-                    SessionManager.shared.remoteError("Could not run it on \(host)", r)
-                    return
+                MainActor.assumeIsolated {
+                    let r = responseJSON.flatMap(JSON.decode)
+                    guard let argv = r as? [String], !argv.isEmpty else {
+                        SessionManager.shared.remoteError("Could not run it on \(host)", r)
+                        return
+                    }
+                    let sm = SessionManager.shared
+                    let size = sm.gridSize(forPoints: sm.currentRegularController?.content.bounds.size
+                        ?? sm.defaultContentSize())
+                    guard let pane = sm.createPane(cols: size.cols, rows: size.rows, inheritFrom: nil, host: localHost,
+                                                   command: argv, hold: true) else { return }
+                    sm.newTab(from: sm.currentRegularController, pane: pane, reveal: true)
+                    sm.view(for: pane)?.showToast("\(title) on \(host): when it is done, Check Again in Settings › Remotes",
+                                                  duration: 6)
                 }
-                let sm = SessionManager.shared
-                let size = sm.gridSize(forPoints: sm.currentRegularController?.content.bounds.size
-                    ?? sm.defaultContentSize())
-                guard let pane = sm.createPane(cols: size.cols, rows: size.rows, inheritFrom: nil, host: localHost,
-                                               command: argv, hold: true) else { return }
-                sm.newTab(from: sm.currentRegularController, pane: pane, reveal: true)
-                sm.view(for: pane)?.showToast("\(title) on \(host): when it is done, Check Again in Settings › Remotes",
-                                              duration: 6)
             }
         }
     }
@@ -1381,23 +1441,28 @@ final class RemoteHosts: ObservableObject {
     /// Adds `name` at `address`, read as `thurm remote add` reads it: over ssh once ssh logs in
     /// there, over the tailnet once its daemon answers. `done` gets nil, or why it was not added
     /// and, apart, what was said.
-    func add(name: String, address: String, done: @escaping (_ error: String?, _ detail: String?) -> Void) {
+    func add(name: String, address: String,
+             done: @escaping @MainActor @Sendable (_ error: String?, _ detail: String?) -> Void) {
+        let requestJSON = JSON.encode(["op": "add", "name": name, "address": address])
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Core.shared.remoteCall(["op": "add", "name": name, "address": address]) as? [String: Any]
+            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
             DispatchQueue.main.async {
-                let error = r == nil ? "Thurm's core did not answer." : jsonString(r?["error"])
-                if error == nil {
-                    SessionManager.shared.reloadConfig(notifyDaemon: false)
-                    SettingsWindow.shared.reload()
-                    // Over ssh: what it needs (Thurm itself, lingering...) shows in its details.
-                    if r?["host"] != nil { self.recheck(name) }
+                MainActor.assumeIsolated {
+                    let r = responseJSON.flatMap(JSON.decode) as? [String: Any]
+                    let error = r == nil ? "Thurm's core did not answer." : jsonString(r?["error"])
+                    if error == nil {
+                        SessionManager.shared.reloadConfig(notifyDaemon: false)
+                        SettingsWindow.shared.reload()
+                        // Over ssh: what it needs (Thurm itself, lingering...) shows in its details.
+                        if r?["host"] != nil { self.recheck(name) }
+                    }
+                    done(error, jsonString(r?["detail"]))
                 }
-                done(error, jsonString(r?["detail"]))
             }
         }
     }
 
-    func remove(_ host: HostId, done: @escaping (String?) -> Void) {
+    func remove(_ host: HostId, done: @escaping @MainActor @Sendable (String?) -> Void) {
         edit(["op": "remove", "name": host]) { error in
             if error == nil {
                 self.reports[host] = nil
@@ -1409,7 +1474,8 @@ final class RemoteHosts: ObservableObject {
     }
 
     /// Sets `key` (`host`, `enabled`, `clipboard_read`, `forward_links`, `tailnet` or `icon`) of `host`.
-    func set(_ host: HostId, _ key: String, _ value: Any, done: @escaping (String?) -> Void = { _ in }) {
+    func set(_ host: HostId, _ key: String, _ value: Any,
+             done: @escaping @MainActor @Sendable (String?) -> Void = { _ in }) {
         edit(["op": "set", "name": host, "key": key, "value": value]) { error in
             if error == nil, key == "host" {
                 self.reports[host] = nil
@@ -1420,16 +1486,20 @@ final class RemoteHosts: ObservableObject {
     }
 
     /// Runs a call that edits the hosts (`thurm_config::edit_remotes`) off the main thread, then reloads the config.
-    private func edit(_ call: [String: Any], done: @escaping (String?) -> Void) {
+    private func edit(_ call: [String: Any], done: @escaping @MainActor @Sendable (String?) -> Void) {
+        let requestJSON = JSON.encode(call)
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Core.shared.remoteCall(call)
+            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
             DispatchQueue.main.async {
-                let error = (r as? [String: Any])?["error"] as? String
-                if error == nil {
-                    SessionManager.shared.reloadConfig(notifyDaemon: false)
-                    SettingsWindow.shared.reload()
+                MainActor.assumeIsolated {
+                    let r = responseJSON.flatMap(JSON.decode)
+                    let error = (r as? [String: Any])?["error"] as? String
+                    if error == nil {
+                        SessionManager.shared.reloadConfig(notifyDaemon: false)
+                        SettingsWindow.shared.reload()
+                    }
+                    done(error)
                 }
-                done(error)
             }
         }
     }

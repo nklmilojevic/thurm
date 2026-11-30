@@ -6,7 +6,7 @@ import AppKit
 // installed) opens one; nothing is forwarded without one of those.
 
 /// An open forward, as `forward_list` and the status callback report it.
-struct ForwardInfo: Equatable {
+struct ForwardInfo: Equatable, Sendable {
     var id: UInt64
     var host: HostId
     var remotePort: Int
@@ -55,12 +55,12 @@ struct ForwardInfo: Equatable {
 struct ForwardRequests {
     /// A request, by the daemon connection it came on and the daemon's id for it: a daemon
     /// started again numbers its requests from 1 again.
-    struct Key: Hashable {
+    struct Key: Hashable, Sendable {
         let connection: Int
         let id: UInt64
     }
 
-    enum Finish: Equatable {
+    enum Finish: Equatable, Sendable {
         /// Still asked for: answer it, and open the browser if it said so.
         case answer
         /// Nobody waits for it: show and open nothing.
@@ -133,6 +133,7 @@ struct ForwardRequests {
 /// host starts once none of its closes is under way: forwards are shared, so it could be
 /// handed one of them just before it closes.
 final class ForwardCloses: @unchecked Sendable {
+    // Synchronizes `closing` refcounts across main thread and background wait/close workers via `NSCondition`.
     private let cond = NSCondition()
     private var closing: [HostId: Int] = [:]
 
@@ -241,7 +242,7 @@ enum ForwardText {
 /// What the user hears of a forward: on the pane it was started from, as a toast; or, when that
 /// pane is gone (closed meanwhile, or none: Forward Port… with no terminal window), as an alert,
 /// never on whichever pane has focus now. `copyLink`: the link to offer to copy.
-enum ForwardNotice: Equatable {
+enum ForwardNotice: Equatable, Sendable {
     case toast(String, copyLink: String?)
     case alert(String, copyLink: String?)
 
@@ -259,7 +260,7 @@ enum ForwardNotice: Equatable {
 
 /// Which host Forward Port… is for: the focused pane's when it is remote; else the one
 /// connected host; else the user picks among them.
-enum ForwardHostChoice: Equatable {
+enum ForwardHostChoice: Equatable, Sendable {
     case host(HostId)
     case pick([HostId])
     case none
@@ -277,12 +278,12 @@ enum ForwardHostChoice: Equatable {
 /// What Forward Port… offers for what was typed: the typed port or link first, then the ports
 /// the host's panes listen on.
 enum ForwardPicker {
-    enum Target: Equatable {
+    enum Target: Equatable, Sendable {
         case port(Int)
         case url(String)
     }
 
-    struct Choice: Equatable {
+    struct Choice: Equatable, Sendable {
         let title: String
         let detail: String
         let target: Target
@@ -367,32 +368,35 @@ extension SessionManager {
         if let port { call["port"] = port }
         if let url { call["url"] = url }
         Extensions.shared.userOpensForward(host)
-        weak var source = source
         let closes = Extensions.shared.forwardCloses
-        DispatchQueue.global(qos: .userInitiated).async {
+        let callJSON = JSON.encode(call)
+        DispatchQueue.global(qos: .userInitiated).async { [weak source] in
             closes.wait(host)
-            let v = Core.shared.remoteCall(call) as? [String: Any]
-            DispatchQueue.main.async {
-                // The user has it now: a plugin's abandoned open of it is not closed under them.
-                Extensions.shared.userOpenedForward(host, result: v)
-                let pane = source.flatMap { $0.window == nil ? nil : $0 }
-                if let e = jsonString(v?["error"]) {
-                    SessionManager.show(ForwardNotice.failure(host: host, e, onPane: pane != nil), on: pane)
-                    return
-                }
-                guard let f = ForwardInfo(json: v) else { return }
-                // Closed in the meantime (a move, the sweep): its port is no longer ours to open. Open,
-                // and show, the link this request asked for.
-                guard let link = SessionManager.requestedLink(f), let target = URL(string: link) else {
-                    SessionManager.show(ForwardNotice.failure(host: host, "the forward closed before it opened",
-                                                              onPane: pane != nil), on: pane)
-                    return
-                }
-                // The link first: the notice may be an alert, which waits for the user.
-                NSWorkspace.shared.open(target)
-                if jsonBool(v?["new"]) == true {
-                    SessionManager.show(ForwardNotice.opened(host: host, remotePort: f.remotePort, localPort: f.localPort,
-                                                             url: link, onPane: pane != nil), on: pane, forward: f)
+            let responseJSON = Core.shared.remoteCallRaw(callJSON)
+            DispatchQueue.main.async { [weak source] in
+                MainActor.assumeIsolated {
+                    let v = responseJSON.flatMap(JSON.decode) as? [String: Any]
+                    // The user has it now: a plugin's abandoned open of it is not closed under them.
+                    Extensions.shared.userOpenedForward(host, result: v)
+                    let pane = source.flatMap { $0.window == nil ? nil : $0 }
+                    if let e = jsonString(v?["error"]) {
+                        SessionManager.show(ForwardNotice.failure(host: host, e, onPane: pane != nil), on: pane)
+                        return
+                    }
+                    guard let f = ForwardInfo(json: v) else { return }
+                    // Closed in the meantime (a move, the sweep): its port is no longer ours to open. Open,
+                    // and show, the link this request asked for.
+                    guard let link = SessionManager.requestedLink(f), let target = URL(string: link) else {
+                        SessionManager.show(ForwardNotice.failure(host: host, "the forward closed before it opened",
+                                                                  onPane: pane != nil), on: pane)
+                        return
+                    }
+                    // The link first: the notice may be an alert, which waits for the user.
+                    NSWorkspace.shared.open(target)
+                    if jsonBool(v?["new"]) == true {
+                        SessionManager.show(ForwardNotice.opened(host: host, remotePort: f.remotePort, localPort: f.localPort,
+                                                                 url: link, onPane: pane != nil), on: pane, forward: f)
+                    }
                 }
             }
         }
@@ -431,12 +435,13 @@ extension SessionManager {
         case .host(let host):
             showForwardPortPicker(host: host, source: source)
         case .pick(let hosts):
-            weak var source = source
             let items = hosts.map { host in
-                CommandPalette.Item(title: host, detail: "forward one of its ports") {
+                CommandPalette.Item(title: host, detail: "forward one of its ports") { [weak source] in
                     // After this palette has closed.
                     DispatchQueue.main.async {
-                        SessionManager.shared.showForwardPortPicker(host: host, source: source)
+                        MainActor.assumeIsolated {
+                            SessionManager.shared.showForwardPortPicker(host: host, source: source)
+                        }
                     }
                 }
             }
@@ -454,8 +459,7 @@ extension SessionManager {
                 return (p, jsonString(k["command"]) ?? "")
             }
         let open = Remotes.shared.forwards
-        weak var source = source
-        let items = { (query: String) -> [CommandPalette.Item] in
+        let items = { [weak source] (query: String) -> [CommandPalette.Item] in
             ForwardPicker.choices(query: query, host: host, known: known, open: open).map { c in
                 CommandPalette.Item(title: c.title, detail: c.detail) {
                     switch c.target {

@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 extension AgentStatus {
     /// The status dot's color (sidebar rows, pane headers, tabs).
     var color: NSColor {
@@ -17,8 +18,9 @@ extension AgentStatus {
 /// The strip above a split pane (`window.pane_headers`): what runs in it, and buttons to split,
 /// float, zoom or close it. Clicking it focuses the pane; double-clicking zooms it. On a floating
 /// pane it is always shown, and dragging it moves the pane.
+@MainActor
 final class PaneHeader: NSView {
-    static let height: CGFloat = 30
+    nonisolated static let height: CGFloat = 30
 
     let pane: PaneKey
     weak var content: TabContentView?
@@ -183,6 +185,7 @@ final class PaneHeader: NSView {
 
 /// A pane header button: brightens and shows a rounded backdrop while the pointer is over it, so
 /// its (header-high) click target is visible.
+@MainActor
 private final class HeaderButton: NSButton {
     var tint: NSColor = .secondaryLabelColor { didSet { refresh() } }
     var hoverTint: NSColor = .labelColor { didSet { refresh() } }

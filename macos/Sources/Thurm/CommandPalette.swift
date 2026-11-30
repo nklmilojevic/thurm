@@ -1,6 +1,7 @@
 import AppKit
 
 /// Borderless panels cannot become key by default.
+@MainActor
 private final class PalettePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -13,6 +14,7 @@ private final class PalettePanel: NSPanel {
 }
 
 /// Cmd+Shift+P command palette: a search field over a fuzzy filtered list of actions.
+@MainActor
 final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate,
     NSWindowDelegate {
     static let shared = CommandPalette()
@@ -99,7 +101,8 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         return s + (named[key] ?? key.uppercased())
     }
 
-    private var liveTimer: Timer?
+    // Timer teardown handle invalidated synchronously in `deinit`.
+    private nonisolated(unsafe) var liveTimer: Timer?
     private var panel: PalettePanel?
     private var field: NSTextField?
     private var background: NSView?
@@ -147,7 +150,7 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         if let field = field { panel.makeFirstResponder(field) }
         if items.contains(where: { $0.liveShortcut != nil }) {
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-                self?.refreshLiveShortcuts()
+                MainActor.assumeIsolated { self?.refreshLiveShortcuts() }
             }
             liveTimer = timer
             RunLoop.main.add(timer, forMode: .common)
@@ -457,6 +460,7 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
 }
 
 /// Title, then a dim detail; the shortcut right-aligned.
+@MainActor
 private final class PaletteCell: NSView {
     let title = NSTextField(labelWithString: "")
     let detail = NSTextField(labelWithString: "")

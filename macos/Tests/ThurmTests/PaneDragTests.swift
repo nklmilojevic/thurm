@@ -3,11 +3,29 @@ import Metal
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class PaneDragTests: XCTestCase {
     private let first = PaneKey.local(1)
     private let second = PaneKey.local(2)
     private let card = PaneKey.local(3)
     private let moveModifiers: NSEvent.ModifierFlags = [.command, .option]
+    private var savedFont: (@MainActor () -> (any FontSettings, CGFloat))?
+    private var didOverrideFont = false
+    private var tempDirectories: [URL] = []
+
+    override func tearDown() async throws {
+        if didOverrideFont {
+            FontShaper.settings = savedFont
+            FontShaper.invalidateAll()
+            savedFont = nil
+            didOverrideFont = false
+        }
+        for dir in tempDirectories {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        tempDirectories.removeAll()
+        try await super.tearDown()
+    }
 
     private func withContent(headers: Bool = true, floating: Bool = false, single: Bool = false,
                              _ body: (TabContentView, NSWindow) throws -> Void) throws {
@@ -131,16 +149,15 @@ final class PaneDragTests: XCTestCase {
 
     /// A local file to show, and a font, so that terminals have cells to click.
     private func temporaryFile() throws -> URL {
-        let savedFont = FontShaper.settings
+        if !didOverrideFont {
+            savedFont = FontShaper.settings
+            didOverrideFont = true
+        }
         FontShaper.settings = { (SessionManager.shared.config, 14) }
         FontShaper.invalidateAll()
-        addTeardownBlock {
-            FontShaper.settings = savedFont
-            FontShaper.invalidateAll()
-        }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        tempDirectories.append(directory)
         let file = directory.appendingPathComponent("report.txt")
         try Data("report".utf8).write(to: file)
         return file

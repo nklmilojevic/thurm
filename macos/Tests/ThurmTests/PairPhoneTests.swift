@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class PairPhoneTests: XCTestCase {
     private let deviceKey = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBCX3gCbaYfg5u9YLs2Wl/JueENke93ZHXviQRq40gOlkHjaEa1MveakIBTyg0/VVXe/fFWxV3pteMd9Pe1sUf8g= thurm-ios:iPhone"
 
@@ -561,7 +562,11 @@ final class PairPhoneTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
 
-        var result: PhonePairing.RevokeResult?
+        @MainActor
+        final class RevokeResultHolder {
+            var value: PhonePairing.RevokeResult?
+        }
+        let resultHolder = RevokeResultHolder()
         PhonePairing.revokeRemoteWithPushCleanup(
             host: "devbox",
             device: "iPhone",
@@ -574,10 +579,10 @@ final class PairPhoneTests: XCTestCase {
             revokePhone: { _, _, done in
                 done(.failure("offline"))
             },
-            completion: { result = $0 }
+            completion: { resultHolder.value = $0 }
         )
-        guard case .revokedKeyPushPending = result else {
-            return XCTFail("expected revokedKeyPushPending, got \(String(describing: result))")
+        guard case .revokedKeyPushPending = resultHolder.value else {
+            return XCTFail("expected revokedKeyPushPending, got \(String(describing: resultHolder.value))")
         }
         XCTAssertEqual(store.pending(for: "devbox"), ["iPhone"])
         XCTAssertEqual(store.pending(for: localHost), [])

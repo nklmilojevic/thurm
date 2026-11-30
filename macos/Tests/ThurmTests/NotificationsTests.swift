@@ -3,6 +3,7 @@ import UserNotifications
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class NotificationsTests: XCTestCase {
     private func notice(_ id: String, pane: UInt64, host: String? = nil) -> (identifier: String, userInfo: [AnyHashable: Any]) {
         var info: [AnyHashable: Any] = [Notifications.paneKey: NSNumber(value: pane)]

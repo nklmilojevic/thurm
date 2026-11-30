@@ -1,5 +1,5 @@
 import AppKit
-import Sparkle
+@preconcurrency import Sparkle
 
 /// Automatic updates with Sparkle, from the appcast in `SUFeedURL` (set by release builds).
 ///
@@ -15,10 +15,11 @@ import Sparkle
 ///
 /// After an update the new app finds the daemon still running the old build and replaces it
 /// in place (see `SessionManager.connectAndHello`), so the shells keep running.
-final class Updater: NSObject, SPUUpdaterDelegate, SPUStandardUserDriverDelegate, NSMenuItemValidation {
+@MainActor
+final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUserDriverDelegate, NSMenuItemValidation {
     static let shared = Updater()
 
-    enum Channel: String, CaseIterable {
+    enum Channel: String, CaseIterable, Sendable {
         case release, tip
 
         var title: String {

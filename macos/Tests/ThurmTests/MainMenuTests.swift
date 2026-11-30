@@ -2,6 +2,7 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class MainMenuTests: XCTestCase {
     private func parse(_ chord: String) -> (String, NSEvent.ModifierFlags)? {
         MainMenu.keyEquivalent(chord)
@@ -46,9 +47,9 @@ final class MainMenuTests: XCTestCase {
         return (main, shell, right, down, tab)
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         MainMenu.applyKeys([:], commands: [], in: nil)
-        super.tearDown()
+        try await super.tearDown()
     }
 
     /// A command's key comes before a built-in item's, which has it back once no command does.

@@ -2,13 +2,14 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class NavigationPickerTests: XCTestCase {
-    private let manager = SessionManager.shared
+    private var manager: SessionManager { SessionManager.shared }
     private var savedWorkspaces: [Workspace] = []
     private var savedPanes: [PaneKey: PaneInfo] = [:]
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
         savedWorkspaces = manager.workspaces
         savedPanes = manager.panes
@@ -16,14 +17,14 @@ final class NavigationPickerTests: XCTestCase {
         manager.panes = [:]
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for c in manager.liveControllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
         }
         manager.workspaces = savedWorkspaces
         manager.panes = savedPanes
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func addPane(_ id: PaneKey, title: String = "Shell") {

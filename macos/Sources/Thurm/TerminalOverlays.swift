@@ -3,6 +3,7 @@ import QuartzCore
 
 /// "Disconnected — reconnecting…" over a remote pane whose host is not connected; the pane's
 /// last frame shows through.
+@MainActor
 final class OfflineOverlay: NSView {
     private let label = NSTextField(wrappingLabelWithString: "")
     private let box = NSView()
@@ -54,6 +55,7 @@ final class OfflineOverlay: NSView {
 
 /// Thin bar at the top of a pane: filled to the reported percentage, or dimmed full width while
 /// the program is busy without one. The sidebar's tab rows show one too, on a track.
+@MainActor
 final class ProgressBarView: NSView {
     static let height: CGFloat = 2
 
@@ -121,6 +123,7 @@ final class ProgressBarView: NSView {
 }
 
 /// A borderless button in a toast that runs a closure.
+@MainActor
 private final class ToastButton: NSButton {
     private let run: () -> Void
 

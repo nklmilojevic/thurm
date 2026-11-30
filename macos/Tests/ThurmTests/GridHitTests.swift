@@ -3,6 +3,7 @@ import XCTest
 
 /// The right-click menu offers a link only for a click on a cell, not in the padding or past the
 /// last column or row, where the clicked position clamps to an edge cell.
+@MainActor
 final class GridHitTests: XCTestCase {
     func testCellsInsideTheGrid() {
         XCTAssertTrue(TerminalView.isInGrid(col: 0, row: 0, cols: 80, rows: 24))

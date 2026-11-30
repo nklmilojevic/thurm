@@ -3,20 +3,21 @@ import XCTest
 @testable import Thurm
 
 /// Closing the last tab of a workspace shows another workspace instead of closing the window.
+@MainActor
 final class LastTabCloseTests: XCTestCase {
-    private let manager = SessionManager.shared
+    private var manager: SessionManager { SessionManager.shared }
     private var savedWorkspaces: [Workspace] = []
     private var savedSidebarTabs = true
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         savedWorkspaces = manager.workspaces
         savedSidebarTabs = manager.config.sidebarTabs
         manager.config.sidebarTabs = true
         manager.workspaces = []
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for c in manager.liveControllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
@@ -24,7 +25,7 @@ final class LastTabCloseTests: XCTestCase {
         manager.config.sidebarTabs = savedSidebarTabs
         manager.workspaces = savedWorkspaces
         Remotes.shared.pendingCloses = [:]
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func pane(_ id: UInt64) -> PaneKey { PaneKey(localHost, id) }

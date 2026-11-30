@@ -4,6 +4,7 @@ import SwiftUI
 /// Settings › Remotes: a row per `[[remote]]` host with its state and Details…, and Add Host….
 /// Hosts are changed through `RemoteHosts`: in config.toml, or in settings.toml when config.toml
 /// can't be written or settings.toml already sets them.
+@MainActor
 struct RemoteHostRows: View {
     let item: SettingItem
     @ObservedObject var store: SettingsStore
@@ -77,6 +78,7 @@ private struct OverlayHostsNote: View {
     }
 }
 
+@MainActor
 private struct HostRow: View {
     let host: RemoteHostEntry
     @ObservedObject var remotes: RemoteHosts
@@ -108,6 +110,7 @@ private struct HostRow: View {
 }
 
 /// How a host's tunnel state reads, and its color.
+@MainActor
 private enum RemoteHostState {
     static func label(_ host: HostId, busy: String?) -> String {
         if let busy { return busy }
@@ -125,6 +128,7 @@ private enum RemoteHostState {
     }
 }
 
+@MainActor
 private struct StatusDot: View {
     let host: HostId
 
@@ -137,6 +141,7 @@ private struct StatusDot: View {
 
 /// One host: its state, settings, the checks of `thurm remote doctor` with their fixes, and
 /// Remove Host….
+@MainActor
 private struct HostDetails: View {
     let name: HostId
     @ObservedObject var store: SettingsStore
@@ -430,6 +435,7 @@ private struct RemoteIconPicker: View {
 }
 
 /// One check of `doctor`: its state, what it found, and its fix.
+@MainActor
 private struct CheckRow: View {
     let host: HostId
     let check: [String: Any]
@@ -521,6 +527,7 @@ enum HostNameSuggestion {
 /// Add Host…: a name and one address, read as `thurm remote add` reads it. user@host, an ssh
 /// Host alias or ssh://… connects with ssh; a *.ts.net name, or a wss:// or ws:// address,
 /// reaches the host's daemon over the tailnet. The host is saved once it answers there.
+@MainActor
 private struct AddHostSheet: View {
     @ObservedObject var remotes: RemoteHosts
     @State private var name = ""

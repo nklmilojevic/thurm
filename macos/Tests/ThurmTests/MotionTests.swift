@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class MotionTests: XCTestCase {
     private let curve = Motion.curve
 

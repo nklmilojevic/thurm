@@ -3,6 +3,7 @@ import SwiftUI
 
 /// The settings window's content: the sections in a sidebar, and the form of the chosen one (or
 /// the settings matching the search).
+@MainActor
 struct SettingsView: View {
     @ObservedObject var store: SettingsStore
 
@@ -864,6 +865,7 @@ private func hexString(_ rgb: (red: Int, green: Int, blue: Int)) -> String {
 }
 
 /// The font families of this Mac: the monospaced ones first.
+@MainActor
 private enum FontFamilies {
     static let all: (monospaced: [String], other: [String]) = {
         var monospaced: [String] = []

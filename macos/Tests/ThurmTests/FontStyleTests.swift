@@ -5,6 +5,7 @@ import XCTest
 
 /// `font.style` picks a face of the family for regular text, and bold and italic come in its
 /// width. Futura and Helvetica Neue ship with macOS.
+@MainActor
 final class FontStyleTests: XCTestCase {
     private func faces(family: String, style: String?) throws -> [String] {
         let device = try XCTUnwrap(MTLCreateSystemDefaultDevice())

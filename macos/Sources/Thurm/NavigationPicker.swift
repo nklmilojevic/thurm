@@ -1,7 +1,7 @@
 import AppKit
 
-struct NavigationTarget {
-    enum Destination: Equatable {
+struct NavigationTarget: Sendable {
+    enum Destination: Equatable, Sendable {
         case workspace(UInt64)
         case tab([PaneKey])
         case pane(PaneKey)

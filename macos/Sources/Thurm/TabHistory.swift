@@ -1,6 +1,6 @@
 import AppKit
 
-struct TabHistory {
+struct TabHistory: Sendable {
     static let limit = 50
 
     private(set) var entries: [[PaneKey]] = []

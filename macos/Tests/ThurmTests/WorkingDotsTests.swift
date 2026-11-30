@@ -2,6 +2,7 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class WorkingDotsTests: XCTestCase {
     private func pulsing(_ dots: WorkingDots) -> Bool {
         dots.dots.allSatisfy { $0.animation(forKey: WorkingDots.key) != nil }

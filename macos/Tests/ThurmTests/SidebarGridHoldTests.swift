@@ -4,14 +4,15 @@ import XCTest
 
 /// A sidebar toggle resizes each terminal's grid once, after the slide, never at its in-between
 /// widths: the program would reflow its output at every step.
+@MainActor
 final class SidebarGridHoldTests: XCTestCase {
-    private let manager = SessionManager.shared
-    private var savedConfig: AppConfig!
+    private var manager: SessionManager { SessionManager.shared }
+    private var savedConfig: AppConfig?
     private var controllers: [TerminalWindowController] = []
-    private var savedFontSettings: (() -> (any FontSettings, CGFloat))?
+    private var savedFontSettings: (@MainActor () -> (any FontSettings, CGFloat))?
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
         savedConfig = manager.config
         let config = AppConfig()
@@ -21,7 +22,7 @@ final class SidebarGridHoldTests: XCTestCase {
         FontShaper.invalidateAll()
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for c in controllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
@@ -29,8 +30,11 @@ final class SidebarGridHoldTests: XCTestCase {
         controllers = []
         FontShaper.settings = savedFontSettings
         FontShaper.invalidateAll()
-        manager.config = savedConfig
-        super.tearDown()
+        if let savedConfig {
+            manager.config = savedConfig
+            self.savedConfig = nil
+        }
+        try await super.tearDown()
     }
 
     private func toggle(_ split: TabSplitViewController) {

@@ -33,7 +33,7 @@ enum PhonePairing {
     /// A `[[remote]]` host for the code, as `pairing_hosts` describes it: its address, user and
     /// port from `ssh -G`, its host keys from this Mac's known hosts, and its daemon's own
     /// Tailscale address when it serves over Tailscale.
-    struct RemoteHost: Identifiable, Equatable {
+    struct RemoteHost: Identifiable, Equatable, Sendable {
         var name: String
         /// Where the phone connects: `ssh -G`'s hostname until edited.
         var address: String
@@ -239,19 +239,19 @@ enum PhonePairing {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh/authorized_keys")
     }
 
-    struct Device: Identifiable, Equatable {
+    struct Device: Identifiable, Equatable, Sendable {
         var name: String
         var line: String
         var id: String { line }
     }
 
     /// The outcome of a daemon cleanup step: done, or the reason it failed (shown to the user).
-    enum CleanupResult {
+    enum CleanupResult: Sendable {
         case success
         case failure(String)
     }
 
-    enum RevokeResult: Equatable {
+    enum RevokeResult: Equatable, Sendable {
         case revoked
         case revokedKeyPushPending(String)
         case failed(String)
@@ -261,7 +261,8 @@ enum PhonePairing {
     /// push cleanup (`RevokePhone`) has not been confirmed. Written durably before the key file
     /// changes, removed once that host's daemon confirmed. Cleanup is name-wide and harmless to
     /// repeat, so a name left for an edit that never happened costs nothing but a reconnect.
-    final class PendingPushRevokesStore {
+    final class PendingPushRevokesStore: @unchecked Sendable {
+        // Synchronizes serialized JSON file reads/writes via `lock = NSLock()`.
         static let shared = PendingPushRevokesStore(
             file: FileManager.default.homeDirectoryForCurrentUser
                 .appendingPathComponent(".config/thurm/pending-phone-revokes.json"))
@@ -485,13 +486,51 @@ enum PhonePairing {
         }
     }
 
-    private struct PendingRevokeKey: Hashable {
+    private struct PendingRevokeKey: Hashable, Sendable {
         let host: HostId
         let device: String
     }
 
-    private static let pendingFlushLock = NSLock()
-    private static var flushingPendingRevokes: Set<PendingRevokeKey> = []
+    private final class PendingFlushTracker: @unchecked Sendable {
+        // Synchronizes the active `(host, device)` revoke flush set across callers.
+        private let lock = NSLock()
+        private var active: Set<PendingRevokeKey> = []
+
+        func claim(_ candidates: [String], host: HostId) -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            var claimed: [String] = []
+            for name in candidates {
+                if active.insert(PendingRevokeKey(host: host, device: name)).inserted {
+                    claimed.append(name)
+                }
+            }
+            return claimed
+        }
+
+        func finish(_ name: String, host: HostId) {
+            lock.lock()
+            active.remove(PendingRevokeKey(host: host, device: name))
+            lock.unlock()
+        }
+    }
+
+    private final class FlushCountdown: @unchecked Sendable {
+        // Synchronizes the decrementing completion counter across concurrent revoke callbacks.
+        private let lock = NSLock()
+        private var remaining: Int
+
+        init(_ remaining: Int) { self.remaining = remaining }
+
+        func decrementAndIsZero() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            remaining -= 1
+            return remaining == 0
+        }
+    }
+
+    private static let flushTracker = PendingFlushTracker()
 
     /// Records `device` in `pendingStore` before removing its local SSH key, then notifies this
     /// Mac's daemon (`RevokePhone`). If the daemon is unreachable or fails, the entry stays in
@@ -532,13 +571,14 @@ enum PhonePairing {
 
     /// Records `(host, device)` in `pendingStore` before invoking `revoke_device` on `host`, then
     /// notifies `host`'s daemon (`RevokePhone`).
+    @MainActor
     static func revokeRemoteWithPushCleanup(
         host: HostId,
         device: String,
         pendingStore: PendingPushRevokesStore = .shared,
-        revokeRemoteKey: @escaping (_ host: HostId, _ device: String, _ done: @escaping (Result<Void, Error>) -> Void) -> Void,
-        revokePhone: @escaping (_ host: HostId, _ name: String, _ done: @escaping (CleanupResult) -> Void) -> Void,
-        completion: @escaping (RevokeResult) -> Void
+        revokeRemoteKey: @escaping (_ host: HostId, _ device: String, _ done: @escaping @MainActor @Sendable (Result<Void, Error>) -> Void) -> Void,
+        revokePhone: @escaping (_ host: HostId, _ name: String, _ done: @escaping @MainActor @Sendable (CleanupResult) -> Void) -> Void,
+        completion: @escaping @MainActor @Sendable (RevokeResult) -> Void
     ) {
         let wasPending: Bool
         do {
@@ -568,6 +608,7 @@ enum PhonePairing {
     }
 
     /// Retries any unconfirmed `RevokePhone` calls recorded for `host` once `host` is connected.
+    @MainActor
     static func flushPendingPushRevokes(
         for host: HostId,
         pendingStore: PendingPushRevokesStore = .shared,
@@ -581,42 +622,26 @@ enum PhonePairing {
             completion?()
             return
         }
-        let candidates = pendingStore.pending(for: host)
-        var toFlush: [String] = []
-        pendingFlushLock.lock()
-        for name in candidates {
-            let key = PendingRevokeKey(host: host, device: name)
-            if flushingPendingRevokes.insert(key).inserted {
-                toFlush.append(name)
-            }
-        }
-        pendingFlushLock.unlock()
+        let toFlush = flushTracker.claim(pendingStore.pending(for: host), host: host)
 
         guard !toFlush.isEmpty else {
             completion?()
             return
         }
 
-        let countLock = NSLock()
-        var remaining = toFlush.count
+        let countdown = FlushCountdown(toFlush.count)
         for name in toFlush {
             revokePhone(host, name) { result in
                 if case .success = result {
                     pendingStore.remove(name, host: host)
                 }
-                pendingFlushLock.lock()
-                flushingPendingRevokes.remove(PendingRevokeKey(host: host, device: name))
-                pendingFlushLock.unlock()
-
-                countLock.lock()
-                remaining -= 1
-                let done = remaining == 0
-                countLock.unlock()
-                if done { completion?() }
+                flushTracker.finish(name, host: host)
+                if countdown.decrementAndIsZero() { completion?() }
             }
         }
     }
 
+    @MainActor
     static func requestRevokePhone(
         _ name: String,
         on host: HostId,
@@ -920,6 +945,7 @@ enum PhonePairing {
     }
 }
 
+@MainActor
 struct PairPhoneSheet: View {
     @ObservedObject var remotes: RemoteHosts
     @State private var host = ""
@@ -947,7 +973,7 @@ struct PairPhoneSheet: View {
     private let push = SessionManager.shared.config.push
     @ObservedObject private var tailscale = TailscaleService.shared
 
-    private enum KeyResult: Equatable {
+    private enum KeyResult: Equatable, Sendable {
         case adding
         case added
         case failed(String)
@@ -955,7 +981,7 @@ struct PairPhoneSheet: View {
         case manual(String, text: String)
     }
 
-    private struct RemoteDevice: Hashable {
+    private struct RemoteDevice: Hashable, Sendable {
         var host: String
         var name: String
     }
@@ -1100,8 +1126,10 @@ struct PairPhoneSheet: View {
             DispatchQueue.global(qos: .userInitiated).async {
                 let name = PhonePairing.defaultHostName()
                 DispatchQueue.main.async {
-                    if host.isEmpty { host = name }
-                    loadingHost = false
+                    MainActor.assumeIsolated {
+                        if host.isEmpty { host = name }
+                        loadingHost = false
+                    }
                 }
             }
             checkRemoteLogin()
@@ -1199,11 +1227,13 @@ struct PairPhoneSheet: View {
             let list = (Core.shared.remoteCall(["op": "pairing_hosts"]) as? [Any] ?? [])
                 .compactMap(PhonePairing.RemoteHost.init(json:))
             DispatchQueue.main.async {
-                remoteHosts = list
-                loadingHosts = false
-                for h in list where h.error == nil { loadDevices(on: h.name) }
-                for h in list where Remotes.shared.statuses[h.name]?.phase == "connected" {
-                    loadTailnet(on: h.name)
+                MainActor.assumeIsolated {
+                    remoteHosts = list
+                    loadingHosts = false
+                    for h in list where h.error == nil { loadDevices(on: h.name) }
+                    for h in list where Remotes.shared.statuses[h.name]?.phase == "connected" {
+                        loadTailnet(on: h.name)
+                    }
                 }
             }
         }
@@ -1223,7 +1253,9 @@ struct PairPhoneSheet: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let list = Core.shared.remoteCall(["op": "paired_devices", "name": name]) as? [String]
             DispatchQueue.main.async {
-                if let list { remoteDevices[name] = list }
+                MainActor.assumeIsolated {
+                    if let list { remoteDevices[name] = list }
+                }
             }
         }
     }
@@ -1322,23 +1354,27 @@ struct PairPhoneSheet: View {
 
     private func authorize(_ line: String, on name: String) {
         keyResults[name] = .adding
+        let requestJSON = JSON.encode(["op": "authorize_device", "name": name, "key": line])
         DispatchQueue.global(qos: .userInitiated).async {
-            let r = Core.shared.remoteCall(["op": "authorize_device", "name": name, "key": line]) as? [String: Any]
+            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
             DispatchQueue.main.async {
-                if let r, r["error"] == nil {
-                    keyResults[name] = .added
-                    if let warning = jsonString(r["warning"]) { message = warning }
-                    loadDevices(on: name)
-                } else if let r, jsonBool(r["not_writable"]) == true {
-                    if let nix = jsonString(r["nixos"]) {
-                        keyResults[name] = .manual("its keys are managed by NixOS; add the key to its configuration:",
-                                                   text: nix)
+                MainActor.assumeIsolated {
+                    let r = responseJSON.flatMap(JSON.decode) as? [String: Any]
+                    if let r, r["error"] == nil {
+                        keyResults[name] = .added
+                        if let warning = jsonString(r["warning"]) { message = warning }
+                        loadDevices(on: name)
+                    } else if let r, jsonBool(r["not_writable"]) == true {
+                        if let nix = jsonString(r["nixos"]) {
+                            keyResults[name] = .manual("its keys are managed by NixOS; add the key to its configuration:",
+                                                       text: nix)
+                        } else {
+                            keyResults[name] = .manual("authorized_keys there is not writable; add this line by hand:",
+                                                       text: jsonString(r["line"]) ?? line)
+                        }
                     } else {
-                        keyResults[name] = .manual("authorized_keys there is not writable; add this line by hand:",
-                                                   text: jsonString(r["line"]) ?? line)
+                        keyResults[name] = .failed(jsonString(r?["error"]) ?? "no answer")
                     }
-                } else {
-                    keyResults[name] = .failed(jsonString(r?["error"]) ?? "no answer")
                 }
             }
         }
@@ -1376,15 +1412,19 @@ struct PairPhoneSheet: View {
             host: device.host,
             device: device.name,
             revokeRemoteKey: { host, name, done in
+                let requestJSON = JSON.encode(["op": "revoke_device", "name": host, "device": name])
                 DispatchQueue.global(qos: .userInitiated).async {
-                    let r = Core.shared.remoteCall(["op": "revoke_device", "name": host, "device": name])
-                    let err = (r as? [String: Any])?["error"] as? String ?? (r == nil ? "no answer" : nil)
+                    let responseJSON = Core.shared.remoteCallRaw(requestJSON)
                     DispatchQueue.main.async {
-                        if let err {
-                            done(.failure(NSError(domain: "PhonePairing", code: 1,
-                                                  userInfo: [NSLocalizedDescriptionKey: err])))
-                        } else {
-                            done(.success(()))
+                        MainActor.assumeIsolated {
+                            let r = responseJSON.flatMap(JSON.decode)
+                            let err = (r as? [String: Any])?["error"] as? String ?? (r == nil ? "no answer" : nil)
+                            if let err {
+                                done(.failure(NSError(domain: "PhonePairing", code: 1,
+                                                      userInfo: [NSLocalizedDescriptionKey: err])))
+                            } else {
+                                done(.success(()))
+                            }
                         }
                     }
                 }
@@ -1409,7 +1449,9 @@ struct PairPhoneSheet: View {
         DispatchQueue.global(qos: .userInitiated).async {
             let probe = Core.shared.remoteCall(["op": "local_probe"]) as? [String: Any]
             let ready = probe?["found"] as? Bool == true && probe?["protocol_ok"] as? Bool == true
-            DispatchQueue.main.async { cliReady = ready }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { cliReady = ready }
+            }
         }
     }
 
@@ -1431,16 +1473,20 @@ struct PairPhoneSheet: View {
             case .ready:
                 conn.cancel()
                 DispatchQueue.main.async {
-                    guard remoteLoginGeneration == gen else { return }
-                    remoteLogin = true
-                    remoteLoginProbe = nil
+                    MainActor.assumeIsolated {
+                        guard remoteLoginGeneration == gen else { return }
+                        remoteLogin = true
+                        remoteLoginProbe = nil
+                    }
                 }
             case .failed, .waiting:
                 conn.cancel()
                 DispatchQueue.main.async {
-                    guard remoteLoginGeneration == gen else { return }
-                    remoteLogin = false
-                    remoteLoginProbe = nil
+                    MainActor.assumeIsolated {
+                        guard remoteLoginGeneration == gen else { return }
+                        remoteLogin = false
+                        remoteLoginProbe = nil
+                    }
                 }
             default:
                 break

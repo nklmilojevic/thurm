@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class ChromeTests: XCTestCase {
     /// At the full dim, the dimmed pane's background is the sidebar and gutter color.
     func testFullDimLandsOnSurface() {

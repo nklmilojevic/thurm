@@ -3,19 +3,20 @@ import XCTest
 @testable import Thurm
 
 /// The Dock badge counts the agents of panes the app knows; a pane once closed stays gone.
+@MainActor
 final class DockBadgeTests: XCTestCase {
-    private let manager = SessionManager.shared
+    private var manager: SessionManager { SessionManager.shared }
     private let key = PaneKey(localHost, 900_001)
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         manager.panes[key] = nil
         manager.updateDockBadge()
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func info(alive: Bool) -> [String: Any] {

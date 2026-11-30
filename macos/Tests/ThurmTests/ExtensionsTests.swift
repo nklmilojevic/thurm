@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class ExtensionsTests: XCTestCase {
     /// Without the daemon's actions the menu has the config's commands; with them, every
     /// action but the app's own, and the daemon's bindings of the app's actions join
@@ -203,22 +204,18 @@ final class ExtensionsTests: XCTestCase {
             ext.forwardReplies = saved.1
             ext.forwardRequestDone = saved.2
         }
-        let lock = NSLock()
-        var calls: [String] = []
-        ext.remoteCall = { op in
-            lock.lock()
-            calls.append(jsonString(op["op"]) ?? "")
-            lock.unlock()
-            return ["error": "not in a test"]
+        let calls = Locked<[String]>([])
+        ext.remoteCall = { json in
+            let op = (JSON.decode(json) as? [String: Any]) ?? [:]
+            calls.withLock { $0.append(jsonString(op["op"]) ?? "") }
+            return JSON.encode(["error": "not in a test"])
         }
         var replies: [UInt64: [[String: Any]]] = [:]
         var finished: Set<UInt64> = []
         ext.forwardReplies = { r in replies[jsonUInt64(r["id"]) ?? 0, default: []].append(r) }
         ext.forwardRequestDone = { finished.insert($0) }
         func seen() -> [String] {
-            lock.lock()
-            defer { lock.unlock() }
-            return calls
+            calls.withLock { $0 }
         }
         func event(_ name: String, _ payload: [String: Any]) -> [String: Any] {
             ["name": name, "payload": JSON.encode(payload)]
@@ -278,27 +275,26 @@ final class ExtensionsTests: XCTestCase {
         // Every open asks for the browser: only one that is answered opens it.
         var browsed: [String] = []
         ext.browse = { browsed.append($0.absoluteString) }
-        let lock = NSLock()
-        var calls: [String] = []
-        var cancelOnCall: UInt64?
-        var openResult: [String: Any] = [:]
-        ext.remoteCall = { op in
+        let state = Locked<(calls: [String], cancelOnCall: UInt64?, openResultJSON: String)>(([], nil, "{}"))
+        ext.remoteCall = { json in
+            let op = (JSON.decode(json) as? [String: Any]) ?? [:]
             let name = jsonString(op["op"]) ?? ""
-            lock.lock()
-            calls.append(name == "forward_close" ? "close \(jsonUInt64(op["id"]) ?? 0)" : name)
-            let cancel = cancelOnCall
-            let result = openResult
-            lock.unlock()
+            let (cancel, resultJSON) = state.withLock { s -> (UInt64?, String) in
+                s.calls.append(name == "forward_close" ? "close \(jsonUInt64(op["id"]) ?? 0)" : name)
+                return (s.cancelOnCall, s.openResultJSON)
+            }
             // The check passed; the daemon's cancel reaches the app now, before the open does
             // anything.
             if name == "forward_open", let cancel {
                 DispatchQueue.main.sync {
-                    ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": cancel])])
+                    MainActor.assumeIsolated {
+                        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": cancel])])
+                    }
                 }
             }
             switch name {
-            case "forward_open", "forward_get": return result
-            default: return ["id": 0]
+            case "forward_open", "forward_get": return resultJSON
+            default: return JSON.encode(["id": 0])
             }
         }
         var replies: [UInt64: [[String: Any]]] = [:]
@@ -309,11 +305,12 @@ final class ExtensionsTests: XCTestCase {
         /// the plugin was answered.
         func open(_ id: UInt64, result: [String: Any], cancel: Bool,
                   calls expected: Int) -> (calls: [String], replies: [[String: Any]]) {
-            lock.lock()
-            calls = []
-            cancelOnCall = cancel ? id : nil
-            openResult = result
-            lock.unlock()
+            let resultJSON = JSON.encode(result)
+            state.withLock { s in
+                s.calls = []
+                s.cancelOnCall = cancel ? id : nil
+                s.openResultJSON = resultJSON
+            }
             ext.handle(["name": "ui.request", "payload": JSON.encode(
                 ["kind": "forward_open", "id": id, "host": "undo-test", "port": 5173, "browse": true])])
             let deadline = Date().addingTimeInterval(5)
@@ -323,17 +320,13 @@ final class ExtensionsTests: XCTestCase {
             XCTAssertTrue(finished.contains(id), "request \(id) never finished")
             // A forward it opened is closed off the main thread, after the request is done.
             func count() -> Int {
-                lock.lock()
-                defer { lock.unlock() }
-                return calls.count
+                state.withLock { $0.calls.count }
             }
             while count() < expected, Date() < deadline {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.02))
             }
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-            lock.lock()
-            defer { lock.unlock() }
-            return (calls, replies[id] ?? [])
+            return state.withLock { ($0.calls, replies[id] ?? []) }
         }
         let opened: [String: Any] = ["id": 71, "host": "undo-test", "remote_port": 5173, "local_port": 5173,
                                      "url": "http://localhost:5173/", "new": true]
@@ -378,32 +371,33 @@ final class ExtensionsTests: XCTestCase {
         }
         let opened: [String: Any] = ["id": 91, "host": "close-test", "remote_port": 5173, "local_port": 5173,
                                      "url": "http://localhost:5173/", "new": true]
-        let lock = NSLock()
-        var calls: [String] = []
-        var cancelOnCall: UInt64? = 931
-        ext.remoteCall = { op in
+        let openedJSON = JSON.encode(opened)
+        let state = Locked<(calls: [String], cancelOnCall: UInt64?)>(([], 931))
+        ext.remoteCall = { json in
+            let op = (JSON.decode(json) as? [String: Any]) ?? [:]
             let name = jsonString(op["op"]) ?? ""
-            lock.lock()
-            calls.append(name)
-            let cancel = cancelOnCall
-            cancelOnCall = nil
-            lock.unlock()
+            let cancel = state.withLock { s -> UInt64? in
+                s.calls.append(name)
+                let c = s.cancelOnCall
+                s.cancelOnCall = nil
+                return c
+            }
             if name == "forward_open", let cancel {
                 DispatchQueue.main.sync {
-                    ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": cancel])])
+                    MainActor.assumeIsolated {
+                        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": cancel])])
+                    }
                 }
             }
             // The close takes a while (its listeners let go).
             if name == "forward_close" { closing.wait() }
-            return name == "forward_close" ? ["id": 0] : opened
+            return name == "forward_close" ? JSON.encode(["id": 0]) : openedJSON
         }
         var finished: Set<UInt64> = []
         ext.forwardReplies = { _ in }
         ext.forwardRequestDone = { finished.insert($0) }
         func seen() -> [String] {
-            lock.lock()
-            defer { lock.unlock() }
-            return calls
+            state.withLock { $0.calls }
         }
         func run(until done: () -> Bool) {
             let deadline = Date().addingTimeInterval(5)
@@ -444,21 +438,21 @@ final class ExtensionsTests: XCTestCase {
         }
         let opened: [String: Any] = ["id": 81, "host": "browse-test", "remote_port": 5173, "local_port": 5174,
                                      "url": "http://localhost:5174/app", "new": true]
-        let lock = NSLock()
-        var now: Any = ["error": "no forward 81"]
-        ext.remoteCall = { op in
-            lock.lock()
-            defer { lock.unlock() }
-            return jsonString(op["op"]) == "forward_get" ? now : opened
+        let openedJSON = JSON.encode(opened)
+        let nowJSON = Locked<String>(JSON.encode(["error": "no forward 81"]))
+        ext.remoteCall = { json in
+            let op = (JSON.decode(json) as? [String: Any]) ?? [:]
+            return nowJSON.withLock { current in
+                jsonString(op["op"]) == "forward_get" ? current : openedJSON
+            }
         }
         var browsed: [String] = []
         var replies: [[String: Any]] = []
         ext.browse = { browsed.append($0.absoluteString) }
         ext.forwardReplies = { replies.append($0) }
         func open(_ id: UInt64, while state: Any) {
-            lock.lock()
-            now = state
-            lock.unlock()
+            let stateJSON = JSON.encode(state)
+            nowJSON.withLock { $0 = stateJSON }
             replies = []
             ext.handle(["name": "ui.request", "payload": JSON.encode(
                 ["kind": "forward_open", "id": id, "host": "browse-test", "port": 5173, "browse": true])])
@@ -495,34 +489,32 @@ final class ExtensionsTests: XCTestCase {
             ext.forwardRequestDone = saved.2
             ext.forwardsNow([])
         }
-        let lock = NSLock()
-        var closesEnded = 0
-        ext.remoteCall = { op in
+        let closesEnded = Locked<Int>(0)
+        ext.remoteCall = { json in
+            let op = (JSON.decode(json) as? [String: Any]) ?? [:]
             switch jsonString(op["op"]) {
             case "forward_close":
                 Thread.sleep(forTimeInterval: 0.5)
-                lock.lock()
-                closesEnded += 1
-                lock.unlock()
-                return ["id": op["id"] ?? 0]
+                closesEnded.withLock { $0 += 1 }
+                return JSON.encode(["id": op["id"] ?? 0])
             case "forward_open":
                 // Given up on while it opens.
                 DispatchQueue.main.sync {
-                    ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 932])])
+                    MainActor.assumeIsolated {
+                        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 932])])
+                    }
                 }
-                return ["id": 91, "host": "slow-close", "remote_port": 5173, "local_port": 5173,
-                        "url": "http://localhost:5173/", "new": true]
+                return JSON.encode(["id": 91, "host": "slow-close", "remote_port": 5173, "local_port": 5173,
+                                    "url": "http://localhost:5173/", "new": true])
             default:
-                return ["error": "not in a test"]
+                return JSON.encode(["error": "not in a test"])
             }
         }
         var finished: Set<UInt64> = []
         ext.forwardReplies = { _ in }
         ext.forwardRequestDone = { finished.insert($0) }
         func ended() -> Int {
-            lock.lock()
-            defer { lock.unlock() }
-            return closesEnded
+            closesEnded.withLock { $0 }
         }
 
         let start = Date()
@@ -622,4 +614,20 @@ final class ExtensionsTests: XCTestCase {
 private final class PaneActionView: NSView {
     override var acceptsFirstResponder: Bool { true }
     @objc func splitForTest(_ sender: Any?) {}
+}
+
+private final class Locked<Value: Sendable>: @unchecked Sendable {
+    // Synchronizes test state read/written across MainActor test assertions and `Extensions.remoteCall` worker threads.
+    private let lock = NSLock()
+    private var value: Value
+
+    init(_ value: Value) {
+        self.value = value
+    }
+
+    func withLock<R>(_ body: (inout Value) -> R) -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&value)
+    }
 }
