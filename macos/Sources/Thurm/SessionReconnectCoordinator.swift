@@ -273,6 +273,7 @@ extension SessionManager {
         }
         // Remote daemons keep their panes; only the tunnels close.
         Remotes.shared.stop()
+        Core.shared.clearRetained()
         Core.shared.disconnectAll()
         SecureInput.shared.releaseAll()
     }

@@ -795,6 +795,7 @@ impl Daemon {
                                     log::warn!("pane {id}: {error}");
                                     st.term
                                         .print(&format!("\r\n[agent resume skipped: {error}]\r\n"));
+                                    st.invalidate_ring();
                                 }
                             }
                         }
@@ -821,11 +822,13 @@ impl Daemon {
                                     if d.resume.is_some()
                                         && let Some(pane) = self.pane(id)
                                     {
-                                        pane.state.lock().term.print(&format!(
+                                        let mut st = pane.state.lock();
+                                        st.term.print(&format!(
                                             "\r\n[{} not resumed: its session is unknown and \
                                              other panes ran it here]\r\n",
                                             d.name
                                         ));
+                                        st.invalidate_ring();
                                     }
                                     None
                                 }

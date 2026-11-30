@@ -92,6 +92,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_PROGRAM_RESUME,
     CAP_GIT_DIFF,
     CAP_AGENT_STREAM,
+    CAP_DELTA_ATTACH,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -137,6 +138,11 @@ pub const CAP_GIT_DIFF: &str = "git-diff";
 /// The daemon answers [`Request::SubscribeAgent`], [`Request::UnsubscribeAgent`] and
 /// [`Request::AgentStreamPage`], and pushes [`Event::AgentStream`] deltas for subscribed panes.
 pub const CAP_AGENT_STREAM: &str = "agent-stream";
+
+/// The daemon retains a bounded per-pane output ring and answers [`Request::SubscribeSince`]
+/// with [`Event::AttachDelta`] sequence anchors and missed-byte deltas when still retained,
+/// falling back seamlessly to [`Event::Attach`] otherwise.
+pub const CAP_DELTA_ATTACH: &str = "delta-attach";
 
 /// How a [`Request::DownloadBegin`] error for a path with nothing at it ends, so a client can
 /// tell "not there" from every other failure.
@@ -738,6 +744,13 @@ pub enum Request {
         #[serde(default)]
         limit: Option<u32>,
     },
+    /// Subscribe to `pane` resuming from output stream sequence `since_seq` if still retained
+    /// in the daemon's output ring; falls back seamlessly to [`Event::Attach`] when unavailable.
+    /// Requires [`CAP_DELTA_ATTACH`].
+    SubscribeSince {
+        pane: PaneId,
+        since_seq: u64,
+    },
 }
 
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
@@ -1172,6 +1185,15 @@ pub enum Event {
         size: PaneSize,
         seq: u32,
         total: u32,
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+    },
+    /// Sequence anchor (when `data` is empty immediately after [`Event::Attach`]) or missed
+    /// terminal output delta up to `seq` (in response to [`Request::SubscribeSince`]). Sent only
+    /// to clients with [`CAP_DELTA_ATTACH`].
+    AttachDelta {
+        pane: PaneId,
+        seq: u64,
         #[serde(with = "bytes")]
         data: Vec<u8>,
     },

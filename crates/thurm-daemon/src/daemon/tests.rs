@@ -3489,6 +3489,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 resume: crate::program_resume::ProgramResumeState::default(),
                 compress_activity: 0,
                 compress_done: false,
+                ring: OutputRing::new(),
             }),
         });
         (pane, read_end, write_end)
@@ -3979,6 +3980,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             resume: crate::program_resume::ProgramResumeState::default(),
             compress_activity: 0,
             compress_done: false,
+            ring: OutputRing::new(),
         }),
     });
     daemon.panes.lock().insert(pane_id, pane.clone());
@@ -4675,4 +4677,312 @@ fn reattach_during_subscribe_offlock_still_delivers_size_owner() {
 
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn output_ring_coalesces_slices_and_tracks_bounds() {
+    let mut ring = OutputRing::with_base_seq(1000);
+    assert_eq!(ring.head_seq(), 1000);
+    assert_eq!(ring.delta_since(1000), Some(Vec::new()));
+
+    ring.push_output(b"hello ");
+    ring.push_output(b"world!");
+    assert_eq!(ring.entry_count(), 1);
+    assert_eq!(ring.head_seq(), 1012);
+    assert_eq!(ring.min_seq(), 1000);
+
+    // Slice from middle of coalesced chunk.
+    assert_eq!(
+        ring.delta_since(1006),
+        Some(vec![DeltaStep::Output {
+            end_seq: 1012,
+            data: b"world!".to_vec(),
+        }])
+    );
+    assert_eq!(ring.delta_since(1012), Some(Vec::new()));
+}
+
+#[test]
+fn output_ring_eviction_and_oversized_push() {
+    let mut ring = OutputRing::with_base_seq(500);
+    // Push > OUTPUT_RING_BYTES in 50 KiB chunks to exercise byte eviction.
+    let chunk = vec![b'x'; 50 * 1024];
+    for _ in 0..100 {
+        ring.push_output(&chunk);
+    }
+    assert!(ring.total_bytes() <= OUTPUT_RING_BYTES);
+    assert!(ring.min_seq() > 500);
+    assert!(ring.delta_since(500).is_none());
+    assert!(ring.delta_since(ring.min_seq() - 1).is_none());
+    let steps = ring.delta_since(ring.min_seq()).unwrap();
+    let total_replay: usize = steps
+        .iter()
+        .map(|s| match s {
+            DeltaStep::Output { data, .. } => data.len(),
+            DeltaStep::Resize(_) => 0,
+        })
+        .sum();
+    assert_eq!(total_replay as u64, ring.head_seq() - ring.min_seq());
+
+    // Exercise MAX_RING_ENTRIES cap via push_resize.
+    let mut entry_ring = OutputRing::with_base_seq(100);
+    let sz = PaneSize {
+        cols: 80,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    for i in 0..(MAX_RING_ENTRIES + 25) {
+        entry_ring.push_resize(PaneSize {
+            cols: (80 + (i % 10)) as u16,
+            ..sz
+        });
+    }
+    assert_eq!(entry_ring.entry_count(), MAX_RING_ENTRIES);
+    assert_eq!(entry_ring.min_seq(), 100 + 25);
+    assert!(entry_ring.delta_since(124).is_none());
+    assert_eq!(
+        entry_ring.delta_since(125).unwrap().len(),
+        MAX_RING_ENTRIES
+    );
+
+    // Single push exceeding OUTPUT_RING_BYTES retains exact tail.
+    let mut big_ring = OutputRing::with_base_seq(2000);
+    let mut huge = vec![b'a'; OUTPUT_RING_BYTES + 123];
+    for (i, b) in huge.iter_mut().enumerate() {
+        *b = (i % 251) as u8;
+    }
+    big_ring.push_output(&huge);
+    assert_eq!(big_ring.total_bytes(), OUTPUT_RING_BYTES);
+    assert_eq!(
+        big_ring.head_seq(),
+        2000 + (OUTPUT_RING_BYTES + 123) as u64
+    );
+    assert_eq!(big_ring.min_seq(), 2000 + 123);
+    let replay = big_ring.delta_since(big_ring.min_seq()).unwrap();
+    let joined: Vec<u8> = replay
+        .into_iter()
+        .flat_map(|s| match s {
+            DeltaStep::Output { data, .. } => data,
+            DeltaStep::Resize(_) => Vec::new(),
+        })
+        .collect();
+    assert_eq!(joined, huge[123..]);
+}
+
+#[test]
+fn output_ring_interleaved_resize_and_chunking() {
+    let mut ring = OutputRing::with_base_seq(10_000);
+    ring.push_output(b"before");
+    let seq_before_resize = ring.head_seq();
+    let new_size = PaneSize {
+        cols: 120,
+        rows: 40,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    ring.push_resize(new_size);
+    ring.push_output(&vec![b'z'; ATTACH_DELTA_CHUNK + 42]);
+
+    let steps = ring.delta_since(10_002).unwrap();
+    assert_eq!(steps.len(), 4);
+    assert_eq!(
+        steps[0],
+        DeltaStep::Output {
+            end_seq: 10_006,
+            data: b"fore".to_vec(),
+        }
+    );
+    assert_eq!(steps[1], DeltaStep::Resize(new_size));
+    assert_eq!(
+        steps[2],
+        DeltaStep::Output {
+            end_seq: 10_007 + ATTACH_DELTA_CHUNK as u64,
+            data: vec![b'z'; ATTACH_DELTA_CHUNK],
+        }
+    );
+    assert_eq!(
+        steps[3],
+        DeltaStep::Output {
+            end_seq: 10_007 + ATTACH_DELTA_CHUNK as u64 + 42,
+            data: vec![b'z'; 42],
+        }
+    );
+
+    // Since right before resize with no preceding bytes emits Resize first.
+    let from_resize = ring.delta_since(seq_before_resize).unwrap();
+    assert_eq!(from_resize[0], DeltaStep::Resize(new_size));
+}
+
+#[test]
+fn output_ring_invalidate_gap_and_overflow_bounds() {
+    let mut ring = OutputRing::with_base_seq(5000);
+    ring.push_output(b"pre-reset");
+    let old_head = ring.head_seq();
+    ring.invalidate();
+    assert_eq!(ring.total_bytes(), 0);
+    assert_eq!(ring.entry_count(), 0);
+    assert_eq!(ring.min_seq(), old_head + INVALIDATE_SEQ_GAP);
+    assert_eq!(ring.head_seq(), old_head + INVALIDATE_SEQ_GAP);
+    assert!(ring.delta_since(old_head).is_none());
+
+    // Even if an active client kept receiving OUTPUT_RING_BYTES after invalidate, its seq cannot
+    // overlap [min_seq, head_seq].
+    let post = vec![b'p'; OUTPUT_RING_BYTES];
+    ring.push_output(&post);
+    assert!(ring.delta_since(old_head + OUTPUT_RING_BYTES as u64).is_none());
+
+    // Adversarial queries.
+    assert!(ring.delta_since(0).is_none());
+    assert!(ring.delta_since(u64::MAX).is_none());
+    assert!(ring.delta_since(ring.head_seq() + 1).is_none());
+
+    // Overflow near u64::MAX reseeds cleanly without panic.
+    let mut max_ring = OutputRing::with_base_seq(u64::MAX - 2);
+    max_ring.push_output(b"overflow");
+    assert!(max_ring.head_seq() < (1u64 << 50));
+    assert_eq!(max_ring.min_seq(), max_ring.head_seq());
+}
+
+#[test]
+fn message_weights_counts_attach_delta_as_output() {
+    let msg = ServerMessage::Event(Event::AttachDelta {
+        pane: 1,
+        seq: 42,
+        data: vec![b'd'; 1234],
+    });
+    assert_eq!(message_weights(&msg), (true, 1234));
+}
+
+#[test]
+fn pending_attach_with_concurrent_output_anchors_exact_seq_without_double_counting() {
+    let dir = std::env::temp_dir().join(format!("thurm-pending-delta-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    client.delta_attach.store(true, Ordering::Relaxed);
+    daemon.handle(
+        &client,
+        1,
+        Request::CreatePane(CreatePane {
+            command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+            ..Default::default()
+        }),
+    );
+    let Response::PaneCreated { pane } = recv_response(&rx, 1, Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    let p = daemon.pane(pane).unwrap();
+
+    // Pre-seed ring with initial bytes, then capture PendingAttach off-lock.
+    let pending = {
+        let mut st = p.state.lock();
+        st.ring.push_output(b"initial");
+        st.prepare_attach(&p, vec![(client.clone(), true)])
+            .expect("pending attach")
+    };
+    let snap_seq = pending.attach_seq;
+
+    // While PendingAttach serializes off-lock, live output advances ring AND buffers into Attaching.
+    {
+        let mut st = p.state.lock();
+        let data = b"concurrent-live".to_vec();
+        st.ring.push_output(&data);
+        let next = daemon.forward_output(&p, &mut st, data);
+        assert!(next.is_none());
+    }
+
+    pending.commit();
+    let head_after = p.state.lock().ring.head_seq();
+
+    let mut events = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        if let ServerMessage::Event(ev) = msg {
+            events.push(ev);
+        }
+    }
+    let attach_idx = events
+        .iter()
+        .position(|e| matches!(e, Event::Attach { pane: ep, .. } if *ep == pane))
+        .expect("Event::Attach emitted");
+    assert!(
+        matches!(
+            events.get(attach_idx + 1),
+            Some(Event::AttachDelta { pane: ep, seq, data })
+                if *ep == pane && *seq == snap_seq && data.is_empty()
+        ),
+        "anchor AttachDelta must follow Attach immediately with snap_seq: {events:?}"
+    );
+    let buffered_bytes: usize = events[attach_idx + 2..]
+        .iter()
+        .filter_map(|e| match e {
+            Event::Output { pane: ep, data } if *ep == pane => Some(data.len()),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(buffered_bytes, b"concurrent-live".len());
+    assert_eq!(snap_seq + buffered_bytes as u64, head_after);
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn send_lanes_preserves_fifo_order_for_attach_chunk_attach_delta_and_output() {
+    let queue = ClientSendQueue::new();
+    let rx = ClientReceiver {
+        queue: queue.clone(),
+    };
+    let client = Client::new_with_queue(1, queue);
+
+    // Pane 9 is not active (empty == true), so > 64 KiB AttachChunk goes to Lane::Bulk.
+    // Subsequent anchor AttachDelta, Output, and Resized for pane 9 must be demoted to Bulk
+    // behind AttachChunk rather than overtaking it in Lane::Normal.
+    client.send(ServerMessage::Event(Event::AttachChunk {
+        pane: 9,
+        size: PaneSize::default(),
+        seq: 0,
+        total: 1,
+        data: vec![b'a'; 65 * 1024],
+    }));
+    client.send(ServerMessage::Event(Event::AttachDelta {
+        pane: 9,
+        seq: 555,
+        data: Vec::new(),
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: 9,
+        data: b"after".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::Resized {
+        pane: 9,
+        size: PaneSize::default(),
+    }));
+
+    let ev1 = rx.try_recv().unwrap();
+    let ev2 = rx.try_recv().unwrap();
+    let ev3 = rx.try_recv().unwrap();
+    let ev4 = rx.try_recv().unwrap();
+    assert!(matches!(
+        ev1,
+        ServerMessage::Event(Event::AttachChunk { pane: 9, .. })
+    ));
+    assert!(matches!(
+        ev2,
+        ServerMessage::Event(Event::AttachDelta { pane: 9, seq: 555, .. })
+    ));
+    assert!(matches!(
+        ev3,
+        ServerMessage::Event(Event::Output { pane: 9, .. })
+    ));
+    assert!(matches!(
+        ev4,
+        ServerMessage::Event(Event::Resized { pane: 9, .. })
+    ));
 }

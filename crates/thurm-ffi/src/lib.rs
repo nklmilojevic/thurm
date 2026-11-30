@@ -303,6 +303,7 @@ type ImageKey = (PaneId, u32);
 struct LocalPane {
     term: Terminal,
     view: ClientView,
+    seq: Option<u64>,
 }
 
 impl LocalPane {
@@ -322,7 +323,7 @@ impl LocalPane {
 struct LocalEntry {
     key_state: AtomicU32,
     key_enc: Mutex<StandaloneKeyEncoder>,
-    pane: Mutex<LocalPane>,
+    pane: Mutex<Option<LocalPane>>,
     compress_activity: AtomicU64,
     compress_scheduled: AtomicBool,
 }
@@ -334,7 +335,7 @@ impl LocalEntry {
         Arc::new(Self {
             key_state: AtomicU32::new(state),
             key_enc: Mutex::new(StandaloneKeyEncoder::new()),
-            pane: Mutex::new(local),
+            pane: Mutex::new(Some(local)),
             compress_activity: AtomicU64::new(activity),
             compress_scheduled: AtomicBool::new(false),
         })
@@ -343,6 +344,62 @@ impl LocalEntry {
     fn sync_key_state(&self, term: &mut Terminal) {
         self.key_state.store(term.key_state_bits(), Ordering::Release);
     }
+}
+
+const RETAIN_TTL: Duration = Duration::from_secs(120);
+#[cfg(feature = "mobile")]
+const MAX_RETAINED_PANES: usize = 16;
+#[cfg(not(feature = "mobile"))]
+const MAX_RETAINED_PANES: usize = 64;
+
+type RetainedKey = (String, u32, PaneId);
+
+struct RetainedPane {
+    entry: Arc<LocalEntry>,
+    retained_at: Instant,
+}
+
+fn retained_panes() -> &'static Mutex<HashMap<RetainedKey, RetainedPane>> {
+    static MAP: OnceLock<Mutex<HashMap<RetainedKey, RetainedPane>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn prune_retained_locked(map: &mut HashMap<RetainedKey, RetainedPane>) {
+    map.retain(|_, v| v.retained_at.elapsed() < RETAIN_TTL);
+    while map.len() > MAX_RETAINED_PANES {
+        let oldest = map
+            .iter()
+            .min_by_key(|(_, v)| v.retained_at)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => {
+                map.remove(&k);
+            }
+            None => break,
+        }
+    }
+}
+
+fn pop_retained(retention_key: &str, daemon_pid: u32, pane: PaneId) -> Option<Arc<LocalEntry>> {
+    if retention_key.is_empty() || daemon_pid == 0 {
+        return None;
+    }
+    let mut map = retained_panes().lock();
+    prune_retained_locked(&mut map);
+    map.remove(&(retention_key.to_owned(), daemon_pid, pane))
+        .map(|r| r.entry)
+}
+
+fn remove_retained_pane(retention_key: Option<&str>, daemon_pid: u32, pane: PaneId) {
+    let Some(key) = retention_key else {
+        return;
+    };
+    if key.is_empty() || daemon_pid == 0 {
+        return;
+    }
+    retained_panes()
+        .lock()
+        .remove(&(key.to_owned(), daemon_pid, pane));
 }
 
 struct Engine {
@@ -376,6 +433,9 @@ struct Subscriptions {
     pending_attach: HashSet<PaneId>,
     /// Panes whose cancelled in-flight `Subscribe` should discard a late `Event::Attach`.
     discard_attach: HashSet<PaneId>,
+    /// Panes for which a single self-healing `Request::Subscribe` fallback has been sent during
+    /// the current attach generation.
+    fallback_sent: HashSet<PaneId>,
     /// Per-pane generation bumped on subscribe/unsubscribe/evict/remove so stale in-flight
     /// `Event::Attach` replays cannot resurrect an evicted pane.
     sub_gen: HashMap<PaneId, u64>,
@@ -406,6 +466,7 @@ impl Subscriptions {
 
     fn note_subscribe_sent(&mut self, pane: PaneId) {
         self.discard_attach.remove(&pane);
+        self.fallback_sent.remove(&pane);
         self.pending_attach.insert(pane);
         self.bump_gen(pane);
     }
@@ -414,6 +475,7 @@ impl Subscriptions {
         if self.pending_attach.remove(&pane) {
             self.discard_attach.insert(pane);
         }
+        self.fallback_sent.remove(&pane);
         self.bump_gen(pane);
     }
 
@@ -423,6 +485,7 @@ impl Subscriptions {
         self.subscribed.remove(&pane);
         self.pending_attach.remove(&pane);
         self.discard_attach.remove(&pane);
+        self.fallback_sent.remove(&pane);
         self.bump_gen(pane);
     }
 
@@ -432,6 +495,7 @@ impl Subscriptions {
         self.subscribed.clear();
         self.pending_attach.clear();
         self.discard_attach.clear();
+        self.fallback_sent.clear();
         self.sub_gen.clear();
         self.clear_gen = self.clear_gen.wrapping_add(1);
     }
@@ -443,6 +507,7 @@ impl Subscriptions {
             };
             let was_subscribed = self.subscribed.remove(&old);
             shared.locals.lock().remove(&old);
+            shared.retained_pending.lock().remove(&old);
             shared.pending_attach_chunks.lock().remove(&old);
             sync_timer_worker().cancel_pane(shared.id, old);
             if was_subscribed {
@@ -483,9 +548,14 @@ struct Shared {
     images: Mutex<HashMap<(PaneId, u32), Arc<ImageSlot>>>,
     locked_images: Mutex<HashMap<ImageKey, LockedImage>>,
     locals: Mutex<HashMap<PaneId, Arc<LocalEntry>>>,
+    retained_pending: Mutex<HashMap<PaneId, Arc<LocalEntry>>>,
     subs: Mutex<Subscriptions>,
     pending_attach_chunks: Mutex<HashMap<PaneId, AttachChunks>>,
     engine: Mutex<Engine>,
+    retention_key: Mutex<Option<String>>,
+    daemon_pid: AtomicU32,
+    delta_attach: AtomicBool,
+    client: OnceLock<Weak<Client>>,
 }
 
 impl Default for Shared {
@@ -497,6 +567,7 @@ impl Default for Shared {
             images: Default::default(),
             locked_images: Default::default(),
             locals: Default::default(),
+            retained_pending: Default::default(),
             subs: Default::default(),
             pending_attach_chunks: Default::default(),
             engine: Mutex::new(Engine {
@@ -504,6 +575,10 @@ impl Default for Shared {
                 dark: true,
                 preview: None,
             }),
+            retention_key: Mutex::new(None),
+            daemon_pid: AtomicU32::new(0),
+            delta_attach: AtomicBool::new(false),
+            client: OnceLock::new(),
         }
     }
 }
@@ -517,6 +592,61 @@ impl Drop for Shared {
 impl Shared {
     fn local_entry(&self, pane: PaneId) -> Option<Arc<LocalEntry>> {
         self.locals.lock().get(&pane).cloned()
+    }
+
+    fn set_retention_key(&self, key: Option<String>) {
+        *self.retention_key.lock() = key.filter(|s| !s.is_empty());
+    }
+
+    /// Moves all local terminals carrying a valid sequence number into [`RETAINED_PANES`] on
+    /// disconnect so a prompt reconnect can catch up with `SubscribeSince`. Never blocks or holds
+    /// `RETAINED_PANES` across `Shared`/`LocalEntry` locks, and is a no-op when no panes were
+    /// attached (preserving Happy-Eyeballs loser disconnects).
+    fn stash_retained(&self) {
+        let mut entries: Vec<(PaneId, Arc<LocalEntry>)> = self.locals.lock().drain().collect();
+        entries.extend(self.retained_pending.lock().drain());
+        if entries.is_empty() {
+            return;
+        }
+        if !self.delta_attach.load(Ordering::Acquire) {
+            return;
+        }
+        let daemon_pid = self.daemon_pid.load(Ordering::Acquire);
+        let Some(retention_key) = self.retention_key.lock().clone() else {
+            return;
+        };
+        if retention_key.is_empty() || daemon_pid == 0 {
+            return;
+        }
+        let mut ready = Vec::with_capacity(entries.len());
+        for (pane, entry) in entries {
+            let mut guard = entry.pane.lock();
+            let Some(mut local) = guard.take() else {
+                continue;
+            };
+            drop(guard);
+            if local.seq.is_none() {
+                continue;
+            }
+            local.view = ClientView::new();
+            entry.compress_scheduled.store(false, Ordering::Release);
+            ready.push((pane, LocalEntry::new(local)));
+        }
+        if ready.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = retained_panes().lock();
+        for (pane, entry) in ready {
+            map.insert(
+                (retention_key.clone(), daemon_pid, pane),
+                RetainedPane {
+                    entry,
+                    retained_at: now,
+                },
+            );
+        }
+        prune_retained_locked(&mut map);
     }
 
     fn is_warm(&self, pane: PaneId) -> bool {
@@ -553,7 +683,10 @@ impl Shared {
         };
         let entries: Vec<Arc<LocalEntry>> = self.locals.lock().values().cloned().collect();
         for entry in entries {
-            let mut l = entry.pane.lock();
+            let mut guard = entry.pane.lock();
+            let Some(l) = guard.as_mut() else {
+                continue;
+            };
             l.term.set_config(cfg.clone());
             l.view.invalidate();
             entry.sync_key_state(&mut l.term);
@@ -577,6 +710,7 @@ pub struct thurm_client {
 
 impl Drop for thurm_client {
     fn drop(&mut self) {
+        self.shared.stash_retained();
         sync_timer_worker().cancel_client(self.shared.id);
     }
 }
@@ -776,7 +910,13 @@ unsafe fn connect_to(
     });
     match connected {
         Ok(client) => {
-            unsafe { (*client).socket = Some(streams_on) };
+            unsafe {
+                (*client).shared.set_retention_key(Some(format!(
+                    "socket:{}",
+                    streams_on.display()
+                )));
+                (*client).socket = Some(streams_on);
+            }
             client
         }
         Err(e) => {
@@ -819,7 +959,7 @@ fn new_connection(
     let on_disc = move || {
         disc_shared.subs.lock().clear();
         disc_shared.pending_attach_chunks.lock().clear();
-        disc_shared.locals.lock().clear();
+        disc_shared.stash_retained();
         sync_timer_worker().cancel_client(disc_shared.id);
         emit_json(on_event, &disc_ctx, "\"Disconnected\"");
     };
@@ -830,6 +970,21 @@ fn new_connection(
             return Err(e);
         }
     };
+    let _ = shared.client.set(Arc::downgrade(&client));
+    shared.delta_attach.store(
+        client.has_capability(thurm_proto::CAP_DELTA_ATTACH),
+        Ordering::Release,
+    );
+    let daemon_pid = client
+        .hello
+        .lock()
+        .as_ref()
+        .and_then(|r| match r {
+            Response::Hello { daemon_pid, .. } => Some(*daemon_pid),
+            _ => None,
+        })
+        .unwrap_or(0);
+    shared.daemon_pid.store(daemon_pid, Ordering::Release);
     Ok(Box::into_raw(Box::new(thurm_client {
         client,
         shared,
@@ -1198,7 +1353,10 @@ fn run_sync_timer_worker(inner: Arc<TimerWorkerInner>) {
             match kind {
                 TimerKind::SyncFlush => {
                     let next = {
-                        let mut l = local.pane.lock();
+                        let mut guard = local.pane.lock();
+                        let Some(l) = guard.as_mut() else {
+                            continue;
+                        };
                         match l.term.sync_deadline() {
                             Some(d) if d > Instant::now() => Some(d),
                             Some(_) => {
@@ -1228,31 +1386,37 @@ fn run_sync_timer_worker(inner: Arc<TimerWorkerInner>) {
                 TimerKind::IdleCompress => {
                     let reschedule = match local.pane.try_lock() {
                         None => Some(Instant::now() + IDLE_COMPRESS_DELAY),
-                        Some(mut l) => {
-                            let elapsed = l.term.last_output.elapsed();
-                            if elapsed < IDLE_COMPRESS_DELAY {
-                                Some(Instant::now() + (IDLE_COMPRESS_DELAY - elapsed))
-                            } else {
-                                let act = l.term.compression_activity();
-                                let prev = local.compress_activity.swap(act, Ordering::AcqRel);
-                                if act != prev {
-                                    Some(Instant::now() + IDLE_COMPRESS_DELAY)
+                        Some(mut guard) => match guard.as_mut() {
+                            None => {
+                                local.compress_scheduled.store(false, Ordering::Release);
+                                None
+                            }
+                            Some(l) => {
+                                let elapsed = l.term.last_output.elapsed();
+                                if elapsed < IDLE_COMPRESS_DELAY {
+                                    Some(Instant::now() + (IDLE_COMPRESS_DELAY - elapsed))
                                 } else {
-                                    match l.term.compress_incremental() {
-                                        CompressOutcome::Pending => {
-                                            Some(Instant::now() + IDLE_COMPRESS_RETRY)
-                                        }
-                                        CompressOutcome::Complete
-                                        | CompressOutcome::Unsupported => {
-                                            local
-                                                .compress_scheduled
-                                                .store(false, Ordering::Release);
-                                            None
+                                    let act = l.term.compression_activity();
+                                    let prev = local.compress_activity.swap(act, Ordering::AcqRel);
+                                    if act != prev {
+                                        Some(Instant::now() + IDLE_COMPRESS_DELAY)
+                                    } else {
+                                        match l.term.compress_incremental() {
+                                            CompressOutcome::Pending => {
+                                                Some(Instant::now() + IDLE_COMPRESS_RETRY)
+                                            }
+                                            CompressOutcome::Complete
+                                            | CompressOutcome::Unsupported => {
+                                                local
+                                                    .compress_scheduled
+                                                    .store(false, Ordering::Release);
+                                                None
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
+                        },
                     };
                     if let Some(deadline) = reschedule {
                         sync_timer_worker().schedule_idle_compress(
@@ -1306,13 +1470,17 @@ fn apply_attach(
     let local = LocalEntry::new(LocalPane {
         term,
         view: ClientView::new(),
+        seq: None,
     });
     let should_fire = {
         let mut subs = shared.subs.lock();
         if subs.discard_attach.remove(&pane) || subs.gen_of(pane) != before_gen {
+            shared.retained_pending.lock().remove(&pane);
             return;
         }
         subs.pending_attach.remove(&pane);
+        subs.fallback_sent.remove(&pane);
+        shared.retained_pending.lock().remove(&pane);
         // Clear stale images before exposing the new LocalPane so a concurrent
         // thurm_grid_lock that snapshots the new LocalPane cannot have its fresh
         // images wiped out.
@@ -1323,6 +1491,27 @@ fn apply_attach(
     schedule_idle_compress(shared, pane, &local);
     if should_fire {
         fire_frame(on_frame, ctx, pane);
+    }
+}
+
+fn trigger_subscribe_fallback(shared: &Arc<Shared>, pane: PaneId) {
+    let Some(client) = shared.client.get().and_then(Weak::upgrade) else {
+        return;
+    };
+    let send = {
+        let mut subs = shared.subs.lock();
+        if subs.subscribed.contains(&pane) && subs.fallback_sent.insert(pane) {
+            subs.discard_attach.remove(&pane);
+            subs.pending_attach.insert(pane);
+            subs.bump_gen(pane);
+            true
+        } else {
+            false
+        }
+    };
+    if send {
+        shared.pending_attach_chunks.lock().remove(&pane);
+        send_checked(&client, Request::Subscribe { pane });
     }
 }
 
@@ -1382,6 +1571,68 @@ fn push_attach_chunk(
     }
 }
 
+fn promote_retained_pending(
+    shared: &Arc<Shared>,
+    pane: PaneId,
+    on_frame: thurm_frame_cb,
+    ctx: &Arc<CallbackCtx>,
+    mutate: impl FnOnce(&LocalEntry, &mut LocalPane) -> Result<Option<Instant>, ()>,
+) -> bool {
+    let (before_gen, entry) = {
+        let mut subs = shared.subs.lock();
+        let mut rp = shared.retained_pending.lock();
+        if !rp.contains_key(&pane) {
+            return false;
+        }
+        if subs.discard_attach.remove(&pane) {
+            rp.remove(&pane);
+            return true;
+        }
+        let Some(entry) = rp.remove(&pane) else {
+            return false;
+        };
+        (subs.gen_of(pane), entry)
+    };
+    let outcome = {
+        let mut guard = entry.pane.lock();
+        match guard.as_mut() {
+            Some(l) => mutate(&entry, l),
+            None => Err(()),
+        }
+    };
+    match outcome {
+        Ok(sync) => {
+            let should_fire = {
+                let mut subs = shared.subs.lock();
+                if subs.discard_attach.remove(&pane)
+                    || !subs.subscribed.contains(&pane)
+                    || subs.gen_of(pane) != before_gen
+                {
+                    return true;
+                }
+                subs.pending_attach.remove(&pane);
+                subs.fallback_sent.remove(&pane);
+                shared.images.lock().retain(|(p, _), _| *p != pane);
+                shared.locals.lock().insert(pane, entry.clone());
+                !subs.is_warm(pane)
+            };
+            schedule_idle_compress(shared, pane, &entry);
+            match sync {
+                Some(deadline) => {
+                    schedule_sync_flush(shared, pane, deadline, on_frame, ctx.clone());
+                }
+                None => {
+                    if should_fire {
+                        fire_frame(on_frame, ctx, pane);
+                    }
+                }
+            }
+        }
+        Err(()) => trigger_subscribe_fallback(shared, pane),
+    }
+    true
+}
+
 fn handle_event(
     shared: &Arc<Shared>,
     ev: Event,
@@ -1395,6 +1646,7 @@ fn handle_event(
             let before_gen = {
                 let mut subs = shared.subs.lock();
                 if subs.discard_attach.remove(&pane) {
+                    shared.retained_pending.lock().remove(&pane);
                     return;
                 }
                 subs.gen_of(pane)
@@ -1414,14 +1666,90 @@ fn handle_event(
                 apply_attach(shared, pane, size, state, before_gen, on_frame, ctx);
             }
         }
+        Event::AttachDelta { pane, seq, data } => {
+            if promote_retained_pending(shared, pane, on_frame, ctx, |entry, l| {
+                if l.seq
+                    .is_some_and(|s| s.checked_add(data.len() as u64) == Some(seq))
+                {
+                    l.term.advance(&data);
+                    l.drain(pane, &shared.images);
+                    l.seq = Some(seq);
+                    entry.sync_key_state(&mut l.term);
+                    Ok(l.term.sync_deadline())
+                } else {
+                    Err(())
+                }
+            }) {
+                return;
+            }
+            if let Some(local) = shared.local_entry(pane) {
+                enum DeltaResult {
+                    Anchor,
+                    Advanced(Option<Instant>),
+                    Mismatch,
+                    Missing,
+                }
+                let res = {
+                    let mut guard = local.pane.lock();
+                    match guard.as_mut() {
+                        None => DeltaResult::Missing,
+                        Some(l) => {
+                            if (l.seq.is_none() || l.seq == Some(seq)) && data.is_empty() {
+                                l.seq = Some(seq);
+                                DeltaResult::Anchor
+                            } else if l
+                                .seq
+                                .is_some_and(|s| s.checked_add(data.len() as u64) == Some(seq))
+                            {
+                                l.term.advance(&data);
+                                l.drain(pane, &shared.images);
+                                l.seq = Some(seq);
+                                local.sync_key_state(&mut l.term);
+                                DeltaResult::Advanced(l.term.sync_deadline())
+                            } else {
+                                l.seq = None;
+                                DeltaResult::Mismatch
+                            }
+                        }
+                    }
+                };
+                match res {
+                    DeltaResult::Anchor | DeltaResult::Missing => {}
+                    DeltaResult::Advanced(sync) => {
+                        schedule_idle_compress(shared, pane, &local);
+                        match sync {
+                            Some(deadline) => {
+                                schedule_sync_flush(shared, pane, deadline, on_frame, ctx.clone());
+                            }
+                            None => {
+                                if !shared.is_warm(pane) {
+                                    fire_frame(on_frame, ctx, pane);
+                                }
+                            }
+                        }
+                    }
+                    DeltaResult::Mismatch => trigger_subscribe_fallback(shared, pane),
+                }
+                return;
+            }
+            if shared.subs.lock().pending_attach.contains(&pane) {
+                trigger_subscribe_fallback(shared, pane);
+            }
+        }
         Event::Output { pane, data } => {
             let Some(local) = shared.local_entry(pane) else {
                 return;
             };
             let sync = {
-                let mut l = local.pane.lock();
+                let mut guard = local.pane.lock();
+                let Some(l) = guard.as_mut() else {
+                    return;
+                };
                 l.term.advance(&data);
                 l.drain(pane, &shared.images);
+                if let Some(s) = l.seq {
+                    l.seq = s.checked_add(data.len() as u64);
+                }
                 local.sync_key_state(&mut l.term);
                 l.term.sync_deadline()
             };
@@ -1440,8 +1768,14 @@ fn handle_event(
         Event::Resized { pane, size } => {
             if let Some(local) = shared.local_entry(pane) {
                 let held = {
-                    let mut l = local.pane.lock();
+                    let mut guard = local.pane.lock();
+                    let Some(l) = guard.as_mut() else {
+                        return;
+                    };
                     l.term.resize(size);
+                    if shared.delta_attach.load(Ordering::Acquire) {
+                        l.seq = l.seq.and_then(|s| s.checked_add(1));
+                    }
                     local.sync_key_state(&mut l.term);
                     l.term.sync_deadline()
                 };
@@ -1457,6 +1791,19 @@ fn handle_event(
                         }
                     }
                 }
+            } else {
+                let delta_attach = shared.delta_attach.load(Ordering::Acquire);
+                promote_retained_pending(shared, pane, on_frame, ctx, |entry, l| {
+                    l.term.resize(size);
+                    if delta_attach {
+                        l.seq = l.seq.and_then(|s| s.checked_add(1));
+                        if l.seq.is_none() {
+                            return Err(());
+                        }
+                    }
+                    entry.sync_key_state(&mut l.term);
+                    Ok(l.term.sync_deadline())
+                });
             }
         }
         Event::NotifyPrompt {
@@ -1484,10 +1831,14 @@ fn handle_event(
             if let Event::PaneClosed { pane } = &other {
                 shared.subs.lock().remove_pane(*pane);
                 shared.pending_attach_chunks.lock().remove(pane);
+                shared.retained_pending.lock().remove(pane);
                 shared.grids.lock().remove(pane);
                 shared.locals.lock().remove(pane);
                 shared.images.lock().retain(|(p, _), _| p != pane);
                 sync_timer_worker().cancel_pane(shared.id, *pane);
+                let key = shared.retention_key.lock().clone();
+                let pid = shared.daemon_pid.load(Ordering::Acquire);
+                remove_retained_pane(key.as_deref(), pid, *pane);
             }
             let reloaded =
                 matches!(other, Event::ConfigReloaded).then(|| shared.reload_engine(true));
@@ -1696,7 +2047,10 @@ impl thurm_client {
             return Err(req);
         };
         let is_scroll_or_search = matches!(req, Request::Search { .. } | Request::Scroll { .. });
-        let mut l = local.pane.lock();
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return Err(req);
+        };
         let resp = match req {
             Request::Selection { op, .. } => {
                 l.term.selection(op);
@@ -1715,7 +2069,7 @@ impl thurm_client {
             _ => unreachable!(),
         };
         local.sync_key_state(&mut l.term);
-        drop(l);
+        drop(guard);
         if is_scroll_or_search {
             schedule_idle_compress(&self.shared, pane, &local);
         }
@@ -1754,6 +2108,78 @@ fn send(client: *mut thurm_client, req: Request) {
     }
 }
 
+fn try_pop_retained(shared: &Shared, pane: PaneId) -> Option<(Arc<LocalEntry>, u64)> {
+    if !shared.delta_attach.load(Ordering::Acquire) {
+        return None;
+    }
+    let daemon_pid = shared.daemon_pid.load(Ordering::Acquire);
+    if daemon_pid == 0 {
+        return None;
+    }
+    let retention_key = shared.retention_key.lock().clone()?;
+    if retention_key.is_empty() {
+        return None;
+    }
+    let entry = pop_retained(&retention_key, daemon_pid, pane)?;
+    let cfg = shared.engine.lock().engine_config();
+    let seq = {
+        let mut guard = entry.pane.lock();
+        let l = guard.as_mut()?;
+        let seq = l.seq?;
+        l.term.set_config(cfg);
+        l.view = ClientView::new();
+        entry.sync_key_state(&mut l.term);
+        Some(seq)
+    }?;
+    Some((entry, seq))
+}
+
+fn restash_retained(shared: &Shared, pane: PaneId, entry: Arc<LocalEntry>) {
+    if !shared.delta_attach.load(Ordering::Acquire) {
+        return;
+    }
+    let daemon_pid = shared.daemon_pid.load(Ordering::Acquire);
+    let Some(retention_key) = shared.retention_key.lock().clone() else {
+        return;
+    };
+    if retention_key.is_empty() || daemon_pid == 0 {
+        return;
+    }
+    {
+        let guard = entry.pane.lock();
+        if !guard.as_ref().is_some_and(|l| l.seq.is_some()) {
+            return;
+        }
+    }
+    entry.compress_scheduled.store(false, Ordering::Release);
+    let mut map = retained_panes().lock();
+    map.entry((retention_key, daemon_pid, pane))
+        .or_insert(RetainedPane {
+            entry,
+            retained_at: Instant::now(),
+        });
+    prune_retained_locked(&mut map);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_set_retention_key(client: *mut thurm_client, key: *const c_char) {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return;
+    };
+    let key = unsafe { opt_str(key) }.map(str::to_owned);
+    c.shared.set_retention_key(key);
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_clear_retained(key: *const c_char) {
+    let mut map = retained_panes().lock();
+    if key.is_null() {
+        map.clear();
+    } else if let Some(k) = unsafe { opt_str(key) } {
+        map.retain(|(rk, _, _), _| rk != k);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_subscribe(client: *mut thurm_client, pane: u64) {
     let Some(c) = (unsafe { client_ref(client) }) else {
@@ -1766,6 +2192,18 @@ pub unsafe extern "C" fn thurm_subscribe(client: *mut thurm_client, pane: u64) {
             subs.remove_warm(pane);
             // Warm hit or overlapping active view: stay subscribed without re-attaching.
             c.shared.locals.lock().contains_key(&pane)
+        } else if let Some((retained, since_seq)) = try_pop_retained(&c.shared, pane) {
+            c.shared.retained_pending.lock().insert(pane, retained);
+            if send_checked(&c.client, Request::SubscribeSince { pane, since_seq }) {
+                *subs.active.entry(pane).or_insert(0) += 1;
+                subs.remove_warm(pane);
+                subs.subscribed.insert(pane);
+                subs.note_subscribe_sent(pane);
+                c.shared.pending_attach_chunks.lock().remove(&pane);
+            } else if let Some(entry) = c.shared.retained_pending.lock().remove(&pane) {
+                restash_retained(&c.shared, pane, entry);
+            }
+            false
         } else if send_checked(&c.client, Request::Subscribe { pane }) {
             *subs.active.entry(pane).or_insert(0) += 1;
             subs.remove_warm(pane);
@@ -1806,6 +2244,7 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
         // Legacy behavior: drop copy immediately and unsubscribe on the daemon.
         let was_subscribed = subs.subscribed.remove(&pane);
         c.shared.locals.lock().remove(&pane);
+        c.shared.retained_pending.lock().remove(&pane);
         c.shared.pending_attach_chunks.lock().remove(&pane);
         sync_timer_worker().cancel_pane(c.shared.id, pane);
         if was_subscribed {
@@ -1814,6 +2253,7 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
         send_checked(&c.client, Request::Unsubscribe { pane });
     } else {
         c.shared.locals.lock().remove(&pane);
+        c.shared.retained_pending.lock().remove(&pane);
         sync_timer_worker().cancel_pane(c.shared.id, pane);
     }
 }
@@ -1838,8 +2278,12 @@ pub unsafe extern "C" fn thurm_evict_pane(client: *mut thurm_client, pane: u64) 
     subs.remove_warm(pane);
     let was_subscribed = subs.subscribed.remove(&pane);
     c.shared.locals.lock().remove(&pane);
+    c.shared.retained_pending.lock().remove(&pane);
     c.shared.pending_attach_chunks.lock().remove(&pane);
     sync_timer_worker().cancel_pane(c.shared.id, pane);
+    let key = c.shared.retention_key.lock().clone();
+    let pid = c.shared.daemon_pid.load(Ordering::Acquire);
+    remove_retained_pane(key.as_deref(), pid, pane);
     if was_subscribed {
         subs.note_unsubscribe_sent(pane);
         send_checked(&c.client, Request::Unsubscribe { pane });
@@ -1855,7 +2299,18 @@ pub unsafe extern "C" fn thurm_prewarm_pane(client: *mut thurm_client, pane: u64
     if subs.warm_limit == 0 || subs.subscribed.contains(&pane) || subs.active.contains_key(&pane) {
         return;
     }
-    if send_checked(&c.client, Request::Subscribe { pane }) {
+    if let Some((retained, since_seq)) = try_pop_retained(&c.shared, pane) {
+        c.shared.retained_pending.lock().insert(pane, retained);
+        if send_checked(&c.client, Request::SubscribeSince { pane, since_seq }) {
+            subs.subscribed.insert(pane);
+            subs.note_subscribe_sent(pane);
+            c.shared.pending_attach_chunks.lock().remove(&pane);
+            subs.warm_order.push_back(pane);
+            subs.evict_excess(&c.shared, &c.client);
+        } else if let Some(entry) = c.shared.retained_pending.lock().remove(&pane) {
+            restash_retained(&c.shared, pane, entry);
+        }
+    } else if send_checked(&c.client, Request::Subscribe { pane }) {
         subs.subscribed.insert(pane);
         subs.note_subscribe_sent(pane);
         c.shared.pending_attach_chunks.lock().remove(&pane);
@@ -1887,7 +2342,10 @@ fn clear_local_selection(client: *mut thurm_client, pane: PaneId) {
         return;
     };
     let cleared = {
-        let mut l = local.pane.lock();
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return;
+        };
         let cleared = l.term.clear_selection();
         if cleared {
             local.sync_key_state(&mut l.term);
@@ -2057,15 +2515,19 @@ pub unsafe extern "C" fn thurm_key(
                     || (types_input && (state & key_mode::HAS_SELECTION) != 0);
                 if need_pane_mut {
                     let cleared = {
-                        let mut l = entry.pane.lock();
-                        l.term.scroll_to_bottom_if_needed();
-                        let cleared = if types_input {
-                            l.term.clear_selection()
+                        let mut guard = entry.pane.lock();
+                        if let Some(l) = guard.as_mut() {
+                            l.term.scroll_to_bottom_if_needed();
+                            let cleared = if types_input {
+                                l.term.clear_selection()
+                            } else {
+                                false
+                            };
+                            entry.sync_key_state(&mut l.term);
+                            cleared
                         } else {
                             false
-                        };
-                        entry.sync_key_state(&mut l.term);
-                        cleared
+                        }
                     };
                     if cleared {
                         fire_frame(c.on_frame, &c.ctx, pane);
@@ -2121,7 +2583,12 @@ pub unsafe extern "C" fn thurm_mouse(
         return;
     };
     let (should_fire, text, bytes) = {
-        let mut l = local.pane.lock();
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            drop(guard);
+            send_checked(&c.client, Request::Mouse { pane, event });
+            return;
+        };
         let had = l.term.has_selection();
         let (outcome, bytes) = l.term.mouse(&event);
         let copy = outcome == MouseOutcome::SelectionDone
@@ -2162,7 +2629,21 @@ pub unsafe extern "C" fn thurm_wheel(
     match c.shared.local_entry(pane) {
         Some(local) => {
             let bytes = {
-                let mut l = local.pane.lock();
+                let mut guard = local.pane.lock();
+                let Some(l) = guard.as_mut() else {
+                    drop(guard);
+                    send_checked(
+                        &c.client,
+                        Request::Wheel {
+                            pane,
+                            lines,
+                            col,
+                            row,
+                            mods,
+                        },
+                    );
+                    return;
+                };
                 let bytes = l.term.wheel(lines, col, row, mods);
                 local.sync_key_state(&mut l.term);
                 bytes
@@ -2206,9 +2687,10 @@ unsafe fn grid_lock_inner(
     let mut guard = slot.lock_arc();
     if let Some(local) = c.shared.local_entry(pane) {
         let snap = {
-            let mut l = local.pane.lock();
-            let l = &mut *l;
-            l.term.snapshot(pane, &mut l.view)
+            let mut guard = local.pane.lock();
+            guard
+                .as_mut()
+                .and_then(|l| l.term.snapshot(pane, &mut l.view))
         };
         if let Some(snap) = snap {
             let mut images = c.shared.images.lock();
@@ -2446,7 +2928,10 @@ pub unsafe extern "C" fn thurm_grid_set_smooth_scroll(
         return;
     };
     let flipped_on = {
-        let mut l = entry.pane.lock();
+        let mut guard = entry.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return;
+        };
         let was = l.view.smooth_scrolling;
         l.view.smooth_scrolling = active;
         !was && active
@@ -2755,6 +3240,7 @@ mod tests {
         let local = LocalEntry::new(LocalPane {
             term,
             view: ClientView::new(),
+            seq: None,
         });
         shared.locals.lock().insert(1, local.clone());
         // No output follows: the timer must flush both the short resize hold and the
@@ -2767,12 +3253,12 @@ mod tests {
         let ctx = CallbackCtx::new(Box::into_raw(Box::new(tx)).cast());
         schedule_sync_flush(&shared, 1, deadline, Some(frame), ctx);
         rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
-        let mut l = local.pane.lock();
+        let mut guard = local.pane.lock();
+        let l = guard.as_mut().unwrap();
         assert!(
             !l.term.in_sync(),
             "callback fired before the second hold expired"
         );
-        let l = &mut *l;
         assert_eq!(l.term.snapshot(1, &mut l.view).unwrap().frame.cols, 30);
     }
 
@@ -3433,6 +3919,8 @@ mod tests {
                 .unwrap()
                 .pane
                 .lock()
+                .as_ref()
+                .unwrap()
                 .term
                 .in_sync();
             if !in_sync {
@@ -4690,6 +5178,7 @@ mod tests {
         let entry = LocalEntry::new(LocalPane {
             term: Terminal::new(size, EngineConfig::default()),
             view: ClientView::new(),
+            seq: None,
         });
         shared.locals.lock().insert(1, entry.clone());
 
@@ -4822,6 +5311,7 @@ mod tests {
         let entry = LocalEntry::new(LocalPane {
             term,
             view: ClientView::new(),
+            seq: None,
         });
         shared.locals.lock().insert(1, entry.clone());
         schedule_idle_compress(&shared, 1, &entry);
@@ -5066,7 +5556,16 @@ mod tests {
             &ctx,
         );
         let entry = shared.locals.lock().get(&1).cloned().expect("reassembled");
-        assert!(entry.pane.lock().term.screen_text().starts_with("hello world"));
+        assert!(
+            entry
+                .pane
+                .lock()
+                .as_ref()
+                .unwrap()
+                .term
+                .screen_text()
+                .starts_with("hello world")
+        );
         assert!(shared.pending_attach_chunks.lock().is_empty());
 
         // 2. Out-of-order chunk is rejected and clears partial state.
@@ -5161,5 +5660,860 @@ mod tests {
         assert!(shared.pending_attach_chunks.lock().get(&5).is_some());
         handle_event(&shared, Event::PaneClosed { pane: 5 }, None, None, &ctx);
         assert!(shared.pending_attach_chunks.lock().get(&5).is_none());
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum DeltaOp {
+        Sub(PaneId),
+        SubSince(PaneId, u64),
+        Unsub(PaneId),
+        Key(PaneId),
+    }
+
+    struct DeltaClient {
+        client: Option<*mut thurm_client>,
+        ops: Arc<Mutex<Vec<DeltaOp>>>,
+        server_writer: Arc<Mutex<std::os::unix::net::UnixStream>>,
+        callbacks: Arc<MockCallbacks>,
+        ctx_ptr: *mut MockCallbacks,
+    }
+
+    impl DeltaClient {
+        fn connect(daemon_pid: u32, caps: Vec<String>, retention_key: Option<&str>) -> Self {
+            use std::io::BufReader;
+            use std::os::unix::net::UnixStream;
+            use thurm_proto::{Envelope, ServerMessage, codec};
+
+            let (client_stream, server_stream) = UnixStream::pair().unwrap();
+            let ops = Arc::new(Mutex::new(Vec::<DeltaOp>::new()));
+            let log = ops.clone();
+            let server_writer = Arc::new(Mutex::new(server_stream.try_clone().unwrap()));
+            let resp_writer = server_writer.clone();
+
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(server_stream);
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut r) {
+                    let mut w = resp_writer.lock();
+                    let resp = match env.request {
+                        Request::Hello { .. } => Some(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: caps.clone(),
+                        }),
+                        Request::Subscribe { pane } => {
+                            log.lock().push(DeltaOp::Sub(pane));
+                            None
+                        }
+                        Request::SubscribeSince { pane, since_seq } => {
+                            log.lock().push(DeltaOp::SubSince(pane, since_seq));
+                            None
+                        }
+                        Request::Unsubscribe { pane } => {
+                            log.lock().push(DeltaOp::Unsub(pane));
+                            None
+                        }
+                        Request::Key { pane, .. } => {
+                            log.lock().push(DeltaOp::Key(pane));
+                            None
+                        }
+                        Request::ListPanes => Some(Response::Panes(vec![])),
+                        _ => (env.id != 0).then_some(Response::Ok),
+                    };
+                    if let Some(result) = resp {
+                        let _ = codec::write_message(
+                            &mut *w,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(result),
+                            },
+                        );
+                    }
+                }
+            });
+
+            let callbacks = Arc::new(MockCallbacks {
+                frames: Mutex::new(Vec::new()),
+                disconnected: std::sync::atomic::AtomicBool::new(false),
+            });
+            let ctx_ptr = Arc::into_raw(callbacks.clone()) as *mut MockCallbacks;
+            unsafe extern "C" fn on_event(ctx: *mut c_void, json: *const c_char) {
+                let cbs = unsafe { &*(ctx as *const MockCallbacks) };
+                if let Ok(s) = unsafe { CStr::from_ptr(json) }.to_str()
+                    && s == "\"Disconnected\""
+                {
+                    cbs.disconnected.store(true, Ordering::Release);
+                }
+            }
+            unsafe extern "C" fn on_frame(ctx: *mut c_void, pane: u64) {
+                let cbs = unsafe { &*(ctx as *const MockCallbacks) };
+                cbs.frames.lock().push(pane);
+            }
+            let client = new_connection(
+                Some(on_event),
+                Some(on_frame),
+                ctx_ptr.cast(),
+                |on_ev, on_disc| {
+                    Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                        .map(|c| (c, None))
+                        .map_err(|e| e.to_string())
+                },
+            )
+            .unwrap();
+            if let Some(key) = retention_key {
+                let ck = CString::new(key).unwrap();
+                unsafe { thurm_set_retention_key(client, ck.as_ptr()) };
+            }
+            Self {
+                client: Some(client),
+                ops,
+                server_writer,
+                callbacks,
+                ctx_ptr,
+            }
+        }
+
+        fn ptr(&self) -> *mut thurm_client {
+            self.client.expect("client not disconnected")
+        }
+
+        fn sync(&self) {
+            let out = unsafe { thurm_request(self.ptr(), c"\"ListPanes\"".as_ptr()) };
+            assert!(!out.is_null());
+            unsafe { thurm_string_free(out) };
+        }
+
+        fn push(&self, ev: Event) {
+            use thurm_proto::{ServerMessage, codec};
+            let mut w = self.server_writer.lock();
+            codec::write_message(&mut *w, &ServerMessage::Event(ev)).unwrap();
+        }
+
+        fn close_server(&self) {
+            let _ = self.server_writer.lock().shutdown(std::net::Shutdown::Both);
+        }
+
+        fn wait_disconnected(&self) {
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if self.callbacks.disconnected.load(Ordering::Acquire) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("timed out waiting for disconnect callback");
+        }
+
+        fn disconnect(mut self) {
+            if let Some(c) = self.client.take() {
+                unsafe { thurm_disconnect(c) };
+                self.wait_disconnected();
+            }
+        }
+
+        fn take_ops(&self) -> Vec<DeltaOp> {
+            self.sync();
+            std::mem::take(&mut *self.ops.lock())
+        }
+
+        fn wait_for_op(&self, expected: DeltaOp) {
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if self.ops.lock().contains(&expected) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            panic!("timed out waiting for op {expected:?}; got {:?}", *self.ops.lock());
+        }
+
+        fn read_row0(&self, pane: PaneId) -> Option<String> {
+            self.read_grid_size_and_row0(pane).map(|(_, _, r)| r)
+        }
+
+        fn read_grid_size_and_row0(&self, pane: PaneId) -> Option<(u16, u16, String)> {
+            let mut info = thurm_grid_info::default();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            if !unsafe { thurm_grid_lock(self.ptr(), pane, &mut info, &mut cells) } {
+                return None;
+            }
+            let row0: String = (0..info.cols as usize)
+                .map(|c| {
+                    let ch = unsafe { (*cells.add(c)).ch };
+                    char::from_u32(ch).filter(|&c| c != '\0').unwrap_or(' ')
+                })
+                .collect::<String>()
+                .trim_end()
+                .to_owned();
+            unsafe { thurm_grid_unlock(self.ptr(), pane) };
+            Some((info.cols, info.rows, row0))
+        }
+
+        fn wait_until_grid(
+            &self,
+            pane: PaneId,
+            pred: impl Fn(u16, u16, &str) -> bool,
+        ) -> (u16, u16, String) {
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while Instant::now() < deadline {
+                self.sync();
+                if let Some((cols, rows, row0)) = self.read_grid_size_and_row0(pane)
+                    && pred(cols, rows, &row0)
+                {
+                    return (cols, rows, row0);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!(
+                "timed out waiting for grid on pane {pane}; last={:?}",
+                self.read_grid_size_and_row0(pane)
+            );
+        }
+    }
+
+    impl Drop for DeltaClient {
+        fn drop(&mut self) {
+            if let Some(c) = self.client.take() {
+                unsafe { thurm_disconnect(c) };
+                self.wait_disconnected();
+            }
+            unsafe { drop(Arc::from_raw(self.ctx_ptr)) };
+        }
+    }
+
+    fn all_caps() -> Vec<String> {
+        thurm_proto::CAPABILITIES
+            .iter()
+            .map(|c| (*c).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn delta_reconnect_replays_missed_bytes_and_handles_eof_and_happy_eyeballs() {
+        let key = "test-delta-reconnect-1";
+        let ck = CString::new(key).unwrap();
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let d1 = DeltaClient::connect(9001, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d1.ptr(), 1) };
+        assert_eq!(d1.take_ops(), vec![DeltaOp::Sub(1)]);
+        d1.push(Event::Attach {
+            pane: 1,
+            size,
+            state: b"hello ".to_vec(),
+        });
+        d1.push(Event::AttachDelta {
+            pane: 1,
+            seq: 1000,
+            data: Vec::new(),
+        });
+        d1.push(Event::Output {
+            pane: 1,
+            data: b"world".to_vec(),
+        });
+        d1.sync();
+        assert_eq!(d1.read_row0(1).as_deref(), Some("hello world"));
+
+        // Simulate abrupt EOF from server (on_disc stashes retained pane).
+        d1.close_server();
+        d1.wait_disconnected();
+        drop(d1);
+
+        // Happy-Eyeballs loser sharing the same key/pid disconnects without subscribing:
+        // must NOT clobber the retained pane.
+        let loser = DeltaClient::connect(9001, all_caps(), Some(key));
+        loser.disconnect();
+
+        // Winner reconnects and subscribes -> sends SubscribeSince { pane: 1, since_seq: 1005 }.
+        let d2 = DeltaClient::connect(9001, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d2.ptr(), 1) };
+        assert_eq!(d2.take_ops(), vec![DeltaOp::SubSince(1, 1005)]);
+
+        // While delta handshake is pending (retained_pending), thurm_key falls back to Request::Key
+        // rather than silently dropping input or using stale modes.
+        let ev_key = thurm_key_event {
+            kind: 0,
+            code: 'k' as u32,
+            mods: 0,
+            action: 0,
+            text: c"k".as_ptr(),
+            shifted: 0,
+            base_layout: 0,
+        };
+        unsafe { thurm_key(d2.ptr(), 1, &ev_key) };
+        assert_eq!(d2.take_ops(), vec![DeltaOp::Key(1)]);
+
+        // Server delivers delta up to 1011, then live Output.
+        d2.push(Event::AttachDelta {
+            pane: 1,
+            seq: 1011,
+            data: b" delta".to_vec(),
+        });
+        d2.push(Event::Output {
+            pane: 1,
+            data: b"!".to_vec(),
+        });
+        d2.sync();
+        assert_eq!(d2.read_row0(1).as_deref(), Some("hello world delta!"));
+
+        // Disconnect via thurm_disconnect (Drop path) and verify seq advanced to 1012.
+        d2.disconnect();
+        let d3 = DeltaClient::connect(9001, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d3.ptr(), 1) };
+        assert_eq!(d3.take_ops(), vec![DeltaOp::SubSince(1, 1012)]);
+
+        drop(d3);
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+    }
+
+    #[test]
+    fn delta_prewarm_resize_pending_and_attach_chunk_fallback() {
+        let key = "test-delta-prewarm-2";
+        let ck = CString::new(key).unwrap();
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let d1 = DeltaClient::connect(9002, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d1.ptr(), 2) };
+        d1.take_ops();
+        d1.push(Event::Attach {
+            pane: 2,
+            size,
+            state: b"seed".to_vec(),
+        });
+        d1.push(Event::AttachDelta {
+            pane: 2,
+            seq: 2000,
+            data: Vec::new(),
+        });
+        d1.sync();
+        d1.disconnect();
+
+        // Reconnect and prewarm pane 2; server sends Resized (seq 2000->2001) then AttachDelta.
+        let d2 = DeltaClient::connect(9002, all_caps(), Some(key));
+        unsafe { thurm_set_warm_limit(d2.ptr(), 4) };
+        unsafe { thurm_prewarm_pane(d2.ptr(), 2) };
+        assert_eq!(d2.take_ops(), vec![DeltaOp::SubSince(2, 2000)]);
+        let big = PaneSize { cols: 60, ..size };
+        d2.push(Event::Resized { pane: 2, size: big });
+        d2.push(Event::AttachDelta {
+            pane: 2,
+            seq: 2006,
+            data: b"-more".to_vec(),
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < deadline {
+            d2.sync();
+            let in_sync = unsafe { client_ref(d2.ptr()) }
+                .unwrap()
+                .shared
+                .local_entry(2)
+                .and_then(|e| e.pane.lock().as_ref().map(|l| l.term.in_sync()))
+                .unwrap_or(true);
+            if !in_sync {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(d2.read_row0(2).as_deref(), Some("seed-more"));
+        d2.disconnect();
+
+        // Now test AttachChunk fallback clearing retained_pending cleanly.
+        let d3 = DeltaClient::connect(9002, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d3.ptr(), 2) };
+        assert_eq!(d3.take_ops(), vec![DeltaOp::SubSince(2, 2006)]);
+        d3.push(Event::AttachChunk {
+            pane: 2,
+            size,
+            seq: 0,
+            total: 2,
+            data: b"full-".to_vec(),
+        });
+        d3.push(Event::AttachChunk {
+            pane: 2,
+            size,
+            seq: 1,
+            total: 2,
+            data: b"chunk".to_vec(),
+        });
+        d3.push(Event::AttachDelta {
+            pane: 2,
+            seq: 3000,
+            data: Vec::new(),
+        });
+        d3.sync();
+        assert_eq!(d3.read_row0(2).as_deref(), Some("full-chunk"));
+        let shared = &unsafe { client_ref(d3.ptr()) }.unwrap().shared;
+        assert!(shared.retained_pending.lock().is_empty());
+
+        drop(d3);
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+    }
+
+    #[test]
+    fn delta_fallback_on_older_daemon_pid_change_and_seq_mismatch() {
+        let key = "test-delta-fallback-3";
+        let ck = CString::new(key).unwrap();
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let d1 = DeltaClient::connect(9003, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d1.ptr(), 3) };
+        d1.take_ops();
+        d1.push(Event::Attach {
+            pane: 3,
+            size,
+            state: b"ok".to_vec(),
+        });
+        d1.push(Event::AttachDelta {
+            pane: 3,
+            seq: 500,
+            data: Vec::new(),
+        });
+        d1.sync();
+        d1.disconnect();
+
+        // 1. Daemon PID changed -> ignores retained entry and sends plain Subscribe.
+        let wrong_pid = DeltaClient::connect(9999, all_caps(), Some(key));
+        unsafe { thurm_subscribe(wrong_pid.ptr(), 3) };
+        assert_eq!(wrong_pid.take_ops(), vec![DeltaOp::Sub(3)]);
+        wrong_pid.disconnect();
+
+        // 2. Older daemon without CAP_DELTA_ATTACH -> sends plain Subscribe.
+        let legacy_caps: Vec<String> = thurm_proto::CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|&c| c != thurm_proto::CAP_DELTA_ATTACH)
+            .map(str::to_owned)
+            .collect();
+        let legacy = DeltaClient::connect(9003, legacy_caps, Some(key));
+        unsafe { thurm_subscribe(legacy.ptr(), 3) };
+        assert_eq!(legacy.take_ops(), vec![DeltaOp::Sub(3)]);
+        legacy.disconnect();
+
+        // 3. Adversarial seq mismatch / overflow triggers single-shot Subscribe fallback.
+        let d2 = DeltaClient::connect(9004, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d2.ptr(), 4) };
+        d2.take_ops();
+        d2.push(Event::Attach {
+            pane: 4,
+            size,
+            state: b"init".to_vec(),
+        });
+        d2.push(Event::AttachDelta {
+            pane: 4,
+            seq: u64::MAX - 1,
+            data: Vec::new(),
+        });
+        d2.sync();
+        // Send two mismatched AttachDeltas: only ONE Request::Subscribe fallback may fire.
+        d2.push(Event::AttachDelta {
+            pane: 4,
+            seq: 123,
+            data: b"bad-gap".to_vec(),
+        });
+        d2.push(Event::AttachDelta {
+            pane: 4,
+            seq: 124,
+            data: b"bad-gap-2".to_vec(),
+        });
+        d2.wait_for_op(DeltaOp::Sub(4));
+        assert_eq!(d2.take_ops(), vec![DeltaOp::Sub(4)]);
+
+        drop(d2);
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+    }
+
+    #[test]
+    fn retained_panes_bound_clear_and_kitty_image_reemission() {
+        let key_a = "test-retained-cap-a";
+        let key_b = "test-retained-cap-b";
+        let cka = CString::new(key_a).unwrap();
+        let ckb = CString::new(key_b).unwrap();
+        unsafe { thurm_clear_retained(cka.as_ptr()) };
+        unsafe { thurm_clear_retained(ckb.as_ptr()) };
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let d1 = DeltaClient::connect(9005, all_caps(), Some(key_a));
+        unsafe { thurm_subscribe(d1.ptr(), 1) };
+        d1.take_ops();
+        // Send Kitty graphics image (1x1 RGBA pixel, a=T, f=32, s=1, v=1, i=7).
+        let kitty = b"\x1b_Ga=T,f=32,s=1,v=1,i=7,q=2;/wAA/w==\x1b\\".to_vec();
+        let expected_seq = 700 + kitty.len() as u64;
+        d1.push(Event::Attach {
+            pane: 1,
+            size,
+            state: Vec::new(),
+        });
+        d1.push(Event::AttachDelta {
+            pane: 1,
+            seq: 700,
+            data: Vec::new(),
+        });
+        d1.push(Event::Output {
+            pane: 1,
+            data: kitty,
+        });
+        d1.sync();
+        assert!(d1.read_row0(1).is_some());
+        {
+            let shared = &unsafe { client_ref(d1.ptr()) }.unwrap().shared;
+            assert!(!shared.images.lock().is_empty());
+        }
+        d1.disconnect();
+
+        // Reconnect: ClientView was reset on stash so first snapshot re-emits Kitty image into
+        // new_client.shared.images.
+        let d2 = DeltaClient::connect(9005, all_caps(), Some(key_a));
+        unsafe { thurm_subscribe(d2.ptr(), 1) };
+        assert_eq!(d2.take_ops(), vec![DeltaOp::SubSince(1, expected_seq)]);
+        d2.push(Event::AttachDelta {
+            pane: 1,
+            seq: expected_seq,
+            data: Vec::new(),
+        });
+        d2.sync();
+        assert!(d2.read_row0(1).is_some());
+        {
+            let shared = &unsafe { client_ref(d2.ptr()) }.unwrap().shared;
+            assert!(
+                !shared.images.lock().is_empty(),
+                "retained Kitty image must re-populate new client images on reconnect"
+            );
+        }
+        d2.disconnect();
+
+        // Verify MAX_RETAINED_PANES cap and selective thurm_clear_retained(key).
+        let db = DeltaClient::connect(9006, all_caps(), Some(key_b));
+        unsafe { thurm_subscribe(db.ptr(), 99) };
+        db.take_ops();
+        db.push(Event::Attach {
+            pane: 99,
+            size,
+            state: Vec::new(),
+        });
+        db.push(Event::AttachDelta {
+            pane: 99,
+            seq: 10,
+            data: Vec::new(),
+        });
+        db.sync();
+        db.disconnect();
+
+        unsafe { thurm_clear_retained(cka.as_ptr()) };
+        assert!(pop_retained(key_a, 9005, 1).is_none());
+        assert!(pop_retained(key_b, 9006, 99).is_some());
+
+        // Test prune_retained_locked on a local HashMap (never mutating the process-global map)
+        // covering both oldest-retained_at MAX_RETAINED_PANES eviction and RETAIN_TTL expiry.
+        let mut local_map: HashMap<RetainedKey, RetainedPane> = HashMap::new();
+        let now = Instant::now();
+        for i in 0..(MAX_RETAINED_PANES + 10) {
+            let term = Terminal::new(size, EngineConfig::default());
+            let entry = LocalEntry::new(LocalPane {
+                term,
+                view: ClientView::new(),
+                seq: Some(1),
+            });
+            let offset = Duration::from_millis(((MAX_RETAINED_PANES + 10 - i) * 10) as u64);
+            let retained_at = now.checked_sub(offset).unwrap_or(now);
+            local_map.insert(
+                ("local-cap-key".to_owned(), 9007, i as u64 + 1),
+                RetainedPane { entry, retained_at },
+            );
+        }
+        prune_retained_locked(&mut local_map);
+        assert_eq!(local_map.len(), MAX_RETAINED_PANES);
+        for i in 0..10 {
+            assert!(
+                !local_map.contains_key(&("local-cap-key".to_owned(), 9007, i as u64 + 1)),
+                "oldest retained entry {i} should have been evicted"
+            );
+        }
+        for i in 10..(MAX_RETAINED_PANES + 10) {
+            assert!(
+                local_map.contains_key(&("local-cap-key".to_owned(), 9007, i as u64 + 1)),
+                "newer retained entry {i} should remain"
+            );
+        }
+
+        // Verify RETAIN_TTL (120s) wall-clock expiration.
+        local_map.clear();
+        let expired_at = Instant::now()
+            .checked_sub(RETAIN_TTL + Duration::from_secs(5))
+            .expect("host uptime should exceed RETAIN_TTL + 5s");
+        local_map.insert(
+            ("local-ttl-key".to_owned(), 9008, 1),
+            RetainedPane {
+                entry: LocalEntry::new(LocalPane {
+                    term: Terminal::new(size, EngineConfig::default()),
+                    view: ClientView::new(),
+                    seq: Some(1),
+                }),
+                retained_at: expired_at,
+            },
+        );
+        local_map.insert(
+            ("local-ttl-key".to_owned(), 9008, 2),
+            RetainedPane {
+                entry: LocalEntry::new(LocalPane {
+                    term: Terminal::new(size, EngineConfig::default()),
+                    view: ClientView::new(),
+                    seq: Some(2),
+                }),
+                retained_at: Instant::now(),
+            },
+        );
+        prune_retained_locked(&mut local_map);
+        assert!(!local_map.contains_key(&("local-ttl-key".to_owned(), 9008, 1)));
+        assert!(local_map.contains_key(&("local-ttl-key".to_owned(), 9008, 2)));
+    }
+
+    #[test]
+    fn delta_resized_alone_promotes_retained_pending_and_accepts_subsequent_output() {
+        let key = "test-delta-resize-only-4";
+        let ck = CString::new(key).unwrap();
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let d1 = DeltaClient::connect(9010, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d1.ptr(), 10) };
+        d1.take_ops();
+        d1.push(Event::Attach {
+            pane: 10,
+            size,
+            state: b"seed".to_vec(),
+        });
+        d1.push(Event::AttachDelta {
+            pane: 10,
+            seq: 500,
+            data: Vec::new(),
+        });
+        d1.sync();
+        assert_eq!(d1.read_grid_size_and_row0(10), Some((40, 10, "seed".into())));
+        d1.disconnect();
+
+        // Reconnect and send Event::Resized ALONE (no trailing Event::AttachDelta).
+        let d2 = DeltaClient::connect(9010, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d2.ptr(), 10) };
+        assert_eq!(d2.take_ops(), vec![DeltaOp::SubSince(10, 500)]);
+        let big = PaneSize {
+            cols: 100,
+            rows: 30,
+            ..size
+        };
+        d2.push(Event::Resized {
+            pane: 10,
+            size: big,
+        });
+        let (cols, rows, row0) =
+            d2.wait_until_grid(10, |c, r, text| c == 100 && r == 30 && text == "seed");
+        assert_eq!((cols, rows, row0.as_str()), (100, 30, "seed"));
+        {
+            let shared = &unsafe { client_ref(d2.ptr()) }.unwrap().shared;
+            assert!(shared.retained_pending.lock().is_empty());
+        }
+
+        // Subsequent live Event::Output must update the promoted local terminal cleanly.
+        d2.push(Event::Output {
+            pane: 10,
+            data: b"-live".to_vec(),
+        });
+        d2.sync();
+        assert_eq!(
+            d2.read_grid_size_and_row0(10),
+            Some((100, 30, "seed-live".into()))
+        );
+
+        // Next reconnect must see seq = 500 + 1 (resize) + 5 ("-live") = 506.
+        d2.disconnect();
+        let d3 = DeltaClient::connect(9010, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d3.ptr(), 10) };
+        assert_eq!(d3.take_ops(), vec![DeltaOp::SubSince(10, 506)]);
+
+        drop(d3);
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+    }
+
+    #[test]
+    fn delta_resized_followed_by_empty_anchor_is_idempotent_and_overflow_falls_back() {
+        let key = "test-delta-resize-anchor-5";
+        let ck = CString::new(key).unwrap();
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let d1 = DeltaClient::connect(9011, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d1.ptr(), 12) };
+        d1.take_ops();
+        d1.push(Event::Attach {
+            pane: 12,
+            size,
+            state: b"base".to_vec(),
+        });
+        d1.push(Event::AttachDelta {
+            pane: 12,
+            seq: 900,
+            data: Vec::new(),
+        });
+        d1.sync();
+        d1.disconnect();
+
+        // 1. Event::Resized promotes retained_pending; trailing empty anchor AttachDelta at
+        // seq = 901 must be an idempotent no-op (no fallback Subscribe, no extra frame).
+        let d2 = DeltaClient::connect(9011, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d2.ptr(), 12) };
+        assert_eq!(d2.take_ops(), vec![DeltaOp::SubSince(12, 900)]);
+        d2.callbacks.frames.lock().clear();
+
+        let big = PaneSize {
+            cols: 100,
+            rows: 30,
+            ..size
+        };
+        d2.push(Event::Resized {
+            pane: 12,
+            size: big,
+        });
+        d2.wait_until_grid(12, |c, r, text| c == 100 && r == 30 && text == "base");
+        let frame_deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while d2.callbacks.frames.lock().is_empty() && Instant::now() < frame_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let frames_after_resize = d2.callbacks.frames.lock().len();
+        assert_eq!(frames_after_resize, 1);
+
+        d2.push(Event::AttachDelta {
+            pane: 12,
+            seq: 901,
+            data: Vec::new(),
+        });
+        d2.sync();
+        assert_eq!(d2.take_ops(), Vec::new());
+        assert_eq!(
+            d2.callbacks.frames.lock().len(),
+            frames_after_resize,
+            "trailing empty anchor after Resized must not trigger redundant frame callback"
+        );
+
+        d2.push(Event::Output {
+            pane: 12,
+            data: b"!".to_vec(),
+        });
+        d2.sync();
+        assert_eq!(
+            d2.read_grid_size_and_row0(12),
+            Some((100, 30, "base!".into()))
+        );
+        d2.disconnect();
+
+        // 2. Overflow on Event::Resized in retained_pending triggers single-shot Subscribe fallback.
+        let d3 = DeltaClient::connect(9011, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d3.ptr(), 13) };
+        d3.take_ops();
+        d3.push(Event::Attach {
+            pane: 13,
+            size,
+            state: b"edge".to_vec(),
+        });
+        d3.push(Event::AttachDelta {
+            pane: 13,
+            seq: u64::MAX,
+            data: Vec::new(),
+        });
+        d3.sync();
+        d3.disconnect();
+
+        let d4 = DeltaClient::connect(9011, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d4.ptr(), 13) };
+        assert_eq!(d4.take_ops(), vec![DeltaOp::SubSince(13, u64::MAX)]);
+        d4.push(Event::Resized {
+            pane: 13,
+            size: big,
+        });
+        d4.wait_for_op(DeltaOp::Sub(13));
+        assert_eq!(d4.take_ops(), vec![DeltaOp::Sub(13)]);
+        {
+            let shared = &unsafe { client_ref(d4.ptr()) }.unwrap().shared;
+            assert!(shared.retained_pending.lock().is_empty());
+        }
+
+        drop(d4);
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+    }
+
+    #[test]
+    fn delta_subscribe_after_disconnect_preserves_retained_pane() {
+        let key = "test-delta-restash-6";
+        let ck = CString::new(key).unwrap();
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let d1 = DeltaClient::connect(9012, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d1.ptr(), 11) };
+        d1.take_ops();
+        d1.push(Event::Attach {
+            pane: 11,
+            size,
+            state: b"keep-me".to_vec(),
+        });
+        d1.push(Event::AttachDelta {
+            pane: 11,
+            seq: 800,
+            data: Vec::new(),
+        });
+        d1.sync();
+        d1.disconnect();
+
+        // Simulate client disconnecting right before UI invokes thurm_subscribe.
+        let d2 = DeltaClient::connect(9012, all_caps(), Some(key));
+        d2.close_server();
+        d2.wait_disconnected();
+        unsafe { thurm_subscribe(d2.ptr(), 11) };
+        drop(d2);
+
+        // Next connection must still find the retained pane and send SubscribeSince.
+        let d3 = DeltaClient::connect(9012, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d3.ptr(), 11) };
+        assert_eq!(d3.take_ops(), vec![DeltaOp::SubSince(11, 800)]);
+
+        drop(d3);
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
     }
 }

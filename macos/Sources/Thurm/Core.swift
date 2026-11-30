@@ -541,6 +541,7 @@ final class Core {
         }
         thurm_client_set_ctx_drop(c, coreTokenDropCallback)
         thurm_set_warm_limit(c, Core.warmPaneLimit)
+        thurm_set_retention_key(c, "local")
         clients[localHost] = c
         lastError = nil
         return true
@@ -603,6 +604,7 @@ final class Core {
                         return
                     }
                     thurm_set_warm_limit(c, Core.warmPaneLimit)
+                    ("remote:" + host).withCString { thurm_set_retention_key(c, $0) }
                     core.clients[host] = c
                     completion(nil)
                 }
@@ -628,6 +630,14 @@ final class Core {
 
     func disconnectAll() {
         for host in Set(clients.keys).union(connecting.keys) { disconnect(host) }
+    }
+
+    func clearRetained(host: HostId? = nil) {
+        if let host {
+            ("remote:" + host).withCString { thurm_clear_retained($0) }
+        } else {
+            thurm_clear_retained(nil)
+        }
     }
 
     // MARK: Events

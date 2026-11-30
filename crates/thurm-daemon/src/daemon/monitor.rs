@@ -321,6 +321,7 @@ impl Daemon {
                 self.resume_tickets.lock().retain(|t| t.pane != pane.id);
                 st.term
                     .print("\r\n[automatic resume skipped: the terminal was busy]\r\n");
+                st.invalidate_ring();
             }
         }
     }

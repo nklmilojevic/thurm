@@ -197,6 +197,13 @@ void thurm_evict_pane(thurm_client *client, thurm_pane_id pane);
  * subscribed or active) without bumping its active refcount. */
 void thurm_prewarm_pane(thurm_client *client, thurm_pane_id pane);
 
+/* Override the retention key used to match retained terminal copies across reconnects (when
+ * connecting via different transports to the same host). Passing NULL or empty disables
+ * retention for this connection. */
+void thurm_set_retention_key(thurm_client *client, const char *key);
+/* Drop retained terminal copies for `key`, or all retained panes when `key` is NULL. */
+void thurm_clear_retained(const char *key);
+
 /* Raw bytes to the PTY. */
 void thurm_input(thurm_client *client, thurm_pane_id pane, const uint8_t *data, size_t len);
 

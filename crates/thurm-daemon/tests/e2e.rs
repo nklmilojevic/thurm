@@ -30,6 +30,9 @@ mod state_events;
 #[path = "e2e/deflate.rs"]
 mod deflate;
 
+#[path = "e2e/delta_attach.rs"]
+mod delta_attach;
+
 #[path = "e2e/tailnet.rs"]
 mod tailnet;
 
