@@ -524,6 +524,79 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         shaper.purgeCaches()
         XCTAssertEqual(shaper.rowCacheCountForTesting, 0)
         XCTAssertEqual(shaper.oldRowCacheCountForTesting, 0)
+        XCTAssertEqual(shaper.rowCacheBytesForTesting, 0)
+    }
+
+    func testShapeRowCacheCollisionsPromotionAndRotation() {
+        var cache = ShapeRowCache(maxEntries: 4, maxBytes: 10_000)
+        let k1 = ShapeKey(cells: [0x41], clusters: [:])
+        let k2 = ShapeKey(cells: [0x42], clusters: [:])
+        let k3 = ShapeKey(cells: [0x43], clusters: [:])
+        let k4 = ShapeKey(cells: [0x44], clusters: [:])
+        let g1 = [ShapedGlyph(col: 0, x: 0, y: 0, font: 0, glyph: 1, color: false)]
+        let g2 = [ShapedGlyph(col: 0, x: 0, y: 0, font: 0, glyph: 2, color: false)]
+        let g3 = [ShapedGlyph(col: 0, x: 0, y: 0, font: 0, glyph: 3, color: false)]
+
+        // Forced hash collisions populate bucket.first and bucket.overflow.
+        cache.store(hash: 42, key: k1, glyphs: g1, bytes: 100)
+        cache.store(hash: 42, key: k2, glyphs: g2, bytes: 100)
+        cache.store(hash: 42, key: k3, glyphs: g3, bytes: 100)
+        XCTAssertEqual(cache.currentCount, 3)
+        XCTAssertEqual(cache.currentBytes, 300)
+
+        // Duplicate inserts in first or overflow do not increment count or bytes.
+        cache.store(hash: 42, key: k1, glyphs: g1, bytes: 100)
+        cache.store(hash: 42, key: k2, glyphs: g2, bytes: 100)
+        XCTAssertEqual(cache.currentCount, 3)
+        XCTAssertEqual(cache.currentBytes, 300)
+
+        // Exact key matching distinguishes colliding keys and rejects misses.
+        XCTAssertEqual(cache.lookup(hash: 42, cells: k1.cells, clusters: k1.clusters)?.map(\.glyph), [1])
+        XCTAssertEqual(cache.lookup(hash: 42, cells: k2.cells, clusters: k2.clusters)?.map(\.glyph), [2])
+        XCTAssertEqual(cache.lookup(hash: 42, cells: k3.cells, clusters: k3.clusters)?.map(\.glyph), [3])
+        XCTAssertNil(cache.lookup(hash: 42, cells: k4.cells, clusters: k4.clusters))
+
+        // Rotation moves current generation to previous.
+        cache.rotate()
+        XCTAssertEqual(cache.currentCount, 0)
+        XCTAssertEqual(cache.currentBytes, 0)
+        XCTAssertEqual(cache.previousCount, 3)
+
+        // Promoting k2 from overflow leaves k1 (first) and k3 (overflow) in previous.
+        XCTAssertEqual(cache.lookup(hash: 42, cells: k2.cells, clusters: k2.clusters)?.map(\.glyph), [2])
+        XCTAssertEqual(cache.previousCount, 2)
+        XCTAssertEqual(cache.currentCount, 1)
+
+        // Promoting k1 from first with non-empty overflow moves k3 into bucket.first.
+        XCTAssertEqual(cache.lookup(hash: 42, cells: k1.cells, clusters: k1.clusters)?.map(\.glyph), [1])
+        XCTAssertEqual(cache.previousCount, 1)
+        XCTAssertEqual(cache.currentCount, 2)
+
+        // Colliding miss on previous preserves remaining entry k3 in previous.
+        XCTAssertNil(cache.lookup(hash: 42, cells: k4.cells, clusters: k4.clusters))
+        XCTAssertEqual(cache.previousCount, 1)
+        XCTAssertEqual(cache.lookup(hash: 42, cells: k3.cells, clusters: k3.clusters)?.map(\.glyph), [3])
+        XCTAssertEqual(cache.previousCount, 0)
+        XCTAssertEqual(cache.currentCount, 3)
+
+        // Exceeding maxEntries triggers automatic rotation.
+        cache.store(hash: 42, key: k4, glyphs: g1, bytes: 100)
+        XCTAssertEqual(cache.currentCount, 4)
+        let k5 = ShapeKey(cells: [0x45], clusters: [:])
+        cache.store(hash: 99, key: k5, glyphs: g1, bytes: 100)
+        XCTAssertEqual(cache.previousCount, 4)
+        XCTAssertEqual(cache.currentCount, 1)
+
+        // Exceeding maxBytes triggers automatic rotation.
+        var byteBounded = ShapeRowCache(maxEntries: 100, maxBytes: 250)
+        byteBounded.store(hash: 1, key: k1, glyphs: g1, bytes: 100)
+        byteBounded.store(hash: 2, key: k2, glyphs: g2, bytes: 100)
+        XCTAssertEqual(byteBounded.currentCount, 2)
+        XCTAssertEqual(byteBounded.currentBytes, 200)
+        byteBounded.store(hash: 3, key: k3, glyphs: g3, bytes: 100)
+        XCTAssertEqual(byteBounded.previousCount, 2)
+        XCTAssertEqual(byteBounded.currentCount, 1)
+        XCTAssertEqual(byteBounded.currentBytes, 100)
     }
 
     // MARK: - 7. Renderer dirty-row quad caching Metal pixel parity
@@ -621,6 +694,308 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         try assertParity(info: makeGridInfo(cols: cols, rows: rows, generation: 6, dirtyRows: 0, cursorRow: 5, cursorCol: 2, hasPeek: true),
                          cells: cells, cursorOn: false, hoverLink: 0, hoverSpan: nil, scrollY: 6.0, peekCells: peek)
         XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, 1) // row 10 span cleared; 69 other rows reused!
+    }
+
+    func testRendererShiftProvenanceAndCoalescedShiftsPixelParity() throws {
+        let ctx = try requireMetal()
+        let shaper = try XCTUnwrap(FontShaper(config: AppConfig(), fontSize: 13, scale: 1, device: ctx.device))
+        let cols = 12
+        let rows = 70 // > 64 to exercise bit 63 saturation
+        let vpW = cols * shaper.cellWidth + 8
+        let vpH = rows * shaper.cellHeight + 8
+
+        let cachedRenderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cachedLayer = SchedulingTestMetalLayer()
+        cachedLayer.device = ctx.device
+        cachedLayer.presentsWithTransaction = true
+        cachedLayer.drawableSize = CGSize(width: vpW, height: vpH)
+
+        let uncachedLayer = SchedulingTestMetalLayer()
+        uncachedLayer.device = ctx.device
+        uncachedLayer.presentsWithTransaction = true
+        uncachedLayer.drawableSize = CGSize(width: vpW, height: vpH)
+
+        var cells = (0..<(cols * rows)).map { idx -> thurm_cell in
+            let r = idx / cols
+            let c = idx % cols
+            let ch = UInt32(0x41 + ((r + c) % 26))
+            let link: UInt16 = if r == 4 && c >= 2 && c <= 6 { 7 }
+                else if r == 65 && c >= 1 && c <= 4 { 9 }
+                else { 0 }
+            return makeCell(ch, link: link)
+        }
+
+        func assertParity(info: thurm_grid_info, cells: [thurm_cell],
+                          focused: Bool = true, cursorOn: Bool = true,
+                          hoverLink: UInt16 = 0, hoverSpan: (row: Int, start: Int, end: Int)? = nil,
+                          file: StaticString = #filePath, line: UInt = #line) throws {
+            let params = makeParams(shaper: shaper, viewportWidth: vpW, viewportHeight: vpH,
+                                    focused: focused, cursorOn: cursorOn,
+                                    hoverLink: hoverLink, hoverSpan: hoverSpan)
+            cachedRenderer.snapshot.applyTestFrame(info: info, cells: cells)
+            XCTAssertTrue(cachedRenderer.draw(layer: cachedLayer, params: params), file: file, line: line)
+
+            let freshRenderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+            var fullInfo = info
+            fullInfo.shift = 0
+            fullInfo.dirty_rows = UInt64.max
+            freshRenderer.snapshot.applyTestFrame(info: fullInfo, cells: cells)
+            XCTAssertTrue(freshRenderer.draw(layer: uncachedLayer, params: params), file: file, line: line)
+
+            ctx.waitForGPU()
+            let actual = readPixels(from: try XCTUnwrap(cachedLayer.lastDrawable?.texture))
+            let expected = readPixels(from: try XCTUnwrap(uncachedLayer.lastDrawable?.texture))
+            XCTAssertEqual(actual, expected, "Metal pixel mismatch vs fresh uncached renderer", file: file, line: line)
+        }
+
+        // 1. Initial draw with blockCursor(5, 2), hoverLink=7 (row 4), hoverSpan=(10, 1..5).
+        try assertParity(
+            info: makeGridInfo(cols: cols, rows: rows, generation: 1, dirtyRows: UInt64.max, cursorRow: 5, cursorCol: 2),
+            cells: cells, focused: true, hoverLink: 7, hoverSpan: (row: 10, start: 1, end: 5)
+        )
+        XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, rows)
+
+        // 2. Shift up (-1): row 4 link -> row 3 (reused!), row 5 cursor -> row 4, row 10 span -> row 9,
+        // row 65 link -> row 64, exposed row 69 marked dirty via bit 63.
+        cells.removeFirst(cols)
+        cells.append(contentsOf: (0..<cols).map { c in makeCell(UInt32(0x30 + c)) })
+        try assertParity(
+            info: makeGridInfo(cols: cols, rows: rows, generation: 2, dirtyRows: UInt64(1) << 63, shift: -1,
+                               cursorRow: 5, cursorCol: 2),
+            cells: cells, focused: true, hoverLink: 7, hoverSpan: (row: 10, start: 1, end: 5)
+        )
+        XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, (rows - 63) + 4)
+
+        // 3. Shift down (+2) while toggling !focused (hollowBlock clears old block cursor on shifted row 7),
+        // clearing hoverLink=0 (rebuilds shifted link rows 5 & 66), and moving hoverSpan WITH shifted text
+        // from row 10 -> row 12 (row 12 reused!).
+        cells.removeLast(cols * 2)
+        cells.insert(contentsOf: (0..<(cols * 2)).map { idx in makeCell(UInt32(0x61 + (idx % 26))) }, at: 0)
+        try assertParity(
+            info: makeGridInfo(cols: cols, rows: rows, generation: 3, dirtyRows: 0b11, shift: 2,
+                               cursorRow: 7, cursorCol: 2),
+            cells: cells, focused: false, hoverLink: 0, hoverSpan: (row: 12, start: 1, end: 5)
+        )
+        XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, 2 + 1 + 2) // rows 0,1 + old cursor row 7 + link rows 5,66
+
+        // 4. Shift up (-1) while changing hoverLink=9 and clearing hoverSpan=nil.
+        cells.removeFirst(cols)
+        cells.append(contentsOf: (0..<cols).map { c in makeCell(UInt32(0x41 + c)) })
+        try assertParity(
+            info: makeGridInfo(cols: cols, rows: rows, generation: 4, dirtyRows: UInt64(1) << 63, shift: -1,
+                               cursorRow: 7, cursorCol: 2),
+            cells: cells, focused: false, hoverLink: 9, hoverSpan: nil
+        )
+        // Bit 63 (rows 63..69, including link 9 row 65) + shifted link 7 row 4 + cleared span row 11.
+        XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, (rows - 63) + 2)
+
+        // 5. Opposite-direction coalesced shifts before draw trigger full rebuild with pixel parity.
+        cells.removeFirst(cols)
+        cells.append(contentsOf: (0..<cols).map { c in makeCell(UInt32(0x30 + c)) })
+        cachedRenderer.snapshot.applyTestFrame(
+            info: makeGridInfo(cols: cols, rows: rows, generation: 5, dirtyRows: UInt64(1) << 63, shift: -1,
+                               cursorRow: 7, cursorCol: 2),
+            cells: cells
+        )
+        cells.removeLast(cols)
+        cells.insert(contentsOf: (0..<cols).map { c in makeCell(UInt32(0x61 + c)) }, at: 0)
+        try assertParity(
+            info: makeGridInfo(cols: cols, rows: rows, generation: 6, dirtyRows: 1, shift: 1,
+                               cursorRow: 7, cursorCol: 2),
+            cells: cells, focused: false, hoverLink: 9, hoverSpan: nil
+        )
+        XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, rows)
+    }
+
+    func testRendererFractionalScrollYAndPeekParityAndRecovery() throws {
+        let ctx = try requireMetal()
+        let shaper = try XCTUnwrap(FontShaper(config: AppConfig(), fontSize: 13, scale: 1, device: ctx.device))
+        let cols = 12
+        let rows = 8
+        let vpW = cols * shaper.cellWidth + 8
+        let vpH = rows * shaper.cellHeight + 8
+
+        let cachedRenderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cachedLayer = SchedulingTestMetalLayer()
+        cachedLayer.device = ctx.device
+        cachedLayer.presentsWithTransaction = true
+        cachedLayer.drawableSize = CGSize(width: vpW, height: vpH)
+
+        let uncachedLayer = SchedulingTestMetalLayer()
+        uncachedLayer.device = ctx.device
+        uncachedLayer.presentsWithTransaction = true
+        uncachedLayer.drawableSize = CGSize(width: vpW, height: vpH)
+
+        let cells = (0..<(cols * rows)).map { idx in
+            makeCell(UInt32(0x41 + (idx % 26)), flags: CellFlag.defaultBackground | CellFlag.strikeout)
+        }
+        let peek = (0..<cols).map { c in
+            makeCell(UInt32(0x61 + c), flags: CellFlag.defaultBackground | CellFlag.strikeout)
+        }
+
+        func assertParity(info: thurm_grid_info, scrollY: Float, peekCells: [thurm_cell],
+                          file: StaticString = #filePath, line: UInt = #line) throws {
+            let params = makeParams(shaper: shaper, viewportWidth: vpW, viewportHeight: vpH, scrollY: scrollY)
+            cachedRenderer.snapshot.applyTestFrame(info: info, cells: cells, peekCells: peekCells)
+            XCTAssertTrue(cachedRenderer.draw(layer: cachedLayer, params: params), file: file, line: line)
+
+            let freshRenderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+            freshRenderer.snapshot.applyTestFrame(info: info, cells: cells, peekCells: peekCells)
+            XCTAssertTrue(freshRenderer.draw(layer: uncachedLayer, params: params), file: file, line: line)
+
+            ctx.waitForGPU()
+            let actual = readPixels(from: try XCTUnwrap(cachedLayer.lastDrawable?.texture))
+            let expected = readPixels(from: try XCTUnwrap(uncachedLayer.lastDrawable?.texture))
+            XCTAssertEqual(actual, expected, "Fractional scrollY Metal pixel mismatch", file: file, line: line)
+        }
+
+        // 1. Steady integer scrollY populates cachedRows.
+        try assertParity(info: makeGridInfo(cols: cols, rows: rows, generation: 1), scrollY: 0, peekCells: [])
+        XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, rows)
+
+        // 2. Fractional scrollY (2.5) + peek row matches fresh uncached renderer bit-for-bit.
+        try assertParity(info: makeGridInfo(cols: cols, rows: rows, generation: 2, dirtyRows: 0, hasPeek: true),
+                         scrollY: 2.5, peekCells: peek)
+        XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, rows)
+
+        // 3. Returning to integer scrollY=0.0 rebuilds cachedRows cleanly and then reuses them.
+        try assertParity(info: makeGridInfo(cols: cols, rows: rows, generation: 3, dirtyRows: 0, hasPeek: false),
+                         scrollY: 0, peekCells: [])
+        XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, rows)
+        try assertParity(info: makeGridInfo(cols: cols, rows: rows, generation: 3, dirtyRows: 0, hasPeek: false),
+                         scrollY: 0, peekCells: [])
+        XCTAssertEqual(cachedRenderer.lastRebuiltRowCount, 0)
+    }
+
+    func testRendererHadRetryFailureRecoveryAndAtlasWipeRetryReset() throws {
+        let ctx = try requireMetal()
+        let config = AppConfig()
+        let thicken: CGFloat? = config.fontThicken ? config.thickenStrength : nil
+        let cols = 8
+        let rows = 6
+
+        // Part A: hadRetryFailure draws partial row on Frame 1, clears invalid slot, and recovers on Frame 2.
+        let grayA = try XCTUnwrap(GlyphAtlas(device: ctx.device, pixelFormat: .r8Unorm, bytesPerPixel: 1))
+        var callCountA = 0
+        var failCallTwo = true
+        let cacheA = GlyphCache(
+            device: ctx.device,
+            thicken: thicken,
+            gray: grayA,
+            colorAtlasFactory: { GlyphAtlas(device: $0, pixelFormat: .bgra8Unorm, bytesPerPixel: 4) },
+            contextFactory: { data, w, h, bpr, space, info in
+                callCountA += 1
+                if failCallTwo && callCountA == 2 { return nil }
+                return CGContext(data: data, width: w, height: h, bitsPerComponent: 8,
+                                 bytesPerRow: bpr, space: space, bitmapInfo: info)
+            }
+        )
+        let shaperA = try XCTUnwrap(FontShaper(config: config, fontSize: 13, scale: 1,
+                                               device: ctx.device, glyphCache: cacheA))
+        let vpW = cols * shaperA.cellWidth + 8
+        let vpH = rows * shaperA.cellHeight + 8
+
+        var cellsA = [thurm_cell](repeating: makeCell(0x41), count: cols * rows)
+        cellsA[3 * cols + 2] = makeCell(0x42) // 'B' on row 3 triggers rasterization call #2
+
+        let rendererA = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let layerA = SchedulingTestMetalLayer()
+        layerA.device = ctx.device
+        layerA.presentsWithTransaction = true
+        layerA.drawableSize = CGSize(width: vpW, height: vpH)
+
+        let paramsA = makeParams(shaper: shaperA, viewportWidth: vpW, viewportHeight: vpH)
+        let infoA = makeGridInfo(cols: cols, rows: rows, generation: 1, dirtyRows: UInt64.max)
+        rendererA.snapshot.applyTestFrame(info: infoA, cells: cellsA)
+        XCTAssertTrue(rendererA.draw(layer: layerA, params: paramsA))
+        XCTAssertNotNil(rendererA.retryAt)
+        XCTAssertEqual(rendererA.lastRebuiltRowCount, rows)
+
+        // Allow contextFactory to succeed on Frame 2; only invalid row 3 should rebuild.
+        failCallTwo = false
+        XCTAssertTrue(rendererA.draw(layer: layerA, params: paramsA))
+        XCTAssertNil(rendererA.retryAt)
+        XCTAssertEqual(rendererA.lastRebuiltRowCount, 1)
+
+        let freshShaper = try XCTUnwrap(FontShaper(config: config, fontSize: 13, scale: 1, device: ctx.device))
+        let freshRenderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let freshLayer = SchedulingTestMetalLayer()
+        freshLayer.device = ctx.device
+        freshLayer.presentsWithTransaction = true
+        freshLayer.drawableSize = CGSize(width: vpW, height: vpH)
+        freshRenderer.snapshot.applyTestFrame(info: infoA, cells: cellsA)
+        XCTAssertTrue(freshRenderer.draw(layer: freshLayer, params: makeParams(shaper: freshShaper, viewportWidth: vpW, viewportHeight: vpH)))
+        ctx.waitForGPU()
+        XCTAssertEqual(
+            readPixels(from: try XCTUnwrap(layerA.lastDrawable?.texture)),
+            readPixels(from: try XCTUnwrap(freshLayer.lastDrawable?.texture))
+        )
+
+        // Part B: Pass-1 transient failure followed by atlas wipe resets retryAt = nil before pass 2.
+        var allowGrow = false
+        let smallAtlas = try XCTUnwrap(GlyphAtlas(
+            device: ctx.device,
+            pixelFormat: .r8Unorm,
+            bytesPerPixel: 1,
+            size: 64,
+            textureFactory: { device, format, w, h in
+                if h > 64 && !allowGrow {
+                    allowGrow = true
+                    return nil
+                }
+                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: w, height: h, mipmapped: false)
+                desc.usage = [.shaderRead]
+                return device.makeTexture(descriptor: desc)
+            },
+            gpuInFlightCheck: { false }
+        ))
+        var callCountB = 0
+        let cacheB = GlyphCache(
+            device: ctx.device,
+            thicken: thicken,
+            gray: smallAtlas,
+            colorAtlasFactory: { GlyphAtlas(device: $0, pixelFormat: .bgra8Unorm, bytesPerPixel: 4) },
+            contextFactory: { data, w, h, bpr, space, info in
+                callCountB += 1
+                if callCountB == 1 { return nil }
+                return CGContext(data: data, width: w, height: h, bitsPerComponent: 8,
+                                 bytesPerRow: bpr, space: space, bitmapInfo: info)
+            }
+        )
+        let shaperB = try XCTUnwrap(FontShaper(config: config, fontSize: 13, scale: 1,
+                                               device: ctx.device, glyphCache: cacheB))
+        var cellsB = [thurm_cell](repeating: makeCell(32), count: cols * rows)
+        cellsB[0] = makeCell(0x41) // row 0 triggers call #1 failure -> sets retryAt
+        let distinctScalars: [UInt32] = Array(0x42...0x5A) + Array(0x61...0x70)
+        for (idx, scalar) in distinctScalars.enumerated() {
+            let slot = cols + idx
+            if slot < cellsB.count { cellsB[slot] = makeCell(scalar) }
+        }
+
+        let rendererB = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let layerB = SchedulingTestMetalLayer()
+        layerB.device = ctx.device
+        layerB.presentsWithTransaction = true
+        layerB.drawableSize = CGSize(width: vpW, height: vpH)
+
+        let infoB = makeGridInfo(cols: cols, rows: rows, generation: 1, dirtyRows: UInt64.max)
+        rendererB.snapshot.applyTestFrame(info: infoB, cells: cellsB)
+        XCTAssertTrue(rendererB.draw(layer: layerB, params: makeParams(shaper: shaperB, viewportWidth: vpW, viewportHeight: vpH)))
+        XCTAssertEqual(shaperB.glyphs.gray.epoch, 1, "expected atlas wipe during pass 1")
+        XCTAssertNil(rendererB.retryAt, "pass-2 success after atlas wipe must clear pass-1 retryAt")
+
+        let freshRendererB = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let freshLayerB = SchedulingTestMetalLayer()
+        freshLayerB.device = ctx.device
+        freshLayerB.presentsWithTransaction = true
+        freshLayerB.drawableSize = CGSize(width: vpW, height: vpH)
+        freshRendererB.snapshot.applyTestFrame(info: infoB, cells: cellsB)
+        XCTAssertTrue(freshRendererB.draw(layer: freshLayerB, params: makeParams(shaper: freshShaper, viewportWidth: vpW, viewportHeight: vpH)))
+        ctx.waitForGPU()
+        XCTAssertEqual(
+            readPixels(from: try XCTUnwrap(layerB.lastDrawable?.texture)),
+            readPixels(from: try XCTUnwrap(freshLayerB.lastDrawable?.texture))
+        )
     }
 
     // MARK: - 8. Perf percentiles, overlapping keys & off-main-actor log write

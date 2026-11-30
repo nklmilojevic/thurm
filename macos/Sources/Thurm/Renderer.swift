@@ -406,7 +406,10 @@ final class GridSnapshot: MacOSMainActor {
                 return src >= 0 && src < rows ? old[src] : [:]
             }
         }
-        let dirty: UInt64 = sizeChanged ? UInt64.max : newInfo.dirty_rows
+        let dirty: UInt64 = sizeChanged ? UInt64.max
+            : (newInfo.shift != 0
+                ? Self.shiftDirty(0, shift: Int(newInfo.shift), rows: rows) | newInfo.dirty_rows
+                : newInfo.dirty_rows)
         func isDirty(_ r: Int) -> Bool { dirty & (UInt64(1) << UInt64(min(r, 63))) != 0 }
         if dirty != 0 {
             for r in 0..<rows where isDirty(r) { rowClusters[r] = [:] }
@@ -1288,12 +1291,31 @@ final class TerminalRenderer: MacOSMainActor {
     private var cursorOver: [QuadInstance] = []
     private var overlay: [QuadInstance] = []
 
+    private struct RowHoverSpan: Equatable {
+        var start: Int
+        var end: Int
+    }
+
     private struct CachedRowQuads {
         var valid = false
         var hasLink = false
+        var appliedHoverLink: UInt16 = 0
+        var appliedBlockCursorCol: Int?
+        var appliedHoverSpan: RowHoverSpan?
         var backgrounds: [QuadInstance] = []
         var glyphs: [QuadInstance] = []
         var decorations: [QuadInstance] = []
+
+        mutating func clear() {
+            valid = false
+            hasLink = false
+            appliedHoverLink = 0
+            appliedBlockCursorCol = nil
+            appliedHoverSpan = nil
+            backgrounds.removeAll(keepingCapacity: true)
+            glyphs.removeAll(keepingCapacity: true)
+            decorations.removeAll(keepingCapacity: true)
+        }
     }
 
     private struct RowCacheConfig: Equatable {
@@ -1311,31 +1333,9 @@ final class TerminalRenderer: MacOSMainActor {
         let cursorText: UInt32
     }
 
-    private struct BlockCursorKey: Equatable {
-        var active: Bool
-        var row: Int
-        var col: Int
-    }
-
-    private struct HoverSpanKey: Equatable {
-        var row: Int
-        var start: Int
-        var end: Int
-
-        init?(_ span: (row: Int, start: Int, end: Int)?) {
-            guard let span else { return nil }
-            self.row = span.row
-            self.start = span.start
-            self.end = span.end
-        }
-    }
-
     private var cachedRows: [CachedRowQuads] = []
     private var dirtyRowFlags: [Bool] = []
     private var cachedConfig: RowCacheConfig?
-    private var cachedBlockCursor = BlockCursorKey(active: false, row: 0, col: 0)
-    private var cachedHoverLink: UInt16 = 0
-    private var cachedHoverSpan: HoverSpanKey?
     internal private(set) var lastRebuiltRowCount = 0
     /// Source pixels this draw may still box-filter.
     private var downsampleBudgetLeft = 0
@@ -1394,9 +1394,6 @@ final class TerminalRenderer: MacOSMainActor {
         cachedRows.removeAll(keepingCapacity: true)
         dirtyRowFlags.removeAll(keepingCapacity: true)
         cachedConfig = nil
-        cachedBlockCursor = BlockCursorKey(active: false, row: 0, col: 0)
-        cachedHoverLink = 0
-        cachedHoverSpan = nil
         lastRebuiltRowCount = 0
     }
 
@@ -1471,6 +1468,7 @@ final class TerminalRenderer: MacOSMainActor {
         let epochs = (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color?.epoch ?? 0)
         buildQuads(p, device: ctx.device)
         if epochs != (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color?.epoch ?? 0) {
+            retryAt = nil
             buildQuads(p, device: ctx.device)
         }
 
@@ -1839,22 +1837,25 @@ final class TerminalRenderer: MacOSMainActor {
             cursorText: info.cursor_text_color
         )
 
-        if fullRebuild || cachedConfig != currentConfig || cachedRows.count != rows {
+        let scrollY = p.scrollY
+        let fractionalScrollY = scrollY != scrollY.rounded()
+
+        if fullRebuild || fractionalScrollY || cachedConfig != currentConfig || cachedRows.count != rows {
             if cachedRows.count != rows {
                 cachedRows = Array(repeating: CachedRowQuads(), count: rows)
             } else {
-                for r in 0..<rows { cachedRows[r].valid = false }
+                for r in 0..<rows { cachedRows[r].clear() }
             }
-            cachedConfig = currentConfig
+            cachedConfig = fractionalScrollY ? nil : currentConfig
         } else if shift != 0 {
             if abs(shift) >= rows {
-                for r in 0..<rows { cachedRows[r].valid = false }
+                for r in 0..<rows { cachedRows[r].clear() }
             } else if shift > 0 {
                 for r in stride(from: rows - 1, through: shift, by: -1) {
                     cachedRows[r] = cachedRows[r - shift]
                 }
                 for r in 0..<shift {
-                    cachedRows[r].valid = false
+                    cachedRows[r].clear()
                 }
             } else {
                 let s = -shift
@@ -1862,7 +1863,7 @@ final class TerminalRenderer: MacOSMainActor {
                     cachedRows[r] = cachedRows[r + s]
                 }
                 for r in (rows - s)..<rows {
-                    cachedRows[r].valid = false
+                    cachedRows[r].clear()
                 }
             }
         }
@@ -1871,40 +1872,21 @@ final class TerminalRenderer: MacOSMainActor {
             dirtyRowFlags = [Bool](repeating: false, count: rows)
         }
         for r in 0..<rows {
+            let row = cachedRows[r]
             let bitDirty = (dirtyRows & (UInt64(1) << UInt64(min(r, 63)))) != 0
-            dirtyRowFlags[r] = !cachedRows[r].valid || bitDirty
-        }
-        let currentBlockCursor = BlockCursorKey(active: blockCursor, row: cursorRow, col: cursorCol)
-        if currentBlockCursor != cachedBlockCursor || shift != 0 {
-            if cachedBlockCursor.active {
-                let oldRow = cachedBlockCursor.row + shift
-                if oldRow >= 0 && oldRow < rows {
-                    dirtyRowFlags[oldRow] = true
-                }
-            }
-            if currentBlockCursor.active && currentBlockCursor.row >= 0 && currentBlockCursor.row < rows {
-                dirtyRowFlags[currentBlockCursor.row] = true
-            }
-        }
-        if p.hoverLink != cachedHoverLink {
-            for r in 0..<rows where cachedRows[r].hasLink {
-                dirtyRowFlags[r] = true
-            }
-        }
-        let currentHoverSpan = HoverSpanKey(p.hoverSpan)
-        if currentHoverSpan != cachedHoverSpan || shift != 0 {
-            if let oldRow = cachedHoverSpan?.row {
-                let shiftedOldRow = oldRow + shift
-                if shiftedOldRow >= 0 && shiftedOldRow < rows {
-                    dirtyRowFlags[shiftedOldRow] = true
-                }
-            }
-            if let newRow = currentHoverSpan?.row, newRow >= 0, newRow < rows {
-                dirtyRowFlags[newRow] = true
-            }
+            let wantCursorCol: Int? = (blockCursor && r == cursorRow) ? cursorCol : nil
+            let wantHoverSpan: RowHoverSpan? = (p.hoverSpan?.row == r)
+                ? RowHoverSpan(start: p.hoverSpan!.start, end: p.hoverSpan!.end)
+                : nil
+            let hoverLinkStale = row.hasLink && row.appliedHoverLink != p.hoverLink
+            dirtyRowFlags[r] = fractionalScrollY
+                || !row.valid
+                || bitDirty
+                || row.appliedBlockCursorCol != wantCursorCol
+                || hoverLinkStale
+                || row.appliedHoverSpan != wantHoverSpan
         }
 
-        let scrollY = p.scrollY
         var rebuiltCount = 0
         snapshot.cells.withUnsafeBufferPointer { allCells in
             if scrollY > 0 && snapshot.peekCells.count == cols {
@@ -1929,59 +1911,90 @@ final class TerminalRenderer: MacOSMainActor {
                     )
                 }
             }
-            for r in 0..<rows where dirtyRowFlags[r] {
-                rebuiltCount += 1
-                let rowCells = UnsafeBufferPointer(rebasing: allCells[(r * cols)..<((r + 1) * cols)])
-                let clusters = r < snapshot.rowClusters.count ? snapshot.rowClusters[r] : [:]
-                var row = cachedRows[r]
-                cachedRows[r] = CachedRowQuads()
-                row.backgrounds.removeAll(keepingCapacity: true)
-                row.glyphs.removeAll(keepingCapacity: true)
-                row.decorations.removeAll(keepingCapacity: true)
-                let result = buildRowQuads(
-                    row: r,
-                    rowCells: rowCells,
-                    clusters: clusters,
-                    cols: cols,
-                    info: info,
-                    shaper: shaper,
-                    padX: padX,
-                    y: 0,
-                    blockCursor: blockCursor,
-                    cursorRow: cursorRow,
-                    cursorCol: cursorCol,
-                    hoverLink: p.hoverLink,
-                    hoverSpan: p.hoverSpan,
-                    into: &row.backgrounds,
-                    into: &row.glyphs,
-                    into: &row.decorations
-                )
-                row.hasLink = result.hasLink
-                row.valid = !result.hadRetryFailure
-                cachedRows[r] = row
+            if fractionalScrollY {
+                for r in 0..<rows {
+                    rebuiltCount += 1
+                    let rowCells = UnsafeBufferPointer(rebasing: allCells[(r * cols)..<((r + 1) * cols)])
+                    let clusters = r < snapshot.rowClusters.count ? snapshot.rowClusters[r] : [:]
+                    _ = buildRowQuads(
+                        row: r,
+                        rowCells: rowCells,
+                        clusters: clusters,
+                        cols: cols,
+                        info: info,
+                        shaper: shaper,
+                        padX: padX,
+                        y: padY + Float(r) * fch + scrollY,
+                        blockCursor: blockCursor,
+                        cursorRow: cursorRow,
+                        cursorCol: cursorCol,
+                        hoverLink: p.hoverLink,
+                        hoverSpan: p.hoverSpan,
+                        into: &backgrounds,
+                        into: &glyphQuads,
+                        into: &decorations
+                    )
+                }
+            } else {
+                for r in 0..<rows where dirtyRowFlags[r] {
+                    rebuiltCount += 1
+                    let rowCells = UnsafeBufferPointer(rebasing: allCells[(r * cols)..<((r + 1) * cols)])
+                    let clusters = r < snapshot.rowClusters.count ? snapshot.rowClusters[r] : [:]
+                    var row = cachedRows[r]
+                    cachedRows[r] = CachedRowQuads()
+                    row.clear()
+                    let result = buildRowQuads(
+                        row: r,
+                        rowCells: rowCells,
+                        clusters: clusters,
+                        cols: cols,
+                        info: info,
+                        shaper: shaper,
+                        padX: padX,
+                        y: 0,
+                        blockCursor: blockCursor,
+                        cursorRow: cursorRow,
+                        cursorCol: cursorCol,
+                        hoverLink: p.hoverLink,
+                        hoverSpan: p.hoverSpan,
+                        into: &row.backgrounds,
+                        into: &row.glyphs,
+                        into: &row.decorations
+                    )
+                    row.hasLink = result.hasLink
+                    row.appliedHoverLink = p.hoverLink
+                    row.appliedBlockCursorCol = (blockCursor && r == cursorRow) ? cursorCol : nil
+                    row.appliedHoverSpan = (p.hoverSpan?.row == r)
+                        ? RowHoverSpan(start: p.hoverSpan!.start, end: p.hoverSpan!.end)
+                        : nil
+                    row.valid = !result.hadRetryFailure
+                    cachedRows[r] = row
+                }
             }
         }
 
-        for r in 0..<rows {
-            let rowY = padY + Float(r) * fch + scrollY
-            let row = cachedRows[r]
-            for var q in row.backgrounds {
-                q.rect.y += rowY
-                backgrounds.append(q)
-            }
-            for var q in row.glyphs {
-                q.rect.y += rowY
-                glyphQuads.append(q)
-            }
-            for var q in row.decorations {
-                q.rect.y += rowY
-                decorations.append(q)
+        if !fractionalScrollY {
+            for r in 0..<rows {
+                let rowY = padY + Float(r) * fch + scrollY
+                let row = cachedRows[r]
+                for var q in row.backgrounds {
+                    q.rect.y += rowY
+                    backgrounds.append(q)
+                }
+                for var q in row.glyphs {
+                    q.rect.y += rowY
+                    glyphQuads.append(q)
+                }
+                for var q in row.decorations {
+                    q.rect.y += rowY
+                    decorations.append(q)
+                }
+                if !row.valid {
+                    cachedRows[r].clear()
+                }
             }
         }
 
-        cachedBlockCursor = currentBlockCursor
-        cachedHoverLink = p.hoverLink
-        cachedHoverSpan = currentHoverSpan
         lastRebuiltRowCount = rebuiltCount
 
         // Cursor.
