@@ -450,8 +450,10 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        self.inner.stop.store(true, Ordering::Relaxed);
+        let _w = self.inner.wake.lock();
+        self.inner.stop.store(true, Ordering::Release);
         self.inner.cond.notify_all();
+        drop(_w);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -655,7 +657,7 @@ fn splice(a: UnixStream, b: UnixStream) {
 
 impl Inner {
     fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+        self.stop.load(Ordering::Acquire)
     }
 
     fn set(&self, f: impl FnOnce(&mut Status)) {
@@ -773,11 +775,14 @@ impl Inner {
 
     /// Sleeps until `timeout`, a kick or stop. Returns whether a restart was asked for.
     fn wait(&self, timeout: Option<Duration>) -> bool {
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
         let mut w = self.wake.lock();
-        if w.is_none() && !self.stopped() {
-            match timeout {
-                Some(t) => {
-                    self.cond.wait_for(&mut w, t);
+        while w.is_none() && !self.stopped() {
+            match deadline {
+                Some(d) => {
+                    if self.cond.wait_until(&mut w, d).timed_out() {
+                        break;
+                    }
                 }
                 None => self.cond.wait(&mut w),
             }
@@ -1262,7 +1267,7 @@ mod tests {
             let (inner, stop) = (inner.clone(), stop.clone());
             std::thread::spawn(move || {
                 let mut seen = 0u64;
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Acquire) {
                     let d = inner.destination();
                     // Even settings numbers are "one", odd ones "two" (each update flips).
                     let want = if d.settings % 2 == 0 {
@@ -1281,7 +1286,7 @@ mod tests {
             let host = if i % 2 == 0 { "me@two" } else { "me@one" };
             sup.update(remote(host)).unwrap();
         }
-        stop.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Release);
         assert!(reader.join().unwrap() > 0);
         assert_eq!(sup.settings(), 20_000);
     }
@@ -1414,5 +1419,69 @@ mod tests {
         assert!(json.contains(r#""phase":"connecting""#));
         assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), s);
         assert_eq!(Phase::NeedsAttention.label(), "needs attention");
+    }
+
+    #[test]
+    fn drop_never_loses_stop_wakeup() {
+        let disabled_remote = |name: &str| RemoteConfig {
+            name: name.into(),
+            host: "me@nowhere".into(),
+            socket: None,
+            enabled: false,
+            clipboard_read: Default::default(),
+            tailnet: None,
+            forward_links: true,
+            daemon_id: None,
+            icon: None,
+        };
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // (a) Spawn and immediately drop 200 disabled supervisors in a tight loop.
+            for _ in 0..200 {
+                let sup = Supervisor::start(
+                    disabled_remote("drop-wakeup-test-immediate"),
+                    None,
+                    false,
+                    |_| {},
+                );
+                drop(sup);
+            }
+
+            // (b) Drop immediately on the `Phase::Disabled` notification (fired right before
+            // `Inner::wait(None)`) to target the race window between `set(Disabled)` and `cond.wait`.
+            for _ in 0..200 {
+                let (disabled_tx, disabled_rx) = std::sync::mpsc::channel();
+                let disabled_tx = Mutex::new(Some(disabled_tx));
+                let sup = Supervisor::start(
+                    disabled_remote("drop-wakeup-test-disabled"),
+                    None,
+                    false,
+                    move |s| {
+                        if s.phase == Phase::Disabled {
+                            let tx = disabled_tx.lock().take();
+                            if let Some(tx) = tx {
+                                let _ = tx.send(());
+                            }
+                        }
+                    },
+                );
+                disabled_rx.recv().expect("disabled signal");
+                drop(sup);
+            }
+
+            let _ = done_tx.send(());
+        });
+
+        match done_rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(()) => worker.join().unwrap(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                worker.join().unwrap();
+                panic!("stress worker exited without completing");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("Supervisor::drop deadlocked (lost wakeup) within 15s");
+            }
+        }
     }
 }
