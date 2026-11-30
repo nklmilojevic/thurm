@@ -3,7 +3,7 @@
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -12,21 +12,72 @@ use thurm_proto::{Envelope, Request, Response, ServerMessage};
 
 use crate::daemon::Daemon;
 
+const MAX_ACTIVE_CLIENTS: usize = 256;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const FRAME_PREALLOC_CAP: usize = 64 * 1024;
+const FRAME_SCRATCH_LEN: usize = 16 * 1024;
+
+struct ClientSlot {
+    active: Arc<AtomicUsize>,
+}
+
+impl ClientSlot {
+    fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self {
+                active: Arc::clone(active),
+            })
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
+    let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         if daemon.shutdown.load(Ordering::Relaxed) {
             break;
         }
         match stream {
             Ok(stream) => {
+                let Some(slot) = ClientSlot::try_acquire(&active, MAX_ACTIVE_CLIENTS) else {
+                    log::warn!(
+                        "refusing connection: active client limit ({MAX_ACTIVE_CLIENTS}) reached"
+                    );
+                    drop(stream);
+                    continue;
+                };
                 let daemon = daemon.clone();
-                let _ = std::thread::Builder::new()
+                if let Err(e) = std::thread::Builder::new()
                     .name("client".into())
-                    .spawn(move || handle_client(daemon, stream));
+                    .spawn(move || {
+                        let _slot = slot;
+                        handle_client(daemon, stream);
+                    })
+                {
+                    log::warn!("failed to spawn client thread: {e}");
+                }
             }
             Err(e) => log::warn!("accept failed: {e}"),
         }
     }
+}
+
+/// `HANDSHAKE_TIMEOUT`, or `THURM_HANDSHAKE_TIMEOUT_MS` (tests).
+fn handshake_timeout() -> Duration {
+    std::env::var("THURM_HANDSHAKE_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(HANDSHAKE_TIMEOUT)
 }
 
 /// `MOBILE_SILENCE`, or `THURM_MOBILE_SILENCE_MS` (tests).
@@ -72,7 +123,7 @@ struct Frames {
     len: [u8; 4],
     len_read: usize,
     body: Vec<u8>,
-    body_read: usize,
+    body_len: usize,
 }
 
 impl Frames {
@@ -98,14 +149,17 @@ impl Frames {
                             "message too large",
                         ));
                     }
-                    self.body = vec![0; len];
+                    self.body_len = len;
+                    self.body = Vec::with_capacity(len.min(FRAME_PREALLOC_CAP));
                 }
-            } else if self.body_read < self.body.len() {
-                let n = read_some(r, &mut self.body[self.body_read..])?;
+            } else if self.body.len() < self.body_len {
+                let mut scratch = [0u8; FRAME_SCRATCH_LEN];
+                let to_read = (self.body_len - self.body.len()).min(scratch.len());
+                let n = read_some(r, &mut scratch[..to_read])?;
                 if n == 0 {
                     return Err(ended_mid_frame());
                 }
-                self.body_read += n;
+                self.body.extend_from_slice(&scratch[..n]);
             } else {
                 return Ok(Some(std::mem::take(self).body));
             }
@@ -140,21 +194,20 @@ fn read_start<R: Read>(
     if len == thurm_proto::tailnet::INGRESS_MAGIC {
         return Ok((Some(thurm_proto::tailnet::read_ingress(r)?), None));
     }
-    let len = len as usize;
-    if len > codec::MAX_MESSAGE {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "message too large",
-        ));
-    }
-    let mut frame = vec![0u8; len];
-    r.read_exact(&mut frame)?;
+    let frame = codec::read_payload(r, len as usize)?;
     Ok((None, Some(frame)))
 }
 
 fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
+    handle_client_with_timeout(daemon, stream, handshake_timeout());
+}
+
+fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: Duration) {
     if !thurm_config::peer_may_use_daemon(&stream) {
         log::warn!("rejecting connection from another user");
+        return;
+    }
+    if timeout.is_zero() {
         return;
     }
     let mut reader = std::io::BufReader::new(match stream.try_clone() {
@@ -164,6 +217,8 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
             return;
         }
     });
+    let handshake_deadline = Instant::now() + timeout;
+    let _ = reader.get_ref().set_read_timeout(Some(timeout));
     // A tailnet caller's connection starts with who it is (from the Tailscale helper); any
     // other starts with its first frame.
     let (principal, first_frame) = match read_start(&mut reader) {
@@ -207,7 +262,7 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
     let counter = Arc::downgrade(&client);
     let last_written = client.last_written.clone();
     let deflate = client.deflate.clone();
-    let writer = std::thread::Builder::new()
+    let Ok(writer) = std::thread::Builder::new()
         .name(format!("client-{}-writer", client.id))
         .spawn(move || {
             let socket = Progress {
@@ -255,10 +310,16 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
             if let Some(counter) = counter.upgrade() {
                 counter.writer_ended();
             }
-        });
+        })
+    else {
+        log::warn!("client {}: failed to spawn writer thread", client.id);
+        daemon.remove_client(client.id);
+        return;
+    };
 
     let mut first_frame = first_frame;
     let mut frames = Frames::default();
+    let mut handshake_done = false;
     let mut silence_limited = false;
     // A connection whose first request is Hello and whose second is a valid StreamOpen
     // becomes that stream.
@@ -266,6 +327,16 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
     let mut hello_first = false;
     let mut opened = None;
     loop {
+        if first_frame.is_none() && !handshake_done {
+            let Some(remaining) = handshake_deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                log::debug!("client {} handshake timed out", client.id);
+                break;
+            };
+            let _ = reader.get_ref().set_read_timeout(Some(remaining));
+        }
         // A phone that stopped talking (suspended, out of range) is gone: it pings while open.
         if !silence_limited && client.mobile.load(Ordering::Relaxed) {
             silence_limited = true;
@@ -281,8 +352,9 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
             Ok(Some(frame)) => match codec::decode::<Envelope>(&frame) {
                 Ok(env) => {
                     requests += 1;
+                    let is_hello = matches!(env.request, Request::Hello { .. });
                     if requests == 1 {
-                        hello_first = matches!(env.request, Request::Hello { .. });
+                        hello_first = is_hello;
                     }
                     if let Request::StreamOpen { ticket } = &env.request
                         && requests == 2
@@ -304,7 +376,11 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
                             }
                         }
                     }
-                    daemon.handle(&client, env.id, env.request)
+                    daemon.handle(&client, env.id, env.request);
+                    if !handshake_done && is_hello {
+                        handshake_done = true;
+                        let _ = reader.get_ref().set_read_timeout(None);
+                    }
                 }
                 // A request this daemon doesn't know (a newer client): answer it with an
                 // error, and keep the connection (the next frame is intact).
@@ -334,6 +410,10 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) =>
             {
+                if !silence_limited {
+                    log::debug!("client {} timed out before Hello", client.id);
+                    break;
+                }
                 if written_within(
                     *client.last_written.lock(),
                     Instant::now(),
@@ -355,9 +435,7 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
     drop(client);
     // The writer sends what was queued (the Hello's answer) and ends: the stream's frames go
     // after it, on the socket itself.
-    if let Ok(w) = writer {
-        let _ = w.join();
-    }
+    let _ = writer.join();
     let Some((request, (reservation, open))) = opened else {
         return;
     };
@@ -486,5 +564,153 @@ mod tests {
             Duration::from_secs(1)
         ));
         assert_eq!(socket.inner, b"partial and whole");
+    }
+
+    #[test]
+    fn frames_read_rejects_oversized_header_at_eof_without_preallocation() {
+        struct RecordingRead<R> {
+            inner: R,
+            max_buf_len: usize,
+        }
+
+        impl<R> RecordingRead<R> {
+            fn new(inner: R) -> Self {
+                Self {
+                    inner,
+                    max_buf_len: 0,
+                }
+            }
+        }
+
+        impl<R: Read> Read for RecordingRead<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.max_buf_len = self.max_buf_len.max(buf.len());
+                self.inner.read(buf)
+            }
+        }
+
+        let len_200_mib = (200u32 * 1024 * 1024).to_le_bytes().to_vec();
+        let mut with_tail = len_200_mib.clone();
+        with_tail.extend_from_slice(b"abc");
+
+        for payload in [&len_200_mib, &with_tail] {
+            let mut r = RecordingRead::new(Script(VecDeque::from([Step::Bytes(payload.clone())])));
+            let mut frames = Frames::default();
+            let err = frames.read(&mut r).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+            assert!(r.max_buf_len > 0 && r.max_buf_len <= 64 * 1024);
+            assert!(frames.body.capacity() <= 64 * 1024);
+        }
+
+        // Split oversized header across timeout before EOF: still never pre-allocates 200 MiB.
+        let mut r = RecordingRead::new(Script(VecDeque::from([
+            Step::Bytes(len_200_mib[..2].to_vec()),
+            Step::Timeout,
+            Step::Bytes(len_200_mib[2..].to_vec()),
+        ])));
+        let mut frames = Frames::default();
+        assert!(timed_out(&frames.read(&mut r)));
+        let err = frames.read(&mut r).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::UnexpectedEof);
+        assert!(r.max_buf_len > 0 && r.max_buf_len <= 64 * 1024);
+        assert!(frames.body.capacity() <= 64 * 1024);
+    }
+
+    #[test]
+    fn client_slot_enforces_limit_and_releases_on_drop_and_panic() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let s1 = ClientSlot::try_acquire(&active, 2).expect("slot 1");
+        let s2 = ClientSlot::try_acquire(&active, 2).expect("slot 2");
+        assert_eq!(active.load(Ordering::Relaxed), 2);
+        assert!(ClientSlot::try_acquire(&active, 2).is_none());
+
+        drop(s1);
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _s3 = ClientSlot::try_acquire(&active, 2).expect("slot 3");
+            assert_eq!(active.load(Ordering::Relaxed), 2);
+            panic!("boom");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(active.load(Ordering::Relaxed), 1);
+
+        drop(s2);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stalled_handshake_drops_promptly_and_hello_clears_timeout() {
+        let dir = std::env::temp_dir().join(format!("thurm-server-hs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = Daemon::new(
+            thurm_config::Config::default(),
+            sock.clone(),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let spawn_handler = |timeout: Duration| {
+            let client_end = UnixStream::connect(&sock).unwrap();
+            let (server_end, _) = listener.accept().unwrap();
+            let d = daemon.clone();
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            let join = std::thread::spawn(move || {
+                handle_client_with_timeout(d, server_end, timeout);
+                let _ = done_tx.send(());
+            });
+            (client_end, done_rx, join)
+        };
+
+        // 1. Local connection that stalls before sending any frame times out promptly.
+        let (mut local_stall, done_rx, join) = spawn_handler(Duration::from_millis(80));
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stalled local handshake should time out");
+        join.join().unwrap();
+        let mut buf = [0u8; 1];
+        assert_eq!(local_stall.read(&mut buf).unwrap(), 0);
+
+        // 2. Tailnet connection that sends ingress preamble then stalls before Hello times out.
+        let (mut tailnet_stall, done_rx, join) = spawn_handler(Duration::from_millis(100));
+        thurm_proto::tailnet::write_ingress(
+            &mut tailnet_stall,
+            &thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Tailscale,
+                display: "peer@example".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("stalled tailnet handshake after ingress should time out");
+        join.join().unwrap();
+        assert_eq!(tailnet_stall.read(&mut buf).unwrap(), 0);
+
+        // 3. Valid non-mobile Hello clears the timeout so idle clients remain open past it.
+        let (client_stream, done_rx, join) = spawn_handler(Duration::from_millis(80));
+        let client =
+            thurm_client::Client::from_stream(client_stream, "test", false, &[], |_| {}, || {})
+                .expect("hello handshake");
+        std::thread::sleep(Duration::from_millis(220));
+        assert!(
+            client.is_alive(),
+            "client closed after Hello cleared timeout"
+        );
+        assert!(matches!(
+            client.request(Request::ListPanes),
+            Ok(Response::Panes(_))
+        ));
+        drop(client);
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("handler should exit after client drops");
+        join.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -28,7 +28,7 @@ mod upgrade;
 mod user_exec;
 
 use std::io::Write;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use thurm_config::Config;
+
+const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 struct Args {
     daemonize: bool,
@@ -136,7 +138,7 @@ fn main() {
     let args_socket_default = args.socket.is_none() && std::env::var_os("THURM_SOCKET").is_none();
     let socket = args.socket.unwrap_or_else(thurm_config::socket_path);
     let state_dir = thurm_config::state_dir();
-    let _ = std::fs::create_dir_all(&state_dir);
+    let _ = ensure_private_state_dir(&state_dir);
 
     // Before binding: a SIGTERM that arrives once clients can find us must save the session,
     // not kill us with the default action.
@@ -154,19 +156,23 @@ fn main() {
         .as_deref()
         .map(|path| upgrade::load(path, args.handoff_key_fd));
     let lock_fd: Option<std::os::fd::RawFd>;
-    let (listener, handoff, log_to_file) = match handoff {
+    let (listener, handoff, log_to_file, socket_id) = match handoff {
         // Replacing ourselves: already daemonized, and the socket never stopped listening.
         Some(Ok(h)) => {
             let listener = unsafe { UnixListener::from_raw_fd(h.listener_fd) };
             let _ = pty::set_cloexec(listener.as_raw_fd(), true);
+            let socket_id = socket_identity(&socket);
             let log_to_file = h.log_to_file;
+            if log_to_file && rotate_log_if_oversized(&log_path) {
+                redirect_stdio_to_log(&log_path);
+            }
             init_logging(&log_path, log_to_file);
             // The instance lock came along (an image that held none: take it now).
             match h.lock_fd.filter(|&fd| pty::set_cloexec(fd, true).is_ok()) {
                 Some(fd) => lock_fd = Some(fd),
                 None => lock_fd = lock_instance(&socket).ok(),
             }
-            (listener, Some(h), log_to_file)
+            (listener, Some(h), log_to_file, socket_id)
         }
         adopt => {
             if let Some(Err(e)) = &adopt {
@@ -208,12 +214,20 @@ fn main() {
                     std::process::exit(1);
                 }
             };
-            if args.daemonize {
-                daemonize(&log_path, args.detached);
-            }
+            let socket_id = socket_identity(&socket);
             let log_to_file = args.daemonize || (adopt.is_some() && !args.foreground);
+            if log_to_file {
+                rotate_log_if_oversized(&log_path);
+            }
+            if args.daemonize {
+                let mut keep = vec![listener.as_raw_fd()];
+                if let Some(fd) = lock_fd {
+                    keep.push(fd);
+                }
+                daemonize(&log_path, args.detached, &keep);
+            }
             init_logging(&log_path, log_to_file);
-            (listener, None, log_to_file)
+            (listener, None, log_to_file, socket_id)
         }
     };
     let listener_fd = listener.as_raw_fd();
@@ -306,19 +320,117 @@ fn main() {
             );
         }
         // Socket file deleted or replaced: another daemon took over or the user cleaned up.
-        if !socket.exists() {
-            log::warn!("socket removed, exiting");
+        let socket_lost = match socket_id {
+            Some(id) => socket_identity(&socket) != Some(id),
+            None => !socket.exists(),
+        };
+        if socket_lost {
+            log::warn!("socket removed or replaced, exiting");
             let _ = daemon.save_session();
             break;
         }
     }
     daemon.shutdown.store(true, Ordering::Relaxed);
     daemon.stop_plugins();
-    let _ = std::fs::remove_file(&socket);
-    let _ = std::fs::remove_file(&pid_path);
+    cleanup_socket_if_ours(&socket, &pid_path, socket_id);
     log::info!("bye");
     // Dropping panes hangs up the shells; exit without waiting for client threads.
     std::process::exit(0);
+}
+
+fn socket_identity(socket: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(socket)
+        .ok()
+        .map(|m| (m.dev(), m.ino()))
+}
+
+fn cleanup_socket_if_ours(socket: &Path, pid_path: &Path, expected: Option<(u64, u64)>) {
+    if let Some(expected_id) = expected
+        && socket_identity(socket) == Some(expected_id)
+    {
+        let _ = std::fs::remove_file(socket);
+        let _ = std::fs::remove_file(pid_path);
+    }
+}
+
+fn ensure_private_state_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+    {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if let Ok(m) = std::fs::symlink_metadata(dir)
+        && m.is_dir()
+        && m.uid() == unsafe { libc::geteuid() }
+        && m.permissions().mode() & 0o077 != 0
+    {
+        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn open_log_file(log_path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(log_path)?;
+    if let Ok(m) = file.metadata()
+        && m.uid() == unsafe { libc::geteuid() }
+        && m.permissions().mode() & 0o077 != 0
+    {
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+fn rotate_log_if_oversized(log_path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let Ok(meta) = std::fs::symlink_metadata(log_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() <= MAX_LOG_BYTES {
+        return false;
+    }
+    if meta.uid() == unsafe { libc::geteuid() } && meta.permissions().mode() & 0o077 != 0 {
+        let _ = std::fs::set_permissions(log_path, std::fs::Permissions::from_mode(0o600));
+    }
+    let mut old = log_path.as_os_str().to_owned();
+    old.push(".old");
+    let old_path = PathBuf::from(old);
+    let _ = std::fs::remove_file(&old_path);
+    if std::fs::rename(log_path, &old_path).is_err() {
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(log_path);
+    }
+    true
+}
+
+fn redirect_stdio_to_log(log_path: &Path) {
+    if let Ok(f) = open_log_file(log_path) {
+        use std::os::fd::IntoRawFd;
+        let log_fd = f.into_raw_fd();
+        unsafe {
+            libc::dup2(log_fd, 1);
+            libc::dup2(log_fd, 2);
+            if log_fd > 2 {
+                libc::close(log_fd);
+            } else {
+                let _ = pty::set_cloexec(log_fd, false);
+            }
+        }
+    }
 }
 
 /// `<socket>.pid`, read by `thurm_client::terminate_daemon`.
@@ -387,7 +499,7 @@ fn lock_instance(socket: &Path) -> std::io::Result<std::os::fd::RawFd> {
 /// Classic double fork so the daemon outlives whoever launched it.
 /// `detached`: the spawner already put us in a session of our own (macOS clients do, so that
 /// this process, not a launcher that exits, is the one macOS holds responsible for the shells).
-fn daemonize(log_path: &Path, detached: bool) {
+fn daemonize(log_path: &Path, detached: bool, keep: &[RawFd]) {
     unsafe {
         if !detached {
             match libc::fork() {
@@ -406,23 +518,18 @@ fn daemonize(log_path: &Path, detached: bool) {
             }
         }
         let _ = libc::chdir(c"/".as_ptr());
-        // Only 0-2 stay open: every shell would inherit the originals.
+        // Only 0-2 and `keep` stay open: every shell would inherit the originals.
         let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
         if devnull >= 0 {
             libc::dup2(devnull, 0);
             if devnull > 2 {
                 libc::close(devnull);
+            } else {
+                let _ = pty::set_cloexec(devnull, false);
             }
         }
-        if let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-        {
-            use std::os::fd::AsRawFd;
-            libc::dup2(f.as_raw_fd(), 1);
-            libc::dup2(f.as_raw_fd(), 2);
-        }
+        redirect_stdio_to_log(log_path);
+        pty::close_fds_from(3, keep);
     }
 }
 
@@ -438,13 +545,184 @@ fn init_logging(log_path: &Path, to_file: bool) {
             rec.args()
         )
     });
-    if to_file
-        && let Ok(f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-    {
+    if to_file && let Ok(f) = open_log_file(log_path) {
         b.target(env_logger::Target::Pipe(Box::new(f)));
     }
     let _ = b.try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn socket_identity_detects_replacement_and_safe_cleanup_preserves_new_socket() {
+        let dir = std::env::temp_dir().join(format!("thurm-sock-ino-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("thurmd.sock");
+        let pid_path = thurm_client_pid_path(&sock);
+
+        // Removing when our socket is still at the path unlinks both socket and pid file.
+        let l1 = UnixListener::bind(&sock).unwrap();
+        let id1 = socket_identity(&sock);
+        assert!(id1.is_some());
+        std::fs::write(&pid_path, "111\n").unwrap();
+        cleanup_socket_if_ours(&sock, &pid_path, id1);
+        assert!(!sock.exists());
+        assert!(!pid_path.exists());
+        drop(l1);
+
+        // Replacing the socket changes its identity and prevents stale cleanup from removing it.
+        // Keep `l1` open across rebinding and stale cleanup so the old inode stays pinned
+        // (mirroring a live old daemon when replaced) instead of being recycled for `l2`.
+        let l1 = UnixListener::bind(&sock).unwrap();
+        let old_id = socket_identity(&sock).unwrap();
+        std::fs::remove_file(&sock).unwrap();
+        let l2 = UnixListener::bind(&sock).unwrap();
+        let new_id = socket_identity(&sock).unwrap();
+        assert_ne!(old_id, new_id);
+        std::fs::write(&pid_path, "222\n").unwrap();
+
+        cleanup_socket_if_ours(&sock, &pid_path, Some(old_id));
+        drop(l1);
+        assert!(sock.exists(), "newer daemon's socket must stay intact");
+        assert!(
+            pid_path.exists(),
+            "newer daemon's pid file must stay intact"
+        );
+
+        cleanup_socket_if_ours(&sock, &pid_path, Some(new_id));
+        assert!(!sock.exists());
+        assert!(!pid_path.exists());
+        drop(l2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_dir_is_0700_and_log_file_is_0600_with_10mib_rotation() {
+        let dir = std::env::temp_dir().join(format!("thurm-state-perms-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("nested/state");
+        ensure_private_state_dir(&state_dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        // Looser existing directory owned by us is tightened back to 0700.
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_private_state_dir(&state_dir).unwrap();
+        assert_eq!(
+            std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let log_path = state_dir.join("thurmd.log");
+        {
+            let f = open_log_file(&log_path).unwrap();
+            assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            f.set_len(MAX_LOG_BYTES).unwrap();
+        }
+        assert!(!rotate_log_if_oversized(&log_path));
+
+        // Exceeding 10 MiB rotates to `.old` (with 0600) and fresh log opens with 0600.
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&log_path)
+            .unwrap()
+            .set_len(MAX_LOG_BYTES + 1)
+            .unwrap();
+        assert!(rotate_log_if_oversized(&log_path));
+        assert!(!log_path.exists());
+        let old_path = state_dir.join("thurmd.log.old");
+        assert!(old_path.exists());
+        assert_eq!(
+            std::fs::metadata(&old_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let fresh = open_log_file(&log_path).unwrap();
+        assert_eq!(
+            fresh.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(fresh.metadata().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_log_file_refuses_to_follow_symlink() {
+        let dir = std::env::temp_dir().join(format!("thurm-log-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("target.log");
+        std::fs::write(&target, b"untouched\n").unwrap();
+        let link = dir.join("thurmd.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = open_log_file(&link).expect_err("symlink at log_path must be rejected");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = err;
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched\n");
+
+        // Dangling symlink must also fail without creating the target.
+        let _ = std::fs::remove_file(&link);
+        let missing = dir.join("missing.log");
+        std::os::unix::fs::symlink(&missing, &link).unwrap();
+        let err = open_log_file(&link).expect_err("dangling symlink at log_path must be rejected");
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = err;
+        assert!(!missing.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_fds_from_keeps_listener_and_lock_fds_and_closes_extras() {
+        const SENTINEL: &str = "THURM_MAIN_CLOSE_FDS_TEST";
+        if std::env::var_os(SENTINEL).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::close_fds_from_keeps_listener_and_lock_fds_and_closes_extras",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "subprocess test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        let mut keep_fds = [0 as RawFd; 2];
+        let mut extra_fds = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(keep_fds.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(extra_fds.as_mut_ptr()) }, 0);
+        let min_fd = keep_fds[0].min(extra_fds[0]).max(3);
+        pty::close_fds_from(min_fd, &keep_fds);
+        assert_ne!(unsafe { libc::fcntl(keep_fds[0], libc::F_GETFD) }, -1);
+        assert_ne!(unsafe { libc::fcntl(keep_fds[1], libc::F_GETFD) }, -1);
+        assert_eq!(unsafe { libc::fcntl(extra_fds[0], libc::F_GETFD) }, -1);
+        assert_eq!(unsafe { libc::fcntl(extra_fds[1], libc::F_GETFD) }, -1);
+        unsafe {
+            libc::close(keep_fds[0]);
+            libc::close(keep_fds[1]);
+        }
+    }
 }
