@@ -124,12 +124,17 @@ impl Daemon {
     pub(super) fn disown_panes(&self, client: &Client, panes: &[PaneId]) {
         if panes.is_empty() {
             for p in self.all_panes() {
-                self.disown(&mut p.state.lock(), client.id);
+                let mut st = p.state.lock();
+                self.flush_pending_meta(&p, &mut st);
+                self.disown(&mut st, client.id);
             }
             return;
         }
         for &pane in panes {
-            let _ = self.with_pane(pane, |_, st| self.disown(st, client.id));
+            let _ = self.with_pane(pane, |p, st| {
+                self.flush_pending_meta(p, st);
+                self.disown(st, client.id);
+            });
         }
     }
 

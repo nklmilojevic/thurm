@@ -16,6 +16,7 @@ impl Daemon {
             {
                 return Err("pane input belongs to an attached terminal".into());
             }
+            self.flush_pending_meta(p, st);
             Ok(f(p, st))
         })?
     }
@@ -26,7 +27,8 @@ impl Daemon {
         pane: PaneId,
         size: PaneSize,
     ) -> Result<Response, String> {
-        self.with_pane(pane, |_, st| {
+        self.with_pane(pane, |p, st| {
+            self.flush_pending_meta(p, st);
             if !st.info.alive {
                 return Err("cannot attach: the pane process has exited".into());
             }

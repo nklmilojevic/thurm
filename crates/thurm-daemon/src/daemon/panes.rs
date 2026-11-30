@@ -265,9 +265,7 @@ impl Daemon {
         let id = p.info.id;
         let reader = p.pty.reader()?;
         let writer = p.pty.writer()?;
-        if let Err(e) = pty::set_nonblocking(&writer) {
-            log::warn!("pane {id}: PTY writer stays blocking: {e}");
-        }
+        pty::set_nonblocking(&writer)?;
         let pty_writer = writer.try_clone()?;
         let pty_outbox = Arc::new(PtyOutbox::default());
         let attachment_owner = Arc::new(AtomicU64::new(0));
@@ -279,6 +277,7 @@ impl Daemon {
             transcript_poll_queued: AtomicBool::new(false),
             agent_stream_queued: AtomicBool::new(false),
             pty_writer,
+            pty_nonblocking: true,
             pty_outbox: pty_outbox.clone(),
             attachment_owner: attachment_owner.clone(),
             size_owner: size_owner.clone(),
@@ -468,7 +467,7 @@ impl Daemon {
             last_read = Instant::now();
 
             let mut st = pipe.state.lock();
-            if st.data.len() + pipe.in_flight.load(Ordering::Acquire) >= READ_AHEAD {
+            if pipe.should_park_for_len(st.data.len()) {
                 st.parked = true;
                 pipe.parked.store(true, Ordering::Release);
                 while st.parked {
@@ -509,11 +508,7 @@ impl Daemon {
             {
                 let mut st = pipe.state.lock();
                 st.parsing = false;
-                if st.parked && st.data.len() <= READ_AHEAD_LOW {
-                    st.parked = false;
-                    pipe.parked.store(false, Ordering::Release);
-                    pipe.room.notify_one();
-                }
+                pipe.maybe_unpark_locked(&mut st, 0);
                 if st.data.is_empty() && !st.eof {
                     if batch.capacity() > KEEP_BUFFER || st.data.capacity() > KEEP_BUFFER {
                         let _ = pipe.ready.wait_for(&mut st, IDLE_BUFFER_RECLAIM);
@@ -538,11 +533,7 @@ impl Daemon {
                 std::mem::swap(&mut st.groups, &mut groups);
                 st.parsing = true;
                 pipe.in_flight.store(batch.len(), Ordering::Release);
-                if st.parked && st.data.len() + batch.len() <= READ_AHEAD_LOW {
-                    st.parked = false;
-                    pipe.parked.store(false, Ordering::Release);
-                    pipe.room.notify_one();
-                }
+                pipe.maybe_unpark_locked(&mut st, batch.len());
             }
             self.parse_guarded(&pane, &batch, &groups);
             pipe.in_flight.store(0, Ordering::Release);
@@ -592,22 +583,7 @@ impl Daemon {
                 self.flush_pending_meta(pane, &mut st);
                 st.term.drain_events()
             };
-            let rem = pane
-                .pipe
-                .in_flight
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(slice.len()))
-                })
-                .unwrap_or(0)
-                .saturating_sub(slice.len());
-            if pane.pipe.parked.load(Ordering::Acquire) && rem <= READ_AHEAD_LOW {
-                let mut st = pane.pipe.state.lock();
-                if st.parked && st.data.len() + rem <= READ_AHEAD_LOW {
-                    st.parked = false;
-                    pane.pipe.parked.store(false, Ordering::Release);
-                    pane.pipe.room.notify_one();
-                }
-            }
+            pane.pipe.finish_slice(slice.len());
             if !slice.is_empty() {
                 self.state_notify.notify();
             }

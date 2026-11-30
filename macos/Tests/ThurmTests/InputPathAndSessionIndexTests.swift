@@ -78,11 +78,15 @@ final class InputPathAndSessionIndexTests: XCTestCase {
 
         var pendingCallbacks: [(Any?) -> Void] = []
         var sentFallbackTabs: [(PaneKey, UInt8)] = []
+        var sentInputs: [(PaneKey, String)] = []
         view.completionRequester = { _, cb in
             pendingCallbacks.append(cb)
         }
         view.fallbackTabSender = { pane, action in
             sentFallbackTabs.append((pane, action))
+        }
+        view.plainInputSenderForTesting = { pane, text in
+            sentInputs.append((pane, text))
         }
 
         // Synchronous start returns immediately without blocking and queues one async query.
@@ -90,23 +94,183 @@ final class InputPathAndSessionIndexTests: XCTestCase {
         XCTAssertEqual(pendingCallbacks.count, 1)
         XCTAssertTrue(sentFallbackTabs.isEmpty)
 
-        // Empty daemon reply while query is still current forwards literal Tab.
+        // Empty daemon reply while query is still current forwards literal Tab once.
         pendingCallbacks[0](["Completions": ["word": "foo", "items": []]])
         XCTAssertEqual(sentFallbackTabs.count, 1)
         XCTAssertEqual(sentFallbackTabs[0].0, p1)
         XCTAssertEqual(sentFallbackTabs[0].1, KeyActionCode.press)
+        XCTAssertNil(view.pendingFallbackTab)
 
-        // Stale query cancelled by newer input (keyDown / paste / closeCompletion) must not emit fallback Tab.
+        // Closing completion while a Tab query is pending flushes fallback Tab once and ignores late reply.
         XCTAssertTrue(view.startCompletion(action: KeyActionCode.repeating))
         XCTAssertEqual(pendingCallbacks.count, 2)
         view.closeCompletion()
+        XCTAssertEqual(sentFallbackTabs.count, 2)
+        XCTAssertEqual(sentFallbackTabs[1].1, KeyActionCode.repeating)
         pendingCallbacks[1](["Completions": ["word": "bar", "items": []]])
-        XCTAssertEqual(sentFallbackTabs.count, 1)
+        XCTAssertEqual(sentFallbackTabs.count, 2)
+
+        // Detaching (pane/tab closing) cancels pending fallback Tab without sending it.
+        XCTAssertTrue(view.startCompletion(action: KeyActionCode.press))
+        XCTAssertEqual(pendingCallbacks.count, 3)
+        view.detach()
+        pendingCallbacks[2](["Completions": ["word": "baz", "items": []]])
+        XCTAssertEqual(sentFallbackTabs.count, 2)
 
         // Off-prompt or disabled tabCompletion bypasses async request synchronously.
+        view.isDetached = false
         manager.panes[p1] = PaneInfo(json: ["id": p1.id, "at_prompt": false])
         XCTAssertFalse(view.startCompletion(action: KeyActionCode.press))
+        XCTAssertEqual(pendingCallbacks.count, 3)
+    }
+
+    func testAsyncTabCompletionSupersedeByKeyDownFlushesTabBeforeNextKey() throws {
+        let p1 = PaneKey.local(203)
+        let c = manager.makeController(root: .leaf(p1), focused: p1, zoomed: nil, title: nil, frame: nil)
+        let view = try XCTUnwrap(c.content.views[p1])
+        view.completionFocusOverrideForTesting = true
+        manager.config.tabCompletion = true
+        manager.panes[p1] = PaneInfo(json: ["id": p1.id, "at_prompt": true])
+
+        var pendingCallbacks: [(Any?) -> Void] = []
+        var orderedEvents: [String] = []
+        view.completionRequester = { _, cb in
+            pendingCallbacks.append(cb)
+        }
+        view.fallbackTabSender = { pane, action in
+            orderedEvents.append("tab:\(pane.id):\(action)")
+        }
+        view.keySenderForTesting = { pane, _, code, _, action, text in
+            orderedEvents.append("key:\(pane.id):\(code):\(action):\(text ?? "")")
+        }
+        view.plainInputSenderForTesting = { pane, text in
+            orderedEvents.append("input:\(pane.id):\(text)")
+        }
+
+        let tabEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: c.window?.windowNumber ?? 0,
+            context: nil,
+            characters: "\t",
+            charactersIgnoringModifiers: "\t",
+            isARepeat: false,
+            keyCode: 48
+        ))
+        let aEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: c.window?.windowNumber ?? 0,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: 0
+        ))
+
+        // Rapid typing: Tab followed immediately by 'a' before daemon replies.
+        view.keyDown(with: tabEvent)
+        XCTAssertEqual(pendingCallbacks.count, 1)
+        XCTAssertTrue(orderedEvents.isEmpty)
+
+        view.keyDown(with: aEvent)
+        // Pending Tab MUST be flushed synchronously BEFORE 'a'.
+        XCTAssertEqual(orderedEvents, [
+            "tab:\(p1.id):\(KeyActionCode.press)",
+            "key:\(p1.id):97:\(KeyActionCode.press):a",
+        ])
+
+        // Late completion reply (even with candidates) must not show UI or double-send Tab.
+        pendingCallbacks[0](["Completions": ["word": "f", "items": [["text": "foo", "kind": "file"]]]])
+        XCTAssertFalse(view.completion.isVisible)
+        XCTAssertEqual(orderedEvents.count, 2)
+
+        // Direct insertText outside keyDown also flushes pending Tab before inserting text.
+        view.keyDown(with: tabEvent)
         XCTAssertEqual(pendingCallbacks.count, 2)
+        view.insertText("z", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(Array(orderedEvents.dropFirst(2)), [
+            "tab:\(p1.id):\(KeyActionCode.press)",
+            "input:\(p1.id):z",
+        ])
+        pendingCallbacks[1](["Completions": ["word": "", "items": []]])
+        XCTAssertEqual(orderedEvents.count, 4)
+
+        // Paste while a Tab query is pending flushes Tab synchronously before pasted text.
+        var pasted: [String] = []
+        view.pasteText = { text in
+            orderedEvents.append("paste:\(text)")
+            pasted.append(text)
+        }
+        view.keyDown(with: tabEvent)
+        XCTAssertEqual(pendingCallbacks.count, 3)
+        view.closeCompletion() // called at start of paste(_:) / insertPath(_:)
+        view.type("hello")
+        XCTAssertEqual(Array(orderedEvents.dropFirst(4)), [
+            "tab:\(p1.id):\(KeyActionCode.press)",
+            "paste:hello",
+        ])
+        XCTAssertEqual(pasted, ["hello"])
+        pendingCallbacks[2](["Completions": ["word": "", "items": []]])
+        XCTAssertEqual(orderedEvents.count, 6)
+    }
+
+    func testAsyncTabCompletionUnfocusOrMarkedTextStillForwardsFallbackOnceAndMatchSuppressesFallback() throws {
+        let p1 = PaneKey.local(204)
+        let c = manager.makeController(root: .leaf(p1), focused: p1, zoomed: nil, title: nil, frame: nil)
+        let view = try XCTUnwrap(c.content.views[p1])
+        view.completionFocusOverrideForTesting = true
+        manager.config.tabCompletion = true
+        manager.panes[p1] = PaneInfo(json: ["id": p1.id, "at_prompt": true])
+
+        var pendingCallbacks: [(Any?) -> Void] = []
+        var sentFallbackTabs: [(PaneKey, UInt8)] = []
+        var sentInputs: [(PaneKey, String)] = []
+        view.completionRequester = { _, cb in
+            pendingCallbacks.append(cb)
+        }
+        view.fallbackTabSender = { pane, action in
+            sentFallbackTabs.append((pane, action))
+        }
+        view.plainInputSenderForTesting = { pane, text in
+            sentInputs.append((pane, text))
+        }
+
+        // (1) Losing focus before daemon reply sends fallback Tab once and suppresses completion UI.
+        XCTAssertTrue(view.startCompletion(action: KeyActionCode.press))
+        view.completionFocusOverrideForTesting = false
+        pendingCallbacks[0](["Completions": ["word": "f", "items": [
+            ["text": "foo", "kind": "file"],
+            ["text": "far", "kind": "file"],
+        ]]])
+        XCTAssertFalse(view.completion.isVisible)
+        XCTAssertEqual(sentFallbackTabs.count, 1)
+        XCTAssertTrue(sentInputs.isEmpty)
+
+        // (2) Acquiring markedText before daemon reply sends fallback Tab once and suppresses completion UI.
+        view.completionFocusOverrideForTesting = true
+        XCTAssertTrue(view.startCompletion(action: KeyActionCode.press))
+        view.setMarkedText("あ", selectedRange: NSRange(location: 0, length: 1),
+                           replacementRange: NSRange(location: NSNotFound, length: 0))
+        pendingCallbacks[1](["Completions": ["word": "f", "items": [["text": "foo", "kind": "file"]]]])
+        XCTAssertFalse(view.completion.isVisible)
+        XCTAssertEqual(sentFallbackTabs.count, 2)
+        XCTAssertTrue(sentInputs.isEmpty)
+
+        // (3) Normal single completion match inserts completion and suppresses fallback Tab.
+        view.unmarkText()
+        XCTAssertTrue(view.startCompletion(action: KeyActionCode.press))
+        pendingCallbacks[2](["Completions": ["word": "fo", "items": [["text": "foobar", "kind": "file"]]]])
+        XCTAssertEqual(sentFallbackTabs.count, 2)
+        XCTAssertEqual(sentInputs.count, 1)
+        XCTAssertEqual(sentInputs[0].1, "obar ")
+        // Closing completion afterwards must not emit a late fallback Tab.
+        view.closeCompletion()
+        XCTAssertEqual(sentFallbackTabs.count, 2)
     }
 
     func testKeyUpSkipsLegacyModeAndEmptyMarkedTextDoesNotOverlay() throws {

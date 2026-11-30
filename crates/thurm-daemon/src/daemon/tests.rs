@@ -3333,6 +3333,32 @@ fn input_request_writes_without_pane_state_lock_and_flushes_meta() {
 
 #[test]
 fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
+    // Part 1: Deterministic ReadAhead hysteresis tests via the production helper methods
+    // (no concurrent reader/parser threads).
+    let pipe = ReadAhead::default();
+    assert!(!pipe.should_park_for_len(READ_AHEAD - 1));
+    assert!(pipe.should_park_for_len(READ_AHEAD));
+
+    {
+        let mut st = pipe.state.lock();
+        st.parked = true;
+        pipe.parked.store(true, Ordering::Release);
+        st.data = vec![b'a'; 1024];
+    }
+    pipe.in_flight.store(READ_AHEAD_LOW, Ordering::Release);
+    // Total queued + in_flight = 1024 + READ_AHEAD_LOW > READ_AHEAD_LOW: stays parked.
+    let rem = pipe.finish_slice(512);
+    assert_eq!(rem, READ_AHEAD_LOW - 512);
+    assert!(pipe.parked.load(Ordering::Acquire));
+
+    // Remaining 512 bytes brings st.data.len() + rem == READ_AHEAD_LOW: unparks.
+    let rem = pipe.finish_slice(512);
+    assert_eq!(rem, READ_AHEAD_LOW - 1024);
+    assert!(!pipe.parked.load(Ordering::Acquire));
+    assert!(!pipe.state.lock().parked);
+
+    // Part 2: Exercise real `Daemon::parse_output` on an installed pane with `read = false`
+    // (no background reader/parser threads racing on `in_flight` / `parked`).
     let dir = std::env::temp_dir().join(format!("thurm-read-ahead-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let daemon = Daemon::new(
@@ -3341,6 +3367,62 @@ fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
         dir.join("state"),
         Arc::new(AtomicBool::new(false)),
     );
+
+    let mut fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    let pty = crate::pty::Pty::adopt(fds[0], 0, Some(None), None).expect("adopt pipe fd");
+    unsafe { libc::close(fds[1]) };
+    let pane_id = 9001;
+    daemon
+        .install_pane(
+            InstallPane {
+                term: Terminal::new(PaneSize::default(), EngineConfig::default()),
+                pty,
+                info: PaneInfo {
+                    id: pane_id,
+                    alive: false,
+                    ..Default::default()
+                },
+                command: None,
+                hold: false,
+                osc_cwd: None,
+                shell_integration_seen: false,
+                carry: Vec::new(),
+                forwarded_carry: Vec::new(),
+                programs_pgrp: None,
+                resume: crate::program_resume::ProgramResumeState::default(),
+                pending_input: None,
+                pending_waits: 0,
+                typed: false,
+            },
+            false,
+        )
+        .expect("install_pane");
+    let p = daemon.pane(pane_id).unwrap();
+
+    // Prime parked + in_flight so the first chunk keeps total > READ_AHEAD_LOW and the
+    // second chunk drops it <= READ_AHEAD_LOW through real `parse_output`.
+    {
+        let mut st = p.pipe.state.lock();
+        st.parked = true;
+        p.pipe.parked.store(true, Ordering::Release);
+    }
+    p.pipe
+        .in_flight
+        .store(READ_AHEAD_LOW + 2048, Ordering::Release);
+    daemon.parse_output(&p, &[b'x'; 1024], None);
+    assert!(
+        p.pipe.parked.load(Ordering::Acquire),
+        "parse_output must stay parked while remaining > READ_AHEAD_LOW"
+    );
+    daemon.parse_output(&p, &[b'y'; 1024], None);
+    assert!(
+        !p.pipe.parked.load(Ordering::Acquire),
+        "parse_output must unpark once remaining <= READ_AHEAD_LOW"
+    );
+    daemon.close_pane(pane_id);
+
+    // Part 3: Live burst pane confirms `quiesce_readers` finishes promptly during burst coalescing.
     let (client, _rx) = daemon.add_client();
     let pane = daemon
         .dispatch(
@@ -3358,48 +3440,334 @@ fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
     let Response::PaneCreated { pane } = pane else {
         panic!("unexpected response");
     };
-    let p = daemon.pane(pane).unwrap();
-
-    // Verify ReadAhead hysteresis invariants directly:
-    // 1) Parked at READ_AHEAD when `data.len() + in_flight >= READ_AHEAD`.
-    // 2) Stays parked while `in_flight > READ_AHEAD_LOW`.
-    // 3) Unparks once `in_flight <= READ_AHEAD_LOW`.
-    {
-        let mut st = p.pipe.state.lock();
-        st.parked = true;
-        p.pipe.parked.store(true, Ordering::Release);
-    }
-    p.pipe
-        .in_flight
-        .store(READ_AHEAD_LOW + 1024, Ordering::Release);
-    assert!(p.pipe.parked.load(Ordering::Acquire));
-    {
-        let mut st = p.pipe.state.lock();
-        let rem = p
-            .pipe
-            .in_flight
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(2048))
-            })
-            .unwrap_or(0)
-            .saturating_sub(2048);
-        if p.pipe.parked.load(Ordering::Acquire) && st.data.len() + rem <= READ_AHEAD_LOW {
-            st.parked = false;
-            p.pipe.parked.store(false, Ordering::Release);
-        }
-    }
-    assert!(
-        !p.pipe.parked.load(Ordering::Acquire),
-        "reader should unpark once remaining <= READ_AHEAD_LOW"
-    );
-
-    // Let burst run briefly and confirm quiesce_readers finishes promptly during/after burst coalescing.
     std::thread::sleep(Duration::from_millis(50));
     assert!(
         daemon.quiesce_readers(Duration::from_millis(500), Duration::from_secs(2)),
         "quiesce_readers stalled during burst coalescing"
     );
     daemon.resume_readers();
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pane_try_write_falls_back_to_outbox_without_blocking() {
+    use std::os::fd::FromRawFd;
+
+    let make_pane = |pty_nonblocking: bool| -> (Arc<Pane>, File, File) {
+        let mut pty_fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pty_fds.as_mut_ptr()) }, 0);
+        let pty = crate::pty::Pty::adopt(pty_fds[0], 0, Some(None), None).expect("adopt");
+        unsafe { libc::close(pty_fds[1]) };
+
+        let mut pipe_fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let read_end = unsafe { File::from_raw_fd(pipe_fds[0]) };
+        let write_end = unsafe { File::from_raw_fd(pipe_fds[1]) };
+        let pty_writer = write_end.try_clone().expect("clone writer");
+        if pty_nonblocking {
+            crate::pty::set_nonblocking(&pty_writer).expect("set_nonblocking");
+        }
+        let attachment_owner = Arc::new(AtomicU64::new(0));
+        let size_owner = Arc::new(AtomicU64::new(0));
+        let pane = Arc::new(Pane {
+            id: 9100,
+            agent_stream: Mutex::new(None),
+            transcript_poll_queued: AtomicBool::new(false),
+            agent_stream_queued: AtomicBool::new(false),
+            pty_writer,
+            pty_nonblocking,
+            pty_outbox: Arc::new(PtyOutbox::default()),
+            attachment_owner: attachment_owner.clone(),
+            size_owner: size_owner.clone(),
+            typed_flag: AtomicBool::new(false),
+            pending_meta: Mutex::new(None),
+            meta_flush_queued: AtomicBool::new(false),
+            pipe: Arc::new(ReadAhead::default()),
+            state: Mutex::new(PaneState {
+                term: Terminal::new(PaneSize::default(), EngineConfig::default()),
+                pty,
+                info: PaneInfo::default(),
+                command: None,
+                hold: false,
+                closed: false,
+                subscribers: HashMap::new(),
+                agent_subscribers: HashSet::new(),
+                terminal_attachment: None,
+                attachment_owner_atomic: attachment_owner,
+                wanted: HashMap::new(),
+                size_owner: None,
+                size_owner_atomic: size_owner,
+                size_held_by: None,
+                size_claimed_by: None,
+                size_requested_by: Vec::new(),
+                agent: AgentTracker::default(),
+                osc_cwd: None,
+                command_started: None,
+                command_line: None,
+                carry: Vec::new(),
+                forwarded_carry: Vec::new(),
+                pending_input: None,
+                pending_waits: 0,
+                typed: false,
+                shell_integration_seen: false,
+                git_probe: None,
+                git_pending: false,
+                osc_progress: None,
+                program_alerts: Vec::new(),
+                program_name: None,
+                program_command: None,
+                command_check: None,
+                programs_pgrp: None,
+                output_pgrp: None,
+                resume: crate::program_resume::ProgramResumeState::default(),
+                compress_activity: 0,
+                compress_done: false,
+            }),
+        });
+        (pane, read_end, write_end)
+    };
+
+    // (1) When `pty_nonblocking == false`, `try_write` must NEVER perform a direct blocking
+    // `write()` — even when the pipe buffer is completely full, it enqueues into `pty_outbox`
+    // immediately without blocking.
+    {
+        let (pane, _read_end, write_end) = make_pane(false);
+        // Fill the pipe via a temporary non-blocking clone, then leave `pane.pty_writer` blocking.
+        {
+            let nb = write_end.try_clone().expect("clone");
+            crate::pty::set_nonblocking(&nb).expect("nb");
+            let buf = [b'z'; 4096];
+            loop {
+                use std::io::Write;
+                match (&nb).write(&buf) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("unexpected fill error: {e}"),
+                }
+            }
+        }
+        // Clear O_NONBLOCK so a direct write on `pane.pty_writer` would block.
+        unsafe {
+            let fd = std::os::fd::AsRawFd::as_raw_fd(&write_end);
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            assert!(flags >= 0);
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK), 0);
+        }
+        let started = Instant::now();
+        assert!(pane.try_write(b"queued-payload".to_vec()));
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "try_write blocked on blocking fd"
+        );
+        let ob = pane.pty_outbox.mu.lock();
+        assert_eq!(ob.queue.len(), 1);
+        assert_eq!(ob.queue[0], (b"queued-payload".to_vec(), 0));
+    }
+
+    // (2) When `pty_nonblocking == true` and the pipe buffer is full (`WouldBlock`), `try_write`
+    // writes what fits without blocking and pushes the remaining slice to `pty_outbox`.
+    {
+        let (pane, _read_end, write_end) = make_pane(true);
+        let buf = [b'a'; 4096];
+        loop {
+            use std::io::Write;
+            match (&write_end).write(&buf) {
+                Ok(0) => break,
+                Ok(_) => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("unexpected fill error: {e}"),
+            }
+        }
+        let started = Instant::now();
+        assert!(pane.try_write(b"would-block-payload".to_vec()));
+        assert!(started.elapsed() < Duration::from_millis(50));
+        let ob = pane.pty_outbox.mu.lock();
+        assert_eq!(ob.queue.len(), 1);
+        assert_eq!(ob.queue[0].0, b"would-block-payload".to_vec());
+        assert!(!ob.writer_busy);
+    }
+}
+
+#[test]
+fn pending_meta_ordering_against_active_size_slow_path() {
+    let dir = std::env::temp_dir().join(format!("thurm-pending-meta-order-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client_a, _rxa) = daemon.add_client();
+    let (client_b, _rxb) = daemon.add_client();
+    let (client_cli, _rxc) = daemon.add_client();
+
+    for (c, name) in [(&client_a, "desktop-a"), (&client_b, "mobile-b")] {
+        let _ = daemon
+            .dispatch(
+                c,
+                Request::Hello {
+                    client: name.into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_ACTIVE_SIZE.into(),
+                        thurm_proto::CAP_PANE_OWNER.into(),
+                    ],
+                },
+            )
+            .unwrap();
+    }
+    let _ = daemon
+        .dispatch(
+            &client_cli,
+            Request::Hello {
+                client: "cli".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![],
+            },
+        )
+        .unwrap();
+
+    let Response::PaneCreated { pane } = daemon
+        .dispatch(
+            &client_a,
+            Request::CreatePane(CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "cat >/dev/null".into()]),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("unexpected response");
+    };
+    daemon
+        .dispatch(&client_a, Request::Subscribe { pane })
+        .unwrap();
+    daemon
+        .dispatch(&client_b, Request::Subscribe { pane })
+        .unwrap();
+
+    let size_a = PaneSize {
+        cols: 120,
+        rows: 40,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let size_b = PaneSize {
+        cols: 60,
+        rows: 20,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    daemon
+        .dispatch(
+            &client_a,
+            Request::Resize {
+                pane,
+                size: size_a,
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &client_b,
+            Request::Resize {
+                pane,
+                size: size_b,
+            },
+        )
+        .unwrap();
+
+    let p = daemon.pane(pane).unwrap();
+    assert_eq!(p.size_owner.load(Ordering::Acquire), client_b.id);
+
+    // 1) `client_a` (not current size_owner) sends Request::Input -> slow path sets
+    // `size_owner = Some(client_a)` and resizes back to `size_a`.
+    daemon
+        .dispatch(
+            &client_a,
+            Request::Input {
+                pane,
+                data: b"from-a".to_vec(),
+            },
+        )
+        .unwrap();
+    assert_eq!(p.size_owner.load(Ordering::Acquire), client_a.id);
+    assert_eq!(p.state.lock().info.size, size_a);
+    let used_a_before = p.state.lock().wanted[&client_a.id].used;
+
+    // 2) Simulate an unflushed fast-path `Input` from `client_a` followed by a non-active-size
+    // CLI `Input` (which must preserve `client_a`'s `active_size` owner metadata), then an
+    // interleaved `active_size` slow-path `Resize` from `client_b`.
+    // Slow-path `Resize` must flush `client_a`'s pending_meta BEFORE applying `client_b`'s
+    // resize so `client_a`'s older input cannot steal ownership back from `client_b`.
+    p.merge_pending_meta(PendingInputMeta::from_bytes(client_a.id, true, b"a1"));
+    p.merge_pending_meta(PendingInputMeta::from_bytes(client_cli.id, false, b"cli"));
+    daemon
+        .dispatch(
+            &client_b,
+            Request::Resize {
+                pane,
+                size: size_b,
+            },
+        )
+        .unwrap();
+    {
+        let st = p.state.lock();
+        assert!(p.pending_meta.lock().is_none());
+        assert_eq!(st.size_owner, Some(client_b.id));
+        assert_eq!(st.info.size, size_b);
+        assert!(st.typed);
+        assert!(
+            st.wanted[&client_a.id].used > used_a_before,
+            "client_a's pending_meta must flush before client_b's resize"
+        );
+        assert!(
+            st.wanted[&client_b.id].used > st.wanted[&client_a.id].used,
+            "client_b's later resize must remain newer than client_a's earlier input"
+        );
+    }
+
+    // 3) While `pane.state` is locked, `client_b` (now `size_owner`) sends fast-path
+    // `Request::Input`, and then `client_a` sends slow-path `Request::Input` after the lock
+    // drops: `client_a`'s slow path flushes `client_b`'s `pending_meta` first and then
+    // switches `size_owner` and PTY size to `client_a`.
+    let used_b_before = p.state.lock().wanted[&client_b.id].used;
+    {
+        let _guard = p.state.lock();
+        daemon
+            .dispatch(
+                &client_b,
+                Request::Input {
+                    pane,
+                    data: b"fast-b".to_vec(),
+                },
+            )
+            .unwrap();
+        assert!(p.pending_meta.lock().is_some());
+    }
+    daemon
+        .dispatch(
+            &client_a,
+            Request::Input {
+                pane,
+                data: b"slow-a".to_vec(),
+            },
+        )
+        .unwrap();
+    {
+        let st = p.state.lock();
+        assert!(p.pending_meta.lock().is_none());
+        assert_eq!(st.size_owner, Some(client_a.id));
+        assert_eq!(st.info.size, size_a);
+        assert!(st.wanted[&client_b.id].used > used_b_before);
+        assert!(st.wanted[&client_a.id].used > st.wanted[&client_b.id].used);
+    }
+
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
 }

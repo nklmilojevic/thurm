@@ -351,6 +351,43 @@ pub(super) struct ReadAheadState {
     pub(super) parked: bool,
 }
 
+impl ReadAhead {
+    /// Returns whether `reader_loop` should park given `queued_len` plus in-flight bytes.
+    pub(super) fn should_park_for_len(&self, queued_len: usize) -> bool {
+        queued_len.saturating_add(self.in_flight.load(Ordering::Acquire)) >= READ_AHEAD
+    }
+
+    /// Unparks `reader_loop` under `self.state` once buffered plus remaining in-flight bytes
+    /// fall to `<= READ_AHEAD_LOW`.
+    pub(super) fn maybe_unpark_locked(&self, st: &mut ReadAheadState, in_flight_rem: usize) -> bool {
+        if st.parked && st.data.len().saturating_add(in_flight_rem) <= READ_AHEAD_LOW {
+            st.parked = false;
+            self.parked.store(false, Ordering::Release);
+            self.room.notify_one();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Subtracts `consumed` bytes from `in_flight` after a parse slice and unparks the reader
+    /// once buffered plus remaining in-flight bytes fall to `<= READ_AHEAD_LOW`.
+    pub(super) fn finish_slice(&self, consumed: usize) -> usize {
+        let prev = self
+            .in_flight
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(cur.saturating_sub(consumed))
+            })
+            .unwrap_or(0);
+        let rem = prev.saturating_sub(consumed);
+        if self.parked.load(Ordering::Acquire) && rem <= READ_AHEAD_LOW {
+            let mut st = self.state.lock();
+            self.maybe_unpark_locked(&mut st, rem);
+        }
+        rem
+    }
+}
+
 /// Follows program reports (OSC 7501 status, OSC 7577 resume) through PTY reads, which split
 /// them anywhere: a read with one is looked at behind PTY proxies, where the reporter runs.
 pub(super) struct ReportScan {
@@ -779,6 +816,7 @@ pub struct Pane {
     /// Deduplicates background `push_agent_stream_delta` offload tasks per pane on `agent_stream_pool`.
     pub(super) agent_stream_queued: AtomicBool,
     pub(super) pty_writer: File,
+    pub(super) pty_nonblocking: bool,
     pub(super) pty_outbox: Arc<PtyOutbox>,
     pub(super) attachment_owner: Arc<AtomicU64>,
     pub(super) size_owner: Arc<AtomicU64>,
@@ -809,7 +847,7 @@ impl Pane {
             if ob.closed {
                 return false;
             }
-            if !ob.writer_busy && ob.queue.is_empty() {
+            if self.pty_nonblocking && !ob.writer_busy && ob.queue.is_empty() {
                 ob.writer_busy = true;
             } else {
                 ob.queue.push_back((data, 0));
@@ -1593,6 +1631,7 @@ impl Daemon {
         self.streams.client_gone(id);
         for p in self.all_panes() {
             let mut st = p.state.lock();
+            self.flush_pending_meta(&p, &mut st);
             st.subscribers.remove(&id);
             st.agent_subscribers.remove(&id);
             self.release_terminal(&mut st, id);

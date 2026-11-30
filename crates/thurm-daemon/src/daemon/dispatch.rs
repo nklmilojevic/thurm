@@ -603,7 +603,6 @@ impl Daemon {
                 let active_size = client.active_size.load(Ordering::Relaxed);
                 if active_size && p.size_owner.load(Ordering::Acquire) != client.id {
                     self.with_input_pane(client.id, pane, |p, st| {
-                        self.flush_pending_meta(p, st);
                         self.used_by(client, st);
                         if !data.is_empty() {
                             st.typed = true;
@@ -768,7 +767,8 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::Unsubscribe { pane } => {
-                self.with_pane(pane, |_, st| {
+                self.with_pane(pane, |p, st| {
+                    self.flush_pending_meta(p, st);
                     st.subscribers.remove(&client.id);
                     // Not shown here any more: its size goes to a client still showing it.
                     self.forget_size(st, client.id);

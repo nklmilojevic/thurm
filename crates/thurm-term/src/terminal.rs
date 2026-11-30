@@ -509,6 +509,51 @@ pub struct Terminal {
     titles: crate::filter::TitleScan,
     /// Frame counter bumped whenever the screen may have changed.
     generation: u64,
+    /// Cached `modifyOtherKeys=2` result from `enc.probe_modify_other_keys_2(&self.vt)`.
+    modify_other_keys_2: bool,
+    /// Set when VT input or terminal reset may have altered `modifyOtherKeys` state.
+    modify_other_keys_dirty: bool,
+    /// Incomplete ESC/CSI tail across `advance()` calls so split `CSI > ... m` marks dirty.
+    esc_tail: EscTail,
+    #[cfg(test)]
+    modify_other_keys_probes: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EscTail {
+    Ground,
+    Esc,
+    EscIntermediate,
+    Csi,
+}
+
+fn csi_or_cancel(b: u8) -> bool {
+    (0x40..=0x7e).contains(&b) || b == 0x18 || b == 0x1a
+}
+
+fn esc_final_or_cancel(b: u8) -> bool {
+    (0x30..=0x7e).contains(&b) || b == 0x18 || b == 0x1a
+}
+
+fn tail_after_esc(tail: &[u8]) -> EscTail {
+    let Some(&second) = tail.get(1) else {
+        return EscTail::Esc;
+    };
+    if second == b'[' {
+        if tail[2..].iter().copied().any(csi_or_cancel) {
+            EscTail::Ground
+        } else {
+            EscTail::Csi
+        }
+    } else if (0x20..=0x2f).contains(&second) {
+        if tail[2..].iter().copied().any(esc_final_or_cancel) {
+            EscTail::Ground
+        } else {
+            EscTail::EscIntermediate
+        }
+    } else {
+        EscTail::Ground
+    }
 }
 
 impl Terminal {
@@ -558,6 +603,11 @@ impl Terminal {
             last_output: Instant::now(),
             titles: Default::default(),
             generation: 0,
+            modify_other_keys_2: false,
+            modify_other_keys_dirty: false,
+            esc_tail: EscTail::Ground,
+            #[cfg(test)]
+            modify_other_keys_probes: 0,
             cfg,
         };
         t.apply_theme();
@@ -687,6 +737,7 @@ impl Terminal {
                 .push(TermEvent::PtyWrite(format!("\x1b[?997;{n}n").into_bytes()));
         }
         self.cfg_gen += 1;
+        self.modify_other_keys_dirty = true;
         self.apply_theme();
         self.apply_cursor();
         if changed {
@@ -695,8 +746,53 @@ impl Terminal {
         self.generation += 1;
     }
 
+    fn note_vt_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(idx) = memchr::memrchr(0x1b, bytes) {
+            self.modify_other_keys_dirty = true;
+            self.esc_tail = tail_after_esc(&bytes[idx..]);
+            return;
+        }
+        match self.esc_tail {
+            EscTail::Ground => {}
+            EscTail::Esc => {
+                self.modify_other_keys_dirty = true;
+                self.esc_tail = if bytes[0] == b'[' {
+                    if bytes[1..].iter().copied().any(csi_or_cancel) {
+                        EscTail::Ground
+                    } else {
+                        EscTail::Csi
+                    }
+                } else if (0x20..=0x2f).contains(&bytes[0]) {
+                    if bytes[1..].iter().copied().any(esc_final_or_cancel) {
+                        EscTail::Ground
+                    } else {
+                        EscTail::EscIntermediate
+                    }
+                } else {
+                    EscTail::Ground
+                };
+            }
+            EscTail::EscIntermediate => {
+                self.modify_other_keys_dirty = true;
+                if bytes.iter().copied().any(esc_final_or_cancel) {
+                    self.esc_tail = EscTail::Ground;
+                }
+            }
+            EscTail::Csi => {
+                self.modify_other_keys_dirty = true;
+                if bytes.iter().copied().any(csi_or_cancel) {
+                    self.esc_tail = EscTail::Ground;
+                }
+            }
+        }
+    }
+
     /// Feed PTY output.
     pub fn advance(&mut self, bytes: &[u8]) {
+        self.note_vt_bytes(bytes);
         let title_only = self.titles.only_titles(bytes);
         if !title_only {
             self.last_output = Instant::now();
@@ -1927,8 +2023,18 @@ impl Terminal {
         if self.vt.mode(vt::mode(1036, false)) {
             bits |= km::ALT_ESC_PREFIX;
         }
-        if flags == 0 && self.enc.probe_modify_other_keys_2(&self.vt) {
-            bits |= km::MODIFY_OTHER_KEYS_2;
+        if flags == 0 {
+            if self.modify_other_keys_dirty {
+                self.modify_other_keys_2 = self.enc.probe_modify_other_keys_2(&self.vt);
+                self.modify_other_keys_dirty = false;
+                #[cfg(test)]
+                {
+                    self.modify_other_keys_probes += 1;
+                }
+            }
+            if self.modify_other_keys_2 {
+                bits |= km::MODIFY_OTHER_KEYS_2;
+            }
         }
         if self.vt.mode(vt::mode(67, false)) {
             bits |= km::BACKARROW_KEY_MODE;
@@ -2438,6 +2544,8 @@ impl Terminal {
     pub fn reset(&mut self) {
         // libghostty-vt reports the program status records cleared.
         self.vt.write(b"\x1bc");
+        self.modify_other_keys_dirty = true;
+        self.esc_tail = EscTail::Ground;
         self.collect_events();
         self.filter.take_scroll_region();
         self.scroll_region = None;
@@ -2835,6 +2943,7 @@ impl Terminal {
 
     /// Write text directly into the terminal as if the program printed it.
     pub fn print(&mut self, text: &str) {
+        self.note_vt_bytes(text.as_bytes());
         self.vt.write(text.as_bytes());
         self.collect_events();
         self.after_write();

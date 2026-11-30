@@ -89,6 +89,10 @@ extension TerminalView {
 
     /// Types `text` into the pane as a paste.
     func type(_ text: String) {
+        if pendingFallbackTab != nil {
+            completionQuery &+= 1
+            flushPendingFallbackTab()
+        }
         if let pasteText { return pasteText(text) }
         Core.shared.paste(pane, text: text)
     }

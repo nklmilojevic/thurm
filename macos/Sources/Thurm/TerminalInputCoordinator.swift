@@ -9,10 +9,22 @@ extension TerminalView {
         !hasCommand && !hasMarkedText && (modes & kittyReportEventTypesMode) != 0
     }
 
+    @discardableResult
+    func flushPendingFallbackTab() -> Bool {
+        guard let pending = pendingFallbackTab else { return false }
+        pendingFallbackTab = nil
+        guard !isDetached, !isOffline,
+              SessionManager.shared.panes[pending.pane]?.alive == true
+        else { return false }
+        sendFallbackTab(pane: pending.pane, action: pending.action)
+        return true
+    }
+
     func closeCompletion() {
         completionRefresh?.cancel()
         completionRefresh = nil
         completionQuery &+= 1
+        flushPendingFallbackTab()
         completion.close()
     }
 
@@ -50,30 +62,41 @@ extension TerminalView {
 
     /// Asks the daemon for candidates asynchronously without blocking the main thread. Returns
     /// `false` synchronously when completion is disabled or ineligible so Tab goes straight to
-    /// the shell; otherwise forwards literal Tab if the reply is empty and no newer input
-    /// superseded this query.
+    /// the shell; otherwise forwards literal Tab if the reply is empty, focus/marked-text guards
+    /// prevent showing completions while the pane is still live, or before any subsequent input.
     func startCompletion(action: UInt8 = KeyActionCode.press) -> Bool {
-        guard !isOffline, config.tabCompletion, (snapshotModes & TermMode.altScreen) == 0,
+        guard !isDetached, !isOffline, config.tabCompletion,
+              (snapshotModes & TermMode.altScreen) == 0,
               SessionManager.shared.panes[pane]?.atPrompt == true
         else { return false }
         completionRefresh?.cancel()
         completionRefresh = nil
+        flushPendingFallbackTab()
         completionQuery &+= 1
         let query = completionQuery
         let expectedPane = pane
+        pendingFallbackTab = PendingFallbackTab(pane: expectedPane, action: action, query: query)
         let request: (PaneKey, @escaping @MainActor @Sendable (Any?) -> Void) -> Void = completionRequester ?? { pane, cb in
             Core.shared.requestAsync(object: ["Complete": ["pane": pane.number]], host: pane.host,
                                      timeout: 1, completion: cb)
         }
         request(expectedPane) { [weak self] resp in
-            guard let self,
+            guard let self else { return }
+            let hasPending = self.pendingFallbackTab?.query == query
+            guard !self.isDetached,
                   !self.isOffline,
                   self.window != nil,
                   self.pane == expectedPane,
                   query == self.completionQuery,
                   self.completionFocusOverrideForTesting ?? self.isKeyFocused,
                   !self.hasMarkedText()
-            else { return }
+            else {
+                if hasPending {
+                    self.flushPendingFallbackTab()
+                }
+                return
+            }
+            self.pendingFallbackTab = nil
             guard (self.snapshotModes & TermMode.altScreen) == 0,
                   SessionManager.shared.panes[expectedPane]?.atPrompt == true,
                   let (word, items) = self.parseCompletions(resp), !items.isEmpty
@@ -100,6 +123,10 @@ extension TerminalView {
     private func sendFallbackTab(pane: PaneKey, action: UInt8) {
         if let sender = fallbackTabSender {
             sender(pane, action)
+            return
+        }
+        if let sender = keySenderForTesting {
+            sender(pane, KeyKind.named, KeyMapping.tab, 0, action, nil)
             return
         }
         Core.shared.key(pane, kind: KeyKind.named, code: KeyMapping.tab, mods: 0,
@@ -160,7 +187,7 @@ extension TerminalView {
         guard let out = TerminalTextInputLogic.completionInput(text: text, replacing: word, final: final) else {
             return
         }
-        Core.shared.input(pane, text: out)
+        dispatchPlainInput(out)
     }
 
     /// Cursor cell rectangle in view coordinates.
@@ -230,6 +257,7 @@ extension TerminalView {
             Core.shared.setSmoothScroll(pane, active: false)
         }
         resetBlink()
+        flushPendingFallbackTab()
         completionQuery &+= 1
         let flags = event.modifierFlags
         if handleCompletionKey(event) { return }
@@ -330,8 +358,8 @@ extension TerminalView {
         if let named = named {
             // Keypad keys keep their text (digits, operators) for the legacy encoding.
             let keyText = KeyMapping.isKeypad(keyCode) ? text : nil
-            Core.shared.key(pane, kind: KeyKind.named, code: named, mods: mods, action: action,
-                            text: keyText, shifted: 0, baseLayout: 0)
+            dispatchKey(kind: KeyKind.named, code: named, mods: mods, action: action,
+                        text: keyText, shifted: 0, baseLayout: 0)
             return
         }
         let base = KeyMapping.baseLayoutScalar(keyCode)
@@ -339,16 +367,36 @@ extension TerminalView {
             ?? KeyMapping.lowercasedScalar(event.charactersIgnoringModifiers)
             ?? base
         guard code != 0 else {
-            if let t = text, action != KeyActionCode.release { Core.shared.input(pane, text: t) }
+            if let t = text, action != KeyActionCode.release {
+                dispatchPlainInput(t)
+            }
             return
         }
         var shifted: UInt32 = 0
         if let s = event.characters(byApplyingModifiers: .shift), let first = s.unicodeScalars.first {
             shifted = first.value
         }
-        Core.shared.key(pane, kind: KeyKind.text, code: code, mods: mods, action: action,
-                        text: action == KeyActionCode.release ? nil : text,
-                        shifted: shifted, baseLayout: base == code ? 0 : base)
+        dispatchKey(kind: KeyKind.text, code: code, mods: mods, action: action,
+                    text: action == KeyActionCode.release ? nil : text,
+                    shifted: shifted, baseLayout: base == code ? 0 : base)
+    }
+
+    private func dispatchKey(kind: UInt32, code: UInt32, mods: UInt8, action: UInt8,
+                             text: String?, shifted: UInt32, baseLayout: UInt32) {
+        if let sender = keySenderForTesting {
+            sender(pane, kind, code, mods, action, text)
+            return
+        }
+        Core.shared.key(pane, kind: kind, code: code, mods: mods, action: action,
+                        text: text, shifted: shifted, baseLayout: baseLayout)
+    }
+
+    private func dispatchPlainInput(_ text: String) {
+        if let sender = plainInputSenderForTesting {
+            sender(pane, text)
+            return
+        }
+        Core.shared.input(pane, text: text)
     }
 
     /// Command shortcuts that the menu may not match on every layout.
@@ -402,7 +450,11 @@ extension TerminalView {
         }
         // Outside keyDown (character palette, dictation, ...): plain text.
         if isOffline { return }
-        Core.shared.input(pane, text: text)
+        if pendingFallbackTab != nil {
+            completionQuery &+= 1
+            flushPendingFallbackTab()
+        }
+        dispatchPlainInput(text)
     }
 
     override func doCommand(by selector: Selector) {

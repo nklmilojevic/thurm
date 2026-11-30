@@ -139,9 +139,18 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var completionRefresh: DispatchWorkItem?
     /// Numbers completion refreshes, so only the answer to the latest one is shown.
     var completionQuery = 0
+    struct PendingFallbackTab {
+        let pane: PaneKey
+        let action: UInt8
+        let query: Int
+    }
+    var pendingFallbackTab: PendingFallbackTab?
+    var isDetached = false
     /// Test hooks for exercising async tab completion without a live daemon or key window.
     var completionRequester: ((PaneKey, @escaping @MainActor @Sendable (Any?) -> Void) -> Void)?
     var fallbackTabSender: ((PaneKey, UInt8) -> Void)?
+    var keySenderForTesting: ((PaneKey, UInt32, UInt32, UInt8, UInt8, String?) -> Void)?
+    var plainInputSenderForTesting: ((PaneKey, String) -> Void)?
     var completionFocusOverrideForTesting: Bool?
 
     // Mouse / scroll state.
@@ -491,6 +500,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
 
     /// Stops rendering and unsubscribes (pane closed or tab closing).
     func detach() {
+        isDetached = true
+        pendingFallbackTab = nil
         closeCompletion()
         if smoothScroll.active {
             smoothScroll.reset()
