@@ -11,7 +11,7 @@
 //! re-read `.pbtxt` files when their metadata changes.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -21,6 +21,30 @@ use serde::Deserialize;
 const MAX_TITLE: usize = 60;
 /// Maximum bytes read from a `.pbtxt` annotation file.
 const MAX_PBTXT_BYTES: u64 = 16 * 1024;
+/// Maximum bytes buffered for a single JSONL line; longer lines are skipped safely.
+const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Opens `path` only if it is a regular file, using `O_NONBLOCK` on Unix so a FIFO swap cannot
+/// deadlock `open()`.
+pub(crate) fn open_regular_file(path: &Path) -> Option<(File, std::fs::Metadata)> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let f = opts.open(path).ok()?;
+    let fmeta = f.metadata().ok()?;
+    if !fmeta.file_type().is_file() {
+        return None;
+    }
+    Some((f, fmeta))
+}
 
 #[derive(Debug, Clone)]
 pub struct TitleReader {
@@ -129,6 +153,9 @@ impl TitleReader {
         let Ok(meta) = std::fs::metadata(&self.path) else {
             return;
         };
+        if !meta.file_type().is_file() {
+            return;
+        }
         let len = meta.len();
         if self.is_pbtxt() {
             let modified = meta.modified().ok();
@@ -142,9 +169,11 @@ impl TitleReader {
             {
                 return;
             }
-            let Ok(f) = File::open(&self.path) else {
+            let Some((f, fmeta)) = open_regular_file(&self.path) else {
                 return;
             };
+            let len = fmeta.len();
+            let modified = fmeta.modified().ok().or(modified);
             let mut text = String::new();
             if f.take(MAX_PBTXT_BYTES).read_to_string(&mut text).is_err() {
                 return;
@@ -158,10 +187,10 @@ impl TitleReader {
         if len == self.offset {
             return;
         }
-        let Ok(mut f) = File::open(&self.path) else {
+        let Some((mut f, fmeta)) = open_regular_file(&self.path) else {
             return;
         };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let len = fmeta.len();
         if len < self.offset {
             // Truncated or replaced: start over.
             *self = Self::new(std::mem::take(&mut self.path));
@@ -172,14 +201,19 @@ impl TitleReader {
         let mut reader = BufReader::new(f);
         let mut line = Vec::new();
         loop {
-            line.clear();
-            match reader.read_until(b'\n', &mut line) {
-                Ok(0) | Err(_) => break,
-                Ok(n) if line.last() == Some(&b'\n') => {
+            match crate::agent_stream::read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+                Ok(crate::agent_stream::BoundedLine::Complete(n)) => {
                     self.offset += n as u64;
                     self.consume(&line);
                 }
-                Ok(_) => break,
+                Ok(crate::agent_stream::BoundedLine::Oversized(skipped)) => {
+                    self.offset += skipped;
+                }
+                Ok(
+                    crate::agent_stream::BoundedLine::Eof
+                    | crate::agent_stream::BoundedLine::Incomplete,
+                )
+                | Err(_) => break,
             }
         }
     }
@@ -475,5 +509,57 @@ mod tests {
         assert!(long.ends_with('…'));
         assert_eq!(clean(" \n\t "), None);
         assert_eq!(clean("a\u{1b}b"), Some("ab".into()));
+    }
+
+    #[test]
+    fn poll_skips_fifos_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let base =
+            std::env::temp_dir().join(format!("thurm-transcript-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        for name in ["pipe.jsonl", "pipe.pbtxt"] {
+            let fifo = base.join(name);
+            let cpath = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let fifo_clone = fifo.clone();
+            std::thread::spawn(move || {
+                let mut r = TitleReader::new(&fifo_clone);
+                r.poll();
+                let _ = tx.send(r.title().map(str::to_owned));
+            });
+            let got = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("TitleReader::poll blocked on FIFO");
+            assert_eq!(got, None);
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn poll_skips_oversized_jsonl_line_and_parses_following_title() {
+        let path = std::env::temp_dir().join(format!(
+            "thurm-transcript-oversized-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"{\"type\":\"user\",\"blob\":\"").unwrap();
+            let chunk = vec![b'a'; 64 * 1024];
+            for _ in 0..18 {
+                f.write_all(&chunk).unwrap();
+            }
+            f.write_all(b"\"}\n").unwrap();
+            f.write_all(b"{\"type\":\"custom-title\",\"customTitle\":\"After big line\"}\n")
+                .unwrap();
+        }
+        let mut r = TitleReader::new(&path);
+        r.poll();
+        assert_eq!(r.title(), Some("After big line"));
+        let _ = std::fs::remove_file(&path);
     }
 }

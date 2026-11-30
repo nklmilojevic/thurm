@@ -133,11 +133,18 @@ pub struct Notice {
     pub kind: Option<NoticeKind>,
 }
 
+/// Maximum registered push devices kept by the daemon.
+const MAX_DEVICES: usize = 64;
+/// Maximum coalesced `(pane, device_id)` read notifications queued while the relay is busy.
+const MAX_PENDING_READS: usize = 256;
+
 /// Locks: `devices` before `follows`, never the other way round.
 pub struct Pusher {
     /// `[push] relay` is set: off, nothing is registered or sent. The push thread checks it
     /// before each post, so what was queued before push went off is dropped.
     enabled: Arc<AtomicBool>,
+    /// Explicitly configured `[push] relay` URL from config (trusted even if plain loopback HTTP).
+    configured_relay: Mutex<String>,
     /// When each pane last sent a notice (see `notify`).
     last_notice: Mutex<std::collections::HashMap<PaneId, std::time::Instant>>,
     /// Each pane's last notice since it was last read, and the devices it sent notices to (see
@@ -211,6 +218,7 @@ impl Pusher {
         let (tx, rx) = bounded::<Job>(64);
         let pusher = Pusher {
             enabled: Arc::new(AtomicBool::new(enabled)),
+            configured_relay: Mutex::new(String::new()),
             last_notice: Mutex::new(std::collections::HashMap::new()),
             notified: Mutex::new(std::collections::HashMap::new()),
             next_seq: std::sync::atomic::AtomicU64::new(initial_seq),
@@ -235,6 +243,7 @@ impl Pusher {
             .spawn(move || {
                 let agent: ureq::Agent = ureq::Agent::config_builder()
                     .timeout_global(Some(Duration::from_secs(10)))
+                    .max_redirects(0)
                     // `post` reads the status and headers of an error itself.
                     .http_status_as_error(false)
                     .build()
@@ -301,15 +310,31 @@ impl Pusher {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
 
+    /// Records the explicitly configured `[push] relay` URL so `http://` loopback relays are
+    /// accepted when explicitly configured in `[push] relay`.
+    pub fn set_configured_relay(&self, relay: &str) {
+        *self.configured_relay.lock() = relay.trim().to_owned();
+    }
+
     fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn register(&self, device: Device) -> Result<(), String> {
+        self.register_with_policy(device, cfg!(test))
+    }
+
+    pub fn register_with_policy(
+        &self,
+        device: Device,
+        allow_local_http: bool,
+    ) -> Result<(), String> {
         if !self.enabled() {
             return Err("push notifications are off on this host ([push] relay is empty)".into());
         }
-        validate_relay(&device.relay)?;
+        let configured = self.configured_relay.lock().clone();
+        validate_relay_with(&device.relay, Some(&configured), allow_local_http)?;
         if device.device.is_empty() || device.secret.len() < 32 {
             return Err("push registration needs a device id and a secret".into());
         }
@@ -325,6 +350,11 @@ impl Pusher {
             return Ok(());
         }
         let replaced = devices.iter().any(|d| d.device == device.device);
+        if !replaced && devices.len() >= MAX_DEVICES {
+            return Err(format!(
+                "too many push devices registered (max {MAX_DEVICES})"
+            ));
+        }
         let id = device.device.clone();
         let mut next: Vec<Device> = devices.iter().filter(|d| d.device != id).cloned().collect();
         next.push(device);
@@ -452,9 +482,34 @@ impl Pusher {
             .cloned()
             .collect();
         if !devices.is_empty() {
-            self.reads.lock().push(ReadJob { pane, seq, devices });
+            self.queue_reads(pane, seq, devices);
             // A full queue means the thread is busy: it posts what waits after its current job.
             let _ = self.tx.try_send(Job::Waiting);
+        }
+    }
+
+    /// Coalesces pending read notifications by `(pane, device_id)`, keeping the maximum `seq`
+    /// and latest `Device` registration while bounding the queue at [`MAX_PENDING_READS`].
+    fn queue_reads(&self, pane: PaneId, seq: u64, devices: Vec<Device>) {
+        let mut reads = self.reads.lock();
+        for device in devices {
+            if let Some(existing) = reads.iter_mut().find(|r| {
+                r.pane == pane && r.devices.first().is_some_and(|d| d.device == device.device)
+            }) {
+                if seq >= existing.seq {
+                    existing.seq = seq;
+                    existing.devices[0] = device;
+                }
+            } else {
+                if reads.len() >= MAX_PENDING_READS {
+                    reads.remove(0);
+                }
+                reads.push(ReadJob {
+                    pane,
+                    seq,
+                    devices: vec![device],
+                });
+            }
         }
     }
 
@@ -508,29 +563,31 @@ impl Pusher {
         let post = state.as_ref().is_none_or(|s| s.permission.is_none());
         let generation = self.next_follow_gen.fetch_add(1, Ordering::Relaxed);
         let mut follows = self.follows.lock();
-        follows.retain(|f| !(f.device == device && f.pane == pane));
+        let mut next_follows = follows.clone();
+        next_follows.retain(|f| !(f.device == device && f.pane == pane));
+        // An agent already gone: its activity ends with that update, and is not followed.
+        if state.is_some() {
+            next_follows.push(Follow {
+                device: device.to_owned(),
+                pane,
+                token: token.clone(),
+                last: state.clone(),
+                generation,
+            });
+        }
+        save_json(&self.follows_path, &next_follows)?;
+        *follows = next_follows;
         if post {
             let (shown, end) = shown_state(None, state.as_ref());
             self.queue_activity(ActivityJob {
                 device: registered,
-                token: token.clone(),
+                token,
                 pane,
                 generation,
                 state: shown,
                 end,
             });
         }
-        // An agent already gone: its activity ends with that update, and is not followed.
-        if state.is_some() {
-            follows.push(Follow {
-                device: device.to_owned(),
-                pane,
-                token,
-                last: state,
-                generation,
-            });
-        }
-        save_json(&self.follows_path, &*follows)?;
         drop(follows);
         drop(devices);
         Ok(())
@@ -538,8 +595,11 @@ impl Pusher {
 
     pub fn unfollow(&self, device: &str, pane: PaneId) -> Result<(), String> {
         let mut follows = self.follows.lock();
-        follows.retain(|f| !(f.device == device && f.pane == pane));
-        save_json(&self.follows_path, &*follows)
+        let mut next_follows = follows.clone();
+        next_follows.retain(|f| !(f.device == device && f.pane == pane));
+        save_json(&self.follows_path, &next_follows)?;
+        *follows = next_follows;
+        Ok(())
     }
 
     /// `pane`'s agent is now `state` (None: gone, which ends its activities). Devices in `open`
@@ -549,7 +609,7 @@ impl Pusher {
         if !self.enabled() {
             return;
         }
-        let devices = self.devices.lock().clone();
+        let devices = self.devices.lock();
         let mut follows = self.follows.lock();
         if !follows.iter().any(|f| f.pane == pane) {
             return;
@@ -752,8 +812,8 @@ impl Store {
 }
 
 enum PostError {
-    /// The relay has no such device: a 404 with `X-Thurm-Device: unknown`. Any other 404 (a
-    /// proxy, a route an older relay lacks) is not that.
+    /// The relay has no such device: a `404` or `410` with `X-Thurm-Device: unknown`. Any other
+    /// `404`/`410` (a proxy, a route an older relay lacks) is not that.
     Gone,
     /// The relay explicitly rejected a single Live Activity token (`404` or `410` with
     /// `X-Thurm-Activity: unknown`): drop only that follow, keep the device. Any plain `404`/`410`
@@ -762,26 +822,47 @@ enum PostError {
     Other(String),
 }
 
-/// Writes `value` to `path` as JSON, 0600, atomically.
+/// Writes `value` to `path` as JSON, 0600, atomically without following temp-file symlinks.
 fn save_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String> {
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)
-            .map_err(|e| e.to_string())?;
-        f.write_all(&serde_json::to_vec(value).map_err(|e| e.to_string())?)
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
+    let tmp = path.with_extension("json.tmp");
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp)
+        && (meta.file_type().is_symlink() || meta.file_type().is_file())
+    {
+        std::fs::remove_file(&tmp).map_err(|e| e.to_string())?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string());
+    let write_res = bytes.and_then(|b| {
+        f.write_all(&b)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = write_res {
+        drop(f);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Some(dir) = path.parent()
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// What an activity shows for the agent's `state`, and whether that ends it. An ending activity
@@ -860,16 +941,37 @@ pub fn activity_state(info: &thurm_proto::PaneInfo) -> Option<ActivityState> {
     })
 }
 
-/// HTTPS only, except to this machine (tests, a relay on the same host). The host is parsed:
-/// `http://localhost.example.net` is not this machine.
+/// HTTPS only, except to this machine when explicitly allowed (`allow_local_http` or exact
+/// match with `[push] relay`). The host is parsed: `http://localhost.example.net` is not this
+/// machine. Query strings, fragments, and userinfo are rejected on all URLs.
+#[cfg_attr(not(test), allow(dead_code))]
 fn validate_relay(relay: &str) -> Result<(), String> {
+    validate_relay_with(relay, None, cfg!(test))
+}
+
+fn validate_relay_with(
+    relay: &str,
+    configured_relay: Option<&str>,
+    allow_local_http: bool,
+) -> Result<(), String> {
     let bad = || format!("the push relay must be an https URL: {relay}");
+    if relay.contains('?') || relay.contains('#') {
+        return Err(bad());
+    }
     let uri: ureq::http::Uri = relay.parse().map_err(|_| bad())?;
+    if uri.query().is_some() || uri.authority().is_some_and(|a| a.as_str().contains('@')) {
+        return Err(bad());
+    }
     let host = uri.host().ok_or_else(bad)?;
-    let local = matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1");
+    let local =
+        host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]" | "::1");
+    let matches_configured = configured_relay
+        .map(|c| c.trim().trim_end_matches('/'))
+        .filter(|c| !c.is_empty())
+        .is_some_and(|c| c == relay.trim_end_matches('/'));
     match uri.scheme_str() {
         Some("https") => Ok(()),
-        Some("http") if local => Ok(()),
+        Some("http") if local && (allow_local_http || matches_configured) => Ok(()),
         _ => Err(bad()),
     }
 }
@@ -946,7 +1048,7 @@ fn post(agent: &ureq::Agent, device: &Device, path: &str, body: &str) -> Result<
                 .is_some_and(|v| v.eq_ignore_ascii_case("unknown"));
             match status.as_u16() {
                 200..=299 => Ok(()),
-                404 if unknown_device => Err(PostError::Gone),
+                404 | 410 if unknown_device => Err(PostError::Gone),
                 404 | 410 if path == "/v1/activity" && unknown_activity => {
                     Err(PostError::ActivityGone)
                 }
@@ -2324,6 +2426,295 @@ mod tests {
         let follows = p.follows.lock();
         assert_eq!(follows.len(), 1, "ended while off");
         assert_eq!(follows[0].last, Some(working));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follow_save_failure_leaves_memory_and_relay_untouched() {
+        let dir =
+            std::env::temp_dir().join(format!("thurm-push-follow-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (relay, posts) = capturing_relay();
+        let p = Pusher::new(&dir, true);
+        p.register(Device {
+            device: "d1".into(),
+            relay,
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+        })
+        .unwrap();
+        let state = ActivityState {
+            agent: "Claude Code".into(),
+            status: "working".into(),
+            title: "t".into(),
+            since: 1,
+            permission: None,
+        };
+        let tmp = dir.join("push-activities.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert!(p.follow("d1", 1, "ab12".into(), Some(state)).is_err());
+        assert!(p.follows.lock().is_empty());
+        assert!(p.activities.lock().is_empty());
+        assert!(posts.recv_timeout(Duration::from_millis(200)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redirects_are_not_followed_and_never_leak_hmac_headers() {
+        use std::io::{BufRead, BufReader, Write};
+        let dir = std::env::temp_dir().join(format!("thurm-push-redir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_url = format!("http://127.0.0.1:{}", target.local_addr().unwrap().port());
+        let (leak_tx, leak_rx) = crossbeam_channel::bounded::<String>(1);
+        std::thread::spawn(move || {
+            if let Ok((stream, _)) = target.accept() {
+                let mut reader = BufReader::new(stream);
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                let _ = leak_tx.send(head);
+            }
+        });
+
+        let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_url = format!("http://127.0.0.1:{}", relay.local_addr().unwrap().port());
+        let (hit_tx, hit_rx) = crossbeam_channel::bounded::<()>(1);
+        std::thread::spawn(move || {
+            for stream in relay.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let resp = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nLocation: {target_url}/v1/push\r\nContent-Length: 0\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = hit_tx.send(());
+            }
+        });
+
+        let p = Pusher::new(&dir, true);
+        p.register(Device {
+            device: "d1".into(),
+            relay: relay_url,
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+        })
+        .unwrap();
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(1),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        hit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("relay hit");
+        p.settle();
+        assert!(
+            leak_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "HMAC headers leaked across redirect"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_relay_with_enforces_url_and_local_http_policy() {
+        for bad in [
+            "https://push.example.net?q=1",
+            "https://push.example.net#frag",
+            "https://user:pass@push.example.net",
+            "https://user@push.example.net",
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(
+                validate_relay_with(bad, None, false).is_err(),
+                "expected reject for {bad}"
+            );
+        }
+        assert!(
+            validate_relay_with(
+                "http://127.0.0.1:8080/",
+                Some("http://127.0.0.1:8080"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_relay_with(
+                "http://127.0.0.1:8081",
+                Some("http://127.0.0.1:8080"),
+                false
+            )
+            .is_err()
+        );
+        assert!(validate_relay_with("http://127.0.0.1:8080", None, true).is_ok());
+        assert!(validate_relay_with("https://push.example.net", None, false).is_ok());
+    }
+
+    #[test]
+    fn http_410_with_unknown_device_header_forgets_device_plain_410_keeps_it() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let dir = std::env::temp_dir().join(format!("thurm-push-410-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let start_server = |headers: &'static str| -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    let _ = reader.read_exact(&mut body);
+                    let _ = stream.write_all(headers.as_bytes());
+                }
+            });
+            url
+        };
+
+        let plain_410 = start_server("HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n");
+        let unknown_410 = start_server(
+            "HTTP/1.1 410 Gone\r\nX-Thurm-Device: unknown\r\nContent-Length: 0\r\n\r\n",
+        );
+
+        let p = Pusher::new(&dir, true);
+        p.register(Device {
+            device: "keep".into(),
+            relay: plain_410,
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Keep".into(),
+        })
+        .unwrap();
+        p.register(Device {
+            device: "drop".into(),
+            relay: unknown_410,
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Drop".into(),
+        })
+        .unwrap();
+
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(1),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while p.devices.lock().iter().any(|d| d.device == "drop") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "410 X-Thurm-Device: unknown did not forget device"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        p.settle();
+        let remaining: Vec<_> = p.devices.lock().iter().map(|d| d.device.clone()).collect();
+        assert_eq!(remaining, vec!["keep"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_reads_coalesce_by_pane_and_device_and_respect_cap() {
+        let dir = std::env::temp_dir().join(format!("thurm-push-reads-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = Pusher::new(&dir, true);
+        let dev = |id: &str, host: &str| Device {
+            device: id.into(),
+            relay: "https://push.example.net".into(),
+            secret: "s".repeat(32),
+            host: host.into(),
+            name: "iPhone".into(),
+        };
+
+        p.queue_reads(1, 10, vec![dev("d1", "h1")]);
+        p.queue_reads(1, 5, vec![dev("d1", "h2")]);
+        p.queue_reads(1, 20, vec![dev("d1", "h3")]);
+        {
+            let reads = p.reads.lock();
+            assert_eq!(reads.len(), 1);
+            assert_eq!(reads[0].seq, 20);
+            assert_eq!(reads[0].devices[0].host, "h3");
+        }
+
+        p.reads.lock().clear();
+        for i in 1..=(MAX_PENDING_READS as u64 + 10) {
+            p.queue_reads(i, i, vec![dev("d1", "h1")]);
+        }
+        let reads = p.reads.lock();
+        assert_eq!(reads.len(), MAX_PENDING_READS);
+        assert_eq!(reads.first().unwrap().pane, 11);
+        assert_eq!(reads.last().unwrap().pane, MAX_PENDING_READS as u64 + 10);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registered_devices_are_capped_while_updates_to_existing_succeed() {
+        let dir = std::env::temp_dir().join(format!("thurm-push-dev-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = Pusher::new(&dir, true);
+        for i in 0..MAX_DEVICES {
+            p.register(Device {
+                device: format!("d-{i}"),
+                relay: "https://push.example.net".into(),
+                secret: "s".repeat(32),
+                host: "studio".into(),
+                name: format!("Phone {i}"),
+            })
+            .unwrap();
+        }
+        assert!(
+            p.register(Device {
+                device: "d-extra".into(),
+                relay: "https://push.example.net".into(),
+                secret: "s".repeat(32),
+                host: "studio".into(),
+                name: "Extra".into(),
+            })
+            .is_err()
+        );
+        // Updating an existing device ID stays allowed at cap.
+        p.register(Device {
+            device: "d-0".into(),
+            relay: "https://push.example.net".into(),
+            secret: "n".repeat(32),
+            host: "studio-2".into(),
+            name: "Phone 0".into(),
+        })
+        .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
