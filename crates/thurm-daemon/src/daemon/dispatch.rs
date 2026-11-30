@@ -773,7 +773,8 @@ impl Daemon {
             }
             Request::SubscribeSince { pane, since_seq } => {
                 let pending = self.with_pane(pane, |p, st| {
-                    if !client.backlogged()
+                    if client.delta_attach.load(Ordering::Relaxed)
+                        && !client.backlogged()
                         && let Some(steps) = st.ring.delta_since(since_seq)
                     {
                         let needs_anchor =

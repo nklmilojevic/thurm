@@ -244,13 +244,6 @@ pub unsafe extern "C" fn thurm_ssh_connect_with_key_drop(
     }
 }
 
-/// Connects to a daemon served over Tailscale: `url` is the pairing code's
-/// `wss://<device>.<tailnet>.ts.net/v1/connect` (cleartext `ws://` is rejected; use
-/// `thurm_tailnet_connect_plain` for Tailscale IP literals). The phone's own Tailscale carries it;
-/// the daemon admits this device by its Tailscale account. Blocks while connecting (at most a few
-/// seconds: a device whose Tailscale is off fails fast, to fall back to ssh), so call it off the
-/// main thread. NULL with `err` set on failure (free it); otherwise a client like `thurm_connect`'s,
-/// freed with `thurm_disconnect`.
 fn tailnet_host_key(url: &str) -> Option<String> {
     let rest = url
         .strip_prefix("wss://")
@@ -265,6 +258,13 @@ fn tailnet_host_key(url: &str) -> Option<String> {
     (!host.is_empty()).then(|| format!("host:{host}"))
 }
 
+/// Connects to a daemon served over Tailscale: `url` is the pairing code's
+/// `wss://<device>.<tailnet>.ts.net/v1/connect` (cleartext `ws://` is rejected; use
+/// `thurm_tailnet_connect_plain` for Tailscale IP literals). The phone's own Tailscale carries it;
+/// the daemon admits this device by its Tailscale account. Blocks while connecting (at most a few
+/// seconds: a device whose Tailscale is off fails fast, to fall back to ssh), so call it off the
+/// main thread. NULL with `err` set on failure (free it); otherwise a client like `thurm_connect`'s,
+/// freed with `thurm_disconnect`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_tailnet_connect(
     url: *const c_char,

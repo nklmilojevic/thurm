@@ -363,7 +363,11 @@ fn delta_attach_resize_only_without_pty_output_and_live_follow_up() {
     let pane = match ctrl_client
         .request(Request::CreatePane(CreatePane {
             cwd: Some(env.dir.display().to_string()),
-            command: Some(vec!["cat".into()]),
+            command: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                "stty -echo && printf 'READY\\n' && exec cat".into(),
+            ]),
             size,
             ..Default::default()
         }))
@@ -376,12 +380,17 @@ fn delta_attach_resize_only_without_pty_output_and_live_follow_up() {
     let mut ctrl = RawDelta::hello(&env, &[CAP_DELTA_ATTACH]);
     ctrl.request(Request::Subscribe { pane }).unwrap();
     let mut ctrl_term = TrackedTerm::new(size);
-    ctrl_term.drain_until(&mut ctrl, pane, |t| t.saw_attach == 1 && t.seq.is_some());
+    ctrl_term.drain_until(&mut ctrl, pane, |t| {
+        t.saw_attach == 1 && t.seq.is_some() && t.term.screen_text().contains("READY")
+    });
 
     let mut c1 = RawDelta::hello(&env, &[CAP_DELTA_ATTACH]);
     c1.request(Request::Subscribe { pane }).unwrap();
     let mut c1_term = TrackedTerm::new(size);
-    c1_term.drain_until(&mut c1, pane, |t| t.saw_attach == 1 && t.seq.is_some());
+    c1_term.drain_until(&mut c1, pane, |t| {
+        t.saw_attach == 1 && t.seq.is_some() && t.term.screen_text().contains("READY")
+    });
+    c1_term.drain_until(&mut c1, pane, |t| t.seq == ctrl_term.seq);
 
     ctrl.request(Request::Input {
         pane,
@@ -584,4 +593,96 @@ fn delta_attach_works_with_deflate_v1_and_v2() {
     });
     assert_eq!(term.saw_attach, 0);
     assert!(term.saw_deflated_delta >= 1, "expected deflated AttachDelta");
+}
+
+#[test]
+fn subscribe_since_without_cap_delta_attach_falls_back_to_full_attach() {
+    let env = Env::new("delta-no-cap");
+    let _daemon = env.start();
+    let (ctrl_client, _) = env.connect();
+    let pane = create(&ctrl_client, &env.dir);
+    wait_match(&ctrl_client, pane, r"\$");
+
+    let size = PaneSize {
+        cols: 80,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    };
+
+    // Obtain a valid retained ring sequence via a CAP_DELTA_ATTACH client.
+    let mut ctrl = RawDelta::hello(&env, &[CAP_DELTA_ATTACH]);
+    ctrl.request(Request::Subscribe { pane }).unwrap();
+    let mut ctrl_term = TrackedTerm::new(size);
+    ctrl_term.drain_until(&mut ctrl, pane, |t| t.saw_attach == 1 && t.seq.is_some());
+    let saved_seq = ctrl_term.seq.unwrap();
+
+    // Emit output so st.ring.delta_since(saved_seq) would succeed if capability were ignored.
+    ctrl.request(Request::Input {
+        pane,
+        data: b"printf 'NO_CAP_%s\\n' OUTPUT\r".to_vec(),
+    })
+    .unwrap();
+    ctrl_term.drain_until(&mut ctrl, pane, |t| {
+        t.term.screen_text().contains("NO_CAP_OUTPUT")
+    });
+
+    // A client that did NOT negotiate CAP_DELTA_ATTACH sending SubscribeSince
+    // must receive Event::Attach and zero Event::AttachDelta frames.
+    let mut legacy = RawDelta::hello(&env, &[]);
+    legacy
+        .request(Request::SubscribeSince {
+            pane,
+            since_seq: saved_seq,
+        })
+        .unwrap();
+
+    let mut saw_attach = 0usize;
+    let mut legacy_term = Terminal::new(size, EngineConfig::default());
+    legacy_term.set_reads_media(false);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(saw_attach >= 1 && legacy_term.screen_text().contains("NO_CAP_OUTPUT")) {
+        assert!(Instant::now() < deadline, "timed out waiting for Attach");
+        match legacy.next_event().1 {
+            Event::Attach {
+                pane: p,
+                size: sz,
+                state,
+            } if p == pane => {
+                saw_attach += 1;
+                legacy_term = Terminal::new(sz, EngineConfig::default());
+                legacy_term.set_reads_media(false);
+                legacy_term.replay(&state);
+            }
+            Event::AttachDelta { pane: p, .. } if p == pane => {
+                panic!("client without CAP_DELTA_ATTACH received Event::AttachDelta");
+            }
+            Event::Output { pane: p, data } if p == pane => {
+                legacy_term.advance(&data);
+            }
+            _ => {}
+        }
+    }
+
+    // Verify subsequent live output emits no Event::AttachDelta either.
+    ctrl.request(Request::Input {
+        pane,
+        data: b"printf 'NO_CAP_%s\\n' LIVE\r".to_vec(),
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !legacy_term.screen_text().contains("NO_CAP_LIVE") {
+        assert!(Instant::now() < deadline, "timed out waiting for live output");
+        match legacy.next_event().1 {
+            Event::AttachDelta { pane: p, .. } if p == pane => {
+                panic!("client without CAP_DELTA_ATTACH received Event::AttachDelta");
+            }
+            Event::Output { pane: p, data } if p == pane => {
+                legacy_term.advance(&data);
+            }
+            _ => {}
+        }
+    }
+
+    assert_eq!(saw_attach, 1, "expected full Event::Attach fallback");
 }
