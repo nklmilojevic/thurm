@@ -1,0 +1,288 @@
+import AppKit
+import CThurm
+
+extension SessionManager {
+    // MARK: - Startup
+
+    func start() {
+        config = AppConfig.load()
+        config.loadWarnings += applyKeys()
+        if let err = config.loadError { tlog("config: \(err)") }
+        Core.shared.delegate = self
+        NotificationCenter.default.addObserver(self, selector: #selector(secureInputChanged(_:)),
+                                               name: SecureInput.didChangeNotification, object: nil)
+        guard connectOrAsk() else { return }
+        appearanceObservation = NSApp.observe(\.effectiveAppearance) { _, _ in
+            DispatchQueue.main.async { SessionManager.shared.appearanceChanged() }
+        }
+        // The reconnect timer keeps running during connectOrAsk's alerts: it may have restored
+        // the session already (restoring twice opens every window twice).
+        if !sessionReady { restoreSession() }
+        // Remote hosts connect in the background; their tabs show "reconnecting" until then.
+        Remotes.shared.start()
+        UsageLimits.shared.configChanged()
+        // Safety net only: tab changes save through the tab group's KVO.
+        periodicTimer = Timer.scheduledTimer(timeInterval: 15, target: self, selector: #selector(periodicSave),
+                                             userInfo: nil, repeats: true)
+        if let err = config.loadError {
+            currentController?.content.focusedView?.showToast("Config error: \(err)", duration: 8)
+        } else if let err = QuickTerminal.shared.configChanged() {
+            currentController?.content.focusedView?.showToast(err, duration: 8)
+        } else if let warning = config.warningSummary {
+            currentController?.content.focusedView?.showToast(warning, duration: 8)
+        }
+    }
+
+    /// Connects, asking the user to retry or quit when the daemon is unreachable.
+    private func connectOrAsk() -> Bool {
+        while true {
+            if connectAndHello() { return true }
+            if helloRefusedForVersion {
+                helloRefusedForVersion = false
+                let alert = NSAlert()
+                alert.messageText = "Restart the session daemon?"
+                alert.informativeText = "Thurm was updated, but the session daemon still runs the previous "
+                    + "version. Restarting it closes the programs running in your tabs; tabs, splits, "
+                    + "scrollback and working directories come back."
+                alert.addButton(withTitle: "Restart Daemon")
+                alert.addButton(withTitle: "Quit")
+                let restart = alert.runModal() == .alertFirstButtonReturn
+                // Reconnect timers keep running during the alert and may have started a
+                // compatible daemon already (if the old one went away meanwhile).
+                if Core.shared.isConnected || connectAndHello() { return true }
+                if restart {
+                    if !thurm_terminate_daemon() { tlog("could not stop the old daemon") }
+                    continue
+                }
+                NSApp.terminate(nil)
+                return false
+            }
+            let alert = NSAlert()
+            alert.messageText = "Cannot connect to the Thurm session daemon"
+            alert.informativeText = Core.shared.lastError ?? "thurmd could not be started."
+            alert.alertStyle = .critical
+            alert.addButton(withTitle: "Retry")
+            alert.addButton(withTitle: "Quit")
+            if alert.runModal() != .alertFirstButtonReturn {
+                NSApp.terminate(nil)
+                return false
+            }
+        }
+    }
+
+    private func connectAndHello() -> Bool {
+        Self.performConnectAndHello(
+            connect: { Core.shared.connect() },
+            lastError: { Core.shared.lastError },
+            sendHello: { version in
+                Core.shared.request(object: ["Hello": ["client": "Thurm.app", "version": version, "ui": true]])
+            },
+            disconnect: { Core.shared.disconnect() },
+            upgradeInPlace: { self.upgradeDaemonInPlace() },
+            helloRefused: { self.helloRefused($0) },
+            setLocalDaemonBuild: { Notices.shared.localDaemonBuild = $0 },
+            onConnected: {
+                self.sendAppearance()
+                Extensions.shared.connected()
+                PhonePairing.flushPendingPushRevokes(for: localHost)
+            }
+        )
+    }
+
+    static func performConnectAndHello(
+        buildId: String = Core.buildId,
+        protocolVersion: UInt32 = thurm_protocol_version(),
+        connect: () -> Bool,
+        lastError: () -> String?,
+        sendHello: (UInt32) -> Any?,
+        disconnect: () -> Void,
+        upgradeInPlace: () -> Bool,
+        helloRefused: (String) -> Bool,
+        setLocalDaemonBuild: (String?) -> Void,
+        onConnected: () -> Void
+    ) -> Bool {
+        SessionHelloCoordinator.performConnectAndHello(
+            buildId: buildId,
+            protocolVersion: protocolVersion,
+            connect: connect,
+            lastError: lastError,
+            sendHello: sendHello,
+            disconnect: disconnect,
+            upgradeInPlace: upgradeInPlace,
+            helloRefused: helloRefused,
+            setLocalDaemonBuild: setLocalDaemonBuild,
+            isNewerBuild: { Notices.isNewer($0, than: $1) },
+            onConnected: onConnected,
+            log: { tlog($0) }
+        )
+    }
+
+    /// The daemon refused our Hello. After an update it still runs the previous build: replace
+    /// it in place, or (too old for that) have `connectOrAsk` offer a restart.
+    private func helloRefused(_ e: String) -> Bool {
+        tlog("Hello rejected: \(e)")
+        if e.contains("protocol mismatch") {
+            if upgradeDaemonInPlace() { return connectAndHello() }
+            helloRefusedForVersion = true
+        }
+        Core.shared.lastError = "The running thurmd refused the connection: \(e). Quit Thurm and run `thurm daemon stop` (the layout is restored), then open Thurm again."
+        return false
+    }
+
+    /// Replaces the running daemon with the bundled one; every pane keeps its processes.
+    /// Blocks until the new daemon answers (normally well under a second).
+    private func upgradeDaemonInPlace() -> Bool {
+        guard !daemonUpgradeTried, let path = Core.daemonPath else { return false }
+        daemonUpgradeTried = true
+        let rc = path.withCString { thurm_upgrade_daemon($0) }
+        tlog(rc == 0 ? "thurmd upgraded in place" : "in-place daemon upgrade not possible (\(rc))")
+        return rc == 0
+    }
+
+    /// The daemon stayed on an older build (see `Notices`): restart it, or try the in-place
+    /// upgrade again.
+    func offerDaemonRestart() {
+        guard let build = Notices.shared.localDaemonBuild, !replacingDaemon, let path = Core.daemonPath else { return }
+        let alert = NSAlert()
+        alert.messageText = "Restart the session daemon?"
+        alert.informativeText = "It still runs Thurm \(build) and could not be replaced in place, so features of "
+            + "\(Core.buildId) that need it don't work yet. Restarting it closes the programs running in your "
+            + "tabs; tabs, splits, scrollback and working directories come back."
+        alert.addButton(withTitle: "Restart Daemon")
+        alert.addButton(withTitle: "Try in Place Again")
+        alert.addButton(withTitle: "Cancel")
+        let choice = alert.runModal()
+        guard choice == .alertFirstButtonReturn || choice == .alertSecondButtonReturn else { return }
+        let restart = choice == .alertFirstButtonReturn
+        replacingDaemon = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ok = restart ? thurm_terminate_daemon() : path.withCString { thurm_upgrade_daemon($0) } == 0
+            DispatchQueue.main.async {
+                tlog(restart ? "restarting thurmd: \(ok ? "stopped" : "could not stop it")"
+                             : "thurmd upgrade retried: \(ok ? "upgraded" : "not possible")")
+                self.replacingDaemon = false
+                if !ok {
+                    let what = restart ? "The daemon could not be stopped" : "The daemon could not be replaced in place"
+                    self.currentController?.content.focusedView?.showToast("\(what) (see thurmd.log)", duration: 6)
+                }
+                // A replaced daemon dropped the connection; a new one starts if none runs.
+                if !Core.shared.isConnected {
+                    self.reconnectAttempt = 0
+                    self.attemptReconnect()
+                }
+            }
+        }
+    }
+
+    // MARK: - Reconnect
+
+    func handleDisconnect(host: HostId) {
+        guard !isTerminating else { return }
+        if host != localHost {
+            Remotes.shared.connectionLost(host)
+            return
+        }
+        Extensions.shared.disconnected()
+        Core.shared.disconnect()
+        if replacingDaemon {
+            tlog("lost connection to thurmd while replacing it")
+            return
+        }
+        tlog("lost connection to thurmd; reconnecting")
+        reconnectAttempt = 0
+        currentController?.content.focusedView?.showToast("Daemon connection lost, reconnecting…", duration: 3)
+        attemptReconnect()
+    }
+
+    @objc private func attemptReconnect() {
+        // `offerDaemonRestart` reconnects once the daemon is replaced.
+        guard !isTerminating, !replacingDaemon, !Core.shared.isConnected else { return }
+        if connectAndHello() {
+            resync()
+            return
+        }
+        reconnectAttempt += 1
+        let delay = SessionReconnectPolicy.reconnectDelay(attempt: reconnectAttempt)
+        perform(#selector(attemptReconnect), with: nil, afterDelay: delay)
+    }
+
+    /// After reconnecting: drop views of vanished panes, resubscribe the rest.
+    private func resync() {
+        // Without an answer, keep every view: an empty list would drop them all.
+        guard let infos = fetchPanes() else {
+            tlog("resync: ListPanes failed")
+            return
+        }
+        panes = panes.filter { $0.key.isRemote }
+        for info in infos { panes[info.key] = info }
+        for t in liveTabs {
+            for id in t.content.paneIds where !id.isRemote && panes[id] == nil {
+                removePaneFromUI(id)
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            ws.retainHiddenPanes { $0.isRemote || panes[$0] != nil }
+        }
+        let live = liveControllers
+        if live.isEmpty {
+            sessionReady = false
+            restoreSession()
+            return
+        }
+        for t in liveTabs {
+            for view in t.content.views.values where !view.pane.isRemote {
+                view.resubscribe()
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            for tab in ws.cachedTabs ?? [] {
+                for view in tab.content.views.values where !view.pane.isRemote {
+                    view.resubscribe()
+                }
+            }
+        }
+        for c in live { c.updateTitle() }
+        currentController?.content.focusedView?.showToast("Reconnected")
+        TailscaleService.shared.refresh()
+        saveLayoutNow(force: true)
+        focusChanged()
+    }
+
+    // MARK: - Termination
+
+    func prepareForTermination() {
+        guard !isTerminating else { return }
+        NSObject.cancelPreviousPerformRequests(withTarget: self)
+        saveLayoutNow(force: true, blocking: true)
+        isTerminating = true
+        periodicTimer?.invalidate()
+        periodicTimer = nil
+        if config.quitTerminates {
+            Core.shared.request(object: ["Shutdown": ["kill_panes": true]], timeout: 3)
+        }
+        for t in liveTabs {
+            t.content.detachAll()
+        }
+        for ws in workspaces {
+            ws.invalidateCachedTabs()
+        }
+        // Remote daemons keep their panes; only the tunnels close.
+        Remotes.shared.stop()
+        Core.shared.disconnectAll()
+        SecureInput.shared.releaseAll()
+    }
+
+    // MARK: - Errors
+
+    func showError(_ message: String, response: Any?) {
+        let alert = NSAlert()
+        alert.messageText = message
+        if let d = response as? [String: Any], let e = d["error"] as? String {
+            alert.informativeText = e
+        } else if response == nil {
+            alert.informativeText = "Not connected to the Thurm daemon."
+        }
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
+}
