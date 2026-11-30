@@ -103,7 +103,12 @@ impl<'a> LocalUrl<'a> {
         let (host, port) = if hostport.starts_with('[') {
             let close = hostport.find(']')?;
             let (h, p) = hostport.split_at(close + 1);
-            (h, p.strip_prefix(':'))
+            let port = if p.is_empty() {
+                None
+            } else {
+                Some(p.strip_prefix(':')?)
+            };
+            (h, port)
         } else {
             match hostport.rsplit_once(':') {
                 Some((h, p)) => (h, Some(p)),
@@ -114,9 +119,7 @@ impl<'a> LocalUrl<'a> {
             None | Some("") => default,
             Some(p) => p.parse::<u16>().ok().filter(|&p| p != 0)?,
         };
-        let loopback = host.eq_ignore_ascii_case("localhost")
-            || matches!(host, "127.0.0.1" | "[::1]" | "0.0.0.0");
-        loopback.then_some(LocalUrl {
+        is_loopback_host(host).then_some(LocalUrl {
             scheme,
             userinfo,
             host,
@@ -124,6 +127,53 @@ impl<'a> LocalUrl<'a> {
             rest,
         })
     }
+}
+
+fn is_valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_loopback_ip(ip: std::net::IpAddr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
+            std::net::IpAddr::V4(_) => false,
+        }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner
+            .parse::<std::net::Ipv6Addr>()
+            .map(std::net::IpAddr::V6)
+            .is_ok_and(is_loopback_ip);
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return is_loopback_ip(std::net::IpAddr::V4(v4));
+    }
+    let normalized = host.strip_suffix('.').unwrap_or(host);
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if normalized.len() > ".localhost".len() {
+        let split_at = normalized.len() - ".localhost".len();
+        if normalized.is_char_boundary(split_at)
+            && normalized[split_at..].eq_ignore_ascii_case(".localhost")
+        {
+            let prefix = &normalized[..split_at];
+            return prefix.split('.').all(is_valid_dns_label);
+        }
+    }
+    false
 }
 
 /// [`link`] when the config can't be read (being rewritten): a remote pane's link to its host's
@@ -300,12 +350,37 @@ clipboard_read = "never"
         assert_eq!(link(&c, r, "http://localhost/"), fwd(80));
         assert_eq!(link(&c, r, "https://localhost"), fwd(443));
         assert_eq!(link(&c, r, "http://me:pw@localhost:9000/a"), fwd(9000));
+        // Extended loopback hostnames and IP literals.
+        assert_eq!(link(&c, r, "http://localhost.:8080/a"), fwd(8080));
+        assert_eq!(link(&c, r, "http://foo.localhost:3000"), fwd(3000));
+        assert_eq!(link(&c, r, "https://a.b.LOCALHOST.:8443/x"), fwd(8443));
+        assert_eq!(link(&c, r, "http://127.0.0.2:80"), fwd(80));
+        assert_eq!(link(&c, r, "http://127.255.255.254:8080"), fwd(8080));
+        assert_eq!(link(&c, r, "http://[0:0:0:0:0:0:0:1]:4000"), fwd(4000));
+        assert_eq!(link(&c, r, "http://[::]:5000"), fwd(5000));
+        assert_eq!(link(&c, r, "http://[::ffff:127.0.0.1]:3000"), fwd(3000));
+        assert_eq!(link(&c, r, "http://[::ffff:127.0.0.2]:3001"), fwd(3001));
+        assert_eq!(link(&c, r, "http://[::ffff:0.0.0.0]:3002"), fwd(3002));
         // Not loopback, or not a web link.
         assert_eq!(
             link(&c, r, "http://localhost.example.com:80"),
             LinkAction::Open
         );
-        assert_eq!(link(&c, r, "http://127.0.0.2:80"), LinkAction::Open);
+        assert_eq!(link(&c, r, "http://notlocalhost:80"), LinkAction::Open);
+        assert_eq!(link(&c, r, "http://.localhost:80"), LinkAction::Open);
+        assert_eq!(link(&c, r, "http://a..localhost:80"), LinkAction::Open);
+        assert_eq!(link(&c, r, "http://localhost..:80"), LinkAction::Open);
+        assert_eq!(
+            link(&c, r, "http://[::ffff:192.168.1.1]:80"),
+            LinkAction::Open
+        );
+        assert_eq!(link(&c, r, "http://[::1]garbage:80"), LinkAction::Open);
+        assert_eq!(link(&c, r, "http://[127.0.0.1]:80"), LinkAction::Open);
+        assert!(LocalUrl::parse("http://[::1]foo").is_none());
+        assert!(LocalUrl::parse("http://[127.0.0.1]:80").is_none());
+        assert!(LocalUrl::parse("http://.localhost:80").is_none());
+        assert!(LocalUrl::parse("http://localhost..:80").is_none());
+        assert!(LocalUrl::parse("http://[::ffff:192.168.1.1]:80").is_none());
         assert_eq!(link(&c, r, "ftp://localhost:21"), LinkAction::Ask);
         assert_eq!(link(&c, r, "http://localhost:99999"), LinkAction::Open);
         // This Mac's panes, a host that said no, a host the config no longer lists.

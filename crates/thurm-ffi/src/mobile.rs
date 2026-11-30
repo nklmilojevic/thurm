@@ -46,8 +46,35 @@ pub struct thurm_device_key {
     >,
 }
 
-struct AppKey {
+/// Teardown callback for [`thurm_device_key::ctx`], invoked once when Rust releases its last
+/// reference to the key (including early errors, failed connects after any detached signing/dial
+/// threads exit, and normal disconnects).
+pub type thurm_key_drop_cb = Option<unsafe extern "C" fn(ctx: *mut c_void)>;
+
+struct KeyCtxGuard {
     ctx: Ctx,
+    on_drop: thurm_key_drop_cb,
+}
+
+impl KeyCtxGuard {
+    fn new(ctx: *mut c_void, on_drop: thurm_key_drop_cb) -> Self {
+        Self {
+            ctx: Ctx(ctx),
+            on_drop,
+        }
+    }
+}
+
+impl Drop for KeyCtxGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.on_drop.take() {
+            unsafe { cb(self.ctx.0) };
+        }
+    }
+}
+
+struct AppKey {
+    key_guard: KeyCtxGuard,
     public: Vec<u8>,
     sign: unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8) -> bool,
 }
@@ -59,7 +86,14 @@ impl thurm_ssh::DeviceKey for AppKey {
 
     fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String> {
         let mut sig = vec![0u8; 64];
-        if unsafe { (self.sign)(self.ctx.0, data.as_ptr(), data.len(), sig.as_mut_ptr()) } {
+        if unsafe {
+            (self.sign)(
+                self.key_guard.ctx.0,
+                data.as_ptr(),
+                data.len(),
+                sig.as_mut_ptr(),
+            )
+        } {
             Ok(sig)
         } else {
             Err("the device key did not sign (declined or unavailable)".into())
@@ -67,14 +101,14 @@ impl thurm_ssh::DeviceKey for AppKey {
     }
 }
 
-unsafe fn app_key(key: &thurm_device_key) -> Result<Arc<AppKey>, String> {
+unsafe fn app_key(key: &thurm_device_key, key_guard: KeyCtxGuard) -> Result<Arc<AppKey>, String> {
     let sign = key.sign.ok_or("no signing function")?;
     if key.public_sec1.is_null() || key.public_len == 0 {
         return Err("no public key".into());
     }
     let public = unsafe { std::slice::from_raw_parts(key.public_sec1, key.public_len) }.to_vec();
     Ok(Arc::new(AppKey {
-        ctx: Ctx(key.ctx),
+        key_guard,
         public,
         sign,
     }))
@@ -87,11 +121,7 @@ fn set_err(err: *mut *mut c_char, e: String) {
 }
 
 /// `thurm_ssh_connect`'s failure, as the JSON `thurm_direct_connect` uses.
-fn ssh_failure(
-    kind: &str,
-    message: impl std::fmt::Display,
-    fingerprint: Option<&str>,
-) -> String {
+fn ssh_failure(kind: &str, message: impl std::fmt::Display, fingerprint: Option<&str>) -> String {
     match fingerprint {
         Some(fp) => serde_json::json!({
             "kind": kind,
@@ -107,13 +137,32 @@ fn ssh_failure(
     }
 }
 
+fn map_ssh_connect_error(e: &thurm_ssh::ConnectError) -> String {
+    match e {
+        thurm_ssh::ConnectError::KeyRejected => ssh_failure("key_rejected", e, None),
+        thurm_ssh::ConnectError::NotInstalled => ssh_failure("not_installed", e, None),
+        thurm_ssh::ConnectError::UnknownHostKey(fp) => ssh_failure("unknown_host_key", e, Some(fp)),
+        thurm_ssh::ConnectError::HostKeyChanged(fp) => ssh_failure("host_key_changed", e, Some(fp)),
+        thurm_ssh::ConnectError::UnsupportedHostCertificate => {
+            ssh_failure("unsupported_host_key", e, None)
+        }
+        thurm_ssh::ConnectError::Daemon(::thurm_client::ClientError::Daemon(msg))
+            if msg.contains("protocol mismatch:") =>
+        {
+            ssh_failure("protocol_mismatch", e, None)
+        }
+        _ => ssh_failure("failed", e, None),
+    }
+}
+
 /// Connects to a paired host's daemon. `target_json`:
 /// `{"host","port","user","host_keys":["SHA256:…"],"socket"?}`. Blocks while connecting (ssh,
 /// probe, daemon start, Hello), so call it off the main thread. NULL with `err` set on failure
 /// (free it): JSON `{"kind","message","fingerprint"?}`, `kind` being `"key_rejected"` (the host
 /// does not have the device's key yet), `"not_installed"` (no `thurm` there),
 /// `"unknown_host_key"` (unpinned target; with `"fingerprint"` set),
-/// `"host_key_changed"` (with `"fingerprint"` set), `"protocol_mismatch"` or `"failed"`.
+/// `"host_key_changed"` (with `"fingerprint"` set), `"unsupported_host_key"`,
+/// `"protocol_mismatch"` or `"failed"`.
 /// Otherwise a client like `thurm_connect`'s, freed with `thurm_disconnect`, which also closes the
 /// ssh session.
 #[unsafe(no_mangle)]
@@ -126,6 +175,35 @@ pub unsafe extern "C" fn thurm_ssh_connect(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        thurm_ssh_connect_with_key_drop(
+            target_json,
+            key,
+            None,
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_ssh_connect`], invoking `key_drop(key.ctx)` once Rust releases its last
+/// reference to `key`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_ssh_connect_with_key_drop(
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
     let target = match unsafe { opt_str(target_json) }
         .ok_or_else(|| "no target".to_owned())
         .and_then(|j| serde_json::from_str::<thurm_ssh::Target>(j).map_err(|e| e.to_string()))
@@ -136,7 +214,7 @@ pub unsafe extern "C" fn thurm_ssh_connect(
             return std::ptr::null_mut();
         }
     };
-    let key = match unsafe { app_key(&key) } {
+    let key = match unsafe { app_key(&key, key_guard) } {
         Ok(k) => k,
         Err(e) => {
             set_err(err, ssh_failure("failed", e, None));
@@ -147,24 +225,8 @@ pub unsafe extern "C" fn thurm_ssh_connect(
         .unwrap_or("Thurm iOS")
         .to_owned();
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
-        let remote = thurm_ssh::connect(&target, key, &name, on_ev, on_disc).map_err(|e| {
-            match &e {
-                thurm_ssh::ConnectError::KeyRejected => ssh_failure("key_rejected", &e, None),
-                thurm_ssh::ConnectError::NotInstalled => ssh_failure("not_installed", &e, None),
-                thurm_ssh::ConnectError::UnknownHostKey(fp) => {
-                    ssh_failure("unknown_host_key", &e, Some(fp))
-                }
-                thurm_ssh::ConnectError::HostKeyChanged(fp) => {
-                    ssh_failure("host_key_changed", &e, Some(fp))
-                }
-                thurm_ssh::ConnectError::Daemon(::thurm_client::ClientError::Daemon(msg))
-                    if msg.contains("protocol mismatch:") =>
-                {
-                    ssh_failure("protocol_mismatch", &e, None)
-                }
-                _ => ssh_failure("failed", &e, None),
-            }
-        })?;
+        let remote = thurm_ssh::connect(&target, key, &name, on_ev, on_disc)
+            .map_err(|e| map_ssh_connect_error(&e))?;
         let transport: Box<dyn std::any::Any + Send> = Box::new(remote.session);
         Ok((remote.client, Some(transport)))
     });
@@ -339,14 +401,26 @@ unsafe fn tailnet_connect_fd(
     }
 }
 
+fn map_direct_connect_error(e: &thurm_direct::DirectError) -> String {
+    let (kind, fingerprint) = match e {
+        thurm_direct::DirectError::UnknownHostKey(k) => ("unknown_host_key", Some(k)),
+        thurm_direct::DirectError::HostKeyChanged(k) => ("host_key_changed", Some(k)),
+        thurm_direct::DirectError::UnsupportedHostCertificate => ("unsupported_host_key", None),
+        thurm_direct::DirectError::KeyRejected => ("key_rejected", None),
+        thurm_direct::DirectError::Failed(_) => ("failed", None),
+    };
+    serde_json::json!({"kind": kind, "message": e.to_string(), "fingerprint": fingerprint})
+        .to_string()
+}
+
 /// Connects to a host without Thurm, whose shells become this client's panes (`CreatePane`
 /// opens one). `target_json`: `{"host","port","user","host_keys":["SHA256:…"],"mode",
 /// "mosh_server"?,"mosh_ports"?}`, `mode` being `"mosh"` (falls back to ssh), `"mosh_only"` or
 /// `"ssh"`. Blocks while connecting (ssh), so call it off the main thread. NULL with `err` set
 /// on failure (free it): JSON `{"kind","message","fingerprint"?}`, `kind` being
 /// `"unknown_host_key"` (ask the user to trust `fingerprint`), `"host_key_changed"`,
-/// `"key_rejected"` or `"failed"`. Otherwise a client like `thurm_connect`'s, freed with
-/// `thurm_disconnect`, which also ends the host's shells.
+/// `"unsupported_host_key"`, `"key_rejected"` or `"failed"`. Otherwise a client like
+/// `thurm_connect`'s, freed with `thurm_disconnect`, which also ends the host's shells.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_direct_connect(
     target_json: *const c_char,
@@ -357,6 +431,35 @@ pub unsafe extern "C" fn thurm_direct_connect(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        thurm_direct_connect_with_key_drop(
+            target_json,
+            key,
+            None,
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_direct_connect`], invoking `key_drop(key.ctx)` once Rust releases its last
+/// reference to `key`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_direct_connect_with_key_drop(
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
     let failed =
         |message: String| serde_json::json!({"kind": "failed", "message": message}).to_string();
     let target = match unsafe { opt_str(target_json) }
@@ -370,7 +473,7 @@ pub unsafe extern "C" fn thurm_direct_connect(
             return std::ptr::null_mut();
         }
     };
-    let key = match unsafe { app_key(&key) } {
+    let key = match unsafe { app_key(&key, key_guard) } {
         Ok(k) => k,
         Err(e) => {
             set_err(err, failed(e));
@@ -381,16 +484,8 @@ pub unsafe extern "C" fn thurm_direct_connect(
         .unwrap_or("Thurm iOS")
         .to_owned();
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
-        let (stream, direct) = thurm_direct::serve(target, key).map_err(|e| {
-            let (kind, fingerprint) = match &e {
-                thurm_direct::DirectError::UnknownHostKey(k) => ("unknown_host_key", Some(k)),
-                thurm_direct::DirectError::HostKeyChanged(k) => ("host_key_changed", Some(k)),
-                thurm_direct::DirectError::KeyRejected => ("key_rejected", None),
-                thurm_direct::DirectError::Failed(_) => ("failed", None),
-            };
-            serde_json::json!({"kind": kind, "message": e.to_string(), "fingerprint": fingerprint})
-                .to_string()
-        })?;
+        let (stream, direct) =
+            thurm_direct::serve(target, key).map_err(|e| map_direct_connect_error(&e))?;
         let client = ::thurm_client::Client::from_stream(
             stream,
             &name,
@@ -436,12 +531,184 @@ pub unsafe extern "C" fn thurm_ssh_authorized_key(
     key: thurm_device_key,
     comment: *const c_char,
 ) -> *mut c_char {
-    let Ok(key) = (unsafe { app_key(&key) }) else {
+    let key_guard = KeyCtxGuard::new(key.ctx, None);
+    let Ok(key) = (unsafe { app_key(&key, key_guard) }) else {
         return std::ptr::null_mut();
     };
     let comment = unsafe { opt_str(comment) }.unwrap_or("thurm-ios");
     match thurm_ssh::authorized_key(key.as_ref(), comment) {
         Ok(line) => into_c(line),
         Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    unsafe extern "C" fn dummy_sign(
+        _ctx: *mut c_void,
+        _data: *const u8,
+        _len: usize,
+        _sig: *mut u8,
+    ) -> bool {
+        false
+    }
+
+    unsafe extern "C" fn count_drop(ctx: *mut c_void) {
+        let counter = unsafe { &*(ctx as *const AtomicUsize) };
+        counter.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn key_drop_runs_once_on_early_validation_errors() {
+        let pub_bytes = [0x04u8; 65];
+        let drops = Arc::new(AtomicUsize::new(0));
+        let raw_ctx = Arc::as_ptr(&drops) as *mut c_void;
+
+        // 1. Bad target_json on ssh_connect_with_key_drop.
+        let key = thurm_device_key {
+            ctx: raw_ctx,
+            public_sec1: pub_bytes.as_ptr(),
+            public_len: pub_bytes.len(),
+            sign: Some(dummy_sign),
+        };
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_ssh_connect_with_key_drop(
+                c"not-json".as_ptr(),
+                key,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        // 2. Bad target_json on direct_connect_with_key_drop.
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_direct_connect_with_key_drop(
+                c"not-json".as_ptr(),
+                key,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // 3. Missing sign function on valid target_json.
+        let no_sign = thurm_device_key {
+            ctx: raw_ctx,
+            public_sec1: pub_bytes.as_ptr(),
+            public_len: pub_bytes.len(),
+            sign: None,
+        };
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_ssh_connect_with_key_drop(
+                c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}".as_ptr(),
+                no_sign,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+
+        // 4. Missing public key bytes on direct_connect_with_key_drop.
+        let no_pub = thurm_device_key {
+            ctx: raw_ctx,
+            public_sec1: std::ptr::null(),
+            public_len: 0,
+            sign: Some(dummy_sign),
+        };
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_direct_connect_with_key_drop(
+                c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}".as_ptr(),
+                no_pub,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn key_drop_runs_only_after_all_arc_clones_drop() {
+        let pub_bytes = [0x04u8; 65];
+        let drops = Arc::new(AtomicUsize::new(0));
+        let raw_ctx = Arc::as_ptr(&drops) as *mut c_void;
+        let key = thurm_device_key {
+            ctx: raw_ctx,
+            public_sec1: pub_bytes.as_ptr(),
+            public_len: pub_bytes.len(),
+            sign: Some(dummy_sign),
+        };
+        let guard = KeyCtxGuard::new(key.ctx, Some(count_drop));
+        let app_key = unsafe { app_key(&key, guard) }.unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let detached = app_key.clone();
+        let handle = std::thread::spawn(move || {
+            let _held = detached;
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+        entered_rx.recv().unwrap();
+
+        drop(app_key);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "key_drop fired while a detached clone still held AppKey"
+        );
+
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn host_certificate_errors_map_to_unsupported_host_key_without_fingerprint() {
+        let ssh_json = map_ssh_connect_error(&thurm_ssh::ConnectError::UnsupportedHostCertificate);
+        let ssh_val: serde_json::Value = serde_json::from_str(&ssh_json).unwrap();
+        assert_eq!(ssh_val["kind"], "unsupported_host_key");
+        assert!(ssh_val.get("fingerprint").is_none());
+
+        let direct_json =
+            map_direct_connect_error(&thurm_direct::DirectError::UnsupportedHostCertificate);
+        let direct_val: serde_json::Value = serde_json::from_str(&direct_json).unwrap();
+        assert_eq!(direct_val["kind"], "unsupported_host_key");
+        assert!(direct_val["fingerprint"].is_null());
     }
 }
