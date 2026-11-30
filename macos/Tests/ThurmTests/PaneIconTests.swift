@@ -30,4 +30,28 @@ final class PaneIconTests: XCTestCase {
         XCTAssertLessThanOrEqual(-PaneIcon.card(PaneIcon.maxBehind, size: size).minY, 6,
                                  "the deepest tile must fit above the tile in a 26pt tab pill")
     }
+
+    @MainActor
+    func testOpenCodePaneIconInitializesAndDraws() throws {
+        let info = try XCTUnwrap(PaneInfo(json: [
+            "id": 1,
+            "title": "opencode",
+            "alive": true,
+            "agent": [
+                "name": "OpenCode",
+                "kind": "OpenCode",
+                "status": "Working",
+            ],
+        ]))
+        let icon = PaneIcon(info)
+        XCTAssertEqual(icon, .opencode)
+
+        let glyph = icon.glyph(size: 16)
+        XCTAssertEqual(glyph.size, NSSize(width: 16, height: 16))
+        XCTAssertNotNil(glyph.tiffRepresentation)
+
+        let tile = icon.tile(size: 20)
+        XCTAssertEqual(tile.size, NSSize(width: 20, height: 20))
+        XCTAssertNotNil(tile.tiffRepresentation)
+    }
 }

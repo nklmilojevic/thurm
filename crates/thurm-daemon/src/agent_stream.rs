@@ -1,8 +1,9 @@
 //! Incremental structured transcript reader for coding agents (`CAP_AGENT_STREAM`).
 //!
-//! Tails the on-disk JSONL transcript of a running agent (Claude Code, Codex, Pi, Antigravity)
-//! and normalizes entries into provider-agnostic [`AgentItem`] records for mobile / UI views.
-//! Only instantiated while at least one client subscribes to or pages a pane's agent stream.
+//! Tails the on-disk JSONL transcript of a running agent (Claude Code, Codex, Pi, Antigravity,
+//! OpenCode) and normalizes entries into provider-agnostic [`AgentItem`] records for mobile / UI
+//! views. Only instantiated while at least one client subscribes to or pages a pane's agent
+//! stream.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -57,8 +58,30 @@ pub fn resolve_transcript_path(
     match kind {
         "agy" => agy_transcript_path(hook_path, session_id, home),
         "codex" => codex_transcript_path(session_id, home),
+        "opencode" => opencode_transcript_path(session_id, home),
         _ => None,
     }
+}
+
+fn opencode_transcript_path(session_id: Option<&str>, home: Option<&Path>) -> Option<PathBuf> {
+    opencode_transcript_path_with(
+        std::env::var_os("XDG_STATE_HOME").as_deref(),
+        session_id,
+        home,
+    )
+}
+
+fn opencode_transcript_path_with(
+    xdg_state: Option<&std::ffi::OsStr>,
+    session_id: Option<&str>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    let id = safe_session_id(session_id)?;
+    let base = xdg_state
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".local/state")))?;
+    Some(base.join("thurm/opencode").join(format!("{id}.jsonl")))
 }
 
 fn agy_transcript_path(
@@ -161,7 +184,13 @@ fn find_codex_rollout(dir: &Path, session_id: &str, budget: usize) -> Option<Pat
 
 fn safe_session_id(session_id: Option<&str>) -> Option<&str> {
     let id = session_id?.trim();
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+    if id.is_empty()
+        || id == "."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
         return None;
     }
     Some(id)
@@ -600,6 +629,7 @@ impl AgentStream {
             "pi" => self.parse_pi(&val, cwd, added),
             "codex" => self.parse_codex(&val, cwd, added),
             "agy" => self.parse_agy(&val, cwd, added),
+            "opencode" => self.parse_opencode(&val, cwd, added),
             _ => self.parse_claude(&val, cwd, added),
         }
     }
@@ -1137,6 +1167,294 @@ impl AgentStream {
             _ => {}
         }
     }
+
+    fn parse_opencode(&mut self, val: &Value, cwd: Option<&str>, added: &mut Vec<AgentItem>) {
+        if let Some(rec_type) = val.get("type").and_then(Value::as_str) {
+            let ts = parse_timestamp_ms(val.get("timestamp"));
+            match rec_type {
+                "opencode.part" => {
+                    let role = val.get("role").and_then(Value::as_str).unwrap_or("assistant");
+                    let part_type = val
+                        .get("partType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("text");
+                    let trimmed = val.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if trimmed.is_empty() {
+                        return;
+                    }
+                    match (role, part_type) {
+                        ("user", "text") => {
+                            let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
+                            self.push_kind(ts, AgentItemKind::User { text }, added);
+                        }
+                        (_, "reasoning" | "thinking") => {
+                            let (text, _) = truncate_str(trimmed, MAX_THINKING_BYTES);
+                            self.push_kind(ts, AgentItemKind::Thinking { text }, added);
+                        }
+                        (_, "text") => {
+                            let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
+                            self.push_kind(ts, AgentItemKind::Assistant { text }, added);
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                "opencode.tool_call" => {
+                    let call_id = val
+                        .get("callID")
+                        .or_else(|| val.get("partID"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let name = val
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool")
+                        .to_owned();
+                    let input = val.get("input").unwrap_or(&Value::Null);
+                    self.record_tool_name(&call_id, &name);
+                    let (summary, detail, is_diff) = format_tool_call(&name, input, cwd);
+                    self.push_kind(
+                        ts,
+                        AgentItemKind::ToolCall {
+                            call_id,
+                            name,
+                            summary,
+                            detail,
+                            is_diff,
+                        },
+                        added,
+                    );
+                    return;
+                }
+                "opencode.tool_result" => {
+                    let call_id = val
+                        .get("callID")
+                        .or_else(|| val.get("partID"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let name = val
+                        .get("tool")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| self.tool_names.get(&call_id).cloned());
+                    let is_error = val
+                        .get("isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or_else(|| {
+                            val.get("status")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| s.eq_ignore_ascii_case("error"))
+                        });
+                    let raw = if is_error {
+                        extract_opencode_result(val.get("error"))
+                            .or_else(|| extract_opencode_result(val.get("output")))
+                    } else {
+                        extract_opencode_result(val.get("output"))
+                            .or_else(|| extract_opencode_result(val.get("error")))
+                    }
+                    .unwrap_or_default();
+                    let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
+                    self.push_kind(
+                        ts,
+                        AgentItemKind::ToolResult {
+                            call_id,
+                            name,
+                            output,
+                            is_error,
+                            truncated,
+                        },
+                        added,
+                    );
+                    return;
+                }
+                "opencode.notice" => {
+                    let trimmed = val.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if !trimmed.is_empty() {
+                        let is_error = val
+                            .get("isError")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let (text, _) = truncate_str(trimmed, MAX_RESULT_BYTES);
+                        self.push_kind(ts, AgentItemKind::Notice { text, is_error }, added);
+                    }
+                    return;
+                }
+                "ai-title" | "custom-title" => return,
+                "text" | "reasoning" | "tool" => {
+                    let role = val.get("role").and_then(Value::as_str).unwrap_or("assistant");
+                    self.parse_opencode_raw_part(val, role, ts, cwd, added);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Raw OpenCode message+parts payload (`{ info?, role?, parts: [...] }`).
+        if let Some(parts) = val.get("parts").and_then(Value::as_array) {
+            let info = val.get("info").unwrap_or(val);
+            let role = info
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or("assistant");
+            let msg_ts = parse_timestamp_ms(
+                info.get("time")
+                    .and_then(|t| t.get("created"))
+                    .or_else(|| val.get("timestamp")),
+            );
+            for part in parts {
+                self.parse_opencode_raw_part(part, role, msg_ts, cwd, added);
+            }
+            if let Some(err_text) = info.get("error").and_then(extract_opencode_error) {
+                let (text, _) = truncate_str(&err_text, MAX_RESULT_BYTES);
+                self.push_kind(
+                    msg_ts,
+                    AgentItemKind::Notice {
+                        text,
+                        is_error: true,
+                    },
+                    added,
+                );
+            }
+        }
+    }
+
+    fn parse_opencode_raw_part(
+        &mut self,
+        part: &Value,
+        role: &str,
+        fallback_ts: Option<u64>,
+        cwd: Option<&str>,
+        added: &mut Vec<AgentItem>,
+    ) {
+        let Some(ptype) = part.get("type").and_then(Value::as_str) else {
+            return;
+        };
+        let ts = parse_timestamp_ms(
+            part.get("time")
+                .and_then(|t| t.get("end").or_else(|| t.get("start"))),
+        )
+        .or(fallback_ts);
+        match ptype {
+            "text" => {
+                let trimmed = part.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
+                if role == "user" {
+                    self.push_kind(ts, AgentItemKind::User { text }, added);
+                } else {
+                    self.push_kind(ts, AgentItemKind::Assistant { text }, added);
+                }
+            }
+            "reasoning" => {
+                let trimmed = part.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                if !trimmed.is_empty() {
+                    let (text, _) = truncate_str(trimmed, MAX_THINKING_BYTES);
+                    self.push_kind(ts, AgentItemKind::Thinking { text }, added);
+                }
+            }
+            "tool" => {
+                let call_id = part
+                    .get("callID")
+                    .or_else(|| part.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let name = part
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool")
+                    .to_owned();
+                let state = part.get("state").unwrap_or(&Value::Null);
+                let status = state.get("status").and_then(Value::as_str).unwrap_or("");
+                if status == "pending" {
+                    return;
+                }
+                let emit_call = status == "running"
+                    || (matches!(status, "completed" | "error")
+                        && (call_id.is_empty() || !self.tool_names.contains_key(&call_id)));
+                if emit_call {
+                    let input = state.get("input").unwrap_or(&Value::Null);
+                    self.record_tool_name(&call_id, &name);
+                    let (summary, detail, is_diff) = format_tool_call(&name, input, cwd);
+                    let call_ts =
+                        parse_timestamp_ms(state.get("time").and_then(|t| t.get("start"))).or(ts);
+                    self.push_kind(
+                        call_ts,
+                        AgentItemKind::ToolCall {
+                            call_id: call_id.clone(),
+                            name: name.clone(),
+                            summary,
+                            detail,
+                            is_diff,
+                        },
+                        added,
+                    );
+                }
+                if matches!(status, "completed" | "error") {
+                    let is_error = status == "error";
+                    let raw = if is_error {
+                        extract_opencode_result(state.get("error"))
+                            .or_else(|| extract_opencode_result(state.get("output")))
+                    } else {
+                        extract_opencode_result(state.get("output"))
+                            .or_else(|| extract_opencode_result(state.get("error")))
+                    }
+                    .unwrap_or_default();
+                    let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
+                    let res_ts =
+                        parse_timestamp_ms(state.get("time").and_then(|t| t.get("end"))).or(ts);
+                    self.push_kind(
+                        res_ts,
+                        AgentItemKind::ToolResult {
+                            call_id,
+                            name: Some(name),
+                            output,
+                            is_error,
+                            truncated,
+                        },
+                        added,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_opencode_result(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if v.is_null() {
+        return None;
+    }
+    let text = extract_tool_result_text(Some(v));
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn extract_opencode_error(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Value::Object(map) => map
+            .get("data")
+            .and_then(|d| d.get("message"))
+            .and_then(Value::as_str)
+            .or_else(|| map.get("message").and_then(Value::as_str))
+            .or_else(|| map.get("name").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        _ => None,
+    }
 }
 
 fn clean_agy_tool_output(raw: &str) -> &str {
@@ -1333,15 +1651,17 @@ fn format_tool_call(
             }
         }
         "edit" | "edit_file" | "multiedit" => {
-            let path = str_field(&["file_path", "path", "Path"])
+            let path = str_field(&["file_path", "filePath", "path", "Path"])
                 .map(|p| short_path(p, cwd))
                 .unwrap_or_default();
             let old = input
                 .get("old_string")
+                .or_else(|| input.get("oldString"))
                 .or_else(|| input.get("Target"))
                 .and_then(Value::as_str);
             let new = input
                 .get("new_string")
+                .or_else(|| input.get("newString"))
                 .or_else(|| input.get("Replacement"))
                 .and_then(Value::as_str);
             if let (Some(old), Some(new)) = (old, new) {
@@ -1369,7 +1689,7 @@ fn format_tool_call(
             }
         }
         "write" | "write_file" => {
-            if let Some(path) = str_field(&["file_path", "path", "Path"]) {
+            if let Some(path) = str_field(&["file_path", "filePath", "path", "Path"]) {
                 let summary = short_path(path, cwd);
                 let detail = str_field(&["content", "Content"])
                     .map(|c| truncate_str(c, MAX_DETAIL_BYTES).0);
@@ -1377,7 +1697,7 @@ fn format_tool_call(
             }
         }
         "read" | "read_file" => {
-            if let Some(path) = str_field(&["file_path", "path", "Path"]) {
+            if let Some(path) = str_field(&["file_path", "filePath", "path", "Path"]) {
                 return (short_path(path, cwd), None, false);
             }
         }
@@ -2307,5 +2627,135 @@ mod tests {
         let found = find_codex_rollout(&base, "target-session", 6);
         assert_eq!(found, Some(newest));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn opencode_transcript_path_resolves_xdg_and_rejects_traversal() {
+        assert_eq!(
+            opencode_transcript_path_with(None, Some("ses_123"), Some(Path::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.local/state/thurm/opencode/ses_123.jsonl"))
+        );
+        assert_eq!(
+            opencode_transcript_path_with(
+                Some(std::ffi::OsStr::new("/state")),
+                Some("ses_123"),
+                Some(Path::new("/home/u")),
+            ),
+            Some(PathBuf::from("/state/thurm/opencode/ses_123.jsonl"))
+        );
+        for bad in ["", "   ", ".", "..", "a/b", "a\\b", "foo..bar", "a\0b"] {
+            assert_eq!(
+                opencode_transcript_path_with(None, Some(bad), Some(Path::new("/home/u"))),
+                None,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            resolve_transcript_path("opencode", Some("/custom/oc.jsonl"), Some("ses_1"), None),
+            Some(PathBuf::from("/custom/oc.jsonl"))
+        );
+    }
+
+    #[test]
+    fn parses_opencode_plugin_and_raw_transcripts_and_paginates() {
+        let dir = std::env::temp_dir().join(format!("thurm-stream-opencode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("ses_oc.jsonl");
+        let long_output = "x".repeat(MAX_RESULT_BYTES + 128);
+        let long_result_line = serde_json::json!({
+            "type": "opencode.tool_result",
+            "callID": "call_trunc",
+            "tool": "read",
+            "status": "completed",
+            "output": long_output,
+            "isError": false,
+            "timestamp": 1_700_000_005_000u64,
+        })
+        .to_string();
+        append(
+            &path,
+            &format!(
+                "{}{}\n{}",
+                concat!(
+                    r#"{"type":"ai-title","aiTitle":"Refactor OpenCode parser"}"#, "\n",
+                    r#"{"type":"opencode.part","sessionID":"ses_oc","partID":"p1","role":"user","partType":"text","text":"Fix auth bug","timestamp":1700000001000}"#, "\n",
+                    r#"{"type":"opencode.part","sessionID":"ses_oc","partID":"p2","role":"assistant","partType":"reasoning","text":"Checking auth module","timestamp":1700000002000}"#, "\n",
+                    r#"{"type":"opencode.tool_call","sessionID":"ses_oc","callID":"call_1","tool":"edit","input":{"filePath":"/repo/src/auth.rs","oldString":"old","newString":"new"},"timestamp":1700000003000}"#, "\n",
+                    r#"{"type":"opencode.tool_result","sessionID":"ses_oc","callID":"call_1","tool":"edit","status":"completed","output":"Edited src/auth.rs","isError":false,"timestamp":1700000003500}"#, "\n",
+                    r#"{"type":"opencode.tool_call","sessionID":"ses_oc","callID":"call_2","tool":"bash","input":{"command":"cargo test"},"timestamp":1700000004000}"#, "\n",
+                    r#"{"type":"opencode.tool_result","sessionID":"ses_oc","callID":"call_2","status":"error","error":"exit status 101","isError":true,"timestamp":1700000004500}"#, "\n",
+                    r#"{"type":"opencode.tool_call","sessionID":"ses_oc","callID":"call_trunc","tool":"read","input":{"filePath":"/repo/README.md"},"timestamp":1700000004800}"#, "\n",
+                ),
+                long_result_line,
+                concat!(
+                    r#"{"type":"opencode.part","sessionID":"ses_oc","partID":"p3","role":"assistant","partType":"text","text":"Tests failed on auth.","timestamp":1700000006000}"#, "\n",
+                    r#"{"type":"opencode.notice","sessionID":"ses_oc","text":"Rate limit exceeded","isError":true,"timestamp":1700000007000}"#, "\n",
+                    // Raw OpenCode message + parts compatibility.
+                    r#"{"info":{"role":"user","time":{"created":1700000008000}},"parts":[{"type":"text","text":"Retry please"}]}"#, "\n",
+                    r#"{"info":{"role":"assistant","time":{"created":1700000009000},"error":{"data":{"message":"Provider timeout"}}},"parts":[{"type":"reasoning","text":"Retrying"},{"type":"tool","callID":"raw_1","tool":"bash","state":{"status":"pending","input":{"command":"ls"}}},{"type":"tool","callID":"raw_1","tool":"bash","state":{"status":"completed","input":{"command":"ls"},"output":"Cargo.toml"}},{"type":"text","text":"Listed files."}]}"#, "\n",
+                ),
+            ),
+        );
+
+        let mut stream = AgentStream::with_limits(8, 3);
+        let src = TranscriptSource {
+            agent_kind: "opencode".into(),
+            session_id: Some("ses_oc".into()),
+            path: path.clone(),
+        };
+        let d = stream.sync(5, Some(src), Some("/repo")).expect("opencode delta");
+        assert_eq!(d.total_items, 16);
+
+        let all = stream.page(5, None, Some(20), Some("/repo"));
+        let early = stream.page(5, Some(9), Some(8), Some("/repo"));
+        assert_eq!(early.items.len(), 8);
+        assert!(!early.has_more);
+        assert!(matches!(&early.items[0].kind, AgentItemKind::User { text } if text == "Fix auth bug"));
+        assert!(matches!(&early.items[1].kind, AgentItemKind::Thinking { text } if text == "Checking auth module"));
+        assert!(matches!(
+            &early.items[2].kind,
+            AgentItemKind::ToolCall { call_id, name, summary, detail: Some(diff), is_diff: true }
+            if call_id == "call_1" && name == "edit" && summary == "src/auth.rs" && diff == "-old\n+new"
+        ));
+        assert!(matches!(
+            &early.items[3].kind,
+            AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: false, truncated: false }
+            if call_id == "call_1" && n == "edit" && output == "Edited src/auth.rs"
+        ));
+        assert!(matches!(
+            &early.items[4].kind,
+            AgentItemKind::ToolCall { call_id, name, summary, .. }
+            if call_id == "call_2" && name == "bash" && summary == "cargo test"
+        ));
+        assert!(matches!(
+            &early.items[5].kind,
+            AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: true, .. }
+            if call_id == "call_2" && n == "bash" && output == "exit status 101"
+        ));
+        assert!(matches!(
+            &early.items[6].kind,
+            AgentItemKind::ToolCall { call_id, name, summary, .. }
+            if call_id == "call_trunc" && name == "read" && summary == "README.md"
+        ));
+        assert!(matches!(
+            &early.items[7].kind,
+            AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: false, truncated: true }
+            if call_id == "call_trunc" && n == "read" && output.len() == MAX_RESULT_BYTES
+        ));
+
+        assert_eq!(all.items.len(), 8);
+        assert!(all.has_more);
+        assert!(matches!(&all.items[0].kind, AgentItemKind::Assistant { text } if text == "Tests failed on auth."));
+        assert!(matches!(&all.items[1].kind, AgentItemKind::Notice { text, is_error: true } if text == "Rate limit exceeded"));
+        assert!(matches!(&all.items[2].kind, AgentItemKind::User { text } if text == "Retry please"));
+        assert!(matches!(&all.items[3].kind, AgentItemKind::Thinking { text } if text == "Retrying"));
+        assert!(matches!(&all.items[4].kind, AgentItemKind::ToolCall { call_id, name, summary, .. } if call_id == "raw_1" && name == "bash" && summary == "ls"));
+        assert!(matches!(&all.items[5].kind, AgentItemKind::ToolResult { call_id, name: Some(n), output, is_error: false, .. } if call_id == "raw_1" && n == "bash" && output == "Cargo.toml"));
+        assert!(matches!(&all.items[6].kind, AgentItemKind::Assistant { text } if text == "Listed files."));
+        assert!(matches!(&all.items[7].kind, AgentItemKind::Notice { text, is_error: true } if text == "Provider timeout"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

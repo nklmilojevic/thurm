@@ -11,6 +11,7 @@ enum PaneIcon: Equatable, Sendable {
     case codex
     case pi
     case agy
+    case opencode
     /// Any other coding agent.
     case agent
 
@@ -20,6 +21,7 @@ enum PaneIcon: Equatable, Sendable {
         case "codex"?: self = .codex
         case "pi"?: self = .pi
         case "agy"?: self = .agy
+        case "opencode"?: self = .opencode
         case .some: self = .agent
         case .none: self = info?.hasRunningProcess == true ? .program(info?.program) : .shell
         }
@@ -36,7 +38,7 @@ enum PaneIcon: Equatable, Sendable {
             image = Self.drawn(size) { rect in
                 Self.prompt(in: rect, lineWidth: max(1.2, size / 9)).stroke()
             }
-        case .claude, .codex, .pi, .agy:
+        case .claude, .codex, .pi, .agy, .opencode:
             image = Self.drawn(size) { rect in Self.logo(self, in: rect).fill() }
         case .program(let p?) where Self.mark(p) != nil:
             image = Self.drawn(size) { rect in Self.mark(p)?.fill(in: rect) }
@@ -64,6 +66,7 @@ enum PaneIcon: Equatable, Sendable {
             case .codex: (fill, ink) = (.white, .black)
             case .pi: (fill, ink) = (NSColor(srgbRed: 0.14, green: 0.58, blue: 0.53, alpha: 1), .white)
             case .agy: (fill, ink) = (NSColor(srgbRed: 0.18, green: 0.45, blue: 0.92, alpha: 1), .white)
+            case .opencode: (fill, ink) = (NSColor(srgbRed: 0.13, green: 0.15, blue: 0.19, alpha: 1), .white)
             case .agent: (fill, ink) = (NSColor(srgbRed: 0.35, green: 0.38, blue: 0.9, alpha: 1), .white)
             case .program(let p?):
                 (fill, ink) = (p.color.map { colorFromRGB($0) } ?? NSColor(white: 0.1, alpha: 1),
@@ -85,7 +88,7 @@ enum PaneIcon: Equatable, Sendable {
                     Self.symbol(symbolName, in: inner, color: ink)
                 }
             case .shell, .program: Self.prompt(in: inner, lineWidth: max(1, size / 14)).stroke()
-            case .claude, .codex, .pi, .agy: Self.logo(self, in: inner).fill()
+            case .claude, .codex, .pi, .agy, .opencode: Self.logo(self, in: inner).fill()
             case .agent: Self.symbol("sparkle", in: inner, color: ink)
             }
             return true
@@ -226,6 +229,7 @@ enum PaneIcon: Equatable, Sendable {
         case .codex: pathData = openAIPath
         case .pi: pathData = piPath
         case .agy: pathData = agyPath
+        case .opencode: pathData = opencodePath
         default: pathData = openAIPath
         }
         let path = parse(pathData)
@@ -281,6 +285,9 @@ enum PaneIcon: Equatable, Sendable {
         "C11.0 16.0 10.1 17.3 9.3 19.2C8.9 20.2 8.2 20.8 7.1 20.8L4.9 20.8" +
         "C3.1 20.8 2.2 19.3 3.0 17.6L8.4 5.6C9.3 3.8 10.4 2.8 12.0 2.8Z" +
         "M12.0 7.6L9.8 13.0C10.5 12.6 11.2 12.4 12.0 12.4C12.8 12.4 13.5 12.6 14.2 13.0L12.0 7.6Z"
+
+    /// OpenCode's mark (nested frame with even-odd cutout) in a 24x24 viewBox.
+    private static let opencodePath = "M4 2L20 2L20 22L4 22Z M8 6L8 18L16 18L16 6Z"
 }
 
 private extension NSBezierPath {

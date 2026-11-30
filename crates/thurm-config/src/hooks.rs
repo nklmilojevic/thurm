@@ -1,9 +1,10 @@
 //! `thurm hooks`: install the agent hooks that report status to Thurm (`thurm agent-hook`).
 //!
 //! Claude Code (`settings.json`) and Codex (`~/.codex/hooks.json`) share one hook-map format;
-//! Pi loads a standalone extension (`~/.pi/agent/extensions/thurm.js`); Antigravity CLI uses
-//! named hooks in `~/.gemini/config/hooks.json`. Each runs `thurm agent-hook <agent> <event>`
-//! and is a no-op outside Thurm panes, so the same config works in any terminal.
+//! Pi loads a standalone extension (`~/.pi/agent/extensions/thurm.js`); OpenCode loads a
+//! standalone plugin (`~/.config/opencode/plugins/thurm.js`); Antigravity CLI uses named hooks
+//! in `~/.gemini/config/hooks.json`. Each runs `thurm agent-hook <agent> <event>` and is a
+//! no-op outside Thurm panes, so the same config works in any terminal.
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,8 @@ pub enum HookFormat {
     JsonMap,
     /// Standalone Pi extension (`~/.pi/agent/extensions/thurm.js`).
     PiExtension,
+    /// Standalone OpenCode plugin (`~/.config/opencode/plugins/thurm.js`).
+    OpenCodePlugin,
     /// Named hooks map (`~/.gemini/config/hooks.json`, with flat entries for non-tool events).
     AntigravityHooks,
 }
@@ -23,6 +26,10 @@ pub enum HookFormat {
 /// The Pi extension file installed into `~/.pi/agent/extensions/thurm.js`.
 pub const PI_EXTENSION: &str = include_str!("pi_extension.js");
 const PI_MARKER: &str = "// thurm-pi-extension:";
+
+/// The OpenCode plugin file installed into `~/.config/opencode/plugins/thurm.js`.
+pub const OPENCODE_PLUGIN: &str = include_str!("opencode_plugin.js");
+const OPENCODE_MARKER: &str = "// thurm-opencode-plugin:";
 
 /// An agent whose hooks we manage.
 pub struct HookAgent {
@@ -86,6 +93,26 @@ pub const AGENTS: &[HookAgent] = &[
         context_json: false,
         native_titles: true,
     },
+    HookAgent {
+        kind: "opencode",
+        name: "OpenCode",
+        format: HookFormat::OpenCodePlugin,
+        events: OPENCODE_EVENTS,
+        settings: opencode_settings,
+        permission: no_permission,
+        context_json: false,
+        native_titles: true,
+    },
+];
+
+/// OpenCode plugin event → our event name.
+pub const OPENCODE_EVENTS: &[(&str, &str)] = &[
+    ("session.created", "session-start"),
+    ("chat.message", "prompt-submit"),
+    ("permission.asked", "permission-prompt"),
+    ("permission.replied", "tool-complete"),
+    ("session.idle", "stop"),
+    ("session.error", "notification"),
 ];
 
 /// Antigravity CLI hook event → our event name (all non-tool events, flat entry shape).
@@ -160,6 +187,7 @@ impl HookAgent {
                         .is_none()
                         && dirs_home().join(".pi").is_dir())
             }
+            HookFormat::OpenCodePlugin => opencode_config_dir().is_dir(),
             HookFormat::AntigravityHooks => {
                 dirs_home().join(".gemini/antigravity-cli").is_dir()
                     || dirs_home().join(".gemini/antigravity").is_dir()
@@ -225,6 +253,33 @@ fn agy_settings() -> PathBuf {
     dirs_home().join(".gemini/config/hooks.json")
 }
 
+fn opencode_config_dir_from(
+    opencode_env: Option<&std::ffi::OsStr>,
+    xdg_config: Option<&std::ffi::OsStr>,
+    home: &Path,
+) -> PathBuf {
+    if let Some(dir) = opencode_env.filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    xdg_config
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("opencode")
+}
+
+fn opencode_config_dir() -> PathBuf {
+    opencode_config_dir_from(
+        std::env::var_os("OPENCODE_CONFIG_DIR").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        &dirs_home(),
+    )
+}
+
+fn opencode_settings() -> PathBuf {
+    opencode_config_dir().join("plugins").join("thurm.js")
+}
+
 /// Claude Code signals a permission prompt as a notification with this type.
 fn claude_permission(payload: &Value) -> bool {
     payload.get("notification_type").and_then(Value::as_str) == Some("permission_prompt")
@@ -255,8 +310,12 @@ fn is_ours(hook: &Value, kind: &str) -> bool {
         .is_some_and(|c| c.contains("thurm") && c.contains(&format!("agent-hook {kind}")))
 }
 
-fn is_ours_pi_extension(content: &str) -> bool {
-    content.contains(PI_MARKER)
+fn script_spec(format: HookFormat) -> Option<(&'static str, &'static str)> {
+    match format {
+        HookFormat::PiExtension => Some((PI_MARKER, PI_EXTENSION)),
+        HookFormat::OpenCodePlugin => Some((OPENCODE_MARKER, OPENCODE_PLUGIN)),
+        HookFormat::JsonMap | HookFormat::AntigravityHooks => None,
+    }
 }
 
 fn apply_antigravity(agent: &HookAgent, settings: &str, install: bool) -> Result<String, String> {
@@ -306,13 +365,13 @@ fn apply_antigravity(agent: &HookAgent, settings: &str, install: bool) -> Result
 /// `settings` (the file's text, empty if missing) with our hooks added (`install`) or
 /// removed. Other settings and other hooks are left alone.
 pub fn apply(agent: &HookAgent, settings: &str, install: bool) -> Result<String, String> {
-    if agent.format == HookFormat::PiExtension {
-        if !settings.is_empty() && !is_ours_pi_extension(settings) {
+    if let Some((marker, payload)) = script_spec(agent.format) {
+        if !settings.is_empty() && !settings.contains(marker) {
             let verb = if install { "replacing" } else { "removing" };
             return Err(format!("thurm.js exists and isn't Thurm's; not {verb} it"));
         }
         return Ok(if install {
-            PI_EXTENSION.to_owned()
+            payload.to_owned()
         } else {
             String::new()
         });
@@ -368,8 +427,8 @@ pub fn apply(agent: &HookAgent, settings: &str, install: bool) -> Result<String,
 
 /// How many of our hook events `settings` has.
 pub fn installed(agent: &HookAgent, settings: &str) -> usize {
-    if agent.format == HookFormat::PiExtension {
-        return if settings == PI_EXTENSION {
+    if let Some((_, payload)) = script_spec(agent.format) {
+        return if settings == payload {
             agent.events.len()
         } else {
             0
@@ -414,7 +473,12 @@ pub enum Written {
     Changed,
 }
 
-fn write_pi_extension(agent: &HookAgent, path: &Path, install: bool) -> Result<Written, String> {
+fn write_script_extension(
+    agent: &HookAgent,
+    path: &Path,
+    install: bool,
+    marker: &str,
+) -> Result<Written, String> {
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
     let existed = path.exists() || std::fs::symlink_metadata(path).is_ok();
     let current = match std::fs::read_to_string(path) {
@@ -422,7 +486,7 @@ fn write_pi_extension(agent: &HookAgent, path: &Path, install: bool) -> Result<W
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(io(e)),
     };
-    if existed && !is_ours_pi_extension(&current) {
+    if existed && !current.contains(marker) {
         let verb = if install { "replacing" } else { "removing" };
         return Err(format!(
             "{} exists and isn't Thurm's; not {verb} it",
@@ -450,8 +514,8 @@ fn write_pi_extension(agent: &HookAgent, path: &Path, install: bool) -> Result<W
 /// Adds (`install`) or removes our hooks in `agent`'s file at `path`, keeping a one-time backup
 /// of what was there (`*.json.thurm-backup`) and replacing the file atomically.
 pub fn write_at(agent: &HookAgent, path: &Path, install: bool) -> Result<Written, String> {
-    if agent.format == HookFormat::PiExtension {
-        return write_pi_extension(agent, path, install);
+    if let Some((marker, _)) = script_spec(agent.format) {
+        return write_script_extension(agent, path, install, marker);
     }
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
     let current = match std::fs::read_to_string(path) {
@@ -632,6 +696,10 @@ mod tests {
             agent_for_command(&cmd(&["agy", "--continue"])).map(|a| a.kind),
             Some("agy")
         );
+        assert_eq!(
+            agent_for_command(&cmd(&["opencode", "--continue"])).map(|a| a.kind),
+            Some("opencode")
+        );
         assert!(agent_for_command(&cmd(&["bash"])).is_none());
         assert!(agent_for_command(&[]).is_none());
     }
@@ -717,6 +785,7 @@ mod tests {
         assert!(reports_turns("codex"));
         assert!(reports_turns("pi"));
         assert!(reports_turns("agy"));
+        assert!(reports_turns("opencode"));
     }
 
     #[test]
@@ -809,6 +878,88 @@ mod tests {
         std::fs::write(&path, "").unwrap();
         assert!(write_at(pi, &path, true).is_err());
         assert!(write_at(pi, &path, false).is_err());
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_plugin_install_upgrade_remove_and_protect_other() {
+        let opencode = AGENTS.iter().find(|a| a.kind == "opencode").unwrap();
+        assert!(opencode.native_titles);
+        assert!(opencode.reports_turns());
+
+        let dir = std::env::temp_dir().join(format!("thurm-opencode-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("plugins/thurm.js");
+
+        // XDG config path resolution.
+        assert_eq!(
+            opencode_config_dir_from(None, None, Path::new("/home/u")),
+            PathBuf::from("/home/u/.config/opencode")
+        );
+        assert_eq!(
+            opencode_config_dir_from(
+                None,
+                Some(std::ffi::OsStr::new("/xdg")),
+                Path::new("/home/u")
+            ),
+            PathBuf::from("/xdg/opencode")
+        );
+        assert_eq!(
+            opencode_config_dir_from(
+                Some(std::ffi::OsStr::new("/custom/oc")),
+                Some(std::ffi::OsStr::new("/xdg")),
+                Path::new("/home/u")
+            ),
+            PathBuf::from("/custom/oc")
+        );
+
+        // Fresh install creates directories and writes the plugin.
+        assert_eq!(installed(opencode, ""), 0);
+        assert!(ensure_at(opencode, &path).unwrap());
+        assert!(!ensure_at(opencode, &path).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(installed(opencode, &text), OPENCODE_EVENTS.len());
+        assert!(text.contains(OPENCODE_MARKER));
+        assert!(text.contains("export const ThurmPlugin"));
+        assert!(text.contains("export default ThurmPlugin"));
+
+        // Outdated version of our plugin is replaced.
+        std::fs::write(
+            &path,
+            "// thurm-opencode-plugin: 0\nexport default async () => ({});\n",
+        )
+        .unwrap();
+        assert_eq!(
+            installed(opencode, &std::fs::read_to_string(&path).unwrap()),
+            0
+        );
+        assert!(ensure_at(opencode, &path).unwrap());
+        assert_eq!(
+            installed(opencode, &std::fs::read_to_string(&path).unwrap()),
+            OPENCODE_EVENTS.len()
+        );
+
+        // Uninstall removes the file completely and is idempotent.
+        assert_eq!(write_at(opencode, &path, false).unwrap(), Written::Changed);
+        assert!(!path.exists());
+        assert_eq!(
+            write_at(opencode, &path, false).unwrap(),
+            Written::Unchanged
+        );
+
+        // A user's own thurm.js without our marker is left untouched (including zero-byte files).
+        std::fs::write(&path, "export default async () => ({});\n").unwrap();
+        assert!(write_at(opencode, &path, true).is_err());
+        assert!(write_at(opencode, &path, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "export default async () => ({});\n"
+        );
+        std::fs::write(&path, "").unwrap();
+        assert!(write_at(opencode, &path, true).is_err());
+        assert!(write_at(opencode, &path, false).is_err());
         assert!(path.exists());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         let _ = std::fs::remove_dir_all(&dir);
