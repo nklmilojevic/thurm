@@ -3928,16 +3928,17 @@ mod tests {
         write("noshebang", "touch ran\n");
         write("script", "#!/bin/sh\nexit 7\n");
         let run = |name: &str| {
-            let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "program_resume::tests::exec_child",
-                    "--nocapture",
-                ])
-                .env("THURM_TEST_EXEC", dir.join(name))
-                .current_dir(&dir)
-                .status()
-                .unwrap();
+            let status = crate::pty::status_locked(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "program_resume::tests::exec_child",
+                        "--nocapture",
+                    ])
+                    .env("THURM_TEST_EXEC", dir.join(name))
+                    .current_dir(&dir),
+            )
+            .unwrap();
             status.code()
         };
         assert_eq!(run("script"), Some(7));
@@ -4922,12 +4923,13 @@ mod tests {
                 "{}::process_matches_command_resolves_symlink_via_path",
                 module_path!().split_once("::").map_or("", |(_, rest)| rest)
             );
-            let output = std::process::Command::new(exe)
-                .args(["--exact", &test_name, "--nocapture"])
-                .env(SENTINEL, real_exe.as_os_str())
-                .env("PATH", bin.as_os_str())
-                .output()
-                .expect("run subprocess test");
+            let output = crate::pty::output_locked(
+                std::process::Command::new(exe)
+                    .args(["--exact", &test_name, "--nocapture"])
+                    .env(SENTINEL, real_exe.as_os_str())
+                    .env("PATH", bin.as_os_str()),
+            )
+            .expect("run subprocess test");
             let _ = std::fs::remove_dir_all(&root);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4963,13 +4965,14 @@ mod tests {
                 "{}::is_versioned_install_exe_accepts_home_and_xdg_layouts",
                 module_path!().split_once("::").map_or("", |(_, rest)| rest)
             );
-            let output = std::process::Command::new(exe)
-                .args(["--exact", &test_name, "--nocapture"])
-                .env(SENTINEL, "1")
-                .env("HOME", "/var/home/custom")
-                .env("XDG_DATA_HOME", "/srv/xdg-data")
-                .output()
-                .expect("run subprocess test");
+            let output = crate::pty::output_locked(
+                std::process::Command::new(exe)
+                    .args(["--exact", &test_name, "--nocapture"])
+                    .env(SENTINEL, "1")
+                    .env("HOME", "/var/home/custom")
+                    .env("XDG_DATA_HOME", "/srv/xdg-data"),
+            )
+            .expect("run subprocess test");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(

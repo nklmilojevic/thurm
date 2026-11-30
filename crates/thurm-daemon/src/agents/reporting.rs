@@ -838,16 +838,17 @@ mod tests {
         for shell in &shells {
             let s = shell.to_str().unwrap();
             let run_variant = |line: &str| {
-                std::process::Command::new(shell)
-                    .args(["-c", line])
-                    .current_dir(&dir)
-                    .env("PATH", &test_path)
-                    .env("HOME", &dir)
-                    .env("XDG_CONFIG_HOME", dir.join(".config"))
-                    .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
-                    .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
-                    .output()
-                    .unwrap()
+                crate::pty::output_locked(
+                    std::process::Command::new(shell)
+                        .args(["-c", line])
+                        .current_dir(&dir)
+                        .env("PATH", &test_path)
+                        .env("HOME", &dir)
+                        .env("XDG_CONFIG_HOME", dir.join(".config"))
+                        .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+                        .env("__NIXOS_SET_ENVIRONMENT_DONE", "1"),
+                )
+                .unwrap()
             };
             let make_variants = |line: &str| -> Vec<(&'static str, String)> {
                 let mut v = vec![("direct", line.to_owned())];

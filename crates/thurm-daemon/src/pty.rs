@@ -61,9 +61,16 @@ pub fn spawn_locked(cmd: &mut Command) -> io::Result<std::process::Child> {
 
 /// Like `Command::output`, starting the process under [`SPAWN_LOCK`].
 pub fn output_locked(cmd: &mut Command) -> io::Result<std::process::Output> {
-    cmd.stdout(std::process::Stdio::piped())
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     spawn_locked(cmd)?.wait_with_output()
+}
+
+/// Like `Command::status`, starting the process under [`SPAWN_LOCK`].
+#[cfg(test)]
+pub fn status_locked(cmd: &mut Command) -> io::Result<std::process::ExitStatus> {
+    spawn_locked(cmd)?.wait()
 }
 
 /// SSH session variables `sshd` sets on the session that started `thurmd`. Panes are not
@@ -748,16 +755,17 @@ mod tests {
                 "{}::spawn_strips_ssh_session_env_and_preserves_auth_sock",
                 module_path!().split_once("::").map_or("", |(_, rest)| rest)
             );
-            let output = Command::new(exe)
-                .args(["--exact", &test_name, "--nocapture"])
-                .env(SENTINEL, "1")
-                .env("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
-                .env("SSH_CLIENT", "10.0.0.1 54321 22")
-                .env("SSH_TTY", "/dev/pts/0")
-                .env("SSH_ORIGINAL_COMMAND", "thurmd")
-                .env("SSH_AUTH_SOCK", "/tmp/thurm-test-agent.sock")
-                .output()
-                .expect("run subprocess test");
+            let output = output_locked(
+                Command::new(exe)
+                    .args(["--exact", &test_name, "--nocapture"])
+                    .env(SENTINEL, "1")
+                    .env("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+                    .env("SSH_CLIENT", "10.0.0.1 54321 22")
+                    .env("SSH_TTY", "/dev/pts/0")
+                    .env("SSH_ORIGINAL_COMMAND", "thurmd")
+                    .env("SSH_AUTH_SOCK", "/tmp/thurm-test-agent.sock"),
+            )
+            .expect("run subprocess test");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(
@@ -1058,11 +1066,12 @@ mod tests {
                 "{}::close_fds_from_closes_unkept_fds_and_preserves_keep",
                 module_path!().split_once("::").map_or("", |(_, rest)| rest)
             );
-            let output = Command::new(exe)
-                .args(["--exact", &test_name, "--nocapture"])
-                .env(SENTINEL, "1")
-                .output()
-                .expect("run subprocess test");
+            let output = output_locked(
+                Command::new(exe)
+                    .args(["--exact", &test_name, "--nocapture"])
+                    .env(SENTINEL, "1"),
+            )
+            .expect("run subprocess test");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert!(

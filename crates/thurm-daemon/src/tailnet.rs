@@ -1002,13 +1002,14 @@ mod tests {
 
     #[test]
     fn child_reaper_reaps_once_and_ignores_after_reaped() {
-        let child = Command::new("/bin/sleep")
-            .arg("60")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        let child = crate::pty::spawn_locked(
+            Command::new("/bin/sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        )
+        .unwrap();
         let pid = child.id() as i32;
         let reaper = ChildReaper::spawned(child);
         assert!(!reaper.try_reap());
