@@ -1,12 +1,24 @@
 # Thurm bash integration: OSC 133 prompt marks, OSC 7 working directory.
 #
 # Capture and remove one-shot program resume handoff variables before user startup files run
-# so subshells or multiplexers launched from startup files never inherit them.
+# so subshells or multiplexers launched from startup files never inherit them. Untraced: under
+# `set -x` (or `SHELLOPTS=xtrace`) a trace would print the ticket.
+_thurm_resume_xtrace=""
+if [[ $- == *x* ]]; then
+  _thurm_resume_xtrace=1
+  if [[ $- == *r* ]]; then
+    builtin set +x
+  else
+    { builtin set +x; } 2>/dev/null || builtin set +x
+  fi
+fi
 if [[ -n "${THURM_RESUME_TICKET-}" && -n "${THURM_RESUME_EXEC-}" ]]; then
   _thurm_resume_ticket="$THURM_RESUME_TICKET"
   _thurm_resume_exec="$THURM_RESUME_EXEC"
-  builtin unset THURM_RESUME_TICKET THURM_RESUME_EXEC
 fi
+builtin unset THURM_RESUME_TICKET THURM_RESUME_EXEC THURM_RESUME_INIT
+if [[ -n $_thurm_resume_xtrace ]]; then builtin set -x; fi
+builtin unset _thurm_resume_xtrace
 #
 # Bash is started as `bash --rcfile <this file> -i`. Emulate the usual startup files first.
 if [[ -n "${THURM_BASH_LOGIN-}" ]]; then
@@ -78,6 +90,22 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
     builtin unset _thurm_p
   fi
 
+  _thurm_urlencode() {
+    local LC_ALL=C s="$1" out="" hex="" c i
+    local len=${#s}
+    for (( i = 0; i < len; i++ )); do
+      c="${s:i:1}"
+      case "$c" in
+        [a-zA-Z0-9/._~-]) out+="$c" ;;
+        *)
+          builtin printf -v hex '%02X' "'$c"
+          out+="%${hex: -2}"
+          ;;
+      esac
+    done
+    _thurm_encoded="$out"
+  }
+
   _thurm_prompt_start() {
     _thurm_ret=$?
     _thurm_in_prompt=1
@@ -101,7 +129,9 @@ if [[ -z "${_THURM_BASH_LOADED-}" ]]; then
       builtin printf '\e]133;D;%s\a' "$_thurm_ret"
     fi
     _thurm_executing=""
-    builtin printf '\e]7;file://%s%s\a' "$HOSTNAME" "${PWD// /%20}"
+    local _thurm_encoded=""
+    _thurm_urlencode "$PWD"
+    builtin printf '\e]7;file://%s%s\a' "$HOSTNAME" "$_thurm_encoded"
     _thurm_report_path
     # The ticket is a bearer secret: untraced under a `set -x` from .bashrc (tested by
     # substitution, which a trace shows instead of the value). The helper runs in a subshell

@@ -121,6 +121,9 @@ func (n *Node) Enable(cfg Config) error {
 			gw.CloseAll("access changed")
 		}
 		n.serveBrowser()
+		if old.Web && !cfg.Web && gw != nil {
+			gw.CloseBrowsers("browser client turned off")
+		}
 		if cfg.Hostname != old.Hostname {
 			if err := n.Rename(cfg.Hostname); err != nil {
 				n.changed()
@@ -217,7 +220,9 @@ func (n *Node) Disable() {
 	if plain != nil {
 		plain.Close()
 	}
-	gw.CloseAll("tailscale serving turned off")
+	if gw != nil {
+		gw.Close("tailscale serving turned off")
+	}
 	srv.Close()
 	n.changed()
 }
@@ -551,14 +556,9 @@ func (n *Node) bindTLS(ctx context.Context, gen int, st *ipnstate.Status) {
 		n.setHTTPS(gen, status.HTTPS{State: "unavailable", Error: &msg})
 		return
 	}
-	n.mu.Lock()
-	if gen != n.gen {
-		n.mu.Unlock()
-		ln.Close()
+	if !n.installTLSListener(gen, ln, gw) {
 		return
 	}
-	n.ln = ln
-	n.mu.Unlock()
 	n.Logf("tailnet https listener ready")
 	go func() {
 		if err := gw.Serve(ln); err != nil {
@@ -590,12 +590,34 @@ func (n *Node) adminWhere() string {
 	return "under DNS in the Tailscale admin console"
 }
 
+func (n *Node) installTLSListener(gen int, ln net.Listener, gw *gateway.Gateway) bool {
+	n.mu.Lock()
+	if gen != n.gen {
+		n.mu.Unlock()
+		ln.Close()
+		return false
+	}
+	n.ln = ln
+	plain := n.plainLn
+	n.plainLn = nil
+	n.mu.Unlock()
+	if plain != nil {
+		if gw != nil {
+			gw.CloseListener(plain)
+		} else {
+			plain.Close()
+		}
+		n.changed()
+	}
+	return true
+}
+
 // bindPlain serves the gateway on plain_listen while HTTPS is off. The tailnet's WireGuard
 // already encrypts the hop, and the gateway admits callers by WhoIs as it does on HTTPS.
 func (n *Node) bindPlain(gen int, srv *tsnet.Server, gw *gateway.Gateway, ips []netip.Addr) {
 	n.mu.Lock()
 	listen := n.cfg.PlainListen
-	skip := listen == "" || n.plainLn != nil || gen != n.gen
+	skip := listen == "" || n.ln != nil || n.plainLn != nil || gen != n.gen
 	n.mu.Unlock()
 	if skip {
 		return
@@ -614,10 +636,10 @@ func (n *Node) bindPlain(gen int, srv *tsnet.Server, gw *gateway.Gateway, ips []
 }
 
 // servePlain serves gw on ln until the node turns off or ln is closed; a listener from a node
-// that is already gone is closed at once.
+// that is already gone (or whose HTTPS listener has bound) is closed at once.
 func (n *Node) servePlain(gen int, ln net.Listener, gw *gateway.Gateway) {
 	n.mu.Lock()
-	if gen != n.gen || n.plainLn != nil {
+	if gen != n.gen || n.ln != nil || n.plainLn != nil {
 		n.mu.Unlock()
 		ln.Close()
 		return

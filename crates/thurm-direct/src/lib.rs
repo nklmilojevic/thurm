@@ -63,6 +63,8 @@ pub enum DirectError {
     UnknownHostKey(String),
     /// The host showed this key, not a trusted one.
     HostKeyChanged(String),
+    /// The host presented an OpenSSH host certificate, which is not supported.
+    UnsupportedHostCertificate,
     /// The host does not accept the device's key.
     KeyRejected,
     Failed(String),
@@ -78,6 +80,9 @@ impl std::fmt::Display for DirectError {
                     "the host's key changed to {k}; it may have been reinstalled"
                 )
             }
+            DirectError::UnsupportedHostCertificate => f.write_str(
+                "the host presented an OpenSSH host certificate, which is not supported",
+            ),
             DirectError::KeyRejected => f.write_str(
                 "the host did not accept this device's key; add it to ~/.ssh/authorized_keys there",
             ),
@@ -93,6 +98,7 @@ impl From<SessionError> for DirectError {
         match e {
             SessionError::UnknownHostKey(k) => DirectError::UnknownHostKey(k),
             SessionError::HostKeyChanged(k) => DirectError::HostKeyChanged(k),
+            SessionError::UnsupportedHostCertificate => DirectError::UnsupportedHostCertificate,
             SessionError::KeyRejected => DirectError::KeyRejected,
             SessionError::Ssh(e) => DirectError::Failed(e.to_string()),
         }
@@ -131,10 +137,16 @@ const MOSH_ANSWER: Duration = if cfg!(test) {
     Duration::from_secs(10)
 };
 
-/// A served host. Dropping it ends nothing by itself: the server ends when the app closes its
-/// end of the socket, and ends the host's shells with it.
+/// A served host. Dropping it cancels any in-flight reconnect/DNS work and closes the
+/// internal server socket so the server ends its shells and releases the device key promptly.
 pub struct Direct {
     inner: Arc<Inner>,
+}
+
+impl Drop for Direct {
+    fn drop(&mut self) {
+        self.inner.cancel();
+    }
 }
 
 type WakeResolver =
@@ -409,6 +421,7 @@ struct AuthGate {
     cv: Condvar,
     /// Close instead of going back to Idle when the signer in flight fails.
     close_on_release: AtomicBool,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl AuthGate {
@@ -417,7 +430,23 @@ impl AuthGate {
             state: Mutex::new(AuthState::Idle),
             cv: Condvar::new(),
             close_on_release: AtomicBool::new(false),
+            cancel: None,
         }
+    }
+
+    fn new_with_cancel(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            state: Mutex::new(AuthState::Idle),
+            cv: Condvar::new(),
+            close_on_release: AtomicBool::new(false),
+            cancel: Some(cancel),
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::SeqCst))
     }
 
     /// Waits for the turn to sign. A dial whose connection was given up meanwhile (`abandoned`:
@@ -425,7 +454,7 @@ impl AuthGate {
     fn acquire_for_sign(&self, won: &AtomicBool, abandoned: &AtomicBool) -> Result<(), String> {
         let mut state = self.state.lock();
         loop {
-            if abandoned.load(Ordering::Acquire) {
+            if abandoned.load(Ordering::Acquire) || self.is_cancelled() {
                 return Err("cancelled".into());
             }
             match &*state {
@@ -467,6 +496,16 @@ impl AuthGate {
         let mut state = self.state.lock();
         self.close_on_release.store(true, Ordering::Release);
         if matches!(*state, AuthState::Idle) {
+            *state = AuthState::Closed;
+        }
+        self.cv.notify_all();
+    }
+
+    /// Immediately closes the gate on teardown/cancellation, waking all waiting dials at once.
+    fn cancel(&self) {
+        let mut state = self.state.lock();
+        self.close_on_release.store(true, Ordering::Release);
+        if !matches!(*state, AuthState::Won) {
             *state = AuthState::Closed;
         }
         self.cv.notify_all();
@@ -547,15 +586,42 @@ impl Drop for RacingKey {
     }
 }
 
+/// Wraps `DeviceKey` for single-address connects so teardown cancels before `sign()` runs.
+struct CancelKey {
+    inner: Arc<dyn DeviceKey>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl DeviceKey for CancelKey {
+    fn public_sec1(&self) -> Vec<u8> {
+        self.inner.public_sec1()
+    }
+
+    fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String> {
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
+        }
+        self.inner.sign(data)
+    }
+}
+
 impl DeviceKey for RacingKey {
     fn public_sec1(&self) -> Vec<u8> {
         self.inner.public_sec1()
     }
 
     fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String> {
+        if self.gate.is_cancelled() {
+            return Err("cancelled".into());
+        }
         if !self.holding.load(Ordering::Acquire) {
             self.gate.acquire_for_sign(&self.won, &self.abandoned)?;
             self.holding.store(true, Ordering::Release);
+        }
+        if self.gate.is_cancelled() {
+            self.holding.store(false, Ordering::Release);
+            self.gate.release_failed();
+            return Err("cancelled".into());
         }
         match self.inner.sign(data) {
             Ok(sig) => Ok(sig),
@@ -586,6 +652,7 @@ fn sign_refused_error(err: Option<SessionError>, msg: &str) -> DirectError {
 /// (not after their full connect timeout); a dial signing when that runs out is waited for.
 /// The local device key refusing to sign ends the attempt with the signing error. When this
 /// returns, dials still running can no longer prompt.
+#[allow(dead_code)]
 fn race_candidates<S, F, D>(
     host: &str,
     addrs: &[SocketAddr],
@@ -600,8 +667,32 @@ where
     F: Fn(SocketAddr) -> Result<S, SessionError> + Send + Sync + 'static,
     D: Fn(S) + Send + Sync + 'static,
 {
+    race_candidates_with_cancel(host, addrs, stagger, won, gate, None, dial, disconnect)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn race_candidates_with_cancel<S, F, D>(
+    host: &str,
+    addrs: &[SocketAddr],
+    stagger: Duration,
+    won: Arc<AtomicBool>,
+    gate: Arc<AuthGate>,
+    cancel: Option<Arc<AtomicBool>>,
+    dial: F,
+    disconnect: D,
+) -> Result<(S, IpAddr), DirectError>
+where
+    S: Send + 'static,
+    F: Fn(SocketAddr) -> Result<S, SessionError> + Send + Sync + 'static,
+    D: Fn(S) + Send + Sync + 'static,
+{
     if addrs.is_empty() {
         return Err(DirectError::Failed(format!("{host}: no address")));
+    }
+    let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst));
+    if is_cancelled() {
+        gate.cancel();
+        return Err(DirectError::Failed("the connection is closing".into()));
     }
     let dial = Arc::new(dial);
     let disconnect = Arc::new(disconnect);
@@ -670,6 +761,10 @@ where
 
     let mut idx = 0;
     while idx < addrs.len() {
+        if is_cancelled() {
+            gate.cancel();
+            return Err(DirectError::Failed("the connection is closing".into()));
+        }
         if let Some(msg) = gate.sign_refused() {
             return Err(sign_refused_error(None, &msg));
         }
@@ -678,16 +773,29 @@ where
         }
         idx += 1;
         if idx < addrs.len() {
-            match rx.recv_timeout(stagger) {
-                Ok(Ok(pair)) => return Ok(pair),
-                Ok(Err(e)) => {
-                    in_flight = in_flight.saturating_sub(1);
-                    if let Some(err) = failed(e, &mut fatal, &mut fatal_until, &mut last) {
-                        return Err(err);
-                    }
+            let stagger_deadline = Instant::now() + stagger;
+            loop {
+                if is_cancelled() {
+                    gate.cancel();
+                    return Err(DirectError::Failed("the connection is closing".into()));
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+                let rem = stagger_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let step = rem.min(Duration::from_millis(50));
+                match rx.recv_timeout(step) {
+                    Ok(Ok(pair)) => return Ok(pair),
+                    Ok(Err(e)) => {
+                        in_flight = in_flight.saturating_sub(1);
+                        if let Some(err) = failed(e, &mut fatal, &mut fatal_until, &mut last) {
+                            return Err(err);
+                        }
+                        break;
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
             if grace_over(&fatal_until) {
                 break;
@@ -696,13 +804,19 @@ where
     }
     drop(tx);
     while in_flight > 0 && !grace_over(&fatal_until) {
-        let got = match fatal_until {
-            // Woken at the end of the grace (and every 50ms after, while someone signs).
-            Some(t) => rx.recv_timeout(
+        if is_cancelled() {
+            gate.cancel();
+            return Err(DirectError::Failed("the connection is closing".into()));
+        }
+        let got = match (fatal_until, cancel.as_ref()) {
+            (Some(t), _) => rx.recv_timeout(
                 t.saturating_duration_since(Instant::now())
-                    .max(Duration::from_millis(50)),
+                    .clamp(Duration::from_millis(1), Duration::from_millis(50)),
             ),
-            None => rx.recv().map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+            (None, Some(_)) => rx.recv_timeout(Duration::from_millis(50)),
+            (None, None) => rx
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
         };
         match got {
             Ok(Ok(pair)) => return Ok(pair),
@@ -729,18 +843,45 @@ fn connect(
     target: &DirectTarget,
     key: &Arc<dyn DeviceKey>,
 ) -> Result<(Session, IpAddr), DirectError> {
-    let addrs = resolve_addrs(&target.host, target.port)?;
-    connect_addrs_with_stagger(target, &addrs, key, HAPPY_EYEBALLS_DELAY)
+    connect_with_cancel(target, key, None, None)
 }
 
+fn connect_with_cancel(
+    target: &DirectTarget,
+    key: &Arc<dyn DeviceKey>,
+    cancel: Option<Arc<AtomicBool>>,
+    gate: Option<Arc<AuthGate>>,
+) -> Result<(Session, IpAddr), DirectError> {
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(DirectError::Failed("the connection is closing".into()));
+    }
+    let addrs = resolve_addrs(&target.host, target.port)?;
+    connect_addrs_with_cancel(target, &addrs, key, HAPPY_EYEBALLS_DELAY, cancel, gate)
+}
+
+#[allow(dead_code)]
 fn connect_addrs_with_stagger(
     target: &DirectTarget,
     addrs: &[SocketAddr],
     key: &Arc<dyn DeviceKey>,
     stagger: Duration,
 ) -> Result<(Session, IpAddr), DirectError> {
+    connect_addrs_with_cancel(target, addrs, key, stagger, None, None)
+}
+
+fn connect_addrs_with_cancel(
+    target: &DirectTarget,
+    addrs: &[SocketAddr],
+    key: &Arc<dyn DeviceKey>,
+    stagger: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+    pre_gate: Option<Arc<AuthGate>>,
+) -> Result<(Session, IpAddr), DirectError> {
     if addrs.is_empty() {
         return Err(DirectError::Failed(format!("{}: no address", target.host)));
+    }
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(DirectError::Failed("the connection is closing".into()));
     }
     if addrs.len() == 1 {
         let addr = addrs[0];
@@ -751,24 +892,37 @@ fn connect_addrs_with_stagger(
             host_keys: target.host_keys.clone(),
             socket: None,
         };
-        return match Session::connect_checked(&t, key.clone(), CONNECT_TIMEOUT) {
+        let auth_key: Arc<dyn DeviceKey> = match &cancel {
+            Some(c) => Arc::new(CancelKey {
+                inner: key.clone(),
+                cancel: c.clone(),
+            }),
+            None => key.clone(),
+        };
+        return match Session::connect_checked(&t, auth_key, CONNECT_TIMEOUT) {
             Ok(s) => Ok((s, addr.ip())),
             Err(e) => Err(e.into()),
         };
     }
 
     let won = Arc::new(AtomicBool::new(false));
-    let gate = Arc::new(AuthGate::new());
+    let gate = pre_gate.unwrap_or_else(|| {
+        Arc::new(match &cancel {
+            Some(c) => AuthGate::new_with_cancel(c.clone()),
+            None => AuthGate::new(),
+        })
+    });
     let target = target.clone();
     let key = key.clone();
     let won_for_dial = won.clone();
     let gate_for_dial = gate.clone();
-    race_candidates(
+    race_candidates_with_cancel(
         &target.host.clone(),
         addrs,
         stagger,
         won,
         gate,
+        cancel,
         move |addr| {
             let t = Target {
                 host: addr.ip().to_string(),
@@ -946,6 +1100,8 @@ struct WakeDnsState {
     in_flight: usize,
     active_task: Option<tokio::task::AbortHandle>,
     pending_resolve: Option<(Arc<WakeResolver>, Duration)>,
+    active_gate: Option<Arc<AuthGate>>,
+    cancel_flag: Arc<AtomicBool>,
 }
 
 impl WakeDnsState {
@@ -956,6 +1112,8 @@ impl WakeDnsState {
             in_flight: 0,
             active_task: None,
             pending_resolve: None,
+            active_gate: None,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -1071,7 +1229,25 @@ impl Inner {
                 inner: self,
                 armed: true,
             };
-            let res = connect(&self.target, &self.key);
+            let (cancel_flag, gate) = {
+                let mut dns = self.wake_dns.lock();
+                if self.closed.load(Ordering::SeqCst) || dns.cancel_flag.load(Ordering::SeqCst) {
+                    return Err("the connection is closing".into());
+                }
+                let cancel_flag = dns.cancel_flag.clone();
+                let gate = Arc::new(AuthGate::new_with_cancel(cancel_flag.clone()));
+                dns.active_gate = Some(gate.clone());
+                (cancel_flag, gate)
+            };
+            struct ActiveGateGuard<'a>(&'a Inner);
+            impl Drop for ActiveGateGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.wake_dns.lock().active_gate = None;
+                }
+            }
+            let _gate_guard = ActiveGateGuard(self);
+            let res = connect_with_cancel(&self.target, &self.key, Some(cancel_flag), Some(gate));
+            drop(_gate_guard);
             #[cfg(test)]
             {
                 let delay = RECONNECT_DELAY_MS.load(Ordering::Relaxed);
@@ -1133,6 +1309,29 @@ impl Inner {
         self.shutdown();
     }
 
+    /// Cancels in-flight reconnects and DNS lookups, wakes waiting callers, and shuts down
+    /// the server socket so [`Inner::run`] proceeds to [`Inner::shutdown`] when [`Direct`] drops.
+    fn cancel(&self) {
+        {
+            let _slot = self.session.lock();
+            self.closed.store(true, Ordering::SeqCst);
+        }
+        let gate = {
+            let mut dns = self.wake_dns.lock();
+            dns.cancel_flag.store(true, Ordering::SeqCst);
+            if let Some(task) = dns.active_task.take() {
+                task.abort();
+            }
+            dns.pending_resolve = None;
+            dns.active_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.cancel();
+        }
+        self.session_ready.notify_all();
+        let _ = self.out.lock().shutdown(std::net::Shutdown::Both);
+    }
+
     /// The app is gone, and with it the only holder of the mosh keys: end the host's shells,
     /// those still starting included (they end themselves once started, seeing `closed`).
     fn shutdown(&self) {
@@ -1142,12 +1341,17 @@ impl Inner {
             let _slot = self.session.lock();
             self.closed.store(true, Ordering::SeqCst);
         }
-        {
+        let gate = {
             let mut dns = self.wake_dns.lock();
+            dns.cancel_flag.store(true, Ordering::SeqCst);
             if let Some(task) = dns.active_task.take() {
                 task.abort();
             }
             dns.pending_resolve = None;
+            dns.active_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.cancel();
         }
         self.session_ready.notify_all();
         {
@@ -1657,3 +1861,141 @@ impl Inner {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingKey {
+        public: Vec<u8>,
+        signs: Arc<AtomicUsize>,
+    }
+
+    impl DeviceKey for CountingKey {
+        fn public_sec1(&self) -> Vec<u8> {
+            self.public.clone()
+        }
+
+        fn sign(&self, _data: &[u8]) -> Result<Vec<u8>, String> {
+            self.signs.fetch_add(1, Ordering::SeqCst);
+            Err("unexpected sign after cancel".into())
+        }
+    }
+
+    #[test]
+    fn dropping_direct_cancels_inflight_dial_race_and_blocks_subsequent_signs() {
+        let signs = Arc::new(AtomicUsize::new(0));
+        let real_key = thurm_ssh::testing::TestKey::new(9);
+        let key: Arc<dyn DeviceKey> = Arc::new(CountingKey {
+            public: real_key.public_sec1(),
+            signs: signs.clone(),
+        });
+
+        let addrs: Vec<SocketAddr> = vec![
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+            "127.0.0.1:3".parse().unwrap(),
+        ];
+        let target = DirectTarget {
+            host: "127.0.0.1".into(),
+            port: 22,
+            user: "me".into(),
+            host_keys: vec![],
+            mode: Mode::Ssh,
+            mosh_server: None,
+            mosh_ports: None,
+        };
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let inner = Arc::new(Inner {
+            target: target.clone(),
+            key: key.clone(),
+            session: Mutex::new(SessionSlot {
+                current: None,
+                session_id: 1,
+                ip: "127.0.0.1".parse().unwrap(),
+                connecting: false,
+            }),
+            next_session_id: AtomicU64::new(2),
+            session_ready: Condvar::new(),
+            panes: Mutex::new(HashMap::new()),
+            next_pane: AtomicU64::new(1),
+            closed: AtomicBool::new(false),
+            creating: Mutex::new(0),
+            created: Condvar::new(),
+            out: Mutex::new(theirs),
+            wake_dns: Mutex::new(WakeDnsState::new()),
+            mosh_rt: None,
+        });
+        let _keep_ours = ours;
+        let direct = Direct {
+            inner: inner.clone(),
+        };
+
+        let cancel_flag = inner.wake_dns.lock().cancel_flag.clone();
+        let gate = Arc::new(AuthGate::new_with_cancel(cancel_flag.clone()));
+        inner.wake_dns.lock().active_gate = Some(gate.clone());
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let won = Arc::new(AtomicBool::new(false));
+        let gate_for_dial = gate.clone();
+        let won_for_dial = won.clone();
+        let key_for_dial = key.clone();
+        let release_for_dial = release_rx.clone();
+
+        let race = std::thread::spawn(move || {
+            race_candidates_with_cancel(
+                "dual.example",
+                &addrs,
+                Duration::from_secs(5),
+                won,
+                gate,
+                Some(cancel_flag),
+                move |addr| {
+                    let racing = Arc::new(RacingKey::new(
+                        key_for_dial.clone(),
+                        gate_for_dial.clone(),
+                        won_for_dial.clone(),
+                    ));
+                    if addr.port() == 1 {
+                        let _ = started_tx.send(());
+                        let _ = release_for_dial.lock().recv();
+                    }
+                    // Subsequent candidate attempts must bail out before invoking inner.sign().
+                    let _ = racing.sign(b"payload");
+                    Err::<(), _>(SessionError::Ssh(thurm_remote::SshError::Transient(
+                        "aborted".into(),
+                    )))
+                },
+                |_| {},
+            )
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("first dial never started");
+        let start_drop = Instant::now();
+        drop(direct);
+        assert!(inner.closed.load(Ordering::SeqCst));
+
+        // race_candidates_with_cancel must exit promptly without waiting for the 5s stagger.
+        let res = race.join().unwrap();
+        assert!(start_drop.elapsed() < Duration::from_secs(1));
+        assert!(res.is_err());
+
+        // Even after releasing the first blocked candidate, `sign` must never reach `CountingKey`.
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(signs.load(Ordering::SeqCst), 0);
+
+        // Single-address CancelKey must also reject signing after cancellation.
+        let single_cancel = CancelKey {
+            inner: key,
+            cancel: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(single_cancel.sign(b"after-drop").is_err());
+        assert_eq!(signs.load(Ordering::SeqCst), 0);
+    }
+}

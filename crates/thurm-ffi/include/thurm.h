@@ -73,11 +73,25 @@ void thurm_disconnect(thurm_client *client);
 typedef void (*thurm_ctx_drop_cb)(void *ctx);
 void thurm_client_set_ctx_drop(thurm_client *client, thurm_ctx_drop_cb on_drop);
 
+/* Callback for asynchronous requests (`thurm_request_async`, `thurm_write_temp_file_async`):
+ * `json` is heap allocated and must be freed with thurm_string_free(). */
+typedef void (*thurm_response_cb)(void *ctx, char *json);
+
 /* Write `data` to a new file (0600) in the daemon's runtime directory, on the daemon's machine,
  * and return its path (NULL with `err` set on failure). An image pasted into a remote pane goes
- * over like this, and the program gets a path it can read. Free the result. */
+ * over like this, and the program gets a path it can read. Free the result. Gives up after
+ * 30 seconds on a stalled daemon. */
 char *thurm_write_temp_file(thurm_client *client, const char *name, const uint8_t *data,
                             size_t len, char **err);
+
+/* Asynchronous variant of `thurm_write_temp_file`: copies `name` and `data` before returning
+ * so caller buffers may be freed immediately, writes on a background thread, and invokes `cb`
+ * with `{"Text":"/path/..."}` or `{"error":"..."}` (free with `thurm_string_free()`). If
+ * `timeout_ms` is 0, defaults to 30000 ms. If `client` or `data` is invalid, `cb` is invoked
+ * synchronously before returning. */
+void thurm_write_temp_file_async(thurm_client *client, const char *name, const uint8_t *data,
+                                 size_t len, uint64_t timeout_ms, thurm_response_cb cb,
+                                 void *ctx);
 
 /* Whether the daemon listed `cap` (e.g. "transfer") in its answer to the Hello. */
 bool thurm_has_capability(thurm_client *client, const char *cap);
@@ -160,7 +174,6 @@ char *thurm_request_timeout(thurm_client *client, const char *json, uint64_t tim
 /* Sends a request without waiting: cb gets the response JSON (free it with
  * thurm_string_free) on another thread, or an error after timeout_ms (0: no limit). The
  * connection stays open until then, so client may be disconnected meanwhile. */
-typedef void (*thurm_response_cb)(void *ctx, char *json);
 void thurm_request_async(thurm_client *client, const char *json, uint64_t timeout_ms,
                          thurm_response_cb cb, void *ctx);
 
@@ -430,6 +443,13 @@ bool thurm_grid_lock(thurm_client *client, thurm_pane_id pane, thurm_grid_info *
 bool thurm_grid_lock_for(thurm_client *client, thurm_pane_id pane, uint64_t last_generation,
                          thurm_grid_info *info, const thurm_cell **cells);
 
+/* Grid accessors below (`thurm_grid_cluster`, `thurm_grid_clusters`, `thurm_grid_peek`,
+ * `thurm_grid_peek_cluster`, `thurm_grid_link`, `thurm_grid_images`) use the backwards-compatible
+ * `(client, pane)` signature and reflect the current (most recently locked) grid for `pane`.
+ * Any previously locked retired grids (e.g., displaced across `PaneClosed` and pane-ID reuse
+ * while an earlier reader still holds `cells` or borrowed pointers) remain pinned and memory-safe
+ * until all overlapping readers call `thurm_grid_unlock()`. */
+
 /* While locked: the full grapheme cluster at (row, col) when it has combining characters
  * (emoji ZWJ sequences, accents), else NULL. */
 const char *thurm_grid_cluster(thurm_client *client, thurm_pane_id pane, uint16_t row,
@@ -613,6 +633,13 @@ typedef struct {
     bool (*sign)(void *ctx, const uint8_t *data, size_t len, uint8_t *sig);
 } thurm_device_key;
 
+/* Optional teardown hook for `thurm_device_key.ctx`. When passed to a `*_with_key_drop`
+ * connect function (non-NULL), Rust guarantees `key_drop(key.ctx)` is invoked exactly once on
+ * an arbitrary thread once Rust releases its last reference to `key` (covering early validation
+ * errors, failed connects after any background signing/dial threads finish, or after
+ * `thurm_disconnect`). */
+typedef void (*thurm_key_drop_cb)(void *ctx);
+
 /* Connect to a paired host's daemon as a mobile client: ssh (host keys pinned), start the
  * daemon when none runs, Hello. `target_json`:
  *   {"host":"mac.tailnet.ts.net","port":22,"user":"me","host_keys":["SHA256:..."],
@@ -621,11 +648,16 @@ typedef struct {
  * set (free it): JSON {"kind","message","fingerprint"?}, `kind` being "key_rejected" (the host
  * does not have the device's key yet), "not_installed" (no thurm there), "unknown_host_key"
  * (unpinned target; with "fingerprint" set), "host_key_changed" (with "fingerprint" set to the
- * key the host presented), "protocol_mismatch" or "failed".
+ * key the host presented), "unsupported_host_key" (host presented an OpenSSH certificate, no
+ * fingerprint), "protocol_mismatch" or "failed".
  * Otherwise a client used like thurm_connect's. thurm_disconnect also closes the ssh session. */
 thurm_client *thurm_ssh_connect(const char *target_json, thurm_device_key key,
                                 const char *client_name, thurm_event_cb on_event,
                                 thurm_frame_cb on_frame, void *ctx, char **err);
+thurm_client *thurm_ssh_connect_with_key_drop(const char *target_json, thurm_device_key key,
+                                              thurm_key_drop_cb key_drop,
+                                              const char *client_name, thurm_event_cb on_event,
+                                              thurm_frame_cb on_frame, void *ctx, char **err);
 
 /* The device key as an authorized_keys line ending in `comment`, for pairing. Free the result;
  * NULL when the key is unusable. */
@@ -676,12 +708,16 @@ thurm_client *thurm_tailnet_connect_plain_fd(int fd, const char *url, const char
  * `mode`: "mosh" (falls back to ssh when mosh can't start), "mosh_only" or "ssh". Blocks while
  * connecting: call it off the main thread. Returns NULL on failure with `err` set (free it), a
  * JSON object {"kind","message","fingerprint"}: kind "unknown_host_key" (ask the user to trust
- * `fingerprint`, then connect with it in host_keys), "host_key_changed", "key_rejected" or
- * "failed". Otherwise a client used like thurm_connect's; thurm_disconnect also ends the
- * host's shells. */
+ * `fingerprint`, then connect with it in host_keys), "host_key_changed",
+ * "unsupported_host_key", "key_rejected" or "failed". Otherwise a client used like
+ * thurm_connect's; thurm_disconnect also ends the host's shells. */
 thurm_client *thurm_direct_connect(const char *target_json, thurm_device_key key,
                                    const char *client_name, thurm_event_cb on_event,
                                    thurm_frame_cb on_frame, void *ctx, char **err);
+thurm_client *thurm_direct_connect_with_key_drop(const char *target_json, thurm_device_key key,
+                                                 thurm_key_drop_cb key_drop,
+                                                 const char *client_name, thurm_event_cb on_event,
+                                                 thurm_frame_cb on_frame, void *ctx, char **err);
 
 /* The network changed or the app came back to the foreground: a client of
  * thurm_direct_connect moves its mosh sessions to new sockets at once. Does nothing for other

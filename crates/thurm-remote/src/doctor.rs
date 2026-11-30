@@ -435,11 +435,9 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
     out.push(c);
 
     // Lingering (systemd): without it logind removes the daemon's socket at logout.
-    let user = if probe.user.is_empty() {
-        "$(id -un)".to_owned()
-    } else {
-        probe.user.clone()
-    };
+    let valid_user = valid_username(&probe.user).then_some(probe.user.as_str());
+    let linger_user = valid_user.unwrap_or("$(id -un)");
+    let display_user = valid_user.unwrap_or("your user");
     let mut c = check("linger", "Lingering", State::Ok, "on");
     match host.linger.as_deref() {
         None => {
@@ -451,7 +449,7 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
             c.state = State::Fail;
             c.detail = format!("off: {LINGER_OFF}");
             c.fix = offer("Enable");
-            c.terminal = Some(format!("sudo loginctl enable-linger {user}"));
+            c.terminal = Some(format!("sudo loginctl enable-linger -- \"{linger_user}\""));
         }
     }
     out.push(c);
@@ -463,7 +461,7 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
         // exclusions already there.
         k.detail = format!(
             "logind kills your processes when your last session ends (KillUserProcesses=yes): \
-             the daemon and its shells with them. Have {user} added to KillExcludeUsers in \
+             the daemon and its shells with them. Have {display_user} added to KillExcludeUsers in \
              /etc/systemd/logind.conf, keeping the users listed there"
         );
         out.push(k);
@@ -837,6 +835,16 @@ pub fn fix(
     }
 }
 
+/// Strictly validates POSIX usernames (`^[a-zA-Z0-9._][a-zA-Z0-9._-]*$`, `<= 256` bytes)
+/// before interpolating into shell commands or user-facing sudo instructions.
+fn valid_username(u: &str) -> bool {
+    !u.is_empty()
+        && u.len() <= 256
+        && !u.starts_with('-')
+        && u.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// `exec` of the agent at `path` there. A path with characters a double-quoted word would
 /// expand (or that [`crate::ssh::quote`] refuses) is looked up on PATH instead.
 fn sign_in_script(path: &str) -> String {
@@ -905,7 +913,7 @@ mod tests {
         let linger = c.iter().find(|c| c.id == "linger").unwrap();
         assert_eq!(
             linger.terminal.as_deref(),
-            Some("sudo loginctl enable-linger me")
+            Some("sudo loginctl enable-linger -- \"me\"")
         );
         assert_eq!(state(&c, "path"), State::Skip);
         assert_eq!(state(&c, "agent.claude"), State::Warn);
@@ -1262,5 +1270,64 @@ mod tests {
         }
         assert!(PROBE.contains(thurm_proto::CLIP_SHIMS_DIR));
         assert!(SHIMS.contains(thurm_proto::CLIP_SHIMS_DIR));
+    }
+
+    #[test]
+    fn linger_terminal_rejects_malicious_usernames_and_is_always_quotable() {
+        let too_long = "a".repeat(257);
+        for bad in [
+            "",
+            "me; rm -rf /",
+            "$(id)",
+            "`id`",
+            "-flag",
+            "a'b",
+            "a b",
+            "a\\b",
+            &too_long,
+        ] {
+            let mut pl = plan(true);
+            pl.host.kill_user_processes = Some(true);
+            let p = Probe {
+                user: bad.to_owned(),
+                ..Default::default()
+            };
+            let c = checks("pi", &pl, &p);
+            let linger = c.iter().find(|x| x.id == "linger").unwrap();
+            let cmd = linger.terminal.as_deref().unwrap();
+            assert_eq!(
+                cmd, "sudo loginctl enable-linger -- \"$(id -un)\"",
+                "bad user {bad:?}"
+            );
+            crate::ssh::quote(cmd).unwrap();
+
+            let kill = c.iter().find(|x| x.id == "kill_user_processes").unwrap();
+            assert!(
+                kill.detail.contains("Have your user added"),
+                "unvalidated user leaked into detail for {bad:?}: {}",
+                kill.detail
+            );
+        }
+
+        for good in ["me", "alice_1.test-host", "_service", "A0"] {
+            let mut pl = plan(true);
+            pl.host.kill_user_processes = Some(true);
+            let p = Probe {
+                user: good.to_owned(),
+                ..Default::default()
+            };
+            let c = checks("pi", &pl, &p);
+            let cmd = c
+                .iter()
+                .find(|x| x.id == "linger")
+                .unwrap()
+                .terminal
+                .as_deref()
+                .unwrap();
+            assert_eq!(cmd, format!("sudo loginctl enable-linger -- \"{good}\""));
+            crate::ssh::quote(cmd).unwrap();
+            let kill = c.iter().find(|x| x.id == "kill_user_processes").unwrap();
+            assert!(kill.detail.contains(&format!("Have {good} added")));
+        }
     }
 }
