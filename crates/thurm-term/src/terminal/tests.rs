@@ -1619,12 +1619,9 @@ fn kitty_png_images_are_decoded() {
 #[test]
 fn kitty_file_transmission_reaches_every_copy() {
     use base64::Engine;
-    let dir = std::env::temp_dir().join(format!(
-        "tty-graphics-protocol-thurm-dir-{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("thurm-tt-dir-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("img");
+    let path = dir.join("tty-graphics-protocol-img");
     std::fs::write(&path, [50u8; 2 * 2 * 4]).unwrap();
     let name = base64::engine::general_purpose::STANDARD.encode(path.to_str().unwrap());
     let mut daemon = term(20, 5);
@@ -2660,4 +2657,237 @@ fn selected_cells_line_up_with_plain_copy() {
             assert_eq!(t.selection_text(), plain);
         }
     }
+}
+
+#[test]
+fn capture_blanks_concealed_text_and_preserves_ansi_sgr8() {
+    let mut t = term(20, 3);
+    t.advance("old \x1b[8mpw1 秘\x1b[28m end\r\n".as_bytes());
+    t.advance("row1\r\n".as_bytes());
+    t.advance("row2\r\n".as_bytes());
+    t.advance("now \x1b[8msecret\x1b[m ok".as_bytes());
+
+    let plain_scrollback = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(!plain_scrollback.contains("pw1"), "{plain_scrollback:?}");
+    assert!(!plain_scrollback.contains('秘'), "{plain_scrollback:?}");
+    assert!(!plain_scrollback.contains("secret"), "{plain_scrollback:?}");
+    assert_eq!(
+        plain_scrollback,
+        "old        end\nrow1\nrow2\nnow        ok\n"
+    );
+
+    // Styled fallback for capture (!ansi) also blanks concealed text cleanly.
+    crate::vt::FALLBACK.with(|f| f.set(true));
+    let fallback_capture = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    crate::vt::FALLBACK.with(|f| f.set(false));
+    assert_eq!(fallback_capture, plain_scrollback);
+
+    // `ansi: true` preserves SGR 8 concealed text.
+    let ansi_capture = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: true,
+    });
+    assert!(ansi_capture.contains("\x1b[8m"), "{ansi_capture:?}");
+    assert!(ansi_capture.contains("secret"), "{ansi_capture:?}");
+}
+
+#[test]
+fn search_and_input_line_do_not_match_or_expose_concealed_text() {
+    let mut t = term(30, 4);
+    t.advance("\x1b]133;A\x07$ \x1b]133;B\x07pass \x1b[8mhunter2 秘\x1b[m done".as_bytes());
+    let input = t.input_line().unwrap();
+    assert!(!input.contains("hunter2"), "{input:?}");
+    assert!(!input.contains('秘'), "{input:?}");
+    assert_eq!(input, "pass            done");
+
+    // Searching for concealed text must not match, while visible text after it still matches
+    // at its actual grid column.
+    assert!(!t.search(Some("hunter2"), SearchDirection::Backward));
+    assert!(!t.search(Some("秘"), SearchDirection::Backward));
+    assert!(t.search(Some("done"), SearchDirection::Backward));
+    let mut view = ClientView::new();
+    let s = t.snapshot(1, &mut view).unwrap();
+    let focused_cols: String = s.frame.lines[0]
+        .cells
+        .iter()
+        .filter(|c| c.flags & cf::SEARCH_FOCUS != 0)
+        .map(|c| c.ch)
+        .collect();
+    assert_eq!(focused_cols, "done");
+}
+
+#[test]
+fn search_wraps_across_logical_lines_and_large_scrollback() {
+    let mut t = term(10, 3);
+    for i in 0..500 {
+        t.advance(format!("row {i:03} alpha-beta\r\n").as_bytes());
+    }
+    // Wrapped match spanning two rows on the screen.
+    assert!(t.search(Some("alpha-beta"), SearchDirection::Backward));
+    let first_found = t.search.as_ref().and_then(|s| s.focused).unwrap();
+    assert_eq!(first_found.0.line + 1, first_found.1.line);
+
+    // Repeat backward steps through earlier matches, then forward wraps around cleanly.
+    assert!(t.search(Some("alpha-beta"), SearchDirection::Backward));
+    let prev_found = t.search.as_ref().and_then(|s| s.focused).unwrap();
+    assert!(prev_found.0 < first_found.0);
+    assert!(t.search(Some("alpha-beta"), SearchDirection::Forward));
+    assert_eq!(t.search.as_ref().and_then(|s| s.focused), Some(first_found));
+    // Forward from the newest match wraps around to the oldest match in scrollback.
+    assert!(t.search(Some("alpha-beta"), SearchDirection::Forward));
+    let wrapped = t.search.as_ref().and_then(|s| s.focused).unwrap();
+    assert!(wrapped.0.line < 0);
+}
+
+#[test]
+fn capture_and_last_command_clamp_huge_line_counts() {
+    let mut t = term(20, 3);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n");
+    for i in 0..6 {
+        t.advance(format!("line {i}\r\n").as_bytes());
+    }
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+
+    let expected = t.last_command(50).unwrap();
+    assert_eq!(
+        t.last_command(usize::MAX).as_deref(),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        t.last_command(i32::MAX as usize + 1).as_deref(),
+        Some(expected.as_str())
+    );
+
+    let full = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert_eq!(
+        t.capture(&CaptureOpts {
+            lines: Some(u32::MAX),
+            scrollback: false,
+            ansi: false,
+        }),
+        full
+    );
+    assert_eq!(
+        t.capture(&CaptureOpts {
+            lines: Some(i32::MAX as u32 + 1),
+            scrollback: false,
+            ansi: false,
+        }),
+        full
+    );
+}
+
+#[test]
+fn scrollback_byte_budget_bounds_heavy_lines() {
+    let lines = 1_000;
+    let size = PaneSize {
+        cols: 80,
+        rows: 24,
+        cell_width: 10,
+        cell_height: 20,
+    };
+    let mut t = Terminal::new(
+        size,
+        EngineConfig {
+            scrollback: lines,
+            ..EngineConfig::default()
+        },
+    );
+    // At 80 cols and 1,000 lines, the byte budget is 16 MiB while the line cap is 1,512.
+    // Write 1,500 short lines stuffed with unique long OSC 8 links and combining clusters
+    // so memory exceeds 16 MiB before the line cap is reached.
+    let cluster = "e\u{301}\u{302}\u{303}";
+    let pad = "x".repeat(1_200);
+    for i in 0..1_500 {
+        let mut row = String::new();
+        for c in 0..16 {
+            use std::fmt::Write;
+            let _ = write!(
+                row,
+                "\x1b]8;;https://example.invalid/{i}/{c}/{pad}\x07{cluster}\x1b]8;;\x07"
+            );
+        }
+        row.push_str("\r\n");
+        t.advance(row.as_bytes());
+    }
+    assert!(
+        t.vt.history() < lines,
+        "byte cap should prune heavy history ({} < {lines})",
+        t.vt.history()
+    );
+}
+
+#[test]
+fn wide_large_scrollback_is_not_pruned_at_64_mib() {
+    let lines = 10_000;
+    let narrow = PaneSize {
+        cols: 80,
+        rows: 24,
+        cell_width: 10,
+        cell_height: 20,
+    };
+    let wide = PaneSize {
+        cols: 1_000,
+        rows: 24,
+        cell_width: 10,
+        cell_height: 20,
+    };
+    let mut t = Terminal::new(
+        narrow,
+        EngineConfig {
+            scrollback: lines,
+            ..EngineConfig::default()
+        },
+    );
+    // Start narrow (80-col budget ~51 MiB), then widen to 1,000 cols (budget 512 MiB).
+    t.resize(wide);
+    let out: String = (0..lines + 200).map(|i| format!("row {i}\r\n")).collect();
+    t.advance(out.as_bytes());
+    assert!(
+        t.vt.history() >= lines,
+        "widened large scrollback should keep configured lines ({} >= {lines})",
+        t.vt.history()
+    );
+    // Temporary narrowing must not lower the budget and prune existing pages.
+    t.resize(narrow);
+    assert!(
+        t.vt.history() >= lines,
+        "narrowing after widening should not prune scrollback ({} >= {lines})",
+        t.vt.history()
+    );
+
+    // Populating an 80-col pane BEFORE widening to 1,000 cols must retain all lines across
+    // resize/reflow (the budget must rise before libghostty-vt resizes pages).
+    let mut pre = Terminal::new(
+        narrow,
+        EngineConfig {
+            scrollback: lines,
+            ..EngineConfig::default()
+        },
+    );
+    pre.advance(out.as_bytes());
+    let before = pre.vt.history();
+    assert!(
+        before >= lines,
+        "pre-populated narrow scrollback should keep configured lines ({before} >= {lines})"
+    );
+    pre.resize(wide);
+    assert_eq!(
+        pre.vt.history(),
+        before,
+        "widening a populated 80-col pane to 1,000 cols must not prune scrollback"
+    );
 }

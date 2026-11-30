@@ -918,3 +918,192 @@ fn the_dev_server_example_takes_one_command_as_a_string() {
         "{warned}"
     );
 }
+
+#[test]
+fn extreme_timer_durations_do_not_crash_shared_runtime() {
+    let f = fixture();
+    // Background plugin sleeping for a huge duration (must clamp instead of panicking on Instant + Duration).
+    let sleeper = f.rt.load(spec(10, "thurm.sleep(1e11)", false));
+    std::thread::sleep(Duration::from_millis(50));
+
+    let r = run(
+        &f,
+        r#"
+        local t1 = thurm.after(1e11, function() end)
+        local t2 = thurm.after(math.huge, function() end)
+        local fired = false
+        local t3 = thurm.after(0/0, function() fired = true end)
+        thurm.sleep(0/0)
+        thurm.sleep(-math.huge)
+        thurm.sleep(0.02)
+        t1.cancel()
+        t2.cancel()
+        t3.cancel()
+        return { alive = true, fired = fired }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(r, json!({ "alive": true, "fired": true }));
+    f.rt.unload(10);
+    let _ = sleeper.recv_timeout(Duration::from_secs(5));
+}
+
+#[test]
+fn io_open_handles_errors_without_leaking_fds_and_no_close_fd() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+
+    // Direct RAII check on RegularFile: :close(), <close> on error, and Drop close OwnedFd immediately.
+    let (mut r1, w1) = UnixStream::pair().unwrap();
+    let (mut r2, w2) = UnixStream::pair().unwrap();
+    let (mut r3, w3) = UnixStream::pair().unwrap();
+    {
+        let lua = Lua::new();
+        let ud1 = lua.create_userdata(RegularFile(Some(w1.into()))).unwrap();
+        let ud2 = lua.create_userdata(RegularFile(Some(w2.into()))).unwrap();
+        let ud3 = lua.create_userdata(RegularFile(Some(w3.into()))).unwrap();
+        lua.globals().set("h1", ud1).unwrap();
+        lua.globals().set("h2", ud2).unwrap();
+        lua.globals().set("h3", ud3).unwrap();
+        let p: String = lua.load("return h1:path()").eval().unwrap();
+        assert!(!p.is_empty());
+        lua.load("h1:close()").exec().unwrap();
+        let mut buf = [0u8; 4];
+        assert_eq!(r1.read(&mut buf).unwrap(), 0, ":close() must close OwnedFd");
+
+        // Lua 5.4 <close> deterministically invokes MetaMethod::Close even when an error is raised.
+        let ok: bool = lua
+            .load("return pcall(function() local g <close> = h3; error('boom') end)")
+            .eval()
+            .unwrap();
+        assert!(!ok);
+        assert_eq!(
+            r3.read(&mut buf).unwrap(),
+            0,
+            "<close> must close OwnedFd on error unwind"
+        );
+    }
+    let mut buf = [0u8; 4];
+    assert_eq!(r2.read(&mut buf).unwrap(), 0, "Drop must close OwnedFd");
+
+    // Through the Lua runtime: verify P.close_fd is gone and repeated io.open errors never leak FDs.
+    let dir = std::env::temp_dir().join(format!("thurm-lua-fdleak-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("sample.txt");
+    std::fs::write(&file, "ok").unwrap();
+
+    let f = fixture();
+    // Verify primitives table does not expose close_fd at all.
+    let eng = Engine::new(
+        f.host.clone(),
+        f.rt.tx.clone(),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let lua = Lua::new();
+    let shared = Rc::new(RefCell::new(Shared::default()));
+    let prims = eng.primitives(&lua, &spec(98, "", true), &shared).unwrap();
+    assert!(
+        prims.get::<mlua::Value>("close_fd").unwrap().is_nil(),
+        "P.close_fd must be removed"
+    );
+
+    let r = run(
+        &f,
+        &format!(
+            r#"
+            local dir = {dir:?}
+            local file = {file:?}
+            -- "rb+" passes open_regular's mode check (`replace('b', "") == "r+"`) then raises in
+            -- Lua's io_open; pcall + handle:close() must close the handle FD every time.
+            for _ = 1, 500 do
+                local ok = pcall(io.open, file, "rb+")
+                assert(not ok)
+            end
+            local d, dwhy = io.open(dir, "r")
+            local bad, bwhy = io.open(file, "invalid")
+            local num_ok = pcall(io.open, file, 123)
+            local fh = assert(io.open(file, "r"))
+            local content = fh:read("a")
+            fh:close()
+            return {{
+                dir_rejected = d == nil and tostring(dwhy):find("not a regular file") ~= nil,
+                bad_rejected = bad == nil and tostring(bwhy):find("invalid mode") ~= nil,
+                num_rejected = not num_ok,
+                content = content,
+            }}
+            "#,
+            dir = dir.display().to_string(),
+            file = file.display().to_string(),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        json!({
+            "dir_rejected": true,
+            "bad_rejected": true,
+            "num_rejected": true,
+            "content": "ok",
+        })
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn cross_coroutine_ticket_hijack_is_rejected() {
+    let f = fixture();
+    let done = f.rt.load(spec(
+        50,
+        r#"
+        thurm.action{ name = "test.slow_wait", run = function()
+            local r = thurm.exec({ "slowprog" })
+            return r.stdout
+        end }
+        thurm.action{ name = "test.hijack", run = function()
+            for ticket = 1, 200 do
+                coroutine.yield(ticket)
+            end
+            return "escaped"
+        end }
+        "#,
+        false,
+    ));
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(20)).unwrap(),
+        Ok(Value::Null)
+    );
+
+    // Coroutine A starts waiting on a slow exec call.
+    f.rt.notice(
+        50,
+        notice::ACTION_INVOKE,
+        json!({ "id": 100, "name": "test.slow_wait", "ctx": {} }),
+    );
+    std::thread::sleep(Duration::from_millis(30));
+
+    // Coroutine B sweeps candidate tickets trying to yield into A's waiting slot.
+    f.rt.notice(
+        50,
+        notice::ACTION_INVOKE,
+        json!({ "id": 101, "name": "test.hijack", "ctx": {} }),
+    );
+
+    let mut answers = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while answers.len() < 2 {
+        assert!(Instant::now() < deadline);
+        let p = next(&f, "actions.result");
+        answers.push(p);
+    }
+    let hijack = answers.iter().find(|a| a["id"] == 101).unwrap();
+    let slow = answers.iter().find(|a| a["id"] == 100).unwrap();
+    assert!(
+        hijack["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("coroutine.yield outside a coroutine of your own"),
+        "{hijack}"
+    );
+    assert_eq!(slow["result"], json!("ran slowprog"), "{slow}");
+}
