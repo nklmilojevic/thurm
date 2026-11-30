@@ -1502,13 +1502,212 @@ fn ours(m: &std::fs::Metadata) -> bool {
     m.uid() == uid || m.uid() == 0
 }
 
-/// Whether others may write what `m` describes: anyone, or a group other than root's or
-/// macOS's `admin` (whose members can become root anyway: Homebrew's trees are theirs), as
-/// `procinfo::is_trusted_install` takes them.
+/// Whether others may write what `m` describes: anyone, or a group other than root's,
+/// macOS's `admin` (whose members can become root anyway: Homebrew's trees are theirs), or on
+/// Linux the current user's verified single-member User Private Group (for `umask 0002`).
 fn others_may_write(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let admin_gid = if cfg!(target_os = "macos") { 80 } else { 0 };
-    m.mode() & 0o002 != 0 || (m.mode() & 0o020 != 0 && m.gid() != 0 && m.gid() != admin_gid)
+    #[cfg(target_os = "linux")]
+    {
+        others_may_write_mode(m.mode(), m.gid(), is_linux_user_private_group)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        others_may_write_mode(m.mode(), m.gid(), |_| false)
+    }
+}
+
+fn others_may_write_mode(mode: u32, gid: u32, is_upg: impl FnOnce(u32) -> bool) -> bool {
+    others_may_write_mode_for(
+        mode,
+        gid,
+        cfg!(target_os = "macos"),
+        cfg!(target_os = "linux"),
+        is_upg,
+    )
+}
+
+fn others_may_write_mode_for(
+    mode: u32,
+    gid: u32,
+    is_macos: bool,
+    is_linux: bool,
+    is_upg: impl FnOnce(u32) -> bool,
+) -> bool {
+    if mode & 0o002 != 0 {
+        return true;
+    }
+    if mode & 0o020 == 0 {
+        return false;
+    }
+    if gid == 0 {
+        return false;
+    }
+    if is_macos {
+        gid != 80
+    } else if is_linux {
+        !is_upg(gid)
+    } else {
+        true
+    }
+}
+
+/// Verifies from passwd/group data that `gid` is strictly `my_uid`'s single-member User Private
+/// Group: matches `egid`, group name equals `my_user`, `gr_mem` has no other users, `my_uid`/
+/// `my_user`/`gid` appears in `/etc/passwd`, and no other user in `/etc/passwd` shares `gid` as
+/// their primary group.
+#[cfg(any(target_os = "linux", test))]
+fn is_user_private_group_data(
+    gid: u32,
+    egid: u32,
+    my_uid: u32,
+    my_user: &[u8],
+    gr_name: &[u8],
+    gr_mem: &[&[u8]],
+    passwd_bytes: &[u8],
+) -> bool {
+    if gid == 0 || gid != egid || my_user.is_empty() || gr_name != my_user {
+        return false;
+    }
+    if gr_mem.iter().any(|&member| member != my_user) {
+        return false;
+    }
+    let mut saw_self = false;
+    for line in passwd_bytes.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        let mut fields = line.split(|&b| b == b':');
+        let Some(name_bytes) = fields.next() else {
+            return false;
+        };
+        let _pw = fields.next();
+        let Some(uid_bytes) = fields.next() else {
+            return false;
+        };
+        let Some(gid_bytes) = fields.next() else {
+            return false;
+        };
+        let Some(entry_uid) = std::str::from_utf8(uid_bytes)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        let Some(entry_gid) = std::str::from_utf8(gid_bytes)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            return false;
+        };
+        if (entry_uid != my_uid || name_bytes != my_user) && entry_gid == gid {
+            return false;
+        }
+        if entry_uid == my_uid && entry_gid == gid && name_bytes == my_user {
+            saw_self = true;
+        }
+    }
+    saw_self
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_passwd_name(uid: libc::uid_t) -> Option<Vec<u8>> {
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf_len = 4096usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 1024 * 1024 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() || pwd.pw_name.is_null() {
+            return None;
+        }
+        return Some(
+            unsafe { std::ffi::CStr::from_ptr(pwd.pw_name) }
+                .to_bytes()
+                .to_vec(),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_group_info(gid: libc::gid_t) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    let mut buf_len = 4096usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let rc = unsafe {
+            libc::getgrgid_r(
+                gid,
+                &mut grp,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 1024 * 1024 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() || grp.gr_name.is_null() {
+            return None;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(grp.gr_name) }
+            .to_bytes()
+            .to_vec();
+        let mut members = Vec::new();
+        if !grp.gr_mem.is_null() {
+            let mut p = grp.gr_mem;
+            unsafe {
+                while !(*p).is_null() {
+                    members.push(std::ffi::CStr::from_ptr(*p).to_bytes().to_vec());
+                    p = p.add(1);
+                }
+            }
+        }
+        return Some((name, members));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_linux_user_private_group(gid: u32) -> bool {
+    let euid = unsafe { libc::geteuid() };
+    let egid = unsafe { libc::getegid() };
+    if gid != egid {
+        return false;
+    }
+    let Some(my_user) = lookup_passwd_name(euid) else {
+        return false;
+    };
+    let Some((gr_name, gr_mem)) = lookup_group_info(gid as libc::gid_t) else {
+        return false;
+    };
+    let Ok(passwd_bytes) = std::fs::read("/etc/passwd") else {
+        return false;
+    };
+    let mem_refs: Vec<&[u8]> = gr_mem.iter().map(Vec::as_slice).collect();
+    is_user_private_group_data(
+        gid,
+        egid,
+        euid,
+        &my_user,
+        &gr_name,
+        &mem_refs,
+        &passwd_bytes,
+    )
 }
 
 /// Whether another principal can change the entries of directory `dir` (`entry`: the one looked
@@ -1649,6 +1848,89 @@ fn canonicalize_maybe_missing(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
+fn is_temp_path(path: &Path) -> bool {
+    const TEMP_ROOTS: &[&str] = &[
+        "/tmp",
+        "/private/tmp",
+        "/var/tmp",
+        "/private/var/tmp",
+        "/dev/shm",
+    ];
+    TEMP_ROOTS.iter().any(|root| path.starts_with(root))
+}
+
+fn looks_like_version(ver: &str) -> bool {
+    let mut bytes = ver.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_digit()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+}
+
+fn is_versioned_install_exe(want: &str, process_exe: &str) -> bool {
+    if want.is_empty() || want.contains('/') || want == "." || want == ".." {
+        return false;
+    }
+    let path = Path::new(process_exe);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return false;
+    }
+    if is_temp_path(path) {
+        return false;
+    }
+    if let Ok(canon) = std::fs::canonicalize(path)
+        && is_temp_path(&canon)
+    {
+        return false;
+    }
+    let comps: Vec<&str> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    if comps.len() < 4 {
+        return false;
+    }
+    let n = comps.len();
+    if comps[n - 2] != "versions" || comps[n - 3] != want || !looks_like_version(comps[n - 1]) {
+        return false;
+    }
+    let prefix_comps = &comps[..n - 3];
+    let mut prefix_path = PathBuf::from("/");
+    for seg in prefix_comps {
+        prefix_path.push(seg);
+    }
+    let known_suffix = matches!(
+        prefix_comps,
+        ["Users" | "home", _, ".local", "share"] | ["Users", _, "Library", "Application Support"]
+    );
+    let known_prefix = prefix_path.starts_with("/opt/homebrew")
+        || prefix_path.starts_with("/usr/local")
+        || prefix_path.starts_with("/nix/store");
+    let matches_xdg = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && !is_temp_path(p))
+        .is_some_and(|xdg| prefix_path == xdg);
+    let matches_home = |subpath: &str| {
+        std::env::var_os("HOME")
+            .map(|h| PathBuf::from(h).join(subpath))
+            .filter(|p| p.is_absolute() && !is_temp_path(p))
+            .is_some_and(|dir| prefix_path == dir)
+    };
+    known_suffix
+        || known_prefix
+        || matches_xdg
+        || matches_home(".local/share")
+        || matches_home("Library/Application Support")
+}
+
 /// Checks whether the owning OS process matches the rule's `command[0]`, by its OS executable
 /// path (never by its process name, which the process can change). `program` is its launch
 /// `argv[0]`, `script` an interpreter's script operand (see [`interpreter_script`]).
@@ -1687,24 +1969,32 @@ fn process_matches_command(
         return true;
     }
     // Versioned native binaries symlinked under a bare name (e.g. `~/.local/bin/claude` ->
-    // `~/.local/share/claude/versions/2.1.332`): match when `argv[0]` names `want` and the
-    // resolved exe lives under a directory segment named `want` (or matches `argv[0]` on disk).
+    // `~/.local/share/claude/versions/2.1.332`): match only via PATH symlink resolution,
+    // verified non-temp argv[0] canonical match, or a known versioned install layout.
     if let Some(arg0) = program
         && thurm_config::executable_name(arg0) == want
     {
-        if Path::new(process_exe)
-            .components()
-            .any(|c| c.as_os_str() == want)
-        {
-            return true;
-        }
-        if arg0.starts_with('/')
+        if let Some(resolved) = thurm_config::which(want)
             && let (Ok(a), Ok(b)) = (
-                std::fs::canonicalize(arg0),
+                std::fs::canonicalize(&resolved),
                 std::fs::canonicalize(process_exe),
             )
             && a == b
         {
+            return true;
+        }
+        if arg0.starts_with('/')
+            && !is_temp_path(Path::new(arg0))
+            && let (Ok(a), Ok(b)) = (
+                std::fs::canonicalize(arg0),
+                std::fs::canonicalize(process_exe),
+            )
+            && !is_temp_path(&a)
+            && a == b
+        {
+            return true;
+        }
+        if is_versioned_install_exe(want, process_exe) {
             return true;
         }
     }
@@ -2262,7 +2552,11 @@ pub fn is_ticket(s: &str) -> bool {
 
 /// Compares two tickets in constant time.
 pub fn ticket_eq(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
 }
 
 /// The `(device, inode)` of the directory at `path`, following symlinks.
@@ -4336,5 +4630,375 @@ mod tests {
         let mut state = ProgramResumeState::with_token(Some(SPEC_TOKEN.into()));
         state.handle_report(&body, total, &inside);
         assert!(state.last_times.contains_key(&me));
+    }
+
+    #[test]
+    fn linux_upg_and_others_may_write_checks() {
+        let passwd_ok = b"root:x:0:0:root:/root:/bin/bash\nalice:x:1000:1000:Alice:/home/alice:/bin/bash\nbob:x:1001:1001:Bob:/home/bob:/bin/bash\n";
+
+        // Single-member UPG (empty gr_mem or self-only gr_mem) is allowed with 0o020 on Linux.
+        assert!(is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[],
+            passwd_ok
+        ));
+        assert!(is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[b"alice"],
+            passwd_ok
+        ));
+        assert!(!others_may_write_mode_for(0o775, 1000, false, true, |g| {
+            is_user_private_group_data(g, 1000, 1000, b"alice", b"alice", &[], passwd_ok)
+        }));
+
+        // World-writable (0o002) is always rejected even on root or valid UPG.
+        assert!(others_may_write_mode_for(0o777, 1000, false, true, |_| {
+            true
+        }));
+        assert!(others_may_write_mode_for(0o772, 0, false, true, |_| true));
+        assert!(others_may_write_mode_for(0o777, 80, true, false, |_| true));
+
+        // Root group (gid 0) is allowed with 0o020; macOS admin (gid 80) allowed on macOS only.
+        assert!(!others_may_write_mode_for(0o775, 0, false, true, |_| false));
+        assert!(!others_may_write_mode_for(0o775, 80, true, false, |_| {
+            false
+        }));
+        assert!(others_may_write_mode_for(0o775, 1000, true, false, |_| {
+            true
+        }));
+
+        // Shared group membership in gr_mem is rejected.
+        assert!(!is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[b"alice", b"bob"],
+            passwd_ok
+        ));
+        assert!(!is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[b"bob"],
+            passwd_ok
+        ));
+        assert!(others_may_write_mode_for(0o775, 1000, false, true, |g| {
+            is_user_private_group_data(g, 1000, 1000, b"alice", b"alice", &[b"bob"], passwd_ok)
+        }));
+
+        // Another user in /etc/passwd sharing primary gid is rejected.
+        let passwd_shared_gid =
+            b"alice:x:1000:1000::/home/alice:/bin/bash\nbob:x:1001:1000::/home/bob:/bin/bash\n";
+        assert!(!is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[],
+            passwd_shared_gid
+        ));
+
+        // Malformed, empty, or non-local (LDAP/SSSD missing my_uid) /etc/passwd fails closed.
+        assert!(!is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[],
+            b"broken_line_without_colons\n"
+        ));
+        assert!(!is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[],
+            b""
+        ));
+        assert!(!is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[],
+            b"# comment only\n"
+        ));
+        let passwd_missing_self =
+            b"root:x:0:0:root:/root:/bin/bash\nbob:x:1001:1001:Bob:/home/bob:/bin/bash\n";
+        assert!(!is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[],
+            passwd_missing_self
+        ));
+        let passwd_wrong_name = b"other:x:1000:1000:Other:/home/other:/bin/bash\n";
+        assert!(!is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"alice",
+            &[],
+            passwd_wrong_name
+        ));
+
+        // Mismatched group name, mismatched egid, or gid 0 fails UPG check.
+        assert!(!is_user_private_group_data(
+            1000,
+            1000,
+            1000,
+            b"alice",
+            b"staff",
+            &[],
+            passwd_ok
+        ));
+        assert!(!is_user_private_group_data(
+            1000,
+            1001,
+            1000,
+            b"alice",
+            b"alice",
+            &[],
+            passwd_ok
+        ));
+        assert!(!is_user_private_group_data(
+            0,
+            0,
+            0,
+            b"root",
+            b"root",
+            &[],
+            passwd_ok
+        ));
+    }
+
+    #[test]
+    fn process_matches_command_rejects_arbitrary_segments_and_accepts_known_layouts() {
+        // Exact basename matches.
+        assert!(process_matches_command(
+            "claude",
+            "/usr/local/bin/claude",
+            Some("claude"),
+            None
+        ));
+
+        // Known versioned native install layout works.
+        assert!(process_matches_command(
+            "claude",
+            "/Users/me/.local/share/claude/versions/2.1.332",
+            Some("claude"),
+            None
+        ));
+        assert!(process_matches_command(
+            "claude",
+            "/Users/me/Library/Application Support/claude/versions/2.1.332",
+            Some("claude"),
+            None
+        ));
+        assert!(process_matches_command(
+            "claude",
+            "/opt/homebrew/share/claude/versions/2.1.332",
+            Some("claude"),
+            None
+        ));
+
+        // Arbitrary path segments, temp paths, and non-version layouts must be rejected.
+        for bad_exe in [
+            "/tmp/claude/anything",
+            "/tmp/.local/share/claude/versions/2.1.332",
+            "/private/tmp/.local/share/claude/versions/2.1.332",
+            "/var/tmp/.local/share/claude/versions/2.1.332",
+            "/dev/shm/.local/share/claude/versions/2.1.332",
+            "/Users/me/projects/claude/evil",
+            "/Users/me/.local/share/claude/evil",
+            "/Users/me/.local/share/claude/versions/notaversion",
+            "/Users/me/projects/claude/versions/2.1.332",
+            "/Users/me/Downloads/repo/.local/share/claude/versions/2.1.332",
+            "/Users/me/Downloads/repo/Library/Application Support/claude/versions/2.1.332",
+            "/Users/me/.local/share/claude/versions/../evil/2.1.332",
+        ] {
+            assert!(
+                !process_matches_command("claude", bad_exe, Some("claude"), None),
+                "unexpectedly matched {bad_exe}"
+            );
+        }
+
+        // `/tmp` argv[0] symlink must NOT match even when pointing to a real file.
+        let non_tmp_root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("thurm-proc-match-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&non_tmp_root);
+        std::fs::create_dir_all(&non_tmp_root).unwrap();
+        let real_bin = non_tmp_root.join("real-binary");
+        std::fs::write(&real_bin, b"#!/bin/sh\n").unwrap();
+        let tmp_dir = PathBuf::from(format!("/tmp/thurm-proc-match-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_link = tmp_dir.join("claude");
+        std::os::unix::fs::symlink(&real_bin, &tmp_link).unwrap();
+        assert_eq!(
+            thurm_config::executable_name(&tmp_link.display().to_string()),
+            "claude"
+        );
+        assert!(!process_matches_command(
+            "claude",
+            &real_bin.display().to_string(),
+            Some(&tmp_link.display().to_string()),
+            None
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // Non-temp argv[0] symlink pointing to non-temp binary DOES match (if temp_dir isn't /tmp).
+        let local_link = non_tmp_root.join("claude");
+        std::os::unix::fs::symlink(&real_bin, &local_link).unwrap();
+        if !is_temp_path(&non_tmp_root) {
+            assert!(process_matches_command(
+                "claude",
+                &real_bin.display().to_string(),
+                Some(&local_link.display().to_string()),
+                None
+            ));
+        } else {
+            assert!(!process_matches_command(
+                "claude",
+                &real_bin.display().to_string(),
+                Some(&local_link.display().to_string()),
+                None
+            ));
+        }
+
+        // Interpreter script matching stays intact.
+        let pkg = non_tmp_root.join("node_modules/@anthropic-ai/claude-code");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let cli = pkg.join("cli.js");
+        std::fs::write(&cli, "// js\n").unwrap();
+        assert!(process_matches_command(
+            "claude",
+            "/usr/local/bin/node",
+            Some("node"),
+            Some(&cli.display().to_string())
+        ));
+        let _ = std::fs::remove_dir_all(&non_tmp_root);
+    }
+
+    #[test]
+    fn process_matches_command_resolves_symlink_via_path() {
+        const SENTINEL: &str = "THURM_PROCESS_MATCH_PATH_TEST";
+        if std::env::var_os(SENTINEL).is_none() {
+            let root = std::fs::canonicalize(std::env::temp_dir())
+                .unwrap()
+                .join(format!("thurm-which-match-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let bin = root.join("bin");
+            let store = root.join("store");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::create_dir_all(&store).unwrap();
+            let real_exe = store.join("custom-runtime-v1");
+            std::fs::write(&real_exe, "#!/bin/sh\n").unwrap();
+            let link = bin.join("mytool");
+            std::os::unix::fs::symlink(&real_exe, &link).unwrap();
+
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::process_matches_command_resolves_symlink_via_path",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, real_exe.as_os_str())
+                .env("PATH", bin.as_os_str())
+                .output()
+                .expect("run subprocess test");
+            let _ = std::fs::remove_dir_all(&root);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "subprocess test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        let real_exe = std::env::var(SENTINEL).unwrap();
+        assert!(process_matches_command(
+            "mytool",
+            &real_exe,
+            Some("mytool"),
+            None
+        ));
+        assert!(!process_matches_command(
+            "mytool",
+            "/nonexistent/other/binary",
+            Some("mytool"),
+            None
+        ));
+    }
+
+    #[test]
+    fn is_versioned_install_exe_accepts_home_and_xdg_layouts() {
+        const SENTINEL: &str = "THURM_VERSIONED_EXE_HOME_TEST";
+        if std::env::var_os(SENTINEL).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::is_versioned_install_exe_accepts_home_and_xdg_layouts",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .env("HOME", "/var/home/custom")
+                .env("XDG_DATA_HOME", "/srv/xdg-data")
+                .output()
+                .expect("run subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "subprocess test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        assert!(is_versioned_install_exe(
+            "claude",
+            "/var/home/custom/.local/share/claude/versions/2.1.332"
+        ));
+        assert!(is_versioned_install_exe(
+            "claude",
+            "/var/home/custom/Library/Application Support/claude/versions/2.1.332"
+        ));
+        assert!(is_versioned_install_exe(
+            "claude",
+            "/srv/xdg-data/claude/versions/2.1.332"
+        ));
+        assert!(!is_versioned_install_exe(
+            "claude",
+            "/var/home/custom/Downloads/repo/.local/share/claude/versions/2.1.332"
+        ));
+        assert!(!is_versioned_install_exe(
+            "claude",
+            "/var/home/custom/Downloads/repo/Library/Application Support/claude/versions/2.1.332"
+        ));
     }
 }

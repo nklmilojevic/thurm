@@ -100,6 +100,29 @@ pub fn write_message<W: Write, T: Serialize>(w: &mut W, msg: &T) -> io::Result<(
     w.flush()
 }
 
+/// Reads a length-checked message payload incrementally without pre-allocating up to
+/// [`MAX_MESSAGE`] up front from an untrusted 4-byte length prefix.
+pub fn read_payload<R: Read>(r: &mut R, len: usize) -> io::Result<Vec<u8>> {
+    if len > MAX_MESSAGE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "message too large",
+        ));
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
+    r.by_ref().take(len as u64).read_to_end(&mut buf)?;
+    if buf.len() != len {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "failed to fill whole buffer",
+        ));
+    }
+    Ok(buf)
+}
+
 /// Read one message's bytes (without decoding). `Ok(None)` on a clean EOF at a boundary.
 pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
@@ -109,15 +132,7 @@ pub fn read_frame<R: Read>(r: &mut R) -> io::Result<Option<Vec<u8>>> {
         Err(e) => return Err(e),
     }
     let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_MESSAGE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "message too large",
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    Ok(Some(buf))
+    read_payload(r, len).map(Some)
 }
 
 /// Decodes a message read with [`read_frame`].
@@ -148,24 +163,10 @@ pub fn response_id(frame: &[u8]) -> Option<u64> {
 
 /// Read one message. Returns `Ok(None)` on a clean EOF at a message boundary.
 pub fn read_message<R: Read, T: DeserializeOwned>(r: &mut R) -> io::Result<Option<T>> {
-    let mut len = [0u8; 4];
-    match r.read_exact(&mut len) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
-    }
-    let len = u32::from_le_bytes(len) as usize;
-    if len > MAX_MESSAGE {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "message too large",
-        ));
-    }
-    let mut buf = vec![0u8; len];
-    r.read_exact(&mut buf)?;
-    postcard::from_bytes(&buf)
-        .map(Some)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    let Some(frame) = read_frame(r)? else {
+        return Ok(None);
+    };
+    decode(&frame).map(Some)
 }
 
 #[cfg(test)]
@@ -549,5 +550,78 @@ mod tests {
             serde_json::to_string(&minimize).unwrap(),
             r#"{"MinimizeFloating":{"pane":5,"minimized":true,"place":null}}"#
         );
+    }
+
+    #[test]
+    fn read_payload_validates_bounds_exact_and_short_streams() {
+        assert_eq!(read_payload(&mut &b""[..], 0).unwrap(), Vec::<u8>::new());
+
+        let big_payload = vec![b'a'; 100 * 1024];
+        assert_eq!(
+            read_payload(&mut big_payload.as_slice(), big_payload.len()).unwrap(),
+            big_payload
+        );
+
+        let err = read_payload(&mut &b"abc"[..], 10).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        let err = read_payload(&mut &b""[..], MAX_MESSAGE + 1).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn oversized_header_with_eof_fails_without_preallocation() {
+        struct RecordingReader<'a> {
+            inner: &'a [u8],
+            max_buf_len: usize,
+        }
+
+        impl<'a> RecordingReader<'a> {
+            fn new(inner: &'a [u8]) -> Self {
+                Self {
+                    inner,
+                    max_buf_len: 0,
+                }
+            }
+        }
+
+        impl Read for RecordingReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.max_buf_len = self.max_buf_len.max(buf.len());
+                self.inner.read(buf)
+            }
+        }
+
+        const OVERSIZED_LEN: usize = 200 * 1024 * 1024;
+        let len_200_mib = (OVERSIZED_LEN as u32).to_le_bytes();
+        let mut with_tail = len_200_mib.to_vec();
+        with_tail.extend_from_slice(b"partial-bytes");
+
+        for _ in 0..64 {
+            let mut r = RecordingReader::new(b"");
+            let err = read_payload(&mut r, OVERSIZED_LEN).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(r.max_buf_len > 0 && r.max_buf_len <= 64 * 1024);
+
+            let mut r = RecordingReader::new(&len_200_mib[..]);
+            let err = read_frame(&mut r).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(r.max_buf_len > 0 && r.max_buf_len <= 64 * 1024);
+
+            let mut r = RecordingReader::new(&len_200_mib[..]);
+            let err = read_message::<_, Envelope>(&mut r).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(r.max_buf_len > 0 && r.max_buf_len <= 64 * 1024);
+
+            let mut r = RecordingReader::new(&with_tail[..]);
+            let err = read_frame(&mut r).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(r.max_buf_len > 0 && r.max_buf_len <= 64 * 1024);
+
+            let mut r = RecordingReader::new(&with_tail[..]);
+            let err = read_message::<_, Envelope>(&mut r).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+            assert!(r.max_buf_len > 0 && r.max_buf_len <= 64 * 1024);
+        }
     }
 }

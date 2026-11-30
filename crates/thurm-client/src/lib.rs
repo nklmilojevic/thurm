@@ -176,17 +176,85 @@ pub fn daemon_pid(socket: &Path) -> Option<u32> {
     }
 }
 
+/// Validates a PID before passing it to `libc::kill`: rejects `0`, values above
+/// `i32::MAX` (which would wrap to negative `pid_t` and signal process groups or `-1`),
+/// and our own PID.
+fn valid_pid(pid: u32) -> Option<libc::pid_t> {
+    if pid == 0 || pid > i32::MAX as u32 || pid == std::process::id() {
+        return None;
+    }
+    Some(pid as libc::pid_t)
+}
+
+/// Verifies that `pid` is a live process owned by our UID whose executable is `thurmd`.
+/// Fails closed on lookup failure or unsupported targets.
+fn is_thurmd_pid(pid: u32) -> bool {
+    let Some(raw_pid) = valid_pid(pid) else {
+        return false;
+    };
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let n = unsafe {
+            libc::proc_pidinfo(
+                raw_pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size,
+            )
+        };
+        if n != size || info.pbi_uid != unsafe { libc::getuid() } {
+            return false;
+        }
+        let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let len = unsafe { libc::proc_pidpath(raw_pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if len <= 0 || (len as usize) > buf.len() {
+            return false;
+        }
+        let path = Path::new(std::ffi::OsStr::from_bytes(&buf[..len as usize]));
+        path.file_name().is_some_and(|name| name == "thurmd")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let proc_dir = format!("/proc/{raw_pid}");
+        let Ok(meta) = std::fs::metadata(&proc_dir) else {
+            return false;
+        };
+        if meta.uid() != unsafe { libc::getuid() } {
+            return false;
+        }
+        let Ok(exe) = std::fs::read_link(format!("{proc_dir}/exe")) else {
+            return false;
+        };
+        let bytes = exe.as_os_str().as_bytes();
+        let trimmed = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
+        let path = Path::new(std::ffi::OsStr::from_bytes(trimmed));
+        path.file_name().is_some_and(|name| name == "thurmd")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = raw_pid;
+        false
+    }
+}
+
 /// Pid of the daemon serving `socket`: its pid file (`<socket>.pid`), else a `thurmd` process of
 /// ours whose command line names the socket (daemons from before pid files), else the socket's
 /// peer pid (right for `--foreground` daemons; a daemonized one forked after binding).
 fn find_daemon_pid(socket: &Path) -> Option<u32> {
-    let alive = |pid: u32| unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    let alive = |pid: u32| valid_pid(pid).is_some_and(|raw| unsafe { libc::kill(raw, 0) } == 0);
+    let verified = |pid: u32| valid_pid(pid).is_some() && is_thurmd_pid(pid) && alive(pid);
     let mut pid_file = socket.as_os_str().to_owned();
     pid_file.push(".pid");
     if let Some(pid) = std::fs::read_to_string(PathBuf::from(pid_file))
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&p| alive(p))
+        .filter(|&p| verified(p))
     {
         return Some(pid);
     }
@@ -207,9 +275,12 @@ fn find_daemon_pid(socket: &Path) -> Option<u32> {
         .and_then(|out| {
             String::from_utf8_lossy(&out.stdout)
                 .lines()
-                .find_map(|line| parse_ps_daemon_pid(line, uid, &sock, std::process::id()))
+                .find_map(|line| {
+                    parse_ps_daemon_pid(line, uid, &sock, std::process::id())
+                        .filter(|&p| verified(p))
+                })
         });
-    listed.or_else(|| daemon_pid(socket).filter(|&p| alive(p)))
+    listed.or_else(|| daemon_pid(socket).filter(|&p| verified(p)))
 }
 
 fn parse_ps_daemon_pid(line: &str, uid: u32, sock: &str, self_pid: u32) -> Option<u32> {
@@ -221,7 +292,7 @@ fn parse_ps_daemon_pid(line: &str, uid: u32, sock: &str, self_pid: u32) -> Optio
     let owner: u32 = owner_str.parse().ok()?;
     let rest = rest.trim_start();
     let (comm, rest) = rest.split_once(char::is_whitespace)?;
-    if owner != uid || pid == self_pid || comm != "thurmd" {
+    if valid_pid(pid).is_none() || owner != uid || pid == self_pid || comm != "thurmd" {
         return None;
     }
     daemon_cmdline_has_socket(rest.trim_start(), sock).then_some(pid)
@@ -291,12 +362,15 @@ fn opts_have_socket(opts: &str, sock: &str) -> bool {
 pub fn terminate_daemon(socket: &Path) -> Result<u32, ClientError> {
     let pid = find_daemon_pid(socket)
         .ok_or_else(|| ClientError::Connect("no daemon is running".into()))?;
-    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) } != 0 {
+    let raw_pid = valid_pid(pid)
+        .filter(|_| is_thurmd_pid(pid))
+        .ok_or_else(|| ClientError::Connect("no daemon is running".into()))?;
+    if unsafe { libc::kill(raw_pid, libc::SIGTERM) } != 0 {
         return Err(ClientError::Io(std::io::Error::last_os_error()));
     }
     // Wait for that process to be gone (a new daemon may already own the socket).
     let deadline = Instant::now() + Duration::from_secs(10);
-    while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+    while unsafe { libc::kill(raw_pid, 0) } == 0 {
         if Instant::now() > deadline {
             return Err(ClientError::Timeout);
         }
@@ -307,6 +381,11 @@ pub fn terminate_daemon(socket: &Path) -> Result<u32, ClientError> {
 
 /// The protocol the daemon on `socket` speaks, and its build when it speaks ours.
 pub fn probe_daemon(socket: &Path) -> Result<(u32, Option<String>), ClientError> {
+    let (version, build, _) = probe_daemon_info(socket)?;
+    Ok((version, build))
+}
+
+fn probe_daemon_info(socket: &Path) -> Result<(u32, Option<String>, Option<u32>), ClientError> {
     let opts = ConnectOptions {
         socket: socket.to_owned(),
         spawn_daemon: None,
@@ -315,11 +394,16 @@ pub fn probe_daemon(socket: &Path) -> Result<(u32, Option<String>), ClientError>
     };
     match Client::connect(opts, |_| {}, || {}) {
         Ok(c) => match c.hello.lock().clone() {
-            Some(Response::Hello { version, build, .. }) => Ok((version, Some(build))),
-            _ => Ok((PROTOCOL_VERSION, None)),
+            Some(Response::Hello {
+                version,
+                build,
+                daemon_pid,
+                ..
+            }) => Ok((version, Some(build), Some(daemon_pid))),
+            _ => Ok((PROTOCOL_VERSION, None, None)),
         },
         Err(ClientError::Daemon(e)) => mismatched_protocol(&e)
-            .map(|v| (v, None))
+            .map(|v| (v, None, None))
             .ok_or(ClientError::Daemon(e)),
         Err(e) => Err(e),
     }
@@ -360,11 +444,17 @@ impl std::error::Error for UpgradeError {}
 /// answers with our [`thurm_proto::BUILD`] (the caller ships `daemon`, so they match) and
 /// returns its pid. Already that build: nothing to do.
 pub fn upgrade_daemon(socket: &Path, daemon: &Path) -> Result<u32, UpgradeError> {
-    let (version, build) = probe_daemon(socket).map_err(UpgradeError::Failed)?;
+    let (version, build, hello_pid) = probe_daemon_info(socket).map_err(UpgradeError::Failed)?;
     if version < thurm_proto::HOT_UPGRADE_PROTOCOL {
         return Err(UpgradeError::TooOld(version));
     }
-    let pid = find_daemon_pid(socket)
+    let alive = |p: u32| valid_pid(p).is_some_and(|raw| unsafe { libc::kill(raw, 0) } == 0);
+    let pid = hello_pid
+        .filter(|&p| valid_pid(p).is_some() && is_thurmd_pid(p) && alive(p))
+        .or_else(|| find_daemon_pid(socket))
+        .ok_or_else(|| UpgradeError::Failed(ClientError::Connect("no daemon is running".into())))?;
+    let raw_pid = valid_pid(pid)
+        .filter(|_| is_thurmd_pid(pid))
         .ok_or_else(|| UpgradeError::Failed(ClientError::Connect("no daemon is running".into())))?;
     if build.as_deref() == Some(thurm_proto::BUILD) {
         return Ok(pid);
@@ -373,7 +463,7 @@ pub fn upgrade_daemon(socket: &Path, daemon: &Path) -> Result<u32, UpgradeError>
     req.push(".upgrade");
     std::fs::write(PathBuf::from(req), daemon.as_os_str().as_encoded_bytes())
         .map_err(|e| UpgradeError::Failed(e.into()))?;
-    if unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR2) } != 0 {
+    if unsafe { libc::kill(raw_pid, libc::SIGUSR2) } != 0 {
         return Err(UpgradeError::Failed(std::io::Error::last_os_error().into()));
     }
     // The daemon checks for the signal every 100 ms, then saves, execs and adopts its panes.
@@ -496,6 +586,35 @@ fn spawn_launcher(daemon: &Path, socket: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn env_snapshot_from<I, K, V>(vars: I) -> Vec<std::ffi::CString>
+where
+    I: IntoIterator<Item = (K, V)>,
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    use std::os::unix::ffi::OsStrExt;
+    vars.into_iter()
+        .filter_map(|(k, v)| {
+            let kb = k.as_ref().as_bytes();
+            let vb = v.as_ref().as_bytes();
+            if kb.contains(&0) || vb.contains(&0) {
+                return None;
+            }
+            let mut entry = Vec::with_capacity(kb.len() + 1 + vb.len());
+            entry.extend_from_slice(kb);
+            entry.push(b'=');
+            entry.extend_from_slice(vb);
+            std::ffi::CString::new(entry).ok()
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn snapshot_env() -> Vec<std::ffi::CString> {
+    env_snapshot_from(std::env::vars_os())
+}
+
 /// `posix_spawn` of `prog` with `args` and this process's environment, responsibility
 /// disclaimed, in a session of its own and with `/dev/null` for stdio.
 #[cfg(target_os = "macos")]
@@ -509,8 +628,9 @@ fn spawn_disclaimed(prog: &Path, args: &[&[u8]]) -> std::io::Result<libc::pid_t>
             attr: *mut libc::posix_spawnattr_t,
             disclaim: libc::c_int,
         ) -> libc::c_int;
-        static environ: *const *mut libc::c_char;
     }
+
+    const POSIX_SPAWN_SETSID: libc::c_short = 0x0400;
 
     let cstr = |b: &[u8]| CString::new(b).map_err(|_| std::io::Error::other("argument has a NUL"));
     let prog = cstr(prog.as_os_str().as_bytes())?;
@@ -520,13 +640,19 @@ fn spawn_disclaimed(prog: &Path, args: &[&[u8]]) -> std::io::Result<libc::pid_t>
     }
     let mut argv: Vec<*mut libc::c_char> = owned.iter().map(|a| a.as_ptr().cast_mut()).collect();
     argv.push(std::ptr::null_mut());
+
+    let env_owned = snapshot_env();
+    let mut envp: Vec<*mut libc::c_char> =
+        env_owned.iter().map(|e| e.as_ptr().cast_mut()).collect();
+    envp.push(std::ptr::null_mut());
+
     let check = |rc: libc::c_int| match rc {
         0 => Ok(()),
         e => Err(std::io::Error::from_raw_os_error(e)),
     };
 
     // SAFETY: the attr and file actions are initialized before use and destroyed on every
-    // path; argv and the environment outlive posix_spawn.
+    // path; `owned` and `env_owned` outlive `posix_spawn`.
     unsafe {
         let mut attr: libc::posix_spawnattr_t = std::mem::zeroed();
         check(libc::posix_spawnattr_init(&mut attr))?;
@@ -538,8 +664,17 @@ fn spawn_disclaimed(prog: &Path, args: &[&[u8]]) -> std::io::Result<libc::pid_t>
         let spawned = (|| {
             // Best effort: without it the daemon still starts, as it did before.
             let _ = responsibility_spawnattrs_setdisclaim(&mut attr, 1);
-            // POSIX_SPAWN_SETSID, not in the libc crate.
-            check(libc::posix_spawnattr_setflags(&mut attr, 0x0400))?;
+            let flags = POSIX_SPAWN_SETSID
+                | (libc::POSIX_SPAWN_CLOEXEC_DEFAULT as libc::c_short)
+                | (libc::POSIX_SPAWN_SETSIGDEF as libc::c_short)
+                | (libc::POSIX_SPAWN_SETSIGMASK as libc::c_short);
+            check(libc::posix_spawnattr_setflags(&mut attr, flags))?;
+            let mut sigmask: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut sigmask);
+            check(libc::posix_spawnattr_setsigmask(&mut attr, &sigmask))?;
+            let mut sigdefault: libc::sigset_t = std::mem::zeroed();
+            libc::sigfillset(&mut sigdefault);
+            check(libc::posix_spawnattr_setsigdefault(&mut attr, &sigdefault))?;
             let devnull = c"/dev/null";
             for (fd, mode) in [
                 (0, libc::O_RDONLY),
@@ -561,7 +696,7 @@ fn spawn_disclaimed(prog: &Path, args: &[&[u8]]) -> std::io::Result<libc::pid_t>
                 &actions,
                 &attr,
                 argv.as_ptr(),
-                environ,
+                envp.as_ptr(),
             ))?;
             Ok(pid)
         })();
@@ -2182,5 +2317,158 @@ mod tests {
         );
         let _ = stop_tx.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn valid_pid_rejects_invalid_and_self_pids() {
+        assert_eq!(valid_pid(0), None);
+        assert_eq!(valid_pid(u32::MAX), None);
+        assert_eq!(valid_pid(i32::MAX as u32 + 1), None);
+        assert_eq!(valid_pid(std::process::id()), None);
+        assert_eq!(valid_pid(1), Some(1));
+        assert_eq!(valid_pid(i32::MAX as u32), Some(i32::MAX));
+    }
+
+    #[test]
+    fn is_thurmd_pid_rejects_invalid_self_and_non_thurmd_child() {
+        assert!(!is_thurmd_pid(0));
+        assert!(!is_thurmd_pid(u32::MAX));
+        assert!(!is_thurmd_pid(std::process::id()));
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sh");
+        let child_pid = child.id();
+        assert!(!is_thurmd_pid(child_pid));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn find_daemon_pid_rejects_invalid_or_non_thurmd_pid_files() {
+        let dir = std::env::temp_dir().join(format!("thurm-pid-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("thurmd.sock");
+        let mut pid_file = sock.as_os_str().to_owned();
+        pid_file.push(".pid");
+        let pid_path = PathBuf::from(pid_file);
+
+        let mut child = std::process::Command::new("/bin/sh")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn /bin/sh");
+        let live_other = child.id();
+
+        for bad in [
+            "0\n".to_owned(),
+            format!("{}\n", u32::MAX),
+            "-1\n".to_owned(),
+            format!("{}\n", i32::MAX as u32 + 1),
+            format!("{}\n", std::process::id()),
+            format!("{live_other}\n"),
+        ] {
+            std::fs::write(&pid_path, bad).unwrap();
+            assert_eq!(find_daemon_pid(&sock), None);
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_snapshot_from_builds_cstrings_and_skips_nuls() {
+        use std::ffi::{OsStr, OsString};
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let vars: Vec<(OsString, OsString)> = vec![
+            ("PLAIN".into(), "value".into()),
+            ("BAD\0KEY".into(), "value".into()),
+            ("BAD_VAL".into(), "val\0ue".into()),
+            (
+                OsString::from_vec(b"BIN_KEY_\xff".to_vec()),
+                OsString::from_vec(b"bin_\xfe_val".to_vec()),
+            ),
+        ];
+        let snapped = env_snapshot_from(vars);
+        assert_eq!(snapped.len(), 2);
+        assert_eq!(snapped[0].as_bytes(), b"PLAIN=value");
+        assert_eq!(snapped[1].as_bytes(), b"BIN_KEY_\xff=bin_\xfe_val");
+
+        let mut ptrs: Vec<*mut libc::c_char> =
+            snapped.iter().map(|s| s.as_ptr().cast_mut()).collect();
+        ptrs.push(std::ptr::null_mut());
+        assert!(ptrs.last().unwrap().is_null());
+        let first = unsafe { std::ffi::CStr::from_ptr(ptrs[0]) };
+        assert_eq!(OsStr::from_bytes(first.to_bytes()), "PLAIN=value");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn spawn_disclaimed_passes_env_and_closes_extra_fds() {
+        use std::os::unix::ffi::OsStrExt;
+        const SENTINEL: &str = "THURM_SPAWN_DISCLAIMED_TEST";
+        if std::env::var_os(SENTINEL).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::spawn_disclaimed_passes_env_and_closes_extra_fds",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "expected_env_value")
+                .output()
+                .expect("run subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "subprocess test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("thurm-spawn-disclaim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out_file = dir.join("result.txt");
+
+        let mut pipe_fds = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let fd_str = pipe_fds[1].to_string();
+        let script = concat!(
+            "if (exec 9>&\"$2\") 2>/dev/null; then state=open; else state=closed; fi; ",
+            "printf '%s|%s\\n' \"${THURM_SPAWN_DISCLAIMED_TEST-}\" \"$state\" > \"$1\""
+        );
+        let pid = spawn_disclaimed(
+            Path::new("/bin/sh"),
+            &[
+                b"-c",
+                script.as_bytes(),
+                b"sh",
+                out_file.as_os_str().as_bytes(),
+                fd_str.as_bytes(),
+            ],
+        )
+        .expect("spawn_disclaimed");
+        let mut status = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        assert_eq!(waited, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+
+        unsafe {
+            libc::close(pipe_fds[0]);
+            libc::close(pipe_fds[1]);
+        }
+        let body = std::fs::read_to_string(&out_file).unwrap();
+        assert_eq!(body, "expected_env_value|closed\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

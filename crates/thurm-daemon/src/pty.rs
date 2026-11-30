@@ -7,7 +7,10 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use thurm_proto::PaneSize;
 
 pub struct SpawnOptions {
@@ -20,15 +23,20 @@ pub struct SpawnOptions {
     pub size: PaneSize,
 }
 
+#[derive(Debug)]
+struct ChildState {
+    reaped: bool,
+    exited: Option<Option<i32>>,
+    escalating: bool,
+    birth: Option<u64>,
+}
+
 pub struct Pty {
     master: File,
     pid: libc::pid_t,
-    exited: Option<Option<i32>>,
+    child: Arc<Mutex<ChildState>>,
     /// Device number (`st_rdev`) of the PTY slave, for verifying controlling terminals.
     slave_rdev: Option<u64>,
-    /// Birth of the child the daemon started, read while it could not have been reaped: tells
-    /// it from a later process that reuses its pid.
-    birth: Option<u64>,
 }
 
 fn winsize(size: PaneSize) -> libc::winsize {
@@ -159,18 +167,26 @@ impl Pty {
             });
         }
         let slave_rdev = fd_rdev(slave.as_raw_fd());
-        let child = cmd.spawn().map_err(|e| {
+        let child = spawn_locked(&mut cmd).map_err(|e| {
             io::Error::new(e.kind(), format!("failed to spawn {:?}: {e}", opts.program))
         })?;
         drop(slave);
+        let raw_pid = child.id();
+        let valid = raw_pid > 0 && raw_pid <= i32::MAX as u32;
         // Our unreaped child: its pid cannot belong to anything else yet.
-        let birth = crate::procinfo::process_birth(child.id());
+        let birth = valid
+            .then(|| crate::procinfo::process_birth(raw_pid))
+            .flatten();
         Ok(Pty {
             master: File::from(master),
-            pid: child.id() as libc::pid_t,
-            exited: None,
+            pid: if valid { raw_pid as libc::pid_t } else { 0 },
+            child: Arc::new(Mutex::new(ChildState {
+                reaped: false,
+                exited: None,
+                escalating: false,
+                birth,
+            })),
             slave_rdev,
-            birth,
         })
     }
 
@@ -187,17 +203,21 @@ impl Pty {
         }
         set_cloexec(fd, true)?;
         let slave_rdev = slave_rdev.or_else(|| master_slave_rdev(fd));
+        let valid = pid > 0 && pid <= i32::MAX as u32;
         // Still our unreaped child (exec keeps it ours) unless the old image collected it.
-        let birth = exited
-            .is_none()
+        let birth = (exited.is_none() && valid)
             .then(|| crate::procinfo::process_birth(pid))
             .flatten();
         Ok(Pty {
             master: unsafe { File::from_raw_fd(fd) },
-            pid: pid as libc::pid_t,
-            exited,
+            pid: if valid { pid as libc::pid_t } else { 0 },
+            child: Arc::new(Mutex::new(ChildState {
+                reaped: exited.is_some(),
+                exited,
+                escalating: false,
+                birth,
+            })),
             slave_rdev,
-            birth,
         })
     }
 
@@ -212,10 +232,15 @@ impl Pty {
     /// The child's pid while it is verifiably the process the daemon started: not reaped yet
     /// (so its pid cannot have been reused) and with the birth it had at start.
     pub fn live_leader(&self) -> Option<u32> {
+        if self.pid <= 0 {
+            return None;
+        }
+        let state = self.child.lock();
         let pid = self.pid as u32;
-        (self.exited.is_none()
-            && self.birth.is_some()
-            && crate::procinfo::process_birth(pid) == self.birth)
+        (!state.reaped
+            && state.exited.is_none()
+            && state.birth.is_some()
+            && crate::procinfo::process_birth(pid) == state.birth)
             .then_some(pid)
     }
 
@@ -230,7 +255,7 @@ impl Pty {
 
     /// The exit status collected so far (`Some` once the child is gone).
     pub fn exit_status(&self) -> Option<Option<i32>> {
-        self.exited
+        self.child.lock().exited
     }
 
     /// A handle for the reader thread.
@@ -272,27 +297,8 @@ impl Pty {
     /// Non-blocking check for the child's exit status. `Some(code)` once exited
     /// (code is `None` when killed by a signal).
     pub fn try_wait(&mut self) -> Option<Option<i32>> {
-        if let Some(e) = self.exited {
-            return Some(e);
-        }
-        let mut status = 0;
-        let rc = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
-        if rc == self.pid {
-            let code = if libc::WIFEXITED(status) {
-                Some(libc::WEXITSTATUS(status))
-            } else if libc::WIFSIGNALED(status) {
-                Some(128 + libc::WTERMSIG(status))
-            } else {
-                None
-            };
-            self.exited = Some(code);
-            return self.exited;
-        }
-        if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            self.exited = Some(None);
-            return self.exited;
-        }
-        None
+        let mut state = self.child.lock();
+        try_wait_locked(&mut state, self.pid)
     }
 
     /// Foreground process group of the terminal (the running job, or the shell itself), or of
@@ -319,26 +325,116 @@ impl Pty {
 
     /// Hang up the session: SIGHUP to the process group, SIGKILL later if still alive.
     pub fn hangup(&mut self) {
-        if self.try_wait().is_some() {
+        self.hangup_with_delay(Duration::from_secs(3));
+    }
+
+    fn hangup_with_delay(&mut self, delay: Duration) {
+        let mut state = self.child.lock();
+        if try_wait_locked(&mut state, self.pid).is_some() {
+            return;
+        }
+        if state.escalating {
+            return;
+        }
+        if self.pid <= 0 {
+            return;
+        }
+        let pid = self.pid;
+        if !state
+            .birth
+            .is_some_and(|b| crate::procinfo::process_birth(pid as u32) == Some(b))
+        {
             return;
         }
         unsafe {
-            libc::kill(-self.pid, libc::SIGHUP);
-            libc::kill(self.pid, libc::SIGHUP);
+            libc::kill(-pid, libc::SIGHUP);
+            libc::kill(pid, libc::SIGHUP);
         }
-        let pid = self.pid;
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            unsafe {
-                let mut status = 0;
-                if libc::waitpid(pid, &mut status, libc::WNOHANG) == 0 {
+        state.escalating = true;
+        let child = Arc::clone(&self.child);
+        drop(state);
+
+        if let Err(e) = std::thread::Builder::new()
+            .name("pty-hangup".into())
+            .spawn(move || {
+                std::thread::sleep(delay);
+                let mut guard = child.lock();
+                if guard.reaped || try_wait_locked(&mut guard, pid).is_some() {
+                    return;
+                }
+                if pid <= 0
+                    || !guard
+                        .birth
+                        .is_some_and(|b| crate::procinfo::process_birth(pid as u32) == Some(b))
+                {
+                    return;
+                }
+                unsafe {
                     libc::kill(-pid, libc::SIGKILL);
                     libc::kill(pid, libc::SIGKILL);
-                    libc::waitpid(pid, &mut status, 0);
                 }
-            }
-        });
+                drop(guard);
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    {
+                        let mut guard = child.lock();
+                        if guard.reaped || try_wait_locked(&mut guard, pid).is_some() {
+                            break;
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+        {
+            log::warn!("failed to spawn pty hangup escalation thread for pid {pid}: {e}");
+            self.child.lock().escalating = false;
+        }
     }
+}
+
+fn try_wait_locked(state: &mut ChildState, pid: libc::pid_t) -> Option<Option<i32>> {
+    if state.reaped {
+        return state.exited;
+    }
+    if let Some(e) = state.exited {
+        state.reaped = true;
+        return Some(e);
+    }
+    if pid <= 0 {
+        state.reaped = true;
+        state.exited = Some(None);
+        return state.exited;
+    }
+    let mut status = 0;
+    let rc = loop {
+        let rc = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if rc == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break rc;
+    };
+    if rc == pid {
+        let code = if libc::WIFEXITED(status) {
+            Some(libc::WEXITSTATUS(status))
+        } else if libc::WIFSIGNALED(status) {
+            Some(128 + libc::WTERMSIG(status))
+        } else {
+            None
+        };
+        state.reaped = true;
+        state.exited = Some(code);
+        return state.exited;
+    }
+    if rc == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        state.reaped = true;
+        state.exited = Some(None);
+        return state.exited;
+    }
+    None
 }
 
 impl Drop for Pty {
@@ -500,22 +596,90 @@ fn wait_readable_or_wake(f: &File, wake: RawFd) -> io::Result<bool> {
 /// record of which they are; closing them hangs up the orphaned shells, and keeps new shells
 /// from inheriting them.
 pub fn close_inherited_fds() {
+    close_fds_from(3, &[]);
+}
+
+/// Closes every open file descriptor `>= min_fd` except those listed in `keep`.
+pub fn close_fds_from(min_fd: RawFd, keep: &[RawFd]) {
+    let min_fd = min_fd.max(0);
+    let mut keep: Vec<RawFd> = keep.iter().copied().filter(|&fd| fd >= min_fd).collect();
+    keep.sort_unstable();
+    keep.dedup();
+
+    #[cfg(target_os = "linux")]
+    if try_close_range(min_fd, &keep) {
+        return;
+    }
+
     let dir = if cfg!(target_os = "linux") {
         "/proc/self/fd"
     } else {
         "/dev/fd"
     };
-    let fds: Vec<RawFd> = match std::fs::read_dir(dir) {
-        Ok(entries) => entries
+    let fds: Option<Vec<RawFd>> = std::fs::read_dir(dir).ok().map(|entries| {
+        entries
             .flatten()
-            .filter_map(|e| e.file_name().to_str()?.parse().ok())
-            .filter(|&fd| fd > 2)
-            .collect(),
-        Err(_) => return,
+            .filter_map(|e| e.file_name().to_str()?.parse::<RawFd>().ok())
+            .filter(|&fd| fd >= min_fd && keep.binary_search(&fd).is_err())
+            .collect()
+    });
+    // The directory's own descriptor is closed when `ReadDir` drops above; closing it again
+    // is harmless.
+    if let Some(fds) = fds {
+        for fd in fds {
+            unsafe { libc::close(fd) };
+        }
+        return;
+    }
+
+    close_fds_via_rlimit(min_fd, &keep);
+}
+
+#[cfg(target_os = "linux")]
+fn try_close_range(min_fd: RawFd, keep: &[RawFd]) -> bool {
+    fn sys_close_range(first: u32, last: u32) -> io::Result<()> {
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                first as libc::c_ulong,
+                last as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    let mut start = min_fd as u32;
+    for &k in keep {
+        let k = k as u32;
+        if start < k && sys_close_range(start, k - 1).is_err() {
+            return false;
+        }
+        start = k.saturating_add(1);
+    }
+    sys_close_range(start, u32::MAX).is_ok()
+}
+
+fn close_fds_via_rlimit(min_fd: RawFd, keep: &[RawFd]) {
+    const MAX_FD_SCAN: RawFd = 65_536;
+    let mut rl: libc::rlimit = unsafe { std::mem::zeroed() };
+    let limit = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0 {
+        if rl.rlim_cur == libc::RLIM_INFINITY {
+            MAX_FD_SCAN
+        } else {
+            rl.rlim_cur.min(MAX_FD_SCAN as libc::rlim_t) as RawFd
+        }
+    } else {
+        MAX_FD_SCAN
     };
-    // The directory's own descriptor is closed by now; closing it again is harmless.
-    for fd in fds {
-        unsafe { libc::close(fd) };
+    for fd in min_fd..limit {
+        if keep.binary_search(&fd).is_err() {
+            unsafe { libc::close(fd) };
+        }
     }
 }
 
@@ -649,5 +813,222 @@ mod tests {
                 "SSH_AUTH_SOCK=/tmp/thurm-test-agent.sock\n"
             )
         );
+    }
+
+    fn spawn_and_wait_ready(script: &str) -> Pty {
+        let pty = Pty::spawn(SpawnOptions {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            argv0: None,
+            cwd: None,
+            env: Vec::new(),
+            size: PaneSize::default(),
+        })
+        .expect("spawn pty");
+        let mut reader = pty.reader().expect("pty reader");
+        set_nonblocking(&reader).expect("nonblocking reader");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => panic!(
+                    "pty closed before READY: {:?}",
+                    String::from_utf8_lossy(&out)
+                ),
+                Ok(n) => {
+                    out.extend_from_slice(&buf[..n]);
+                    if out.windows(5).any(|w| w == b"READY") {
+                        return pty;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for READY: {:?}",
+                        String::from_utf8_lossy(&out)
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("read ready: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hangup_is_idempotent() {
+        let mut pty = spawn_and_wait_ready("trap '' HUP; echo READY; read _");
+        let pid = pty.pid() as libc::pid_t;
+        pty.hangup_with_delay(Duration::from_millis(200));
+        assert!(pty.child.lock().escalating);
+        // A second hangup with a much shorter delay must be a no-op (no second thread).
+        pty.hangup_with_delay(Duration::from_millis(10));
+        assert!(pty.child.lock().escalating);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "second hangup must not spawn a shorter escalation thread"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !pty.child.lock().reaped {
+            assert!(
+                Instant::now() < deadline,
+                "first escalation did not reap child"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pty.exit_status(), Some(Some(128 + libc::SIGKILL)));
+    }
+
+    #[test]
+    fn reaped_child_is_not_sent_sigkill_on_escalation() {
+        // Real child exits on SIGHUP and is reaped via try_wait() before escalation fires.
+        let mut pty = spawn_and_wait_ready("trap 'exit 0' HUP; echo READY; read _");
+        pty.hangup_with_delay(Duration::from_millis(150));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(s) = pty.try_wait() {
+                break s;
+            }
+            assert!(Instant::now() < deadline, "child did not exit on SIGHUP");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status, Some(0));
+        assert!(pty.child.lock().reaped);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(pty.exit_status(), Some(Some(0)));
+
+        // Simulated concurrent reap before escalation wakes up: SIGKILL must NOT be sent.
+        let mut pty2 = spawn_and_wait_ready("trap '' HUP; echo READY; read _");
+        let pid2 = pty2.pid() as libc::pid_t;
+        pty2.hangup_with_delay(Duration::from_millis(120));
+        {
+            let mut state = pty2.child.lock();
+            state.reaped = true;
+            state.exited = Some(Some(0));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            unsafe { libc::kill(pid2, 0) },
+            0,
+            "escalation thread must not kill an already-reaped child"
+        );
+        unsafe {
+            libc::kill(-pid2, libc::SIGKILL);
+            libc::kill(pid2, libc::SIGKILL);
+            let mut st = 0;
+            libc::waitpid(pid2, &mut st, 0);
+        }
+    }
+
+    #[test]
+    fn hangup_escalates_sighup_ignoring_child_to_sigkill() {
+        let mut pty = spawn_and_wait_ready("trap '' HUP; echo READY; read _");
+        let pid = pty.pid() as libc::pid_t;
+        pty.hangup_with_delay(Duration::from_millis(60));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !pty.child.lock().reaped {
+            assert!(Instant::now() < deadline, "child was not killed and reaped");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pty.exit_status(), Some(Some(128 + libc::SIGKILL)));
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
+    }
+
+    #[test]
+    fn hangup_skips_signaling_when_birth_mismatches() {
+        // Mismatched birth at hangup() time: neither SIGHUP nor escalation fires.
+        let mut pty = spawn_and_wait_ready("trap '' HUP; echo READY; read _");
+        let pid = pty.pid() as libc::pid_t;
+        let real_birth = pty.child.lock().birth;
+        pty.child.lock().birth = Some(real_birth.unwrap_or(0).wrapping_add(1));
+        pty.hangup_with_delay(Duration::from_millis(40));
+        assert!(!pty.child.lock().escalating);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+        // Restore birth, trigger hangup, then mutate birth before escalation fires: SIGKILL skipped.
+        pty.child.lock().birth = real_birth;
+        pty.hangup_with_delay(Duration::from_millis(120));
+        assert!(pty.child.lock().escalating);
+        pty.child.lock().birth = Some(real_birth.unwrap_or(0).wrapping_add(1));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "escalation thread must not SIGKILL when birth mismatches"
+        );
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pty.try_wait().is_none() {
+            assert!(Instant::now() < deadline, "cleanup reap failed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn invalid_pid_is_guarded_in_try_wait_and_hangup() {
+        let mut pty = spawn_and_wait_ready("echo READY; read _");
+        // Test adopt-like invalid pid handling via ChildState directly on an auxiliary pipe fd.
+        let mut fds = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe { libc::close(fds[1]) };
+        let mut invalid = Pty::adopt(fds[0], 0, None, None).unwrap();
+        assert_eq!(invalid.pid(), 0);
+        assert!(invalid.live_leader().is_none());
+        invalid.hangup();
+        assert_eq!(invalid.try_wait(), Some(None));
+        // Clean up the real pty and wait for its escalation thread to reap the child.
+        pty.hangup_with_delay(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !pty.child.lock().reaped {
+            assert!(
+                Instant::now() < deadline,
+                "helper pty child was not reaped during cleanup"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn close_fds_from_closes_unkept_fds_and_preserves_keep() {
+        const SENTINEL: &str = "THURM_PTY_CLOSE_FDS_TEST";
+        if std::env::var_os(SENTINEL).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::close_fds_from_closes_unkept_fds_and_preserves_keep",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "subprocess test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        let mut keep_pipe = [0 as RawFd; 2];
+        let mut drop_pipe = [0 as RawFd; 2];
+        assert_eq!(unsafe { libc::pipe(keep_pipe.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(drop_pipe.as_mut_ptr()) }, 0);
+        let min_fd = keep_pipe[0].min(drop_pipe[0]);
+        close_fds_from(min_fd, &[keep_pipe[0]]);
+        assert_ne!(unsafe { libc::fcntl(keep_pipe[0], libc::F_GETFD) }, -1);
+        assert_eq!(unsafe { libc::fcntl(keep_pipe[1], libc::F_GETFD) }, -1);
+        assert_eq!(unsafe { libc::fcntl(drop_pipe[0], libc::F_GETFD) }, -1);
+        assert_eq!(unsafe { libc::fcntl(drop_pipe[1], libc::F_GETFD) }, -1);
+        unsafe { libc::close(keep_pipe[0]) };
     }
 }

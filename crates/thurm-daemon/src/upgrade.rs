@@ -166,17 +166,53 @@ pub fn print_check() {
     );
 }
 
+/// Strips a Linux procfs `" (deleted)"` suffix when the executable on disk has been
+/// replaced while running, verifying that a regular file now exists at the replacement path.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_deleted_exe(path: PathBuf) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    let Some(stripped) = bytes.strip_suffix(b" (deleted)") else {
+        return Ok(path);
+    };
+    if stripped.is_empty() {
+        return Err("running executable was deleted and has no path".into());
+    }
+    let candidate = PathBuf::from(std::ffi::OsStr::from_bytes(stripped));
+    match std::fs::metadata(&candidate) {
+        Ok(m) if m.is_file() => Ok(candidate),
+        Ok(_) => Err(format!(
+            "deleted executable replacement {} is not a regular file",
+            candidate.display()
+        )),
+        Err(e) => Err(format!(
+            "running executable was deleted and {} is unavailable: {e}",
+            candidate.display()
+        )),
+    }
+}
+
 /// The binary to become: the requested one, else our own path (updated in place by the app).
-fn target(socket: &Path) -> PathBuf {
+fn target(socket: &Path) -> Result<PathBuf, String> {
     let req = request_path(socket);
     let named = std::fs::read_to_string(&req)
         .ok()
         .map(|s| PathBuf::from(s.trim()))
         .filter(|p| !p.as_os_str().is_empty());
     let _ = std::fs::remove_file(&req);
-    named
-        .or_else(|| std::env::current_exe().ok())
-        .unwrap_or_else(|| PathBuf::from("thurmd"))
+    if let Some(path) = named {
+        return Ok(path);
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate running thurmd executable: {e}"))?;
+    #[cfg(target_os = "linux")]
+    {
+        resolve_deleted_exe(exe)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(exe)
+    }
 }
 
 /// Asks `exe` which hand-off versions it reads: the newest, or an error when it can't take a
@@ -252,7 +288,13 @@ pub fn perform(
     state_dir: &Path,
     log_to_file: bool,
 ) {
-    let exe = target(socket);
+    let exe = match target(socket) {
+        Ok(exe) => exe,
+        Err(e) => {
+            log::warn!("upgrade refused: {e}");
+            return;
+        }
+    };
     let version = match check(&exe) {
         Ok(v) => v.min(HANDOFF_VERSION),
         Err(e) => {
@@ -634,5 +676,37 @@ mod tests {
         assert_eq!(h.panes.len(), 1);
         assert_eq!((h.panes[0].id, h.panes[0].title.as_str()), (1, "zsh"));
         assert!(h.panes[0].resume_token.is_none());
+    }
+
+    #[test]
+    fn resolve_deleted_exe_handles_normal_valid_missing_and_dir_paths() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = std::env::temp_dir().join(format!("thurm-deleted-exe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let file = dir.join("thurmd");
+        std::fs::write(&file, b"binary").unwrap();
+        assert_eq!(resolve_deleted_exe(file.clone()), Ok(file.clone()));
+
+        let mut deleted_file_bytes = file.as_os_str().as_bytes().to_vec();
+        deleted_file_bytes.extend_from_slice(b" (deleted)");
+        let deleted_file = PathBuf::from(std::ffi::OsStr::from_bytes(&deleted_file_bytes));
+        assert_eq!(resolve_deleted_exe(deleted_file), Ok(file));
+
+        let missing = dir.join("missing");
+        let mut deleted_missing_bytes = missing.as_os_str().as_bytes().to_vec();
+        deleted_missing_bytes.extend_from_slice(b" (deleted)");
+        let deleted_missing = PathBuf::from(std::ffi::OsStr::from_bytes(&deleted_missing_bytes));
+        assert!(resolve_deleted_exe(deleted_missing).is_err());
+
+        let subdir = dir.join("subdir");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let mut deleted_dir_bytes = subdir.as_os_str().as_bytes().to_vec();
+        deleted_dir_bytes.extend_from_slice(b" (deleted)");
+        let deleted_dir = PathBuf::from(std::ffi::OsStr::from_bytes(&deleted_dir_bytes));
+        assert!(resolve_deleted_exe(deleted_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
