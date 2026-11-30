@@ -39,8 +39,6 @@ extension PaneInfo {
 }
 
 extension AppConfig {
-    func notice(for agent: AgentState) -> StateNotice { notices[agent.noticeState] ?? StateNotice() }
-
     func notice(for info: PaneInfo) -> StateNotice {
         guard let state = info.noticeState else { return StateNotice() }
         return notices[state] ?? StateNotice()

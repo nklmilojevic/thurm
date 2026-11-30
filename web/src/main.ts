@@ -130,6 +130,11 @@ export function formatProgramTooltip(p?: PaneInfo): string {
     .join("\n");
 }
 
+export function tabDotClassName(state: { status: string | null; blockedKind: BlockedKind | null }): string {
+  const effectiveStatus = state.blockedKind ? "NeedsInput" : state.status;
+  return `agent ${effectiveStatus ? statusClass(effectiveStatus) : ""}${state.blockedKind ? ` blocked-${state.blockedKind}` : ""}`.trim();
+}
+
 export function tabAgentState(
   t: Tab,
   infoMap: Map<number, PaneInfo>,
@@ -310,9 +315,8 @@ function renderTabs() {
     b.type = "button";
     b.className = `tab${i === selected ? " selected" : ""}`;
     const state = tabAgentState(t, infos);
-    const status = state.status;
     const dot = document.createElement("span");
-    dot.className = `agent ${status ? statusClass(status) : ""}${state.blockedKind ? ` blocked-${state.blockedKind}` : ""}`;
+    dot.className = tabDotClassName(state);
     const title = document.createElement("span");
     title.className = "title";
     title.textContent = tabTitle(t);

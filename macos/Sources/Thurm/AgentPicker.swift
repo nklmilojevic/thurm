@@ -26,7 +26,7 @@ struct AgentPane: Sendable {
     }
 
     /// Its status in words ("Needs your permission to use Bash", "Done in 2m").
-    var statusDetail: String { agent.statusDetail }
+    var statusDetail: String { agent.statusDetail(blockedKind: info.blockedKind) }
 }
 
 extension SessionManager {

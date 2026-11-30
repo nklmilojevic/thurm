@@ -306,4 +306,214 @@ final class ProgramStatusTests: XCTestCase {
         XCTAssertEqual(summary.agentName, "terraform")
         XCTAssertEqual(summary.detail, "Approve apply?")
     }
+
+    func testSessionPaneUpdatePlanHandlesProgramProgressOnlyAndBlockedKindTransitions() throws {
+        func makePane(kind: String?, progProgress: Int?, paneProgress: Int? = nil) throws -> PaneInfo {
+            var prog: [String: Any] = [
+                "id": "deploy",
+                "state": "blocked",
+                "app": "terraform",
+                "title": "Prod",
+                "message": "Proceed?",
+                "seen": false,
+            ]
+            if let kind { prog["kind"] = kind }
+            if let progProgress { prog["progress"] = progProgress }
+            var json: [String: Any] = [
+                "id": 77,
+                "title": "terraform",
+                "alive": true,
+                "agent": [
+                    "name": "terraform",
+                    "kind": "terraform",
+                    "status": "NeedsInput",
+                    "message": "Proceed?",
+                    "hooked": true,
+                ] as [String: Any],
+                "programs": [prog],
+            ]
+            if let paneProgress {
+                json["progress"] = ["state": "normal", "percent": paneProgress] as [String: Any]
+            }
+            return try XCTUnwrap(PaneInfo(json: json))
+        }
+
+        let q40 = try makePane(kind: "question", progProgress: 40)
+        let q80 = try makePane(kind: "question", progProgress: 80)
+        let p40 = try makePane(kind: "permission", progProgress: 40)
+        let p80 = try makePane(kind: "permission", progProgress: 80)
+
+        // ProgramRecord.progress tick alone stays progress-only (no full sidebar or header refresh).
+        let progTickOnly = SessionPaneUpdatePlan.plan(
+            old: q40, new: q80, hasLiveTab: true, isSelectedTab: true,
+            sidebarAllWorkspaces: false, sidebarByHost: false, sidebarActiveOnly: true,
+            isFocused: false, iconChanged: false
+        )
+        XCTAssertTrue(progTickOnly.progressChanged)
+        XCTAssertFalse(progTickOnly.nonProgressDisplayChanged)
+        XCTAssertTrue(progTickOnly.isProgressOnly)
+        XCTAssertFalse(progTickOnly.shouldRefreshHeadersAndToast)
+        XCTAssertFalse(progTickOnly.shouldClearSeenAlert)
+        XCTAssertFalse(progTickOnly.needsFullSidebarRefresh)
+        XCTAssertTrue(progTickOnly.shouldAttemptInPlaceSidebarProgress)
+
+        // PaneInfo.progress tick alone alongside unchanged programs also stays progress-only.
+        let paneTick = try makePane(kind: "question", progProgress: 40, paneProgress: 90)
+        let paneTickOnly = SessionPaneUpdatePlan.plan(
+            old: q40, new: paneTick, hasLiveTab: true, isSelectedTab: true,
+            sidebarAllWorkspaces: false, sidebarByHost: false, sidebarActiveOnly: false,
+            isFocused: false, iconChanged: false
+        )
+        XCTAssertTrue(paneTickOnly.isProgressOnly)
+        XCTAssertFalse(paneTickOnly.nonProgressDisplayChanged)
+        XCTAssertFalse(paneTickOnly.shouldRefreshHeadersAndToast)
+
+        // Question -> Permission without progress tick refreshes headers/sidebar and clears seen alert.
+        let promoted = SessionPaneUpdatePlan.plan(
+            old: q40, new: p40, hasLiveTab: true, isSelectedTab: true,
+            sidebarAllWorkspaces: false, sidebarByHost: false, sidebarActiveOnly: false,
+            isFocused: false, iconChanged: false
+        )
+        XCTAssertTrue(promoted.nonProgressDisplayChanged)
+        XCTAssertFalse(promoted.isProgressOnly)
+        XCTAssertTrue(promoted.shouldRefreshHeadersAndToast)
+        XCTAssertTrue(promoted.shouldClearSeenAlert)
+        XCTAssertTrue(promoted.needsFullSidebarRefresh)
+
+        // Question -> Permission WITH a simultaneous progress tick is NOT progress-only.
+        let promotedWithTick = SessionPaneUpdatePlan.plan(
+            old: q40, new: p80, hasLiveTab: true, isSelectedTab: true,
+            sidebarAllWorkspaces: false, sidebarByHost: false, sidebarActiveOnly: false,
+            isFocused: false, iconChanged: false
+        )
+        XCTAssertTrue(promotedWithTick.nonProgressDisplayChanged)
+        XCTAssertFalse(promotedWithTick.isProgressOnly)
+        XCTAssertTrue(promotedWithTick.shouldRefreshHeadersAndToast)
+        XCTAssertTrue(promotedWithTick.shouldClearSeenAlert)
+        XCTAssertTrue(promotedWithTick.needsFullSidebarRefresh)
+    }
+
+    func testDockBadgeRoutesBlockedKindThroughPaneNoticeState() throws {
+        _ = NSApplication.shared
+        let manager = SessionManager.shared
+        let savedConfig = manager.config
+        let key = PaneKey.local(900_751)
+        let savedPane = manager.panes[key]
+        defer {
+            manager.panes[key] = savedPane
+            manager.config = savedConfig
+            manager.updateDockBadge()
+        }
+
+        let cfg = AppConfig()
+        cfg.notices[.waiting] = StateNotice(tabIndicator: true, notify: true, badge: false, sound: "none")
+        cfg.notices[.blocked] = StateNotice(tabIndicator: true, notify: true, badge: true, sound: "none")
+        manager.config = cfg
+        manager.panes[key] = nil
+        manager.updateDockBadge()
+        let baseline = Int(NSApp.dockTile.badgeLabel ?? "") ?? 0
+
+        func payload(kind: String) -> [String: Any] {
+            [
+                "id": NSNumber(value: key.id),
+                "title": "terraform",
+                "alive": true,
+                "agent": [
+                    "name": "terraform",
+                    "kind": "terraform",
+                    "status": "NeedsInput",
+                    "message": "Proceed?",
+                    "hooked": true,
+                ] as [String: Any],
+                "programs": [
+                    [
+                        "id": "deploy",
+                        "state": "blocked",
+                        "kind": kind,
+                        "app": "terraform",
+                        "message": "Proceed?",
+                        "seen": false,
+                    ] as [String: Any],
+                ],
+            ]
+        }
+
+        manager.coreDidReceiveEvent("PaneInfo", payload: payload(kind: "question"), host: localHost)
+        XCTAssertFalse(cfg.notice(for: try XCTUnwrap(manager.panes[key])).badge)
+        XCTAssertEqual(Int(NSApp.dockTile.badgeLabel ?? "") ?? 0, baseline)
+
+        manager.coreDidReceiveEvent("PaneInfo", payload: payload(kind: "permission"), host: localHost)
+        XCTAssertTrue(cfg.notice(for: try XCTUnwrap(manager.panes[key])).badge)
+        XCTAssertEqual(Int(NSApp.dockTile.badgeLabel ?? "") ?? 0, baseline + 1)
+    }
+
+    func testAgentPaneHoverCardSidebarAndNavigationPickerSurfaceBlockedKindFallbacks() throws {
+        _ = NSApplication.shared
+        let manager = SessionManager.shared
+        let savedPanes = manager.panes
+        let savedWorkspaces = manager.workspaces
+        defer {
+            manager.panes = savedPanes
+            manager.workspaces = savedWorkspaces
+        }
+
+        func makeBlockedPane(id: UInt64, kind: String?) throws -> PaneInfo {
+            var prog: [String: Any] = [
+                "id": "job-\(id)",
+                "state": "blocked",
+                "seen": false,
+            ]
+            if let kind { prog["kind"] = kind }
+            return try XCTUnwrap(PaneInfo(json: [
+                "id": id,
+                "title": "cli",
+                "alive": true,
+                "agent": [
+                    "name": "cli",
+                    "kind": "cli",
+                    "status": "NeedsInput",
+                    "hooked": true,
+                ] as [String: Any],
+                "programs": [prog],
+            ]))
+        }
+
+        let cases: [(UInt64, String?, String)] = [
+            (910_001, "permission", "Needs permission"),
+            (910_002, "question", "Needs answer"),
+            (910_003, "auth", "Needs authentication"),
+            (910_004, nil, "Needs input"),
+        ]
+
+        var panesMap: [PaneKey: PaneInfo] = [:]
+        var hiddenTabs: [TabLayout] = []
+        for (id, kind, expected) in cases {
+            let key = PaneKey.local(id)
+            let info = try makeBlockedPane(id: id, kind: kind)
+            let agent = try XCTUnwrap(info.agent)
+            panesMap[key] = info
+            manager.panes[key] = info
+            hiddenTabs.append(TabLayout(title: nil, root: .pane(key), focused: id, zoomed: nil))
+
+            let agentPane = AgentPane(pane: key, info: info, agent: agent, controller: nil, hidden: nil)
+            XCTAssertEqual(agentPane.statusDetail, expected)
+
+            let row = TabSidebarViewController.agentRow(agentPane, selected: false, workspace: nil)
+            XCTAssertTrue(row.subtitle?.contains(expected) == true, "sidebar subtitle missing \(expected): \(row.subtitle ?? "")")
+
+            let hover = HoverCardModel.make(
+                root: .leaf(key), focused: key, zoomed: nil, titleOverride: nil, host: localHost, panes: panesMap
+            )
+            XCTAssertEqual(hover.panes.first?.detail, expected)
+        }
+
+        let ws = Workspace(id: 910_000, name: "BlockedKindTestWS", hiddenTabs: hiddenTabs, host: localHost)
+        manager.workspaces.append(ws)
+        let targets = manager.navigationTargets()
+        for (id, _, expected) in cases {
+            let key = PaneKey.local(id)
+            let paneTarget = try XCTUnwrap(targets.first { $0.destination == .pane(key) })
+            XCTAssertTrue(paneTarget.detail.contains(expected), "navigation target missing \(expected): \(paneTarget.detail)")
+        }
+    }
 }

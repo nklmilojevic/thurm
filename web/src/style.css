@@ -76,11 +76,11 @@ button:hover { filter: brightness(1.15); }
 .agent { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .agent.working { background: var(--accent); }
 .agent.needs-input { background: var(--warn); }
-.agent.needs-input.blocked-permission { background: var(--error); }
-.agent.needs-input.blocked-question { background: var(--warn); }
-.agent.needs-input.blocked-auth { background: var(--warn); box-shadow: 0 0 0 1px var(--text); }
 .agent.done, .agent.idle { background: var(--ok); }
 .agent.error { background: var(--error); }
+.agent.blocked-permission { background: var(--error); }
+.agent.blocked-question { background: var(--warn); }
+.agent.blocked-auth { background: var(--warn); box-shadow: 0 0 0 1px var(--text); }
 
 #program-status { border-top: 1px solid var(--overlay); max-height: 28%; overflow-y: auto; }
 #program-status[hidden] { display: none; }

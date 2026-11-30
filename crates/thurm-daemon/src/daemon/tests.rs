@@ -3147,6 +3147,21 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
         seen: false,
     };
 
+    let wait_hook_log = |expected: &[&str]| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let logged = std::fs::read_to_string(&hook_log).unwrap_or_default();
+            if logged.lines().collect::<Vec<_>>() == expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unexpected hook log (expected {expected:?}): {logged:?}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
     // 1. Question -> Waiting (NoticeKind::NeedsInput, hook agent_waiting).
     let events = {
         let p = daemon.pane(pane).unwrap();
@@ -3175,6 +3190,7 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
     let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(json["body"], "is waiting for input");
     assert!(json["permission"].is_null(), "PUSH-1 violated: {raw}");
+    wait_hook_log(&["waiting"]);
 
     // 2. Question -> Permission with identical message/title/app still notifies and promotes to Blocked.
     let events = {
@@ -3196,6 +3212,7 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
             ..
         }
     ));
+    wait_hook_log(&["waiting", "blocked"]);
 
     // 3. On a fresh pane (outside the 30s push quiet window), BlockedKind::Permission pushes
     //    `NoticeKind::Permission` copy ("asks for permission") with `permission: null` (PUSH-1).
@@ -3230,15 +3247,7 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
     assert_eq!(json["body"], "asks for permission");
     assert!(json["permission"].is_null(), "PUSH-1 violated: {raw}");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let logged = std::fs::read_to_string(&hook_log).unwrap_or_default();
-        if logged.lines().collect::<Vec<_>>() == ["waiting", "blocked", "blocked"] {
-            break;
-        }
-        assert!(Instant::now() < deadline, "unexpected hook log: {logged:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_hook_log(&["waiting", "blocked", "blocked"]);
 
     daemon.close_pane(pane);
     daemon.close_pane(pane2);

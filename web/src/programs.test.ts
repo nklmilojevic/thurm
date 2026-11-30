@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import type { Tab } from "./layout";
 import {
   type PaneInfo,
@@ -9,6 +10,7 @@ import {
   leadProgram,
   programBlockedKind,
   tabAgentState,
+  tabDotClassName,
 } from "./main";
 
 test("leadProgram skips seen records, ranks blocked > error > working > done > idle, and breaks ties by latest", () => {
@@ -141,4 +143,56 @@ test("tabAgentState prefers blocked permission over non-permission blocked acros
   const permThenPlain = tabAgentState(split(1, 3), infoMap);
   expect(permThenPlain.blockedKind).toBe("permission");
   expect(permThenPlain.lead?.id).toBe("deploy");
+});
+
+test("tabDotClassName and style.css surface blockedKind even when agent status is absent or not NeedsInput", () => {
+  const noAgentBlocked: PaneInfo = {
+    id: 10,
+    title: "terraform",
+    programs: [{ id: "eu-west", state: "blocked", kind: "permission", message: "Approve?", seen: false }],
+  };
+  const workingAuth: PaneInfo = {
+    id: 11,
+    title: "gh",
+    agent: { status: "Working", name: "gh", permission: null },
+    programs: [{ id: "gh-login", state: "blocked", kind: "auth", message: "Authenticate", seen: false }],
+  };
+  const doneQuestion: PaneInfo = {
+    id: 12,
+    title: "cli",
+    agent: { status: "Done", name: "cli", permission: null },
+    programs: [{ id: "q", state: "blocked", kind: "question", message: "Region?", seen: false }],
+  };
+
+  const tabFor = (id: number): Tab => ({ workspace: "Work", root: { type: "pane", id }, focused: id });
+  const map = new Map<number, PaneInfo>([
+    [10, noAgentBlocked],
+    [11, workingAuth],
+    [12, doneQuestion],
+  ]);
+
+  const s10 = tabAgentState(tabFor(10), map);
+  expect(s10.status).toBeNull();
+  expect(s10.blockedKind).toBe("permission");
+  expect(tabDotClassName(s10)).toBe("agent needs-input blocked-permission");
+
+  const s11 = tabAgentState(tabFor(11), map);
+  expect(s11.status).toBe("Working");
+  expect(s11.blockedKind).toBe("auth");
+  expect(tabDotClassName(s11)).toBe("agent needs-input blocked-auth");
+
+  const s12 = tabAgentState(tabFor(12), map);
+  expect(s12.status).toBe("Done");
+  expect(s12.blockedKind).toBe("question");
+  expect(tabDotClassName(s12)).toBe("agent needs-input blocked-question");
+
+  expect(tabDotClassName({ status: "Done", blockedKind: null })).toBe("agent done");
+  expect(tabDotClassName({ status: null, blockedKind: null })).toBe("agent");
+
+  const css = readFileSync(new URL("./style.css", import.meta.url), "utf8");
+  expect(css).toContain(".agent.blocked-permission");
+  expect(css).toContain(".agent.blocked-question");
+  expect(css).toContain(".agent.blocked-auth");
+  expect(css).not.toContain(".agent.needs-input.blocked-");
+  expect(css.indexOf(".agent.done, .agent.idle")).toBeLessThan(css.indexOf(".agent.blocked-permission"));
 });
