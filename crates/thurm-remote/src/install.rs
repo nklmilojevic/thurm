@@ -587,21 +587,8 @@ fn open_unpacked_regular(dir: &Path, name: &str) -> std::io::Result<Option<std::
 }
 
 fn read_unpacked_file(dir: &Path, name: &str) -> Result<Vec<u8>, InstallError> {
-    let mut file = open_unpacked_regular(dir, name)
-        .map_err(|e| InstallError::Failed(format!("cannot open {name}: {e}")))?
-        .ok_or_else(|| InstallError::Failed(format!("the archive has no {name}")))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| InstallError::Failed(format!("cannot stat {name}: {e}")))?;
-    if !meta.is_file() {
-        return Err(InstallError::Failed(format!(
-            "the archive entry {name} is not a regular file"
-        )));
-    }
-    let mut out = Vec::new();
-    file.read_to_end(&mut out)
-        .map_err(|e| InstallError::Failed(format!("cannot read {name}: {e}")))?;
-    Ok(out)
+    read_optional_unpacked_file(dir, name)?
+        .ok_or_else(|| InstallError::Failed(format!("the archive has no {name}")))
 }
 
 fn read_optional_unpacked_file(dir: &Path, name: &str) -> Result<Option<Vec<u8>>, InstallError> {

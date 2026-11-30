@@ -230,7 +230,7 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> Vec<ManagedSupe
         .filter(|name| !wanted.contains_key(*name))
         .cloned()
         .collect();
-    let mut removed: Vec<ManagedSupervisor> = gone
+    let removed: Vec<ManagedSupervisor> = gone
         .iter()
         .filter_map(|n| m.supervisors.remove(n))
         .collect();
@@ -290,7 +290,6 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> Vec<ManagedSupe
             }
         }
     }
-    removed.shrink_to_fit();
     removed
 }
 
@@ -303,13 +302,16 @@ fn stop_later(supervisors: Vec<ManagedSupervisor>) {
     for s in &supervisors {
         s.stopped.store(true, Ordering::Release);
     }
+    let slot = Arc::new(Mutex::new(Some(supervisors)));
+    let theirs = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("remote-stop".into())
-        .spawn(move || drop(supervisors));
+        .spawn(move || drop(theirs.lock().take()));
     if let Err(e) = spawned {
         log::warn!("cannot stop remote tunnels in the background: {e}");
-        // `MANAGER.lock()` is not held here, so the moved `supervisors` drop cleanly with the
-        // rejected closure without deadlocking or leaking.
+        // Do not synchronously block the caller (e.g., macOS UI main thread) joining tunnel
+        // threads if thread creation fails; `stopped == true` still prevents stale callbacks.
+        std::mem::forget(slot.lock().take());
     }
 }
 
@@ -1184,6 +1186,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_config_stops_no_tunnel() {
+        let _serial = REMOTE_CB_TEST_LOCK.lock();
         let remote = |name: &str| thurm_config::RemoteConfig {
             name: name.into(),
             host: "me@nowhere".into(),
@@ -1223,6 +1226,7 @@ mod tests {
 
     #[test]
     fn a_move_the_tunnel_cannot_take_does_not_shut_its_forwards_out_for_good() {
+        let _serial = REMOTE_CB_TEST_LOCK.lock();
         // A name of its own: the app's forwards are shared by these tests.
         let name = "bad-move";
         let remote = |host: &str| thurm_config::RemoteConfig {
@@ -1601,8 +1605,11 @@ mod tests {
         assert!(gen2 > gen1);
 
         // Simulate a late callback from generation 1 after replacement: it must be suppressed.
+        // `start_with_config` already drained `FORWARD_CB` readers before returning, so `log1`
+        // must receive zero further callbacks, whereas `log2` may asynchronously receive the new
+        // supervisor's initial `"phase":"disabled"` notification (assert on sentinels, not total
+        // length).
         let count1_before = log1.0.lock().len();
-        let count2_before = log2.0.lock().len();
         {
             let guard = FORWARD_CB.read();
             if let Some(target) = *guard
@@ -1616,15 +1623,35 @@ mod tests {
                 emit(target.cb, target.ctx, r#"{"name":"live-gen2"}"#);
             }
         }
-        assert_eq!(log1.0.lock().len(), count1_before);
-        assert_eq!(log2.0.lock().len(), count2_before + 1);
-        assert!(
-            log2.0.lock().iter().any(|s| s.contains("live-gen2")),
-            "{:?}",
-            *log2.0.lock()
-        );
+        let assert_logs = || {
+            let l1 = log1.0.lock();
+            let l2 = log2.0.lock();
+            assert_eq!(l1.len(), count1_before, "{:?}", *l1);
+            assert_eq!(
+                l1.iter()
+                    .filter(|s| s.contains("stale-gen1") || s.contains("live-gen2"))
+                    .count(),
+                0,
+                "{:?}",
+                *l1
+            );
+            assert_eq!(
+                l2.iter().filter(|s| s.contains("stale-gen1")).count(),
+                0,
+                "{:?}",
+                *l2
+            );
+            assert_eq!(
+                l2.iter().filter(|s| s.contains("live-gen2")).count(),
+                1,
+                "{:?}",
+                *l2
+            );
+        };
+        assert_logs();
 
         thurm_remotes_stop();
+        assert_logs();
         unsafe {
             drop(Arc::from_raw(raw1 as *const LogCtx));
             drop(Arc::from_raw(raw2 as *const LogCtx));

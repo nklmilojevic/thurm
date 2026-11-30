@@ -1852,6 +1852,13 @@ pub unsafe extern "C" fn thurm_grid_lock_for(
     unsafe { grid_lock_inner(client, pane, Some(last_generation), info, cells) }
 }
 
+/// Runs `f` against `pane`'s current (most recently locked) grid.
+///
+/// Under the backwards-compatible `(client, pane)` accessor signature, `thurm_grid_cluster`,
+/// `thurm_grid_clusters`, `thurm_grid_peek`, `thurm_grid_peek_cluster`, `thurm_grid_link`, and
+/// `thurm_grid_images` read from `current`, while any previously locked retired grids (e.g.,
+/// displaced across `PaneClosed` + pane-ID reuse) remain pinned in `LockedGrid::retired` and
+/// memory-safe until all overlapping readers call `thurm_grid_unlock()`.
 fn with_locked_grid<R>(
     client: *mut thurm_client,
     pane: u64,
@@ -3821,7 +3828,7 @@ mod tests {
                 cell_width: 8,
                 cell_height: 16,
             },
-            state: b"OLD-GRID".to_vec(),
+            state: "OLD-GRID e\u{0301}".as_bytes().to_vec(),
         });
         d.sync();
 
@@ -3830,6 +3837,12 @@ mod tests {
         let mut cells1: *const thurm_cell = std::ptr::null();
         assert!(unsafe { thurm_grid_lock(d.client, 1, &mut info1, &mut cells1) });
         let old_slot_weak = Arc::downgrade(shared.grids.lock().get(&1).unwrap());
+        let old_cluster = unsafe { thurm_grid_cluster(d.client, 1, 0, 9) };
+        assert!(!old_cluster.is_null());
+        assert_eq!(
+            unsafe { CStr::from_ptr(old_cluster) }.to_str().unwrap(),
+            "e\u{0301}"
+        );
 
         // Deliver PaneClosed while reader 1 still holds `cells1`.
         d.push(Event::PaneClosed { pane: 1 });
@@ -3850,7 +3863,7 @@ mod tests {
                 cell_width: 8,
                 cell_height: 16,
             },
-            state: b"NEW-GRID".to_vec(),
+            state: "NEW-GRID a\u{0308}".as_bytes().to_vec(),
         });
         d.sync();
 
@@ -3866,6 +3879,17 @@ mod tests {
         };
         assert_eq!(read_prefix(cells1, 8), "OLD-GRID");
         assert_eq!(read_prefix(cells2, 8), "NEW-GRID");
+        let new_cluster = unsafe { thurm_grid_cluster(d.client, 1, 0, 9) };
+        assert!(!new_cluster.is_null());
+        assert_ne!(new_cluster, old_cluster);
+        assert_eq!(
+            unsafe { CStr::from_ptr(new_cluster) }.to_str().unwrap(),
+            "a\u{0308}"
+        );
+        assert_eq!(
+            unsafe { CStr::from_ptr(old_cluster) }.to_str().unwrap(),
+            "e\u{0301}"
+        );
         assert!(old_slot_weak.upgrade().is_some());
 
         // First unlock must keep both slots alive.
@@ -3875,6 +3899,10 @@ mod tests {
             "old slot dropped on first unlock"
         );
         assert_eq!(read_prefix(cells1, 8), "OLD-GRID");
+        assert_eq!(
+            unsafe { CStr::from_ptr(old_cluster) }.to_str().unwrap(),
+            "e\u{0301}"
+        );
 
         // Second unlock drops the retired slot cleanly.
         unsafe { thurm_grid_unlock(d.client, 1) };

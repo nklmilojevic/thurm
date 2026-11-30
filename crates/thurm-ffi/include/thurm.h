@@ -443,6 +443,13 @@ bool thurm_grid_lock(thurm_client *client, thurm_pane_id pane, thurm_grid_info *
 bool thurm_grid_lock_for(thurm_client *client, thurm_pane_id pane, uint64_t last_generation,
                          thurm_grid_info *info, const thurm_cell **cells);
 
+/* Grid accessors below (`thurm_grid_cluster`, `thurm_grid_clusters`, `thurm_grid_peek`,
+ * `thurm_grid_peek_cluster`, `thurm_grid_link`, `thurm_grid_images`) use the backwards-compatible
+ * `(client, pane)` signature and reflect the current (most recently locked) grid for `pane`.
+ * Any previously locked retired grids (e.g., displaced across `PaneClosed` and pane-ID reuse
+ * while an earlier reader still holds `cells` or borrowed pointers) remain pinned and memory-safe
+ * until all overlapping readers call `thurm_grid_unlock()`. */
+
 /* While locked: the full grapheme cluster at (row, col) when it has combining characters
  * (emoji ZWJ sequences, accents), else NULL. */
 const char *thurm_grid_cluster(thurm_client *client, thurm_pane_id pane, uint16_t row,
