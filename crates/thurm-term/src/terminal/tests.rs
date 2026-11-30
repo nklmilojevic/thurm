@@ -2794,7 +2794,7 @@ fn capture_and_last_command_clamp_huge_line_counts() {
 fn scrollback_byte_budget_bounds_heavy_lines() {
     let lines = 1_000;
     let size = PaneSize {
-        cols: 2_000,
+        cols: 80,
         rows: 24,
         cell_width: 10,
         cell_height: 20,
@@ -2806,18 +2806,88 @@ fn scrollback_byte_budget_bounds_heavy_lines() {
             ..EngineConfig::default()
         },
     );
-    // 2,000 lines at 2,000 cols (>24 MiB) hits the 16 MiB byte budget before the 1,512-line cap.
+    // At 80 cols and 1,000 lines, the byte budget is 16 MiB while the line cap is 1,512.
+    // Write 1,500 short lines stuffed with unique long OSC 8 links and combining clusters
+    // so memory exceeds 16 MiB before the line cap is reached.
     let cluster = "e\u{301}\u{302}\u{303}";
-    for i in 0..2_000 {
-        let row = format!(
-            "\x1b]8;;https://example.invalid/{i}/{}\x07{cluster} row {i}\x1b]8;;\x07\r\n",
-            "x".repeat(200)
-        );
+    let pad = "x".repeat(1_200);
+    for i in 0..1_500 {
+        let mut row = String::new();
+        for c in 0..16 {
+            use std::fmt::Write;
+            let _ = write!(
+                row,
+                "\x1b]8;;https://example.invalid/{i}/{c}/{pad}\x07{cluster}\x1b]8;;\x07"
+            );
+        }
+        row.push_str("\r\n");
         t.advance(row.as_bytes());
     }
     assert!(
         t.vt.history() < lines,
         "byte cap should prune heavy history ({} < {lines})",
         t.vt.history()
+    );
+}
+
+#[test]
+fn wide_large_scrollback_is_not_pruned_at_64_mib() {
+    let lines = 10_000;
+    let narrow = PaneSize {
+        cols: 80,
+        rows: 24,
+        cell_width: 10,
+        cell_height: 20,
+    };
+    let wide = PaneSize {
+        cols: 1_000,
+        rows: 24,
+        cell_width: 10,
+        cell_height: 20,
+    };
+    let mut t = Terminal::new(
+        narrow,
+        EngineConfig {
+            scrollback: lines,
+            ..EngineConfig::default()
+        },
+    );
+    // Start narrow (80-col budget ~51 MiB), then widen to 1,000 cols (budget 512 MiB).
+    t.resize(wide);
+    let out: String = (0..lines + 200).map(|i| format!("row {i}\r\n")).collect();
+    t.advance(out.as_bytes());
+    assert!(
+        t.vt.history() >= lines,
+        "widened large scrollback should keep configured lines ({} >= {lines})",
+        t.vt.history()
+    );
+    // Temporary narrowing must not lower the budget and prune existing pages.
+    t.resize(narrow);
+    assert!(
+        t.vt.history() >= lines,
+        "narrowing after widening should not prune scrollback ({} >= {lines})",
+        t.vt.history()
+    );
+
+    // Populating an 80-col pane BEFORE widening to 1,000 cols must retain all lines across
+    // resize/reflow (the budget must rise before libghostty-vt resizes pages).
+    let mut pre = Terminal::new(
+        narrow,
+        EngineConfig {
+            scrollback: lines,
+            ..EngineConfig::default()
+        },
+    );
+    pre.advance(out.as_bytes());
+    let before = pre.vt.history();
+    assert!(
+        before >= lines,
+        "pre-populated narrow scrollback should keep configured lines ({before} >= {lines})"
+    );
+    pre.resize(wide);
+    assert_eq!(
+        pre.vt.history(),
+        before,
+        "widening a populated 80-col pane to 1,000 cols must not prune scrollback"
     );
 }

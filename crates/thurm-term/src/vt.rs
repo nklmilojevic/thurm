@@ -38,6 +38,9 @@ pub struct Effects {
 /// A libghostty-vt terminal.
 pub struct Vt {
     raw: ffi::Terminal,
+    /// Configured scrollback line count and peak column width since the last `set_scrollback`.
+    scrollback: usize,
+    scrollback_cols: u16,
     /// Heap-allocated so the userdata pointer libghostty-vt keeps stays valid when `Vt` moves.
     effects: Box<Effects>,
     /// Reused to list kitty graphics placements.
@@ -362,14 +365,15 @@ fn version_number(v: &str) -> u16 {
 impl Vt {
     /// A terminal keeping at least `scrollback` lines of history.
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
         let mut raw: ffi::Terminal = ptr::null_mut();
-        let r =
-            unsafe { ffi::ghostty_terminal_new(ptr::null(), &mut raw, cols.max(1), rows.max(1)) };
+        let r = unsafe { ffi::ghostty_terminal_new(ptr::null(), &mut raw, cols, rows) };
         assert!(
             r == ffi::Result::SUCCESS && !raw.is_null(),
             "ghostty_terminal_new failed ({r})"
         );
-        set_scrollback(raw, scrollback);
+        set_scrollback(raw, scrollback, cols);
         install_png_decoder();
         let mut placements: ffi::KittyGraphicsPlacementIterator = ptr::null_mut();
         unsafe {
@@ -389,6 +393,8 @@ impl Vt {
         unsafe { ffi::ghostty_selection_gesture_new(ptr::null(), &mut gesture) };
         let mut vt = Self {
             raw,
+            scrollback,
+            scrollback_cols: cols,
             effects: Box::default(),
             placements,
             gesture,
@@ -464,14 +470,15 @@ impl Vt {
             cell_width,
             cell_height,
         };
+        let cols = cols.max(1);
+        // Raise the byte budget before resizing when widening so reflow does not prune
+        // existing pages against the old narrower cap; never lower on narrow splits.
+        if cols > self.scrollback_cols {
+            self.scrollback_cols = cols;
+            set_scrollback(self.raw, self.scrollback, cols);
+        }
         unsafe {
-            ffi::ghostty_terminal_resize(
-                self.raw,
-                cols.max(1),
-                rows.max(1),
-                cell_width,
-                cell_height,
-            );
+            ffi::ghostty_terminal_resize(self.raw, cols, rows.max(1), cell_width, cell_height);
         }
     }
 
@@ -751,7 +758,10 @@ impl Vt {
 impl Vt {
     /// Keep at least `lines` of scrollback (0: none).
     pub fn set_scrollback(&mut self, lines: usize) {
-        set_scrollback(self.raw, lines);
+        self.scrollback = lines;
+        let cols = self.cols().max(1);
+        self.scrollback_cols = cols;
+        set_scrollback(self.raw, lines, cols);
     }
 
     /// The cursor a program gets by default, and back with DECSCUSR 0.
@@ -1965,7 +1975,19 @@ pub struct RenderCursor {
 pub use ffi::CursorStyle;
 pub use ffi::CursorStyle as CursorVisual;
 
-fn set_scrollback(raw: ffi::Terminal, lines: usize) {
+/// Byte budget for `lines` of scrollback at `cols` columns, clamped to `[16 MiB, 512 MiB]`.
+fn scrollback_max_bytes(lines: usize, cols: u16) -> usize {
+    if lines == 0 {
+        return 0;
+    }
+    let max_lines = lines.saturating_add(512);
+    let per_row = usize::from(cols.max(1)).saturating_mul(64).max(4096);
+    max_lines
+        .saturating_mul(per_row)
+        .clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
+}
+
+fn set_scrollback(raw: ffi::Terminal, lines: usize, cols: u16) {
     // libghostty-vt prunes whole pages (a few hundred rows), so the limit gets a page of
     // margin to keep at least `lines` lines.
     let max_lines = if lines == 0 {
@@ -1973,13 +1995,7 @@ fn set_scrollback(raw: ffi::Terminal, lines: usize) {
     } else {
         lines.saturating_add(512)
     };
-    let max_bytes = if lines == 0 {
-        0
-    } else {
-        max_lines
-            .saturating_mul(8192)
-            .clamp(16 * 1024 * 1024, 64 * 1024 * 1024)
-    };
+    let max_bytes = scrollback_max_bytes(lines, cols);
     unsafe {
         ffi::ghostty_terminal_set(
             raw,
@@ -2476,5 +2492,93 @@ mod tests {
             assert!(!out.contains("secret"), "trim={trim}: {out:?}");
             assert_eq!(out, "ok        end");
         }
+    }
+
+    #[test]
+    fn scrollback_max_bytes_scales_with_lines_and_width() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(scrollback_max_bytes(0, 0), 0);
+        assert_eq!(scrollback_max_bytes(0, 80), 0);
+        assert_eq!(scrollback_max_bytes(0, 600), 0);
+
+        // Small configs clamp up to the 16 MiB floor.
+        assert_eq!(scrollback_max_bytes(1_000, 80), 16 * MIB);
+
+        // Wide panes scale proportionally above 16 MiB.
+        assert_eq!(scrollback_max_bytes(1_000, 600), 1_512 * 600 * 64);
+        assert!(scrollback_max_bytes(1_000, 600) > 16 * MIB);
+
+        // Large configs scale well past the old 64 MiB cap up to 512 MiB.
+        let large_80 = scrollback_max_bytes(100_000, 80);
+        assert_eq!(large_80, 100_512 * 80 * 64);
+        assert!(large_80 > 64 * MIB && large_80 < 512 * MIB);
+        assert_eq!(scrollback_max_bytes(100_000, 200), 512 * MIB);
+
+        // Extreme values saturate cleanly at 512 MiB without overflow.
+        assert_eq!(scrollback_max_bytes(usize::MAX, u16::MAX), 512 * MIB);
+        assert_eq!(scrollback_max_bytes(usize::MAX, 0), 512 * MIB);
+    }
+
+    #[test]
+    fn vt_resize_updates_scrollback_cols_only_when_widening() {
+        assert_eq!(Vt::new(0, 0, 10_000).scrollback_cols, 1);
+
+        let mut vt = Vt::new(80, 24, 10_000);
+        assert_eq!(vt.scrollback_cols, 80);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(10_000, 80))
+        );
+
+        vt.resize(40, 24, 10, 20);
+        assert_eq!(vt.cols(), 40);
+        assert_eq!(vt.scrollback_cols, 80);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(10_000, 80))
+        );
+
+        vt.resize(300, 24, 10, 20);
+        assert_eq!(vt.cols(), 300);
+        assert_eq!(vt.scrollback_cols, 300);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(10_000, 300))
+        );
+
+        vt.resize(120, 24, 10, 20);
+        assert_eq!(vt.scrollback_cols, 300);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(10_000, 300))
+        );
+
+        vt.set_scrollback(20_000);
+        assert_eq!(vt.scrollback, 20_000);
+        assert_eq!(vt.scrollback_cols, 120);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(20_000, 120))
+        );
+
+        // Verify a widened wide pane with > 64 MiB of resident scrollback is not pruned.
+        let mut wide = Vt::new(80, 24, 10_000);
+        wide.resize(1_000, 24, 10, 20);
+        let out: String = (0..10_200).map(|i| format!("row {i}\r\n")).collect();
+        wide.write(out.as_bytes());
+        let mut mem = ffi::TerminalMemoryUsage {
+            size: std::mem::size_of::<ffi::TerminalMemoryUsage>(),
+            ..Default::default()
+        };
+        let r = unsafe {
+            ffi::ghostty_terminal_get(
+                wide.raw(),
+                ffi::TerminalData::MEMORY_USAGE,
+                (&mut mem as *mut ffi::TerminalMemoryUsage).cast(),
+            )
+        };
+        assert_eq!(r, ffi::Result::SUCCESS);
+        assert!(mem.primary_resident_bytes > 64 * 1024 * 1024);
+        assert!(wide.history() >= 10_000);
     }
 }
