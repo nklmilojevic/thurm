@@ -1472,6 +1472,109 @@ process.env.THURM_BIN_DIR = path.join(baseDir, "bin");
     ["session-start", "session-start"],
   );
 }
+
+// 6. Bound oversized tool input/output/error and prune stale *.jsonl transcripts on session.created
+{
+  const { stateDir, caseDir } = resetCase("clip_and_prune");
+  const openCodeState = path.join(stateDir, "thurm", "opencode");
+  fs.mkdirSync(openCodeState, { recursive: true });
+
+  // Stale (>7 days old) file should be pruned on session.created
+  const stalePath = path.join(openCodeState, "ses_stale_age.jsonl");
+  fs.writeFileSync(stalePath, "{}\n");
+  const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(stalePath, eightDaysAgo, eightDaysAgo);
+
+  // Active session's existing file must NOT be pruned even if older than 7 days
+  const activePath = path.join(openCodeState, "ses_clipped.jsonl");
+  fs.writeFileSync(activePath, "");
+  fs.utimesSync(activePath, eightDaysAgo, eightDaysAgo);
+
+  // Create 70 recent files; only 63 newest other files + active should remain (64 total)
+  const nowSec = Date.now() / 1000;
+  for (let i = 0; i < 70; i++) {
+    const p = path.join(openCodeState, `ses_recent_${String(i).padStart(2, "0")}.jsonl`);
+    fs.writeFileSync(p, "{}\n");
+    const ts = nowSec - (70 - i) * 10;
+    fs.utimesSync(p, ts, ts);
+  }
+
+  // Symlink inside state dir must never be unlinked or followed by pruning
+  const target = path.join(caseDir, "symlink_target.txt");
+  fs.writeFileSync(target, "KEEP\n");
+  const symPath = path.join(openCodeState, "ses_link.jsonl");
+  fs.symlinkSync(target, symPath);
+  // Non-jsonl file should also be left untouched
+  const notePath = path.join(openCodeState, "notes.txt");
+  fs.writeFileSync(notePath, "keep\n");
+
+  const plugin = await ThurmPlugin({});
+  await plugin.event({
+    event: { type: "session.created", properties: { info: { id: "ses_clipped" } } },
+  });
+
+  assert.equal(fs.existsSync(stalePath), false, "age-expired transcript should be pruned");
+  assert.equal(fs.existsSync(activePath), true, "active session transcript must stay");
+  assert.equal(fs.existsSync(notePath), true, "non-jsonl file must stay");
+  assert.equal(fs.lstatSync(symPath).isSymbolicLink(), true, "symlink must not be unlinked");
+  assert.equal(fs.readFileSync(target, "utf8"), "KEEP\n");
+  for (let i = 0; i < 7; i++) {
+    const p = path.join(openCodeState, `ses_recent_${String(i).padStart(2, "0")}.jsonl`);
+    assert.equal(fs.existsSync(p), false, `oldest excess transcript ${i} should be pruned`);
+  }
+  for (let i = 7; i < 70; i++) {
+    const p = path.join(openCodeState, `ses_recent_${String(i).padStart(2, "0")}.jsonl`);
+    assert.equal(fs.existsSync(p), true, `newest transcript ${i} should stay`);
+  }
+
+  const bigInput = { content: "A".repeat(20000) };
+  const bigOutput = "B".repeat(25000);
+  const bigError = "E".repeat(18000);
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_big_1",
+          sessionID: "ses_clipped",
+          messageID: "msg_big_1",
+          type: "tool",
+          callID: "call_big_1",
+          tool: "read",
+          state: { status: "running", input: bigInput, time: { start: 100 } },
+        },
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_big_1",
+          sessionID: "ses_clipped",
+          messageID: "msg_big_1",
+          type: "tool",
+          callID: "call_big_1",
+          tool: "read",
+          state: { status: "error", output: bigOutput, error: bigError, time: { start: 100, end: 200 } },
+        },
+      },
+    },
+  });
+
+  const recs = readJsonl(stateDir, "ses_clipped");
+  assert.equal(recs.length, 2);
+  assert.equal(typeof recs[0].input, "string");
+  assert.ok(recs[0].input.endsWith("\n...[truncated]"));
+  assert.ok(recs[0].input.length <= 16384 + "\n...[truncated]".length);
+  assert.equal(typeof recs[1].output, "string");
+  assert.ok(recs[1].output.endsWith("\n...[truncated]"));
+  assert.ok(recs[1].output.length <= 16384 + "\n...[truncated]".length);
+  assert.equal(typeof recs[1].error, "string");
+  assert.ok(recs[1].error.endsWith("\n...[truncated]"));
+  assert.ok(recs[1].error.length <= 16384 + "\n...[truncated]".length);
+}
 "##,
         )
         .unwrap();

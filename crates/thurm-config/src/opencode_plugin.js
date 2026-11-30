@@ -9,6 +9,10 @@ import path from "node:path";
 const MAX_STDOUT = 64 * 1024;
 const MAX_TRACKED = 2048;
 const MAX_CHILDREN = 512;
+const MAX_TOOL_TEXT = 16384;
+const TRUNC_MARKER = "\n...[truncated]";
+const MAX_TRANSCRIPT_FILES = 64;
+const MAX_TRANSCRIPT_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 function addBounded(set, value, limit = MAX_TRACKED) {
   if (!value) return;
@@ -108,6 +112,73 @@ function appendRecord(sessionId, record) {
         fs.closeSync(fd);
       } catch {}
     }
+  }
+}
+
+function sliceBoundary(str, max) {
+  let end = max;
+  if (end > 0 && end < str.length) {
+    const code = str.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return str.slice(0, end);
+}
+
+function clip(value, max = MAX_TOOL_TEXT) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "string") {
+    return value.length > max ? `${sliceBoundary(value, max)}${TRUNC_MARKER}` : value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return value;
+  }
+  try {
+    const json = JSON.stringify(value);
+    if (typeof json !== "string") return null;
+    if (json.length <= max) return value;
+    return `${sliceBoundary(json, max)}${TRUNC_MARKER}`;
+  } catch {
+    return "[unserializable]";
+  }
+}
+
+function pruneTranscripts(activeSessionId) {
+  const dir = ensureStateDir();
+  if (!dir) return;
+  const activeSafe = safeSessionId(activeSessionId);
+  const activeName = activeSafe ? `${activeSafe}.jsonl` : null;
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  const kept = [];
+  for (const name of names) {
+    if (!name.endsWith(".jsonl") || name === activeName) continue;
+    const fullPath = path.join(dir, name);
+    try {
+      const st = fs.lstatSync(fullPath);
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      if (now - st.mtimeMs > MAX_TRANSCRIPT_AGE_MS) {
+        try {
+          fs.unlinkSync(fullPath);
+        } catch {}
+        continue;
+      }
+      kept.push({ fullPath, mtimeMs: st.mtimeMs });
+    } catch {
+      // Ignore vanished or unreadable entries.
+    }
+  }
+  const maxOthers = activeName ? MAX_TRANSCRIPT_FILES - 1 : MAX_TRANSCRIPT_FILES;
+  if (kept.length <= maxOthers) return;
+  kept.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  for (const entry of kept.slice(maxOthers)) {
+    try {
+      fs.unlinkSync(entry.fullPath);
+    } catch {}
   }
 }
 
@@ -379,6 +450,7 @@ export const ThurmPlugin = async (_ctx) => {
             working = false;
           }
           rootSessionId = info.id;
+          pruneTranscripts(info.id);
           await ensureSessionStarted(info.id);
           break;
         }
@@ -566,7 +638,7 @@ export const ThurmPlugin = async (_ctx) => {
                 partID: part.id,
                 callID: callKey,
                 tool: part.tool ?? "tool",
-                input: part.state?.input ?? null,
+                input: clip(part.state?.input),
                 timestamp: part.state?.time?.start ?? Date.now(),
               });
             }
@@ -584,8 +656,8 @@ export const ThurmPlugin = async (_ctx) => {
                 tool: part.tool ?? "tool",
                 status,
                 title: part.state?.title ?? null,
-                output: part.state?.output ?? null,
-                error: part.state?.error ?? null,
+                output: clip(part.state?.output),
+                error: clip(part.state?.error),
                 isError: status === "error",
                 timestamp: part.state?.time?.end ?? Date.now(),
               });
