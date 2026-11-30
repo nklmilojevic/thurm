@@ -4,7 +4,9 @@
 //! has something to say.
 
 use thurm_config::AgentDef;
-use thurm_proto::{AgentState, AgentStatus, ProgramRecord, ProgramState, Progress, ProgressState};
+use thurm_proto::{
+    AgentState, AgentStatus, BlockedKind, ProgramRecord, ProgramState, Progress, ProgressState,
+};
 
 use super::AgentTracker;
 
@@ -12,6 +14,7 @@ use super::AgentTracker;
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgramLead {
     pub status: AgentStatus,
+    pub blocked_kind: Option<BlockedKind>,
     pub kind: String,
     pub name: String,
     pub message: Option<String>,
@@ -58,6 +61,7 @@ pub fn lead(records: &[ProgramRecord], defs: &[AgentDef]) -> Option<ProgramLead>
             ProgramState::Blocked => AgentStatus::NeedsInput,
             ProgramState::Error => AgentStatus::Error,
         },
+        blocked_kind: (r.state == ProgramState::Blocked).then_some(r.kind).flatten(),
         kind: def.map_or_else(|| app.unwrap_or("program").to_owned(), |d| d.kind.clone()),
         name: def.map_or_else(|| app.unwrap_or("Program").to_owned(), |d| d.name.clone()),
         message,
@@ -93,6 +97,11 @@ impl AgentTracker {
     /// Whether a program's own report decides the status now.
     pub fn program_reported(&self) -> bool {
         self.program.is_some()
+    }
+
+    /// What a leading `Blocked` program status report is waiting for, if specified.
+    pub fn program_blocked_kind(&self) -> Option<BlockedKind> {
+        self.program.as_ref().and_then(|p| p.blocked_kind)
     }
 
     /// A state for a program that reports but isn't otherwise known as an agent.
@@ -163,6 +172,7 @@ mod tests {
         ];
         let l = lead(&records, &[]).unwrap();
         assert_eq!(l.status, AgentStatus::NeedsInput);
+        assert_eq!(l.blocked_kind, Some(BlockedKind::Permission));
         assert_eq!(l.message.as_deref(), Some("EU West: Approve deploy?"));
         assert_eq!((l.kind.as_str(), l.name.as_str()), ("deploy", "deploy"));
         // Equal news: the latest report.
@@ -351,5 +361,50 @@ mod tests {
             (a.status, a.message, a.hooked),
             (AgentStatus::Working, None, false)
         );
+        assert_eq!(t.program_blocked_kind(), None);
+    }
+
+    #[test]
+    fn blocked_kind_is_preserved_across_program_lead_and_cleared_when_not_blocked() {
+        let defs = thurm_config::builtin_agents();
+        let mut t = AgentTracker::default();
+        let mut s = terminal();
+
+        for (report, expected) in [
+            (
+                "state=blocked:kind=permission:app=deploy:msg=QXBwbHk/",
+                Some(BlockedKind::Permission),
+            ),
+            (
+                "state=blocked:kind=question:app=deploy:msg=RW52Pw==",
+                Some(BlockedKind::Question),
+            ),
+            (
+                "state=blocked:kind=auth:app=deploy:msg=TG9naW4=",
+                Some(BlockedKind::Auth),
+            ),
+            ("state=blocked:app=deploy:msg=V2FpdGluZw==", None),
+        ] {
+            let recs = records(&mut s, &[report]);
+            let l = lead(&recs, &defs).unwrap();
+            assert_eq!(l.status, AgentStatus::NeedsInput);
+            assert_eq!(l.blocked_kind, expected);
+            t.set_programs(&recs, &defs);
+            assert_eq!(t.program_blocked_kind(), expected);
+            // PUSH-1: OSC 7501 never synthesizes an interactive permission prompt id.
+            let state = t.program_state().unwrap();
+            assert_eq!(state.permission, None);
+        }
+
+        // Moving to working or done drops blocked_kind.
+        let recs = records(&mut s, &["state=working:app=deploy"]);
+        assert_eq!(lead(&recs, &defs).unwrap().blocked_kind, None);
+        t.set_programs(&recs, &defs);
+        assert_eq!(t.program_blocked_kind(), None);
+
+        // Even if a stale kind were present on a non-blocked record, lead() ignores it.
+        let mut non_blocked = rec("", ProgramState::Working);
+        non_blocked.kind = Some(BlockedKind::Permission);
+        assert_eq!(lead(&[non_blocked], &defs).unwrap().blocked_kind, None);
     }
 }

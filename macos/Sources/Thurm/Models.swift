@@ -269,13 +269,24 @@ extension AgentState {
     /// Its status in words ("Needs your permission to use Bash", "Done in 2m"). A permission prompt
     /// comes first, whatever the status says (hooks can report one while it still says the agent
     /// works or idles), and says what it asks, else "Needs permission".
-    var statusDetail: String {
+    var statusDetail: String { statusDetail(blockedKind: nil) }
+
+    /// Like `statusDetail`, using an OSC 7501 `BlockedKind` when `permission` is absent.
+    func statusDetail(blockedKind: BlockedKind?) -> String {
         if permission != nil {
             let message = message?.trimmingCharacters(in: .whitespacesAndNewlines)
             return message.flatMap { $0.isEmpty ? nil : Self.shorten($0, agent: name) } ?? "Needs permission"
         }
         switch status {
-        case .needsInput: return message.map { Self.shorten($0, agent: name) } ?? "Needs input"
+        case .needsInput:
+            let message = message?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = message.flatMap { $0.isEmpty ? nil : Self.shorten($0, agent: name) }
+            switch blockedKind {
+            case .permission: return clean ?? "Needs permission"
+            case .question: return clean ?? "Needs answer"
+            case .auth: return clean ?? "Needs authentication"
+            case nil: return clean ?? "Needs input"
+            }
         case .working:
             let message = message?.trimmingCharacters(in: .whitespacesAndNewlines)
             return message.flatMap { $0.isEmpty ? nil : $0 } ?? "Working"
@@ -332,6 +343,108 @@ struct ProgressReport: Equatable, Sendable {
     var percent: Int?
 }
 
+/// Swift view of `thurm_proto::ProgramState` (OSC 7501).
+enum ProgramState: String, Equatable, Sendable {
+    case idle, working, done, blocked, error
+
+    /// Matches `agents::program::rank` (`blocked > error > working > done > idle`).
+    var rank: Int {
+        switch self {
+        case .idle: return 0
+        case .done: return 1
+        case .working: return 2
+        case .error: return 3
+        case .blocked: return 4
+        }
+    }
+}
+
+/// Swift view of `thurm_proto::BlockedKind` (OSC 7501).
+enum BlockedKind: String, Equatable, Sendable {
+    case permission, question, auth
+
+    var label: String {
+        switch self {
+        case .permission: return "Needs permission"
+        case .question: return "Question"
+        case .auth: return "Authentication required"
+        }
+    }
+}
+
+/// Swift view of `thurm_proto::ProgramRecord` (OSC 7501).
+struct ProgramRecord: Equatable, Sendable {
+    var id: String
+    var state: ProgramState
+    var kind: BlockedKind?
+    var progress: Int?
+    var app: String?
+    var title: String?
+    var message: String?
+    var seen: Bool
+
+    init(
+        id: String = "",
+        state: ProgramState,
+        kind: BlockedKind? = nil,
+        progress: Int? = nil,
+        app: String? = nil,
+        title: String? = nil,
+        message: String? = nil,
+        seen: Bool = false
+    ) {
+        self.id = id
+        self.state = state
+        self.kind = kind
+        self.progress = progress.map { min(100, max(0, $0)) }
+        self.app = app
+        self.title = title
+        self.message = message
+        self.seen = seen
+    }
+
+    init?(json: [String: Any]) {
+        guard let stateName = jsonString(json["state"]),
+              let state = ProgramState(rawValue: stateName)
+        else { return nil }
+        let progress: Int?
+        if let number = json["progress"] as? NSNumber,
+           CFGetTypeID(number) != CFBooleanGetTypeID(),
+           number.doubleValue.isFinite {
+            progress = Int(min(100.0, max(0.0, number.doubleValue)))
+        } else {
+            progress = nil
+        }
+        self.init(
+            id: jsonString(json["id"]) ?? "",
+            state: state,
+            kind: jsonString(json["kind"]).flatMap(BlockedKind.init(rawValue:)),
+            progress: progress,
+            app: jsonString(json["app"]),
+            title: jsonString(json["title"]),
+            message: jsonString(json["message"]),
+            seen: jsonBool(json["seen"]) ?? false
+        )
+    }
+
+    /// Summary text mirroring `agents::program::lead` (`"Title: message"` for named sub-records).
+    var displayText: String? {
+        let cleanTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let cleanMessage = message?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        if !id.isEmpty, let cleanTitle, let cleanMessage {
+            return "\(cleanTitle): \(cleanMessage)"
+        }
+        if !id.isEmpty, let cleanTitle {
+            return cleanTitle
+        }
+        return cleanMessage ?? cleanTitle
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
 /// Swift view of `thurm_proto::PaneInfo`.
 /// A foreground process the daemon recognized (`[[programs.define]]`).
 struct ProgramMatch: Hashable, Sendable {
@@ -362,6 +475,7 @@ struct PaneInfo: Sendable {
     var restored: Bool
     var progress: ProgressReport?
     var git: GitInfo?
+    var programs: [ProgramRecord] = []
 
     init?(json: Any?, host: HostId = localHost) {
         guard let payload = json as? [String: Any] else { return nil }
@@ -402,9 +516,37 @@ struct PaneInfo: Sendable {
         } else {
             git = nil
         }
+        if let list = d["programs"] as? [Any] {
+            programs = list.compactMap { ($0 as? [String: Any]).flatMap(ProgramRecord.init(json:)) }
+        } else {
+            programs = []
+        }
     }
 
     var key: PaneKey { PaneKey(host, id) }
+
+    /// The leading OSC 7501 program record, mirroring `agents::program::lead`
+    /// (unseen records only, highest rank wins, latest index breaks ties).
+    var leadProgram: ProgramRecord? {
+        var best: (rank: Int, index: Int, record: ProgramRecord)?
+        for (index, record) in programs.enumerated() where !record.seen {
+            let rank = record.state.rank
+            if let current = best {
+                if rank > current.rank || (rank == current.rank && index > current.index) {
+                    best = (rank, index, record)
+                }
+            } else {
+                best = (rank, index, record)
+            }
+        }
+        return best?.record
+    }
+
+    /// What the leading `blocked` OSC 7501 record is waiting for, if any.
+    var blockedKind: BlockedKind? {
+        guard let lead = leadProgram, lead.state == .blocked else { return nil }
+        return lead.kind
+    }
 
     /// Title for tabs: program title, else the cwd's last path component.
     var displayTitle: String {

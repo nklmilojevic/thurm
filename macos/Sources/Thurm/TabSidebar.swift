@@ -593,8 +593,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
 
     /// The status a tab shows: the most urgent of its panes' agents, among the states that
     /// mark tabs.
-    private static func status(_ panes: [PaneKey], info: [PaneKey: PaneInfo], config: AppConfig) -> AgentStatus? {
-        TabSidebarModel.status(panes, info: info) { config.notice(for: $0).tabIndicator }
+    static func status(_ panes: [PaneKey], info: [PaneKey: PaneInfo], config: AppConfig) -> AgentStatus? {
+        TabSidebarModel.status(panes, info: info, showsPaneIndicator: { config.notice(for: $0).tabIndicator })
     }
 
     private static func makeTabRow(
@@ -1115,5 +1115,21 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
     /// Whether two listings hold the same tabs in the same groups and order, whatever they show.
     static func sameRows<ID: Equatable>(_ a: [[ID]], _ b: [[ID]]) -> Bool {
         TabSidebarModel.sameRows(a, b)
+    }
+}
+
+extension TabSidebarModel {
+    /// The status a tab shows: the most urgent of its panes' agents, among the panes whose
+    /// notification state shows a tab indicator.
+    static func status(_ panes: [PaneKey], info: [PaneKey: PaneInfo],
+                       showsPaneIndicator: (PaneInfo) -> Bool) -> AgentStatus? {
+        var status: AgentStatus?
+        for id in panes {
+            if let pane = info[id], let a = pane.agent, showsPaneIndicator(pane),
+               status == nil || a.status.urgency > status!.urgency {
+                status = a.status
+            }
+        }
+        return status
     }
 }

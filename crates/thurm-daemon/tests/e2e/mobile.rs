@@ -1855,3 +1855,26 @@ fn remote_key_replacement_revokes_old_push_and_follow_without_mac_client() {
         "retired phone must receive neither notices nor Live Activity updates after remote key replacement"
     );
 }
+
+#[test]
+fn osc7501_permission_blocked_kind_pushes_permission_copy_without_prompt_id() {
+    let env = push_env("push-osc7501-perm");
+    let _daemon = env.start();
+    let (mac, _) = env.connect();
+    let (relay, posts) = fake_relay();
+    register(&mac, "dev-1", &relay, "iPhone");
+
+    let pane = create(&mac, &env.dir);
+    mac.request(Request::Input {
+        pane,
+        data: b"printf '\\033]7501;state=blocked:kind=permission:app=terraform:msg=QXBwbHk/\\033\\\\'\r".to_vec(),
+    })
+    .unwrap();
+
+    let push = next_push(&posts, Duration::from_secs(10)).expect("push for osc7501 permission");
+    assert_eq!(push["device"], "dev-1");
+    assert_eq!(push["pane"], pane);
+    assert_eq!(push["title"], "terraform");
+    assert_eq!(push["body"], "asks for permission");
+    assert!(push["permission"].is_null(), "PUSH-1 violated: {push:?}");
+}

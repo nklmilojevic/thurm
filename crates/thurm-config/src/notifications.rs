@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use thurm_proto::AgentStatus;
+use thurm_proto::{AgentStatus, BlockedKind};
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
@@ -147,12 +147,15 @@ pub enum NoticeState {
 }
 
 impl NoticeState {
-    /// The state of an agent with `status`; `prompt` is whether it shows a permission prompt.
-    pub fn of(status: AgentStatus, prompt: bool) -> Self {
+    /// The state of an agent with `status`; `prompt` is whether it shows a permission prompt, and
+    /// `blocked_kind` is what a program's `OSC 7501` `blocked` report waits for.
+    pub fn of(status: AgentStatus, prompt: bool, blocked_kind: Option<BlockedKind>) -> Self {
         match status {
             AgentStatus::Working => Self::Working,
             AgentStatus::Idle => Self::Idle,
-            AgentStatus::NeedsInput if prompt => Self::Blocked,
+            AgentStatus::NeedsInput if prompt || blocked_kind == Some(BlockedKind::Permission) => {
+                Self::Blocked
+            }
             AgentStatus::NeedsInput => Self::Waiting,
             AgentStatus::Done => Self::Finished,
             AgentStatus::Error => Self::Failed,
@@ -163,7 +166,20 @@ impl NoticeState {
 impl NotificationConfig {
     /// The row for the state `agent` is in.
     pub fn for_agent(&self, agent: &thurm_proto::AgentState) -> &StateNotice {
-        self.notice(NoticeState::of(agent.status, agent.permission.is_some()))
+        self.for_pane_agent(agent, None)
+    }
+
+    /// The row for the state `agent` is in, taking an OSC 7501 `blocked_kind` into account.
+    pub fn for_pane_agent(
+        &self,
+        agent: &thurm_proto::AgentState,
+        blocked_kind: Option<BlockedKind>,
+    ) -> &StateNotice {
+        self.notice(NoticeState::of(
+            agent.status,
+            agent.permission.is_some(),
+            blocked_kind,
+        ))
     }
 
     pub fn notice(&self, state: NoticeState) -> &StateNotice {
@@ -186,12 +202,72 @@ mod tests {
     #[test]
     fn agent_status_maps_to_a_notice_state() {
         use AgentStatus::*;
-        assert_eq!(NoticeState::of(NeedsInput, false), NoticeState::Waiting);
-        assert_eq!(NoticeState::of(NeedsInput, true), NoticeState::Blocked);
-        assert_eq!(NoticeState::of(Done, false), NoticeState::Finished);
-        assert_eq!(NoticeState::of(Error, true), NoticeState::Failed);
-        assert_eq!(NoticeState::of(Working, false), NoticeState::Working);
-        assert_eq!(NoticeState::of(Idle, false), NoticeState::Idle);
+        assert_eq!(
+            NoticeState::of(NeedsInput, false, None),
+            NoticeState::Waiting
+        );
+        assert_eq!(NoticeState::of(NeedsInput, true, None), NoticeState::Blocked);
+        assert_eq!(
+            NoticeState::of(NeedsInput, false, Some(BlockedKind::Permission)),
+            NoticeState::Blocked
+        );
+        assert_eq!(
+            NoticeState::of(NeedsInput, false, Some(BlockedKind::Question)),
+            NoticeState::Waiting
+        );
+        assert_eq!(
+            NoticeState::of(NeedsInput, false, Some(BlockedKind::Auth)),
+            NoticeState::Waiting
+        );
+        assert_eq!(
+            NoticeState::of(Done, false, Some(BlockedKind::Permission)),
+            NoticeState::Finished
+        );
+        assert_eq!(
+            NoticeState::of(Error, true, Some(BlockedKind::Permission)),
+            NoticeState::Failed
+        );
+        assert_eq!(
+            NoticeState::of(Working, false, Some(BlockedKind::Permission)),
+            NoticeState::Working
+        );
+        assert_eq!(
+            NoticeState::of(Idle, false, Some(BlockedKind::Permission)),
+            NoticeState::Idle
+        );
+
+        let mut cfg = NotificationConfig::default();
+        cfg.waiting.sound = "WaitSound".into();
+        cfg.blocked.sound = "BlockSound".into();
+        let agent = thurm_proto::AgentState {
+            updated_at_ms: None,
+            status_since_ms: None,
+            name: "Program".into(),
+            kind: "program".into(),
+            status: NeedsInput,
+            session_id: None,
+            message: None,
+            turn_ms: None,
+            turns: 0,
+            hooked: true,
+            topic: None,
+            permission: None,
+        };
+        assert_eq!(cfg.for_agent(&agent).sound, "WaitSound");
+        assert_eq!(
+            cfg.for_pane_agent(&agent, Some(BlockedKind::Permission))
+                .sound,
+            "BlockSound"
+        );
+        assert_eq!(
+            cfg.for_pane_agent(&agent, Some(BlockedKind::Question))
+                .sound,
+            "WaitSound"
+        );
+        assert_eq!(
+            cfg.for_pane_agent(&agent, Some(BlockedKind::Auth)).sound,
+            "WaitSound"
+        );
     }
 
     #[test]

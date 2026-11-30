@@ -666,21 +666,20 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: Title and agent status
 
-    func updateTitle() {
-        guard let window = window else { return }
-        let panes = SessionManager.shared.panes
-        let config = SessionManager.shared.config
-        let info = panes[content.focusedPane]
-        let base = titleOverride ?? info?.displayTitle ?? "Thurm"
-
+    static func tabAgentSummary(panes paneIds: [PaneKey], info panes: [PaneKey: PaneInfo],
+                                config: AppConfig) -> (status: AgentStatus?, agentName: String?, detail: String?) {
         // Most urgent agent status among the tab's panes whose state shows on the tab.
         var status: AgentStatus?
+        var statusIsBlocked = false
         var agentName: String?
         var detail: String?
-        for id in content.paneIds {
-            guard let agent = panes[id]?.agent, config.notice(for: agent).tabIndicator else { continue }
-            if status == nil || agent.status.urgency > status!.urgency {
+        for id in paneIds {
+            guard let pane = panes[id], let agent = pane.agent, config.notice(for: pane).tabIndicator else { continue }
+            let isBlocked = pane.noticeState == .blocked
+            if status == nil || agent.status.urgency > status!.urgency
+                || (agent.status.urgency == status!.urgency && isBlocked && !statusIsBlocked) {
                 status = agent.status
+                statusIsBlocked = isBlocked
                 agentName = agent.name
                 detail = agent.message
                 if agent.status == .done, let ms = agent.turnMs {
@@ -688,6 +687,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 }
             }
         }
+        return (status, agentName, detail)
+    }
+
+    func updateTitle() {
+        guard let window = window else { return }
+        let panes = SessionManager.shared.panes
+        let config = SessionManager.shared.config
+        let info = panes[content.focusedPane]
+        let base = titleOverride ?? info?.displayTitle ?? "Thurm"
+
+        let (status, agentName, detail) = Self.tabAgentSummary(panes: content.paneIds, info: panes, config: config)
         var prefix = ""
         if let status = status {
             switch status {

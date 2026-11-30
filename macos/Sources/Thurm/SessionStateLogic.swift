@@ -186,6 +186,8 @@ struct SessionPaneUpdatePlan: Equatable {
             )
         }
 
+        let programsNonProgressChanged = (old?.programs.map(\.withoutProgress) ?? []) != new.programs.map(\.withoutProgress)
+        let programsProgressChanged = (old?.programs.map(\.progress) ?? []) != new.programs.map(\.progress)
         let nonProgressDisplayChanged = old == nil
             || old?.title != new.title
             || old?.displayTitle != new.displayTitle
@@ -194,9 +196,10 @@ struct SessionPaneUpdatePlan: Equatable {
             || old?.foregroundName != new.foregroundName
             || old?.alive != new.alive
             || old?.agent != new.agent
+            || programsNonProgressChanged
             || iconChanged
             || old?.restored != new.restored
-        let progressChanged = old?.progress != new.progress
+        let progressChanged = old?.progress != new.progress || programsProgressChanged
         let isProgressOnly = !nonProgressDisplayChanged && progressChanged
 
         let shownProgress = TerminalRenderPolicy.shownProgress(new)
@@ -219,7 +222,7 @@ struct SessionPaneUpdatePlan: Equatable {
         let waiting = new.agent?.status == .needsInput
         let prompt = new.agent?.permission
         let newPrompt = prompt != nil && prompt != old?.agent?.permission
-        let newState = old?.agent?.noticeState != new.agent?.noticeState
+        let newState = old?.noticeState != new.noticeState
         let newMessage = old?.agent?.message != new.agent?.message
         let shouldClearSeenAlert = newState || newMessage || newPrompt
 
@@ -231,6 +234,8 @@ struct SessionPaneUpdatePlan: Equatable {
         let needsFullSidebarRefresh = !isProgressOnly && (
             (hasLiveTab && !isSelectedTab)
                 || old?.agent != new.agent
+                || old?.noticeState != new.noticeState
+                || programsNonProgressChanged
                 || iconChanged
                 || (!hasLiveTab && nonProgressDisplayChanged && (sidebarAllWorkspaces || sidebarByHost))
         )
@@ -355,5 +360,13 @@ enum SessionStringLogic {
             }
         }
         return result
+    }
+}
+
+private extension ProgramRecord {
+    var withoutProgress: ProgramRecord {
+        var copy = self
+        copy.progress = nil
+        return copy
     }
 }
