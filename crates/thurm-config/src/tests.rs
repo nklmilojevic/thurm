@@ -1,0 +1,361 @@
+use super::*;
+
+#[test]
+fn retired_agents_panel_settings_load_quietly() {
+    let (c, warnings) =
+        Config::parse_with_warnings("[window]\nsidebar_agents = true\nsidebar_agent_rows = 500\n")
+            .unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let json = serde_json::to_value(&c.window).unwrap();
+    assert!(json.get("sidebar_agents").is_none() && json.get("sidebar_agent_rows").is_none());
+}
+
+#[test]
+fn retired_scrollback_lines_loads_quietly() {
+    let (_, warnings) =
+        Config::parse_with_warnings("[session]\nscrollback_lines = 4000\n").unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn tailscale_control_and_plain_listen_parse() {
+    let cfg = Config::parse(
+        "[tailscale]\ncontrol_url = \"https://headscale.example.com\"\nplain_listen = \":7297\"\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.tailscale.control_url, "https://headscale.example.com");
+    assert_eq!(cfg.tailscale.plain_listen, ":7297");
+    let default = Config::parse("").unwrap().tailscale;
+    assert!(default.control_url.is_empty() && default.plain_listen.is_empty());
+    let shipped = Config::parse(DEFAULT_CONFIG_TOML).unwrap().tailscale;
+    assert!(shipped.control_url.is_empty() && shipped.plain_listen.is_empty());
+}
+
+#[test]
+fn empty_is_default() {
+    assert_eq!(Config::parse("").unwrap(), Config::default());
+}
+
+#[test]
+fn update_settings() {
+    assert_eq!(Config::default().updates.channel, UpdateChannel::Auto);
+    let c = Config::parse("[updates]\nchannel = \"tip\"\ndownload_automatically = true").unwrap();
+    assert_eq!(c.updates.channel, UpdateChannel::Tip);
+    assert!(c.updates.check_automatically && c.updates.download_automatically);
+    assert!(Config::parse("[updates]\nchannel = \"nightly\"").is_err());
+    // The menu writes the channel into configs from before [updates] existed.
+    let text = with_setting("[font]\nsize = 13\n", "updates.channel", "\"release\"").unwrap();
+    assert_eq!(
+        Config::parse(&text).unwrap().updates.channel,
+        UpdateChannel::Release
+    );
+}
+
+#[test]
+fn default_config_file_parses() {
+    let c = Config::parse(DEFAULT_CONFIG_TOML).unwrap();
+    assert_eq!(c.font.size, Config::default().font.size);
+}
+
+#[test]
+fn unconfigured_font_is_bundled_jetbrains_mono_at_16pt() {
+    let c = Config::parse("").unwrap();
+    assert_eq!(c.font.family, "JetBrains Mono");
+    assert_eq!(c.font.size, 16.0);
+    let bundled = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../macos/Resources/fonts/JetBrainsMono-Regular.ttf"
+    );
+    assert!(std::path::Path::new(bundled).exists(), "missing {bundled}");
+}
+
+#[test]
+fn overrides_and_features() {
+    let c = Config::parse(
+        r##"
+            [font]
+            family = "Fira Code"
+            ligatures = false
+            features = ["ss01"]
+            [colors]
+            theme = "tokyo-night"
+            background = "#000000"
+            palette = ["#111111"]
+            [[agents.define]]
+            kind = "claude"
+            name = "Claude"
+            processes = ["claude"]
+            "##,
+    )
+    .unwrap();
+    assert_eq!(c.font_features(), vec!["-calt", "-liga", "-dlig", "ss01"]);
+    let t = c.theme_for(true);
+    assert_eq!(t.background, 0);
+    assert_eq!(t.palette[0], 0x111111);
+    let defs = c.agent_defs();
+    assert_eq!(defs.iter().filter(|d| d.kind == "claude").count(), 1);
+    let claude = defs.iter().find(|d| d.kind == "claude").unwrap();
+    assert_eq!(claude.name, "Claude");
+    // Fields added later (`working_title`) default when a definition leaves them out.
+    assert!(claude.working_title.is_empty());
+    assert!(c.ui_json(true).contains("\"theme\""));
+}
+
+#[test]
+fn animation_speed_reads_its_earlier_names() {
+    for (value, speed) in [
+        ("\"slower\"", AnimationSpeed::Slower),
+        ("\"fast\"", AnimationSpeed::Slow),
+        ("\"faster\"", AnimationSpeed::Normal),
+    ] {
+        let out = with_setting(DEFAULT_CONFIG_TOML, "window.animation_speed", value).unwrap();
+        assert_eq!(Config::parse(&out).unwrap().window.animation_speed, speed);
+    }
+}
+
+#[test]
+fn window_material_is_one_of_four() {
+    let out = with_setting(DEFAULT_CONFIG_TOML, "window.material", "\"modern\"").unwrap();
+    assert_eq!(
+        Config::parse(&out).unwrap().window.material,
+        WindowMaterial::Modern
+    );
+    assert!(with_setting(&out, "window.material", "\"glass\"").is_err());
+}
+
+#[test]
+fn a_settings_overlay_that_fails_to_load_turns_program_resume_off() {
+    let dir = std::env::temp_dir().join(format!("thurm-overlay-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "[session]\nresume_programs = \"all\"\n").unwrap();
+    let overlay = overlay::path_beside(&path);
+    let load = || Config::load_with_warnings_from(&path).unwrap();
+    let mode = || load().0.session.resume_programs;
+    assert_eq!(mode(), ResumeProgramsMode::All);
+    // Read and applied: its value holds.
+    std::fs::write(&overlay, "[session]\nresume_programs = \"rules\"\n").unwrap();
+    assert_eq!(mode(), ResumeProgramsMode::Rules);
+    // A setting of something else left out: the base's value holds.
+    std::fs::write(&overlay, "[font]\nsize = \"big\"\n").unwrap();
+    assert_eq!(mode(), ResumeProgramsMode::All);
+    // Not parsed, a resume setting left out, or not readable: off, with a warning.
+    for text in [
+        "[session\nresume_programs = \"off\"",
+        "[session]\nresume_programs = \"of\"\n",
+    ] {
+        std::fs::write(&overlay, text).unwrap();
+        let (cfg, warnings) = load();
+        assert_eq!(
+            cfg.session.resume_programs,
+            ResumeProgramsMode::Off,
+            "{text}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("program resume is off")),
+            "{warnings:?}"
+        );
+        // Other settings still come from the base.
+        assert_eq!(cfg.font.size, Config::default().font.size);
+    }
+    std::fs::remove_file(&overlay).unwrap();
+    std::fs::create_dir(&overlay).unwrap();
+    assert_eq!(mode(), ResumeProgramsMode::Off);
+    // A symlink to a file that is not there (yet): not the same as no overlay.
+    std::fs::remove_dir(&overlay).unwrap();
+    std::os::unix::fs::symlink(dir.join("elsewhere.toml"), &overlay).unwrap();
+    let (cfg, warnings) = load();
+    assert_eq!(cfg.session.resume_programs, ResumeProgramsMode::Off);
+    assert!(
+        warnings.iter().any(|w| w.contains("program resume is off")),
+        "{warnings:?}"
+    );
+    // No overlay at all: the base's value.
+    std::fs::remove_file(&overlay).unwrap();
+    assert_eq!(mode(), ResumeProgramsMode::All);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn session_theme_overrides_the_file() {
+    let dir = std::env::temp_dir().join(format!("thurm-session-theme-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "[colors]\ntheme = \"nord\"").unwrap();
+    let theme = |dark| {
+        let (cfg, _) = Config::load_with_warnings_from(&path).unwrap();
+        cfg.theme_for(dark).name
+    };
+
+    set_session_theme(Some(&ThemeSpec::parse("light:thurm-light,dark:dracula")));
+    let (dark, light) = (theme(true), theme(false));
+    set_session_theme(None);
+    assert_eq!((dark.as_str(), light.as_str()), ("dracula", "thurm-light"));
+    assert_eq!(theme(true), "nord");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn ai_is_opt_in() {
+    let c = Config::default();
+    assert!(!c.ai.titles() && !c.ai.status() && !c.ai.notifications() && !c.ai.explain());
+    let c = Config::parse("[ai]\nenabled = true\nstatus = false").unwrap();
+    assert!(c.ai.titles() && !c.ai.status() && c.ai.notifications() && c.ai.explain());
+    let c = Config::parse(DEFAULT_CONFIG_TOML).unwrap();
+    assert!(!c.ai.enabled);
+}
+
+#[test]
+fn quick_terminal_settings() {
+    let c = Config::default().quick_terminal;
+    assert!(c.hotkey.is_empty() && c.autohide);
+    assert_eq!(c.position, QuickTerminalPosition::Top);
+    let c = Config::parse(
+        "[quick_terminal]\nhotkey = \"ctrl+grave\"\nposition = \"bottom\"\nscreen = \"main\"",
+    )
+    .unwrap()
+    .quick_terminal;
+    assert_eq!(c.hotkey, "ctrl+grave");
+    assert_eq!(c.position, QuickTerminalPosition::Bottom);
+    assert_eq!(c.screen, QuickTerminalScreen::Main);
+    assert_eq!(c.opacity, None);
+    let c = Config::parse("[quick_terminal]\nopacity = 0.85").unwrap();
+    assert_eq!(c.quick_terminal.opacity, Some(0.85));
+    assert!(Config::parse("[quick_terminal]\nposition = \"diagonal\"").is_err());
+    let c = Config::parse(DEFAULT_CONFIG_TOML).unwrap();
+    assert_eq!(c.quick_terminal, QuickTerminalConfig::default());
+}
+
+#[test]
+fn unknown_keys_are_ignored_with_a_warning() {
+    let (c, warnings) = Config::parse_with_warnings(
+        "[font]\nfamliy = \"x\"\nsize = 15.0\n[window]\nfuture_setting = true\n\
+             [[remote]]\nname = \"box\"\nhost = \"box\"\ntypo = 1\n",
+    )
+    .unwrap();
+    // The rest of the file still applies, remotes included.
+    assert_eq!(c.font.size, 15.0);
+    assert_eq!(c.remote.len(), 1);
+    assert_eq!(warnings.len(), 3, "{warnings:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains("font.famliy")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("window.future_setting")),
+        "{warnings:?}"
+    );
+    assert!(Config::parse_with_warnings("").unwrap().1.is_empty());
+}
+
+#[test]
+fn commands_and_event_hooks() {
+    let c = Config::parse(
+        r#"
+            [[commands]]
+            name = "Dev layout"
+            exec = ["~/bin/dev-layout", "main"]
+            key = "cmd+shift+l"
+
+            [[on]]
+            event = "agent_finished"
+            exec = ["notify-done"]
+
+            [[on]]
+            event = "command_finished"
+            exec = ["log-command"]
+            min_secs = 30
+            "#,
+    )
+    .unwrap();
+    let dev = c.command("Dev layout").unwrap();
+    assert_eq!(dev.exec, ["~/bin/dev-layout", "main"]);
+    assert_eq!(dev.key, "cmd+shift+l");
+    assert!(c.command("Other").is_none());
+    let finished: Vec<_> = c.hooks(HookEvent::Agent(NoticeState::Finished)).collect();
+    assert_eq!(finished.len(), 1);
+    assert_eq!(finished[0].exec, ["notify-done"]);
+    let commands: Vec<_> = c.hooks(HookEvent::CommandFinished).collect();
+    assert_eq!(commands[0].min_secs, 30);
+    assert_eq!(c.hooks(HookEvent::PaneExited).count(), 0);
+    for e in HookEvent::ALL {
+        assert_eq!(HookEvent::parse(e.name()), Some(e));
+    }
+}
+
+#[test]
+fn unusable_commands_and_hooks_are_dropped_with_a_warning() {
+    let (c, warnings) = Config::parse_with_warnings(
+        r#"
+            [[commands]]
+            name = "Good"
+            exec = ["true"]
+            [[commands]]
+            name = "Good"
+            exec = ["false"]
+            [[commands]]
+            name = "No exec"
+            [[on]]
+            event = "agent_teleported"
+            exec = ["true"]
+            [[on]]
+            event = "pane_exited"
+            exec = []
+            [[on]]
+            event = "pane_exited"
+            exec = ["true"]
+            [font]
+            size = 15.0
+            "#,
+    )
+    .unwrap();
+    assert_eq!(c.font.size, 15.0);
+    assert_eq!(c.commands.len(), 1);
+    assert_eq!(c.command("Good").unwrap().exec, ["true"]);
+    assert_eq!(c.on.len(), 1);
+    assert_eq!(warnings.len(), 4, "{warnings:?}");
+    assert!(
+        warnings.iter().any(|w| w.contains("agent_teleported")),
+        "{warnings:?}"
+    );
+}
+
+#[test]
+fn numbers_out_of_range_are_rejected() {
+    for bad in [
+        "[font]\nletter_spacing = 1e30",
+        "[font]\nsize = 5000.0",
+        "[font]\nsize = nan",
+        "[font]\nline_height = inf",
+        "[window]\nopacity = 2.0",
+        "[window]\npadding_x = -1.0",
+        "[window]\ncolumns = 60000",
+        "[cursor]\nthickness = 100.0",
+        "[terminal]\nscroll_multiplier = 0.0",
+        "[quick_terminal]\nsize = 3.0",
+    ] {
+        assert!(Config::parse(bad).is_err(), "{bad}");
+    }
+    // `thurm set` refuses them rather than saving a config that breaks every launch.
+    assert!(with_setting("", "font.letter_spacing", "1e30").is_err());
+    assert!(Config::parse("[font]\nsize = 14.0\nletter_spacing = -1.0").is_ok());
+}
+
+/// The dev-server example's settings, copied as they are into config.toml, load.
+#[test]
+fn the_dev_server_example_settings_load() {
+    let example = include_str!("../../../examples/plugins/dev-server/init.lua");
+    let toml: String = example
+        .lines()
+        .skip_while(|l| l.trim() != "--   [plugins.settings]")
+        .take_while(|l| l.starts_with("--   "))
+        .map(|l| format!("{}\n", &l[5..]))
+        .collect();
+    assert!(toml.starts_with("[plugins.settings]"), "{toml}");
+    let cfg = Config::parse_strict(&toml).unwrap();
+    let s = &cfg.plugins.settings["dev-server"];
+    assert!(s.get("commands").is_some(), "{s}");
+    assert!(s.get("retry_seconds").is_some(), "{s}");
+}

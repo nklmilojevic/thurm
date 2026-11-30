@@ -58,7 +58,7 @@ impl Theme {
                 return Theme::parse_collection(&name, &text).map_err(|_| e.to_string());
             }
         };
-        let c = |s: &str| crate::parse_color(s).ok_or_else(|| format!("bad color {s:?}"));
+        let c = |s: &str| parse_color(s).ok_or_else(|| format!("bad color {s:?}"));
         let fg = c(&f.foreground)?;
         let bg = c(&f.background)?;
         if f.palette.len() != 16 {
@@ -88,9 +88,8 @@ impl Theme {
     /// `cursor-color`, `cursor-text`, `selection-background`, `selection-foreground`. Missing
     /// palette entries come from Thurm's default theme.
     pub fn parse_collection(name: &str, text: &str) -> Result<Theme, String> {
-        let base = builtin(crate::DEFAULT_THEME).expect("default theme");
-        let color =
-            |v: &str| crate::parse_color(v.trim()).ok_or_else(|| format!("bad color {v:?}"));
+        let base = builtin(DEFAULT_THEME).expect("default theme");
+        let color = |v: &str| parse_color(v.trim()).ok_or_else(|| format!("bad color {v:?}"));
         let (mut fg, mut bg) = (None, None);
         let (mut cursor, mut cursor_text, mut sel_fg, mut sel_bg) = (None, None, None, None);
         let mut palette = base.palette;
@@ -231,9 +230,123 @@ pub fn is_own_theme(name: &str) -> bool {
     builtin(name).is_some()
 }
 
+/// Parse `#rrggbb`, `rrggbb`, `0xrrggbb` or `#rgb`.
+pub fn parse_color(s: &str) -> Option<u32> {
+    let s = s.trim();
+    let hex = s
+        .strip_prefix('#')
+        .or_else(|| s.strip_prefix("0x"))
+        .unwrap_or(s);
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok(),
+        3 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            let (r, g, b) = ((v >> 8) & 0xf, (v >> 4) & 0xf, v & 0xf);
+            Some((r * 17) << 16 | (g * 17) << 8 | (b * 17))
+        }
+        _ => None,
+    }
+}
+
+pub const DEFAULT_THEME: &str = "thurm";
+
+/// The `colors.theme` value: one theme, or Ghostty-style `light:NAME,dark:NAME` to follow the
+/// system appearance. Both halves are equal for a single theme.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ThemeSpec {
+    pub light: String,
+    pub dark: String,
+}
+
+impl ThemeSpec {
+    pub fn single(name: &str) -> Self {
+        Self {
+            light: name.to_owned(),
+            dark: name.to_owned(),
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        let (mut light, mut dark, mut plain) = (None, None, None);
+        for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            if let Some(v) = part.strip_prefix("light:") {
+                light = Some(v.trim().to_owned());
+            } else if let Some(v) = part.strip_prefix("dark:") {
+                dark = Some(v.trim().to_owned());
+            } else {
+                plain = Some(part.to_owned());
+            }
+        }
+        let fallback = plain
+            .or_else(|| dark.clone())
+            .or_else(|| light.clone())
+            .unwrap_or_else(|| DEFAULT_THEME.to_owned());
+        Self {
+            light: light.unwrap_or_else(|| fallback.clone()),
+            dark: dark.unwrap_or(fallback),
+        }
+    }
+
+    /// Checks that both halves name a built-in theme or a readable theme file.
+    pub fn validate(&self) -> Result<(), String> {
+        load_theme(&self.light)?;
+        load_theme(&self.dark)?;
+        Ok(())
+    }
+
+    pub fn follows_appearance(&self) -> bool {
+        self.light != self.dark
+    }
+
+    pub fn name(&self, dark: bool) -> &str {
+        if dark { &self.dark } else { &self.light }
+    }
+}
+
+impl std::fmt::Display for ThemeSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.follows_appearance() {
+            write!(f, "light:{},dark:{}", self.light, self.dark)
+        } else {
+            f.write_str(&self.dark)
+        }
+    }
+}
+
+/// A built-in theme by name, or a theme file by path.
+pub fn load_theme(name: &str) -> Result<Theme, String> {
+    if let Some(t) = builtin_theme(name) {
+        return Ok(t);
+    }
+    Theme::load_file(&crate::paths::expand_home(name))
+        .map_err(|e| format!("unknown theme {name:?}: {e}"))
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct ThemeInfo {
+    pub name: String,
+    pub dark: bool,
+    /// One of Thurm's own themes, rather than from the bundled collection.
+    pub own: bool,
+}
+
+/// Built-in themes (Thurm's own, then the collection) with their light/dark classification.
+pub fn theme_list() -> Vec<ThemeInfo> {
+    builtin_theme_names()
+        .into_iter()
+        .filter_map(|n| builtin_theme(&n))
+        .map(|t| ThemeInfo {
+            dark: t.is_dark(),
+            own: is_own_theme(&t.name),
+            name: t.name,
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Config;
 
     #[test]
     fn every_collection_theme_parses() {
@@ -259,5 +372,44 @@ mod tests {
         );
         assert!(is_own_theme("thurm") && !is_own_theme("Dracula+"));
         assert!(builtin_theme("no such theme").is_none());
+    }
+
+    #[test]
+    fn theme_spec_parsing() {
+        let s = ThemeSpec::parse("light:catppuccin-latte, dark:catppuccin-mocha");
+        assert!(s.follows_appearance());
+        assert_eq!(s.name(false), "catppuccin-latte");
+        assert_eq!(s.name(true), "catppuccin-mocha");
+        assert_eq!(
+            s.to_string(),
+            "light:catppuccin-latte,dark:catppuccin-mocha"
+        );
+        let s = ThemeSpec::parse("nord");
+        assert!(!s.follows_appearance());
+        assert_eq!(s.to_string(), "nord");
+        assert_eq!(ThemeSpec::parse("dark:nord").name(false), "nord");
+        assert_eq!(ThemeSpec::parse("").name(true), DEFAULT_THEME);
+        assert!(ThemeSpec::parse("light:nord,dark:thurm").validate().is_ok());
+        assert!(ThemeSpec::parse("light:nord,dark:nope").validate().is_err());
+
+        let c = Config::parse("[colors]\ntheme = \"light:thurm-light,dark:dracula\"").unwrap();
+        assert_eq!(c.theme_for(false).name, "thurm-light");
+        assert_eq!(c.theme_for(true).name, "dracula");
+    }
+
+    #[test]
+    fn themes_classified() {
+        let list = theme_list();
+        let dark = |n: &str| list.iter().find(|t| t.name == n).unwrap().dark;
+        assert!(dark("thurm") && dark("catppuccin-mocha") && dark("solarized-dark"));
+        assert!(!dark("thurm-light") && !dark("catppuccin-latte"));
+    }
+
+    #[test]
+    fn colors() {
+        assert_eq!(parse_color("#ff8800"), Some(0xff8800));
+        assert_eq!(parse_color("0x0a0b0c"), Some(0x0a0b0c));
+        assert_eq!(parse_color("#fff"), Some(0xffffff));
+        assert_eq!(parse_color("nope"), None);
     }
 }

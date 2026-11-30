@@ -1,0 +1,771 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::agents::AgentDef;
+use crate::notifications::NoticeState;
+use crate::programs::ProgramDef;
+use crate::resume::{ResumeProgramsMode, ResumeRule};
+
+/// A command of your own (`[[commands]]`): the daemon runs `exec` when it is picked in the
+/// command palette or its `key` is pressed, with the focused pane in `THURM_PANE_ID`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct CommandConfig {
+    /// Shown in the command palette, and how the app asks the daemon to run it.
+    pub name: String,
+    /// The program and its arguments, run through the login shell like a pane's command.
+    pub exec: Vec<String>,
+    /// A key for it, written like a `[keybindings]` chord ("cmd+shift+l"); empty for none.
+    pub key: String,
+}
+
+/// What an `[[on]]` hook runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookEvent {
+    /// An agent entered a state of the notification matrix.
+    Agent(NoticeState),
+    /// A command at the shell prompt finished (needs shell integration).
+    CommandFinished,
+    /// A pane's process exited.
+    PaneExited,
+}
+
+impl HookEvent {
+    pub const ALL: [HookEvent; 8] = [
+        Self::Agent(NoticeState::Working),
+        Self::Agent(NoticeState::Waiting),
+        Self::Agent(NoticeState::Blocked),
+        Self::Agent(NoticeState::Finished),
+        Self::Agent(NoticeState::Failed),
+        Self::Agent(NoticeState::Idle),
+        Self::CommandFinished,
+        Self::PaneExited,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Agent(NoticeState::Working) => "agent_working",
+            Self::Agent(NoticeState::Waiting) => "agent_waiting",
+            Self::Agent(NoticeState::Blocked) => "agent_blocked",
+            Self::Agent(NoticeState::Finished) => "agent_finished",
+            Self::Agent(NoticeState::Failed) => "agent_failed",
+            Self::Agent(NoticeState::Idle) => "agent_idle",
+            Self::CommandFinished => "command_finished",
+            Self::PaneExited => "pane_exited",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|e| e.name() == name)
+    }
+}
+
+/// A command the daemon runs on an event (`[[on]]`), with the event as JSON on its stdin.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct EventHook {
+    /// One of [`HookEvent`]'s names, such as "agent_finished".
+    pub event: String,
+    /// The program and its arguments, run through the login shell like a pane's command.
+    pub exec: Vec<String>,
+    /// For `command_finished`: only commands that ran at least this many seconds.
+    pub min_secs: u64,
+}
+
+impl EventHook {
+    pub fn event(&self) -> Option<HookEvent> {
+        HookEvent::parse(&self.event)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct FontConfig {
+    pub family: String,
+    /// A face of `family` by its style name ("Semi-Condensed", "Retina ExtraCondensed") used
+    /// for regular text; bold and italic then come in the same width. Unset = the regular face.
+    pub style: Option<String>,
+    pub size: f64,
+    /// Render programming ligatures (`calt`/`liga`). Disabling also sets `-calt -liga`.
+    pub ligatures: bool,
+    /// Extra OpenType features, e.g. `["ss01", "zero", "-dlig"]`.
+    pub features: Vec<String>,
+    /// Line height multiplier.
+    pub line_height: f64,
+    /// Extra horizontal spacing in points.
+    pub letter_spacing: f64,
+    /// Faces for bold / italic / bold italic text (a family or a face name such as
+    /// "TX-02 SemiBold ExtraCondensed"); unset = derived from `family`.
+    pub family_bold: Option<String>,
+    pub family_italic: Option<String>,
+    pub family_bold_italic: Option<String>,
+    /// Use CoreText font smoothing / "thicken" strokes on dark backgrounds.
+    pub thicken: bool,
+    /// How much thickening: 0 (none) to 255 (CoreText's full smoothing), like Ghostty.
+    pub thicken_strength: u8,
+    /// Fallback families tried before the system cascade list.
+    pub fallback: Vec<String>,
+    /// Fall back to the bundled "Symbols Nerd Font Mono" for icons (Nerd Font code points),
+    /// scaled to the cell, so unpatched fonts show Nerd Font glyphs like in Ghostty.
+    pub nerd_font_symbols: bool,
+}
+
+impl Default for FontConfig {
+    fn default() -> Self {
+        Self {
+            family: "JetBrains Mono".into(),
+            style: None,
+            size: 16.0,
+            ligatures: true,
+            features: Vec::new(),
+            line_height: 1.0,
+            letter_spacing: 0.0,
+            family_bold: None,
+            family_italic: None,
+            family_bold_italic: None,
+            thicken: true,
+            thicken_strength: 255,
+            fallback: vec!["SF Mono".into(), "Menlo".into()],
+            nerd_font_symbols: true,
+        }
+    }
+}
+
+/// How a window shows its tabs.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TabStyle {
+    /// Native macOS tabs in the titlebar.
+    Native,
+    /// A vertical sidebar (grouped by repository, with agent status and git info), like tty7.
+    #[default]
+    Sidebar,
+}
+
+/// How fast pane moves and the chrome animate.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AnimationSpeed {
+    /// `faster` was this speed's name before it became the default.
+    #[default]
+    #[serde(alias = "faster")]
+    Normal,
+    /// 1.6 times the normal time (once `fast`).
+    #[serde(alias = "fast")]
+    Slow,
+    /// 2.5 times the normal time.
+    Slower,
+}
+
+/// What the window chrome sits on when `window.opacity` is below 1 (see `window.blur`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowMaterial {
+    /// The terminal background alone (plus `window.blur`, when set).
+    #[default]
+    Theme,
+    /// Behind-window blur under the chrome, as macOS draws it.
+    System,
+    /// Blur with the terminal background blended over it.
+    Blend,
+    /// Blur tinted lightly with the terminal background, so the chrome reads as glass.
+    Modern,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OptionAsAlt {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct WindowConfig {
+    pub padding_x: f64,
+    pub padding_y: f64,
+    /// Background opacity (0..1).
+    pub opacity: f64,
+    /// Background blur radius (requires opacity < 1).
+    pub blur: u32,
+    /// The backdrop of the chrome when opacity < 1.
+    pub material: WindowMaterial,
+    pub option_as_alt: OptionAsAlt,
+    /// Initial size of new windows, in cells.
+    pub columns: u16,
+    pub rows: u16,
+    /// Ask before closing a tab/window with a running process.
+    pub confirm_close: bool,
+    /// Quit the app when its last window closes (the daemon and the session keep running).
+    pub quit_after_last_window: bool,
+    /// Dim unfocused split panes (0 = off, 1 = fully).
+    pub unfocused_split_dim: f64,
+    /// Outline the focused split pane in the theme's accent color.
+    pub active_pane_border: bool,
+    /// Rebalance a tab's splits (as View > Equalize Splits does) when a pane opens or closes.
+    pub auto_balance: bool,
+    /// Show the per-pane header strip with agent status in splits.
+    pub pane_headers: bool,
+    /// Space between split panes (and around them) when pane headers show, in points.
+    pub pane_gap: f64,
+    /// How fast panes open, close, move and zoom, and the chrome eases.
+    pub animation_speed: AnimationSpeed,
+    pub tab_style: TabStyle,
+    /// Width of the tab sidebar in points.
+    pub sidebar_width: f64,
+    /// List the sidebar's tabs under their git repository.
+    pub sidebar_group_by_repo: bool,
+    /// List every workspace's tabs in the sidebar, under a header each.
+    pub sidebar_all_workspaces: bool,
+    /// List the tabs of every host in the sidebar: under a header each, this Mac first, then
+    /// each `[[remote]]`, with their workspaces under them.
+    pub sidebar_by_host: bool,
+    /// With `sidebar_by_host`, the one host listed: empty for every host, `local` for this Mac,
+    /// or a `[[remote]]` name.
+    pub sidebar_host: String,
+    /// List only what is going on, by status: every agent that isn't idle, one row per pane,
+    /// and the tabs with progress.
+    pub sidebar_active_only: bool,
+    /// Single-line rows in the sidebar (icon and title only, hiding the branch/directory line).
+    pub sidebar_compact: bool,
+    /// Retired: the sidebar's agents panel, replaced by `sidebar_active_only`. Kept so the
+    /// configs that still set it load without a warning.
+    #[serde(skip_serializing)]
+    pub sidebar_agents: bool,
+    /// Retired with `sidebar_agents`.
+    #[serde(skip_serializing)]
+    pub sidebar_agent_rows: u32,
+    /// Show what is left of the Claude Code subscription limits at the bottom of the sidebar.
+    pub sidebar_usage_claude: bool,
+    /// Show what is left of the Codex subscription limits at the bottom of the sidebar.
+    pub sidebar_usage_codex: bool,
+    pub mouse_navigation_buttons: bool,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            padding_x: 8.0,
+            padding_y: 6.0,
+            opacity: 1.0,
+            blur: 0,
+            material: WindowMaterial::Theme,
+            option_as_alt: OptionAsAlt::None,
+            columns: 110,
+            rows: 32,
+            confirm_close: true,
+            quit_after_last_window: false,
+            unfocused_split_dim: 0.25,
+            active_pane_border: false,
+            auto_balance: true,
+            pane_headers: true,
+            pane_gap: 6.0,
+            animation_speed: AnimationSpeed::Normal,
+            tab_style: TabStyle::Sidebar,
+            sidebar_width: 240.0,
+            sidebar_group_by_repo: true,
+            sidebar_all_workspaces: false,
+            sidebar_by_host: false,
+            sidebar_host: String::new(),
+            sidebar_active_only: false,
+            sidebar_compact: false,
+            sidebar_agents: true,
+            sidebar_agent_rows: 5,
+            sidebar_usage_claude: false,
+            sidebar_usage_codex: false,
+            mouse_navigation_buttons: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct CursorConfig {
+    pub style: CursorStyle,
+    pub blink: bool,
+    /// Beam / underline thickness in points.
+    pub thickness: f64,
+}
+
+impl Default for CursorConfig {
+    fn default() -> Self {
+        Self {
+            style: CursorStyle::Block,
+            blink: false,
+            thickness: 2.0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct ColorConfig {
+    /// Built-in theme name or path to a TOML theme file, or `light:NAME,dark:NAME` to follow
+    /// the system appearance (see [`crate::ThemeSpec`]).
+    pub theme: Option<String>,
+    pub foreground: Option<String>,
+    pub background: Option<String>,
+    pub cursor: Option<String>,
+    pub cursor_text: Option<String>,
+    pub selection_foreground: Option<String>,
+    pub selection_background: Option<String>,
+    /// Up to 16 ANSI palette overrides.
+    pub palette: Vec<String>,
+    /// Draw bold text with the bright palette variant.
+    pub bold_is_bright: bool,
+    /// Adjust text too close to its background to read.
+    pub improve_contrast: bool,
+    /// Map RGB and 256-color text to the nearest theme color (and improve contrast).
+    pub theme_palette: bool,
+    /// Tint the backgrounds programs paint toward the theme background.
+    pub blend_backgrounds: bool,
+    /// Read theme and program colors as Display P3 instead of sRGB.
+    pub display_p3: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Osc52Mode {
+    Disabled,
+    #[default]
+    Copy,
+    Paste,
+    CopyPaste,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct TerminalConfig {
+    /// Scrollback lines kept per pane.
+    pub scrollback: usize,
+    /// Command to run instead of the login shell, e.g. `["/opt/homebrew/bin/fish", "-l"]`.
+    pub shell: Option<Vec<String>>,
+    pub env: std::collections::BTreeMap<String, String>,
+    /// `TERM` value exported to programs.
+    pub term: String,
+    /// Inject shell integration (OSC 133 prompt marks, OSC 7 cwd) into zsh, bash and fish.
+    pub shell_integration: bool,
+    pub osc52: Osc52Mode,
+    /// Enable the kitty keyboard protocol.
+    pub kitty_keyboard: bool,
+    /// Enable the kitty graphics protocol.
+    pub kitty_graphics: bool,
+    /// Max memory for kitty graphics per pane, in MiB (defaults to 320 on desktop, 64 on iOS).
+    pub image_memory_mib: usize,
+    /// Characters that end a word for double-click selection.
+    pub word_separators: String,
+    /// Copy to the clipboard as soon as a selection is made.
+    pub copy_on_select: bool,
+    /// Lines scrolled per line of wheel/trackpad movement (1 for mouse-reporting and
+    /// alternate-screen apps).
+    pub scroll_multiplier: f64,
+    /// Trackpad scrolling moves the scrollback by fractions of a line.
+    pub smooth_scroll: bool,
+    /// Tab at a shell prompt shows Thurm's completion menu (commands, flags with descriptions,
+    /// paths); Tab goes to the shell when there is nothing to offer.
+    pub tab_completion: bool,
+}
+
+impl Default for TerminalConfig {
+    fn default() -> Self {
+        Self {
+            scrollback: 10_000,
+            shell: None,
+            env: Default::default(),
+            term: "xterm-256color".into(),
+            shell_integration: true,
+            osc52: Osc52Mode::Copy,
+            kitty_keyboard: true,
+            kitty_graphics: true,
+            image_memory_mib: if cfg!(target_os = "ios") { 64 } else { 320 },
+            word_separators: ",│`|:\"' ()[]{}<>\t".into(),
+            copy_on_select: false,
+            scroll_multiplier: 3.0,
+            smooth_scroll: true,
+            tab_completion: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum QuitBehavior {
+    /// Closing the app leaves shells running in the daemon; they reattach on next launch.
+    #[default]
+    Detach,
+    /// Quitting the app terminates every shell (the layout is still restored next time).
+    Terminate,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct SessionConfig {
+    /// Save layout, cwd and agents to disk and restore them after a reboot. Scrollback is not
+    /// saved.
+    pub persist: bool,
+    /// Retired: scrollback is no longer written to disk. Kept so the many configs that still
+    /// set it load without a warning.
+    #[serde(skip_serializing)]
+    pub scrollback_lines: usize,
+    pub snapshot_interval_secs: u64,
+    pub quit: QuitBehavior,
+    /// When a restored pane was running an agent with a `resume` command, run it again.
+    pub resume_agents: bool,
+    /// Whether and how to resume programs that reported a resume command via OSC 7577.
+    pub resume_programs: ResumeProgramsMode,
+    /// Include Thurm's built-in trust rules for OSC 7577 program resume.
+    pub resume_default_rules: bool,
+    /// User trust rules for OSC 7577 program resume (`[[session.resume_rules]]`).
+    pub resume_rules: Vec<ResumeRule>,
+    /// Exit the daemon this many seconds after the last pane closed (0 = never).
+    pub daemon_idle_exit_secs: u64,
+}
+
+impl Default for SessionConfig {
+    fn default() -> Self {
+        Self {
+            persist: true,
+            scrollback_lines: 4000,
+            snapshot_interval_secs: 15,
+            quit: QuitBehavior::Detach,
+            resume_agents: true,
+            resume_programs: ResumeProgramsMode::Rules,
+            resume_default_rules: true,
+            resume_rules: Vec::new(),
+            daemon_idle_exit_secs: 0,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Turn on macOS Secure Keyboard Entry automatically while a password prompt is detected.
+    pub auto_secure_input: bool,
+    /// Show a lock badge in the pane while secure input is active.
+    pub secure_input_indicator: bool,
+    /// Ask before pasting text containing newlines into a shell outside bracketed paste.
+    pub confirm_multiline_paste: bool,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            auto_secure_input: true,
+            secure_input_indicator: true,
+            confirm_multiline_paste: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AgentsConfig {
+    pub detect: bool,
+    /// Milliseconds without output after which a working agent counts as idle.
+    pub idle_after_ms: u64,
+    /// Name tabs after what the agent session is about (Claude Code's session title; needs
+    /// `thurm hooks install`).
+    pub session_titles: bool,
+    /// Additional / overriding agent definitions.
+    pub define: Vec<AgentDef>,
+    /// Launch presets shown in the command palette. Defaults to the installed built-ins.
+    pub presets: Vec<thurm_proto::AgentPreset>,
+    /// Add Thurm's status hooks to an agent's settings when it is launched without them
+    /// (`thurm hooks install` does the same by hand).
+    pub install_hooks: bool,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        Self {
+            detect: true,
+            idle_after_ms: 1500,
+            session_titles: true,
+            define: Vec::new(),
+            presets: Vec::new(),
+            install_hooks: true,
+        }
+    }
+}
+
+/// Programs other than agents shown with their own icon and name.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ProgramsConfig {
+    /// Recognize the foreground program for pane icons.
+    pub detect: bool,
+    /// Show the program's display name in place of its process name in titles ("Neovim
+    /// package.json" for "nvim package.json").
+    pub names: bool,
+    /// Additional / overriding program definitions.
+    pub define: Vec<ProgramDef>,
+}
+
+impl Default for ProgramsConfig {
+    fn default() -> Self {
+        Self {
+            detect: true,
+            names: true,
+            define: Vec::new(),
+        }
+    }
+}
+
+/// Plugins: what the daemon runs from `plugins/` in the config directory.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Run plugins at all (init.lua included).
+    pub enabled: bool,
+    /// Plugins not to start, by name.
+    pub disabled: Vec<String>,
+    /// Each plugin's own settings (`[plugins.settings.<name>]`), handed to it as they are.
+    pub settings: std::collections::BTreeMap<String, toml::Value>,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            disabled: Vec::new(),
+            settings: Default::default(),
+        }
+    }
+}
+
+impl PluginsConfig {
+    pub fn is_disabled(&self, name: &str) -> bool {
+        !self.enabled || self.disabled.iter().any(|d| d == name)
+    }
+}
+
+/// Apple Intelligence's on-device model (macOS 26+, Apple silicon, Apple Intelligence on).
+/// Nothing leaves the Mac, but it is opt-in: `enabled` turns the features below on.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct AiConfig {
+    pub enabled: bool,
+    /// Name agent tabs after the task when the agent gives the session no title.
+    pub titles: bool,
+    /// Ask the model whether a quiet agent waits for an answer when no `attention` pattern
+    /// matches (agents without hooks).
+    pub status: bool,
+    /// Say what an agent asks for, and sum up a finished turn, in notifications and the
+    /// agent switcher.
+    pub notifications: bool,
+    /// Explain the last command's output on request (`thurm explain`, Edit > Explain Last
+    /// Command).
+    pub explain: bool,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            titles: true,
+            status: true,
+            notifications: true,
+            explain: true,
+        }
+    }
+}
+
+impl AiConfig {
+    pub fn titles(&self) -> bool {
+        self.enabled && self.titles
+    }
+
+    pub fn status(&self) -> bool {
+        self.enabled && self.status
+    }
+
+    pub fn notifications(&self) -> bool {
+        self.enabled && self.notifications
+    }
+
+    pub fn explain(&self) -> bool {
+        self.enabled && self.explain
+    }
+}
+
+/// Push notifications to the iOS app. The phone registers with `relay` (handed to it in the
+/// pairing code, with `code`) and gives each daemon its device id and secret; the daemon then
+/// posts agent notices there. Off while `relay` is empty.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct PushConfig {
+    /// Base URL of the push relay, e.g. `https://push.example.net`.
+    pub relay: String,
+    /// Registration code the relay asks of new devices (put in the pairing code).
+    pub code: String,
+}
+
+/// Serving the daemon over Tailscale through the `thurm-tailnet` helper: as an embedded node with
+/// its own name on the tailnet (`enabled`), and through this host's own Tailscale (`host_listen`,
+/// `serve_socket`). Every listener admits only callers Tailscale identifies; by default only the
+/// account that owns the node or host.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct TailscaleConfig {
+    /// Run the embedded node and serve HTTPS on it.
+    pub enabled: bool,
+    /// The node's name on the tailnet (one DNS label).
+    pub hostname: String,
+    /// Admit any member of the tailnet, not only the account that enrolled the node.
+    pub allow_tailnet_members: bool,
+    /// ACL tags the node enrolls with (`tag:name`); needs `allow_tailnet_members`.
+    pub advertise_tags: Vec<String>,
+    /// A file holding an auth key, to enroll the node without signing in.
+    pub auth_key_file: String,
+    /// Also listen on this host's tailnet addresses, through its own Tailscale: `:7297`, or one
+    /// address `100.64.0.1:7297`. Empty: off.
+    pub host_listen: String,
+    /// Admit every caller this host's Tailscale identifies, not only the host's owner.
+    pub host_allow_identified: bool,
+    /// Serve a Unix socket for `tailscale serve` to proxy to as HTTP (identity from its
+    /// headers). Needs Tailscale 1.94 or newer; a raw `--tcp` forward to it is refused.
+    pub serve_socket: bool,
+    /// Serve the browser client on the node's HTTPS address (`https://<node name>/`). Needs
+    /// `enabled`.
+    pub web: bool,
+    /// The coordination server to sign in to, such as a headscale's URL. Empty: Tailscale's.
+    pub control_url: String,
+    /// While the node has no HTTPS (MagicDNS or certificates off), listen on this tailnet
+    /// address without TLS, e.g. `:7297`; the tailnet's WireGuard encrypts it. Empty: off.
+    pub plain_listen: String,
+}
+
+impl Default for TailscaleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hostname: "thurm".into(),
+            allow_tailnet_members: false,
+            advertise_tags: Vec::new(),
+            auth_key_file: String::new(),
+            host_listen: String::new(),
+            host_allow_identified: false,
+            serve_socket: false,
+            web: false,
+            control_url: String::new(),
+            plain_listen: String::new(),
+        }
+    }
+}
+
+/// Automatic updates (Sparkle), read by the app.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    pub channel: UpdateChannel,
+    /// Look for updates in the background (hourly).
+    pub check_automatically: bool,
+    /// Download updates in the background and install them when Thurm quits.
+    pub download_automatically: bool,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            channel: UpdateChannel::Auto,
+            check_automatically: true,
+            download_automatically: false,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    /// The channel of the installed build: a tip build keeps getting tip builds.
+    #[default]
+    Auto,
+    /// Tagged releases.
+    Release,
+    /// A build of every commit to main (and every release).
+    Tip,
+}
+
+/// The quick terminal: a window that slides in from a screen edge on a global hotkey, read by
+/// the app.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct QuickTerminalConfig {
+    /// Global shortcut that shows and hides it, like `"ctrl+grave"`; empty for none (Window >
+    /// Quick Terminal still works).
+    pub hotkey: String,
+    pub position: QuickTerminalPosition,
+    /// Fraction of the screen it takes (its height at the top or bottom, its width at the
+    /// left or right, both in the center).
+    pub size: f64,
+    /// Hide it when another app or another Thurm window takes focus.
+    pub autohide: bool,
+    pub screen: QuickTerminalScreen,
+    /// Slide animation length in seconds (0 = none).
+    pub animation_duration: f64,
+    /// Background opacity (0..1); unset: `window.opacity`.
+    pub opacity: Option<f64>,
+}
+
+impl Default for QuickTerminalConfig {
+    fn default() -> Self {
+        Self {
+            hotkey: String::new(),
+            position: QuickTerminalPosition::Top,
+            size: 0.4,
+            autohide: true,
+            screen: QuickTerminalScreen::Mouse,
+            animation_duration: 0.2,
+            opacity: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum QuickTerminalPosition {
+    #[default]
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Center,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum QuickTerminalScreen {
+    /// The screen with the mouse pointer.
+    #[default]
+    Mouse,
+    /// The screen with the menu bar.
+    Main,
+}
+
+#[derive(Debug)]
+pub struct ConfigError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
+}
+
+impl std::error::Error for ConfigError {}
