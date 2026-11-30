@@ -185,6 +185,13 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var confirmSend: (([URL], HostId) -> Bool)?
     /// Starts an upload (`Core.startUpload`; tests stand in for it).
     var uploader: Core.UploadStarter = Core.startUpload
+    /// Writes a temporary paste file to a remote host (`Core.shared.writeTempFileAsync`; tests stand in for it).
+    typealias TempFileWriter = @MainActor (_ host: HostId, _ name: String, _ data: Data,
+                                        _ completion: @escaping @MainActor @Sendable ((path: String?, error: String?)) -> Void) -> Void
+    var tempFileWriter: TempFileWriter = { host, name, data, completion in
+        Core.shared.writeTempFileAsync(host: host, name: name, data: data, completion: completion)
+    }
+    var currentConnectionEpoch: @MainActor (HostId) -> Int = { Core.shared.connectionEpoch(for: $0) }
     /// Takes the file Quick Look would open in place of the panel (tests).
     var openPreview: ((URL) -> Void)?
 

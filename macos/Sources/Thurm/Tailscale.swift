@@ -349,8 +349,7 @@ struct TailscaleRows: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(address, forType: .string)
+                        PasteboardCache.shared.writeString(address)
                     } label: {
                         Image(systemName: "doc.on.doc")
                     }

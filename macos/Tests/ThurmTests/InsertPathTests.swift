@@ -6,7 +6,8 @@ import XCTest
 final class InsertPathTests: XCTestCase {
     func testPathsAreSingleShellWords() throws {
         let paths = ["file", "folder name/", "a'b\"c", "../two words/", "/tmp/a b", "-rf",
-                     "~literal", "a=b", "$(touch NEVER)", "a;echo bad", "é😀", "back\\slash", "x!#*?[]{}|&<>`$"]
+                     "~literal", "a=b", "$(touch NEVER)", "a;echo bad", "é😀", "back\\slash",
+                     "x!#*?[]{}|&<>`$", "foo;\u{0301}id"]
         var shells = ["/bin/sh", "/bin/bash", "/bin/zsh"]
         if let fish = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":")
             .map({ String($0) + "/fish" }).first(where: { FileManager.default.isExecutableFile(atPath: $0) }) {
@@ -38,10 +39,12 @@ final class InsertPathTests: XCTestCase {
     }
 
     func testControlCharactersCannotReachTheTerminal() {
-        for path in ["", "a\nb", "a\rb", "a\u{1b}[201~b", "a\0b", "a\tb", "a\u{7f}b"] {
-            XCTAssertNil(InsertPathPicker.shellText(path))
+        for path in ["", "a\nb", "a\rb", "a\u{1b}[201~b", "a\0b", "a\tb", "a\u{7f}b",
+                     "foo\u{0600};id", "a\u{202E}b", "a\u{200B}b", "a\u{2028}b", "a\u{2029}b"] {
+            XCTAssertNil(InsertPathPicker.shellText(path), "expected nil for \(path.debugDescription)")
         }
         XCTAssertEqual(InsertPathPicker.shellText("./folder/"), "./folder/ ")
+        XCTAssertEqual(InsertPathPicker.shellText("/\u{0301}foo"), "/\\\u{0301}foo ")
     }
 
     func testRecentPathsKeepHostAndFolderAndPersistInOrder() throws {

@@ -890,8 +890,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func copyPaneID(_ sender: Any?) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(focusedPane.copyText, forType: .string)
+        PasteboardCache.shared.writeString(focusedPane.copyText)
     }
 
     @objc func toggleZoom(_ sender: Any?) {

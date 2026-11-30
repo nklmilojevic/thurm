@@ -97,6 +97,42 @@ pub fn env_var(pid: u32, name: &str) -> Option<String> {
     find_var(strings.split(|&b| b == 0).skip(argc), name)
 }
 
+#[cfg(target_os = "macos")]
+const MAX_PROCARGS_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+fn fetch_procargs_with(
+    initial_size: usize,
+    mut read_once: impl FnMut(&mut [u8]) -> Result<usize, Option<i32>>,
+) -> Option<Vec<u8>> {
+    let mut cap = initial_size
+        .saturating_add(1024)
+        .clamp(4096, MAX_PROCARGS_BYTES);
+    let mut buf = Vec::new();
+    let mut ok = false;
+    for _ in 0..4 {
+        buf.resize(cap, 0);
+        match read_once(&mut buf) {
+            Ok(got) if got < cap => {
+                buf.truncate(got);
+                ok = true;
+                break;
+            }
+            Ok(_) | Err(Some(libc::ENOMEM)) => {
+                if cap >= MAX_PROCARGS_BYTES {
+                    return None;
+                }
+                cap = cap.saturating_mul(2).min(MAX_PROCARGS_BYTES);
+            }
+            Err(_) => return None,
+        }
+    }
+    if !ok || buf.is_empty() {
+        return None;
+    }
+    Some(buf)
+}
+
 /// argc, and the NUL-separated argv then environment of `pid`.
 #[cfg(target_os = "macos")]
 fn procargs(pid: u32) -> Option<(usize, Vec<u8>)> {
@@ -116,21 +152,24 @@ fn procargs(pid: u32) -> Option<(usize, Vec<u8>)> {
             return None;
         }
     }
-    let mut buf = vec![0u8; size];
-    unsafe {
-        if libc::sysctl(
-            mib.as_mut_ptr(),
-            3,
-            buf.as_mut_ptr().cast(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        ) != 0
-        {
-            return None;
+    let buf = fetch_procargs_with(size, |buf| {
+        let mut got = buf.len();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut got,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(got)
+        } else {
+            Err(std::io::Error::last_os_error().raw_os_error())
         }
-    }
-    buf.truncate(size);
+    })?;
     if buf.len() < 4 {
         return None;
     }
@@ -238,6 +277,49 @@ mod tests {
         assert!(process_birth(u32::MAX).is_none());
         assert_eq!(parent(me), Some(unsafe { libc::getppid() } as u32));
         assert!(parent(u32::MAX).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn procargs_retries_truncation_and_fails_closed_on_enomem_or_cap() {
+        // Headroom: size=4096 starts with 5120 bytes rather than exact 4096.
+        let mut caps = Vec::new();
+        let out = fetch_procargs_with(4096, |buf| {
+            caps.push(buf.len());
+            if caps.len() == 1 {
+                // Simulate KERN_PROCARGS2 silent truncation (rc == 0, got == cap).
+                Ok(buf.len())
+            } else {
+                buf[..5].copy_from_slice(b"hello");
+                Ok(5)
+            }
+        });
+        assert_eq!(caps, vec![5120, 10240]);
+        assert_eq!(out.as_deref(), Some(b"hello".as_slice()));
+
+        // Exhausting 4 ENOMEM retries must fail closed (None), not parse a zeroed buffer.
+        let mut attempts = 0usize;
+        let out = fetch_procargs_with(1024, |buf| {
+            attempts += 1;
+            buf.fill(0xAA);
+            Err(Some(libc::ENOMEM))
+        });
+        assert_eq!(attempts, 4);
+        assert_eq!(out, None);
+
+        // Hitting MAX_PROCARGS_BYTES while still truncated returns None immediately.
+        let mut caps = Vec::new();
+        let out = fetch_procargs_with(MAX_PROCARGS_BYTES, |buf| {
+            caps.push(buf.len());
+            Ok(buf.len())
+        });
+        assert_eq!(caps, vec![MAX_PROCARGS_BYTES]);
+        assert_eq!(out, None);
+
+        // Live process procargs succeeds cleanly.
+        let (argc, strings) = procargs(std::process::id()).expect("self procargs");
+        assert!(argc >= 1);
+        assert!(!strings.is_empty());
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

@@ -496,9 +496,7 @@ extension SessionManager {
             return
         }
         let url = shown ?? current
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(url, forType: .string)
+        PasteboardCache.shared.writeString(url)
     }
 
     /// Closes forward `id` off the main thread: closing waits until its listeners are closed,

@@ -2227,6 +2227,8 @@ pub struct PaneState {
     pub pty: Pty,
     pub info: PaneInfo,
     pub command: Option<Vec<String>>,
+    pub(super) shell: Option<String>,
+    pub(super) pending_osc52_read: Option<u64>,
     pub hold: bool,
     /// `close_pane` took the pane away and told clients so: its exit says nothing more. Set
     /// under this lock, where `pane_exited` decides, so no PaneInfo can follow PaneClosed.
@@ -2418,6 +2420,7 @@ pub(super) struct InstallPane {
     pub(super) pty: Pty,
     pub(super) info: PaneInfo,
     pub(super) command: Option<Vec<String>>,
+    pub(super) shell: Option<String>,
     pub(super) hold: bool,
     pub(super) osc_cwd: Option<String>,
     pub(super) shell_integration_seen: bool,
@@ -2855,11 +2858,15 @@ impl Daemon {
         if state_changed {
             self.state_notify.notify();
         }
-        let desktop_only = matches!(event, Event::Ui(_));
+        let desktop_only = matches!(event, Event::Ui(_) | Event::ClipboardStore { .. });
         let pane_info = matches!(event, Event::PaneInfo(_));
         for c in clients {
-            let app =
-                c.ui.load(Ordering::Relaxed) || (!desktop_only && c.mobile.load(Ordering::Relaxed));
+            let mobile = c.mobile.load(Ordering::Relaxed);
+            let app = if desktop_only {
+                c.ui.load(Ordering::Relaxed) && !mobile
+            } else {
+                c.ui.load(Ordering::Relaxed) || mobile
+            };
             if !ui_only || app || (pane_info && c.state_events.load(Ordering::Relaxed)) {
                 c.send(ServerMessage::Event(event.clone()));
             }
@@ -2998,6 +3005,10 @@ impl Daemon {
             self.flush_pending_meta(&p, &mut st);
             st.subscribers.remove(&id);
             st.agent_subscribers.remove(&id);
+            if st.pending_osc52_read == Some(id) {
+                st.pending_osc52_read = None;
+                st.term.clear_clipboard_load();
+            }
             self.release_terminal(&mut st, id);
             self.forget_size(&mut st, id);
         }
@@ -3013,6 +3024,37 @@ impl Daemon {
         let pane = self.pane(id).ok_or_else(|| format!("no such pane: {id}"))?;
         let mut st = pane.state.lock();
         Ok(f(&pane, &mut st))
+    }
+
+    pub(crate) fn pane_shell(&self, id: PaneId) -> Option<String> {
+        let pane = self.pane(id)?;
+        let st = pane.state.lock();
+        let is_cmd_wrapper = |p: &thurm_proto::ProcessInfo| {
+            st.command.is_some()
+                && Some(p.pid) == st.info.pid
+                && (p.argv.is_empty()
+                    || (p.argv.get(1).map(String::as_str) == Some("-l")
+                        && p.argv.get(2).map(String::as_str) == Some("-c")
+                        && p.argv.get(3).is_some_and(|s| s.starts_with("exec "))))
+        };
+        if let Some(fg) = st
+            .pty
+            .foreground_pgrp()
+            .and_then(procinfo::process_info)
+            .filter(|p| procinfo::is_shell_program(&p.name) && !is_cmd_wrapper(p))
+        {
+            return Some(fg.name);
+        }
+        st.shell
+            .clone()
+            .or_else(|| st.command.as_ref().and_then(|c| c.first().cloned()))
+            .or_else(|| {
+                st.info
+                    .pid
+                    .and_then(procinfo::process_info)
+                    .filter(|p| procinfo::is_shell_program(&p.name) && !is_cmd_wrapper(p))
+                    .map(|p| p.name)
+            })
     }
 
     pub fn apply_config(&self, cfg: Config) {

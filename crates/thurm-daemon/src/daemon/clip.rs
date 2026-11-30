@@ -226,7 +226,7 @@ impl Daemon {
     }
 
     /// The desktop UI to ask about `pane` (see [`pick_ui`]), or why there is none.
-    fn clipboard_ui(&self, pane: PaneId) -> Result<Arc<Client>, String> {
+    pub(super) fn clipboard_ui(&self, pane: PaneId) -> Result<Arc<Client>, String> {
         let last = self.focus.lock().last_client(pane);
         let clients = self.clients.lock();
         let candidates: Vec<(u64, bool)> = clients

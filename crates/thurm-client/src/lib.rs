@@ -53,9 +53,14 @@ const WRITE_QUEUED: u8 = 0;
 const WRITE_STARTED: u8 = 1;
 const WRITE_CANCELLED: u8 = 2;
 
-/// Maximum total encoded frame bytes allowed in the outgoing writer queue (including the frame
-/// currently being written) so a stalled peer or tunnel cannot grow client memory without bound.
+/// Maximum total encoded frame bytes allowed in the outgoing normal-priority writer queue (including
+/// the frame currently being written) so a stalled peer or tunnel cannot grow client memory
+/// without bound.
 pub const MAX_QUEUED_WRITE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HIGH_PRI_WRITE_BYTES: usize = 2 * 1024 * 1024;
+const HIGH_PRI_MAX_FRAME_BYTES: usize = 16 * 1024;
+const MAX_QUEUED_BULK_BYTES: usize = 64 * 1024 * 1024;
+const BULK_CLIPBOARD_FRAME_BYTES: usize = 64 * 1024;
 
 /// Maximum time `Client::drop` waits for already accepted writes to drain on a live connection
 /// before forcing socket shutdown so a stalled peer cannot hang teardown.
@@ -81,13 +86,20 @@ enum WritePriority {
     Bulk,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteBudget {
+    HighPri,
+    Normal,
+    Bulk,
+}
+
 const HIGH_BURST_FRAMES: usize = 16;
 const HIGH_BURST_BYTES: usize = 256 * 1024;
 const NORMAL_BURST_FRAMES: usize = 8;
 const NORMAL_BURST_BYTES: usize = 512 * 1024;
 const BULK_BURST_BYTES: usize = 256 * 1024;
 
-fn request_priority(req: &Request) -> WritePriority {
+fn request_priority(req: &Request, frame_bytes: usize) -> WritePriority {
     match req {
         Request::Input { .. }
         | Request::Key { .. }
@@ -95,7 +107,6 @@ fn request_priority(req: &Request) -> WritePriority {
         | Request::Ping
         | Request::Mouse { .. }
         | Request::Wheel { .. }
-        | Request::Paste { .. }
         | Request::Scroll { .. }
         | Request::Selection { .. }
         | Request::ClearScrollback { .. }
@@ -112,8 +123,15 @@ fn request_priority(req: &Request) -> WritePriority {
         | Request::AnswerPermission { .. }
         | Request::Hello { .. }
         | Request::StreamOpen { .. }
-        | Request::ClipboardReply { .. }
+        | Request::Paste { .. }
         | Request::Shutdown { .. } => WritePriority::High,
+        Request::ClipboardReply { .. } => {
+            if frame_bytes > BULK_CLIPBOARD_FRAME_BYTES {
+                WritePriority::Bulk
+            } else {
+                WritePriority::High
+            }
+        }
         Request::WriteTempFile { .. }
         | Request::GitDiff { .. }
         | Request::AgentStreamPage { .. }
@@ -122,6 +140,48 @@ fn request_priority(req: &Request) -> WritePriority {
         | Request::ClipboardClear { .. }
         | Request::ClipboardAnswer { .. } => WritePriority::Bulk,
         _ => WritePriority::Normal,
+    }
+}
+
+fn write_budget(req: &Request, frame_bytes: usize) -> WriteBudget {
+    match req {
+        Request::ClipboardAnswer { .. }
+        | Request::ClipboardSet { .. }
+        | Request::WriteTempFile { .. }
+        | Request::ClipboardReply { .. }
+        | Request::GitDiff { .. }
+        | Request::SubscribeAgent { .. }
+        | Request::AgentStreamPage { .. }
+        | Request::ApplyLayout { .. } => WriteBudget::Bulk,
+        Request::Paste { .. } if frame_bytes > BULK_CLIPBOARD_FRAME_BYTES => WriteBudget::Bulk,
+        Request::Input { .. }
+        | Request::Key { .. }
+        | Request::Mouse { .. }
+        | Request::Wheel { .. }
+        | Request::Focus { .. }
+        | Request::Resize { .. }
+        | Request::Ping
+        | Request::Subscribe { .. }
+        | Request::SubscribeSince { .. }
+        | Request::Unsubscribe { .. }
+        | Request::OwnPanes { .. }
+        | Request::DisownPanes { .. }
+        | Request::Selection { .. }
+        | Request::Scroll { .. }
+        | Request::ClearScrollback { .. }
+        | Request::ClearScreen { .. }
+        | Request::Reset { .. }
+        | Request::AttachTerminal { .. }
+        | Request::DetachTerminal { .. }
+        | Request::AnswerPermission { .. }
+        | Request::Hello { .. }
+        | Request::StreamOpen { .. }
+        | Request::Shutdown { .. }
+            if frame_bytes <= HIGH_PRI_MAX_FRAME_BYTES =>
+        {
+            WriteBudget::HighPri
+        }
+        _ => WriteBudget::Normal,
     }
 }
 
@@ -375,7 +435,9 @@ impl OutboxState {
 pub struct Client {
     outbox: Arc<OutboxState>,
     direct_stream: UnixStream,
+    high_pri_queued_bytes: Arc<AtomicUsize>,
     queued_bytes: Arc<AtomicUsize>,
+    bulk_queued_bytes: Arc<AtomicUsize>,
     max_queued_bytes: AtomicUsize,
     closer: UnixStream,
     pending: Pending,
@@ -1165,7 +1227,9 @@ impl Client {
         let direct_stream = stream.try_clone()?;
         let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
+        let high_pri_queued_bytes = Arc::new(AtomicUsize::new(0));
         let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let bulk_queued_bytes = Arc::new(AtomicUsize::new(0));
         let outbox = OutboxState::new();
         let epoch = Instant::now();
         let last_heard_ms = Arc::new(AtomicU64::new(0));
@@ -1189,7 +1253,9 @@ impl Client {
         let client = Arc::new(Client {
             outbox: outbox.clone(),
             direct_stream,
+            high_pri_queued_bytes,
             queued_bytes,
+            bulk_queued_bytes,
             max_queued_bytes: AtomicUsize::new(MAX_QUEUED_WRITE_BYTES),
             closer: client_closer,
             pending: pending.clone(),
@@ -1495,7 +1561,10 @@ impl Client {
 
     /// Bytes currently queued or in-flight in the outgoing writer thread.
     pub fn queued_write_bytes(&self) -> usize {
-        self.queued_bytes.load(Ordering::Acquire)
+        self.high_pri_queued_bytes
+            .load(Ordering::Acquire)
+            .saturating_add(self.queued_bytes.load(Ordering::Acquire))
+            .saturating_add(self.bulk_queued_bytes.load(Ordering::Acquire))
     }
 
     /// Overrides the outgoing byte budget (test hook so stalled-peer backpressure tests do not
@@ -1546,15 +1615,36 @@ impl Client {
         let _ = self.closer.shutdown(std::net::Shutdown::Both);
     }
 
-    fn reserve_write_bytes(&self, bytes: usize) -> Result<QueueGuard, ClientError> {
-        // A single frame larger than `MAX_QUEUED_WRITE_BYTES` (e.g. a 32 MiB clipboard payload)
-        // is allowed when the queue is completely idle, up to the protocol's max frame size;
-        // once anything is in-flight or queued, total buffered bytes cannot exceed the cap.
+    fn reserve_write_bytes(
+        &self,
+        budget: WriteBudget,
+        bytes: usize,
+    ) -> Result<QueueGuard, ClientError> {
+        // A single frame larger than the per-lane budget (e.g. a 32 MiB clipboard payload) is
+        // allowed when that budget lane is completely idle, up to the protocol's max frame size;
+        // once anything is in-flight or queued in that lane, total buffered bytes cannot exceed
+        // its cap. Keeping high-priority, normal, and bulk budgets separate ensures a large bulk
+        // clipboard/temp transfer cannot starve or disconnect concurrent keystrokes.
         if bytes > codec::MAX_MESSAGE.saturating_add(4) {
             return Err(ClientError::QueueFull);
         }
-        let cap = self.max_queued_bytes.load(Ordering::Relaxed);
-        let mut cur = self.queued_bytes.load(Ordering::Acquire);
+        let (counter, cap) = match budget {
+            WriteBudget::HighPri => (
+                &self.high_pri_queued_bytes,
+                self.max_queued_bytes
+                    .load(Ordering::Relaxed)
+                    .min(MAX_HIGH_PRI_WRITE_BYTES),
+            ),
+            WriteBudget::Normal => (
+                &self.queued_bytes,
+                self.max_queued_bytes.load(Ordering::Relaxed),
+            ),
+            WriteBudget::Bulk => (
+                &self.bulk_queued_bytes,
+                MAX_QUEUED_BULK_BYTES.min(codec::MAX_MESSAGE.saturating_add(4)),
+            ),
+        };
+        let mut cur = counter.load(Ordering::Acquire);
         loop {
             let Some(next) = cur.checked_add(bytes) else {
                 return Err(ClientError::QueueFull);
@@ -1562,15 +1652,10 @@ impl Client {
             if cur > 0 && next > cap {
                 return Err(ClientError::QueueFull);
             }
-            match self.queued_bytes.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
+            match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
                 Ok(_) => {
                     return Ok(QueueGuard {
-                        counter: self.queued_bytes.clone(),
+                        counter: counter.clone(),
                         bytes,
                     });
                 }
@@ -1764,14 +1849,15 @@ impl Client {
     /// the stream out of step, so a timeout once writing began closes the connection; one before
     /// (queued behind an earlier frame, or an expired deadline) only fails this request.
     fn write_by(&self, env: &Envelope, deadline: Option<Instant>) -> Result<(), ClientError> {
-        let priority = request_priority(&env.request);
         let buf = self.encode_checked(env)?;
         if let Some(d) = deadline
             && d.saturating_duration_since(Instant::now()).is_zero()
         {
             return Err(ClientError::Timeout);
         }
-        let guard = self.reserve_write_bytes(buf.len())?;
+        let priority = request_priority(&env.request, buf.len());
+        let budget = write_budget(&env.request, buf.len());
+        let guard = self.reserve_write_bytes(budget, buf.len())?;
         let (done_tx, done_rx) = bounded(1);
         let state = deadline.map(|_| Arc::new(AtomicU8::new(WRITE_QUEUED)));
         if self.submit_write(priority, buf, deadline, Some(done_tx), state.clone(), guard)? {
@@ -1846,9 +1932,11 @@ impl Client {
     /// caller on socket I/O, rejecting with [`ClientError::QueueFull`] if the outgoing byte
     /// budget ([`MAX_QUEUED_WRITE_BYTES`]) is exhausted.
     pub fn send(&self, request: Request) -> Result<(), ClientError> {
-        let priority = request_priority(&request);
-        let buf = self.encode_checked(&Envelope { id: 0, request })?;
-        let guard = self.reserve_write_bytes(buf.len())?;
+        let env = Envelope { id: 0, request };
+        let buf = self.encode_checked(&env)?;
+        let priority = request_priority(&env.request, buf.len());
+        let budget = write_budget(&env.request, buf.len());
+        let guard = self.reserve_write_bytes(budget, buf.len())?;
         self.submit_write(priority, buf, None, None, None, guard)
             .map(|_| ())
     }
@@ -4359,14 +4447,17 @@ mod tests {
     #[test]
     fn subscribe_agent_is_not_overtaken_by_unsubscribe_agent() {
         assert_eq!(
-            request_priority(&Request::SubscribeAgent {
-                pane: 1,
-                limit: Some(10),
-            }),
+            request_priority(
+                &Request::SubscribeAgent {
+                    pane: 1,
+                    limit: Some(10),
+                },
+                64
+            ),
             WritePriority::Normal
         );
         assert_eq!(
-            request_priority(&Request::UnsubscribeAgent { pane: 1 }),
+            request_priority(&Request::UnsubscribeAgent { pane: 1 }, 64),
             WritePriority::Normal
         );
 
@@ -4449,29 +4540,35 @@ mod tests {
     #[test]
     fn interactive_terminal_commands_are_not_overtaken_by_input_wheel_or_mouse() {
         assert_eq!(
-            request_priority(&Request::ClearScreen { pane: 1 }),
+            request_priority(&Request::ClearScreen { pane: 1 }, 64),
             WritePriority::High
         );
         assert_eq!(
-            request_priority(&Request::ClearScrollback { pane: 1 }),
+            request_priority(&Request::ClearScrollback { pane: 1 }, 64),
             WritePriority::High
         );
         assert_eq!(
-            request_priority(&Request::Reset { pane: 1 }),
+            request_priority(&Request::Reset { pane: 1 }, 64),
             WritePriority::High
         );
         assert_eq!(
-            request_priority(&Request::Scroll {
-                pane: 1,
-                scroll: thurm_proto::ScrollCmd::Top,
-            }),
+            request_priority(
+                &Request::Scroll {
+                    pane: 1,
+                    scroll: thurm_proto::ScrollCmd::Top,
+                },
+                64
+            ),
             WritePriority::High
         );
         assert_eq!(
-            request_priority(&Request::Selection {
-                pane: 1,
-                op: thurm_proto::SelectionOp::SelectAll,
-            }),
+            request_priority(
+                &Request::Selection {
+                    pane: 1,
+                    op: thurm_proto::SelectionOp::SelectAll,
+                },
+                64
+            ),
             WritePriority::High
         );
 
@@ -4638,18 +4735,21 @@ mod tests {
     #[test]
     fn clipboard_mutations_stay_ordered_in_bulk_lane() {
         assert_eq!(
-            request_priority(&Request::ClipboardSet {
-                pane: 1,
-                text: "x".into(),
-            }),
+            request_priority(
+                &Request::ClipboardSet {
+                    pane: 1,
+                    text: "x".into(),
+                },
+                64
+            ),
             WritePriority::Bulk
         );
         assert_eq!(
-            request_priority(&Request::ClipboardClear { pane: 1 }),
+            request_priority(&Request::ClipboardClear { pane: 1 }, 64),
             WritePriority::Bulk
         );
         assert_eq!(
-            request_priority(&Request::ClipboardAnswer { id: 1, data: None }),
+            request_priority(&Request::ClipboardAnswer { id: 1, data: None }, 64),
             WritePriority::Bulk
         );
 
@@ -4739,19 +4839,469 @@ mod tests {
     #[test]
     fn subscribe_since_shares_high_priority_lane_with_subscribe() {
         assert_eq!(
-            request_priority(&Request::Subscribe { pane: 7 }),
+            request_priority(&Request::Subscribe { pane: 7 }, 64),
             WritePriority::High
         );
         assert_eq!(
-            request_priority(&Request::SubscribeSince {
-                pane: 7,
+            request_priority(
+                &Request::SubscribeSince {
+                    pane: 7,
+                    since_seq: 42,
+                },
+                64
+            ),
+            WritePriority::High
+        );
+        assert_eq!(
+            request_priority(&Request::Unsubscribe { pane: 7 }, 64),
+            WritePriority::High
+        );
+    }
+
+    #[test]
+    fn large_clipboard_answer_does_not_block_or_disconnect_concurrent_input() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(1);
+        let (seen_tx, seen_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = resume_rx.recv();
+            let mut r = BufReader::new(peer);
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut r) {
+                let _ = seen_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(stream, "test", false, &[], |_| {}, || {}).unwrap();
+
+        // Large Paste stays in WritePriority::High (FIFO with Input/Key) while its byte budget
+        // routes to WriteBudget::Bulk; large ClipboardReply demotes to Bulk in both.
+        assert_eq!(
+            request_priority(
+                &Request::Paste {
+                    pane: 1,
+                    text: "x".into(),
+                },
+                128
+            ),
+            WritePriority::High
+        );
+        assert_eq!(
+            request_priority(
+                &Request::Paste {
+                    pane: 1,
+                    text: "x".repeat(128 * 1024),
+                },
+                128 * 1024 + 32
+            ),
+            WritePriority::High
+        );
+        assert_eq!(
+            write_budget(
+                &Request::Paste {
+                    pane: 1,
+                    text: "x".repeat(128 * 1024),
+                },
+                128 * 1024 + 32
+            ),
+            WriteBudget::Bulk
+        );
+        assert_eq!(
+            request_priority(
+                &Request::ClipboardReply {
+                    pane: 1,
+                    text: "x".repeat(128 * 1024),
+                },
+                128 * 1024 + 32
+            ),
+            WritePriority::Bulk
+        );
+
+        // Queue a 20 MiB ClipboardAnswer on a stalled peer: this exceeds MAX_QUEUED_WRITE_BYTES
+        // (16 MiB), yet concurrent Input, Key, Focus, and Resize must still succeed and not hit
+        // QueueFull or disconnect.
+        client
+            .send(Request::ClipboardAnswer {
+                id: 1,
+                data: Some(vec![b'c'; 20 * 1024 * 1024]),
+            })
+            .unwrap();
+        assert!(client.high_pri_queued_bytes.load(Ordering::Acquire) == 0);
+        assert!(client.bulk_queued_bytes.load(Ordering::Acquire) >= 20 * 1024 * 1024);
+
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: b"abc".to_vec(),
+            })
+            .unwrap();
+        client
+            .send(Request::Focus {
+                pane: 1,
+                focused: true,
+            })
+            .unwrap();
+        client
+            .send(Request::Resize {
+                pane: 1,
+                size: thurm_proto::PaneSize {
+                    cols: 100,
+                    rows: 30,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        assert!(client.is_alive());
+
+        let _ = resume_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(client.queued_write_bytes(), 0);
+        drop(client);
+        server.join().unwrap();
+
+        let received: Vec<Request> = seen_rx.try_iter().collect();
+        assert_eq!(received.len(), 4);
+    }
+
+    #[test]
+    fn high_pri_survives_oversized_normal_frame_on_stalled_peer() {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(1);
+        let (seen_tx, seen_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = resume_rx.recv();
+            let mut r = BufReader::new(peer);
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut r) {
+                let _ = seen_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(stream, "test", false, &[], |_| {}, || {}).unwrap();
+
+        // Fill the kernel socket buffer with a Bulk frame so subsequent Normal/HighPri frames
+        // stay deterministically queued in user-space regardless of OS SO_SNDBUF size.
+        client
+            .send(Request::ClipboardAnswer {
+                id: 1,
+                data: Some(vec![b'b'; 2 * 1024 * 1024]),
+            })
+            .unwrap();
+
+        client.set_max_queued_bytes(1024);
+
+        // A single Normal frame > cap (20 KiB > 1 KiB) is permitted when Normal is empty (cur == 0),
+        // leaving `queued_bytes > cap`.
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: vec![b'n'; 20 * 1024],
+            })
+            .unwrap();
+        assert!(
+            client.queued_bytes.load(Ordering::Acquire) > 1024,
+            "expected Normal queued_bytes > cap"
+        );
+
+        // HighPri interactive frames must use their isolated budget and NEVER fail with QueueFull.
+        client
+            .send(Request::Key {
+                pane: 1,
+                key: thurm_proto::KeyEvent {
+                    key: thurm_proto::Key::Char('a'),
+                    mods: 0,
+                    action: thurm_proto::KeyAction::Press,
+                    text: "a".into(),
+                    shifted: None,
+                    base_layout: None,
+                },
+            })
+            .unwrap();
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: b"k".to_vec(),
+            })
+            .unwrap();
+        client.send(Request::Ping).unwrap();
+        assert!(client.is_alive());
+        assert!(client.high_pri_queued_bytes.load(Ordering::Acquire) > 0);
+
+        let _ = resume_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(client.queued_write_bytes(), 0);
+        drop(client);
+        server.join().unwrap();
+
+        let received: Vec<Request> = seen_rx.try_iter().collect();
+        assert_eq!(received.len(), 5);
+    }
+
+    #[test]
+    fn apply_layout_and_bulk_rpcs_use_bulk_budget_without_blocking_high_pri() {
+        assert_eq!(
+            write_budget(&Request::GitDiff { pane: 1 }, 64),
+            WriteBudget::Bulk
+        );
+        assert_eq!(
+            write_budget(
+                &Request::SubscribeAgent {
+                    pane: 1,
+                    limit: Some(50),
+                },
+                64
+            ),
+            WriteBudget::Bulk
+        );
+        assert_eq!(
+            write_budget(
+                &Request::AgentStreamPage {
+                    pane: 1,
+                    before_seq: Some(10),
+                    limit: Some(25),
+                },
+                64
+            ),
+            WriteBudget::Bulk
+        );
+        assert_eq!(
+            write_budget(
+                &Request::ApplyLayout {
+                    json: "{}".into(),
+                    timeout_ms: 1000,
+                },
+                64
+            ),
+            WriteBudget::Bulk
+        );
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(1);
+        let (seen_tx, seen_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = resume_rx.recv();
+            let mut r = BufReader::new(peer);
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut r) {
+                let _ = seen_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(stream, "test", false, &[], |_| {}, || {}).unwrap();
+
+        // A > 16 MiB ApplyLayout routes to WriteBudget::Bulk and leaves HighPri keystrokes/pings
+        // unblocked even on a stalled peer.
+        client
+            .send(Request::ApplyLayout {
+                json: "x".repeat(17 * 1024 * 1024),
+                timeout_ms: 5000,
+            })
+            .unwrap();
+        assert_eq!(client.queued_bytes.load(Ordering::Acquire), 0);
+        assert!(client.bulk_queued_bytes.load(Ordering::Acquire) >= 17 * 1024 * 1024);
+
+        client
+            .send(Request::Key {
+                pane: 1,
+                key: thurm_proto::KeyEvent {
+                    key: thurm_proto::Key::Char('z'),
+                    mods: 0,
+                    action: thurm_proto::KeyAction::Press,
+                    text: "z".into(),
+                    shifted: None,
+                    base_layout: None,
+                },
+            })
+            .unwrap();
+        client.send(Request::Ping).unwrap();
+        assert!(client.is_alive());
+
+        let _ = resume_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(client.queued_write_bytes(), 0);
+        drop(client);
+        server.join().unwrap();
+
+        let received: Vec<Request> = seen_rx.try_iter().collect();
+        assert_eq!(received.len(), 3);
+    }
+
+    #[test]
+    fn large_paste_preserves_fifo_order_with_subsequent_input_and_uses_bulk_budget() {
+        let high_pri_reqs = [
+            Request::SubscribeSince {
+                pane: 1,
                 since_seq: 42,
-            }),
-            WritePriority::High
+            },
+            Request::ClearScrollback { pane: 1 },
+            Request::ClearScreen { pane: 1 },
+            Request::Reset { pane: 1 },
+            Request::AttachTerminal {
+                pane: 1,
+                size: thurm_proto::PaneSize::default(),
+            },
+            Request::DetachTerminal { pane: 1 },
+        ];
+        for req in &high_pri_reqs {
+            assert_eq!(write_budget(req, 64), WriteBudget::HighPri, "{req:?}");
+            assert_eq!(
+                write_budget(req, HIGH_PRI_MAX_FRAME_BYTES + 1),
+                WriteBudget::Normal,
+                "{req:?}"
+            );
+        }
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let (resume_tx, resume_rx) = crossbeam_channel::bounded::<()>(1);
+        let (seen_tx, seen_rx) = crossbeam_channel::unbounded::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = resume_rx.recv();
+            let mut r = BufReader::new(peer);
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut r) {
+                let _ = seen_tx.send(env.request);
+            }
+        });
+
+        let client = Client::from_stream(stream, "paste-order-test", false, &[], |_| {}, || {})
+            .unwrap();
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = true;
+        }
+
+        // > 64 KiB Paste followed by Key and Input on the same stalled peer:
+        // Key and Input must NOT overtake Paste.
+        client
+            .send(Request::Paste {
+                pane: 1,
+                text: "p".repeat(128 * 1024),
+            })
+            .unwrap();
+        client
+            .send(Request::Key {
+                pane: 1,
+                key: thurm_proto::KeyEvent {
+                    key: thurm_proto::Key::Named(thurm_proto::NamedKey::Enter),
+                    mods: 0,
+                    action: thurm_proto::KeyAction::Press,
+                    text: "\r".into(),
+                    shifted: None,
+                    base_layout: None,
+                },
+            })
+            .unwrap();
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: b"after".to_vec(),
+            })
+            .unwrap();
+
+        // > 16 MiB Paste also uses WriteBudget::Bulk and does not block/disconnect HighPri input.
+        client
+            .send(Request::Paste {
+                pane: 1,
+                text: "b".repeat(17 * 1024 * 1024),
+            })
+            .unwrap();
+        client
+            .send(Request::Input {
+                pane: 1,
+                data: b"tail".to_vec(),
+            })
+            .unwrap();
+        assert!(client.is_alive());
+        assert!(client.bulk_queued_bytes.load(Ordering::Acquire) > MAX_QUEUED_WRITE_BYTES);
+        assert!(client.high_pri_queued_bytes.load(Ordering::Acquire) > 0);
+
+        {
+            let mut ob = client.outbox.mu.lock();
+            ob.writer_busy = false;
+            client.outbox.cv.notify_one();
+        }
+        let _ = resume_tx.send(());
+        client.flush(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(client.queued_write_bytes(), 0);
+        drop(client);
+        server.join().unwrap();
+
+        let received: Vec<Request> = seen_rx.try_iter().collect();
+        assert_eq!(received.len(), 5, "{received:?}");
+        assert!(matches!(received[0], Request::Paste { ref text, .. } if text.len() == 128 * 1024));
+        assert!(matches!(received[1], Request::Key { .. }));
+        assert!(matches!(received[2], Request::Input { ref data, .. } if data == b"after"));
+        assert!(
+            matches!(received[3], Request::Paste { ref text, .. } if text.len() == 17 * 1024 * 1024)
         );
-        assert_eq!(
-            request_priority(&Request::Unsubscribe { pane: 7 }),
-            WritePriority::High
-        );
+        assert!(matches!(received[4], Request::Input { ref data, .. } if data == b"tail"));
     }
 }

@@ -290,21 +290,41 @@ unsafe extern "C" fn on_clipboard(
     } else {
         unsafe { std::slice::from_raw_parts(w.contents, w.contents_len) }
     };
-    let text = contents.iter().find_map(|c| {
-        let mime = unsafe { ghostty_str(&c.mime) };
-        (mime == b"text/plain" || mime.starts_with(b"text/plain;"))
-            .then(|| String::from_utf8_lossy(unsafe { ghostty_str(&c.data) }).into_owned())
-    });
     let fx = unsafe { &mut *(ud as *mut Effects) };
-    let result = match text {
-        _ if !fx.copy_allowed || w.location != ffi::ClipboardLocation::STANDARD => {
-            ffi::ClipboardWriteResult::DENIED
+    let mut saw_invalid = false;
+    let mut saw_too_large = false;
+    let mut text = None;
+    for c in contents {
+        let mime = unsafe { ghostty_str(&c.mime) };
+        if !(mime == b"text/plain" || mime.starts_with(b"text/plain;")) {
+            continue;
         }
-        Some(text) => {
-            fx.clipboard.push(text);
-            ffi::ClipboardWriteResult::SUCCESS
+        let bytes = unsafe { ghostty_str(&c.data) };
+        if bytes.len() > thurm_proto::CLIP_MAX {
+            saw_too_large = true;
+            continue;
         }
-        None => ffi::ClipboardWriteResult::UNSUPPORTED,
+        match std::str::from_utf8(bytes) {
+            Ok(s) => {
+                text = Some(s.to_owned());
+                break;
+            }
+            Err(_) => {
+                saw_invalid = true;
+            }
+        }
+    }
+    let result = if !fx.copy_allowed || w.location != ffi::ClipboardLocation::STANDARD {
+        ffi::ClipboardWriteResult::DENIED
+    } else if let Some(text) = text {
+        fx.clipboard.push(text);
+        ffi::ClipboardWriteResult::SUCCESS
+    } else if saw_too_large {
+        ffi::ClipboardWriteResult::DENIED
+    } else if saw_invalid {
+        ffi::ClipboardWriteResult::INVALID_DATA
+    } else {
+        ffi::ClipboardWriteResult::UNSUPPORTED
     };
     let reply = ffi::ClipboardWriteReply {
         size: std::mem::size_of::<ffi::ClipboardWriteReply>(),
@@ -438,6 +458,12 @@ impl Vt {
             ffi::ghostty_terminal_set(raw, O::PROGRESS_REPORT, fn_ptr(progress));
             ffi::ghostty_terminal_set(raw, O::PROGRAM_STATUS, fn_ptr(programs));
             ffi::ghostty_terminal_set(raw, O::CLIPBOARD_WRITE, fn_ptr(clipboard));
+            let clip_max: usize = thurm_proto::CLIP_MAX;
+            ffi::ghostty_terminal_set(
+                raw,
+                O::CLIPBOARD_WRITE_MAX_BYTES,
+                (&clip_max as *const usize).cast(),
+            );
             // Kitty graphics start off (see `set_kitty_graphics`). Thurm reads files and shared
             // memory itself (see `kitty`), so libghostty-vt never gets to.
             let zero: u64 = 0;
@@ -2628,5 +2654,95 @@ mod tests {
         assert_eq!(r, ffi::Result::SUCCESS);
         assert!(mem.primary_resident_bytes > 64 * 1024 * 1024);
         assert!(wide.history() >= 10_000);
+    }
+
+    #[test]
+    fn on_clipboard_enforces_clip_max_and_strict_utf8() {
+        use base64::Engine;
+
+        let mut vt = Vt::new(80, 24, 100);
+        vt.effects().copy_allowed = true;
+
+        // Invalid UTF-8 in OSC 52 must not silently replace with U+FFFD or store anything.
+        let bad_b64 = base64::engine::general_purpose::STANDARD.encode(b"\xff\xfe");
+        vt.write(format!("\x1b]52;c;{bad_b64}\x07").as_bytes());
+        assert!(vt.effects().clipboard.is_empty());
+
+        // Direct on_clipboard callback with invalid UTF-8 returns INVALID_DATA.
+        use std::sync::atomic::{AtomicI32, Ordering};
+        static LAST_RESULT: AtomicI32 = AtomicI32::new(-1);
+        unsafe extern "C" fn capture_reply(
+            _: *const ffi::ClipboardWrite,
+            reply: *const ffi::ClipboardWriteReply,
+        ) {
+            LAST_RESULT.store(unsafe { (*reply).result } as i32, Ordering::SeqCst);
+        }
+        let mime = b"text/plain";
+        let bad_bytes = b"\xff\xfe";
+        let entry = ffi::ClipboardContent {
+            mime: ffi::String {
+                ptr: mime.as_ptr(),
+                len: mime.len(),
+            },
+            data: ffi::String {
+                ptr: bad_bytes.as_ptr(),
+                len: bad_bytes.len(),
+            },
+        };
+        let req = ffi::ClipboardWrite {
+            location: ffi::ClipboardLocation::STANDARD,
+            contents: &entry,
+            contents_len: 1,
+            reply: Some(capture_reply),
+            ..Default::default()
+        };
+        unsafe { on_clipboard(vt.raw(), (&mut *vt.effects() as *mut Effects).cast(), &req) };
+        assert_eq!(
+            LAST_RESULT.load(Ordering::SeqCst),
+            ffi::ClipboardWriteResult::INVALID_DATA as i32
+        );
+        assert!(vt.effects().clipboard.is_empty());
+
+        // Direct on_clipboard callback over CLIP_MAX returns DENIED.
+        let over = vec![b'a'; thurm_proto::CLIP_MAX + 1];
+        let over_entry = ffi::ClipboardContent {
+            mime: ffi::String {
+                ptr: mime.as_ptr(),
+                len: mime.len(),
+            },
+            data: ffi::String {
+                ptr: over.as_ptr(),
+                len: over.len(),
+            },
+        };
+        let over_req = ffi::ClipboardWrite {
+            location: ffi::ClipboardLocation::STANDARD,
+            contents: &over_entry,
+            contents_len: 1,
+            reply: Some(capture_reply),
+            ..Default::default()
+        };
+        unsafe {
+            on_clipboard(
+                vt.raw(),
+                (&mut *vt.effects() as *mut Effects).cast(),
+                &over_req,
+            )
+        };
+        assert_eq!(
+            LAST_RESULT.load(Ordering::SeqCst),
+            ffi::ClipboardWriteResult::DENIED as i32
+        );
+        assert!(vt.effects().clipboard.is_empty());
+
+        // OSC 52 payload > CLIP_MAX is rejected by libghostty-vt's CLIPBOARD_WRITE_MAX_BYTES.
+        let big_b64 = base64::engine::general_purpose::STANDARD.encode(&over);
+        vt.write(format!("\x1b]52;c;{big_b64}\x07").as_bytes());
+        assert!(vt.effects().clipboard.is_empty());
+
+        // Valid UTF-8 within CLIP_MAX succeeds.
+        let ok_b64 = base64::engine::general_purpose::STANDARD.encode("hello");
+        vt.write(format!("\x1b]52;c;{ok_b64}\x07").as_bytes());
+        assert_eq!(vt.effects().clipboard, vec!["hello"]);
     }
 }

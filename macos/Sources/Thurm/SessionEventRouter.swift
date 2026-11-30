@@ -59,9 +59,7 @@ extension SessionManager {
             // The user's own selection always; a program's OSC 52 write per the Mac's policy.
             if let text = jsonString(dict?["text"]),
                jsonBool(dict?["user"]) == true || Remotes.shared.clipboardWriteAllowed(host) {
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(text, forType: .string)
+                PasteboardCache.shared.writeString(text)
             }
         case "ClipboardWrite":
             if let key, let id = jsonUInt64(dict?["id"]) {

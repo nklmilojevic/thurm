@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CThurm
 
 /// Grid size last reported to the daemon.
 struct TerminalGridSize: Equatable {
@@ -282,13 +283,47 @@ enum TerminalTextInputLogic {
         return candidates.dropFirst().reduce(first) { $0.commonPrefix(with: $1) }
     }
 
+    /// Outcome of evaluating whether a paste needs user confirmation.
+    enum PasteConfirmationKind: Equatable, Sendable {
+        case multiline(lines: Int)
+        case unsafeSequence
+    }
+
+    /// Whether `text` is safe to paste without confirmation (no CR, LF, or `\x1b[201~`).
+    static func pasteIsSafe(_ text: String) -> Bool {
+        var copy = text
+        return copy.withUTF8 { buf in
+            guard let base = buf.baseAddress else { return true }
+            return thurm_paste_is_safe(base, buf.count)
+        }
+    }
+
+    /// Evaluates whether pasting `text` requires confirmation, warning on `\x1b[201~` even when
+    /// bracketed paste is enabled or multiline confirmation is disabled.
+    static func pasteConfirmation(
+        _ text: String,
+        confirmEnabled: Bool,
+        bracketedPaste: Bool,
+        isSafe: (String) -> Bool = { pasteIsSafe($0) }
+    ) -> PasteConfirmationKind? {
+        guard !isSafe(text) else { return nil }
+        let stripped = String(text.unicodeScalars.filter { $0 != "\n" && $0 != "\r" })
+        if !isSafe(stripped) {
+            return .unsafeSequence
+        }
+        guard confirmEnabled, !bracketedPaste else { return nil }
+        let nonEmpty = text.components(separatedBy: .newlines).filter { !$0.isEmpty }.count
+        return .multiline(lines: max(1, nonEmpty))
+    }
+
     /// Returns the number of non-empty lines when multi-line paste confirmation is required,
     /// or `nil` when pasting can proceed without prompting.
     static func multilinePasteLineCount(_ text: String, confirmEnabled: Bool,
                                         bracketedPaste: Bool) -> Int? {
         let multiline = text.unicodeScalars.contains { $0 == "\n" || $0 == "\r" }
         guard confirmEnabled && multiline && !bracketedPaste else { return nil }
-        return text.components(separatedBy: .newlines).filter { !$0.isEmpty }.count
+        let nonEmpty = text.components(separatedBy: .newlines).filter { !$0.isEmpty }.count
+        return max(1, nonEmpty)
     }
 
     /// Command+Backspace / Command+Left / Command+Right line-editing fallback sequences.
