@@ -1,0 +1,1568 @@
+//! Daemon state: panes, clients, frame pump, monitor loop and request handling.
+//!
+//! # Lock Ordering Contract
+//!
+//! Every mutex and read-write lock in the daemon obeys the strict partial order below.
+//! Acquiring locks in the opposite order is forbidden; whenever work requires reversing an
+//! edge (e.g. `clients` -> `pane.state`, or `pane.state` -> disk I/O), callers must collect
+//! `Arc` handles or snapshots first, drop the lock, and re-acquire in canonical order.
+//!
+//! ## 1. Primary Daemon & Pane Hierarchy
+//!
+//! ```text
+//! save_lock
+//!   -> push_admission
+//!     -> client.exit (ReentrantMutex)
+//!       -> pane.agent_stream
+//!         -> pane.state
+//!           -> { clients, unread, focus, resume_tickets, config/agent_defs reads, ext, state_notify.epoch }
+//! ```
+//!
+//! - `focus -> panes`: `Request::FocusHistory` locks `focus` and checks pane existence via
+//!   `panes`. Callers holding `pane.state` may lock `focus`, but MUST NEVER lock `panes`
+//!   while holding `pane.state`.
+//! - `pending_layouts -> clients`: `apply_layout`, `commit_layout`, `layout_applied`, and
+//!   `cancel_pending_layouts_for` lock `pending_layouts` before `clients`; `remove_client`
+//!   drops `clients` before calling `cancel_pending_layouts_for`.
+//! - `pending_clips`: acquired around `pending_clips` map edits only (never held while locking
+//!   `pane.state`, `clients`, or `focus`).
+//! - Never hold `panes` while locking `pane.state`: always clone `Arc<Pane>` handles via
+//!   `Daemon::pane` / `Daemon::all_panes` and drop `panes` before locking `pane.state`.
+//! - Never hold `clients` or `resume_tickets` while locking `pane.state`: `remove_client` and
+//!   `drop_stale_tickets` snapshot/mutate under `clients`/`resume_tickets`, drop the guard, and
+//!   then iterate panes.
+//! - Never hold `config`, `engine`, `agent_defs`, or `program_defs` **write** locks while locking
+//!   `pane.state`: `Daemon::apply_config` completes all `RwLock::write()` updates before calling
+//!   `all_panes()` / locking `pane.state`. (Read guards on `config`/`agent_defs` may be taken
+//!   briefly under `pane.state`, or cloned beforehand, and `config.read()` is never taken inside
+//!   `pane.state` while a writer could wait on `pane.state` because writers never lock `pane.state`.)
+//! - `just_exited`, `last_activity`, `layout`, and per-client metadata locks (`client.push_device`,
+//!   `client.socket`, `client.peer_pid`, `client.plugin`, `client.principal`, `client.name`,
+//!   `client.last_written`) are acquired independently without nesting into `pane.state`.
+//!
+//! ## 2. `Pusher` Internal Lock Hierarchy (`crate::push`)
+//!
+//! - Enqueue / management paths:
+//!   `notified -> devices -> follows / unsaved_gone -> workers -> relay.sending (try_lock only) -> relay.inner`
+//! - Relay worker delivery loop:
+//!   `relay.sending -> devices -> follows` (never acquires `workers`, never acquires `relay.inner`
+//!   while holding `relay.sending`).
+//! - `Pusher::settle`: snapshots `Arc<RelayQueue>` handles under `workers`, drops `workers`, and
+//!   then locks each `relay.sending`.
+//! - `Daemon` dispatches `Pusher` notifications, reads, and Live Activity updates onto `push_pool`
+//!   (never invoking `Pusher` network/disk paths synchronously while holding `pane.state` or
+//!   `clients`), except `FollowAgent` which snapshots `ActivityState` under `pane.state` and submits
+//!   to `push_pool`, awaiting completion only after releasing `pane.state`.
+//!
+//! ## 3. `Ext` & `Plugins` Lock Hierarchy (`daemon::ext`, `daemon::plugins`)
+//!
+//! - `ext.forward_events -> ext.forwards`
+//! - `ext.registry -> ext.ports_joining`
+//! - `ext.remote_ports` and `ext.pending` are acquired independently (never held across `pane.state`).
+//! - `plugins.config_edits`, `plugins.records`, `plugins.instances`, `plugins.processes`,
+//!   `plugins.broken`, `plugins.stop_wake`, `Process::outbox`, and `Process::life` never acquire
+//!   `pane.state` or `clients`.
+//!
+//! ## 4. PTY I/O & Leaf Synchronization Primitives
+//!
+//! - `ReaderGate::state` (with `ReaderGate::changed` condvar) and `ReadAhead::state` (with
+//!   `ready`/`room` condvars) are leaf I/O synchronization locks; `quiesce_readers` checks
+//!   `pane.state` and `pane.pipe.state` sequentially (never nested).
+//! - `StateNotify::epoch` (`Daemon::state_notify`), `Daemon::shutdown_wake`, and
+//!   `WorkerPool::state` (`crate::worker_pool`) are **strictly leaf locks**: no other lock may
+//!   ever be acquired while holding any of them.
+
+mod active_size;
+mod agent_prompt;
+mod agents;
+pub mod clip;
+mod dispatch;
+pub mod ext;
+mod focus;
+mod layouts;
+mod monitor;
+mod panes;
+mod persistence;
+mod plugins;
+mod terminal_attach;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::os::fd::RawFd;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use parking_lot::{Mutex, RwLock};
+
+use thurm_config::{AgentDef, Config, EventHook, HookEvent, NoticeState, ProgramDef};
+use thurm_proto::{
+    AgentState, AgentStatus, CreatePane, Event, Layout, PROTOCOL_VERSION, PaneId, PaneInfo,
+    PaneSize, ProgramRecord, Request, Response, ServerMessage, WaitCondition, WaitOutcome,
+};
+use thurm_term::{EngineConfig, MouseOutcome, TermEvent, Terminal};
+
+use crate::agents::{AgentTracker, AiWant};
+use crate::ai;
+use crate::persist::{self, PaneSnapshot, SessionSnapshot, Store};
+use crate::procinfo;
+use crate::program_resume::{self, ProgramResumeState, ResumeExecSpec, TrustSubject, TrustVerdict};
+use crate::pty::{self, Pty};
+use crate::shell;
+use crate::upgrade;
+use crate::user_exec;
+use crate::worker_pool::{PoolPermit, WorkerPool};
+
+use agents::sweep_expired_agent_stream;
+#[allow(unused_imports)]
+use panes::{
+    claim_list, command_name, command_word, ensure_hooks, interactive_qos, names_program,
+    pane_title, read_groups, same_invocation, sanitize_size, shell_token,
+    shell_took_the_terminal_back, spawn_writer, starts_command, update_carry, with_program_name,
+};
+#[allow(unused_imports)]
+use persistence::{
+    is_cli_executable, prune_old_files, resume_policy, write_temp_file, write_temp_file_with_caps,
+};
+
+/// Messages queued for a client before its subscriptions switch to re-sync (it stops getting
+/// output and gets a fresh `Attach` once it caught up).
+pub(super) const OUTPUT_BACKLOG: usize = 4096;
+/// Bytes of output queued for a client before its subscriptions switch to re-sync (an
+/// `Output` can be 256 KiB: counting messages alone let a stalled client pin a gigabyte).
+pub(super) const OUTPUT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
+/// The most record bytes one [`Request::ResumeRecords`] answer holds: every pane's records
+/// fit when a pane is named, a list of all panes past it is refused.
+pub(super) const RESUME_LIST_BYTES: usize = 8 * 1024 * 1024;
+
+/// PTY output read ahead of the parser. A macOS PTY buffers only a few KiB, so a program that
+/// writes faster than we parse would stall on every chunk; with the read-ahead it keeps
+/// writing while the parser catches up, and still blocks once this much is pending.
+pub(super) const READ_AHEAD: usize = 8 * 1024 * 1024;
+/// Read-ahead buffer capacity kept between bursts.
+pub(super) const KEEP_BUFFER: usize = 256 * 1024;
+/// Most output parsed (and forwarded) under one pane lock.
+pub(super) const PARSE_SLICE: usize = 256 * 1024;
+/// A read this long after the previous one is interactive output (an echo), which the reader
+/// parses itself instead of handing it to the parser thread; bulk output reads back to back.
+pub(super) const QUIET: Duration = Duration::from_millis(2);
+
+/// Screen lines the model reads for titles, requests and turn summaries.
+pub(super) const AI_SCREEN_LINES: usize = 60;
+
+/// Notifications program status reports may cause per pane within `PROGRAM_ALERT_WINDOW`.
+pub(super) const PROGRAM_ALERTS: usize = 3;
+pub(super) const PROGRAM_ALERT_WINDOW: Duration = Duration::from_secs(10);
+
+/// How long before the daemon notices a SIGTERM a pane whose shell died still counts for the
+/// session save. Quitting the app signals the daemon and the shells at once, and the reader
+/// can see the shell go before the signal handler has run (and the main thread notices the
+/// signal up to 100ms after that).
+pub(super) const TEARDOWN_GRACE: Duration = Duration::from_millis(500);
+
+/// Work for the on-device model (`[ai]`), done one at a time by `ai_worker`.
+pub(super) enum AiJob {
+    Title {
+        pane: PaneId,
+        agent: String,
+        prompt: Option<String>,
+        screen: String,
+    },
+    Status {
+        pane: PaneId,
+        hash: u64,
+        agent: String,
+        screen: String,
+    },
+    /// What the agent asks for (or, `done`, what its turn did), for `episode` of its status;
+    /// then the notification that waited for it (title, body without the detail).
+    Detail {
+        pane: PaneId,
+        episode: u64,
+        done: bool,
+        agent: String,
+        hint: Option<String>,
+        screen: String,
+        notify: (String, String),
+        sound: String,
+        push_kind: Option<crate::push::NoticeKind>,
+    },
+}
+
+/// An event queued for broadcast, with optional push-relay metadata computed while the pane lock
+/// was held (preserving pane-lock-before-client-lock order).
+pub(super) struct Outgoing {
+    event: Event,
+    push_kind: Option<crate::push::NoticeKind>,
+}
+
+impl From<Event> for Outgoing {
+    fn from(event: Event) -> Self {
+        Self {
+            event,
+            push_kind: None,
+        }
+    }
+}
+
+/// Most of an unterminated escape sequence (or UTF-8 character) kept to replay after an
+/// in-place upgrade (see `PaneState::carry`).
+pub(super) const MAX_CARRY: usize = 256 * 1024;
+
+/// The most panes one `OwnPanes` or `DisownPanes` may name: a tab has a handful, and each one
+/// costs a pane lock and a log line.
+pub(super) const MAX_CLAIMED_PANES: usize = 1024;
+
+/// Stops every pane's reader between two reads, for an in-place upgrade: what the old image
+/// read is then parsed (and serialized) completely, and the rest stays in the kernel for the
+/// new image.
+pub struct ReaderGate {
+    paused: AtomicBool,
+    /// Readable while paused, so readers blocked in `poll` wake up.
+    wake_r: std::os::fd::OwnedFd,
+    wake_w: std::os::fd::OwnedFd,
+    state: Mutex<GateState>,
+    changed: parking_lot::Condvar,
+}
+
+#[derive(Default)]
+struct GateState {
+    readers: usize,
+    parked: usize,
+}
+
+impl ReaderGate {
+    pub(super) fn new() -> std::io::Result<ReaderGate> {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        for fd in fds {
+            pty::set_cloexec(fd, true)?;
+            unsafe {
+                libc::fcntl(
+                    fd,
+                    libc::F_SETFL,
+                    libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK,
+                )
+            };
+        }
+        Ok(ReaderGate {
+            paused: AtomicBool::new(false),
+            wake_r: unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[0]) },
+            wake_w: unsafe { std::os::fd::OwnedFd::from_raw_fd(fds[1]) },
+            state: Mutex::new(GateState::default()),
+            changed: parking_lot::Condvar::new(),
+        })
+    }
+
+    pub(super) fn wake_fd(&self) -> RawFd {
+        use std::os::fd::AsRawFd;
+        self.wake_r.as_raw_fd()
+    }
+
+    /// A reader starts (`leave` when it ends).
+    pub(super) fn enter(&self) {
+        self.state.lock().readers += 1;
+    }
+
+    pub(super) fn leave(&self) {
+        self.state.lock().readers -= 1;
+        self.changed.notify_all();
+    }
+
+    /// Called by a reader before each read: waits while the gate is closed.
+    pub(super) fn park_if_paused(&self) {
+        if !self.paused.load(Ordering::Acquire) {
+            return;
+        }
+        let mut st = self.state.lock();
+        st.parked += 1;
+        self.changed.notify_all();
+        while self.paused.load(Ordering::Acquire) {
+            self.changed.wait(&mut st);
+        }
+        st.parked -= 1;
+    }
+
+    /// Closes the gate; true once every reader is parked, false after `timeout`.
+    pub(super) fn pause(&self, timeout: Duration) -> bool {
+        use std::os::fd::AsRawFd;
+        self.paused.store(true, Ordering::Release);
+        unsafe { libc::write(self.wake_w.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock();
+        while st.parked < st.readers {
+            if self.changed.wait_until(&mut st, deadline).timed_out() {
+                return st.parked >= st.readers;
+            }
+        }
+        true
+    }
+
+    pub(super) fn resume(&self) {
+        use std::os::fd::AsRawFd;
+        let _st = self.state.lock();
+        self.paused.store(false, Ordering::Release);
+        let mut buf = [0u8; 64];
+        while unsafe { libc::read(self.wake_r.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) } > 0
+        {
+        }
+        self.changed.notify_all();
+    }
+}
+
+/// Bytes read from a pane's PTY that its parser hasn't taken yet.
+#[derive(Default)]
+pub(super) struct ReadAhead {
+    pub(super) state: Mutex<ReadAheadState>,
+    /// The parser has data (or EOF) waiting.
+    pub(super) ready: parking_lot::Condvar,
+    /// The reader has room again.
+    pub(super) room: parking_lot::Condvar,
+}
+
+#[derive(Default)]
+pub(super) struct ReadAheadState {
+    pub(super) data: Vec<u8>,
+    /// The terminal's foreground process group when each part of `data` was read: from each
+    /// offset on, until the next.
+    pub(super) groups: Vec<(usize, Option<u32>)>,
+    pub(super) eof: bool,
+    /// The parser is working through a batch it took.
+    pub(super) parsing: bool,
+}
+
+/// Follows program reports (OSC 7501 status, OSC 7577 resume) through PTY reads, which split
+/// them anywhere: a read with one is looked at behind PTY proxies, where the reporter runs.
+pub(super) struct ReportScan {
+    /// The report's OSC marker ([`ReportScan::STATUS`], [`ReportScan::RESUME`]).
+    marker: &'static [u8],
+    /// The last read's last bytes: the start of a marker the next read may finish.
+    tail: Vec<u8>,
+    /// Inside a report: its end is still to come.
+    open: bool,
+    /// The last read ended on the ESC of a report's ST (`ESC \`): the report is complete (and
+    /// parsed) on the next read, with the backslash, so that read counts as the report's too.
+    esc_pending: bool,
+}
+
+impl ReportScan {
+    const STATUS: &[u8] = b"]7501;";
+    const RESUME: &[u8] = b"]7577;";
+
+    pub(super) fn new(marker: &'static [u8]) -> Self {
+        Self {
+            marker,
+            tail: Vec::new(),
+            open: false,
+            esc_pending: false,
+        }
+    }
+
+    /// Whether this read has a part of a report from its marker on.
+    pub(super) fn read(&mut self, data: &[u8]) -> bool {
+        let mut touched = self.open || (self.esc_pending && !data.is_empty());
+        if !data.is_empty() {
+            self.esc_pending = false;
+        }
+        let mut at = 0;
+        let mut joined = std::mem::take(&mut self.tail);
+        let kept = joined.len();
+        joined.extend_from_slice(&data[..data.len().min(self.marker.len() - 1)]);
+        if let Some(i) = memchr::memmem::find(&joined, self.marker) {
+            // Too short to hold a marker on either side: it spans the two reads.
+            touched = true;
+            self.open = true;
+            at = i + self.marker.len() - kept;
+        }
+        loop {
+            if self.open {
+                // A report has neither ESC nor BEL: the first one ends it.
+                let Some(i) = memchr::memchr2(0x1b, 0x07, &data[at..]) else {
+                    break;
+                };
+                self.open = false;
+                // An ESC as the read's last byte: its backslash, and so the report's end, is
+                // in the next read.
+                self.esc_pending = data[at + i] == 0x1b && at + i + 1 == data.len();
+                at += i + 1;
+            }
+            let Some(i) = memchr::memmem::find(&data[at..], self.marker) else {
+                break;
+            };
+            touched = true;
+            self.open = true;
+            at += i + self.marker.len();
+        }
+        let keep = self.marker.len() - 1;
+        self.tail = if data.len() >= keep {
+            data[data.len() - keep..].to_vec()
+        } else {
+            joined[joined.len().saturating_sub(keep)..].to_vec()
+        };
+        touched
+    }
+}
+
+/// A client subscribed to a pane's output.
+#[derive(Default)]
+pub struct Subscriber {
+    /// Fell behind: waiting to be re-attached.
+    pub(super) resync: bool,
+}
+
+pub struct Client {
+    pub id: u64,
+    pub tx: Sender<ServerMessage>,
+    pub ui: AtomicBool,
+    /// The iOS app ([`thurm_proto::CAP_MOBILE`]).
+    pub mobile: AtomicBool,
+    /// The push device the iOS app registered over this connection: while it is connected,
+    /// that phone hears notices live instead of on its lock screen.
+    pub push_device: Mutex<Option<String>>,
+    /// The connection, to drop it from outside its reader (a revoked phone).
+    pub socket: Mutex<Option<std::os::unix::net::UnixStream>>,
+    /// The connecting process, for a local peer (see [`Client::is_local_cli`]).
+    pub peer_pid: Mutex<Option<u32>>,
+    /// Dropped by `RevokePhone`: it may no longer register for push or follow an agent.
+    pub revoked: AtomicBool,
+    /// Its panes follow the active client's size ([`thurm_proto::CAP_ACTIVE_SIZE`]).
+    pub active_size: AtomicBool,
+    /// Shows one pane at a time and holds the size of the one it shows
+    /// ([`thurm_proto::CAP_PANE_PAGER`]).
+    pub pane_pager: AtomicBool,
+    /// Claims panes with `OwnPanes` and hears whose size they have
+    /// ([`thurm_proto::CAP_PANE_OWNER`]).
+    pub pane_owner: AtomicBool,
+    /// `thurm events` ([`thurm_proto::CAP_STATE_EVENTS`]): gets every `PaneInfo`.
+    pub state_events: AtomicBool,
+    /// Accepts pane snapshots with activity times.
+    pub agent_activity: AtomicBool,
+    /// Accepts `Event::NotifyPrompt` (carrying optional verbatim permission request) in place of
+    /// `Event::Notify` ([`thurm_proto::CAP_PENDING_PROMPT`]).
+    pub pending_prompt: AtomicBool,
+    /// Accepts [`Event::AgentStream`] deltas for panes subscribed via `SubscribeAgent`
+    /// ([`thurm_proto::CAP_AGENT_STREAM`]).
+    pub agent_stream: AtomicBool,
+    /// A UI that carries out the newer UI commands ([`thurm_proto::CAP_UI_LAYOUT`]).
+    pub ui_layout: AtomicBool,
+    /// A UI that gathers agents into a wall ([`thurm_proto::CAP_AGENT_WALL`]).
+    pub agent_wall: AtomicBool,
+    /// A UI that floats panes ([`thurm_proto::CAP_FLOATING`]).
+    pub floating: AtomicBool,
+    /// A UI that opens new floating panes ([`thurm_proto::CAP_FLOATING_NEW`]).
+    pub floating_new: AtomicBool,
+    /// A UI that places floating panes ([`thurm_proto::CAP_FLOATING_PLACE`]).
+    pub floating_place: AtomicBool,
+    /// A UI that minimizes floating panes ([`thurm_proto::CAP_FLOATING_MINIMIZE`]).
+    pub floating_minimize: AtomicBool,
+    /// Uses the extension API and hears its notices ([`thurm_proto::CAP_EXT`]).
+    pub ext: AtomicBool,
+    /// Shows what plugins ask the user ([`thurm_proto::CAP_EXT_UI`]).
+    pub ext_ui: AtomicBool,
+    /// Opens forwards for plugins and reports its own ([`thurm_proto::CAP_EXT_FORWARDS`]).
+    pub ext_forwards: AtomicBool,
+    /// Hears which ports panes listen on ([`thurm_proto::CAP_PORT_EVENTS`]).
+    pub port_events: AtomicBool,
+    /// The plugin this client is the daemon's connection for.
+    pub plugin: Mutex<Option<String>>,
+    /// Removed from the daemon: nothing it asks takes effect any more.
+    pub gone: AtomicBool,
+    /// Held while the client is taken out of the daemon, and while files are pasted for it
+    /// (`paste_for`): a client that went away never has paths typed after it left. Its own, so
+    /// one client's paste holds up no other's leaving; reentrant, as what a paste sets off may
+    /// end a plugin's client on the same thread.
+    pub exit: parking_lot::ReentrantMutex<()>,
+    /// A remote client that takes deflated events ([`thurm_proto::CAP_DEFLATE`]). Shared with the
+    /// client's writer thread, which encodes what it sends.
+    pub deflate: Arc<AtomicBool>,
+    /// Who connected: a local peer, or a tailnet caller the Tailscale helper admitted.
+    pub principal: Mutex<Option<thurm_proto::Principal>>,
+    pub name: Mutex<String>,
+    /// Approximate bytes queued in `tx` (see [`message_weight`]); the writer subtracts what it
+    /// wrote.
+    pub queued: std::sync::atomic::AtomicUsize,
+    /// Messages sent but not yet flushed to the socket; the writer subtracts them after a flush.
+    pub unflushed: std::sync::atomic::AtomicUsize,
+    /// When the socket last took bytes from the writer: a client it still takes output on is not
+    /// gone, though it says nothing (see `mobile_silence`).
+    pub last_written: Arc<Mutex<Instant>>,
+    /// Answers clipboard tools' pastes ([`thurm_proto::CAP_CLIP_QUERY`]).
+    pub clip_query: AtomicBool,
+    /// That client is this daemon's own app (see `ext::peer_is_our_app`): asked before others.
+    pub clip_verified: AtomicBool,
+    /// Clipboard bytes queued in `tx` (see [`clip::clip_weight`]); the writer subtracts what it
+    /// wrote. Counted against the clipboard data the daemon holds at once.
+    pub clip_queued: std::sync::atomic::AtomicUsize,
+}
+
+impl Client {
+    pub fn send(&self, msg: ServerMessage) {
+        let msg = match msg {
+            ServerMessage::Event(Event::NotifyPrompt {
+                pane,
+                title,
+                body,
+                permission,
+                sound,
+                ..
+            }) if !self.pending_prompt.load(Ordering::Relaxed) => {
+                ServerMessage::Event(Event::Notify {
+                    pane,
+                    title,
+                    body,
+                    permission,
+                    sound,
+                })
+            }
+            other => other,
+        };
+        let msg = if self.agent_activity.load(Ordering::Relaxed) {
+            match msg {
+                ServerMessage::Event(Event::PaneInfo(info)) => {
+                    ServerMessage::Event(Event::PaneActivity(info.into()))
+                }
+                ServerMessage::Response {
+                    id,
+                    result: Ok(Response::PaneInfo(info)),
+                } => ServerMessage::Response {
+                    id,
+                    result: Ok(Response::PaneActivity(info.into())),
+                },
+                ServerMessage::Response {
+                    id,
+                    result: Ok(Response::Panes(panes)),
+                } => ServerMessage::Response {
+                    id,
+                    result: Ok(Response::PanesWithActivity(
+                        panes.into_iter().map(Into::into).collect(),
+                    )),
+                },
+                other => other,
+            }
+        } else {
+            msg
+        };
+        self.queued
+            .fetch_add(message_weight(&msg), Ordering::Relaxed);
+        let clip = clip::clip_weight(&msg);
+        self.clip_queued.fetch_add(clip, Ordering::SeqCst);
+        self.unflushed.fetch_add(1, Ordering::AcqRel);
+        if self.tx.send(msg).is_err() {
+            self.queued.store(0, Ordering::Relaxed);
+            self.clip_give_back(clip);
+            self.unflushed.store(0, Ordering::Release);
+        }
+    }
+
+    /// A process of this daemon's user on this machine: not a tailnet caller, nor another user.
+    pub fn is_local_peer(&self) -> bool {
+        self.principal.lock().as_ref().is_none_or(|p| {
+            p.kind == thurm_proto::PrincipalKind::Peer && p.uid == Some(unsafe { libc::getuid() })
+        })
+    }
+
+    /// Whether this is the `thurm` CLI of this user on this machine: a local peer whose
+    /// executable is named `thurm`. What only the CLI asks for and carries programs' arguments
+    /// ([`Request::ResumeRecords`]) is for it alone: a same-user socket forward over SSH comes
+    /// from `sshd`, whose caller may have no shell here. (A process of the user here could pose
+    /// as the CLI, but it can already type into the panes.) Unknown: not the CLI. No setting
+    /// opens this up (the tests ask through a copy of their binary named `thurm`).
+    pub fn is_local_cli(&self) -> bool {
+        if !self.is_local_peer() {
+            return false;
+        }
+        let pid = *self.peer_pid.lock();
+        pid.and_then(crate::procinfo::exe_path)
+            .is_some_and(|exe| is_cli_executable(&exe))
+    }
+
+    /// Whether the connecting process runs on one of `ttys` (slave devices: a pane's, and the
+    /// one a verified PTY proxy in it runs its shell on): its controlling terminal is one of
+    /// them. Unknown: no. The helper that redeems a pane's resume ticket runs in the pane's
+    /// shell; a same-user socket forward over SSH has no such terminal, so a ticket seen
+    /// elsewhere (the typed line shows in the pane) can only be redeemed in the pane itself.
+    pub fn runs_on_terminal(&self, ttys: &[u64]) -> bool {
+        let pid = *self.peer_pid.lock();
+        pid.and_then(crate::procinfo::controlling_tty)
+            .is_some_and(|tty| ttys.contains(&tty))
+    }
+
+    /// `n` clipboard bytes left the queue. Never below zero: after [`Client::writer_ended`]
+    /// set the count to zero, a send that counted its message and then failed gives it back
+    /// to nothing.
+    fn clip_give_back(&self, n: usize) {
+        let _ = self
+            .clip_queued
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(n))
+            });
+    }
+
+    /// The writer wrote `msg`.
+    pub fn clip_written(&self, msg: &ServerMessage) {
+        self.clip_give_back(clip::clip_weight(msg));
+    }
+
+    /// The writer stopped and its queue (`rx`, dropped before this) went with it: nothing is
+    /// queued any more, whatever its last message, the one it failed to write, or one sent
+    /// while it stopped.
+    pub fn writer_ended(&self) {
+        self.unflushed.store(0, Ordering::Release);
+        self.clip_queued.store(0, Ordering::SeqCst);
+    }
+
+    /// The client is far enough behind that it should get fresh state instead of output.
+    pub(super) fn backlogged(&self) -> bool {
+        self.tx.len() > OUTPUT_BACKLOG || self.queued.load(Ordering::Relaxed) > OUTPUT_BACKLOG_BYTES
+    }
+
+    /// Caught up enough to be re-attached.
+    pub(super) fn caught_up(&self) -> bool {
+        self.tx.len() < OUTPUT_BACKLOG / 2
+            && self.queued.load(Ordering::Relaxed) < OUTPUT_BACKLOG_BYTES / 2
+    }
+}
+
+/// What a queued message costs, for [`Client::queued`]: its output or state bytes, else a
+/// little.
+pub fn message_weight(msg: &ServerMessage) -> usize {
+    match msg {
+        ServerMessage::Event(Event::Output { data, .. }) => data.len(),
+        ServerMessage::Event(Event::Attach { state, .. }) => state.len(),
+        ServerMessage::Event(Event::AgentStream(d)) => agent_items_weight(&d.items),
+        ServerMessage::Response {
+            result: Ok(Response::ResumeRecords(list)),
+            ..
+        } => resume_records_weight(list),
+        ServerMessage::Response {
+            result: Ok(Response::GitDiff(d)),
+            ..
+        } => d
+            .files
+            .iter()
+            .map(|f| 128 + f.path.len() + f.patch.len())
+            .sum::<usize>()
+            .max(256),
+        ServerMessage::Response {
+            result: Ok(Response::AgentStream(s)),
+            ..
+        } => agent_items_weight(&s.items),
+        _ => 256,
+    }
+}
+
+fn agent_items_weight(items: &[thurm_proto::AgentItem]) -> usize {
+    items
+        .iter()
+        .map(|i| match &i.kind {
+            thurm_proto::AgentItemKind::User { text }
+            | thurm_proto::AgentItemKind::Assistant { text }
+            | thurm_proto::AgentItemKind::Thinking { text }
+            | thurm_proto::AgentItemKind::Notice { text, .. } => 64 + text.len(),
+            thurm_proto::AgentItemKind::ToolCall {
+                summary, detail, ..
+            } => 96 + summary.len() + detail.as_ref().map_or(0, String::len),
+            thurm_proto::AgentItemKind::ToolResult { output, .. } => 96 + output.len(),
+            thurm_proto::AgentItemKind::Other { label, text } => 64 + label.len() + text.len(),
+        })
+        .sum::<usize>()
+        .max(256)
+}
+
+/// About what a [`Response::ResumeRecords`] answer takes in memory and on the wire.
+pub(super) fn resume_records_weight(list: &[thurm_proto::PaneResumeRecords]) -> usize {
+    list.iter()
+        .flat_map(|p| &p.records)
+        .map(|r| {
+            256 + r.process_name.len()
+                + r.cwd.as_ref().map_or(0, String::len)
+                + r.argv.iter().map(|a| a.len() + 8).sum::<usize>()
+        })
+        .sum::<usize>()
+        .max(256)
+}
+
+/// Keep an unsubscribed pane's parsed transcript warm briefly so upward pagination
+/// (`AgentStreamPage`) and quick Chat/Diff switches avoid re-parsing the entire JSONL file.
+pub(super) const AGENT_STREAM_CACHE_TTL: Duration = Duration::from_secs(60);
+
+pub(super) struct CachedAgentStream {
+    pub(super) stream: crate::agent_stream::AgentStream,
+    pub(super) last_used: Instant,
+}
+
+pub struct Pane {
+    pub id: PaneId,
+    pub state: Mutex<PaneState>,
+    /// Per-pane JSONL transcript parser guarded separately from `state` so file reads,
+    /// directory walks, and full-file parses never block PTY output or hooks.
+    /// Lock ordering: always acquire `agent_stream` BEFORE `state` (never `state` before
+    /// `agent_stream`; `sweep_expired_agent_stream` only uses `try_lock`).
+    pub(super) agent_stream: Mutex<Option<CachedAgentStream>>,
+    /// Deduplicates background `TitleReader::poll()` offload tasks per pane on `agent_stream_pool`.
+    pub(super) transcript_poll_queued: AtomicBool,
+    /// Deduplicates background `push_agent_stream_delta` offload tasks per pane on `agent_stream_pool`.
+    pub(super) agent_stream_queued: AtomicBool,
+    pub(super) input: Sender<Vec<u8>>,
+    /// Read from the PTY, not parsed yet.
+    pub(super) pipe: Arc<ReadAhead>,
+}
+
+impl Pane {
+    pub fn write(&self, data: Vec<u8>) {
+        if !data.is_empty() {
+            let _ = self.input.send(data);
+        }
+    }
+}
+
+pub struct PaneState {
+    pub term: Terminal,
+    pub pty: Pty,
+    pub info: PaneInfo,
+    pub command: Option<Vec<String>>,
+    pub hold: bool,
+    /// `close_pane` took the pane away and told clients so: its exit says nothing more. Set
+    /// under this lock, where `pane_exited` decides, so no PaneInfo can follow PaneClosed.
+    pub closed: bool,
+    pub subscribers: HashMap<u64, Subscriber>,
+    /// Clients subscribed to structured agent transcript deltas (`Request::SubscribeAgent`).
+    pub agent_subscribers: HashSet<u64>,
+    pub terminal_attachment: Option<(u64, PaneSize)>,
+    /// Per client, the size it shows the pane at (see `active_size`).
+    pub wanted: HashMap<u64, active_size::Wanted>,
+    /// The client whose size the pane has now.
+    pub size_owner: Option<u64>,
+    /// The phone showing the pane: other clients' `Resize` waits until it lets go.
+    pub size_held_by: Option<u64>,
+    /// The holder claimed the pane with `OwnPanes`, rather than holding it as a phone.
+    pub size_claimed_by: Option<u64>,
+    /// Clients that asked for the pane while another held it (`OwnMode::Request`), in the order
+    /// they asked: when the holder lets go, the first one still connected claims it.
+    pub size_requested_by: Vec<u64>,
+    pub agent: AgentTracker,
+    pub(super) osc_cwd: Option<String>,
+    pub(super) command_started: Option<Instant>,
+    pub(super) command_line: Option<String>,
+    /// The unterminated end of what was parsed (an escape sequence cut by a read, or part of a
+    /// UTF-8 character): an in-place upgrade replays it into the new terminal ahead of the
+    /// rest, which is still in the kernel.
+    pub(super) carry: Vec<u8>,
+    /// The same for the stream forwarded to clients: an attaching client's copy gets it after
+    /// the state, so the output that follows finishes the sequence there instead of showing
+    /// its end as text.
+    pub(super) forwarded_carry: Vec<u8>,
+    /// A line to type into the shell once it is up (an agent or program resume in a shell
+    /// without the integration hook): at the shell's first prompt, or when due if the shell
+    /// is in the foreground and nobody `typed`.
+    pub(super) pending_input: Option<(Instant, Vec<u8>)>,
+    /// How many times `pending_input` came due while the shell wasn't in the foreground yet
+    /// (its startup files still running): it waits a second more each time, up to
+    /// [`PENDING_INPUT_WAITS`].
+    pub(super) pending_waits: u32,
+    /// A client typed or pasted into the pane.
+    pub(super) typed: bool,
+    pub(super) shell_integration_seen: bool,
+    /// Last git probe: when, for which directory, and whether one is in flight.
+    pub(super) git_probe: Option<(Instant, String)>,
+    pub(super) git_pending: bool,
+    /// Progress the program reported with OSC 9;4 (program status progress shows otherwise).
+    pub(super) osc_progress: Option<thurm_proto::Progress>,
+    /// When program status reports last caused notifications (see `PROGRAM_ALERTS`).
+    pub(super) program_alerts: Vec<Instant>,
+    /// The foreground program's display name, for titles (`programs.names`).
+    pub(super) program_name: Option<String>,
+    /// The title's command word, when it starts the foreground program (`vim` for Neovim).
+    pub(super) program_command: Option<String>,
+    /// The last `names_program` answer: for which word and program.
+    pub(super) command_check: Option<((String, String), bool)>,
+    /// The process group that was in the foreground when the program records last changed:
+    /// when the shell has the terminal back from it, the records are over (see `monitor`).
+    pub(super) programs_pgrp: Option<u32>,
+    /// The foreground process group when the output being parsed was read (see `reader_loop`).
+    pub(super) output_pgrp: Option<u32>,
+    /// Program Resume Protocol (OSC 7577) token, records, and replay tracking.
+    pub(super) resume: ProgramResumeState,
+}
+
+impl PaneState {
+    /// The state an attaching client rebuilds the terminal from, ending inside the sequence
+    /// the forwarded output is in the middle of.
+    pub(super) fn attach_state(&mut self) -> Vec<u8> {
+        let mut state = self.term.serialize_state();
+        state.extend_from_slice(&self.forwarded_carry);
+        state
+    }
+}
+
+/// How [`Daemon::create_pane_with_resume`] starts a restored pane with an OSC 7577 command.
+pub(super) enum RestoreLaunch<'a> {
+    Normal,
+    /// Interactive shell (zsh, bash, fish) whose integration runs `--exec-resume` at its first
+    /// prompt.
+    Hook {
+        exec: &'a Path,
+        ticket: &'a str,
+    },
+    /// Owning process was the PTY's first process: `exec thurmd --exec-resume <ticket>` via
+    /// login shell.
+    FirstProcess {
+        exec: &'a Path,
+        ticket: &'a str,
+        title: String,
+        /// Started instead when the resume fails, so the pane stays with the reason: the
+        /// configured shell's program and arguments.
+        shell: &'a [String],
+    },
+}
+
+/// How many seconds a pending resume line waits, past its due time, for a slow shell to come
+/// up before it is given up.
+pub(super) const PENDING_INPUT_WAITS: u32 = 30;
+
+/// A restored pane's saved program, waiting for the pane's shell to redeem `ticket`
+/// ([`Request::TakeResume`]).
+pub(crate) struct ResumeTicket {
+    pub ticket: String,
+    pub pane: PaneId,
+    pub spec: ResumeExecSpec,
+    pub expires: Instant,
+    /// [`resume_policy`] of the configuration that let the program resume: redeemed only while
+    /// the configuration still says the same.
+    pub policy: String,
+}
+
+/// What [`Daemon::install_pane`] needs: a new pane, or one handed over by the previous daemon.
+pub(super) struct InstallPane {
+    pub(super) term: Terminal,
+    pub(super) pty: Pty,
+    pub(super) info: PaneInfo,
+    pub(super) command: Option<Vec<String>>,
+    pub(super) hold: bool,
+    pub(super) osc_cwd: Option<String>,
+    pub(super) shell_integration_seen: bool,
+    /// Start of a sequence parsed by the image we replaced (see `PaneState::carry`).
+    pub(super) carry: Vec<u8>,
+    /// What forwarding `carry` gives clients (see `PaneState::forwarded_carry`).
+    pub(super) forwarded_carry: Vec<u8>,
+    /// The program records' group (see `PaneState::programs_pgrp`).
+    pub(super) programs_pgrp: Option<u32>,
+    /// Program Resume Protocol (OSC 7577) state for this pane.
+    pub(super) resume: ProgramResumeState,
+    /// A line still to be typed, its waits so far, and whether a client typed (see the
+    /// `PaneState` fields): in place before the reader can see the shell's first prompt.
+    pub(super) pending_input: Option<(Instant, Vec<u8>)>,
+    pub(super) pending_waits: u32,
+    pub(super) typed: bool,
+}
+
+pub(super) const MAX_TEMP_FILE_BYTES: usize = 32 * 1024 * 1024;
+pub(super) const MAX_TEMP_DIR_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Leaf-level epoch notification primitive for event-driven waits (`wait`, `wait_agent_prompt`).
+///
+/// Lock ordering: `epoch` is strictly a leaf lock — never acquire any other daemon lock while
+/// holding `epoch`, so [`StateNotify::notify`] can safely be called from any transition.
+pub(super) struct StateNotify {
+    waiters: AtomicUsize,
+    epoch: Mutex<u64>,
+    cond: parking_lot::Condvar,
+}
+
+pub(super) struct WaiterGuard<'a>(&'a StateNotify);
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Default for StateNotify {
+    fn default() -> Self {
+        Self {
+            waiters: AtomicUsize::new(0),
+            epoch: Mutex::new(0),
+            cond: parking_lot::Condvar::new(),
+        }
+    }
+}
+
+impl StateNotify {
+    pub(super) fn register(&self) -> WaiterGuard<'_> {
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        WaiterGuard(self)
+    }
+
+    pub(super) fn snapshot(&self) -> u64 {
+        *self.epoch.lock()
+    }
+
+    pub(super) fn notify(&self) {
+        if self.waiters.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut g = self.epoch.lock();
+        *g = g.wrapping_add(1);
+        self.cond.notify_all();
+    }
+
+    pub(super) fn wait_until(&self, seen: u64, deadline: Instant) {
+        let mut g = self.epoch.lock();
+        while *g == seen {
+            if self.cond.wait_until(&mut g, deadline).timed_out() {
+                break;
+            }
+        }
+    }
+}
+
+pub struct Daemon {
+    pub config: RwLock<Config>,
+    pub(super) engine: RwLock<EngineConfig>,
+    /// System appearance reported by the GUI (dark until told otherwise).
+    pub(super) dark: AtomicBool,
+    pub(super) agent_defs: RwLock<Vec<AgentDef>>,
+    pub(super) program_defs: RwLock<Vec<ProgramDef>>,
+    pub(super) panes: Mutex<HashMap<PaneId, Arc<Pane>>>,
+    pub(super) clients: Mutex<HashMap<u64, Arc<Client>>>,
+    /// Held while a push registration is admitted and while `RevokePhone` drops connections:
+    /// a connection is either revoked before its registration (which it then refuses) or
+    /// registers before the revocation (which then forgets it), never half of each.
+    pub(super) push_admission: Mutex<()>,
+    /// Byte streams: tickets not yet used, and the count open.
+    pub streams: crate::streams::Streams,
+    /// Watches the ports panes listen on while a client wants to hear of them.
+    pub ports: crate::ports::Watcher,
+    /// Files coming in and going out on streams.
+    pub transfers: crate::transfer::Transfers,
+    pub(super) layout: Mutex<Option<String>>,
+    pub(super) next_pane: AtomicU64,
+    pub(super) next_client: AtomicU64,
+    pub(super) next_layout: AtomicU64,
+    pending_layouts: Mutex<HashMap<u64, layouts::PendingLayout>>,
+    pub(super) git_tx: crossbeam_channel::Sender<(PaneId, String)>,
+    pub(super) git_rx: crossbeam_channel::Receiver<(PaneId, String)>,
+    pub(super) ai: ai::Model,
+    pub(super) ai_tx: Sender<AiJob>,
+    pub(super) request_pool: WorkerPool,
+    pub(super) wait_pool: WorkerPool,
+    pub(super) clipboard_pool: WorkerPool,
+    pub(super) hook_pool: WorkerPool,
+    pub(super) agent_stream_pool: WorkerPool,
+    pub(super) save_pool: WorkerPool,
+    pub(super) push_pool: WorkerPool,
+    /// Agent notices to paired phones (declared AFTER worker pools so `push_pool` drains and
+    /// joins its worker before `Daemon`'s `Arc<Pusher>` field drops).
+    pub(super) push: Arc<crate::push::Pusher>,
+    /// Serving over Tailscale.
+    pub tailnet: Arc<crate::tailnet::Tailnet>,
+    /// Panes with a notification nobody has read yet (see `pane_read`).
+    pub(super) unread: Mutex<HashSet<PaneId>>,
+    pub(super) ai_rx: Receiver<AiJob>,
+    pub(super) store: Option<Store>,
+    /// One session save at a time: the monitor's autosave, SIGTERM, upgrades and requests.
+    pub(super) save_lock: Mutex<()>,
+    pub(super) readers: ReaderGate,
+    pub socket: PathBuf,
+    pub(super) integration_dir: Option<PathBuf>,
+    pub(super) session_dirty: AtomicBool,
+    /// An OSC 7577 record was set or removed, or a pane closed: the monitor saves on its next
+    /// tick, off the thread that parses output.
+    pub(super) resume_save_due: AtomicBool,
+    /// Restored panes' saved programs waiting for their shell (see [`ResumeTicket`]).
+    pub(super) resume_tickets: Mutex<Vec<ResumeTicket>>,
+    /// An in-place upgrade has captured the panes for the next image, which does not resume
+    /// what is still pending: until the exec, or until the upgrade gives up, no resume line is
+    /// typed and no ticket redeemed (see [`Daemon::set_handing_over`]). Changed only under
+    /// `resume_tickets`' lock, which redemption holds while it checks it.
+    pub(super) handing_over: AtomicBool,
+    /// Signalled (with `resume_tickets`' lock) when an upgrade gives up: redemptions waiting
+    /// for its outcome go on.
+    pub(super) handover_ended: parking_lot::Condvar,
+    pub(super) restored: AtomicBool,
+    /// `restore_session` or `adopt` is still installing panes: a snapshot written now would
+    /// lack the rest of them and the layout, so saves wait (the session stays dirty).
+    pub(super) loading: AtomicBool,
+    pub shutdown: AtomicBool,
+    /// `Request::Shutdown` arrived: session is saved, `pane_exited` / `monitor` stop mutating
+    /// panes or snapshots while client replies still flush (`main.rs` exits on `shutdown`).
+    pub shutting_down: AtomicBool,
+    /// SIGTERM/SIGINT arrived. Shells dying from here on are part of the teardown (quitting
+    /// the app that spawned us signals its whole tree at once) and stay in the saved session.
+    pub stopping: Arc<AtomicBool>,
+    /// Panes whose shell died less than `TEARDOWN_GRACE` ago, for a teardown save that
+    /// lands just after (they close for the clients at once).
+    pub(super) just_exited: Mutex<Vec<(Arc<Pane>, Instant)>>,
+    /// When a save first saw `stopping`: the end of the teardown window.
+    pub(super) stopped_at: std::sync::OnceLock<Instant>,
+    pub(super) last_activity: Mutex<Instant>,
+    /// The panes UIs focused (`thurm focused`).
+    pub(super) focus: Mutex<focus::FocusLog>,
+    /// Actions, key bindings and event subscriptions of the extension API.
+    pub(super) ext: ext::Ext,
+    /// The plugins and scripts the daemon runs.
+    pub(super) plugins: plugins::Plugins,
+    pub(super) save_queued: AtomicBool,
+    pub(super) state_notify: StateNotify,
+    pub(super) shutdown_wake: (Mutex<bool>, parking_lot::Condvar),
+    pub(super) next_clip: AtomicU64,
+    /// Clipboard tools' pastes waiting for an app's answer.
+    pending_clips: Mutex<HashMap<u64, clip::PendingClip>>,
+    /// The pastes on threads of their own, at most `clip::MAX_PENDING`.
+    clip_slots: Arc<clip::Slots>,
+    /// The clipboard bytes on their way, at most `clip::max_held()`.
+    clip_bytes: Arc<clip::Slots>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.notify_shutdown();
+        self.plugins.notify_stop();
+        self.request_pool.shutdown();
+        self.wait_pool.shutdown();
+        self.clipboard_pool.shutdown();
+        self.hook_pool.shutdown();
+        self.agent_stream_pool.shutdown();
+        self.save_pool.shutdown();
+        self.push_pool.shutdown();
+    }
+}
+
+impl Daemon {
+    pub fn new(
+        config: Config,
+        socket: PathBuf,
+        state_dir: PathBuf,
+        stopping: Arc<AtomicBool>,
+    ) -> Arc<Daemon> {
+        let integration_dir = shell::install_integration(&state_dir)
+            .map_err(|e| log::warn!("shell integration unavailable: {e}"))
+            .ok();
+        persist::remove_old_scrollback(&state_dir);
+        let store = config
+            .session
+            .persist
+            .then(|| Store::new(state_dir.clone()));
+        let git_channel = crossbeam_channel::bounded(256);
+        let ai_channel = crossbeam_channel::bounded(64);
+        let push = Arc::new(crate::push::Pusher::new(
+            &state_dir,
+            !config.push.relay.is_empty(),
+        ));
+        push.set_configured_relay(&config.push.relay);
+        let tailnet = crate::tailnet::Tailnet::new(socket.clone(), state_dir.join("tailscale"));
+        let daemon = Arc::new(Daemon {
+            engine: RwLock::new(EngineConfig::from_config(&config, true)),
+            dark: AtomicBool::new(true),
+            agent_defs: RwLock::new(config.agent_defs()),
+            program_defs: RwLock::new(config.program_defs()),
+            config: RwLock::new(config),
+            panes: Mutex::new(HashMap::new()),
+            clients: Mutex::new(HashMap::new()),
+            push_admission: Mutex::new(()),
+            streams: Default::default(),
+            ports: Default::default(),
+            // On the state directory's disk: the socket's runtime directory is often a small
+            // memory-backed one.
+            transfers: crate::transfer::Transfers::new(state_dir.join("drops")),
+            layout: Mutex::new(None),
+            next_pane: AtomicU64::new(1),
+            next_client: AtomicU64::new(1),
+            next_layout: AtomicU64::new(1),
+            pending_layouts: Mutex::new(HashMap::new()),
+            git_tx: git_channel.0,
+            git_rx: git_channel.1,
+            ai: ai::Model::new(),
+            ai_tx: ai_channel.0,
+            request_pool: WorkerPool::new("request", 32, 96),
+            wait_pool: WorkerPool::with_idle_timeout("wait", 64, 0, Some(Duration::from_secs(5))),
+            clipboard_pool: WorkerPool::with_idle_timeout(
+                "clipboard",
+                64,
+                0,
+                Some(Duration::from_secs(5)),
+            ),
+            hook_pool: WorkerPool::new("hook", 16, 48),
+            agent_stream_pool: WorkerPool::new("agent-stream-bg", 4, 64),
+            save_pool: WorkerPool::new("session-save", 1, 2),
+            push_pool: WorkerPool::new("push-dispatch", 1, 256),
+            push,
+            tailnet,
+            unread: Mutex::new(HashSet::new()),
+            ai_rx: ai_channel.1,
+            store,
+            save_lock: Mutex::new(()),
+            readers: ReaderGate::new().expect("reader gate pipe"),
+            socket,
+            integration_dir,
+            session_dirty: AtomicBool::new(false),
+            resume_save_due: AtomicBool::new(false),
+            handing_over: AtomicBool::new(false),
+            handover_ended: parking_lot::Condvar::new(),
+            resume_tickets: Mutex::new(Vec::new()),
+            restored: AtomicBool::new(false),
+            loading: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            stopping,
+            just_exited: Mutex::new(Vec::new()),
+            stopped_at: std::sync::OnceLock::new(),
+            last_activity: Mutex::new(Instant::now()),
+            focus: Mutex::new(focus::FocusLog::default()),
+            ext: ext::Ext::default(),
+            plugins: plugins::Plugins::default(),
+            save_queued: AtomicBool::new(false),
+            state_notify: StateNotify::default(),
+            shutdown_wake: (Mutex::new(false), parking_lot::Condvar::new()),
+            next_clip: AtomicU64::new(1),
+            pending_clips: Mutex::new(HashMap::new()),
+            clip_slots: Arc::default(),
+            clip_bytes: Arc::default(),
+        });
+        daemon.ext_config_applied();
+        daemon
+    }
+
+    pub fn pane(&self, id: PaneId) -> Option<Arc<Pane>> {
+        self.panes.lock().get(&id).cloned()
+    }
+
+    pub(super) fn all_panes(&self) -> Vec<Arc<Pane>> {
+        let mut v: Vec<_> = self.panes.lock().values().cloned().collect();
+        v.sort_by_key(|p| p.id);
+        v
+    }
+
+    pub fn notify_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.shutting_down.store(true, Ordering::Release);
+        self.wake_shutdown_waiters();
+        self.state_notify.notify();
+    }
+
+    pub(super) fn wake_shutdown_waiters(&self) {
+        let mut stop = self.shutdown_wake.0.lock();
+        *stop = true;
+        self.shutdown_wake.1.notify_all();
+    }
+
+    /// Sends `event` to every client (`ui_only`: the apps; the iOS app too, except for UI
+    /// commands meant for a desktop window). A pane's state and notifications are sent with the
+    /// pane locked, so they arrive in the order they happened. Pane lock, then client lock, never
+    /// the other way round.
+    pub(super) fn broadcast(&self, event: Event, ui_only: bool) {
+        self.broadcast_outgoing(Outgoing::from(event), ui_only);
+    }
+
+    pub(super) fn broadcast_outgoing(&self, out: Outgoing, ui_only: bool) {
+        let Outgoing { event, push_kind } = out;
+        let clients: Vec<_> = self.clients.lock().values().cloned().collect();
+        let push_active = self.push.has_active_devices();
+        let push_registered = self.push.has_registered_devices();
+        // A phone with the app open hears it live; otherwise its lock screen does.
+        let open = || -> Vec<String> {
+            clients
+                .iter()
+                .filter(|c| c.mobile.load(Ordering::Relaxed))
+                .filter_map(|c| c.push_device.lock().clone())
+                .collect()
+        };
+        let mut state_changed = false;
+        match &event {
+            // Every notification is unread until its pane is read (`pane_read`). Agent notices
+            // only, which carry their state's sound (`[notifications.<state>]`), go to phones:
+            // a program's own (OSC 9 / 99 / 777) and a finished command stay on the desktop.
+            Event::Notify {
+                pane,
+                title,
+                permission,
+                sound,
+                ..
+            }
+            | Event::NotifyPrompt {
+                pane,
+                title,
+                permission,
+                sound,
+                ..
+            } => {
+                self.unread.lock().insert(*pane);
+                if sound.is_some() && push_active {
+                    let push = Arc::clone(&self.push);
+                    let notice = crate::push::Notice {
+                        pane: *pane,
+                        title: title.clone(),
+                        permission: *permission,
+                        kind: push_kind,
+                    };
+                    let open_ids = open();
+                    if let Err(e) = self
+                        .push_pool
+                        .try_submit(move || push.notify(notice, &open_ids))
+                    {
+                        log::debug!("push notify dispatch skipped: {e}");
+                    }
+                }
+            }
+            Event::PaneInfo(info) => {
+                state_changed = true;
+                if push_active {
+                    let push = Arc::clone(&self.push);
+                    let pane = info.id;
+                    let state = crate::push::activity_state(info);
+                    let open_ids = open();
+                    if let Err(e) = self
+                        .push_pool
+                        .try_submit(move || push.agent_changed(pane, state, &open_ids))
+                    {
+                        log::debug!("push agent_changed dispatch skipped: {e}");
+                    }
+                }
+            }
+            // Phones with the app open take the pane's notices down themselves.
+            Event::PaneRead { pane } => {
+                if push_registered {
+                    let push = Arc::clone(&self.push);
+                    let pane = *pane;
+                    let open_ids = open();
+                    if let Err(e) = self
+                        .push_pool
+                        .try_submit(move || push.read(pane, &open_ids))
+                    {
+                        log::debug!("push read dispatch skipped: {e}");
+                    }
+                }
+            }
+            Event::PaneClosed { pane } => {
+                state_changed = true;
+                self.ports.poke();
+                self.focus.lock().pane_closed(*pane);
+                // Its notices would open nothing.
+                self.unread.lock().remove(pane);
+                if push_registered {
+                    let push = Arc::clone(&self.push);
+                    let pane = *pane;
+                    let open_ids = open();
+                    if let Err(e) = self.push_pool.try_submit(move || {
+                        push.read(pane, &open_ids);
+                        push.agent_changed(pane, None, &[]);
+                    }) {
+                        log::debug!("push pane_closed dispatch skipped: {e}");
+                    }
+                }
+            }
+            // A held pane outlives its process, but not its agent's notices (the apps take
+            // theirs down on exit too).
+            Event::PaneExited { pane, .. } => {
+                state_changed = true;
+                self.unread.lock().remove(pane);
+                if push_registered {
+                    let push = Arc::clone(&self.push);
+                    let pane = *pane;
+                    let open_ids = open();
+                    if let Err(e) = self
+                        .push_pool
+                        .try_submit(move || push.read(pane, &open_ids))
+                    {
+                        log::debug!("push pane_exited dispatch skipped: {e}");
+                    }
+                }
+                self.ports.poke();
+            }
+            _ => {}
+        }
+        self.emit_for(&event);
+        if state_changed {
+            self.state_notify.notify();
+        }
+        let desktop_only = matches!(event, Event::Ui(_));
+        let pane_info = matches!(event, Event::PaneInfo(_));
+        for c in clients {
+            let app =
+                c.ui.load(Ordering::Relaxed) || (!desktop_only && c.mobile.load(Ordering::Relaxed));
+            if !ui_only || app || (pane_info && c.state_events.load(Ordering::Relaxed)) {
+                c.send(ServerMessage::Event(event.clone()));
+            }
+        }
+    }
+
+    /// The user read `pane` on some device (focused it, typed in it, answered its prompt): a
+    /// notification still standing for it comes down everywhere, the desktops' and the phones'.
+    /// Only the first read after a notice says so.
+    pub(super) fn pane_read(&self, pane: PaneId) {
+        if self.unread.lock().remove(&pane) {
+            self.broadcast(Event::PaneRead { pane }, true);
+        }
+    }
+
+    pub(super) fn has_ui_clients(&self) -> bool {
+        self.clients
+            .lock()
+            .values()
+            .any(|c| c.ui.load(Ordering::Relaxed))
+    }
+
+    /// A [`thurm_proto::CAP_UI_LAYOUT`] command, to the desktop UIs that carry it out. Refused
+    /// when none does, or when an older one shows a pane it changes: that UI would leave the
+    /// pane as it is.
+    pub(super) fn layout_ui(&self, cmd: thurm_proto::UiCommand) -> Result<Response, String> {
+        let desktops: Vec<Arc<Client>> = self
+            .clients
+            .lock()
+            .values()
+            .filter(|c| c.ui.load(Ordering::Relaxed) && !c.mobile.load(Ordering::Relaxed))
+            .cloned()
+            .collect();
+        let wall = cmd.needs_agent_wall();
+        let floating = cmd.needs_floating();
+        let floating_new = cmd.needs_floating_new();
+        let floating_place = cmd.needs_floating_place();
+        let floating_minimize = cmd.needs_floating_minimize();
+        let (capable, older): (Vec<_>, Vec<_>) = desktops.into_iter().partition(|c| {
+            c.ui_layout.load(Ordering::Relaxed)
+                && (!wall || c.agent_wall.load(Ordering::Relaxed))
+                && (!floating || c.floating.load(Ordering::Relaxed))
+                && (!floating_new || c.floating_new.load(Ordering::Relaxed))
+                && (!floating_place || c.floating_place.load(Ordering::Relaxed))
+                && (!floating_minimize || c.floating_minimize.load(Ordering::Relaxed))
+        });
+        let shown_by_older = cmd.layout_panes().into_iter().any(|p| {
+            self.pane(p).is_some_and(|p| {
+                let st = p.state.lock();
+                older.iter().any(|c| st.subscribers.contains_key(&c.id))
+            })
+        });
+        if capable.is_empty() || shown_by_older {
+            return Err(thurm_proto::UI_TOO_OLD.into());
+        }
+        for c in capable {
+            c.send(ServerMessage::Event(Event::Ui(cmd.clone())));
+        }
+        Ok(Response::Ok)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Clients
+    // -----------------------------------------------------------------------------------------
+
+    pub fn add_client(&self) -> (Arc<Client>, Receiver<ServerMessage>) {
+        let (tx, rx) = unbounded();
+        let id = self.next_client.fetch_add(1, Ordering::Relaxed);
+        let client = Arc::new(Client {
+            id,
+            tx,
+            ui: AtomicBool::new(false),
+            mobile: AtomicBool::new(false),
+            push_device: Mutex::new(None),
+            socket: Mutex::new(None),
+            revoked: AtomicBool::new(false),
+            active_size: AtomicBool::new(false),
+            pane_pager: AtomicBool::new(false),
+            pane_owner: AtomicBool::new(false),
+            state_events: AtomicBool::new(false),
+            agent_activity: AtomicBool::new(false),
+            pending_prompt: AtomicBool::new(false),
+            agent_stream: AtomicBool::new(false),
+            ui_layout: AtomicBool::new(false),
+            agent_wall: AtomicBool::new(false),
+            floating: AtomicBool::new(false),
+            floating_new: AtomicBool::new(false),
+            floating_place: AtomicBool::new(false),
+            floating_minimize: AtomicBool::new(false),
+            ext: AtomicBool::new(false),
+            ext_ui: AtomicBool::new(false),
+            ext_forwards: AtomicBool::new(false),
+            port_events: AtomicBool::new(false),
+            plugin: Mutex::new(None),
+            gone: AtomicBool::new(false),
+            exit: parking_lot::ReentrantMutex::new(()),
+            deflate: Arc::new(AtomicBool::new(false)),
+            principal: Mutex::new(None),
+            peer_pid: Mutex::new(None),
+            name: Mutex::new(String::new()),
+            queued: std::sync::atomic::AtomicUsize::new(0),
+            unflushed: std::sync::atomic::AtomicUsize::new(0),
+            last_written: Arc::new(Mutex::new(Instant::now())),
+            clip_query: AtomicBool::new(false),
+            clip_verified: AtomicBool::new(false),
+            clip_queued: std::sync::atomic::AtomicUsize::new(0),
+        });
+        self.clients.lock().insert(id, client.clone());
+        *self.last_activity.lock() = Instant::now();
+        (client, rx)
+    }
+
+    /// Waits up to `timeout` for every client's sent messages to reach its socket, so the reply
+    /// to a shutdown request is not lost when the process exits right after.
+    pub fn wait_clients_flushed(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let pending = self
+                .clients
+                .lock()
+                .values()
+                .any(|c| c.unflushed.load(Ordering::Acquire) > 0);
+            if !pending {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    pub fn remove_client(self: &Arc<Self>, id: u64) {
+        log::info!("client {id} gone");
+        // Before its registrations go: one it is making now sees the flag (see `ext_registry`).
+        let leaving = self.clients.lock().get(&id).cloned();
+        if let Some(c) = leaving {
+            let _exit = c.exit.lock();
+            self.clients.lock().remove(&id);
+            c.gone.store(true, Ordering::SeqCst);
+        }
+        self.focus.lock().client_gone(id);
+        self.cancel_pending_layouts_for(id);
+        self.cancel_pending_clips_for(id);
+        self.transfers.client_gone(id);
+        self.ext_client_gone(id);
+        self.plugins_owner_gone(id);
+        self.streams.client_gone(id);
+        for p in self.all_panes() {
+            let mut st = p.state.lock();
+            st.subscribers.remove(&id);
+            st.agent_subscribers.remove(&id);
+            self.release_terminal(&mut st, id);
+            self.forget_size(&mut st, id);
+        }
+        *self.last_activity.lock() = Instant::now();
+        self.state_notify.notify();
+    }
+
+    pub(super) fn with_pane<T>(
+        &self,
+        id: PaneId,
+        f: impl FnOnce(&Arc<Pane>, &mut PaneState) -> T,
+    ) -> Result<T, String> {
+        let pane = self.pane(id).ok_or_else(|| format!("no such pane: {id}"))?;
+        let mut st = pane.state.lock();
+        Ok(f(&pane, &mut st))
+    }
+
+    pub fn apply_config(&self, cfg: Config) {
+        let resume_changed = {
+            let prev = self.config.read();
+            if cfg.ai != prev.ai {
+                // Turned off, or on again: ask the model afresh (it may have become available).
+                self.ai.stop();
+            }
+            cfg.session.resume_programs != prev.session.resume_programs
+                || cfg.session.resume_default_rules != prev.session.resume_default_rules
+                || cfg.session.resume_rules != prev.session.resume_rules
+        };
+        *self.engine.write() = EngineConfig::from_config(&cfg, self.dark.load(Ordering::Relaxed));
+        *self.agent_defs.write() = cfg.agent_defs();
+        *self.program_defs.write() = cfg.program_defs();
+        self.push.set_enabled(!cfg.push.relay.is_empty());
+        self.push.set_configured_relay(&cfg.push.relay);
+        self.tailnet.configure(&cfg.tailscale);
+        let session_titles = cfg.agents.session_titles;
+        *self.config.write() = cfg;
+        self.ext_config_applied();
+        let engine = self.engine.read().clone();
+        for pane in self.all_panes() {
+            let mut st = pane.state.lock();
+            st.term.set_config(engine.clone());
+            st.agent.titles = session_titles;
+            drop(st);
+        }
+        if resume_changed {
+            self.drop_stale_tickets();
+            self.session_dirty.store(true, Ordering::Relaxed);
+            let _ = self.save_session();
+        }
+        self.broadcast(Event::ConfigReloaded, false);
+    }
+
+    /// Forgets the resume tickets issued under other resume settings than the current ones,
+    /// and the helper lines still to be typed for them (`TakeResume` refuses them anyway).
+    pub(super) fn drop_stale_tickets(&self) {
+        let policy = resume_policy(&self.config.read());
+        let mut stale = Vec::new();
+        self.resume_tickets.lock().retain(|t| {
+            let keep = t.policy == policy;
+            if !keep {
+                stale.push(t.pane);
+            }
+            keep
+        });
+        for id in stale {
+            if let Some(pane) = self.pane(id) {
+                let mut st = pane.state.lock();
+                // A ticket's pane gets no other typed line: this one is the helper's.
+                st.pending_input = None;
+                st.term
+                    .print("\r\n[automatic resume skipped: resume settings changed]\r\n");
+            }
+        }
+    }
+}
+
+impl crate::ports::Host for Daemon {
+    fn wants_ports(&self) -> bool {
+        // Not under the clients lock: the registry's is taken alone.
+        self.ext_watches_ports()
+            || self
+                .clients
+                .lock()
+                .values()
+                .any(|c| c.port_events.load(Ordering::Relaxed) && !c.gone.load(Ordering::Relaxed))
+    }
+
+    fn pane_roots(&self) -> Vec<(PaneId, u32)> {
+        self.all_panes()
+            .iter()
+            .filter_map(|p| {
+                let st = p.state.lock();
+                if st.info.alive && !st.closed {
+                    Some((p.id, st.info.pid?))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn send_ports(&self, event: Event, except: &[u64]) {
+        self.ext_ports_changed(&event, except);
+        let clients: Vec<_> = self.clients.lock().values().cloned().collect();
+        for c in clients {
+            if c.port_events.load(Ordering::Relaxed) && !except.contains(&c.id) {
+                c.send(ServerMessage::Event(event.clone()));
+            }
+        }
+    }
+
+    fn send_ports_to(&self, client: u64, event: Event) {
+        let Some(c) = self.clients.lock().get(&client).cloned() else {
+            return;
+        };
+        // A plugin (or socket client) that joined by subscribing to `ports_changed`.
+        self.ext_ports_to(&c, &event);
+        if c.port_events.load(Ordering::Relaxed) {
+            c.send(ServerMessage::Event(event));
+        }
+    }
+
+    fn served(&self, joined: &[u64]) {
+        self.ext_ports_served(joined);
+    }
+
+    fn watcher(&self) -> &crate::ports::Watcher {
+        &self.ports
+    }
+}

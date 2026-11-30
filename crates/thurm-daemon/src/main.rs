@@ -26,6 +26,7 @@ mod transcript;
 mod transfer;
 mod upgrade;
 mod user_exec;
+mod worker_pool;
 
 use std::io::Write;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
@@ -330,7 +331,7 @@ fn main() {
             break;
         }
     }
-    daemon.shutdown.store(true, Ordering::Relaxed);
+    daemon.notify_shutdown();
     daemon.stop_plugins();
     cleanup_socket_if_ours(&socket, &pid_path, socket_id);
     log::info!("bye");

@@ -84,22 +84,20 @@ impl Daemon {
         ui.send(ServerMessage::Event(Event::Ui(
             thurm_proto::UiCommand::OpenLayout { json, request_id },
         )));
-        let result = loop {
-            let now = Instant::now();
-            if now >= deadline {
-                break Err("desktop layout confirmation timed out".into());
-            }
-            {
-                let clients = self.clients.lock();
-                if !clients.contains_key(&ui.id) || !clients.contains_key(&caller) {
-                    break Err("a client disconnected before layout confirmation".into());
+        let disconnected = {
+            let clients = self.clients.lock();
+            !clients.contains_key(&ui.id) || !clients.contains_key(&caller)
+        };
+        let result = if disconnected {
+            Err("a client disconnected before layout confirmation".into())
+        } else {
+            match receive.recv_deadline(deadline) {
+                Ok(result) => result,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                    Err("desktop layout confirmation timed out".into())
                 }
-            }
-            match receive.recv_timeout((deadline - now).min(Duration::from_millis(25))) {
-                Ok(result) => break result,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    break Err("layout confirmation channel closed".into());
+                    Err("layout confirmation channel closed".into())
                 }
             }
         };
@@ -109,6 +107,21 @@ impl Daemon {
         thurm_proto::LayoutResult {
             committed: pending.committed,
             error: result.err(),
+        }
+    }
+
+    /// Wakes any pending layout confirmation involving `client` (either UI or caller) on
+    /// disconnect. Must be called without holding `self.clients` lock (`pending_layouts` ->
+    /// `clients` ordering).
+    pub(super) fn cancel_pending_layouts_for(&self, client: u64) {
+        let mut pending = self.pending_layouts.lock();
+        for req in pending.values_mut() {
+            if (req.ui == client || req.caller == client) && !req.replied {
+                let _ = req.reply.try_send(Err(
+                    "a client disconnected before layout confirmation".into()
+                ));
+                req.replied = true;
+            }
         }
     }
 

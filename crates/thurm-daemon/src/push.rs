@@ -12,14 +12,14 @@
 //! sequence number and a read the last one it covers: a read arriving late (iOS delays silent
 //! pushes) leaves a newer notice standing.
 
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crossbeam_channel::{Sender, bounded};
 use hmac::{Hmac, KeyInit, Mac};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use thurm_proto::PaneId;
@@ -90,13 +90,6 @@ pub fn clean_title(title: &str) -> String {
         .collect()
 }
 
-enum Job {
-    /// A notice (and its sequence number) for these devices.
-    Notice(Notice, u64, Vec<Device>),
-    /// Reads or Live Activity updates are waiting in `Pusher::reads` or `Pusher::activities`.
-    Waiting,
-}
-
 /// A pane was read: its notices on these devices, up to sequence number `seq`, are stale.
 struct ReadJob {
     pane: PaneId,
@@ -137,42 +130,145 @@ pub struct Notice {
 const MAX_DEVICES: usize = 64;
 /// Maximum coalesced `(pane, device_id)` read notifications queued while the relay is busy.
 const MAX_PENDING_READS: usize = 256;
+/// Maximum number of per-relay delivery worker threads kept by [`Pusher`].
+const MAX_RELAY_WORKERS: usize = 16;
+/// Bounded notice queue depth per relay worker before backpressure drops new notices.
+const PER_RELAY_NOTICE_QUEUE: usize = 64;
 
-/// Locks: `devices` before `follows`, never the other way round.
+/// Normalizes a relay URL into a worker map key: trims whitespace and trailing `/`,
+/// lowercases scheme and host (including IPv6 bracketed literals), and preserves port and path.
+pub(crate) fn normalize_relay_key(relay: &str) -> String {
+    let trimmed = relay.trim().trim_end_matches('/');
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return trimmed.to_ascii_lowercase();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let norm_auth = if let Some(after_bracket) = authority.strip_prefix('[') {
+        if let Some((addr, suffix)) = after_bracket.split_once(']') {
+            format!("[{}]{suffix}", addr.to_ascii_lowercase())
+        } else {
+            authority.to_ascii_lowercase()
+        }
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        format!("{}:{port}", host.to_ascii_lowercase())
+    } else {
+        authority.to_ascii_lowercase()
+    };
+    let norm_path = path.trim_end_matches('/');
+    format!("{}://{norm_auth}{norm_path}", scheme.to_ascii_lowercase())
+}
+
+struct RelayQueueState {
+    notices: VecDeque<(Notice, u64, Vec<Device>)>,
+    reads: Vec<ReadJob>,
+    activities: Vec<ActivityJob>,
+    shutdown: bool,
+}
+
+struct RelayQueue {
+    inner: Mutex<RelayQueueState>,
+    wake: Condvar,
+    shutdown_flag: AtomicBool,
+    /// Held by the relay worker from checking a post's device to the post's end: waiting for it
+    /// (`Pusher::settle`) means no post decided before a revocation is still on its way.
+    sending: Mutex<()>,
+}
+
+struct RelayWorker {
+    queue: Arc<RelayQueue>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RelayWorker {
+    fn stop_async(&self) {
+        let mut st = self.queue.inner.lock();
+        st.shutdown = true;
+        self.queue.shutdown_flag.store(true, Ordering::Release);
+        self.queue.wake.notify_all();
+    }
+
+    fn join(&mut self) {
+        if let Some(handle) = self.handle.take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for RelayWorker {
+    fn drop(&mut self) {
+        self.stop_async();
+        self.join();
+    }
+}
+
+fn shutdown_evicted(evicted: Vec<RelayWorker>) {
+    for w in &evicted {
+        w.stop_async();
+    }
+    drop(evicted);
+}
+
+fn coalesce_reads(reads: &mut Vec<ReadJob>, pane: PaneId, seq: u64, devices: Vec<Device>) {
+    for device in devices {
+        if let Some(existing) = reads.iter_mut().find(|r| {
+            r.pane == pane && r.devices.first().is_some_and(|d| d.device == device.device)
+        }) {
+            if seq >= existing.seq {
+                existing.seq = seq;
+                existing.devices[0] = device;
+            }
+        } else {
+            if reads.len() >= MAX_PENDING_READS {
+                reads.remove(0);
+            }
+            reads.push(ReadJob {
+                pane,
+                seq,
+                devices: vec![device],
+            });
+        }
+    }
+}
+
+/// Locks:
+/// - `notified -> devices -> follows/unsaved_gone -> workers -> relay.sending (try_lock only) -> relay.inner`
+/// - Relay workers hold `relay.sending -> devices -> follows` (never acquire `workers`, never
+///   acquire `relay.inner` under `relay.sending`).
+/// - `Pusher::settle` clones queues under `workers`, drops `workers`, then locks `relay.sending`.
+/// - Never acquire `devices` or `workers` under `relay.inner`.
 pub struct Pusher {
-    /// `[push] relay` is set: off, nothing is registered or sent. The push thread checks it
+    /// `[push] relay` is set: off, nothing is registered or sent. The relay workers check it
     /// before each post, so what was queued before push went off is dropped.
     enabled: Arc<AtomicBool>,
+    /// Number of currently registered devices (updated under `devices` lock).
+    device_count: Arc<AtomicUsize>,
     /// Explicitly configured `[push] relay` URL from config (trusted even if plain loopback HTTP).
     configured_relay: Mutex<String>,
     /// When each pane last sent a notice (see `notify`).
-    last_notice: Mutex<std::collections::HashMap<PaneId, std::time::Instant>>,
+    last_notice: Mutex<HashMap<PaneId, std::time::Instant>>,
     /// Each pane's last notice since it was last read, and the devices it sent notices to (see
     /// `read`).
-    notified: Mutex<std::collections::HashMap<PaneId, (u64, Vec<String>)>>,
+    notified: Mutex<HashMap<PaneId, (u64, Vec<String>)>>,
     /// The next notice's sequence number. Initialized from `max(persisted + 1, now_ms)` and
     /// persisted on each sent notice so backward clock steps never break `seq <= upTo` read-sync.
-    next_seq: std::sync::atomic::AtomicU64,
+    next_seq: AtomicU64,
     /// Monotonic generation assigned to each new [`Follow`].
-    next_follow_gen: std::sync::atomic::AtomicU64,
-    /// Shared with the push thread, which forgets a device the relay no longer knows.
+    next_follow_gen: AtomicU64,
+    /// Shared with relay workers, which forget a device the relay no longer knows.
     devices: Arc<Mutex<Vec<Device>>>,
     /// See `Store::unsaved_gone`.
     unsaved_gone: Arc<Mutex<Vec<Device>>>,
     follows: Arc<Mutex<Vec<Follow>>>,
-    /// Live Activity updates not posted yet, the latest per activity. They wait here rather
-    /// than in the bounded queue, so a busy relay delays them but never loses one (an end
-    /// least of all).
-    activities: Arc<Mutex<Vec<ActivityJob>>>,
-    /// Reads not posted yet, waiting outside the bounded queue like `activities`: a dropped
-    /// one would leave a notice on a lock screen for good.
-    reads: Arc<Mutex<Vec<ReadJob>>>,
-    /// See `Store::sending`.
-    sending: Arc<Mutex<()>>,
+    /// Lazily spawned per-relay delivery workers keyed by [`normalize_relay_key`].
+    workers: Mutex<HashMap<String, RelayWorker>>,
     path: PathBuf,
     follows_path: PathBuf,
     seq_path: PathBuf,
-    tx: Sender<Job>,
 }
 
 fn now_secs() -> u64 {
@@ -192,7 +288,7 @@ impl Pusher {
         let path = state_dir.join("push-devices.json");
         let follows_path = state_dir.join("push-activities.json");
         let seq_path = state_dir.join("push-seq.json");
-        let devices = std::fs::read(&path)
+        let devices: Vec<Device> = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
@@ -215,99 +311,39 @@ impl Pusher {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(1);
         let initial_seq = now_ms.max(persisted_seq.saturating_add(1)).max(1);
-        let (tx, rx) = bounded::<Job>(64);
-        let pusher = Pusher {
+        let device_count = Arc::new(AtomicUsize::new(devices.len()));
+        Pusher {
             enabled: Arc::new(AtomicBool::new(enabled)),
+            device_count,
             configured_relay: Mutex::new(String::new()),
-            last_notice: Mutex::new(std::collections::HashMap::new()),
-            notified: Mutex::new(std::collections::HashMap::new()),
-            next_seq: std::sync::atomic::AtomicU64::new(initial_seq),
-            next_follow_gen: std::sync::atomic::AtomicU64::new(next_follow_gen),
+            last_notice: Mutex::new(HashMap::new()),
+            notified: Mutex::new(HashMap::new()),
+            next_seq: AtomicU64::new(initial_seq),
+            next_follow_gen: AtomicU64::new(next_follow_gen),
             devices: Arc::new(Mutex::new(devices)),
             unsaved_gone: Arc::new(Mutex::new(Vec::new())),
             follows: Arc::new(Mutex::new(follows)),
-            activities: Arc::new(Mutex::new(Vec::new())),
-            reads: Arc::new(Mutex::new(Vec::new())),
-            sending: Arc::new(Mutex::new(())),
+            workers: Mutex::new(HashMap::new()),
             path,
             follows_path,
             seq_path,
-            tx,
-        };
-        let activities = Arc::clone(&pusher.activities);
-        let reads = Arc::clone(&pusher.reads);
-        let on = Arc::clone(&pusher.enabled);
-        let store = pusher.store();
-        std::thread::Builder::new()
-            .name("thurm-push".into())
-            .spawn(move || {
-                let agent: ureq::Agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(10)))
-                    .max_redirects(0)
-                    // `post` reads the status and headers of an error itself.
-                    .http_status_as_error(false)
-                    .build()
-                    .into();
-                let on = || on.load(Ordering::Relaxed);
-                let send = |path, what, devices: &[Device], body: &dyn Fn(&Device) -> String| {
-                    for d in devices.iter().take_while(|_| on()) {
-                        let _sending = store.sending.lock();
-                        // Queued before it was revoked or registered again: not for it now.
-                        if !store.registered(d) {
-                            continue;
-                        }
-                        let r = post(&agent, d, path, &body(d));
-                        store.check(d, what, r);
-                    }
-                };
-                while let Ok(job) = rx.recv() {
-                    let mut job = Some(job);
-                    loop {
-                        // Reads first taken, then every notice queued: a read exists only once its
-                        // notice is queued, so each read taken goes out after its notice. One the
-                        // other way round would leave a stale notice on the lock screen.
-                        let pending = std::mem::take(&mut *reads.lock());
-                        for j in job.take().into_iter().chain(rx.try_iter()) {
-                            if let Job::Notice(notice, seq, devices) = &j {
-                                send("/v1/push", "push", devices, &|d| body(d, notice, *seq));
-                            }
-                        }
-                        for r in pending {
-                            send("/v1/read", "read", &r.devices, &|d| {
-                                read_body(d, r.pane, r.seq)
-                            });
-                        }
-                        let waiting = std::mem::take(&mut *activities.lock());
-                        for job in waiting.into_iter().take_while(|_| on()) {
-                            let _sending = store.sending.lock();
-                            if !store.registered(&job.device) {
-                                continue;
-                            }
-                            let body = activity_body(
-                                &job.device,
-                                &job.token,
-                                job.pane,
-                                &job.state,
-                                job.end,
-                            );
-                            let r = post(&agent, &job.device, "/v1/activity", &body);
-                            store.check_activity(&job.device, &job.token, job.generation, r);
-                        }
-                        // Draining the queue may have taken the wake-up of what waits now.
-                        if reads.lock().is_empty() && activities.lock().is_empty() {
-                            break;
-                        }
-                    }
-                }
-            })
-            .expect("push thread");
-        pusher
+        }
+    }
+
+    /// Returns `true` when push is enabled and at least one device is registered.
+    pub fn has_active_devices(&self) -> bool {
+        self.enabled.load(Ordering::Acquire) && self.device_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Returns `true` when at least one device is registered (even if push is temporarily toggled off).
+    pub fn has_registered_devices(&self) -> bool {
+        self.device_count.load(Ordering::Acquire) > 0
     }
 
     /// `[push] relay` is set. While it is empty, push is off: registrations are refused and
     /// devices registered earlier get nothing.
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        self.enabled.store(enabled, Ordering::Release);
     }
 
     /// Records the explicitly configured `[push] relay` URL so `http://` loopback relays are
@@ -317,7 +353,181 @@ impl Pusher {
     }
 
     fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn spawn_relay_worker(
+        &self,
+        relay_key: &str,
+        queue: Arc<RelayQueue>,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let on = Arc::clone(&self.enabled);
+        let store = self.store();
+        std::thread::Builder::new()
+            .name(format!("thurm-push-{relay_key}"))
+            .spawn(move || {
+                let agent: ureq::Agent = ureq::Agent::config_builder()
+                    .timeout_global(Some(Duration::from_secs(10)))
+                    .max_redirects(0)
+                    // `post` reads the status and headers of an error itself.
+                    .http_status_as_error(false)
+                    .build()
+                    .into();
+                let still_active =
+                    || on.load(Ordering::Acquire) && !queue.shutdown_flag.load(Ordering::Acquire);
+                let send = |path: &str,
+                            what: &str,
+                            devices: &[Device],
+                            body: &dyn Fn(&Device) -> String| {
+                    for d in devices.iter().take_while(|_| still_active()) {
+                        let _sending = queue.sending.lock();
+                        // Queued before it was revoked or registered again: not for it now.
+                        if !still_active() || !store.registered(d) {
+                            continue;
+                        }
+                        let r = post(&agent, d, path, &body(d));
+                        store.check(d, what, r);
+                    }
+                };
+                loop {
+                    let (notices, reads, activities) = {
+                        let mut st = queue.inner.lock();
+                        while !st.shutdown
+                            && st.notices.is_empty()
+                            && st.reads.is_empty()
+                            && st.activities.is_empty()
+                        {
+                            queue.wake.wait(&mut st);
+                        }
+                        if st.shutdown {
+                            break;
+                        }
+                        (
+                            std::mem::take(&mut st.notices),
+                            std::mem::take(&mut st.reads),
+                            std::mem::take(&mut st.activities),
+                        )
+                    };
+                    // Deliver all drained notices BEFORE any drained reads so a read never races
+                    // ahead of the notice it supersedes.
+                    for (notice, seq, devices) in &notices {
+                        if !still_active() {
+                            break;
+                        }
+                        send("/v1/push", "push", devices, &|d| body(d, notice, *seq));
+                    }
+                    for r in &reads {
+                        if !still_active() {
+                            break;
+                        }
+                        send("/v1/read", "read", &r.devices, &|d| {
+                            read_body(d, r.pane, r.seq)
+                        });
+                    }
+                    for job in activities.into_iter().take_while(|_| still_active()) {
+                        let _sending = queue.sending.lock();
+                        if !still_active() || !store.registered(&job.device) {
+                            continue;
+                        }
+                        let body =
+                            activity_body(&job.device, &job.token, job.pane, &job.state, job.end);
+                        let r = post(&agent, &job.device, "/v1/activity", &body);
+                        store.check_activity(&job.device, &job.token, job.generation, r);
+                    }
+                }
+            })
+            .map_err(|e| log::warn!("failed to spawn push relay worker for {relay_key}: {e}"))
+            .ok()
+    }
+
+    fn ensure_worker(&self, relay_key: &str) -> (Option<Arc<RelayQueue>>, Vec<RelayWorker>) {
+        self.ensure_worker_with_active(relay_key, None)
+    }
+
+    /// Ensures a worker exists for `relay_key`.
+    ///
+    /// When `active_relays` is `None`, holds `self.devices` across `self.workers` so lock ordering
+    /// stays strictly `devices -> workers -> relay.sending (try_lock) -> relay.inner` and a
+    /// concurrent registration cannot make the active set stale before `workers` is locked.
+    /// Returns any evicted workers so callers shut them down and join outside all `Pusher` locks.
+    fn ensure_worker_with_active(
+        &self,
+        relay_key: &str,
+        active_relays: Option<&HashSet<String>>,
+    ) -> (Option<Arc<RelayQueue>>, Vec<RelayWorker>) {
+        if let Some(w) = self.workers.lock().get(relay_key) {
+            return (Some(Arc::clone(&w.queue)), Vec::new());
+        }
+        let devices_guard = active_relays.is_none().then(|| self.devices.lock());
+        let owned_active = devices_guard.as_ref().map(|devs| {
+            devs.iter()
+                .map(|d| normalize_relay_key(&d.relay))
+                .collect::<HashSet<String>>()
+        });
+        let active = active_relays.unwrap_or_else(|| owned_active.as_ref().unwrap());
+
+        let mut workers = self.workers.lock();
+        if let Some(w) = workers.get(relay_key) {
+            return (Some(Arc::clone(&w.queue)), Vec::new());
+        }
+        let mut evicted = Vec::new();
+        if workers.len() >= MAX_RELAY_WORKERS {
+            // Only evict unreferenced workers that have NO HTTP POST in flight (`sending.try_lock`
+            // succeeds) and empty queues. Setting `shutdown` and `shutdown_flag` under BOTH
+            // `_sending` and `inner` guarantees the worker cannot start another post after being
+            // selected for eviction, so `settle()` can never miss an in-flight post and
+            // `shutdown_evicted` joins immediately.
+            let evict_keys: Vec<String> = workers
+                .iter()
+                .filter_map(|(k, w)| {
+                    if active.contains(k.as_str()) {
+                        return None;
+                    }
+                    let _sending = w.queue.sending.try_lock()?;
+                    let mut st = w.queue.inner.lock();
+                    if st.notices.is_empty() && st.reads.is_empty() && st.activities.is_empty() {
+                        st.shutdown = true;
+                        w.queue.shutdown_flag.store(true, Ordering::Release);
+                        w.queue.wake.notify_all();
+                        Some(k.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for k in evict_keys {
+                if let Some(w) = workers.remove(&k) {
+                    evicted.push(w);
+                }
+            }
+            if workers.len() >= MAX_RELAY_WORKERS {
+                return (None, evicted);
+            }
+        }
+        drop(devices_guard);
+        let queue = Arc::new(RelayQueue {
+            inner: Mutex::new(RelayQueueState {
+                notices: VecDeque::new(),
+                reads: Vec::new(),
+                activities: Vec::new(),
+                shutdown: false,
+            }),
+            wake: Condvar::new(),
+            shutdown_flag: AtomicBool::new(false),
+            sending: Mutex::new(()),
+        });
+        let Some(handle) = self.spawn_relay_worker(relay_key, Arc::clone(&queue)) else {
+            return (None, evicted);
+        };
+        let q = Arc::clone(&queue);
+        workers.insert(
+            relay_key.to_owned(),
+            RelayWorker {
+                queue,
+                handle: Some(handle),
+            },
+        );
+        (Some(q), evicted)
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -340,10 +550,10 @@ impl Pusher {
         }
         let mut devices = self.devices.lock();
         // One registration per device id: registering it with another relay or secret replaces
-        // it and drops its activities (their tokens went with the old relay identity). Phones are told apart by id only: two phones may share
-        // a name (two "iPhone"s over the tailnet), and a name says nothing about which SSH key a
-        // phone holds. A phone whose key was replaced is forgotten by `revoke_named`, which the
-        // Mac sends after the key edit.
+        // it and drops its activities (their tokens went with the old relay identity). Phones are
+        // told apart by id only: two phones may share a name (two "iPhone"s over the tailnet), and
+        // a name says nothing about which SSH key a phone holds. A phone whose key was replaced is
+        // forgotten by `revoke_named`, which the Mac sends after the key edit.
         if devices.contains(&device) {
             // The app registers on every connect: the same registration again changes nothing,
             // and its activities go on.
@@ -358,8 +568,16 @@ impl Pusher {
         let id = device.device.clone();
         let mut next: Vec<Device> = devices.iter().filter(|d| d.device != id).cloned().collect();
         next.push(device);
+        let distinct_relays: HashSet<String> =
+            next.iter().map(|d| normalize_relay_key(&d.relay)).collect();
+        if distinct_relays.len() > MAX_RELAY_WORKERS {
+            return Err(format!(
+                "too many distinct push relays registered (max {MAX_RELAY_WORKERS})"
+            ));
+        }
         // Saved before it takes effect: a failed write leaves the registrations as they were.
         self.store().save_devices(&next)?;
+        self.device_count.store(next.len(), Ordering::Release);
         *devices = next;
         if replaced {
             let mut follows = self.follows.lock();
@@ -379,18 +597,27 @@ impl Pusher {
     fn store(&self) -> Store {
         Store {
             devices: Arc::clone(&self.devices),
+            device_count: Arc::clone(&self.device_count),
             unsaved_gone: Arc::clone(&self.unsaved_gone),
             follows: Arc::clone(&self.follows),
             path: self.path.clone(),
             follows_path: self.follows_path.clone(),
-            sending: Arc::clone(&self.sending),
         }
     }
 
-    /// Waits for the post in flight, if any: after `unregister` or `revoke_named`, nothing more
-    /// reaches the devices they forgot. A post takes at most the relay timeout (10 s).
+    /// Waits for any post in flight across active relay workers: after `unregister` or
+    /// `revoke_named`, nothing more reaches the devices they forgot. A post takes at most the
+    /// relay timeout (10 s).
     pub fn settle(&self) {
-        drop(self.sending.lock());
+        let queues: Vec<Arc<RelayQueue>> = self
+            .workers
+            .lock()
+            .values()
+            .map(|w| Arc::clone(&w.queue))
+            .collect();
+        for q in queues {
+            drop(q.sending.lock());
+        }
     }
 
     /// Forgets every device registered under the phone name `name` (spaces as dashes, as its
@@ -418,8 +645,8 @@ impl Pusher {
     }
 
     /// Queues `notice` for every registered device but those in `open` (phones with the app
-    /// open, which hear it live). Dropped when the queue is full: a stuck relay must not hold up
-    /// the daemon.
+    /// open, which hear it live). Dropped per-relay when that relay's queue is full: a stuck
+    /// relay must not hold up healthy relays or the daemon.
     pub fn notify(&self, notice: Notice, open: &[String]) {
         if !self.enabled() {
             return;
@@ -434,33 +661,74 @@ impl Pusher {
         if devices.is_empty() || !self.fresh(&notice) {
             return;
         }
+        let mut grouped: BTreeMap<String, Vec<Device>> = BTreeMap::new();
+        for d in devices {
+            grouped
+                .entry(normalize_relay_key(&d.relay))
+                .or_default()
+                .push(d);
+        }
         let pane = notice.pane;
-        let ids: Vec<String> = devices.iter().map(|d| d.device.clone()).collect();
         // Held across sequence persistence, enqueueing, and recording so seqs stay strictly
         // monotonic on disk even if the process exits immediately after posting and a read can't
         // race between queueing and recording.
         let mut notified = self.notified.lock();
+        let mut evicted = Vec::new();
+        let mut targets: Vec<(Vec<Device>, Arc<RelayQueue>)> = Vec::with_capacity(grouped.len());
+        for (relay_key, devs) in grouped {
+            let (q_opt, ev) = self.ensure_worker(&relay_key);
+            evicted.extend(ev);
+            if let Some(q) = q_opt {
+                targets.push((devs, q));
+            }
+        }
+        let any_space = targets
+            .iter()
+            .any(|(_, q)| q.inner.lock().notices.len() < PER_RELAY_NOTICE_QUEUE);
+        if !any_space {
+            self.last_notice.lock().remove(&pane);
+            drop(notified);
+            shutdown_evicted(evicted);
+            return;
+        }
         let seq = self.next_seq.load(Ordering::Relaxed);
         if let Err(e) = save_json(&self.seq_path, &seq) {
             log::warn!("persist push sequence: {e}");
             self.last_notice.lock().remove(&pane);
+            drop(notified);
+            shutdown_evicted(evicted);
             return;
         }
         self.next_seq
             .store(seq.saturating_add(1), Ordering::Relaxed);
-        if self.tx.try_send(Job::Notice(notice, seq, devices)).is_err() {
-            // Dropped: no device will see it, so no device has it to take down, and the next
-            // notice may buzz at once.
+        let mut accepted_ids = Vec::new();
+        for (devs, queue) in targets {
+            let mut st = queue.inner.lock();
+            if !st.shutdown && st.notices.len() < PER_RELAY_NOTICE_QUEUE {
+                st.notices.push_back((notice.clone(), seq, devs.clone()));
+                queue.wake.notify_one();
+                for d in devs {
+                    accepted_ids.push(d.device);
+                }
+            }
+        }
+        if accepted_ids.is_empty() {
+            // Dropped everywhere: no device will see it, so no device has it to take down, and the
+            // next notice may buzz at once.
             self.last_notice.lock().remove(&pane);
+            drop(notified);
+            shutdown_evicted(evicted);
             return;
         }
         let (last, sent) = notified.entry(pane).or_default();
         *last = seq;
-        for id in ids {
+        for id in accepted_ids {
             if !sent.contains(&id) {
                 sent.push(id);
             }
         }
+        drop(notified);
+        shutdown_evicted(evicted);
     }
 
     /// `pane` was read (or closed): the devices it sent notices to since it was last read take
@@ -481,36 +749,29 @@ impl Pusher {
             .filter(|d| notified.contains(&d.device) && !open.contains(&d.device))
             .cloned()
             .collect();
-        if !devices.is_empty() {
-            self.queue_reads(pane, seq, devices);
-            // A full queue means the thread is busy: it posts what waits after its current job.
-            let _ = self.tx.try_send(Job::Waiting);
+        if devices.is_empty() {
+            return;
         }
-    }
-
-    /// Coalesces pending read notifications by `(pane, device_id)`, keeping the maximum `seq`
-    /// and latest `Device` registration while bounding the queue at [`MAX_PENDING_READS`].
-    fn queue_reads(&self, pane: PaneId, seq: u64, devices: Vec<Device>) {
-        let mut reads = self.reads.lock();
-        for device in devices {
-            if let Some(existing) = reads.iter_mut().find(|r| {
-                r.pane == pane && r.devices.first().is_some_and(|d| d.device == device.device)
-            }) {
-                if seq >= existing.seq {
-                    existing.seq = seq;
-                    existing.devices[0] = device;
+        let mut grouped: BTreeMap<String, Vec<Device>> = BTreeMap::new();
+        for d in devices {
+            grouped
+                .entry(normalize_relay_key(&d.relay))
+                .or_default()
+                .push(d);
+        }
+        let mut evicted = Vec::new();
+        for (relay_key, devs) in grouped {
+            let (q_opt, ev) = self.ensure_worker(&relay_key);
+            evicted.extend(ev);
+            if let Some(queue) = q_opt {
+                let mut st = queue.inner.lock();
+                if !st.shutdown {
+                    coalesce_reads(&mut st.reads, pane, seq, devs);
+                    queue.wake.notify_one();
                 }
-            } else {
-                if reads.len() >= MAX_PENDING_READS {
-                    reads.remove(0);
-                }
-                reads.push(ReadJob {
-                    pane,
-                    seq,
-                    devices: vec![device],
-                });
             }
         }
+        shutdown_evicted(evicted);
     }
 
     /// One buzz per pane per moment: a turn's end often raises two notices together (finished,
@@ -577,19 +838,29 @@ impl Pusher {
         }
         save_json(&self.follows_path, &next_follows)?;
         *follows = next_follows;
-        if post {
+        let evicted = if post {
+            let active_relays: HashSet<String> = devices
+                .iter()
+                .map(|d| normalize_relay_key(&d.relay))
+                .collect();
             let (shown, end) = shown_state(None, state.as_ref());
-            self.queue_activity(ActivityJob {
-                device: registered,
-                token,
-                pane,
-                generation,
-                state: shown,
-                end,
-            });
-        }
+            self.queue_activity_with_active(
+                ActivityJob {
+                    device: registered,
+                    token,
+                    pane,
+                    generation,
+                    state: shown,
+                    end,
+                },
+                Some(&active_relays),
+            )
+        } else {
+            Vec::new()
+        };
         drop(follows);
         drop(devices);
+        shutdown_evicted(evicted);
         Ok(())
     }
 
@@ -614,6 +885,11 @@ impl Pusher {
         if !follows.iter().any(|f| f.pane == pane) {
             return;
         }
+        let active_relays: HashSet<String> = devices
+            .iter()
+            .map(|d| normalize_relay_key(&d.relay))
+            .collect();
+        let mut evicted = Vec::new();
         let mut changed = false;
         follows.retain_mut(|f| {
             if f.pane != pane {
@@ -640,14 +916,17 @@ impl Pusher {
                 return false;
             };
             let (shown, end) = shown_state(f.last.as_ref(), state.as_ref());
-            self.queue_activity(ActivityJob {
-                device: device.clone(),
-                token: f.token.clone(),
-                pane,
-                generation: f.generation,
-                state: shown,
-                end,
-            });
+            evicted.extend(self.queue_activity_with_active(
+                ActivityJob {
+                    device: device.clone(),
+                    token: f.token.clone(),
+                    pane,
+                    generation: f.generation,
+                    state: shown,
+                    end,
+                },
+                Some(&active_relays),
+            ));
             changed = true;
             f.last = state.clone();
             state.is_some()
@@ -655,24 +934,106 @@ impl Pusher {
         if changed {
             let _ = save_json(&self.follows_path, &*follows);
         }
+        drop(follows);
+        drop(devices);
+        shutdown_evicted(evicted);
     }
 
-    /// Hands `job` to the push thread, replacing an update of the same activity still waiting.
-    fn queue_activity(&self, job: ActivityJob) {
-        {
-            let mut waiting = self.activities.lock();
-            waiting.retain(|w| !(w.device.device == job.device.device && w.token == job.token));
-            waiting.push(job);
+    /// Hands `job` to its relay worker, replacing an update of the same activity still waiting.
+    fn queue_activity_with_active(
+        &self,
+        job: ActivityJob,
+        active_relays: Option<&HashSet<String>>,
+    ) -> Vec<RelayWorker> {
+        let key = normalize_relay_key(&job.device.relay);
+        let (q_opt, evicted) = self.ensure_worker_with_active(&key, active_relays);
+        if let Some(queue) = q_opt {
+            let mut st = queue.inner.lock();
+            if !st.shutdown {
+                st.activities
+                    .retain(|w| !(w.device.device == job.device.device && w.token == job.token));
+                st.activities.push(job);
+                queue.wake.notify_one();
+            }
         }
-        // A full queue means the thread is busy: it posts what waits after its current job.
-        let _ = self.tx.try_send(Job::Waiting);
+        evicted
     }
 
+    #[cfg(test)]
+    fn fill_notice_queue(&self, relay: &str) {
+        let key = normalize_relay_key(relay);
+        let (q_opt, evicted) = self.ensure_worker(&key);
+        if let Some(queue) = q_opt {
+            let mut st = queue.inner.lock();
+            while st.notices.len() < PER_RELAY_NOTICE_QUEUE {
+                st.notices.push_back((
+                    Notice {
+                        pane: 0,
+                        title: String::new(),
+                        permission: None,
+                        kind: None,
+                    },
+                    0,
+                    Vec::new(),
+                ));
+            }
+        }
+        shutdown_evicted(evicted);
+    }
+
+    #[cfg(test)]
+    fn queued_reads(&self, relay: &str) -> Vec<(PaneId, u64, Vec<Device>)> {
+        let key = normalize_relay_key(relay);
+        let Some(queue) = self.workers.lock().get(&key).map(|w| Arc::clone(&w.queue)) else {
+            return Vec::new();
+        };
+        queue
+            .inner
+            .lock()
+            .reads
+            .iter()
+            .map(|r| (r.pane, r.seq, r.devices.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn queued_activities_len(&self, relay: &str) -> usize {
+        let key = normalize_relay_key(relay);
+        let Some(queue) = self.workers.lock().get(&key).map(|w| Arc::clone(&w.queue)) else {
+            return 0;
+        };
+        queue.inner.lock().activities.len()
+    }
+
+    #[cfg(test)]
+    fn worker_count(&self) -> usize {
+        self.workers.lock().len()
+    }
+
+    #[cfg(test)]
+    fn has_worker(&self, relay: &str) -> bool {
+        let key = normalize_relay_key(relay);
+        self.workers.lock().contains_key(&key)
+    }
+}
+
+impl Drop for Pusher {
+    fn drop(&mut self) {
+        let workers = {
+            let mut map = self.workers.lock();
+            for w in map.values() {
+                w.stop_async();
+            }
+            std::mem::take(&mut *map)
+        };
+        drop(workers);
+    }
 }
 
 /// The registered devices and their activities, as saved.
 struct Store {
     devices: Arc<Mutex<Vec<Device>>>,
+    device_count: Arc<AtomicUsize>,
     /// Devices revoked (gone from `devices`, so nothing is sent to them) whose removal from the
     /// file has not been written yet. The next successful write of `devices` drops them there
     /// too. Locked after `devices`.
@@ -680,9 +1041,6 @@ struct Store {
     follows: Arc<Mutex<Vec<Follow>>>,
     path: PathBuf,
     follows_path: PathBuf,
-    /// Held by the push thread from checking a post's device to the post's end: waiting for it
-    /// (`Pusher::settle`) means no post decided before a revocation is still on its way.
-    sending: Arc<Mutex<()>>,
 }
 
 impl Store {
@@ -703,6 +1061,7 @@ impl Store {
         let mut devices = self.devices.lock();
         let (removed, next): (Vec<Device>, Vec<Device>) =
             devices.drain(..).partition(|d| gone.contains(&d.device));
+        self.device_count.store(next.len(), Ordering::Release);
         *devices = next;
         let mut follows = self.follows.lock();
         follows.retain(|f| !gone.contains(&f.device));
@@ -729,6 +1088,7 @@ impl Store {
         }
         let next: Vec<Device> = devices.iter().filter(|d| *d != device).cloned().collect();
         self.save_devices(&next)?;
+        self.device_count.store(next.len(), Ordering::Release);
         *devices = next;
         let mut follows = self.follows.lock();
         follows.retain(|f| f.device != device.device);
@@ -740,12 +1100,7 @@ impl Store {
     /// Verifies both that `device` is still the current registration and that the follow's
     /// generation matches, so a stale response from an earlier registration or follow cannot
     /// prune a replacement follow reusing the same token.
-    fn forget_follow(
-        &self,
-        device: &Device,
-        token: &str,
-        generation: u64,
-    ) -> Result<bool, String> {
+    fn forget_follow(&self, device: &Device, token: &str, generation: u64) -> Result<bool, String> {
         let devices = self.devices.lock();
         if !devices.contains(device) {
             return Ok(false);
@@ -772,17 +1127,15 @@ impl Store {
         result: Result<(), PostError>,
     ) {
         match result {
-            Err(PostError::ActivityGone) => {
-                match self.forget_follow(device, token, generation) {
-                    Ok(true) => log::info!(
-                        "live activity to {}: activity token unknown for {}; pruned follow",
-                        device.relay,
-                        device.name
-                    ),
-                    Ok(false) => {}
-                    Err(e) => log::warn!("prune live activity for {}: {e}", device.name),
-                }
-            }
+            Err(PostError::ActivityGone) => match self.forget_follow(device, token, generation) {
+                Ok(true) => log::info!(
+                    "live activity to {}: activity token unknown for {}; pruned follow",
+                    device.relay,
+                    device.name
+                ),
+                Ok(false) => {}
+                Err(e) => log::warn!("prune live activity for {}: {e}", device.name),
+            },
             other => self.check(device, "live activity", other),
         }
     }
@@ -802,7 +1155,11 @@ impl Store {
                 Err(e) => log::warn!("forget push device {}: {e}", device.name),
             },
             Err(PostError::ActivityGone) => {
-                log::warn!("{what} to {} for {}: activity token unknown", device.relay, device.name);
+                log::warn!(
+                    "{what} to {} for {}: activity token unknown",
+                    device.relay,
+                    device.name
+                );
             }
             Err(PostError::Other(e)) => {
                 log::warn!("{what} to {} for {}: {e}", device.relay, device.name);
@@ -868,7 +1225,10 @@ fn save_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), String
 /// What an activity shows for the agent's `state`, and whether that ends it. An ending activity
 /// keeps showing its `last` state, as ended; one that never had a state (the agent was gone when
 /// it was followed) still ends.
-fn shown_state(last: Option<&ActivityState>, state: Option<&ActivityState>) -> (ActivityState, bool) {
+fn shown_state(
+    last: Option<&ActivityState>,
+    state: Option<&ActivityState>,
+) -> (ActivityState, bool) {
     match state {
         Some(s) => (s.clone(), false),
         None => {
@@ -1100,6 +1460,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // Accepts and never answers: the thread waits out its 10 s timeout on the first post.
         let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_url = format!("http://127.0.0.1:{}", relay.local_addr().unwrap().port());
         let held = std::thread::spawn({
             let relay = relay.try_clone().unwrap();
             move || relay.accept().map(|(s, _)| s)
@@ -1107,7 +1468,7 @@ mod tests {
         let p = Pusher::new(&dir, true);
         p.register(Device {
             device: "d1".into(),
-            relay: format!("http://127.0.0.1:{}", relay.local_addr().unwrap().port()),
+            relay: relay_url.clone(),
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
@@ -1121,7 +1482,7 @@ mod tests {
         };
         p.notify(n(1), &[]);
         let _stuck = held.join().unwrap();
-        while p.tx.try_send(Job::Waiting).is_ok() {}
+        p.fill_notice_queue(&relay_url);
 
         p.notify(n(2), &[]);
         assert!(
@@ -1130,16 +1491,19 @@ mod tests {
         );
         assert!(p.fresh(&n(2)), "a dropped notice silenced the next one");
         p.read(2, &[]);
-        assert!(p.reads.lock().is_empty(), "a read for a notice nobody got");
+        assert!(
+            p.queued_reads(&relay_url).is_empty(),
+            "a read for a notice nobody got"
+        );
 
         p.read(1, &[]);
-        let reads = p.reads.lock();
+        let reads = p.queued_reads(&relay_url);
         assert_eq!(reads.len(), 1, "the read was lost");
-        assert_eq!(
-            (reads[0].pane, reads[0].devices[0].device.as_str()),
-            (1, "d1")
-        );
-        drop(reads);
+        assert_eq!((reads[0].0, reads[0].2[0].device.as_str()), (1, "d1"));
+        p.set_enabled(false);
+        drop(_stuck);
+        drop(relay);
+        drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1299,9 +1663,18 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(b["body"], "asks for permission");
-        assert!(b.get("topic").is_none(), "relay notices must not carry session topics");
-        assert!(b.get("kind").is_none(), "relay payload stays on agreed wire schema");
-        assert!(b.get("thread_id").is_none(), "relay payload stays on agreed wire schema");
+        assert!(
+            b.get("topic").is_none(),
+            "relay notices must not carry session topics"
+        );
+        assert!(
+            b.get("kind").is_none(),
+            "relay payload stays on agreed wire schema"
+        );
+        assert!(
+            b.get("thread_id").is_none(),
+            "relay payload stays on agreed wire schema"
+        );
         assert_eq!(b["seq"], 42);
         assert_eq!(b["host"], "studio");
         assert_eq!(b["permission"], 9);
@@ -1400,7 +1773,8 @@ mod tests {
     /// registrations or Live Activity follows.
     #[test]
     fn distinct_tailnet_phones_with_same_display_name_keep_registrations_and_follows() {
-        let dir = std::env::temp_dir().join(format!("thurm-push-tailnet-coexist-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("thurm-push-tailnet-coexist-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (relay1, posts1) = capturing_relay();
         let (relay2, posts2) = capturing_relay();
@@ -1469,7 +1843,8 @@ mod tests {
     /// still hold a key register again when they reconnect.
     #[test]
     fn revoking_a_name_forgets_all_its_registrations_and_follows() {
-        let dir = std::env::temp_dir().join(format!("thurm-push-revoke-name-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("thurm-push-revoke-name-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let p = Pusher::new(&dir, true);
         let device = |id: &str, name: &str| Device {
@@ -1496,9 +1871,19 @@ mod tests {
         gone.sort();
         assert_eq!(gone, ["d-ssh", "d-tailnet"]);
         let reloaded = Pusher::new(&dir, true);
-        let ids: Vec<_> = reloaded.devices.lock().iter().map(|d| d.device.clone()).collect();
+        let ids: Vec<_> = reloaded
+            .devices
+            .lock()
+            .iter()
+            .map(|d| d.device.clone())
+            .collect();
         assert_eq!(ids, ["d-ipad"]);
-        let follows: Vec<_> = reloaded.follows.lock().iter().map(|f| f.device.clone()).collect();
+        let follows: Vec<_> = reloaded
+            .follows
+            .lock()
+            .iter()
+            .map(|f| f.device.clone())
+            .collect();
         assert_eq!(follows, ["d-ipad"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1525,7 +1910,11 @@ mod tests {
         let failed = p.revoke_named("iPhone");
         assert!(failed.is_err(), "{failed:?}");
         assert!(p.devices.lock().is_empty(), "nothing more is sent to it");
-        assert_eq!(Pusher::new(&dir, true).devices.lock().len(), 1, "still saved");
+        assert_eq!(
+            Pusher::new(&dir, true).devices.lock().len(),
+            1,
+            "still saved"
+        );
         std::fs::remove_dir(&tmp).unwrap();
         assert_eq!(p.revoke_named("iPhone").unwrap(), ["d1"]);
         assert!(Pusher::new(&dir, true).devices.lock().is_empty());
@@ -1536,8 +1925,12 @@ mod tests {
         assert!(p.revoke_named("iPad").is_err());
         std::fs::remove_dir(&tmp).unwrap();
         p.register(device("d3", "Phone")).unwrap();
-        let saved: Vec<_> =
-            Pusher::new(&dir, true).devices.lock().iter().map(|d| d.device.clone()).collect();
+        let saved: Vec<_> = Pusher::new(&dir, true)
+            .devices
+            .lock()
+            .iter()
+            .map(|d| d.device.clone())
+            .collect();
         assert_eq!(saved, ["d3"]);
         assert!(p.revoke_named("iPad").unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1564,7 +1957,9 @@ mod tests {
                 }
                 let _ = posted.send(());
                 let _ = wait.recv();
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
             }
         });
         let p = Pusher::new(&dir, true);
@@ -1619,7 +2014,9 @@ mod tests {
                 }
                 let _ = posted.send(());
                 let _ = wait.recv();
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
             }
         });
         let p = Pusher::new(&dir, true);
@@ -1891,7 +2288,9 @@ mod tests {
                 while reader.read_line(&mut line).unwrap_or(0) > 2 {
                     line.clear();
                 }
-                let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
                 let _ = answered.send(());
             }
         });
@@ -1978,7 +2377,9 @@ mod tests {
                 }
                 let mut body = vec![0; len];
                 let _ = reader.read_exact(&mut body);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
                 let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
             }
         });
@@ -2070,11 +2471,13 @@ mod tests {
             "HTTP/1.1 410 Gone\r\nX-Thurm-Activity: unknown\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             "HTTP/1.1 404 Not Found\r\nX-Thurm-Activity: unknown\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         ] {
-            let tag = if response.contains("410") { "410" } else { "hdr" };
-            let dir = std::env::temp_dir().join(format!(
-                "thurm-push-actgone-{tag}-{}",
-                std::process::id()
-            ));
+            let tag = if response.contains("410") {
+                "410"
+            } else {
+                "hdr"
+            };
+            let dir = std::env::temp_dir()
+                .join(format!("thurm-push-actgone-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let relay = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -2137,8 +2540,16 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert_eq!(p.devices.lock().len(), 1, "device must stay registered ({tag})");
-            assert_eq!(p.follows.lock()[0].token, "bbbb", "other follow must stay ({tag})");
+            assert_eq!(
+                p.devices.lock().len(),
+                1,
+                "device must stay registered ({tag})"
+            );
+            assert_eq!(
+                p.follows.lock()[0].token,
+                "bbbb",
+                "other follow must stay ({tag})"
+            );
             let again = Pusher::new(&dir, true);
             assert_eq!(again.devices.lock().len(), 1);
             assert_eq!(again.follows.lock().len(), 1);
@@ -2212,10 +2623,8 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         for new_secret in [true, false] {
             let tag = if new_secret { "re-reg" } else { "same-dev" };
-            let dir = std::env::temp_dir().join(format!(
-                "thurm-push-stale-act-{tag}-{}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("thurm-push-stale-act-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let relay = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -2438,7 +2847,7 @@ mod tests {
         let p = Pusher::new(&dir, true);
         p.register(Device {
             device: "d1".into(),
-            relay,
+            relay: relay.clone(),
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
@@ -2455,7 +2864,7 @@ mod tests {
         std::fs::create_dir(&tmp).unwrap();
         assert!(p.follow("d1", 1, "ab12".into(), Some(state)).is_err());
         assert!(p.follows.lock().is_empty());
-        assert!(p.activities.lock().is_empty());
+        assert_eq!(p.queued_activities_len(&relay), 0);
         assert!(posts.recv_timeout(Duration::from_millis(200)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2649,9 +3058,6 @@ mod tests {
 
     #[test]
     fn pending_reads_coalesce_by_pane_and_device_and_respect_cap() {
-        let dir = std::env::temp_dir().join(format!("thurm-push-reads-cap-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let p = Pusher::new(&dir, true);
         let dev = |id: &str, host: &str| Device {
             device: id.into(),
             relay: "https://push.example.net".into(),
@@ -2660,25 +3066,21 @@ mod tests {
             name: "iPhone".into(),
         };
 
-        p.queue_reads(1, 10, vec![dev("d1", "h1")]);
-        p.queue_reads(1, 5, vec![dev("d1", "h2")]);
-        p.queue_reads(1, 20, vec![dev("d1", "h3")]);
-        {
-            let reads = p.reads.lock();
-            assert_eq!(reads.len(), 1);
-            assert_eq!(reads[0].seq, 20);
-            assert_eq!(reads[0].devices[0].host, "h3");
-        }
+        let mut reads = Vec::new();
+        coalesce_reads(&mut reads, 1, 10, vec![dev("d1", "h1")]);
+        coalesce_reads(&mut reads, 1, 5, vec![dev("d1", "h2")]);
+        coalesce_reads(&mut reads, 1, 20, vec![dev("d1", "h3")]);
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0].seq, 20);
+        assert_eq!(reads[0].devices[0].host, "h3");
 
-        p.reads.lock().clear();
+        reads.clear();
         for i in 1..=(MAX_PENDING_READS as u64 + 10) {
-            p.queue_reads(i, i, vec![dev("d1", "h1")]);
+            coalesce_reads(&mut reads, i, i, vec![dev("d1", "h1")]);
         }
-        let reads = p.reads.lock();
         assert_eq!(reads.len(), MAX_PENDING_READS);
         assert_eq!(reads.first().unwrap().pane, 11);
         assert_eq!(reads.last().unwrap().pane, MAX_PENDING_READS as u64 + 10);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2715,6 +3117,474 @@ mod tests {
             name: "Phone 0".into(),
         })
         .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stalled_relay_does_not_block_healthy_relay() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let dir = std::env::temp_dir().join(format!("thurm-push-hol-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Relay A accepts connection and stalls forever without sending response.
+        let stalled_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_a = format!(
+            "http://127.0.0.1:{}",
+            stalled_listener.local_addr().unwrap().port()
+        );
+        let (stalled_accepted_tx, stalled_accepted_rx) = crossbeam_channel::bounded(1);
+        let stalled_accept_thread = std::thread::spawn(move || {
+            if let Ok((stream, _)) = stalled_listener.accept() {
+                let _ = stalled_accepted_tx.send(stream);
+            }
+        });
+
+        // Relay B responds promptly and records (path, body).
+        let healthy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_b = format!(
+            "http://127.0.0.1:{}",
+            healthy_listener.local_addr().unwrap().port()
+        );
+        let (b_tx, b_rx) = crossbeam_channel::unbounded::<(String, serde_json::Value)>();
+        std::thread::spawn(move || {
+            for stream in healthy_listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if first.is_empty() {
+                        first = line.clone();
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let path = first.split(' ').nth(1).unwrap_or("").to_owned();
+                let _ = b_tx.send((path, serde_json::from_slice(&body).unwrap_or_default()));
+            }
+        });
+
+        let p = Pusher::new(&dir, true);
+        assert_eq!(p.worker_count(), 0, "workers must spawn lazily");
+        p.register(Device {
+            device: "dev-a".into(),
+            relay: relay_a,
+            secret: "a".repeat(32),
+            host: "studio".into(),
+            name: "PhoneA".into(),
+        })
+        .unwrap();
+        p.register(Device {
+            device: "dev-b".into(),
+            relay: relay_b,
+            secret: "b".repeat(32),
+            host: "studio".into(),
+            name: "PhoneB".into(),
+        })
+        .unwrap();
+        assert!(p.has_active_devices());
+
+        // Trigger initial notice so Relay A stalls its worker mid-post.
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(1),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        let stalled_stream = stalled_accepted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("relay A connected");
+        let (path, _) = b_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("relay B received initial notice despite stalled relay A");
+        assert_eq!(path, "/v1/push");
+
+        // Relay B also receives subsequent notice, read, and Live Activity updates promptly (<1s).
+        p.notify(
+            Notice {
+                pane: 2,
+                title: "Codex".into(),
+                permission: Some(2),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        let (path, val) = b_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("relay B received second notice");
+        assert_eq!(path, "/v1/push");
+        assert_eq!(val["pane"], 2);
+
+        p.read(2, &[]);
+        let (path, val) = b_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("relay B received read");
+        assert_eq!(path, "/v1/read");
+        assert_eq!(val["pane"], 2);
+
+        let state = ActivityState {
+            agent: "Claude Code".into(),
+            status: "working".into(),
+            title: "task".into(),
+            since: 100,
+            permission: None,
+        };
+        p.follow("dev-b", 3, "aabb".into(), Some(state)).unwrap();
+        let (path, val) = b_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("relay B received live activity");
+        assert_eq!(path, "/v1/activity");
+        assert_eq!(val["pane"], 3);
+
+        // Drop stalled TcpStream before dropping Pusher so Relay A's worker unblocks and joins.
+        p.set_enabled(false);
+        drop(stalled_stream);
+        let _ = stalled_accept_thread.join();
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_relay_key_collapses_equivalent_urls() {
+        assert_eq!(
+            normalize_relay_key("  HTTPS://Push.Example.NET/  "),
+            "https://push.example.net"
+        );
+        assert_eq!(
+            normalize_relay_key("https://push.example.net:8443/Relay/V1///"),
+            "https://push.example.net:8443/Relay/V1"
+        );
+        assert_eq!(
+            normalize_relay_key("HTTP://[::1]:8080/"),
+            "http://[::1]:8080"
+        );
+        assert_eq!(
+            normalize_relay_key("HTTPS://[2001:DB8::1]:8443/api/"),
+            "https://[2001:db8::1]:8443/api"
+        );
+
+        let dir = std::env::temp_dir().join(format!("thurm-push-norm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (relay, posts) = capturing_relay();
+        let p = Pusher::new(&dir, true);
+        p.register(Device {
+            device: "d1".into(),
+            relay: format!("{relay}/"),
+            secret: "a".repeat(32),
+            host: "studio".into(),
+            name: "P1".into(),
+        })
+        .unwrap();
+        let upper = relay.replacen("http://", "HTTP://", 1);
+        p.register(Device {
+            device: "d2".into(),
+            relay: format!("{upper}///"),
+            secret: "b".repeat(32),
+            host: "studio".into(),
+            name: "P2".into(),
+        })
+        .unwrap();
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(1),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        for _ in 0..2 {
+            posts.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        assert_eq!(
+            p.worker_count(),
+            1,
+            "equivalent relay URLs must share one worker"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn distinct_relays_capped_and_idle_worker_evicted_on_unregister() {
+        let dir = std::env::temp_dir().join(format!("thurm-push-relay-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = Pusher::new(&dir, true);
+
+        let mut relays = Vec::new();
+        let mut receivers = Vec::new();
+        for i in 0..MAX_RELAY_WORKERS {
+            let (relay, rx) = capturing_relay();
+            p.register(Device {
+                device: format!("d-{i}"),
+                relay: relay.clone(),
+                secret: "s".repeat(32),
+                host: "studio".into(),
+                name: format!("Phone {i}"),
+            })
+            .unwrap();
+            relays.push(relay);
+            receivers.push(rx);
+        }
+
+        // Multiple devices sharing an already registered relay remain allowed.
+        p.register(Device {
+            device: "d-shared".into(),
+            relay: format!("{}/", relays[0]),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Shared".into(),
+        })
+        .unwrap();
+
+        // A 17th distinct relay is rejected.
+        let (extra_relay, extra_rx) = capturing_relay();
+        assert!(
+            p.register(Device {
+                device: "d-17".into(),
+                relay: extra_relay.clone(),
+                secret: "s".repeat(32),
+                host: "studio".into(),
+                name: "Extra".into(),
+            })
+            .is_err()
+        );
+
+        // Spawn all 16 relay workers via notify.
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(1),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        for rx in &receivers {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        p.settle();
+        assert_eq!(p.worker_count(), MAX_RELAY_WORKERS);
+
+        // Unregistering the sole device on relay[15] allows registering extra_relay and evicts
+        // relay[15]'s idle worker without exceeding MAX_RELAY_WORKERS.
+        p.unregister("d-15").unwrap();
+        p.register(Device {
+            device: "d-17".into(),
+            relay: extra_relay.clone(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Extra".into(),
+        })
+        .unwrap();
+
+        p.notify(
+            Notice {
+                pane: 2,
+                title: "Claude Code".into(),
+                permission: Some(2),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        extra_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        p.settle();
+        assert_eq!(p.worker_count(), MAX_RELAY_WORKERS);
+        assert!(p.has_worker(&extra_relay));
+        assert!(!p.has_worker(&relays[15]));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drop_joins_all_relay_workers_cleanly() {
+        let dir = std::env::temp_dir().join(format!("thurm-push-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (r1, rx1) = capturing_relay();
+        let (r2, rx2) = capturing_relay();
+        let p = Pusher::new(&dir, true);
+        p.register(Device {
+            device: "d1".into(),
+            relay: r1,
+            secret: "a".repeat(32),
+            host: "studio".into(),
+            name: "P1".into(),
+        })
+        .unwrap();
+        p.register(Device {
+            device: "d2".into(),
+            relay: r2,
+            secret: "b".repeat(32),
+            host: "studio".into(),
+            name: "P2".into(),
+        })
+        .unwrap();
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(1),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        rx1.recv_timeout(Duration::from_secs(2)).unwrap();
+        rx2.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(p.worker_count(), 2);
+
+        let started = std::time::Instant::now();
+        drop(p);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "Pusher::drop took too long"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreferenced_worker_with_in_flight_post_is_not_evicted_from_under_settle() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let dir =
+            std::env::temp_dir().join(format!("thurm-push-evict-settle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_relay = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (in_flight_tx, in_flight_rx) = crossbeam_channel::bounded::<()>(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+        let slow_thread = std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let _ = in_flight_tx.send(());
+            let _ = release_rx.recv();
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+
+        let p = Arc::new(Pusher::new(&dir, true));
+        p.register(Device {
+            device: "d-0".into(),
+            relay: slow_relay.clone(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Slow".into(),
+        })
+        .unwrap();
+
+        let mut relays = Vec::new();
+        let mut receivers = Vec::new();
+        for i in 1..MAX_RELAY_WORKERS {
+            let (relay, rx) = capturing_relay();
+            p.register(Device {
+                device: format!("d-{i}"),
+                relay: relay.clone(),
+                secret: "s".repeat(32),
+                host: "studio".into(),
+                name: format!("Phone {i}"),
+            })
+            .unwrap();
+            relays.push(relay);
+            receivers.push(rx);
+        }
+
+        // Spawn all MAX_RELAY_WORKERS workers; d-0 holds `sending` mid-HTTP-POST.
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(1),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        in_flight_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("slow relay HTTP POST in flight");
+        for rx in &receivers {
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        assert_eq!(p.worker_count(), MAX_RELAY_WORKERS);
+
+        // Unregister d-0 so slow_relay's worker is now unreferenced, and register a new relay.
+        p.unregister("d-0").unwrap();
+        let (extra_relay, extra_rx) = capturing_relay();
+        p.register(Device {
+            device: "d-extra".into(),
+            relay: extra_relay.clone(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Extra".into(),
+        })
+        .unwrap();
+
+        // ensure_worker must NOT evict slow_relay while its HTTP POST is still in flight.
+        let (q_opt, evicted) = p.ensure_worker(&normalize_relay_key(&extra_relay));
+        assert!(q_opt.is_none());
+        assert!(evicted.is_empty());
+        assert!(p.has_worker(&slow_relay));
+        assert!(!p.has_worker(&extra_relay));
+        assert_eq!(p.worker_count(), MAX_RELAY_WORKERS);
+
+        // Therefore settle() still sees slow_relay and blocks until its in-flight POST finishes.
+        let (settled_tx, settled_rx) = crossbeam_channel::bounded::<()>(1);
+        let p_settle = Arc::clone(&p);
+        std::thread::spawn(move || {
+            p_settle.settle();
+            let _ = settled_tx.send(());
+        });
+        assert!(
+            settled_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "settle() returned while unreferenced worker still had an HTTP POST in flight"
+        );
+
+        release_tx.send(()).unwrap();
+        settled_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("settle() did not complete after in-flight POST finished");
+        let _ = slow_thread.join();
+
+        // Once slow_relay is idle, ensure_worker evicts it cleanly and serves extra_relay.
+        p.notify(
+            Notice {
+                pane: 2,
+                title: "Claude Code".into(),
+                permission: Some(2),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        extra_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        p.settle();
+        assert!(!p.has_worker(&slow_relay));
+        assert!(p.has_worker(&extra_relay));
+        assert_eq!(p.worker_count(), MAX_RELAY_WORKERS);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

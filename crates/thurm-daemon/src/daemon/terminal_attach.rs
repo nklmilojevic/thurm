@@ -49,6 +49,7 @@ impl Daemon {
             let state = st.attach_state();
             client.send(ServerMessage::Event(Event::Attach { pane, size, state }));
             st.subscribers.insert(client.id, Subscriber::default());
+            self.state_notify.notify();
             Ok(Response::Ok)
         })?
     }
@@ -70,6 +71,7 @@ impl Daemon {
                     size,
                 },
             );
+            self.state_notify.notify();
         }
     }
 

@@ -23,8 +23,9 @@ use thurm_proto::ext::{self, method, notice};
 use thurm_proto::{Event, ServerMessage};
 
 use super::ext::send_ext;
-use super::{Client, Daemon, ThreadLimiter};
+use super::{Client, Daemon};
 use crate::user_exec;
+use crate::worker_pool::WorkerPool;
 
 const MAX_PLUGIN_CALL_THREADS: usize = 64;
 const MAX_PLUGIN_AUX_THREADS: usize = 64;
@@ -60,8 +61,9 @@ pub struct Plugins {
     /// Entries of the plugins directory that are not plugins it could run, as the last look
     /// found them: listed, with why.
     broken: Mutex<Vec<thurm_config::plugins::Broken>>,
-    call_threads: ThreadLimiter,
-    aux_threads: ThreadLimiter,
+    call_pool: WorkerPool,
+    aux_pool: WorkerPool,
+    stop_wake: Arc<(Mutex<bool>, parking_lot::Condvar)>,
 }
 
 impl Default for Plugins {
@@ -75,9 +77,26 @@ impl Default for Plugins {
             scripts: std::sync::atomic::AtomicUsize::new(0),
             processes: Mutex::new((false, Vec::new())),
             broken: Mutex::new(Vec::new()),
-            call_threads: ThreadLimiter::new(MAX_PLUGIN_CALL_THREADS),
-            aux_threads: ThreadLimiter::new(MAX_PLUGIN_AUX_THREADS),
+            call_pool: WorkerPool::new("plugin-call", MAX_PLUGIN_CALL_THREADS, 0),
+            aux_pool: WorkerPool::new("plugin-aux", MAX_PLUGIN_AUX_THREADS, 0),
+            stop_wake: Arc::new((Mutex::new(false), parking_lot::Condvar::new())),
         }
+    }
+}
+
+impl Plugins {
+    pub(super) fn notify_stop(&self) {
+        let mut stopped = self.stop_wake.0.lock();
+        *stopped = true;
+        self.stop_wake.1.notify_all();
+        self.call_pool.shutdown();
+        self.aux_pool.shutdown();
+    }
+}
+
+impl Drop for Plugins {
+    fn drop(&mut self) {
+        self.notify_stop();
     }
 }
 
@@ -296,6 +315,7 @@ impl Daemon {
     /// Waits for the program plugins to end (SIGKILL included), a little past [`STOP_GRACE`]:
     /// none may outlive the daemon.
     pub fn stop_plugins(self: &Arc<Self>) {
+        self.plugins.notify_stop();
         let names: Vec<String> = self.plugins.records.lock().keys().cloned().collect();
         for name in names {
             self.stop_plugin(&name, "stopped");
@@ -563,7 +583,7 @@ impl Daemon {
         let found_name = found.name.clone();
         let found = found.clone();
         let main = main.to_owned();
-        if let Err(e) = self.plugins.aux_threads.spawn("plugin-lua-load", move || {
+        if let Err(e) = self.plugins.aux_pool.try_submit(move || {
             let Some(d) = daemon.upgrade() else { return };
             let result = done.recv();
             let mut records = d.plugins.records.lock();
@@ -826,30 +846,27 @@ impl Daemon {
             }
         };
         if blocks {
-            let spawned = self.plugins.call_threads.try_acquire().and_then(|slot| {
-                let process_panic = process_err.clone();
-                let id_panic = id_err.clone();
-                self.plugins
-                    .call_threads
-                    .spawn_with_slot(slot, "plugin-call", move || {
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer)).is_err()
-                            && let Some(id) = id_panic
-                        {
-                            process_panic.send(&json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32000, "message": "the daemon hit an internal error" }
-                            }));
-                        }
-                    })
+            let process_panic = process_err.clone();
+            let id_panic = id_err.clone();
+            let spawned = self.plugins.call_pool.try_submit(move || {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer)).is_err()
+                    && let Some(id) = id_panic
+                {
+                    process_panic.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": "the daemon hit an internal error" }
+                    }));
+                }
             });
             if let Err(e) = spawned {
-                log::warn!("plugin call thread failed: {e}");
+                let msg = e.to_string();
+                log::warn!("plugin call thread failed: {msg}");
                 if let Some(id) = id_err {
                     process_err.send(&json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "error": { "code": -32000, "message": e }
+                        "error": { "code": -32000, "message": msg }
                     }));
                 }
             }
@@ -905,10 +922,24 @@ impl Daemon {
         log::warn!("plugin {name} {how}");
         self.plugins_changed();
         let daemon = Arc::downgrade(self);
+        let stop_wake = Arc::clone(&self.plugins.stop_wake);
         let plugin_name = name.to_owned();
         let name = plugin_name.clone();
-        if let Err(e) = self.plugins.aux_threads.spawn("plugin-restart", move || {
-            std::thread::sleep(delay);
+        if let Err(e) = self.plugins.aux_pool.try_submit(move || {
+            if !delay.is_zero() {
+                let mut stopped = stop_wake.0.lock();
+                let deadline = Instant::now() + delay;
+                while !*stopped {
+                    if stop_wake.1.wait_until(&mut stopped, deadline).timed_out() {
+                        break;
+                    }
+                }
+                if *stopped {
+                    return;
+                }
+            } else if *stop_wake.0.lock() {
+                return;
+            }
             let Some(d) = daemon.upgrade() else { return };
             let current = d
                 .plugins

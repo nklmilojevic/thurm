@@ -109,6 +109,11 @@ pub struct TranscriptHint {
     pub conversation_path: Option<std::path::PathBuf>,
 }
 
+fn next_transcript_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone)]
 struct HookState {
     kind: String,
@@ -120,6 +125,10 @@ struct HookState {
     turn_ms: Option<u64>,
     turns: u32,
     transcript: Option<TitleReader>,
+    /// Monotonic generation bumped whenever `transcript` is set, replaced, cleared, or
+    /// updated by a hook/poll so stale off-lock `TitleReader::poll()` results cannot overwrite
+    /// newer state or resurrect cleared interrupts.
+    transcript_gen: u64,
     /// The user answered a request (NeedsInput → Working). No hook confirms it until the
     /// tool finishes, so a quiet screen without a working pattern means Idle instead.
     answered: bool,
@@ -369,7 +378,10 @@ impl AgentTracker {
             return;
         }
         let h = match &mut self.hook {
-            Some(h) if h.kind == kind => h,
+            Some(h) if h.kind == kind => {
+                h.transcript_gen = next_transcript_gen();
+                h
+            }
             _ => self.hook.insert(HookState {
                 kind: kind.to_owned(),
                 name: name.to_owned(),
@@ -380,6 +392,7 @@ impl AgentTracker {
                 turn_ms: None,
                 turns: 0,
                 transcript: None,
+                transcript_gen: next_transcript_gen(),
                 answered: false,
                 pgrp: None,
                 permission: None,
@@ -466,10 +479,11 @@ impl AgentTracker {
         }
     }
 
-    /// Follow the hooked session's transcript or metadata file for its title (`None` stops
-    /// showing it).
-    pub fn read_transcript(&mut self, path: Option<&str>) {
-        let Some(h) = &mut self.hook else { return };
+    /// Pure in-memory transcript setup for a hooked agent (`None` clears it). Returns a cloned
+    /// `(generation, TitleReader)` pair so callers can run `TitleReader::poll()` outside
+    /// `pane.state.lock()` and commit via [`Self::apply_polled_transcript`].
+    pub fn prepare_transcript(&mut self, path: Option<&str>) -> Option<(u64, TitleReader)> {
+        let h = self.hook.as_mut()?;
         // Keep this free of filesystem walks (which run outside the pane lock via
         // `transcript_hint` + `resolve_transcript_path`): only capture an explicit
         // non-`.pbtxt` path string here.
@@ -498,19 +512,65 @@ impl AgentTracker {
             path.map(std::path::PathBuf::from)
         };
         let Some(target) = resolved else {
-            if path.is_none() {
-                h.transcript = None;
+            if path.is_none() && h.transcript.take().is_some() {
+                h.transcript_gen = next_transcript_gen();
             }
-            return;
+            return None;
         };
         // A new path means a new session (`/clear`, `/resume`): its own title.
         if !h.transcript.as_ref().is_some_and(|t| t.is(&target)) {
             h.transcript = Some(TitleReader::new(target));
+            h.transcript_gen = next_transcript_gen();
         }
-        if let Some(t) = &mut h.transcript {
-            t.poll();
+        h.transcript.as_ref().map(|t| (h.transcript_gen, t.clone()))
+    }
+
+    /// Pure in-memory clone of the active `TitleReader` when transcript polling is needed
+    /// (`self.titles` or `Working` interrupt detection), for polling off `pane.state.lock()`.
+    pub fn snapshot_transcript_for_poll(&self) -> Option<(u64, TitleReader)> {
+        let h = self.hook.as_ref()?;
+        if !self.titles && h.status != AgentStatus::Working {
+            return None;
+        }
+        let t = h.transcript.as_ref()?;
+        Some((h.transcript_gen, t.clone()))
+    }
+
+    /// Commits a `TitleReader` polled outside `pane.state.lock()` if its `generation` and path
+    /// still match the active hook state.
+    pub fn apply_polled_transcript(
+        &mut self,
+        generation: u64,
+        mut reader: TitleReader,
+        hook_supersedes_interrupt: bool,
+    ) {
+        let Some(h) = &mut self.hook else { return };
+        if h.transcript_gen != generation
+            || !h.transcript.as_ref().is_some_and(|t| t.is(reader.path()))
+        {
+            return;
+        }
+        if hook_supersedes_interrupt {
             // The hook event is newer than anything the transcript said so far.
-            t.take_interrupted();
+            reader.take_interrupted();
+        } else if h.status == AgentStatus::Working && reader.take_interrupted() {
+            h.status = AgentStatus::Idle;
+            h.message = None;
+            h.turn_started = None;
+        } else {
+            reader.take_interrupted();
+        }
+        h.transcript = Some(reader);
+        h.transcript_gen = next_transcript_gen();
+    }
+
+    /// Follow the hooked session's transcript or metadata file for its title (`None` stops
+    /// showing it).
+    #[cfg(test)]
+    pub fn read_transcript(&mut self, path: Option<&str>) {
+        if let Some((generation, mut reader)) = self.prepare_transcript(path) {
+            reader.poll();
+            self.apply_polled_transcript(generation, reader, true);
         }
     }
 
@@ -518,10 +578,7 @@ impl AgentTracker {
     /// can resolve paths and parse JSONL files without holding the pane lock.
     pub fn transcript_hint(&self) -> Option<TranscriptHint> {
         let h = self.hook.as_ref()?;
-        let active = self
-            .current
-            .as_ref()
-            .is_some_and(|s| s.kind == h.kind)
+        let active = self.current.as_ref().is_some_and(|s| s.kind == h.kind)
             || h.pgrp.is_none()
             || h.pgrp == self.fg_pgrp;
         if !active {
@@ -556,19 +613,11 @@ impl AgentTracker {
 
     /// Poll the hooked session's transcript/metadata file for new titles (generated
     /// asynchronously or via `/rename`) and, while working, Esc interrupts.
+    #[cfg(test)]
     fn poll_transcript(&mut self) {
-        let Some(h) = &mut self.hook else { return };
-        if !self.titles && h.status != AgentStatus::Working {
-            return;
-        }
-        let Some(t) = &mut h.transcript else { return };
-        t.poll();
-        if h.status == AgentStatus::Working && t.take_interrupted() {
-            h.status = AgentStatus::Idle;
-            h.message = None;
-            h.turn_started = None;
-        } else {
-            t.take_interrupted();
+        if let Some((generation, mut reader)) = self.snapshot_transcript_for_poll() {
+            reader.poll();
+            self.apply_polled_transcript(generation, reader, false);
         }
     }
 
@@ -745,6 +794,7 @@ impl AgentTracker {
     }
 
     /// Recompute the state. Returns `Some(new_state)` when it changed.
+    #[cfg(test)]
     pub fn update(
         &mut self,
         defs: &[AgentDef],
@@ -754,6 +804,20 @@ impl AgentTracker {
         idle_after: Duration,
     ) -> Option<Option<AgentState>> {
         self.poll_transcript();
+        self.update_without_transcript_io(defs, fg, screen_tail, idle, idle_after)
+    }
+
+    /// Recompute the state without performing any transcript disk I/O (callers poll
+    /// [`Self::snapshot_transcript_for_poll`] outside `pane.state.lock()` and commit via
+    /// [`Self::apply_polled_transcript`]).
+    pub fn update_without_transcript_io(
+        &mut self,
+        defs: &[AgentDef],
+        fg: Option<&ProcessInfo>,
+        screen_tail: &str,
+        idle: Duration,
+        idle_after: Duration,
+    ) -> Option<Option<AgentState>> {
         self.fg_pgrp = fg.map(|p| p.pid);
         let def = fg.and_then(|p| defs.iter().find(|d| d.matches(&p.name, &p.argv)));
         // Hooked agent running under a process name we don't know (a wrapper, `node …`):
@@ -994,7 +1058,9 @@ pub fn verbatim_permission_request(message: Option<&str>) -> Option<String> {
     let tool_ok = !tool.is_empty()
         && tool.len() <= 64
         && tool.starts_with(|c: char| c.is_ascii_alphabetic())
-        && tool.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
+        && tool
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
     (tool_ok && !detail.trim().is_empty()).then(|| trimmed.to_owned())
 }
 

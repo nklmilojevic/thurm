@@ -1,0 +1,618 @@
+//! Agent detection, AI workers, program status syncing, notifications, and transcript streaming.
+
+use super::*;
+
+pub(super) fn push_notice_kind(state: NoticeState) -> Option<crate::push::NoticeKind> {
+    match state {
+        NoticeState::Blocked => Some(crate::push::NoticeKind::Permission),
+        NoticeState::Waiting => Some(crate::push::NoticeKind::NeedsInput),
+        NoticeState::Finished => Some(crate::push::NoticeKind::Done),
+        NoticeState::Failed => Some(crate::push::NoticeKind::Error),
+        NoticeState::Working | NoticeState::Idle => None,
+    }
+}
+
+impl Daemon {
+    /// Runs the git probes requested by the monitor, one at a time.
+    pub fn git_worker(self: Arc<Self>) {
+        while let Ok((id, cwd)) = self.git_rx.recv() {
+            let info = crate::git::probe(&cwd);
+            let Some(pane) = self.pane(id) else { continue };
+            let mut st = pane.state.lock();
+            st.git_pending = false;
+            if st.info.git != info {
+                st.info.git = info;
+                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+            }
+        }
+    }
+
+    /// Asks the on-device model what the monitor queued, one question at a time.
+    pub fn ai_worker(self: Arc<Self>) {
+        while let Ok(job) = self.ai_rx.recv() {
+            match job {
+                AiJob::Title {
+                    pane,
+                    agent,
+                    prompt,
+                    screen,
+                } => {
+                    let topic = self
+                        .ai
+                        .ask(&ai::title(&agent, prompt.as_deref(), &screen))
+                        .ok()
+                        .and_then(|t| ai::clean_title(&t));
+                    self.update_agent(pane, |st| {
+                        st.agent.set_ai_topic(topic);
+                        Vec::new()
+                    });
+                }
+                AiJob::Status {
+                    pane,
+                    hash,
+                    agent,
+                    screen,
+                } => {
+                    let waiting = self
+                        .ai
+                        .ask(&ai::status(&agent, &screen))
+                        .is_ok_and(|a| a.trim() == ai::WAITING);
+                    // The next monitor tick uses the answer.
+                    if let Some(p) = self.pane(pane) {
+                        p.state.lock().agent.set_ai_waiting(hash, waiting);
+                    }
+                }
+                AiJob::Detail {
+                    pane,
+                    episode,
+                    done,
+                    agent,
+                    hint,
+                    screen,
+                    notify,
+                    sound,
+                    push_kind,
+                } => {
+                    let ask = if done {
+                        ai::summary(&agent, &screen)
+                    } else {
+                        ai::attention(&agent, hint.as_deref(), &screen)
+                    };
+                    let detail = self.ai.ask(&ask).ok().and_then(|t| ai::clean_detail(&t));
+                    self.update_agent(pane, |st| {
+                        let current = st.agent.episode() == episode;
+                        let permission = st.agent.permission_prompt().filter(|_| !done);
+                        // Verbatim permission request comes strictly from the agent hook, never
+                        // from the model's paraphrase (`detail`).
+                        let request = permission.and_then(|_| st.agent.permission_request());
+                        if let Some(d) = &detail {
+                            st.agent.set_ai_detail(episode, d.clone());
+                        }
+                        // The user already answered (or the agent moved on): old news.
+                        if !current {
+                            return Vec::new();
+                        }
+                        let (title, body) = notify;
+                        let body = match (&detail, done) {
+                            (Some(d), true) => format!("{d} ({body})"),
+                            (Some(d), false) => d.clone(),
+                            (None, _) => body,
+                        };
+                        vec![Outgoing {
+                            event: Event::NotifyPrompt {
+                                pane,
+                                title,
+                                body,
+                                permission,
+                                sound: Some(sound.clone()),
+                                request,
+                            },
+                            push_kind,
+                        }]
+                    });
+                }
+            }
+        }
+    }
+
+    /// The pane's program status records are now `records` (OSC 7501, an exit, an
+    /// acknowledgement): re-derive its progress and agent state from them. Returns the
+    /// notifications to send; the caller sends the pane's info.
+    pub(super) fn sync_programs(
+        &self,
+        pane: PaneId,
+        st: &mut PaneState,
+        records: Vec<ProgramRecord>,
+    ) -> Vec<Outgoing> {
+        let before = st.info.agent.clone();
+        if !self.apply_programs(st, records) {
+            return Vec::new();
+        }
+        let mut events =
+            self.agent_notifications(pane, st, before.as_ref(), st.info.agent.as_ref());
+        // A program can change its status as fast as it writes.
+        let now = Instant::now();
+        st.program_alerts
+            .retain(|t| now.duration_since(*t) < PROGRAM_ALERT_WINDOW);
+        events.retain(|ev| {
+            if !matches!(ev.event, Event::Notify { .. } | Event::NotifyPrompt { .. }) {
+                return true;
+            }
+            if st.program_alerts.len() >= PROGRAM_ALERTS {
+                return false;
+            }
+            st.program_alerts.push(now);
+            true
+        });
+        events
+    }
+
+    /// Like [`Daemon::sync_programs`], without notifications. Returns whether the agent state
+    /// changed.
+    pub(super) fn apply_programs(&self, st: &mut PaneState, records: Vec<ProgramRecord>) -> bool {
+        st.info.programs = records;
+        st.info.progress = st
+            .osc_progress
+            .or_else(|| crate::agents::program::progress(&st.info.programs));
+        st.agent
+            .set_programs(&st.info.programs, &self.agent_defs.read());
+        let Some(new) = st.agent.refresh() else {
+            return false;
+        };
+        st.info.agent = new;
+        st.info.title = pane_title(st, st.info.foreground.as_ref());
+        true
+    }
+
+    /// The user is back at the pane: what programs reported having finished is no longer news.
+    pub(super) fn acknowledge_programs(&self, pane: PaneId, st: &mut PaneState) {
+        if st.term.acknowledge_program_status() {
+            let records = st.term.program_status();
+            let events = self.sync_programs(pane, st, records);
+            self.broadcast(Event::PaneInfo(st.info.clone()), false);
+            for ev in events {
+                self.broadcast_outgoing(ev, true);
+            }
+        }
+    }
+
+    /// Applies `f` to a pane's state, then re-derives its agent state and title and tells
+    /// clients when they changed.
+    pub(super) fn update_agent(
+        &self,
+        pane: PaneId,
+        f: impl FnOnce(&mut PaneState) -> Vec<Outgoing>,
+    ) {
+        let Some(p) = self.pane(pane) else { return };
+        let mut st = p.state.lock();
+        let events = f(&mut st);
+        if let Some(new) = st.agent.refresh() {
+            st.info.agent = new;
+            st.info.title = pane_title(&st, st.info.foreground.as_ref());
+            self.broadcast(Event::PaneInfo(st.info.clone()), false);
+        }
+        for ev in events {
+            self.broadcast_outgoing(ev, true);
+        }
+        self.state_notify.notify();
+    }
+
+    /// Queues what the model should look at for the pane's agent (see `AgentTracker::ai_wants`).
+    pub(super) fn queue_ai(
+        &self,
+        pane: PaneId,
+        st: &mut PaneState,
+        cfg: &thurm_config::AiConfig,
+        screen: &str,
+    ) {
+        let Some(agent) = st.agent.state().map(|a| a.name.clone()) else {
+            return;
+        };
+        if st.info.password_input || self.ai.unavailable().is_some() {
+            return;
+        }
+        let tail = crate::agents::tail(screen, 20);
+        let title = st.term.title().map(str::to_owned);
+        let cwd = st.info.cwd.clone();
+        for want in st.agent.ai_wants(
+            cfg.titles(),
+            cfg.status(),
+            &tail,
+            title.as_deref(),
+            cwd.as_deref(),
+        ) {
+            let job = match want {
+                AiWant::Title { prompt } => AiJob::Title {
+                    pane,
+                    agent: agent.clone(),
+                    prompt,
+                    screen: crate::agents::tail(screen, AI_SCREEN_LINES),
+                },
+                AiWant::Status { hash } => AiJob::Status {
+                    pane,
+                    hash,
+                    agent: agent.clone(),
+                    screen: tail.clone(),
+                },
+            };
+            if self.ai_tx.try_send(job).is_err() {
+                log::debug!("pane {pane}: model queue full");
+                // Asked again after the next turn.
+                st.agent.set_ai_topic(None);
+            }
+        }
+    }
+
+    pub(super) fn explain(&self, pane: PaneId) -> Result<String, String> {
+        if !self.config.read().ai.explain() {
+            return Err(
+                "explaining needs the on-device model: set `enabled = true` under [ai] \
+                 in the config (`thurm set ai.enabled true`)"
+                    .into(),
+            );
+        }
+        let (output, exit) = self.with_pane(pane, |_, st| {
+            (st.term.last_command(150), st.info.last_exit_status)
+        })?;
+        let output = output.ok_or(
+            "no finished command to explain (shell integration marks where commands start)",
+        )?;
+        let text = self.ai.ask(&ai::explain(&output, exit))?;
+        Ok(text.trim().to_owned())
+    }
+
+    pub(super) fn schedule_transcript_poll(
+        self: &Arc<Self>,
+        pane: &Arc<Pane>,
+        generation: u64,
+        mut reader: crate::transcript::TitleReader,
+    ) {
+        if pane
+            .transcript_poll_queued
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let weak = Arc::downgrade(self);
+        let pane_ref = Arc::clone(pane);
+        if self
+            .agent_stream_pool
+            .try_submit(move || {
+                let _reset = Reset(&pane_ref.transcript_poll_queued);
+                reader.poll();
+                let Some(d) = weak.upgrade() else { return };
+                if d.shutting_down.load(Ordering::Acquire) || d.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                let mut st = pane_ref.state.lock();
+                if st.closed || !st.info.alive {
+                    return;
+                }
+                let before = st.info.agent.clone();
+                st.agent.apply_polled_transcript(generation, reader, false);
+                if let Some(new) = st.agent.refresh() {
+                    let events =
+                        d.agent_notifications(pane_ref.id, &st, before.as_ref(), new.as_ref());
+                    st.info.agent = new;
+                    st.info.title = pane_title(&st, st.info.foreground.as_ref());
+                    d.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    for ev in events {
+                        d.broadcast_outgoing(ev, true);
+                    }
+                    d.state_notify.notify();
+                }
+            })
+            .is_err()
+        {
+            pane.transcript_poll_queued.store(false, Ordering::Release);
+        }
+    }
+
+    pub(super) fn schedule_agent_stream_delta(self: &Arc<Self>, pane: &Arc<Pane>) {
+        if pane
+            .agent_stream_queued
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct Reset<'a>(&'a AtomicBool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let weak = Arc::downgrade(self);
+        let pane_ref = Arc::clone(pane);
+        if self
+            .agent_stream_pool
+            .try_submit(move || {
+                let _reset = Reset(&pane_ref.agent_stream_queued);
+                let Some(d) = weak.upgrade() else { return };
+                if d.shutting_down.load(Ordering::Acquire) || d.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                d.push_agent_stream_delta(&pane_ref, true);
+            })
+            .is_err()
+        {
+            pane.agent_stream_queued.store(false, Ordering::Release);
+        }
+    }
+
+    /// Whether an agent going from `before` to `after` is news: it entered another state of the
+    /// notification matrix, or showed a permission prompt it did not show before.
+    pub(super) fn is_agent_news(before: Option<&AgentState>, after: &AgentState) -> bool {
+        let state = |a: &AgentState| NoticeState::of(a.status, a.permission.is_some());
+        let new_prompt =
+            after.permission.is_some() && after.permission != before.and_then(|b| b.permission);
+        before.map(state) != Some(state(after)) || new_prompt
+    }
+
+    /// Notifications for an agent entering a state of the notification matrix
+    /// (`[notifications.<state>]`): needs input, a permission prompt, a finished turn, a failure,
+    /// or (if enabled) working or idle. With `ai.notifications` the model first says what the
+    /// agent asks for or did (shown in the agent switcher too), and the notification waits for it.
+    pub(super) fn agent_notifications(
+        &self,
+        pane: PaneId,
+        st: &PaneState,
+        before: Option<&AgentState>,
+        after: Option<&AgentState>,
+    ) -> Vec<Outgoing> {
+        let (n, ai_cfg) = {
+            let c = self.config.read();
+            (c.notifications.clone(), c.ai.clone())
+        };
+        let Some(a) = after else {
+            return Vec::new();
+        };
+        if !Self::is_agent_news(before, a) {
+            return Vec::new();
+        }
+        let state = NoticeState::of(a.status, a.permission.is_some());
+        let mut info = st.info.clone();
+        info.agent = Some(a.clone());
+        self.emit(
+            HookEvent::Agent(state).name(),
+            Some(&info),
+            serde_json::json!({}),
+        );
+        let notice = n.notice(state);
+        if !n.enabled || !notice.notify {
+            return Vec::new();
+        }
+        let done = matches!(state, NoticeState::Finished | NoticeState::Failed);
+        let push_kind = push_notice_kind(state);
+        let body = match state {
+            NoticeState::Waiting | NoticeState::Blocked => a
+                .message
+                .clone()
+                .unwrap_or_else(|| "is waiting for your input".into()),
+            // A program says what it finished; a hooked turn says how long it took.
+            NoticeState::Finished => match (&a.message, a.turn_ms) {
+                (Some(m), _) if st.agent.program_reported() => m.clone(),
+                (_, Some(ms)) => format!("finished after {}", crate::agents::human_duration(ms)),
+                (_, None) => "finished".into(),
+            },
+            NoticeState::Failed => a.message.clone().unwrap_or_else(|| "failed".into()),
+            NoticeState::Working => "is working".into(),
+            NoticeState::Idle => "is idle".into(),
+        };
+        let notify = (a.name.clone(), body);
+        // A program that reports its status says itself what it wants or did.
+        if ai_cfg.notifications()
+            && (done || matches!(state, NoticeState::Waiting | NoticeState::Blocked))
+            && !st.agent.program_reported()
+            && !st.info.password_input
+            && self.ai.unavailable().is_none()
+        {
+            let job = AiJob::Detail {
+                pane,
+                episode: st.agent.episode(),
+                done,
+                agent: a.name.clone(),
+                hint: a.message.clone(),
+                screen: crate::agents::tail(&st.term.screen_text(), AI_SCREEN_LINES),
+                notify: notify.clone(),
+                sound: notice.sound.clone(),
+                push_kind,
+            };
+            if self.ai_tx.try_send(job).is_ok() {
+                return Vec::new();
+            }
+        }
+        let permission = a.permission.filter(|_| !done);
+        let request = permission.and_then(|_| st.agent.permission_request());
+        let (title, body) = notify;
+        vec![Outgoing {
+            event: Event::NotifyPrompt {
+                pane,
+                title,
+                body,
+                permission,
+                sound: Some(notice.sound.clone()),
+                request,
+            },
+            push_kind,
+        }]
+    }
+
+    /// Broadcast an incremental `AgentStreamDelta` to subscribed clients while the caller still
+    /// holds `pane.agent_stream` (strictly preserving `pane.agent_stream` -> `pane.state` ->
+    /// `self.clients` lock order and preventing delta reordering).
+    pub(super) fn broadcast_agent_stream_delta(
+        &self,
+        pane: &Arc<Pane>,
+        delta: thurm_proto::AgentStreamDelta,
+        exclude_client: Option<u64>,
+    ) {
+        let sub_ids: Vec<u64> = pane
+            .state
+            .lock()
+            .agent_subscribers
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != exclude_client)
+            .collect();
+        if sub_ids.is_empty() {
+            return;
+        }
+        let targets: Vec<Arc<Client>> = {
+            let clients = self.clients.lock();
+            sub_ids
+                .iter()
+                .filter_map(|id| clients.get(id).cloned())
+                .filter(|c| c.agent_stream.load(Ordering::Relaxed))
+                .collect()
+        };
+        for c in targets {
+            c.send(ServerMessage::Event(Event::AgentStream(delta.clone())));
+        }
+    }
+
+    /// Subscribe `client` to `pane`'s agent stream. Delivers the initial snapshot via `on_snapshot`
+    /// while holding `pane.agent_stream` BEFORE inserting `client.id` into `agent_subscribers`, so
+    /// the snapshot is strictly ordered before any live `Event::AgentStream` delta.
+    pub(super) fn subscribe_agent_inner(
+        &self,
+        client: &Arc<Client>,
+        pane: PaneId,
+        limit: Option<u32>,
+        on_snapshot: impl FnOnce(thurm_proto::AgentStreamSnapshot),
+    ) -> Result<thurm_proto::AgentStreamSnapshot, String> {
+        let p = self.with_pane(pane, |p, st| {
+            // Opening a pane in Agent view reads it without taking terminal resize ownership.
+            self.pane_read(pane);
+            st.agent.acknowledge();
+            self.acknowledge_programs(pane, st);
+            if let Some(new) = st.agent.refresh() {
+                st.info.agent = new;
+                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+            }
+            p.clone()
+        })?;
+        // Resolve transcript path and parse JSONL completely outside `p.state` and
+        // `p.agent_stream` so large session files and directory walks never block PTY output
+        // or hooks.
+        let (source, cwd) = self.resolve_pane_transcript(&p);
+        let snap = {
+            let mut guard = p.agent_stream.lock();
+            let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                stream: crate::agent_stream::AgentStream::new(),
+                last_used: Instant::now(),
+            });
+            let delta = cached.stream.sync(pane, source, cwd.as_deref());
+            cached.last_used = Instant::now();
+            let snap = cached.stream.snapshot(pane, None, limit);
+            if let Some(delta) = delta {
+                self.broadcast_agent_stream_delta(&p, delta, Some(client.id));
+            }
+            on_snapshot(snap.clone());
+            if client.agent_stream.load(Ordering::Relaxed) {
+                let mut st = p.state.lock();
+                if !client.gone.load(Ordering::SeqCst) {
+                    st.agent_subscribers.insert(client.id);
+                }
+            }
+            snap
+        };
+        Ok(snap)
+    }
+
+    /// Snapshot the pane's transcript metadata under a brief lock, then perform any filesystem
+    /// lookup (`~/.codex/sessions` walk, `HOME` lookup) outside the pane lock.
+    pub(super) fn resolve_pane_transcript(
+        &self,
+        pane: &Arc<Pane>,
+    ) -> (
+        Option<crate::agent_stream::TranscriptSource>,
+        Option<String>,
+    ) {
+        let (hint, pid, cwd) = {
+            let st = pane.state.lock();
+            (st.agent.transcript_hint(), st.info.pid, st.info.cwd.clone())
+        };
+        let Some(hint) = hint else {
+            return (None, cwd);
+        };
+        if let Some(path) = hint.conversation_path {
+            return (
+                Some(crate::agent_stream::TranscriptSource {
+                    agent_kind: hint.agent_kind,
+                    session_id: hint.session_id,
+                    path,
+                }),
+                cwd,
+            );
+        }
+        let home = pid_home_dir(pid);
+        let Some(path) = crate::agent_stream::resolve_transcript_path(
+            &hint.agent_kind,
+            hint.hook_path.as_deref(),
+            hint.session_id.as_deref(),
+            home.as_deref(),
+        ) else {
+            return (None, cwd);
+        };
+        pane.state.lock().agent.cache_conversation_path(
+            &hint.agent_kind,
+            hint.session_id.as_deref(),
+            path.clone(),
+        );
+        (
+            Some(crate::agent_stream::TranscriptSource {
+                agent_kind: hint.agent_kind,
+                session_id: hint.session_id,
+                path,
+            }),
+            cwd,
+        )
+    }
+
+    /// Poll a pane's transcript stream off the pane lock and push any incremental delta to
+    /// subscribed clients. When `nonblocking` is true (monitor tick), skips if another thread
+    /// is currently parsing the transcript so the monitor loop never stalls.
+    pub(super) fn push_agent_stream_delta(&self, pane: &Arc<Pane>, nonblocking: bool) {
+        let (source, cwd) = self.resolve_pane_transcript(pane);
+        let mut guard = if nonblocking {
+            let Some(g) = pane.agent_stream.try_lock() else {
+                return;
+            };
+            g
+        } else {
+            pane.agent_stream.lock()
+        };
+        let cached = guard.get_or_insert_with(|| CachedAgentStream {
+            stream: crate::agent_stream::AgentStream::new(),
+            last_used: Instant::now(),
+        });
+        cached.last_used = Instant::now();
+        if let Some(delta) = cached.stream.sync(pane.id, source, cwd.as_deref()) {
+            self.broadcast_agent_stream_delta(pane, delta, None);
+        }
+    }
+}
+
+pub(super) fn sweep_expired_agent_stream(pane: &Arc<Pane>) {
+    if let Some(mut guard) = pane.agent_stream.try_lock()
+        && guard
+            .as_ref()
+            .is_some_and(|c| c.last_used.elapsed() >= AGENT_STREAM_CACHE_TTL)
+    {
+        *guard = None;
+    }
+}
+
+pub(super) fn pid_home_dir(pid: Option<u32>) -> Option<PathBuf> {
+    pid.and_then(|pid| procinfo::env_var(pid, "HOME"))
+        .or_else(|| std::env::var("HOME").ok())
+        .map(PathBuf::from)
+}
