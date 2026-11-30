@@ -6,9 +6,13 @@ import Metal
 /// texel units and sampled with `coord::pixel`, so growing the atlas (which only adds rows at
 /// the bottom) never invalidates existing entries.
 final class GlyphAtlas {
+    typealias TextureFactory = (MTLDevice, MTLPixelFormat, Int, Int) -> MTLTexture?
+
     let device: MTLDevice
     let pixelFormat: MTLPixelFormat
     let bytesPerPixel: Int
+    private let makeTexture: TextureFactory
+    private let isGPUInFlight: () -> Bool
 
     private(set) var texture: MTLTexture
     private(set) var width: Int
@@ -27,42 +31,72 @@ final class GlyphAtlas {
     static let maxHeight = 8192
     #endif
 
-    init?(device: MTLDevice, pixelFormat: MTLPixelFormat, bytesPerPixel: Int, size: Int = 1024) {
-        guard let tex = GlyphAtlas.makeTexture(device: device, format: pixelFormat, width: size, height: size) else {
+    convenience init?(device: MTLDevice, pixelFormat: MTLPixelFormat, bytesPerPixel: Int, size: Int = 1024) {
+        self.init(
+            device: device,
+            pixelFormat: pixelFormat,
+            bytesPerPixel: bytesPerPixel,
+            size: size,
+            textureFactory: GlyphAtlas.defaultMakeTexture,
+            gpuInFlightCheck: {
+                MetalContext.shared.flatMap {
+                    $0.device.registryID == device.registryID ? $0.hasInFlightWork : nil
+                } ?? false
+            }
+        )
+    }
+
+    internal init?(device: MTLDevice,
+                   pixelFormat: MTLPixelFormat,
+                   bytesPerPixel: Int,
+                   size: Int,
+                   textureFactory: @escaping TextureFactory,
+                   gpuInFlightCheck: @escaping () -> Bool) {
+        guard let tex = textureFactory(device, pixelFormat, size, size) else {
             return nil
         }
         self.device = device
         self.pixelFormat = pixelFormat
         self.bytesPerPixel = bytesPerPixel
+        self.makeTexture = textureFactory
+        self.isGPUInFlight = gpuInFlightCheck
         self.texture = tex
         self.width = size
         self.height = size
     }
 
-    private static func makeTexture(device: MTLDevice, format: MTLPixelFormat, width: Int, height: Int) -> MTLTexture? {
+    private static func defaultMakeTexture(device: MTLDevice, format: MTLPixelFormat,
+                                           width: Int, height: Int) -> MTLTexture? {
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: width, height: height,
                                                             mipmapped: false)
         desc.usage = [.shaderRead]
         return device.makeTexture(descriptor: desc)
     }
 
-    /// Reserves a `w`×`h` region (with a 1 texel gutter). Nil when it can never fit.
+    /// Reserves a `w`×`h` region (with a 1 texel gutter). Nil when it can never fit or when
+    /// growing/wiping failed transiently (in which case shelf cursors remain untouched).
     func reserve(width w: Int, height h: Int) -> (x: Int, y: Int)? {
         guard w > 0, h > 0, w + 2 <= width, h + 2 <= GlyphAtlas.maxHeight else { return nil }
-        if cursorX + w + 1 > width {
-            cursorX = 1
-            cursorY += shelfHeight + 1
-            shelfHeight = 0
+        var nextX = cursorX
+        var nextY = cursorY
+        var nextShelfHeight = shelfHeight
+        if nextX + w + 1 > width {
+            nextX = 1
+            nextY += nextShelfHeight + 1
+            nextShelfHeight = 0
         }
-        if cursorY + h + 1 > height {
-            if !grow(toAtLeast: cursorY + h + 1) {
-                wipe()
-                guard h + 2 <= height else { return nil }
+        if nextY + h + 1 > height {
+            if !grow(toAtLeast: nextY + h + 1) {
+                guard h + 2 <= height, wipe() else { return nil }
+                nextX = 1
+                nextY = 1
+                nextShelfHeight = 0
             }
         }
-        let origin = (x: cursorX, y: cursorY)
-        cursorX += w + 1
-        shelfHeight = max(shelfHeight, h)
+        let origin = (x: nextX, y: nextY)
+        cursorX = nextX + w + 1
+        cursorY = nextY
+        shelfHeight = max(nextShelfHeight, h)
         return origin
     }
 
@@ -84,7 +118,7 @@ final class GlyphAtlas {
         while newHeight < needed { newHeight *= 2 }
         newHeight = min(newHeight, GlyphAtlas.maxHeight)
         guard newHeight >= needed, newHeight > height,
-              let newTex = GlyphAtlas.makeTexture(device: device, format: pixelFormat, width: width, height: newHeight)
+              let newTex = makeTexture(device, pixelFormat, width, newHeight)
         else { return false }
         let oldTex = texture
         let oldHeight = height
@@ -122,17 +156,26 @@ final class GlyphAtlas {
     }
 
     /// Clears everything (atlas full at max size). Callers drop their caches via `epoch`. A
-    /// new texture keeps frames in flight sampling the old one intact.
-    private func wipe() {
+    /// new texture keeps frames in flight sampling the old one intact. When allocation fails
+    /// while GPU frames are still in flight, returns `false` without blocking on `waitForGPU()`
+    /// so the caller retries after backoff.
+    private func wipe() -> Bool {
+        if let tex = makeTexture(device, pixelFormat, width, height) {
+            texture = tex
+            cursorX = 1
+            cursorY = 1
+            shelfHeight = 0
+            epoch += 1
+            return true
+        }
+        if isGPUInFlight() {
+            return false
+        }
         cursorX = 1
         cursorY = 1
         shelfHeight = 0
         epoch += 1
-        if let tex = GlyphAtlas.makeTexture(device: device, format: pixelFormat, width: width, height: height) {
-            texture = tex
-        } else {
-            MetalContext.shared?.waitForGPU()
-        }
+        return true
     }
 }
 
@@ -172,6 +215,8 @@ struct GlyphEntry {
 /// Rasterizes glyphs with CoreGraphics into an R8 (coverage) atlas and a lazily allocated BGRA
 /// atlas for color (emoji) fonts.
 final class GlyphCache {
+    typealias ContextFactory = (UnsafeMutableRawPointer?, Int, Int, Int, CGColorSpace, UInt32) -> CGContext?
+
     private let device: MTLDevice
     let gray: GlyphAtlas
     /// Allocated on the first color glyph so emoji-free sessions avoid the BGRA atlas upfront.
@@ -184,14 +229,39 @@ final class GlyphCache {
     private let rgbSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     /// Font smoothing strength (0...1) when thickening, nil = off.
     private let thicken: CGFloat?
+    private let makeColorAtlas: (MTLDevice) -> GlyphAtlas?
+    private let makeContext: ContextFactory
 
-    init?(device: MTLDevice, thicken: CGFloat?) {
-        self.device = device
-        self.thicken = thicken
+    convenience init?(device: MTLDevice, thicken: CGFloat?) {
         guard let g = GlyphAtlas(device: device, pixelFormat: .r8Unorm, bytesPerPixel: 1) else {
             return nil
         }
-        gray = g
+        self.init(
+            device: device,
+            thicken: thicken,
+            gray: g,
+            colorAtlasFactory: { GlyphAtlas(device: $0, pixelFormat: .bgra8Unorm, bytesPerPixel: 4) },
+            contextFactory: GlyphCache.defaultMakeContext
+        )
+    }
+
+    internal init(device: MTLDevice,
+                  thicken: CGFloat?,
+                  gray: GlyphAtlas,
+                  colorAtlasFactory: @escaping (MTLDevice) -> GlyphAtlas?,
+                  contextFactory: @escaping ContextFactory = GlyphCache.defaultMakeContext) {
+        self.device = device
+        self.thicken = thicken
+        self.gray = gray
+        self.makeColorAtlas = colorAtlasFactory
+        self.makeContext = contextFactory
+    }
+
+    private static func defaultMakeContext(data: UnsafeMutableRawPointer?, width: Int, height: Int,
+                                           bytesPerRow: Int, space: CGColorSpace,
+                                           bitmapInfo: UInt32) -> CGContext? {
+        CGContext(data: data, width: width, height: height, bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow, space: space, bitmapInfo: bitmapInfo)
     }
 
     private func syncEpochs() {
@@ -208,7 +278,7 @@ final class GlyphCache {
 
     private func ensureColorAtlas() -> GlyphAtlas? {
         if let color { return color }
-        guard let c = GlyphAtlas(device: device, pixelFormat: .bgra8Unorm, bytesPerPixel: 4) else {
+        guard let c = makeColorAtlas(device) else {
             return nil
         }
         color = c
@@ -219,9 +289,10 @@ final class GlyphCache {
         lookup(for: key, font: font, isColor: isColor, cell: cell) ?? .empty
     }
 
-    /// Like `entry`, but nil when the glyph hit a transient atlas allocation failure and is
-    /// worth retrying on a later frame. A glyph that is permanently empty (no bounds, nothing to
-    /// draw) comes back as a cached `.empty`, so callers don't keep redrawing for it.
+    /// Like `entry`, but nil when the glyph hit a transient atlas or context allocation failure
+    /// and is worth retrying on a later frame. A glyph that is permanently empty (no bounds,
+    /// nothing to draw, or too large to ever fit the atlas) comes back as a cached `.empty`,
+    /// so callers don't keep redrawing for it.
     func lookup(for key: GlyphKey, font: CTFont, isColor: Bool, cell: CellBox? = nil) -> GlyphEntry? {
         syncEpochs()
         if isColor {
@@ -232,7 +303,7 @@ final class GlyphCache {
         let box = key.span > 0 ? cell.map { CellBox(width: $0.width * Int(key.span), height: $0.height,
                                                      baseline: $0.baseline) } : nil
         guard let e = rasterize(glyph: key.glyph, font: font, isColor: isColor, fit: box) else {
-            // Transient atlas allocation failure: leave uncached so later frames retry.
+            // Transient allocation failure: leave uncached so later frames retry.
             return nil
         }
         // Rasterizing may wipe its atlas and bump its epoch; flush stale entries of that atlas
@@ -248,13 +319,15 @@ final class GlyphCache {
 
     /// Rasterizes one glyph. With `fit`, the glyph is scaled to fit the box (keeping its aspect)
     /// and centered in it, and the entry is positioned relative to the cell's pen position.
-    /// Returns `nil` when lazy color atlas allocation fails transiently so the caller does not
-    /// cache `.empty` for that glyph.
+    /// Returns `nil` on transient failures (color atlas allocation, `CGContext` creation, or
+    /// `atlas.reserve` failure) so the caller does not cache `.empty` for that glyph.
     private func rasterize(glyph: CGGlyph, font: CTFont, isColor: Bool, fit: CellBox?) -> GlyphEntry? {
         var g = glyph
         var rect = CGRect.zero
         CTFontGetBoundingRectsForGlyphs(font, .horizontal, &g, &rect, 1)
-        if rect.width <= 0 || rect.height <= 0 || !rect.origin.x.isFinite || !rect.origin.y.isFinite {
+        if rect.width <= 0 || rect.height <= 0
+            || !rect.origin.x.isFinite || !rect.origin.y.isFinite
+            || !rect.width.isFinite || !rect.height.isFinite {
             return .empty
         }
         // Where the (scaled) glyph goes, in pixels relative to the pen on the baseline.
@@ -282,6 +355,7 @@ final class GlyphCache {
         guard w > 0, h > 0, w < 2048, h < 2048 else { return .empty }
 
         guard let atlas = isColor ? ensureColorAtlas() : gray else { return nil }
+        guard w + 2 <= atlas.width, h + 2 <= GlyphAtlas.maxHeight else { return .empty }
         let bpp = atlas.bytesPerPixel
         var buffer = [UInt8](repeating: 0, count: w * h * bpp)
         let drew: Bool = buffer.withUnsafeMutableBytes { raw -> Bool in
@@ -295,8 +369,7 @@ final class GlyphCache {
                 info = CGImageAlphaInfo.alphaOnly.rawValue
                 space = graySpace
             }
-            guard let ctx = CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
-                                      bytesPerRow: w * bpp, space: space, bitmapInfo: info)
+            guard let ctx = makeContext(raw.baseAddress, w, h, w * bpp, space, info)
             else { return false }
             ctx.setAllowsAntialiasing(true)
             ctx.setShouldAntialias(true)
@@ -315,7 +388,8 @@ final class GlyphCache {
             CTFontDrawGlyphs(font, &g, &position, 1, ctx)
             return true
         }
-        guard drew, let origin = atlas.reserve(width: w, height: h) else { return .empty }
+        guard drew else { return nil }
+        guard let origin = atlas.reserve(width: w, height: h) else { return nil }
         atlas.upload(x: origin.x, y: origin.y, width: w, height: h, bytes: buffer)
         return GlyphEntry(x: Float(origin.x), y: Float(origin.y), w: Float(w), h: Float(h),
                           left: Float(left), top: Float(bottom + h), color: isColor)
