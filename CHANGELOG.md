@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.32.0 - 2026-11-30
+
+This release fixes security and crash bugs in the daemon, the macOS app, and the terminal engine. It also adds a v2 request signature for push relays.
+
+### New features
+
+- The daemon adds a v2 HMAC signature to push, activity, and read requests. Push relays can check the request method and path. The v1 signature still works.
+
+### Fixes
+
+- The daemon no longer runs commands from git config or tab completion. Fish arguments are now quoted safely, which blocks shell injection.
+- Kitty graphics now stay within a GPU memory limit. Image downscales no longer show mixed frames.
+- The daemon denies requests when an authentication check fails. Only a local peer can run commands such as `SetSetting` and `Shutdown`.
+- SSH and tailnet connections check host keys and access more strictly. Tailnet gateways close browser sessions when a node stops.
+- Shell escaping is stricter, and phone pairing writes `authorized_keys` more safely. The app accepts only `http` and `https` auth URLs.
+- Concealed text no longer appears in captured output or search results. Lua sleep calls with large values no longer crash the Lua thread.
+- A remote tunnel no longer hangs when it closes.
+- The daemon closes clients that do not send `Hello` within 15 seconds. It also limits active clients to 256.
+- A cryptography library now uses a version with a fix for a known scalar multiplication bug.
+
+### Other changes
+
+- The daemon is split into smaller modules. Each relay now has its own push worker, so one slow relay no longer delays others.
+- The config crate is split into smaller modules. Behavior does not change.
+- The macOS UI code is split into state models and coordinators. Behavior does not change.
+- The macOS app now uses Swift 6 strict concurrency checks. Private AppKit calls are isolated behind one adapter.
+- The agent guide now describes security, concurrency, and workflow rules.
+
 ## v0.31.1 - 2026-11-29
 
 This release fixes programs in Thurm panes losing access to devices on the local network.
