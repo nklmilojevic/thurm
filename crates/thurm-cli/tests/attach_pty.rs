@@ -9,6 +9,34 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use thurm_proto::{Envelope, Event, Request, Response, ServerMessage, codec};
 
+fn open_pty_with_retry(size: &mut libc::winsize) -> (File, File) {
+    let mut delays = [1_u64, 2, 3, 4, 5, 5, 5].into_iter();
+    loop {
+        let mut master = -1;
+        let mut slave = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                size as *mut libc::winsize,
+            )
+        };
+        if rc == 0 {
+            return unsafe { (File::from_raw_fd(master), File::from_raw_fd(slave)) };
+        }
+        let err = std::io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(-6) | Some(libc::ENXIO))
+            && let Some(ms) = delays.next()
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+            continue;
+        }
+        panic!("openpty failed: {err}");
+    }
+}
+
 fn terminal_flags(file: &File) -> libc::tcflag_t {
     let mut term = unsafe { std::mem::zeroed() };
     assert_eq!(unsafe { libc::tcgetattr(file.as_raw_fd(), &mut term) }, 0);
@@ -114,28 +142,13 @@ fn exercise(stop: u8) {
             }
         }
     });
-    let mut master = 0;
-    let mut slave = 0;
     let mut size = libc::winsize {
         ws_row: 24,
         ws_col: 80,
         ws_xpixel: 640,
         ws_ypixel: 384,
     };
-    assert_eq!(
-        unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut size,
-            )
-        },
-        0
-    );
-    let mut master = unsafe { File::from_raw_fd(master) };
-    let slave = unsafe { File::from_raw_fd(slave) };
+    let (mut master, slave) = open_pty_with_retry(&mut size);
     let before = terminal_flags(&slave);
     let mut child = Command::new(env!("CARGO_BIN_EXE_thurm"))
         .args(["attach", "--pane", "7"])

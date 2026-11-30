@@ -101,7 +101,9 @@ extension TerminalView {
                   SessionManager.shared.panes[expectedPane]?.atPrompt == true,
                   let (word, items) = self.parseCompletions(resp), !items.isEmpty
             else {
-                self.sendFallbackTab(pane: expectedPane, action: action)
+                if SessionManager.shared.panes[expectedPane]?.alive == true {
+                    self.sendFallbackTab(pane: expectedPane, action: action)
+                }
                 return
             }
             if items.count == 1 {
@@ -658,6 +660,7 @@ extension TerminalView {
     }
 
     override func otherMouseDown(with event: NSEvent) {
+        closeCompletion()
         sendMouse(event, kind: MouseKindCode.press, button: otherButton(event))
     }
 

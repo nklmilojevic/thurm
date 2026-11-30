@@ -1043,7 +1043,8 @@ impl Daemon {
                     .iter()
                     .find(|d| d.kind == agent)
                     .map_or_else(|| agent.clone(), |d| d.name.clone());
-                let phase = self.with_pane(pane, |_, st| {
+                let phase = self.with_pane(pane, |p, st| {
+                    self.flush_pending_meta(p, st);
                     // Late from an agent that has exited with its (held) pane.
                     if !st.info.alive {
                         return HookPhase::Done(false);
@@ -1093,7 +1094,8 @@ impl Daemon {
                         mut reader,
                     } => {
                         reader.poll();
-                        self.with_pane(pane, |_, st| {
+                        self.with_pane(pane, |p, st| {
+                            self.flush_pending_meta(p, st);
                             if !st.info.alive
                                 || (st.agent.public_report_active() && event != "session-title")
                             {
@@ -1143,7 +1145,8 @@ impl Daemon {
                 } else {
                     None
                 };
-                let explanation = self.with_pane(pane, |_, st| {
+                let explanation = self.with_pane(pane, |p, st| {
+                    self.flush_pending_meta(p, st);
                     if st.agent.invalidate_dead_report_owner() {
                         st.info.agent = st.agent.state().cloned();
                         self.broadcast(Event::PaneInfo(st.info.clone()), false);
@@ -1188,7 +1191,8 @@ impl Daemon {
                     .iter()
                     .find(|d| d.kind == report.agent)
                     .map_or_else(|| report.agent.clone(), |d| d.name.clone());
-                self.with_pane(pane, |_, st| -> Result<(), String> {
+                self.with_pane(pane, |p, st| -> Result<(), String> {
+                    self.flush_pending_meta(p, st);
                     if !st.info.alive {
                         return Err("pane process has exited".into());
                     }
@@ -1223,7 +1227,8 @@ impl Daemon {
                 instance,
                 sequence,
             } => {
-                self.with_pane(pane, |_, st| -> Result<(), String> {
+                self.with_pane(pane, |p, st| -> Result<(), String> {
+                    self.flush_pending_meta(p, st);
                     if st.agent.invalidate_dead_report_owner() {
                         st.info.agent = st.agent.state().cloned();
                         self.broadcast(Event::PaneInfo(st.info.clone()), false);

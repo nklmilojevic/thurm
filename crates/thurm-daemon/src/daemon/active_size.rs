@@ -36,7 +36,7 @@ impl Daemon {
         size: PaneSize,
     ) -> Result<(), String> {
         let size = sanitize_size(size);
-        self.with_input_pane(client.id, pane, |_, st| {
+        self.with_input_pane(client.id, pane, |_, st| -> Result<(), String> {
             if client.active_size.load(Ordering::Relaxed) {
                 let used = TICK.fetch_add(1, Ordering::Relaxed);
                 st.wanted.insert(client.id, Wanted { size, used });
@@ -51,9 +51,10 @@ impl Daemon {
                         size.cols,
                         size.rows
                     );
-                    return;
+                    return Ok(());
                 }
             }
+            self.try_set_size(st, size)?;
             self.take_size(st, client);
             log::info!(
                 "pane {pane}: client {} wants {}x{}",
@@ -61,8 +62,8 @@ impl Daemon {
                 size.cols,
                 size.rows
             );
-            self.set_size(st, size);
-        })
+            Ok(())
+        })?
     }
 
     /// `client` typed into, focused or answered in the pane: its size applies again.
@@ -333,11 +334,17 @@ fn holds(client: &Client) -> bool {
 }
 
 impl Daemon {
-    pub(super) fn set_size(&self, st: &mut PaneState, size: PaneSize) {
+    pub(super) fn try_set_size(&self, st: &mut PaneState, size: PaneSize) -> Result<(), String> {
         if st.info.size == size {
-            return;
+            return Ok(());
         }
         if let Err(e) = st.pty.resize(size) {
+            if st.info.alive {
+                return Err(format!(
+                    "pane {}: resize to {}x{}: {e}",
+                    st.info.id, size.cols, size.rows
+                ));
+            }
             log::warn!(
                 "pane {}: resize to {}x{}: {e}",
                 st.info.id,
@@ -354,5 +361,12 @@ impl Daemon {
                 size,
             },
         );
+        Ok(())
+    }
+
+    pub(super) fn set_size(&self, st: &mut PaneState, size: PaneSize) {
+        if let Err(e) = self.try_set_size(st, size) {
+            log::warn!("{e}");
+        }
     }
 }

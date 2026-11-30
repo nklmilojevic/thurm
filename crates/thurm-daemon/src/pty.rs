@@ -83,11 +83,32 @@ const STRIPPED_SSH_ENV: &[&str] = &[
     "SSH_ORIGINAL_COMMAND",
 ];
 
-impl Pty {
-    pub fn spawn(opts: SpawnOptions) -> io::Result<Pty> {
+/// Backoff schedule (ms) when `openpty` fails transiently under concurrent `/dev/ptmx` churn.
+const OPENPTY_BACKOFF_MS: [u64; 7] = [1, 2, 3, 4, 5, 5, 5];
+
+fn should_retry_openpty_error(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(-6) | Some(libc::ENXIO))
+}
+
+fn format_openpty_error(err: io::Error) -> io::Error {
+    if err.raw_os_error() == Some(-6) {
+        io::Error::other("openpty failed: transient ptmx allocation failure (errno -6)")
+    } else {
+        err
+    }
+}
+
+/// Allocates a PTY `(master, slave)` pair with `FD_CLOEXEC` set under [`SPAWN_LOCK`], retrying
+/// transient `/dev/ptmx` contention (`-6` on macOS, `ENXIO`) with `SPAWN_LOCK` dropped between
+/// attempts.
+pub(crate) fn open_pty_pair(mut ws: Option<&mut libc::winsize>) -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut delays = OPENPTY_BACKOFF_MS.iter().copied();
+    loop {
         let mut master: RawFd = -1;
         let mut slave: RawFd = -1;
-        let mut ws = winsize(opts.size);
+        let ws_ptr = ws
+            .as_deref_mut()
+            .map_or(std::ptr::null_mut(), |w| w as *mut libc::winsize);
         let guard = SPAWN_LOCK.lock();
         let rc = unsafe {
             libc::openpty(
@@ -96,19 +117,35 @@ impl Pty {
                 std::ptr::null_mut(),
                 // `*const` on macOS, `*mut` on Linux.
                 std::ptr::null_mut::<libc::termios>() as _,
-                &mut ws as *mut libc::winsize as _,
+                ws_ptr as _,
             )
         };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
+        if rc == 0 {
+            let master = unsafe { OwnedFd::from_raw_fd(master) };
+            let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+            unsafe {
+                libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+                libc::fcntl(slave.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            drop(guard);
+            return Ok((master, slave));
         }
-        let master = unsafe { OwnedFd::from_raw_fd(master) };
-        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-        unsafe {
-            libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(slave.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-        }
+        let err = io::Error::last_os_error();
         drop(guard);
+        if should_retry_openpty_error(&err)
+            && let Some(ms) = delays.next()
+        {
+            std::thread::sleep(Duration::from_millis(ms));
+            continue;
+        }
+        return Err(format_openpty_error(err));
+    }
+}
+
+impl Pty {
+    pub fn spawn(opts: SpawnOptions) -> io::Result<Pty> {
+        let mut ws = winsize(opts.size);
+        let (master, slave) = open_pty_pair(Some(&mut ws))?;
 
         // UTF-8 input processing.
         unsafe {
@@ -274,20 +311,51 @@ impl Pty {
         self.master.try_clone()
     }
 
-    /// Sets the terminal size, then reads it back: a size that did not stick is retried once,
-    /// and reported as an error if it still differs.
+    /// Sets the terminal size, then reads it back: a size that did not stick or mismatched is
+    /// retried briefly, and reported as an error if it still differs.
     pub fn resize(&self, size: PaneSize) -> io::Result<()> {
         let ws = winsize(size);
         let fd = self.master.as_raw_fd();
         let mut last = io::Error::other("size did not change");
-        for _ in 0..2 {
-            if unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws as *const libc::winsize) } != 0 {
-                last = io::Error::last_os_error();
+        for attempt in 0..3 {
+            let mut set_ok = false;
+            loop {
+                if unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws as *const libc::winsize) } == 0 {
+                    set_ok = true;
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                last = err;
+                break;
+            }
+            if !set_ok {
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 continue;
             }
             let mut now: libc::winsize = unsafe { std::mem::zeroed() };
-            if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut now as *mut libc::winsize) } != 0 {
-                last = io::Error::last_os_error();
+            let mut get_ok = false;
+            loop {
+                if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut now as *mut libc::winsize) } == 0
+                {
+                    get_ok = true;
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                last = err;
+                break;
+            }
+            if !get_ok {
+                if attempt < 2 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 continue;
             }
             if (now.ws_row, now.ws_col) == (ws.ws_row, ws.ws_col) {
@@ -297,6 +365,9 @@ impl Pty {
                 "size is {}x{} after setting {}x{}",
                 now.ws_col, now.ws_row, ws.ws_col, ws.ws_row
             ));
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
         }
         Err(last)
     }
@@ -1137,5 +1208,43 @@ mod tests {
         assert_eq!(unsafe { libc::fcntl(drop_pipe[0], libc::F_GETFD) }, -1);
         assert_eq!(unsafe { libc::fcntl(drop_pipe[1], libc::F_GETFD) }, -1);
         unsafe { libc::close(keep_pipe[0]) };
+    }
+
+    #[test]
+    fn should_retry_openpty_error_handles_neg6_and_enxio_only() {
+        assert!(should_retry_openpty_error(&io::Error::from_raw_os_error(-6)));
+        assert!(should_retry_openpty_error(&io::Error::from_raw_os_error(
+            libc::ENXIO
+        )));
+        assert!(!should_retry_openpty_error(&io::Error::from_raw_os_error(
+            libc::EACCES
+        )));
+        assert!(!should_retry_openpty_error(&io::Error::from_raw_os_error(
+            libc::EMFILE
+        )));
+
+        let wrapped = format_openpty_error(io::Error::from_raw_os_error(-6));
+        assert_eq!(wrapped.kind(), io::ErrorKind::Other);
+        assert!(wrapped.raw_os_error().is_none());
+        assert!(!wrapped.to_string().contains("Unknown error: -6"));
+    }
+
+    #[test]
+    fn concurrent_open_pty_pair_never_surfaces_neg6() {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let mut ws = winsize(PaneSize::default());
+                    for _ in 0..50 {
+                        let (master, slave) = open_pty_pair(Some(&mut ws)).expect("open_pty_pair");
+                        drop(slave);
+                        drop(master);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker panicked");
+        }
     }
 }

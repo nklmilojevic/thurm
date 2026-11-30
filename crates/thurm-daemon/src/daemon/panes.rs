@@ -373,9 +373,9 @@ impl Daemon {
         let mut resumes = ReportScan::new(ReportScan::RESUME);
         let mut cached_group: Option<u32> = None;
         let mut last_pgrp_at = Instant::now() - PGRP_THROTTLE;
-        let mut resolve_group = |reader: &File, chunk: &[u8], quiet: bool| -> Option<u32> {
+        let mut resolve_group = |reader: &File, chunk: &[u8], quiet: bool| -> (Option<u32>, bool) {
             let has_report = reports.read(chunk) | resumes.read(chunk);
-            if has_report || quiet || last_pgrp_at.elapsed() >= PGRP_THROTTLE {
+            let group = if has_report || quiet || last_pgrp_at.elapsed() >= PGRP_THROTTLE {
                 let mut g = pty::foreground_of(reader);
                 cached_group = g;
                 last_pgrp_at = Instant::now();
@@ -385,7 +385,8 @@ impl Daemon {
                 g
             } else {
                 cached_group
-            }
+            };
+            (group, has_report)
         };
         loop {
             self.readers.park_if_paused();
@@ -400,7 +401,7 @@ impl Daemon {
                 }
             };
             let quiet = last_read.elapsed() >= QUIET;
-            let group = resolve_group(&reader, &buf[..n], quiet);
+            let (group, mut saw_report) = resolve_group(&reader, &buf[..n], quiet);
             last_read = Instant::now();
             {
                 let st = pipe.state.lock();
@@ -428,7 +429,9 @@ impl Daemon {
                         break;
                     }
                     Ok(m) => {
-                        let g = resolve_group(&reader, &buf[filled..filled + m], false);
+                        let (g, has_report) =
+                            resolve_group(&reader, &buf[filled..filled + m], false);
+                        saw_report |= has_report;
                         if chunk_groups.last().is_none_or(|&(_, prev)| prev != g) {
                             chunk_groups.push((filled, g));
                         }
@@ -440,7 +443,7 @@ impl Daemon {
                         break;
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        if filled >= COALESCE_MIN {
+                        if filled >= COALESCE_MIN || saw_report {
                             break;
                         }
                         let remaining = deadline.saturating_duration_since(Instant::now());

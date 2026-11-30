@@ -538,11 +538,13 @@ extension TerminalView {
 
     /// Cmd+K: clear the screen and scrollback, keeping the prompt at the top.
     @objc func clearScreen(_ sender: Any?) {
+        closeCompletion()
         Core.shared.send(object: ["ClearScreen": ["pane": pane.number]], host: pane.host)
         needsRender = true
     }
 
     @objc func clearScrollback(_ sender: Any?) {
+        closeCompletion()
         Core.shared.send(object: ["ClearScrollback": ["pane": pane.number]], host: pane.host)
         needsRender = true
     }

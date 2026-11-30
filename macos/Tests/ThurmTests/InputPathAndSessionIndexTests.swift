@@ -117,11 +117,21 @@ final class InputPathAndSessionIndexTests: XCTestCase {
         pendingCallbacks[2](["Completions": ["word": "baz", "items": []]])
         XCTAssertEqual(sentFallbackTabs.count, 2)
 
+        // Exiting the pane (alive == false) before the daemon replies suppresses fallback Tab.
+        view.isDetached = false
+        manager.panes[p1] = PaneInfo(json: ["id": p1.id, "at_prompt": true])
+        XCTAssertTrue(view.startCompletion(action: KeyActionCode.press))
+        XCTAssertEqual(pendingCallbacks.count, 4)
+        manager.panes[p1] = PaneInfo(json: ["id": p1.id, "at_prompt": true, "alive": false])
+        pendingCallbacks[3](["Completions": ["word": "qux", "items": []]])
+        XCTAssertEqual(sentFallbackTabs.count, 2)
+        XCTAssertNil(view.pendingFallbackTab)
+
         // Off-prompt or disabled tabCompletion bypasses async request synchronously.
         view.isDetached = false
         manager.panes[p1] = PaneInfo(json: ["id": p1.id, "at_prompt": false])
         XCTAssertFalse(view.startCompletion(action: KeyActionCode.press))
-        XCTAssertEqual(pendingCallbacks.count, 3)
+        XCTAssertEqual(pendingCallbacks.count, 4)
     }
 
     func testAsyncTabCompletionSupersedeByKeyDownFlushesTabBeforeNextKey() throws {

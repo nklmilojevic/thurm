@@ -357,6 +357,12 @@ fn panes_frames_persistence_and_restore() {
         },
     })
     .unwrap();
+    // Wait for /bin/sh (bash 3.2 on macOS) to finish handling SIGINT and redraw its prompt
+    // before resizing: its readline get_tty_settings() executes TIOCGWINSZ -> TIOCSWINSZ,
+    // which otherwise reverts a concurrent PTY resize back to 24x80.
+    // Use send_until (not WaitCondition::Idle, which could match pre-Ctrl-C idle output)
+    // and require the post-echo prompt line ("$") so rl_prep_terminal() has completed.
+    send_until(&c, pane, b"echo after-ctrl-c\r", r"(?m)^after-ctrl-c\n\$$");
 
     // Resize is reflected in the PTY.
     c.request(Request::Resize {
@@ -369,8 +375,6 @@ fn panes_frames_persistence_and_restore() {
         },
     })
     .unwrap();
-    // The Ctrl-C above may still be interrupting the shell: a line read meanwhile is discarded
-    // with the interrupt, so type the command again until it runs.
     send_until(&c, pane, b"stty size\r", "30 100");
 
     // Layout round trip.
@@ -1525,11 +1529,16 @@ fn subscribing_inside_an_escape_sequence_shows_no_tail() {
     let (c, events) = env.connect();
     let pane = create(&c, &env.dir);
     wait_match(&c, pane, r"\$");
-    // The output stops inside an SGR sequence (`\033[3`) and goes on (`1m`) a second later.
-    // (`\061` is `1`: the echoed command line has no `1mred`.)
+    // The output stops inside an SGR sequence (`\033[3`) until `Event::Attach` is observed,
+    // then finishes (`1m`) after `release` is written (`\061` is `1`: echoed line has no `1mred`).
+    let release = env.dir.join("release");
+    let cmd = format!(
+        "set +m; printf 'go\\033[3'; while [ ! -f '{}' ]; do sleep 0.02; done; printf '\\061mred\\033[0m\\n'\r",
+        release.display()
+    );
     c.request(Request::Input {
         pane,
-        data: b"printf 'go\\033[3'; sleep 1; printf '\\061mred\\033[0m\\n'\r".to_vec(),
+        data: cmd.into_bytes(),
     })
     .unwrap();
     wait_match(&c, pane, "(?m)^go");
@@ -1547,6 +1556,7 @@ fn subscribing_inside_an_escape_sequence_shows_no_tail() {
                 let mut t = thurm_term::Terminal::new(size, thurm_term::EngineConfig::default());
                 t.replay(&state);
                 copy = Some(t);
+                std::fs::write(&release, b"").unwrap();
             }
             Ok(Event::Output { data, .. }) => copy.as_mut().unwrap().advance(&data),
             _ => {}

@@ -3771,3 +3771,227 @@ fn pending_meta_ordering_against_active_size_slow_path() {
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn pending_meta_flushes_before_agent_hook_and_report() {
+    let dir = test_dir("pending-meta-agent-flush");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    let pid_file = dir.join("child.pid");
+    let pid_tmp = dir.join("child.pid.tmp");
+    let script = format!(
+        "sh -c 'printf \"%s\" \"$$\" > \"$1\" && mv \"$1\" \"$2\" && exec /bin/sleep 60' _ {} {}",
+        crate::shell::shell_quote(&pid_tmp.display().to_string()),
+        crate::shell::shell_quote(&pid_file.display().to_string()),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), script]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p = daemon.pane(pane).unwrap();
+    let sh_pid = p.state.lock().info.pid.unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let child_pid: u32 = loop {
+        if let Ok(text) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+            && procinfo::process_info(pid).is_some_and(|proc| proc.name == "sleep")
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "sleep child did not exec");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // 1) Delayed fast-path input meta (submits + answers) must flush BEFORE AgentHook so it does
+    //    not retroactively flip the hook's NeedsInput status to Working.
+    p.merge_pending_meta(PendingInputMeta::from_bytes(client.id, false, b"yes\r"));
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "notification".into(),
+                session_id: Some("sess-flush".into()),
+                message: Some("approve?".into()),
+                transcript_path: None,
+                pgrp: Some(sh_pid),
+            },
+        )
+        .unwrap();
+    {
+        let st = p.state.lock();
+        assert!(
+            p.pending_meta.lock().is_none(),
+            "pending_meta was not flushed before AgentHook"
+        );
+        assert!(st.typed, "typed flag from pending_meta must be applied");
+        assert_eq!(
+            st.info.agent.as_ref().map(|a| a.status),
+            Some(AgentStatus::NeedsInput),
+            "hook NeedsInput status must not be clobbered by stale pending_meta"
+        );
+    }
+
+    // 2) Delayed fast-path input meta must also flush BEFORE AgentReport(NeedsInput) so the
+    //    earlier answer does not flip the newly reported NeedsInput back to Working.
+    p.merge_pending_meta(PendingInputMeta::from_bytes(client.id, false, b"answer\r"));
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentReport {
+                pane,
+                report: thurm_proto::AgentReport {
+                    agent: "codex".into(),
+                    owner_pid: child_pid,
+                    instance: "inst-flush".into(),
+                    sequence: 1,
+                    status: AgentStatus::NeedsInput,
+                    session_id: None,
+                    message: Some("confirm?".into()),
+                    resume_argv: None,
+                },
+            },
+        )
+        .unwrap();
+    {
+        let st = p.state.lock();
+        assert!(
+            p.pending_meta.lock().is_none(),
+            "pending_meta was not flushed before AgentReport"
+        );
+        assert_eq!(
+            st.info.agent.as_ref().map(|a| a.status),
+            Some(AgentStatus::NeedsInput),
+            "report NeedsInput status must not be clobbered by stale pending_meta"
+        );
+    }
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state() {
+    use std::os::fd::FromRawFd;
+
+    let dir = test_dir("resize-live-error");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+
+    let mut pty_fds = [0; 2];
+    assert_eq!(unsafe { libc::pipe(pty_fds.as_mut_ptr()) }, 0);
+    // Adopt pipe fd (not a TTY, so TIOCSWINSZ fails with ENOTTY) as a live pane.
+    let pty = crate::pty::Pty::adopt(pty_fds[0], 0, None, None).expect("adopt");
+    let pty_writer = unsafe { std::fs::File::from_raw_fd(pty_fds[1]) };
+
+    let initial_size = PaneSize::default();
+    let pane_id = 9101;
+    let attachment_owner = Arc::new(AtomicU64::new(0));
+    let size_owner = Arc::new(AtomicU64::new(0));
+    let info = PaneInfo {
+        id: pane_id,
+        alive: true,
+        size: initial_size,
+        ..Default::default()
+    };
+    let pane = Arc::new(Pane {
+        id: pane_id,
+        agent_stream: Mutex::new(None),
+        transcript_poll_queued: AtomicBool::new(false),
+        agent_stream_queued: AtomicBool::new(false),
+        pty_writer,
+        pty_nonblocking: false,
+        pty_outbox: Arc::new(PtyOutbox::default()),
+        attachment_owner: attachment_owner.clone(),
+        size_owner: size_owner.clone(),
+        typed_flag: AtomicBool::new(false),
+        pending_meta: Mutex::new(None),
+        meta_flush_queued: AtomicBool::new(false),
+        pipe: Arc::new(ReadAhead::default()),
+        state: Mutex::new(PaneState {
+            term: Terminal::new(initial_size, EngineConfig::default()),
+            pty,
+            info,
+            command: None,
+            hold: false,
+            closed: false,
+            subscribers: HashMap::new(),
+            agent_subscribers: HashSet::new(),
+            terminal_attachment: None,
+            attachment_owner_atomic: attachment_owner,
+            wanted: HashMap::new(),
+            size_owner: None,
+            size_owner_atomic: size_owner,
+            size_held_by: None,
+            size_claimed_by: None,
+            size_requested_by: Vec::new(),
+            agent: AgentTracker::default(),
+            osc_cwd: None,
+            command_started: None,
+            command_line: None,
+            carry: Vec::new(),
+            forwarded_carry: Vec::new(),
+            pending_input: None,
+            pending_waits: 0,
+            typed: false,
+            shell_integration_seen: false,
+            git_probe: None,
+            git_pending: false,
+            osc_progress: None,
+            program_alerts: Vec::new(),
+            program_name: None,
+            program_command: None,
+            command_check: None,
+            programs_pgrp: None,
+            output_pgrp: None,
+            resume: crate::program_resume::ProgramResumeState::default(),
+            compress_activity: 0,
+            compress_done: false,
+        }),
+    });
+    daemon.panes.lock().insert(pane_id, pane.clone());
+
+    let target_size = PaneSize {
+        cols: 120,
+        rows: 40,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let err = daemon
+        .dispatch(
+            &client,
+            Request::Resize {
+                pane: pane_id,
+                size: target_size,
+            },
+        )
+        .expect_err("Request::Resize must fail when pty.resize fails on a live pane");
+    assert!(
+        err.contains("resize to 120x40"),
+        "unexpected resize error: {err}"
+    );
+    let st = pane.state.lock();
+    assert_eq!(st.info.size, initial_size);
+    assert_eq!(st.term.size(), initial_size);
+    drop(st);
+
+    daemon.panes.lock().remove(&pane_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
