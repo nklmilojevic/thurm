@@ -1402,40 +1402,67 @@ pub fn read_body(device: &Device, pane: PaneId, seq: u64) -> String {
     .to_string()
 }
 
-/// Computes the canonical HTTP request path sent on the wire when posting `path` to `relay`,
-/// matching `req.URL.Path` on `thurm-push-relay` and `Push.canonicalPath(for:)` in `thurm-ios`.
-pub fn canonical_request_path(relay: &str, path: &str) -> String {
+/// Resolved relay URL, canonical signed path, and normalized endpoint path for a push request.
+struct RequestTarget<'a> {
+    url: String,
+    canonical_path: String,
+    relative_path: &'a str,
+}
+
+/// Derives the request URL and canonical signed path together so [`post`] and
+/// [`canonical_request_path`] share one source of truth.
+fn request_target<'a>(relay: &str, path: &'a str) -> RequestTarget<'a> {
     let relay_clean = relay.trim().split(['?', '#']).next().unwrap_or("");
-    let raw_base = match relay_clean.parse::<ureq::http::Uri>() {
-        Ok(uri)
-            if (uri.scheme().is_some() && uri.authority().is_some())
-                || (relay_clean.starts_with('/') && !relay_clean.starts_with("//")) =>
-        {
-            uri.path().to_owned()
-        }
-        _ => {
-            let after_scheme = relay_clean
-                .split_once("://")
-                .map_or(relay_clean, |(_, rest)| rest);
-            if let Some(idx) = after_scheme.find('/') {
-                after_scheme[idx..].to_owned()
-            } else {
-                String::new()
-            }
-        }
-    };
-    let base = raw_base.trim_end_matches('/');
     let rel = path
         .split(['?', '#'])
         .next()
         .unwrap_or("")
         .trim_start_matches('/');
-    match (base.is_empty(), rel.is_empty()) {
+    let (origin, raw_base) = match relay_clean.parse::<ureq::http::Uri>() {
+        Ok(uri)
+            if (uri.scheme().is_some() && uri.authority().is_some())
+                || (relay_clean.starts_with('/') && !relay_clean.starts_with("//")) =>
+        {
+            let origin = match (uri.scheme(), uri.authority()) {
+                (Some(scheme), Some(auth)) => format!("{scheme}://{auth}"),
+                _ => String::new(),
+            };
+            (origin, uri.path().to_owned())
+        }
+        _ => {
+            let (scheme_prefix, rest) = match relay_clean.split_once("://") {
+                Some((scheme, after)) => (format!("{scheme}://"), after),
+                None => (String::new(), relay_clean),
+            };
+            match rest.find('/') {
+                Some(idx) => (
+                    format!("{scheme_prefix}{}", &rest[..idx]),
+                    rest[idx..].to_owned(),
+                ),
+                None => (format!("{scheme_prefix}{rest}"), String::new()),
+            }
+        }
+    };
+    let base = raw_base.trim_end_matches('/');
+    let canonical_path = match (base.is_empty(), rel.is_empty()) {
         (true, true) => "/".to_owned(),
         (true, false) => format!("/{rel}"),
         (false, true) => base.to_owned(),
         (false, false) => format!("{base}/{rel}"),
+    };
+    let url = format!("{origin}{canonical_path}");
+    RequestTarget {
+        url,
+        canonical_path,
+        relative_path: rel,
     }
+}
+
+/// Computes the canonical HTTP request path sent on the wire when posting `path` to `relay`,
+/// matching `req.URL.Path` on `thurm-push-relay` and `Push.canonicalPath(for:)` in `thurm-ios`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn canonical_request_path(relay: &str, path: &str) -> String {
+    request_target(relay, path).canonical_path
 }
 
 fn hmac_sha256_hex(secret: &str, parts: &[&[u8]]) -> String {
@@ -1477,32 +1504,11 @@ pub fn signature_v2(secret: &str, method: &str, path: &str, timestamp: u64, body
 
 fn post(agent: &ureq::Agent, device: &Device, path: &str, body: &str) -> Result<(), PostError> {
     let ts = now_secs();
-    let req_path = canonical_request_path(&device.relay, path);
-    let relay_base = device
-        .relay
-        .trim()
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_end_matches('/');
-    let rel = path
-        .split(['?', '#'])
-        .next()
-        .unwrap_or("")
-        .trim_start_matches('/');
-    let url = if rel.is_empty() {
-        if req_path == "/" {
-            format!("{relay_base}/")
-        } else {
-            relay_base.to_owned()
-        }
-    } else {
-        format!("{relay_base}/{rel}")
-    };
+    let target = request_target(&device.relay, path);
     let v1 = signature(&device.secret, ts, body);
-    let v2 = signature_v2(&device.secret, "POST", &req_path, ts, body);
+    let v2 = signature_v2(&device.secret, "POST", &target.canonical_path, ts, body);
     agent
-        .post(&url)
+        .post(&target.url)
         .header("Content-Type", "application/json")
         .header("X-Thurm-Timestamp", ts.to_string())
         .header("X-Thurm-Signature", v1)
@@ -1524,7 +1530,7 @@ fn post(agent: &ureq::Agent, device: &Device, path: &str, body: &str) -> Result<
             match status.as_u16() {
                 200..=299 => Ok(()),
                 404 | 410 if unknown_device => Err(PostError::Gone),
-                404 | 410 if rel == "v1/activity" && unknown_activity => {
+                404 | 410 if target.relative_path == "v1/activity" && unknown_activity => {
                     Err(PostError::ActivityGone)
                 }
                 _ => Err(PostError::Other(format!("http status: {status}"))),
@@ -3984,10 +3990,51 @@ mod tests {
             ("", "", "/"),
         ];
         for (relay, path, expected) in cases {
+            let target = request_target(relay, path);
+            assert_eq!(
+                target.canonical_path, expected,
+                "relay={relay:?} path={path:?}"
+            );
             assert_eq!(
                 canonical_request_path(relay, path),
                 expected,
                 "relay={relay:?} path={path:?}"
+            );
+            let relay_clean = relay.trim().split(['?', '#']).next().unwrap_or("");
+            if let Ok(relay_uri) = relay_clean.parse::<ureq::http::Uri>()
+                && relay_uri.scheme().is_some()
+                && relay_uri.authority().is_some()
+            {
+                let parsed: ureq::http::Uri = target.url.parse().unwrap_or_else(|e| {
+                    panic!(
+                        "target.url {:?} must parse as Uri for relay={relay:?} path={path:?}: {e}",
+                        target.url
+                    )
+                });
+                assert_eq!(
+                    parsed.path(),
+                    target.canonical_path,
+                    "relay={relay:?} path={path:?} url={:?}",
+                    target.url
+                );
+                assert_eq!(
+                    parsed.path(),
+                    canonical_request_path(relay, path),
+                    "relay={relay:?} path={path:?} url={:?}",
+                    target.url
+                );
+                assert!(
+                    parsed.query().is_none(),
+                    "relay={relay:?} path={path:?} url={:?}",
+                    target.url
+                );
+            }
+        }
+        for activity_path in ["/v1/activity", "v1/activity", "/v1/activity?foo=1"] {
+            let target = request_target("https://example.com/relay/", activity_path);
+            assert_eq!(
+                target.relative_path, "v1/activity",
+                "activity_path={activity_path:?}"
             );
         }
     }
