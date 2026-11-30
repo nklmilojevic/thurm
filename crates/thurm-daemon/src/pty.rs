@@ -330,7 +330,7 @@ impl Pty {
 
     fn hangup_with_delay(&mut self, delay: Duration) {
         let mut state = self.child.lock();
-        if try_wait_locked(&mut state, self.pid).is_some() {
+        if state.reaped || try_wait_locked(&mut state, self.pid).is_some() {
             return;
         }
         if state.escalating {
@@ -340,10 +340,7 @@ impl Pty {
             return;
         }
         let pid = self.pid;
-        if !state
-            .birth
-            .is_some_and(|b| crate::procinfo::process_birth(pid as u32) == Some(b))
-        {
+        if birth_mismatches(pid as u32, state.birth) {
             return;
         }
         unsafe {
@@ -362,11 +359,7 @@ impl Pty {
                 if guard.reaped || try_wait_locked(&mut guard, pid).is_some() {
                     return;
                 }
-                if pid <= 0
-                    || !guard
-                        .birth
-                        .is_some_and(|b| crate::procinfo::process_birth(pid as u32) == Some(b))
-                {
+                if pid <= 0 || birth_mismatches(pid as u32, guard.birth) {
                     return;
                 }
                 unsafe {
@@ -393,6 +386,20 @@ impl Pty {
             log::warn!("failed to spawn pty hangup escalation thread for pid {pid}: {e}");
             self.child.lock().escalating = false;
         }
+    }
+}
+
+/// Returns `true` when `birth` was recorded (`Some(expected)`) and no longer matches `pid`'s
+/// current process birth.
+///
+/// Only called after `try_wait_locked` confirmed `!reaped` under the `child` lock: an unreaped
+/// child PID cannot be recycled by the kernel, so `birth == None` (when `process_birth` failed
+/// at spawn/adopt) must still permit signaling.
+fn birth_mismatches(pid: u32, birth: Option<u64>) -> bool {
+    if let Some(expected) = birth {
+        crate::procinfo::process_birth(pid) != Some(expected)
+    } else {
+        false
     }
 }
 
@@ -969,6 +976,53 @@ mod tests {
             assert!(Instant::now() < deadline, "cleanup reap failed");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn hangup_signals_unreaped_child_when_birth_is_none() {
+        // When `birth` is `None` and the child is unreaped, `SIGHUP` is still sent.
+        let mut pty_hup = spawn_and_wait_ready("trap 'exit 42' HUP; echo READY; read _");
+        pty_hup.child.lock().birth = None;
+        pty_hup.hangup_with_delay(Duration::from_millis(500));
+        assert!(pty_hup.child.lock().escalating);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let status = loop {
+            if let Some(s) = pty_hup.try_wait() {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "unreaped child with birth=None did not exit on SIGHUP"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(status, Some(42));
+        assert!(pty_hup.child.lock().reaped);
+
+        // With `birth == Some(wrong)`, signaling is still skipped; once cleared to `None`,
+        // `hangup_with_delay` escalates to `SIGKILL` and reaps the child.
+        let mut pty_kill = spawn_and_wait_ready("trap '' HUP; echo READY; read _");
+        let pid = pty_kill.pid() as libc::pid_t;
+        let wrong_birth = pty_kill.child.lock().birth.unwrap_or(0).wrapping_add(1);
+        pty_kill.child.lock().birth = Some(wrong_birth);
+        pty_kill.hangup_with_delay(Duration::from_millis(40));
+        assert!(!pty_kill.child.lock().escalating);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+
+        pty_kill.child.lock().birth = None;
+        pty_kill.hangup_with_delay(Duration::from_millis(60));
+        assert!(pty_kill.child.lock().escalating);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !pty_kill.child.lock().reaped {
+            assert!(
+                Instant::now() < deadline,
+                "unreaped child with birth=None was not killed and reaped"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(pty_kill.exit_status(), Some(Some(128 + libc::SIGKILL)));
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0);
     }
 
     #[test]
