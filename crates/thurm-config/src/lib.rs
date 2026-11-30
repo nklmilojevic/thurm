@@ -2205,7 +2205,10 @@ pub fn value_literal(v: &str) -> String {
 
 /// Persist `spec` as the theme in the config file (created from the default if missing).
 pub fn write_theme(spec: &ThemeSpec) -> Result<(), String> {
-    write_setting("colors.theme", &value_literal(&spec.to_string()))
+    write_setting(
+        "colors.theme",
+        &toml_edit::Value::from(spec.to_string()).to_string(),
+    )
 }
 
 /// Persist one setting (see [`with_setting`]) in the config file, or in the settings overlay
@@ -3756,5 +3759,37 @@ clipboard_read = "always"
         assert_eq!(parse_color("0x0a0b0c"), Some(0x0a0b0c));
         assert_eq!(parse_color("#fff"), Some(0xffffff));
         assert_eq!(parse_color("nope"), None);
+    }
+
+    #[test]
+    fn write_theme_quotes_numeric_and_boolean_like_names() {
+        struct ConfigDirGuard(Option<std::ffi::OsString>);
+        impl Drop for ConfigDirGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(prev) => std::env::set_var("THURM_CONFIG_DIR", prev),
+                        None => std::env::remove_var("THURM_CONFIG_DIR"),
+                    }
+                }
+            }
+        }
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("thurm-write-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = ConfigDirGuard(std::env::var_os("THURM_CONFIG_DIR"));
+        unsafe {
+            std::env::set_var("THURM_CONFIG_DIR", &dir);
+        }
+
+        for raw in ["true", "false", "1984", "light:true,dark:1984"] {
+            let spec = ThemeSpec::parse(raw);
+            write_theme(&spec).unwrap();
+            let cfg = Config::load().unwrap();
+            assert_eq!(cfg.colors.theme.as_deref(), Some(raw), "raw={raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

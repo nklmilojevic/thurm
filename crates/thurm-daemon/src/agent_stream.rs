@@ -5,7 +5,6 @@
 //! Only instantiated while at least one client subscribes to or pages a pane's agent stream.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -21,6 +20,8 @@ pub const MAX_LIMIT: u32 = 200;
 const MAX_STORED_ITEMS: usize = 2000;
 /// Interval (in emitted items) between byte-offset checkpoints for on-demand history paging.
 const CHECKPOINT_STRIDE: u64 = 500;
+/// Maximum retained byte-offset checkpoints per stream (thinned by powers of two beyond this).
+const MAX_CHECKPOINTS: usize = 128;
 /// Cap on remembered tool-call names so checkpoint snapshots stay small.
 const MAX_TOOL_NAMES: usize = 256;
 /// Maximum bytes read for a single JSONL line (skip pathological multi-MB blobs safely).
@@ -118,21 +119,34 @@ fn find_codex_rollout(dir: &Path, session_id: &str, budget: usize) -> Option<Pat
     let mut visited = 0usize;
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
+        visited += 1;
+        if visited > budget {
+            return None;
+        }
         let Ok(rd) = std::fs::read_dir(&cur) else {
             continue;
         };
         let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-        // Sort ascending so popping from stack visits newest year/month/day/filename first.
+        // Sort ascending by filename: push subdirectories in ascending order onto the LIFO stack
+        // so `stack.pop()` visits newest year/month/day directories first, then inspect regular
+        // `.jsonl` files in descending filename order so newest rollouts are checked first.
         entries.sort_by_key(|e| e.file_name());
+        let mut files = Vec::new();
         for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+        for path in files.into_iter().rev() {
             visited += 1;
             if visited > budget {
                 return None;
             }
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+            if path.is_file()
+                && path.extension().and_then(|e| e.to_str()) == Some("jsonl")
                 && path
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -174,10 +188,13 @@ struct StreamCheckpoint {
 pub struct AgentStream {
     source: Option<TranscriptSource>,
     offset: u64,
+    file_id: Option<(u64, u64)>,
     items: VecDeque<AgentItem>,
     next_seq: u64,
     max_stored_items: usize,
     checkpoint_stride: u64,
+    effective_checkpoint_stride: u64,
+    max_checkpoints: usize,
     checkpoints: Vec<StreamCheckpoint>,
     /// Maps tool call id -> tool name so subsequent tool results carry the tool name.
     tool_names: HashMap<String, String>,
@@ -194,10 +211,13 @@ impl Default for AgentStream {
         Self {
             source: None,
             offset: 0,
+            file_id: None,
             items: VecDeque::new(),
             next_seq: 0,
             max_stored_items: MAX_STORED_ITEMS,
             checkpoint_stride: CHECKPOINT_STRIDE,
+            effective_checkpoint_stride: CHECKPOINT_STRIDE,
+            max_checkpoints: MAX_CHECKPOINTS,
             checkpoints: Vec::new(),
             tool_names: HashMap::new(),
             tool_names_order: VecDeque::new(),
@@ -214,11 +234,19 @@ impl AgentStream {
 
     #[cfg(test)]
     fn with_limits(max_stored_items: usize, checkpoint_stride: u64) -> Self {
+        let stride = checkpoint_stride.max(1);
         Self {
             max_stored_items: max_stored_items.max(1),
-            checkpoint_stride: checkpoint_stride.max(1),
+            checkpoint_stride: stride,
+            effective_checkpoint_stride: stride,
             ..Self::default()
         }
+    }
+
+    #[cfg(test)]
+    fn with_checkpoint_limit(mut self, max_checkpoints: usize) -> Self {
+        self.max_checkpoints = max_checkpoints.max(1);
+        self
     }
 
     fn record_tool_name(&mut self, call_id: &str, name: &str) {
@@ -383,7 +411,7 @@ impl AgentStream {
         cap: usize,
         cwd: Option<&str>,
     ) -> Option<Vec<AgentItem>> {
-        let mut f = File::open(&source.path).ok()?;
+        let (mut f, _) = crate::transcript::open_regular_file(&source.path)?;
         let cp = self
             .checkpoints
             .iter()
@@ -429,8 +457,10 @@ impl AgentStream {
     fn reset(&mut self, source: Option<TranscriptSource>) {
         self.source = source;
         self.offset = 0;
+        self.file_id = None;
         self.items.clear();
         self.next_seq = 0;
+        self.effective_checkpoint_stride = self.checkpoint_stride;
         self.checkpoints.clear();
         self.tool_names.clear();
         self.tool_names_order.clear();
@@ -454,7 +484,7 @@ impl AgentStream {
     }
 
     /// Incrementally read newly appended complete JSONL lines.
-    /// Returns `(truncated_and_reset, newly_parsed_items)`.
+    /// Returns `(truncated_or_replaced_and_reset, newly_parsed_items)`.
     fn poll(&mut self, cwd: Option<&str>) -> (bool, Vec<AgentItem>) {
         let Some(source) = self.source.clone() else {
             return (false, Vec::new());
@@ -462,19 +492,28 @@ impl AgentStream {
         let Ok(meta) = std::fs::metadata(&source.path) else {
             return (false, Vec::new());
         };
-        let len = meta.len();
-        if len == self.offset {
+        if !meta.file_type().is_file() {
             return (false, Vec::new());
         }
-        let Ok(mut f) = File::open(&source.path) else {
+        let meta_file_id = file_identity(&meta);
+        if meta.len() == self.offset && meta_file_id.is_some() && meta_file_id == self.file_id {
+            return (false, Vec::new());
+        }
+        let Some((mut f, fmeta)) = crate::transcript::open_regular_file(&source.path) else {
             return (false, Vec::new());
         };
-        let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        let len = fmeta.len();
+        let cur_file_id = file_identity(&fmeta);
+        let inode_changed = matches!(
+            (self.file_id, cur_file_id),
+            (Some(prev), Some(cur)) if prev != cur
+        );
         let mut did_reset = false;
-        if len < self.offset {
+        if inode_changed || len < self.offset {
             self.reset(Some(source.clone()));
             did_reset = true;
         }
+        self.file_id = cur_file_id;
         if len == self.offset || f.seek(SeekFrom::Start(self.offset)).is_err() {
             return (did_reset, Vec::new());
         }
@@ -487,7 +526,8 @@ impl AgentStream {
                 Ok(BoundedLine::Complete(n)) => {
                     if self.next_seq > 0
                         && self.checkpoints.last().is_none_or(|cp| {
-                            self.next_seq.saturating_sub(cp.seq_before) >= self.checkpoint_stride
+                            self.next_seq.saturating_sub(cp.seq_before)
+                                >= self.effective_checkpoint_stride
                         })
                     {
                         self.checkpoints.push(StreamCheckpoint {
@@ -498,6 +538,21 @@ impl AgentStream {
                             agy_pending_calls: self.agy_pending_calls.clone(),
                             codex_saw_response_assistant: self.codex_saw_response_assistant,
                         });
+                        if self.checkpoints.len() > self.max_checkpoints {
+                            let last = self.checkpoints.len() - 1;
+                            if self.max_checkpoints <= 1 {
+                                self.checkpoints.drain(..last);
+                            } else {
+                                let mut idx = 0usize;
+                                self.checkpoints.retain(|_| {
+                                    let keep = idx.is_multiple_of(2) || idx == last;
+                                    idx += 1;
+                                    keep
+                                });
+                            }
+                            self.effective_checkpoint_stride =
+                                self.effective_checkpoint_stride.saturating_mul(2);
+                        }
                     }
                     self.offset += n as u64;
                     self.consume_line(&source.agent_kind, &line, cwd, &mut added);
@@ -1448,7 +1503,20 @@ fn parse_timestamp_ms(val: Option<&Value>) -> Option<u64> {
     }
 }
 
-enum BoundedLine {
+fn file_identity(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+pub(crate) enum BoundedLine {
     Eof,
     Incomplete,
     Complete(usize),
@@ -1458,7 +1526,7 @@ enum BoundedLine {
 /// Reads a single `\n`-terminated line without ever buffering more than `max_bytes + 1` bytes.
 /// Oversized lines are skipped in `BufReader`-sized chunks while still reporting their exact
 /// byte length so callers advance file offsets cleanly.
-fn read_bounded_line<R: BufRead>(
+pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
@@ -2124,5 +2192,120 @@ mod tests {
         assert_eq!(older.items[0].seq, 1);
         assert!(matches!(&older.items[0].kind, AgentItemKind::User { text } if text == "before"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn checkpoints_are_capped_and_still_paginate_early_and_middle_history() {
+        let path =
+            std::env::temp_dir().join(format!("thurm-stream-cp-cap-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            for i in 1..=100u64 {
+                writeln!(
+                    f,
+                    r#"{{"type":"user","isSidechain":false,"message":{{"role":"user","content":"m-{i}"}}}}"#
+                )
+                .unwrap();
+            }
+        }
+        let mut stream = AgentStream::with_limits(5, 2).with_checkpoint_limit(6);
+        let src = TranscriptSource {
+            agent_kind: "claude".into(),
+            session_id: Some("cp-cap".into()),
+            path: path.clone(),
+        };
+        let _ = stream.sync(1, Some(src), None);
+        assert!(
+            stream.checkpoints.len() <= 6,
+            "checkpoints: {}",
+            stream.checkpoints.len()
+        );
+
+        let early = stream.page(1, Some(6), Some(5), None);
+        assert_eq!(
+            early.items.iter().map(|i| i.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert!(matches!(&early.items[0].kind, AgentItemKind::User { text } if text == "m-1"));
+
+        let mid = stream.page(1, Some(51), Some(5), None);
+        assert_eq!(
+            mid.items.iter().map(|i| i.seq).collect::<Vec<_>>(),
+            vec![46, 47, 48, 49, 50]
+        );
+        assert!(matches!(&mid.items[0].kind, AgentItemKind::User { text } if text == "m-46"));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn atomic_replacement_with_equal_or_larger_new_inode_resets_stream() {
+        let base = std::env::temp_dir().join(format!("thurm-stream-ino-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("session.jsonl");
+        let tmp = base.join("session.jsonl.tmp");
+
+        let line_a = "{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"alpha\"}}\n";
+        let line_b = "{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"bravo\"}}\n";
+        let line_c = "{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"charlie-longer\"}}\n";
+        assert_eq!(line_a.len(), line_b.len());
+
+        std::fs::write(&path, line_a).unwrap();
+        let src = TranscriptSource {
+            agent_kind: "claude".into(),
+            session_id: Some("ino".into()),
+            path: path.clone(),
+        };
+        let mut stream = AgentStream::new();
+        let first = stream.sync(1, Some(src.clone()), None).unwrap();
+        assert!(first.reset);
+        assert!(matches!(&first.items[0].kind, AgentItemKind::User { text } if text == "alpha"));
+
+        // Replace atomically with a distinct inode of the exact same byte length.
+        std::fs::write(&tmp, line_b).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let eq_delta = stream
+            .sync(1, Some(src.clone()), None)
+            .expect("equal-size replacement delta");
+        assert!(eq_delta.reset);
+        assert_eq!(eq_delta.items.len(), 1);
+        assert_eq!(eq_delta.items[0].seq, 1);
+        assert!(matches!(&eq_delta.items[0].kind, AgentItemKind::User { text } if text == "bravo"));
+
+        // Replace atomically with a distinct inode of a larger byte length.
+        std::fs::write(&tmp, format!("{line_b}{line_c}")).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+        let larger_delta = stream
+            .sync(1, Some(src), None)
+            .expect("larger replacement delta");
+        assert!(larger_delta.reset);
+        assert_eq!(larger_delta.items.len(), 2);
+        assert_eq!(larger_delta.items[0].seq, 1);
+        assert_eq!(larger_delta.items[1].seq, 2);
+        assert!(
+            matches!(&larger_delta.items[1].kind, AgentItemKind::User { text } if text == "charlie-longer")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn find_codex_rollout_prefers_newest_files_beyond_budget() {
+        let base = std::env::temp_dir().join(format!("thurm-codex-rollout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let day = base.join("2026/11/30");
+        std::fs::create_dir_all(&day).unwrap();
+        for i in 1..=20u32 {
+            let name = format!("rollout-{i:04}-other.jsonl");
+            std::fs::write(day.join(name), b"{}\n").unwrap();
+        }
+        let newest = day.join("rollout-0021-target-session.jsonl");
+        std::fs::write(&newest, b"{}\n").unwrap();
+
+        let found = find_codex_rollout(&base, "target-session", 6);
+        assert_eq!(found, Some(newest));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

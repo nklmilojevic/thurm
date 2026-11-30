@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -261,6 +261,22 @@ fn serve_with<R: Read>(
     _open: OpenStream,
     spawn: impl FnOnce(String, Pump) -> std::io::Result<std::thread::JoinHandle<()>>,
 ) {
+    let writer_ctl = match writer.try_clone() {
+        Ok(w) => w,
+        Err(e) => {
+            let mut out = Out {
+                socket: writer,
+                sent_end: false,
+                got_end: false,
+                closed: false,
+            };
+            out.close(StreamClose::Internal(format!(
+                "cloning the stream writer: {e}"
+            )));
+            return;
+        }
+    };
+    let aborted = Arc::new(AtomicBool::new(false));
     let out = Arc::new(Mutex::new(Out {
         socket: writer,
         sent_end: false,
@@ -291,9 +307,10 @@ fn serve_with<R: Read>(
     // The target to the caller.
     let up = {
         let out = out.clone();
+        let aborted = aborted.clone();
         spawn(
             format!("stream-{port}"),
-            Box::new(move || pump_target(tcp_rd, &out)),
+            Box::new(move || pump_target(tcp_rd, &out, &aborted)),
         )
     };
     // Without it nothing would ever end the caller's side: say so and stop.
@@ -312,7 +329,9 @@ fn serve_with<R: Read>(
         match stream::read_frame(&mut reader) {
             Ok(Some(StreamFrame::Data(data))) => {
                 if let Err(e) = (&tcp).write_all(&data) {
-                    out.lock().close(StreamClose::Internal(e.to_string()));
+                    aborted.store(true, Ordering::Release);
+                    let _ = tcp.shutdown(Shutdown::Both);
+                    close_out(&out, &writer_ctl, StreamClose::Internal(e.to_string()));
                     break;
                 }
             }
@@ -323,11 +342,16 @@ fn serve_with<R: Read>(
                 o.close_if_done();
             }
             Ok(Some(StreamFrame::Close(_))) => {
-                out.lock().close(StreamClose::Aborted);
+                aborted.store(true, Ordering::Release);
+                let _ = tcp.shutdown(Shutdown::Both);
+                close_out(&out, &writer_ctl, StreamClose::Aborted);
                 break;
             }
             // Gone without a word, or out of step: nothing it sent can be trusted to be whole.
             Ok(None) | Err(_) => {
+                aborted.store(true, Ordering::Release);
+                let _ = tcp.shutdown(Shutdown::Both);
+                let _ = writer_ctl.shutdown(Shutdown::Both);
                 let mut o = out.lock();
                 o.closed = true;
                 let _ = o.socket.shutdown(Shutdown::Both);
@@ -335,18 +359,44 @@ fn serve_with<R: Read>(
             }
         }
     }
+    aborted.store(true, Ordering::Release);
     let _ = tcp.shutdown(Shutdown::Both);
     let _ = up.join();
 }
 
+/// Closes `out` with `why`, briefly giving an active reader a chance to drain `pump_target`'s
+/// current write before shutting down `writer_ctl` to break a stalled-socket deadlock.
+fn close_out(out: &Mutex<Out>, writer_ctl: &UnixStream, why: StreamClose) {
+    let deadline = Instant::now() + Duration::from_millis(50);
+    loop {
+        if let Some(mut o) = out.try_lock() {
+            o.close(why);
+            return;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let _ = writer_ctl.shutdown(Shutdown::Both);
+    out.lock().close(why);
+}
+
 /// Copies what the target sends into `Data` frames, then `End` (or a close on an error).
-fn pump_target(mut tcp: TcpStream, out: &Mutex<Out>) {
+fn pump_target(mut tcp: TcpStream, out: &Mutex<Out>, aborted: &AtomicBool) {
     let mut buf = vec![0u8; MAX_DATA];
     loop {
+        if aborted.load(Ordering::Acquire) {
+            let _ = tcp.shutdown(Shutdown::Both);
+            return;
+        }
         match tcp.read(&mut buf) {
             Ok(0) => {
+                if aborted.load(Ordering::Acquire) {
+                    return;
+                }
                 let mut o = out.lock();
-                if !o.closed {
+                if !o.closed && !aborted.load(Ordering::Acquire) {
                     o.send(&StreamFrame::End);
                     o.sent_end = true;
                     o.close_if_done();
@@ -354,14 +404,16 @@ fn pump_target(mut tcp: TcpStream, out: &Mutex<Out>) {
                 return;
             }
             Ok(n) => {
-                if !out.lock().send_data(&buf[..n]) {
+                if aborted.load(Ordering::Acquire) || !out.lock().send_data(&buf[..n]) {
                     let _ = tcp.shutdown(Shutdown::Both);
                     return;
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => {
-                out.lock().close(StreamClose::Internal(e.to_string()));
+                if !aborted.load(Ordering::Acquire) {
+                    out.lock().close(StreamClose::Internal(e.to_string()));
+                }
                 return;
             }
         }
@@ -562,5 +614,48 @@ mod tests {
         open.pop();
         let (t, _) = s.reserve(Kind::Tcp { port: 1 }, 0, peer(501)).unwrap();
         s.claim(&t, &peer(501)).unwrap();
+    }
+
+    #[test]
+    fn stalled_caller_disconnect_or_close_never_deadlocks_teardown() {
+        for send_close in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (accepted_tx, accepted_rx) = crossbeam_channel::bounded(1);
+            let target = std::thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let _ = accepted_tx.send(());
+                let chunk = vec![0x5a; 64 * 1024];
+                while sock.write_all(&chunk).is_ok() {}
+            });
+
+            let s = Streams::with_ttl(Duration::from_secs(60));
+            let (t, _) = s.reserve(Kind::Tcp { port }, 1, peer(501)).unwrap();
+            let (r, open) = s.claim(&t, &peer(501)).unwrap();
+            let (mut caller, daemon) = UnixStream::pair().unwrap();
+            let reader = daemon.try_clone().unwrap();
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            let server = std::thread::spawn(move || {
+                serve(r.kind, reader, daemon, open);
+                let _ = done_tx.send(());
+            });
+
+            accepted_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            // Let the TCP flood fill the UnixStream send buffer so `pump_target` blocks inside
+            // `out.lock().send_data(...)`.
+            std::thread::sleep(Duration::from_millis(150));
+
+            if send_close {
+                let _ = stream::write_frame(&mut caller, &StreamFrame::Close(StreamClose::Aborted));
+            }
+            drop(caller);
+
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("serve deadlocked on stalled caller teardown");
+            server.join().unwrap();
+            let _ = target.join();
+            assert_eq!(s.open.load(Ordering::Acquire), 0);
+        }
     }
 }
