@@ -251,8 +251,8 @@ extension AgentState {
 extension AgentState {
     /// What the agent works on: its session topic, the topic in the title it sets (`paneTitle`),
     /// or its name.
-    func title(paneTitle: String) -> String {
-        topic ?? Self.programTopic(paneTitle, agent: name) ?? name
+    func title(paneTitle: String, cwd: String? = nil) -> String {
+        topic ?? Self.programTopic(paneTitle, agent: name, kind: kind, cwd: cwd) ?? name
     }
 
     /// The age of the daemon's last reported change. Missing timestamps show no age.
@@ -300,11 +300,86 @@ extension AgentState {
     }
 
     /// The topic in the title the agent sets itself ("✳ Fix login bug", "⠐ Fix login bug"),
-    /// without its status glyph; nil when it only names the agent.
-    private static func programTopic(_ title: String, agent: String) -> String? {
+    /// without its status glyph; nil when it only names the agent or echoes its command and cwd.
+    static func programTopic(_ title: String, agent: String, kind: String = "", cwd: String? = nil) -> String? {
         let t = String(title.drop { !$0.isLetter && !$0.isNumber })
-            .trimmingCharacters(in: .whitespaces)
-        return t.isEmpty || t == agent ? nil : t
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty
+            || equalsIgnoreASCIICase(t, agent)
+            || (!kind.isEmpty && equalsIgnoreASCIICase(t, kind))
+            || (kind == "pi" && t == "π")
+        {
+            return nil
+        }
+        // Pi sets `π - <cwdBasename>` when unnamed, vs `π - <sessionName> - <cwdBasename>` when named.
+        if kind == "pi",
+           let rest = t.hasPrefix("π - ")
+               ? Substring(t.dropFirst("π - ".count))
+               : stripPrefixIgnoreASCIICase(t, "pi - "),
+           !rest.contains(" - ")
+        {
+            return nil
+        }
+        // Shells like fish set `<command> <cwd>` (e.g. `agy ~/d/p/thurm`, `pi ~/d/p/thurm`).
+        for candidate in [kind, agent] {
+            if let rest = stripCommandPrefix(t, candidate),
+               isGenericCommandRest(rest, cwd: cwd)
+            {
+                return nil
+            }
+        }
+        return t
+    }
+
+    private static func isGenericCommandRest(_ rest: Substring, cwd: String?) -> Bool {
+        if rest.isEmpty
+            || rest == "~"
+            || rest == "."
+            || rest == ".."
+            || rest.hasPrefix("~/")
+            || rest.hasPrefix("/")
+        {
+            return true
+        }
+        if let cwd, !cwd.isEmpty {
+            var cleanCwd = cwd
+            while cleanCwd.count > 1 && cleanCwd.hasSuffix("/") {
+                cleanCwd.removeLast()
+            }
+            let base = cwd.split(separator: "/").last.map(String.init) ?? cwd
+            if rest == cwd || rest == cleanCwd || (!base.isEmpty && rest == base) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func equalsIgnoreASCIICase(_ a: String, _ b: String) -> Bool {
+        guard let rest = stripPrefixIgnoreASCIICase(a, b) else { return false }
+        return rest.isEmpty
+    }
+
+    private static func stripCommandPrefix(_ s: String, _ prefix: String) -> Substring? {
+        guard let after = stripPrefixIgnoreASCIICase(s, prefix) else { return nil }
+        let trimmed = after.drop(while: \.isWhitespace)
+        return trimmed.count < after.count ? trimmed : nil
+    }
+
+    private static func stripPrefixIgnoreASCIICase(_ s: String, _ prefix: String) -> Substring? {
+        guard !prefix.isEmpty else { return nil }
+        var si = s.unicodeScalars.startIndex
+        var pi = prefix.unicodeScalars.startIndex
+        while pi < prefix.unicodeScalars.endIndex {
+            guard si < s.unicodeScalars.endIndex else { return nil }
+            let sv = s.unicodeScalars[si].value
+            let pv = prefix.unicodeScalars[pi].value
+            let sa = (sv >= 65 && sv <= 90) ? sv + 32 : sv
+            let pa = (pv >= 65 && pv <= 90) ? pv + 32 : pv
+            guard sa == pa else { return nil }
+            si = s.unicodeScalars.index(after: si)
+            pi = prefix.unicodeScalars.index(after: pi)
+        }
+        return s[si...]
     }
 
     /// "Claude needs your permission to use Bash" → "Needs your permission to use Bash",

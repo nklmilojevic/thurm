@@ -247,7 +247,9 @@ fn serves_mosh_sessions_or_falls_back_to_ssh() {
     app.client
         .send(Request::Input {
             pane,
-            data: b"echo over-mosh-$((6*7))\r".to_vec(),
+            // Use `printf` rather than POSIX `$((...))` so `fish` and POSIX shells alike
+            // evaluate `"over-mosh-42"` without echoing the target string in the typed input.
+            data: b"printf 'over-mosh-%d\\n' 42\r".to_vec(),
         })
         .unwrap();
     app.wait_output(pane, "over-mosh-42");

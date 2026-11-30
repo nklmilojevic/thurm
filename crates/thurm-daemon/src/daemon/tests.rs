@@ -3995,3 +3995,242 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
     daemon.panes.lock().remove(&pane_id);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agy_subagent_hooks_do_not_clobber_root_session_while_root_switches_do() {
+    use std::os::unix::io::AsRawFd;
+
+    let dir = test_dir("agy-subagent-dispatch");
+    let app_dir = dir.join("agy-data");
+    let presence = app_dir.join("presence");
+    let annotations = app_dir.join("annotations");
+    std::fs::create_dir_all(&presence).unwrap();
+    std::fs::create_dir_all(&annotations).unwrap();
+
+    let lock_root = |conv_id: &str| {
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(presence.join(format!("{conv_id}.lock")))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        f
+    };
+    let make_transcript = |conv_id: &str, body: &str| {
+        let path = app_dir
+            .join("brain")
+            .join(conv_id)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+        path
+    };
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+
+    // Missing pane still reports an error before/without clobbering anything.
+    let missing_err = daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane: 999_999,
+                agent: "agy".into(),
+                event: "session-start".into(),
+                session_id: Some("sub-missing".into()),
+                message: None,
+                transcript_path: Some(
+                    make_transcript("sub-missing", "{\"type\":\"SYSTEM_SDK\"}\n")
+                        .display()
+                        .to_string(),
+                ),
+                pgrp: None,
+            },
+        )
+        .unwrap_err();
+    assert!(missing_err.contains("no such pane"), "{missing_err}");
+
+    let (pane, fg) = {
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let p = daemon.pane(pane).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let fg = loop {
+            if let Some(fg) = p.state.lock().pty.foreground_pgrp()
+                && procinfo::process_info(fg).is_some_and(|info| !procinfo::is_shell(&info.name))
+            {
+                break fg;
+            }
+            assert!(Instant::now() < deadline, "cat foreground process missing");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        (pane, fg)
+    };
+
+    // 1. Root conversation starts with LOCK_EX + annotation title.
+    let root_lock = lock_root("root-conv");
+    let root_tx = make_transcript("root-conv", "{\"type\":\"USER_INPUT\",\"text\":\"hi\"}\n");
+    let root_pbtxt = annotations.join("root-conv.pbtxt");
+    std::fs::write(&root_pbtxt, "title: \"Root Session Title\"\n").unwrap();
+
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "agy".into(),
+                event: "session-start".into(),
+                session_id: Some("root-conv".into()),
+                message: Some("hi".into()),
+                transcript_path: Some(root_tx.display().to_string()),
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "agy".into(),
+                event: "prompt-submit".into(),
+                session_id: Some("root-conv".into()),
+                message: Some("Fix login".into()),
+                transcript_path: Some(root_tx.display().to_string()),
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "agy".into(),
+                event: "stop".into(),
+                session_id: Some("root-conv".into()),
+                message: None,
+                transcript_path: Some(root_tx.display().to_string()),
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+
+    {
+        let p = daemon.pane(pane).unwrap();
+        let st = p.state.lock();
+        let agent = st.info.agent.as_ref().expect("root agent state");
+        assert_eq!(agent.session_id.as_deref(), Some("root-conv"));
+        assert_eq!(agent.topic.as_deref(), Some("Root Session Title"));
+        assert_eq!(agent.turns, 1);
+        assert_eq!(agent.status, AgentStatus::Done);
+        let hint = st.agent.transcript_hint().unwrap();
+        assert_eq!(
+            hint.hook_path.as_deref(),
+            Some(root_pbtxt.to_string_lossy().as_ref())
+        );
+        assert_eq!(hint.conversation_path.as_ref(), Some(&root_tx));
+    }
+
+    // 2. Nested subagent hooks (depth 1 and depth 2) must be suppressed off-lock without
+    //    clobbering session_id, TitleReader, conversation_path, or turns.
+    let sub1_tx = make_transcript("sub-1", "{\"type\":\"SYSTEM_SDK\"}\n");
+    let sub2_tx = make_transcript("sub-2", "{\"type\":\"SYSTEM_SDK\"}\n");
+    for (sid, ev, tx) in [
+        ("sub-1", "session-start", &sub1_tx),
+        ("sub-1", "prompt-submit", &sub1_tx),
+        ("sub-2", "session-start", &sub2_tx),
+        ("sub-2", "stop", &sub2_tx),
+        ("sub-1", "stop", &sub1_tx),
+    ] {
+        daemon
+            .dispatch(
+                &client,
+                Request::AgentHook {
+                    pane,
+                    agent: "agy".into(),
+                    event: ev.into(),
+                    session_id: Some(sid.into()),
+                    message: None,
+                    transcript_path: Some(tx.display().to_string()),
+                    pgrp: Some(fg),
+                },
+            )
+            .unwrap();
+    }
+
+    {
+        let p = daemon.pane(pane).unwrap();
+        let st = p.state.lock();
+        let agent = st.info.agent.as_ref().expect("root agent preserved");
+        assert_eq!(agent.session_id.as_deref(), Some("root-conv"));
+        assert_eq!(agent.topic.as_deref(), Some("Root Session Title"));
+        assert_eq!(agent.turns, 1);
+        assert_eq!(agent.status, AgentStatus::Done);
+        let hint = st.agent.transcript_hint().unwrap();
+        assert_eq!(
+            hint.hook_path.as_deref(),
+            Some(root_pbtxt.to_string_lossy().as_ref())
+        );
+        assert_eq!(hint.conversation_path.as_ref(), Some(&root_tx));
+    }
+
+    // 3. Genuine `/new` or `/resume` switching to a new root conversation holding its own
+    //    `LOCK_EX` updates session_id, TitleReader, and conversation_path cleanly.
+    drop(root_lock);
+    let _new_lock = lock_root("new-root-conv");
+    let new_tx = make_transcript(
+        "new-root-conv",
+        "{\"type\":\"USER_INPUT\",\"text\":\"new\"}\n",
+    );
+    let new_pbtxt = annotations.join("new-root-conv.pbtxt");
+    std::fs::write(&new_pbtxt, "title: \"Resumed Session Title\"\n").unwrap();
+
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane,
+                agent: "agy".into(),
+                event: "session-start".into(),
+                session_id: Some("new-root-conv".into()),
+                message: None,
+                transcript_path: Some(new_tx.display().to_string()),
+                pgrp: Some(fg),
+            },
+        )
+        .unwrap();
+
+    {
+        let p = daemon.pane(pane).unwrap();
+        let st = p.state.lock();
+        let agent = st.info.agent.as_ref().expect("switched root agent");
+        assert_eq!(agent.session_id.as_deref(), Some("new-root-conv"));
+        assert_eq!(agent.topic.as_deref(), Some("Resumed Session Title"));
+        let hint = st.agent.transcript_hint().unwrap();
+        assert_eq!(
+            hint.hook_path.as_deref(),
+            Some(new_pbtxt.to_string_lossy().as_ref())
+        );
+        assert_eq!(hint.conversation_path.as_ref(), Some(&new_tx));
+    }
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -11,19 +11,37 @@ use crate::themes::ThemeSpec;
 
 /// The theme chosen in this process when the config file cannot record it (read-only, e.g.
 /// managed by Nix or Home Manager): [`Config::load`] puts it over the file's for this session.
+#[cfg(not(test))]
 static SESSION_THEME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+std::thread_local! {
+    static SESSION_THEME: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Sets (or with `None` clears) the session's theme, as [`SESSION_THEME`].
 pub fn set_session_theme(spec: Option<&ThemeSpec>) {
-    *SESSION_THEME.lock().unwrap_or_else(|e| e.into_inner()) = spec.map(ThemeSpec::to_string);
+    let val = spec.map(ThemeSpec::to_string);
+    #[cfg(not(test))]
+    {
+        *SESSION_THEME.lock().unwrap_or_else(|e| e.into_inner()) = val;
+    }
+    #[cfg(test)]
+    {
+        SESSION_THEME.with(|cell| *cell.borrow_mut() = val);
+    }
 }
 
 fn with_session_theme(mut cfg: Config) -> Config {
-    if let Some(spec) = SESSION_THEME
+    #[cfg(not(test))]
+    let spec = SESSION_THEME
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone()
-    {
+        .clone();
+    #[cfg(test)]
+    let spec = SESSION_THEME.with(|cell| cell.borrow().clone());
+    if let Some(spec) = spec {
         cfg.colors.theme = Some(spec);
     }
     cfg

@@ -11,7 +11,7 @@ struct AgentPane: Sendable {
     var tab: TabItem? = nil
 
     /// What the agent works on: its session topic, the topic in the title it sets, or its name.
-    var title: String { agent.title(paneTitle: info.title) }
+    var title: String { agent.title(paneTitle: info.title, cwd: info.cwd) }
 
     /// The age of the daemon's last reported change. Missing timestamps show no age.
     func activityAge(now: Date = Date()) -> String? { agent.activityAge(now: now) }

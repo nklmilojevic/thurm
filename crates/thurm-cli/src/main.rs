@@ -687,6 +687,85 @@ fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {
     )
 }
 
+struct PreparedAgentHook {
+    session_output: Option<String>,
+    request: Option<Request>,
+}
+
+fn prepare_agent_hook(
+    pane: PaneId,
+    agent: String,
+    raw_event: String,
+    payload: &serde_json::Value,
+    session_titles: impl FnOnce() -> bool,
+    cli_off_path: impl FnOnce() -> Option<std::path::PathBuf>,
+    home_override: Option<&std::path::Path>,
+) -> PreparedAgentHook {
+    let field = |k: &str| {
+        payload
+            .get(k)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let def = hooks::AGENTS.iter().find(|a| a.kind == agent);
+    let event = def.map_or_else(
+        || raw_event.to_ascii_lowercase(),
+        |a| a.hook_event(&raw_event, payload),
+    );
+    let session_output = (event == "session-start").then(|| {
+        let name_session = session_titles() && def.is_none_or(|a| !a.native_titles);
+        let off_path = cli_off_path();
+        let context = skill::session_context(pane, off_path.as_deref(), name_session);
+        match def {
+            Some(a) => a.session_output(&context),
+            None => context,
+        }
+    });
+    let session_id = field("session_id")
+        .or_else(|| field("conversationId"))
+        .or_else(|| field("conversation_id"))
+        .or_else(|| field("sessionID"));
+    // The prompt, on prompt-submit: it names the session when the agent doesn't.
+    let message = field("message")
+        .or_else(|| field("prompt"))
+        .or_else(|| field("lastUserInput"))
+        .or_else(|| field("last_user_input"));
+    let transcript_path = field("transcript_path").or_else(|| field("transcriptPath"));
+    let suppress = agent == "agy"
+        && event != "session-title"
+        && match home_override {
+            Some(home) => hooks::is_agy_subagent_with_home(
+                Some(payload),
+                &event,
+                session_id.as_deref(),
+                message.as_deref(),
+                transcript_path.as_deref(),
+                Some(home),
+            ),
+            None => hooks::is_agy_subagent(
+                Some(payload),
+                &event,
+                session_id.as_deref(),
+                message.as_deref(),
+                transcript_path.as_deref(),
+            ),
+        };
+    let request = (!suppress).then_some(Request::AgentHook {
+        pane,
+        agent,
+        event,
+        session_id,
+        message,
+        transcript_path,
+        pgrp: None,
+    });
+    PreparedAgentHook {
+        session_output,
+        request,
+    }
+}
+
 fn agent_hook(agent: Option<String>, event: Option<String>) {
     let (Some(agent), Some(event)) = (agent, event) else {
         return;
@@ -699,40 +778,33 @@ fn agent_hook(agent: Option<String>, event: Option<String>) {
         let _ = std::io::stdin().take(1 << 20).read_to_string(&mut input);
     }
     let payload: serde_json::Value = serde_json::from_str(&input).unwrap_or_default();
-    let field = |k: &str| payload.get(k).and_then(|v| v.as_str()).map(str::to_owned);
-    let def = hooks::AGENTS.iter().find(|a| a.kind == agent);
-    let event = def.map_or_else(
-        || event.to_ascii_lowercase(),
-        |a| a.hook_event(&event, &payload),
-    );
-    if event == "session-start" {
-        // The agent adds a SessionStart hook's output to the session's context.
-        let session_titles = thurm_config::Config::load().map_or(true, |c| c.agents.session_titles);
-        let name_session = session_titles && def.is_none_or(|a| !a.native_titles);
-        let context = skill::session_context(pane, skill::cli_off_path().as_deref(), name_session);
-        let output = match def {
-            Some(a) => a.session_output(&context),
-            None => context,
-        };
-        print!("{output}");
-        let _ = std::io::stdout().flush();
-    }
-    let Ok(c) = connect(false) else { return };
-    let pgrp = hook_pgrp::agent_pgrp(&agent);
-    let _ = c.request(Request::AgentHook {
+    let prepared = prepare_agent_hook(
         pane,
         agent,
         event,
-        session_id: field("session_id")
-            .or_else(|| field("conversationId"))
-            .or_else(|| field("sessionID")),
-        // The prompt, on prompt-submit: it names the session when the agent doesn't.
-        message: field("message")
-            .or_else(|| field("prompt"))
-            .or_else(|| field("lastUserInput")),
-        transcript_path: field("transcript_path").or_else(|| field("transcriptPath")),
-        pgrp: Some(pgrp),
-    });
+        &payload,
+        || thurm_config::Config::load().map_or(true, |c| c.agents.session_titles),
+        skill::cli_off_path,
+        None,
+    );
+    if let Some(output) = prepared.session_output {
+        // The agent adds a SessionStart hook's output to the session's context.
+        print!("{output}");
+        let _ = std::io::stdout().flush();
+    }
+    let Some(mut req) = prepared.request else {
+        return;
+    };
+    let Ok(c) = connect(false) else { return };
+    if let Request::AgentHook {
+        ref agent,
+        ref mut pgrp,
+        ..
+    } = req
+    {
+        *pgrp = Some(hook_pgrp::agent_pgrp(agent));
+    }
+    let _ = c.request(req);
 }
 
 fn hooks_cmd(action: &str, only: Option<&str>, json: bool) -> R {
@@ -3015,5 +3087,110 @@ mod tests {
         assert!(json.contains('\u{00E9}'));
         let back: Vec<String> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, argv);
+    }
+
+    #[test]
+    fn agy_subagent_session_start_emits_pane_context_but_suppresses_daemon_hook() {
+        use std::os::unix::io::AsRawFd;
+
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let home = std::env::temp_dir().join(format!(
+            "thurm-cli-agy-hook-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let presence = home.join(".gemini/antigravity-cli/presence");
+        std::fs::create_dir_all(&presence).unwrap();
+        let root_lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(presence.join("root-conv.lock"))
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(root_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+
+        let sub_payload = serde_json::json!({
+            "conversationId": "sub-conv",
+        });
+        let sub = prepare_agent_hook(
+            143,
+            "agy".into(),
+            "SessionStart".into(),
+            &sub_payload,
+            || true,
+            || None,
+            Some(&home),
+        );
+        let out = sub.session_output.expect("subagent SessionStart output");
+        assert!(out.contains("injectSteps"), "{out}");
+        assert!(out.contains("143"), "{out}");
+        assert!(
+            sub.request.is_none(),
+            "subagent Request::AgentHook should be suppressed"
+        );
+
+        let root_payload = serde_json::json!({
+            "conversationId": "root-conv",
+            "lastUserInput": "Fix naming",
+        });
+        let root = prepare_agent_hook(
+            143,
+            "agy".into(),
+            "SessionStart".into(),
+            &root_payload,
+            || true,
+            || None,
+            Some(&home),
+        );
+        let out = root.session_output.expect("root SessionStart output");
+        assert!(out.contains("injectSteps"), "{out}");
+        assert!(out.contains("143"), "{out}");
+        assert!(matches!(
+            root.request,
+            Some(Request::AgentHook {
+                pane: 143,
+                ref agent,
+                ref event,
+                session_id: Some(ref sid),
+                ..
+            }) if agent == "agy" && event == "session-start" && sid == "root-conv"
+        ));
+
+        // Whitespace `message` does not shadow `last_user_input`, and `conversation_id` is parsed.
+        let snake_root_payload = serde_json::json!({
+            "conversation_id": "root-conv",
+            "message": "   ",
+            "last_user_input": "Fix snake_case parity",
+        });
+        let snake_root = prepare_agent_hook(
+            143,
+            "agy".into(),
+            "PreInvocation".into(),
+            &snake_root_payload,
+            || true,
+            || None,
+            Some(&home),
+        );
+        assert!(matches!(
+            snake_root.request,
+            Some(Request::AgentHook {
+                pane: 143,
+                ref agent,
+                ref event,
+                session_id: Some(ref sid),
+                message: Some(ref msg),
+                ..
+            }) if agent == "agy"
+                && event == "prompt-submit"
+                && sid == "root-conv"
+                && msg == "Fix snake_case parity"
+        ));
+
+        drop(root_lock);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

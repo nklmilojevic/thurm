@@ -90,31 +90,7 @@ fn agy_transcript_path(
     home: Option<&Path>,
 ) -> Option<PathBuf> {
     let id = safe_session_id(session_id)?;
-    let app_dir = hook_path
-        .and_then(|p| {
-            Path::new(p)
-                .ancestors()
-                .find(|a| {
-                    matches!(
-                        a.file_name().and_then(|n| n.to_str()),
-                        Some("brain" | "annotations")
-                    )
-                })
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-        })
-        .or_else(|| {
-            let h = home?;
-            let cli = h.join(".gemini/antigravity-cli");
-            if cli.is_dir() {
-                return Some(cli);
-            }
-            let app = h.join(".gemini/antigravity");
-            if app.is_dir() {
-                return Some(app);
-            }
-            Some(cli)
-        })?;
+    let app_dir = thurm_config::hooks::agy_app_dir_with_home(hook_path, home)?;
     Some(
         app_dir
             .join("brain")
@@ -182,19 +158,7 @@ fn find_codex_rollout(dir: &Path, session_id: &str, budget: usize) -> Option<Pat
     None
 }
 
-fn safe_session_id(session_id: Option<&str>) -> Option<&str> {
-    let id = session_id?.trim();
-    if id.is_empty()
-        || id == "."
-        || id.contains('/')
-        || id.contains('\\')
-        || id.contains("..")
-        || id.contains('\0')
-    {
-        return None;
-    }
-    Some(id)
-}
+use thurm_config::hooks::safe_agy_session_id as safe_session_id;
 
 /// Snapshot of parser state immediately before a JSONL line so [`AgentStream::page`] can
 /// seek near `before_seq` when scrolling past the in-memory tail window.

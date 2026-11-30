@@ -79,38 +79,15 @@ enum Entry {
 }
 
 /// Path to Antigravity's per-conversation annotation file (`annotations/<conversationId>.pbtxt`),
-/// derived from the hook's `transcriptPath` (parent of `brain/`) or `~/.gemini/antigravity-cli`.
+/// derived from the hook's `transcriptPath` (parent of `brain/` or `annotations/`) or
+/// `~/.gemini/antigravity-cli`.
 pub fn agy_annotation_path(
     transcript_path: Option<&str>,
     session_id: Option<&str>,
 ) -> Option<PathBuf> {
-    let id = session_id?.trim();
-    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
-        return None;
-    }
-    let app_dir = transcript_path
-        .and_then(|p| {
-            Path::new(p)
-                .ancestors()
-                .find(|a| a.file_name().and_then(|n| n.to_str()) == Some("brain"))
-                .and_then(Path::parent)
-                .map(Path::to_path_buf)
-        })
-        .or_else(default_agy_app_dir)?;
+    let id = thurm_config::hooks::safe_agy_session_id(session_id)?;
+    let app_dir = thurm_config::hooks::agy_app_dir(transcript_path)?;
     Some(app_dir.join("annotations").join(format!("{id}.pbtxt")))
-}
-
-fn default_agy_app_dir() -> Option<PathBuf> {
-    let home = PathBuf::from(std::env::var_os("HOME")?);
-    let cli = home.join(".gemini/antigravity-cli");
-    if cli.is_dir() {
-        return Some(cli);
-    }
-    let app = home.join(".gemini/antigravity");
-    if app.is_dir() {
-        return Some(app);
-    }
-    Some(cli)
 }
 
 impl TitleReader {

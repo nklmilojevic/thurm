@@ -1029,6 +1029,19 @@ impl Daemon {
                 transcript_path,
                 pgrp,
             } => {
+                if agent == "agy" && event != "session-title" {
+                    self.pane(pane)
+                        .ok_or_else(|| format!("no such pane: {pane}"))?;
+                    if thurm_config::hooks::is_agy_subagent(
+                        None,
+                        &event,
+                        session_id.as_deref(),
+                        message.as_deref(),
+                        transcript_path.as_deref(),
+                    ) {
+                        return Ok(Response::Ok);
+                    }
+                }
                 enum HookPhase {
                     Done(bool),
                     Poll {
