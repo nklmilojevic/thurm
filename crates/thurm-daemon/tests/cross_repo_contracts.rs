@@ -588,16 +588,28 @@ fn pane_info_activity_agent_state_and_metadata_wire_contract() {
         restored: false,
         progress: Some(progress),
         git: Some(git_info),
-        programs: vec![ProgramRecord {
-            id: "build".into(),
-            state: ProgramState::Working,
-            kind: None,
-            progress: Some(50),
-            app: Some("cargo".into()),
-            title: Some("Build".into()),
-            message: Some("Compiling".into()),
-            seen: false,
-        }],
+        programs: vec![
+            ProgramRecord {
+                id: "build".into(),
+                state: ProgramState::Working,
+                kind: None,
+                progress: Some(50),
+                app: Some("cargo".into()),
+                title: Some("Build".into()),
+                message: Some("Compiling".into()),
+                seen: false,
+            },
+            ProgramRecord {
+                id: "deploy".into(),
+                state: ProgramState::Blocked,
+                kind: Some(thurm_proto::BlockedKind::Permission),
+                progress: Some(75),
+                app: Some("terraform".into()),
+                title: Some("Prod".into()),
+                message: Some("Apply?".into()),
+                seen: false,
+            },
+        ],
         program: Some(program),
     };
 

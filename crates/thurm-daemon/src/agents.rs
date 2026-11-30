@@ -13,7 +13,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use thurm_config::AgentDef;
+use thurm_config::{AgentDef, NoticeState};
 use thurm_proto::{AgentState, AgentStatus, ProcessInfo};
 
 use crate::transcript::TitleReader;
@@ -645,6 +645,12 @@ impl AgentTracker {
         }
         let next = Some(self.with_ai(self.with_hook(base, self.screen_certain)));
         self.set(next)
+    }
+
+    /// The notification-matrix state for `state` in this pane (considering both interactive
+    /// hook permission prompts and OSC 7501 `BlockedKind`).
+    pub fn notice_state_for(&self, state: Option<&AgentState>) -> Option<NoticeState> {
+        state.map(|a| NoticeState::of(a.status, a.permission.is_some(), self.program_blocked_kind()))
     }
 
     /// Whether the hooked agent's process group is the pane's foreground.

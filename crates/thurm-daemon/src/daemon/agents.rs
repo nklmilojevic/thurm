@@ -125,11 +125,20 @@ impl Daemon {
         records: Vec<ProgramRecord>,
     ) -> Vec<Outgoing> {
         let before = st.info.agent.clone();
-        if !self.apply_programs(st, records) {
+        let before_notice = st.agent.notice_state_for(before.as_ref());
+        let agent_changed = self.apply_programs(st, records);
+        let after_notice = st.agent.notice_state_for(st.info.agent.as_ref());
+        if !agent_changed && before_notice == after_notice {
             return Vec::new();
         }
-        let mut events =
-            self.agent_notifications(pane, st, before.as_ref(), st.info.agent.as_ref());
+        let mut events = self.agent_notifications_with_notice(
+            pane,
+            st,
+            before.as_ref(),
+            before_notice,
+            st.info.agent.as_ref(),
+            after_notice,
+        );
         // A program can change its status as fast as it writes.
         let now = Instant::now();
         st.program_alerts
@@ -349,11 +358,25 @@ impl Daemon {
 
     /// Whether an agent going from `before` to `after` is news: it entered another state of the
     /// notification matrix, or showed a permission prompt it did not show before.
+    #[cfg(test)]
     pub(super) fn is_agent_news(before: Option<&AgentState>, after: &AgentState) -> bool {
-        let state = |a: &AgentState| NoticeState::of(a.status, a.permission.is_some());
-        let new_prompt =
-            after.permission.is_some() && after.permission != before.and_then(|b| b.permission);
-        before.map(state) != Some(state(after)) || new_prompt
+        let state = |a: &AgentState| NoticeState::of(a.status, a.permission.is_some(), None);
+        Self::is_agent_news_for(
+            before.map(state),
+            before.and_then(|b| b.permission),
+            state(after),
+            after.permission,
+        )
+    }
+
+    pub(super) fn is_agent_news_for(
+        before_notice: Option<NoticeState>,
+        before_permission: Option<u64>,
+        after_notice: NoticeState,
+        after_permission: Option<u64>,
+    ) -> bool {
+        let new_prompt = after_permission.is_some() && after_permission != before_permission;
+        before_notice != Some(after_notice) || new_prompt
     }
 
     /// Notifications for an agent entering a state of the notification matrix
@@ -367,6 +390,20 @@ impl Daemon {
         before: Option<&AgentState>,
         after: Option<&AgentState>,
     ) -> Vec<Outgoing> {
+        let before_notice = st.agent.notice_state_for(before);
+        let after_notice = st.agent.notice_state_for(after);
+        self.agent_notifications_with_notice(pane, st, before, before_notice, after, after_notice)
+    }
+
+    pub(super) fn agent_notifications_with_notice(
+        &self,
+        pane: PaneId,
+        st: &PaneState,
+        before: Option<&AgentState>,
+        before_notice: Option<NoticeState>,
+        after: Option<&AgentState>,
+        after_notice: Option<NoticeState>,
+    ) -> Vec<Outgoing> {
         let (n, ai_cfg) = {
             let c = self.config.read();
             (c.notifications.clone(), c.ai.clone())
@@ -374,10 +411,16 @@ impl Daemon {
         let Some(a) = after else {
             return Vec::new();
         };
-        if !Self::is_agent_news(before, a) {
+        let state = after_notice
+            .unwrap_or_else(|| NoticeState::of(a.status, a.permission.is_some(), None));
+        if !Self::is_agent_news_for(
+            before_notice,
+            before.and_then(|b| b.permission),
+            state,
+            a.permission,
+        ) {
             return Vec::new();
         }
-        let state = NoticeState::of(a.status, a.permission.is_some());
         let mut info = st.info.clone();
         info.agent = Some(a.clone());
         self.emit(

@@ -242,3 +242,45 @@ fn a_quick_job_reports_and_exits_leaves_no_status() {
         i.programs.is_empty() && i.agent.is_none()
     });
 }
+
+#[test]
+fn blocked_kind_transition_from_question_to_permission_notifies_again() {
+    let env = Env::new("program-blocked-kind");
+    let _d = env.start();
+    let (c, rx) = env.connect();
+    let pane = create(&c, &env.dir);
+
+    // "Sure?" with kind=question -> Waiting notification.
+    run(
+        &c,
+        pane,
+        r"printf '\033]7501;state=blocked:kind=question:app=terraform:msg=U3VyZT8=\033\\'",
+    );
+    let i = wait_info(&c, pane, "question blocked", |i| {
+        i.programs
+            .first()
+            .is_some_and(|r| r.kind == Some(BlockedKind::Question))
+    });
+    assert_eq!(i.agent.as_ref().and_then(|a| a.permission), None);
+    assert_eq!(
+        next_notification(&rx, pane),
+        ("terraform".into(), "Sure?".into())
+    );
+
+    // Transition kind=question -> kind=permission with identical message: still notifies!
+    run(
+        &c,
+        pane,
+        r"printf '\033]7501;state=blocked:kind=permission:app=terraform:msg=U3VyZT8=\033\\'",
+    );
+    let i = wait_info(&c, pane, "permission blocked", |i| {
+        i.programs
+            .first()
+            .is_some_and(|r| r.kind == Some(BlockedKind::Permission))
+    });
+    assert_eq!(i.agent.as_ref().and_then(|a| a.permission), None);
+    assert_eq!(
+        next_notification(&rx, pane),
+        ("terraform".into(), "Sure?".into())
+    );
+}

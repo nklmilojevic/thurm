@@ -481,6 +481,24 @@ fn a_prompt_going_away_while_still_waiting_is_news() {
         Some(&working),
         &agent(AgentStatus::Working, None)
     ));
+    assert!(Daemon::is_agent_news_for(
+        Some(NoticeState::Waiting),
+        None,
+        NoticeState::Blocked,
+        None
+    ));
+    assert!(Daemon::is_agent_news_for(
+        Some(NoticeState::Blocked),
+        None,
+        NoticeState::Waiting,
+        None
+    ));
+    assert!(!Daemon::is_agent_news_for(
+        Some(NoticeState::Blocked),
+        None,
+        NoticeState::Blocked,
+        None
+    ));
 }
 
 #[test]
@@ -3038,5 +3056,191 @@ fn agent_hook_phase_1_broadcasts_dead_report_owner_invalidation_before_poll() {
     );
 
     daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing_permission_id() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let dir = test_dir("osc7501-blocked-kind");
+    let hook_log = dir.join("hooks.log");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (tx, rx) = crossbeam_channel::unbounded::<String>();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = reader.read_exact(&mut body);
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+        }
+    });
+
+    let mut cfg = Config::default();
+    cfg.push.relay = relay.clone();
+    cfg.on.push(EventHook {
+        event: HookEvent::Agent(NoticeState::Blocked).name().into(),
+        exec: vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo blocked >> {}", hook_log.display()),
+        ],
+        min_secs: 0,
+    });
+    cfg.on.push(EventHook {
+        event: HookEvent::Agent(NoticeState::Waiting).name().into(),
+        exec: vec![
+            "sh".into(),
+            "-c".into(),
+            format!("echo waiting >> {}", hook_log.display()),
+        ],
+        min_secs: 0,
+    });
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    daemon
+        .push
+        .register(crate::push::Device {
+            device: "d1".into(),
+            relay,
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+        })
+        .unwrap();
+
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    let rec = |kind: Option<thurm_proto::BlockedKind>, msg: &str| thurm_proto::ProgramRecord {
+        id: "deploy".into(),
+        state: thurm_proto::ProgramState::Blocked,
+        kind,
+        progress: Some(50),
+        app: Some("terraform".into()),
+        title: Some("Prod".into()),
+        message: Some(msg.into()),
+        seen: false,
+    };
+
+    // 1. Question -> Waiting (NoticeKind::NeedsInput, hook agent_waiting).
+    let events = {
+        let p = daemon.pane(pane).unwrap();
+        let mut st = p.state.lock();
+        daemon.sync_programs(
+            pane,
+            &mut st,
+            vec![rec(Some(thurm_proto::BlockedKind::Question), "Proceed?")],
+        )
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].push_kind, Some(crate::push::NoticeKind::NeedsInput));
+    assert!(matches!(
+        &events[0].event,
+        Event::NotifyPrompt {
+            body,
+            permission: None,
+            request: None,
+            ..
+        } if body == "Prod: Proceed?"
+    ));
+    for ev in events {
+        daemon.broadcast_outgoing(ev, true);
+    }
+    let raw = rx.recv_timeout(Duration::from_secs(10)).expect("waiting push");
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(json["body"], "is waiting for input");
+    assert!(json["permission"].is_null(), "PUSH-1 violated: {raw}");
+
+    // 2. Question -> Permission with identical message/title/app still notifies and promotes to Blocked.
+    let events = {
+        let p = daemon.pane(pane).unwrap();
+        let mut st = p.state.lock();
+        daemon.sync_programs(
+            pane,
+            &mut st,
+            vec![rec(Some(thurm_proto::BlockedKind::Permission), "Proceed?")],
+        )
+    };
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].push_kind, Some(crate::push::NoticeKind::Permission));
+    assert!(matches!(
+        &events[0].event,
+        Event::NotifyPrompt {
+            permission: None,
+            request: None,
+            ..
+        }
+    ));
+
+    // 3. On a fresh pane (outside the 30s push quiet window), BlockedKind::Permission pushes
+    //    `NoticeKind::Permission` copy ("asks for permission") with `permission: null` (PUSH-1).
+    let pane2 = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let events2 = {
+        let p = daemon.pane(pane2).unwrap();
+        let mut st = p.state.lock();
+        daemon.sync_programs(
+            pane2,
+            &mut st,
+            vec![rec(Some(thurm_proto::BlockedKind::Permission), "Approve?")],
+        )
+    };
+    assert_eq!(events2.len(), 1);
+    assert_eq!(
+        events2[0].push_kind,
+        Some(crate::push::NoticeKind::Permission)
+    );
+    for ev in events2 {
+        daemon.broadcast_outgoing(ev, true);
+    }
+    let raw = rx.recv_timeout(Duration::from_secs(10)).expect("permission push");
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(json["body"], "asks for permission");
+    assert!(json["permission"].is_null(), "PUSH-1 violated: {raw}");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let logged = std::fs::read_to_string(&hook_log).unwrap_or_default();
+        if logged.lines().collect::<Vec<_>>() == ["waiting", "blocked", "blocked"] {
+            break;
+        }
+        assert!(Instant::now() < deadline, "unexpected hook log: {logged:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    daemon.close_pane(pane);
+    daemon.close_pane(pane2);
     let _ = std::fs::remove_dir_all(&dir);
 }

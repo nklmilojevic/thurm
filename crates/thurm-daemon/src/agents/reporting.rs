@@ -407,10 +407,17 @@ impl AgentTracker {
             rules.push("program notification requested attention".into());
         }
         if let Some(p) = &self.program {
-            rules.push(format!(
-                "program status (OSC 7501): {} {:?}",
-                p.kind, p.status
-            ));
+            if let Some(bk) = p.blocked_kind {
+                rules.push(format!(
+                    "program status (OSC 7501): {} {:?} ({:?})",
+                    p.kind, p.status, bk
+                ));
+            } else {
+                rules.push(format!(
+                    "program status (OSC 7501): {} {:?}",
+                    p.kind, p.status
+                ));
+            }
         }
         let source = if self.current.is_none() {
             "none"

@@ -28,6 +28,7 @@ final class PaneHeader: NSView {
     private let icon = NSImageView()
     private let dot = NSView()
     private let title = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(labelWithString: "")
     private let buttons = NSStackView()
     private var splitButtons: [NSButton] = []
     private var floatButton: NSButton?
@@ -54,6 +55,12 @@ final class PaneHeader: NSView {
         title.lineBreakMode = .byTruncatingTail
         title.maximumNumberOfLines = 1
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        statusLabel.font = .systemFont(ofSize: 11, weight: .regular)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.maximumNumberOfLines = 1
+        statusLabel.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
+        statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        statusLabel.isHidden = true
         buttons.orientation = .horizontal
         buttons.spacing = 0
         for (symbol, label, action) in [
@@ -77,7 +84,7 @@ final class PaneHeader: NSView {
             if action == #selector(toggleFloat) { floatButton = b }
             if action == #selector(minimize) { minimizeButton = b }
         }
-        for v in [icon, dot, title, buttons] as [NSView] {
+        for v in [icon, dot, title, statusLabel, buttons] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
@@ -92,6 +99,9 @@ final class PaneHeader: NSView {
             dot.bottomAnchor.constraint(equalTo: icon.bottomAnchor, constant: 1),
             title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
             title.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusLabel.leadingAnchor.constraint(equalTo: title.trailingAnchor, constant: 8),
+            statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -8),
             title.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -8),
             buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             buttons.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -117,13 +127,20 @@ final class PaneHeader: NSView {
         }
         let text = Self.title(of: pane, info: info)
         if title.stringValue != text { title.stringValue = text }
-        toolTip = [text, info?.cwd].compactMap { $0 }.joined(separator: "\n")
+        let summary = Self.programSummary(info: info)
+        if statusLabel.stringValue != (summary ?? "") { statusLabel.stringValue = summary ?? "" }
+        let hideStatus = summary == nil
+        if statusLabel.isHidden != hideStatus { statusLabel.isHidden = hideStatus }
+        setAccessibilityValue(summary)
+        let tipLines = [text, info?.cwd] + Self.programTooltipLines(info: info).map { Optional($0) }
+        toolTip = tipLines.compactMap { $0 }.joined(separator: "\n")
         if content?.isFloating(pane) == true || content?.canMoveSplit(pane) == true {
             toolTip = (toolTip ?? "") + "\nHold Command + Option and drag inside the pane to move it."
         }
 
         let fg = colorFromRGB(cfg.theme.foreground)
         title.textColor = focused ? cfg.chrome.contentPrimary : cfg.chrome.contentSecondary
+        statusLabel.textColor = info?.blockedKind == .permission ? cfg.chrome.warning : cfg.chrome.contentTertiary
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
         for case let b as HeaderButton in buttons.arrangedSubviews {
             b.tint = fg.withAlphaComponent(focused ? 0.45 : 0.3)
@@ -153,6 +170,57 @@ final class PaneHeader: NSView {
         if let agent = info?.agent, text.isEmpty || text == "Thurm" { text = agent.name }
         if pane.isRemote { text = "\(pane.host) · \(text)" }
         return text
+    }
+
+    /// Concise summary of the pane's leading OSC 7501 program record (`kind`, `title`/`message`, `progress`).
+    static func programSummary(info: PaneInfo?) -> String? {
+        guard let lead = info?.leadProgram else { return nil }
+        var parts: [String] = []
+        if lead.state == .blocked, let kind = lead.kind {
+            parts.append(kind.label)
+        }
+        if let text = lead.displayText {
+            if parts.last != text {
+                parts.append(text)
+            }
+        } else if !lead.id.isEmpty {
+            parts.append(lead.id)
+        }
+        if let progress = lead.progress {
+            parts.append("\(progress)%")
+        }
+        if parts.isEmpty {
+            return lead.state.rawValue
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Detailed lines for `PaneHeader.toolTip` surfacing each active OSC 7501 record's
+    /// `id`, `state`, `blockedKind`, `progress`, `title`, and `message`.
+    static func programTooltipLines(info: PaneInfo?) -> [String] {
+        guard let programs = info?.programs, !programs.isEmpty else { return [] }
+        let active = programs.filter { !$0.seen }
+        let records = active.isEmpty ? programs : active
+        return records.reversed().map { record in
+            let scope = record.id.isEmpty ? (record.app ?? "program") : record.id
+            var tags: [String] = []
+            if record.state == .blocked, let kind = record.kind {
+                tags.append("blocked (\(kind.rawValue))")
+            } else {
+                tags.append(record.state.rawValue)
+            }
+            if let progress = record.progress {
+                tags.append("\(progress)%")
+            }
+            if record.seen {
+                tags.append("seen")
+            }
+            let prefix = "\(scope) [\(tags.joined(separator: ", "))]"
+            if let text = record.displayText {
+                return "\(prefix) \(text)"
+            }
+            return prefix
+        }
     }
 
     override func mouseDown(with event: NSEvent) {

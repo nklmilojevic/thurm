@@ -16,19 +16,35 @@ struct StateNotice: Equatable, Sendable {
 }
 
 extension AgentState {
-    var noticeState: NoticeState {
+    func noticeState(blockedKind: BlockedKind?) -> NoticeState {
         switch status {
         case .working: return .working
         case .idle: return .idle
-        case .needsInput: return permission == nil ? .waiting : .blocked
+        case .needsInput:
+            return (permission != nil || blockedKind == .permission) ? .blocked : .waiting
         case .done: return .finished
         case .error: return .failed
         }
+    }
+
+    var noticeState: NoticeState {
+        noticeState(blockedKind: nil)
+    }
+}
+
+extension PaneInfo {
+    var noticeState: NoticeState? {
+        agent?.noticeState(blockedKind: blockedKind)
     }
 }
 
 extension AppConfig {
     func notice(for agent: AgentState) -> StateNotice { notices[agent.noticeState] ?? StateNotice() }
+
+    func notice(for info: PaneInfo) -> StateNotice {
+        guard let state = info.noticeState else { return StateNotice() }
+        return notices[state] ?? StateNotice()
+    }
 }
 
 /// Desktop notifications through UNUserNotificationCenter. Only works for a real, bundled and

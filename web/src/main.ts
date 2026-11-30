@@ -8,10 +8,166 @@ import { PaneView, measure, type DrawMeta, type Metrics } from "./render";
 
 declare const __CLOCK_URL__: string;
 
-type PaneInfo = { id: number; title: string; agent?: { status: string; name: string; permission?: number | null } | null };
+export type ProgramState = "idle" | "working" | "done" | "blocked" | "error";
+export type BlockedKind = "permission" | "question" | "auth";
+export type ProgramRecord = {
+  id: string;
+  state: ProgramState | string;
+  kind?: BlockedKind | string | null;
+  progress?: number | null;
+  app?: string | null;
+  title?: string | null;
+  message?: string | null;
+  seen?: boolean;
+};
+
+export type PaneInfo = {
+  id: number;
+  title: string;
+  agent?: {
+    status: string;
+    name: string;
+    permission?: number | null;
+    message?: string | null;
+    topic?: string | null;
+  } | null;
+  programs?: ProgramRecord[];
+};
+
+const PROGRAM_RANK: Record<string, number> = {
+  blocked: 4,
+  error: 3,
+  working: 2,
+  done: 1,
+  idle: 0,
+};
+
+export function clampProgress(value: number | null | undefined): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  return Math.round(Math.min(100, Math.max(0, value)));
+}
+
+export function normalizeBlockedKind(kind: string | null | undefined): BlockedKind | null {
+  return kind === "permission" || kind === "question" || kind === "auth" ? kind : null;
+}
+
+export function blockedKindLabel(kind: string | null | undefined): string | null {
+  switch (normalizeBlockedKind(kind)) {
+    case "permission":
+      return "Needs permission";
+    case "question":
+      return "Question";
+    case "auth":
+      return "Authentication required";
+    default:
+      return null;
+  }
+}
+
+export function programDisplayText(r: ProgramRecord): string | null {
+  const title = r.title?.trim() || null;
+  const message = r.message?.trim() || null;
+  if (r.id && title && message) return `${title}: ${message}`;
+  if (r.id && title) return title;
+  return message ?? title;
+}
+
+export function leadProgram(p?: PaneInfo): ProgramRecord | null {
+  const records = p?.programs ?? [];
+  let best: { rank: number; index: number; record: ProgramRecord } | null = null;
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i];
+    if (record.seen) continue;
+    const rank = PROGRAM_RANK[record.state];
+    if (rank === undefined) continue;
+    if (!best || rank > best.rank || (rank === best.rank && i > best.index)) {
+      best = { rank, index: i, record };
+    }
+  }
+  return best?.record ?? null;
+}
+
+export function programBlockedKind(p?: PaneInfo): BlockedKind | null {
+  const lead = leadProgram(p);
+  if (!lead || lead.state !== "blocked") return null;
+  return normalizeBlockedKind(lead.kind);
+}
+
+export function formatProgramSummary(r: ProgramRecord): string {
+  const parts: string[] = [];
+  if (r.state === "blocked") {
+    const label = blockedKindLabel(r.kind);
+    if (label) parts.push(label);
+  }
+  const text = programDisplayText(r);
+  if (text) {
+    if (parts[parts.length - 1] !== text) parts.push(text);
+  } else if (r.id) {
+    parts.push(r.id);
+  } else if (r.app) {
+    parts.push(r.app);
+  }
+  const pct = clampProgress(r.progress);
+  if (pct !== null) parts.push(`${pct}%`);
+  return parts.join(" · ") || r.state;
+}
+
+export function formatProgramTooltip(p?: PaneInfo): string {
+  const records = (p?.programs ?? []).filter((r) => !r.seen);
+  if (records.length === 0) return "";
+  return [...records]
+    .reverse()
+    .map((r) => {
+      const scope = r.id || r.app || "program";
+      const tags: string[] = [];
+      const kind = r.state === "blocked" ? normalizeBlockedKind(r.kind) : null;
+      tags.push(kind ? `blocked (${kind})` : r.state);
+      const pct = clampProgress(r.progress);
+      if (pct !== null) tags.push(`${pct}%`);
+      const text = programDisplayText(r);
+      return text ? `${scope} [${tags.join(", ")}] ${text}` : `${scope} [${tags.join(", ")}]`;
+    })
+    .join("\n");
+}
+
+export function tabAgentState(
+  t: Tab,
+  infoMap: Map<number, PaneInfo>,
+): { status: string | null; blockedKind: BlockedKind | null; lead: ProgramRecord | null; tooltip: string } {
+  let status: string | null = null;
+  let bestPane: PaneInfo | undefined;
+  let bestLead: ProgramRecord | null = null;
+  let bestLeadRank = -1;
+  const tips: string[] = [];
+  for (const id of leaves(t.root)) {
+    const info = infoMap.get(id);
+    const s = info?.agent?.status;
+    if (s && (status === null || STATUS_RANK[s] > STATUS_RANK[status])) status = s;
+    const lead = leadProgram(info);
+    if (lead) {
+      const r = PROGRAM_RANK[lead.state] ?? -1;
+      const isPermission = lead.state === "blocked" && normalizeBlockedKind(lead.kind) === "permission";
+      const bestIsPermission =
+        bestLead !== null && bestLead.state === "blocked" && normalizeBlockedKind(bestLead.kind) === "permission";
+      if (r > bestLeadRank || (r === bestLeadRank && (isPermission || !bestIsPermission))) {
+        bestLeadRank = r;
+        bestLead = lead;
+        bestPane = info;
+      }
+    }
+    const tip = formatProgramTooltip(info);
+    if (tip) tips.push(tip);
+  }
+  return {
+    status,
+    blockedKind: programBlockedKind(bestPane),
+    lead: bestLead,
+    tooltip: tips.join("\n"),
+  };
+}
 
 const $ = (id: string) => document.getElementById(id)!;
-const panesEl = $("panes");
+let panesEl: HTMLElement;
 const FONT_FAMILY = '"JetBrains Mono", ui-monospace, monospace';
 
 const prefs = (() => {
@@ -38,30 +194,8 @@ let connectedOnce = false;
 let compatible = true;
 let sessions = 0;
 
-const conn = new Conn(incoming, (state, detail) => {
-  if (state === "connected") sessions++;
-  const s = $("status");
-  s.textContent = state === "connected" ? "connected" : state === "connecting" ? "connecting" : `offline${detail ? ` (${detail})` : ""}`;
-  s.className = `status ${state === "connected" ? "ok" : state === "closed" ? "error" : ""}`;
-  if (state === "closed") {
-    // A new session subscribes again, and focuses again.
-    for (const [pane, v] of views) {
-      v.el.remove();
-      views.delete(pane);
-    }
-    focusedPane = null;
-  }
-});
-
-const input = new Input(
-  conn,
-  () => {
-    const v = focusedPane === null ? undefined : views.get(focusedPane);
-    return v && focusedPane !== null ? { pane: focusedPane, view: v.view } : null;
-  },
-  () => {},
-  (text) => showPreedit(text),
-);
+let conn: Conn;
+let input: Input;
 
 function banner(text: string | null) {
   const b = $("banner");
@@ -128,6 +262,7 @@ async function loadPanes() {
     const r = (await conn.request("ListPanes")) as { Panes?: PaneInfo[] };
     infos.clear();
     for (const p of r.Panes ?? []) infos.set(p.id, p);
+    renderProgramStatus();
   } catch {
     // Shown as a closed connection.
   }
@@ -155,15 +290,6 @@ async function loadLayout() {
 const STATUS_RANK: Record<string, number> = { NeedsInput: 4, Error: 3, Working: 2, Done: 1, Idle: 0 };
 const statusClass = (s: string) => s.replace(/[A-Z]/g, (c, i) => (i ? "-" : "") + c.toLowerCase());
 
-function tabStatus(t: Tab): string | null {
-  let best: string | null = null;
-  for (const id of leaves(t.root)) {
-    const s = infos.get(id)?.agent?.status;
-    if (s && (best === null || STATUS_RANK[s] > STATUS_RANK[best])) best = s;
-  }
-  return best;
-}
-
 function tabTitle(t: Tab): string {
   return t.title || infos.get(t.focused)?.title || infos.get(leaves(t.root)[0])?.title || "Terminal";
 }
@@ -183,13 +309,30 @@ function renderTabs() {
     const b = document.createElement("button");
     b.type = "button";
     b.className = `tab${i === selected ? " selected" : ""}`;
-    const status = tabStatus(t);
+    const state = tabAgentState(t, infos);
+    const status = state.status;
     const dot = document.createElement("span");
-    dot.className = `agent ${status ? statusClass(status) : ""}`;
+    dot.className = `agent ${status ? statusClass(status) : ""}${state.blockedKind ? ` blocked-${state.blockedKind}` : ""}`;
     const title = document.createElement("span");
     title.className = "title";
     title.textContent = tabTitle(t);
     b.append(dot, title);
+    if (state.lead) {
+      const metaParts: string[] = [];
+      if (state.blockedKind) {
+        const label = blockedKindLabel(state.blockedKind);
+        if (label) metaParts.push(label);
+      }
+      const pct = clampProgress(state.lead.progress);
+      if (pct !== null) metaParts.push(`${pct}%`);
+      if (metaParts.length > 0) {
+        const meta = document.createElement("span");
+        meta.className = "tab-meta";
+        meta.textContent = metaParts.join(" · ");
+        b.append(meta);
+      }
+    }
+    if (state.tooltip) b.title = state.tooltip;
     b.onclick = () => {
       selected = i;
       renderTabs();
@@ -197,6 +340,61 @@ function renderTabs() {
     };
     nav.append(b);
   });
+}
+
+function renderProgramStatus() {
+  const sidebar = document.getElementById("sidebar");
+  const noticesEl = document.getElementById("notices");
+  if (!sidebar || !noticesEl) return;
+  let box = document.getElementById("program-status");
+  const info = focusedPane === null ? undefined : infos.get(focusedPane);
+  const records = (info?.programs ?? []).filter((r) => !r.seen);
+  if (records.length === 0) {
+    if (box) {
+      box.replaceChildren();
+      box.hidden = true;
+    }
+    return;
+  }
+  if (!box) {
+    box = document.createElement("section");
+    box.id = "program-status";
+    box.setAttribute("aria-label", "Program status");
+    sidebar.insertBefore(box, noticesEl);
+  }
+  box.hidden = false;
+  box.replaceChildren();
+  for (const r of [...records].reverse()) {
+    const row = document.createElement("div");
+    row.className = "program-record";
+    row.dataset.programId = r.id;
+    const head = document.createElement("div");
+    head.className = "program-head";
+    const idEl = document.createElement("span");
+    idEl.className = "program-id";
+    idEl.textContent = r.id || r.app || "program";
+    const kind = r.state === "blocked" ? normalizeBlockedKind(r.kind) : null;
+    const stateEl = document.createElement("span");
+    stateEl.className = `program-kind${kind ? ` blocked-${kind}` : ""}`;
+    stateEl.textContent = kind ? (blockedKindLabel(kind) ?? kind) : r.state;
+    head.append(idEl, stateEl);
+    const pct = clampProgress(r.progress);
+    if (pct !== null) {
+      const progEl = document.createElement("span");
+      progEl.className = "program-progress";
+      progEl.textContent = `${pct}%`;
+      head.append(progEl);
+    }
+    row.append(head);
+    const text = programDisplayText(r);
+    if (text) {
+      const textEl = document.createElement("div");
+      textEl.className = "program-text";
+      textEl.textContent = text;
+      row.append(textEl);
+    }
+    box.append(row);
+  }
 }
 
 /** Lays the selected tab out, subscribing its panes and dropping the others'. */
@@ -246,7 +444,10 @@ function showTab() {
   }
   const want = tab && rects.has(tab.focused) ? tab.focused : [...rects.keys()][0];
   if (want !== undefined && want !== focusedPane) focusPane(want);
-  if (want === undefined) focusedPane = null;
+  if (want === undefined) {
+    focusedPane = null;
+    renderProgramStatus();
+  }
 }
 
 function focusPane(pane: number) {
@@ -266,6 +467,7 @@ function focusPane(pane: number) {
     conn.with((c) => c.focus(pane, visible));
     document.title = infos.get(pane)?.title || "Thurm";
   }
+  renderProgramStatus();
   input.focus();
 }
 
@@ -348,9 +550,13 @@ function event(ev: Record<string, any> | string) {
     infos.set(p.id, p);
     // A pane new to this page: with no saved layout (no desktop app) it is a tab of its own.
     if (!known && !tabs.some((t) => leaves(t.root).includes(p.id))) void loadLayout();
-    else renderTabs();
+    else {
+      renderTabs();
+      if (p.id === focusedPane) renderProgramStatus();
+    }
   } else if (ev.PaneClosed) {
     infos.delete(ev.PaneClosed.pane);
+    if (ev.PaneClosed.pane === focusedPane) renderProgramStatus();
     void loadLayout();
   } else if (ev.Notify) {
     const n = ev.Notify;
@@ -438,6 +644,31 @@ function renderNotices() {
 }
 
 async function main() {
+  panesEl = $("panes");
+  conn = new Conn(incoming, (state, detail) => {
+    if (state === "connected") sessions++;
+    const s = $("status");
+    s.textContent = state === "connected" ? "connected" : state === "connecting" ? "connecting" : `offline${detail ? ` (${detail})` : ""}`;
+    s.className = `status ${state === "connected" ? "ok" : state === "closed" ? "error" : ""}`;
+    if (state === "closed") {
+      // A new session subscribes again, and focuses again.
+      for (const [pane, v] of views) {
+        v.el.remove();
+        views.delete(pane);
+      }
+      focusedPane = null;
+      renderProgramStatus();
+    }
+  });
+  input = new Input(
+    conn,
+    () => {
+      const v = focusedPane === null ? undefined : views.get(focusedPane);
+      return v && focusedPane !== null ? { pane: focusedPane, view: v.view } : null;
+    },
+    () => {},
+    (text) => showPreedit(text),
+  );
   await Conn.load();
   metrics = await measure(prefs.family, prefs.size);
   const clock = new Worker(__CLOCK_URL__, { type: "module" });
@@ -480,16 +711,19 @@ async function main() {
   conn.connect();
 }
 
-// For the end-to-end tests: what the page shows, without reading pixels.
-(window as any).__thurmTest = {
-  text: (pane?: number) => views.get(pane ?? focusedPane ?? -1)?.view.text.join("\n") ?? "",
-  focusedPane: () => focusedPane,
-  panes: () => [...views.keys()],
-  notices: () => notices.map((n) => ({ ...n })),
-  connected: () => conn.open,
-  sessions: () => sessions,
-  selection: () => (focusedPane === null ? "" : (conn.client?.selection_text(focusedPane) ?? "")),
-  cell: () => ({ w: metrics.cw / metrics.dpr, h: metrics.ch / metrics.dpr }),
-};
+if (typeof document !== "undefined" && typeof window !== "undefined") {
+  // For the end-to-end tests: what the page shows, without reading pixels.
+  (window as any).__thurmTest = {
+    text: (pane?: number) => views.get(pane ?? focusedPane ?? -1)?.view.text.join("\n") ?? "",
+    focusedPane: () => focusedPane,
+    panes: () => [...views.keys()],
+    notices: () => notices.map((n) => ({ ...n })),
+    programs: (pane?: number) => infos.get(pane ?? focusedPane ?? -1)?.programs ?? [],
+    connected: () => conn.open,
+    sessions: () => sessions,
+    selection: () => (focusedPane === null ? "" : (conn.client?.selection_text(focusedPane) ?? "")),
+    cell: () => ({ w: metrics.cw / metrics.dpr, h: metrics.ch / metrics.dpr }),
+  };
 
-void main();
+  void main();
+}

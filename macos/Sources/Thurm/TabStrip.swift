@@ -70,11 +70,7 @@ final class TabStrip: NSView {
         track.tabs = controller.orderedTabs.compactMap { w in
             guard let c = w.windowController as? TerminalWindowController, !c.isClosed else { return nil }
             let info = panes[c.focusedPane]
-            var status: AgentStatus?
-            for id in c.content.paneIds {
-                if let a = panes[id]?.agent, sm.config.notice(for: a).tabIndicator,
-                   status == nil || a.status.urgency > status!.urgency { status = a.status }
-            }
+            let status = Self.status(c.content.paneIds, info: panes, config: sm.config)
             let base = c.titleOverride ?? info?.displayTitle ?? "Thurm"
             return TabTrack.Tab(window: w,
                                 title: c.host == localHost ? base : "\(c.host) · \(base)",
@@ -84,6 +80,19 @@ final class TabStrip: NSView {
                                 selected: w === selected)
         }
         needsLayout = true
+    }
+
+    /// The status a tab pill shows: the most urgent of its panes' agents whose notification state
+    /// enables `tabIndicator`.
+    static func status(_ panes: [PaneKey], info: [PaneKey: PaneInfo], config: AppConfig) -> AgentStatus? {
+        var status: AgentStatus?
+        for id in panes {
+            if let pane = info[id], let a = pane.agent, config.notice(for: pane).tabIndicator,
+               status == nil || a.status.urgency > status!.urgency {
+                status = a.status
+            }
+        }
+        return status
     }
 }
 
