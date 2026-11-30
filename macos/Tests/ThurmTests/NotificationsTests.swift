@@ -85,6 +85,50 @@ final class NotificationsTests: XCTestCase {
         XCTAssertEqual(focused.last, PaneKey("studio", 9))
     }
 
+    func testHandleResponseOpensOnlyHTTPSAndHTTPURLs() {
+        var opened: [URL] = []
+        var focused: [PaneKey] = []
+
+        for allowed in [
+            "https://login.tailscale.com/a/123",
+            "http://headscale.local:8080/auth",
+            "HTTPS://login.tailscale.com/a/456",
+        ] {
+            Notifications.handleResponse(
+                userInfo: [Notifications.urlKey: allowed],
+                action: UNNotificationDefaultActionIdentifier,
+                openURL: { opened.append($0) },
+                answerPermission: { _, _, _ in false },
+                focusPane: { focused.append($0) }
+            )
+        }
+        XCTAssertEqual(opened.map(\.absoluteString), [
+            "https://login.tailscale.com/a/123",
+            "http://headscale.local:8080/auth",
+            "HTTPS://login.tailscale.com/a/456",
+        ])
+
+        opened.removeAll()
+        for rejected in [
+            "file:///Applications/Calculator.app",
+            "ssh://evil",
+            "smb://evil/share",
+            "javascript:alert(1)",
+            "thurm://pair?d=x",
+            "https:///no-host",
+        ] {
+            Notifications.handleResponse(
+                userInfo: [Notifications.urlKey: rejected, Notifications.paneKey: NSNumber(value: 1)],
+                action: UNNotificationDefaultActionIdentifier,
+                openURL: { opened.append($0) },
+                answerPermission: { _, _, _ in false },
+                focusPane: { focused.append($0) }
+            )
+        }
+        XCTAssertTrue(opened.isEmpty, "disallowed URL schemes must never be opened: \(opened)")
+        XCTAssertTrue(focused.isEmpty, "rejected URL notification must not fall through to focusPane")
+    }
+
     /// In All Hosts mode, focusing a pane from a notification switches workspaces and tabs for
     /// both local and remote hosts, including split panes in hidden workspaces.
     func testFocusPaneSwitchesWorkspacesAndTabsInAllHostsMode() throws {

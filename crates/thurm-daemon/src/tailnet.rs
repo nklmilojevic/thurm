@@ -117,10 +117,112 @@ struct Reply {
 
 type Answer = Result<TailscaleStatus, String>;
 
+enum HelperChild {
+    Spawned(std::process::Child),
+    Adopted(i32),
+    Reaped,
+}
+
+/// Coordinates reaping a helper child process between `read()` and `retire()` under a single
+/// mutex owner so neither thread can double-reap or signal a recycled PID.
+struct ChildReaper {
+    state: Mutex<HelperChild>,
+}
+
+impl ChildReaper {
+    fn spawned(child: std::process::Child) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(HelperChild::Spawned(child)),
+        })
+    }
+
+    fn adopted(pid: i32) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(HelperChild::Adopted(pid)),
+        })
+    }
+
+    fn try_reap(&self) -> bool {
+        let mut guard = self.state.lock();
+        match &mut *guard {
+            HelperChild::Reaped => true,
+            HelperChild::Spawned(child) => match child.try_wait() {
+                Ok(Some(_)) => {
+                    *guard = HelperChild::Reaped;
+                    true
+                }
+                Ok(None) => false,
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
+                    *guard = HelperChild::Reaped;
+                    true
+                }
+                Err(_) => false,
+            },
+            HelperChild::Adopted(pid) => {
+                let pid = *pid;
+                if pid <= 0 {
+                    *guard = HelperChild::Reaped;
+                    return true;
+                }
+                let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+                if r == pid
+                    || (r < 0
+                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
+                {
+                    *guard = HelperChild::Reaped;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    fn kill_and_reap(&self) {
+        let mut guard = self.state.lock();
+        match &mut *guard {
+            HelperChild::Reaped => {}
+            HelperChild::Spawned(child) => {
+                if !matches!(child.try_wait(), Ok(Some(_))) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                *guard = HelperChild::Reaped;
+            }
+            HelperChild::Adopted(pid) => {
+                let pid = *pid;
+                if pid > 0 {
+                    let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+                    let already_gone = r == pid
+                        || (r < 0
+                            && std::io::Error::last_os_error().raw_os_error()
+                                == Some(libc::ECHILD));
+                    if !already_gone {
+                        unsafe {
+                            libc::kill(pid, libc::SIGKILL);
+                            loop {
+                                let w = libc::waitpid(pid, std::ptr::null_mut(), 0);
+                                if w >= 0
+                                    || std::io::Error::last_os_error().raw_os_error()
+                                        != Some(libc::EINTR)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                *guard = HelperChild::Reaped;
+            }
+        }
+    }
+}
+
 struct Helper {
     /// Our end of the control socket.
     ctl: UnixStream,
     pid: i32,
+    reaper: Arc<ChildReaper>,
     /// Tells this helper's reader apart from a later one's.
     generation: u64,
 }
@@ -151,7 +253,7 @@ pub struct Tailnet {
     /// take effect in the order they were made (the helper runs commands in order too).
     ops: Mutex<()>,
     status: Mutex<TailscaleStatus>,
-    on_change: OnceLock<Box<dyn Fn(TailscaleStatus) + Send + Sync>>,
+    on_change: OnceLock<Arc<dyn Fn(TailscaleStatus) + Send + Sync>>,
     next_id: AtomicU64,
 }
 
@@ -176,7 +278,7 @@ impl Tailnet {
 
     /// Called with every status change.
     pub fn on_change(&self, f: impl Fn(TailscaleStatus) + Send + Sync + 'static) {
-        let _ = self.on_change.set(Box::new(f));
+        let _ = self.on_change.set(Arc::new(f));
     }
 
     pub fn status(&self) -> TailscaleStatus {
@@ -195,12 +297,17 @@ impl Tailnet {
         }
         let this = self.clone();
         // Off the caller's thread: starting the helper and the node takes a moment.
-        std::thread::spawn(move || {
-            let _ops = this.ops.lock();
-            if let Err(e) = this.apply() {
-                log::warn!("tailscale: {e}");
-            }
-        });
+        if let Err(e) = std::thread::Builder::new()
+            .name("tailnet-config".into())
+            .spawn(move || {
+                let _ops = this.ops.lock();
+                if let Err(e) = this.apply() {
+                    log::warn!("tailscale: {e}");
+                }
+            })
+        {
+            log::warn!("tailscale: spawning config thread: {e}");
+        }
     }
 
     /// Serve as the embedded node (`Request::TailscaleEnable`).
@@ -262,8 +369,14 @@ impl Tailnet {
     /// Stop serving as the embedded node; it stays signed in (`Request::TailscaleDisable`).
     pub fn disable(self: &Arc<Self>) -> Answer {
         let _ops = self.ops.lock();
-        self.inner.lock().want.node.enabled = false;
+        let before = {
+            let mut inner = self.inner.lock();
+            let before = inner.want.node.enabled;
+            inner.want.node.enabled = false;
+            before
+        };
         self.apply()
+            .inspect_err(|_| self.inner.lock().want.node.enabled = before)
     }
 
     /// Ask for a sign-in link (`Request::TailscaleLogin`).
@@ -298,13 +411,19 @@ impl Tailnet {
             ));
         }
         let _ops = self.ops.lock();
-        self.inner.lock().want.node.hostname = hostname.clone();
+        let before = {
+            let mut inner = self.inner.lock();
+            let before = inner.want.node.hostname.clone();
+            inner.want.node.hostname = hostname.clone();
+            before
+        };
         if self.inner.lock().helper.is_none() {
             let mut status = self.status.lock();
             status.hostname = hostname;
             return Ok(status.clone());
         }
         self.request(serde_json::json!({"cmd": "rename", "hostname": hostname}))
+            .inspect_err(|_| self.inner.lock().want.node.hostname = before)
     }
 
     /// The helper's pid and control socket, to carry through an in-place upgrade (cleared of
@@ -321,7 +440,11 @@ impl Tailnet {
         let ctl = unsafe { UnixStream::from_raw_fd(fd) };
         let _ = crate::pty::set_cloexec(fd, true);
         log::info!("tailscale: adopted helper {pid}");
-        self.attach(ctl, pid);
+        let reaper = ChildReaper::adopted(pid);
+        if let Err(e) = self.attach(ctl, pid, reaper) {
+            log::warn!("tailscale: failed to attach adopted helper {pid}: {e}");
+            return;
+        }
         // Its status before clients reconnect. A helper that fails to answer is replaced below
         // all the same: it said no build.
         if let Err(e) = self.request(serde_json::json!({"cmd": "status"})) {
@@ -329,26 +452,31 @@ impl Tailnet {
         }
         let this = self.clone();
         // Off the caller's thread: hashing the helper and replacing it take a moment.
-        std::thread::spawn(move || {
-            let _ops = this.ops.lock();
-            let installed = match Self::helper_path()
-                .and_then(|p| file_build(&p).map_err(|e| format!("reading {}: {e}", p.display())))
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    log::warn!("tailscale: keeping helper {pid}: {e}");
+        if let Err(e) = std::thread::Builder::new()
+            .name("tailnet-adopt".into())
+            .spawn(move || {
+                let _ops = this.ops.lock();
+                let installed = match Self::helper_path().and_then(|p| {
+                    file_build(&p).map_err(|e| format!("reading {}: {e}", p.display()))
+                }) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        log::warn!("tailscale: keeping helper {pid}: {e}");
+                        return;
+                    }
+                };
+                if !outdated(this.inner.lock().build.as_deref(), &installed) {
                     return;
                 }
-            };
-            if !outdated(this.inner.lock().build.as_deref(), &installed) {
-                return;
-            }
-            log::info!("tailscale: helper {pid} is older than the installed one; replacing it");
-            this.retire();
-            if let Err(e) = this.apply() {
-                log::warn!("tailscale: {e}");
-            }
-        });
+                log::info!("tailscale: helper {pid} is older than the installed one; replacing it");
+                this.retire();
+                if let Err(e) = this.apply() {
+                    log::warn!("tailscale: {e}");
+                }
+            })
+        {
+            log::warn!("tailscale: spawning adopt thread: {e}");
+        }
     }
 
     /// Stops the running helper and waits until it has exited, without starting another: the
@@ -369,17 +497,12 @@ impl Tailnet {
         let _ = helper.ctl.shutdown(Shutdown::Both);
         let deadline = Instant::now() + RETIRE_TIMEOUT;
         loop {
-            // Gone once reaped, here or by its reader (-1).
-            let r = unsafe { libc::waitpid(helper.pid, std::ptr::null_mut(), libc::WNOHANG) };
-            if r != 0 {
+            if helper.reaper.try_reap() {
                 return;
             }
             if Instant::now() >= deadline {
                 log::warn!("tailscale: helper {} did not stop; killing it", helper.pid);
-                unsafe {
-                    libc::kill(helper.pid, libc::SIGKILL);
-                    libc::waitpid(helper.pid, std::ptr::null_mut(), 0);
-                }
+                helper.reaper.kill_and_reap();
                 return;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -477,21 +600,23 @@ impl Tailnet {
             .map_err(|e| format!("starting {}: {e}", exe.display()))?;
         drop(theirs);
         let pid = child.id() as i32;
-        // Dropping the handle neither kills nor waits: the reader reaps it once its socket
-        // closes.
-        drop(child);
+        let reaper = ChildReaper::spawned(child);
         log::info!("tailscale: started helper {pid}");
-        self.attach(ours, pid);
-        Ok(())
+        self.attach(ours, pid, reaper)
     }
 
     /// Starts reading a helper's control socket.
-    fn attach(self: &Arc<Self>, ctl: UnixStream, pid: i32) {
+    fn attach(
+        self: &Arc<Self>,
+        ctl: UnixStream,
+        pid: i32,
+        reaper: Arc<ChildReaper>,
+    ) -> Result<(), String> {
         let reader = match ctl.try_clone() {
             Ok(r) => r,
             Err(e) => {
-                log::warn!("tailscale: control socket: {e}");
-                return;
+                reaper.kill_and_reap();
+                return Err(format!("control socket: {e}"));
             }
         };
         let generation = {
@@ -501,17 +626,29 @@ impl Tailnet {
             inner.helper = Some(Helper {
                 ctl,
                 pid,
+                reaper: reaper.clone(),
                 generation,
             });
             generation
         };
         let this = self.clone();
-        let _ = std::thread::Builder::new()
+        let thread_reaper = reaper.clone();
+        if let Err(e) = std::thread::Builder::new()
             .name("tailnet".into())
-            .spawn(move || this.read(reader, pid, generation));
+            .spawn(move || this.read(reader, pid, thread_reaper, generation))
+        {
+            let mut inner = self.inner.lock();
+            if inner.helper.as_ref().map(|h| h.generation) == Some(generation) {
+                inner.helper = None;
+            }
+            drop(inner);
+            reaper.kill_and_reap();
+            return Err(format!("starting tailnet reader thread: {e}"));
+        }
+        Ok(())
     }
 
-    fn read(self: Arc<Self>, ctl: UnixStream, pid: i32, generation: u64) {
+    fn read(self: Arc<Self>, ctl: UnixStream, pid: i32, reaper: Arc<ChildReaper>, generation: u64) {
         for line in BufReader::new(ctl).lines() {
             let Ok(line) = line else { break };
             let reply: Reply = match serde_json::from_str(&line) {
@@ -533,11 +670,12 @@ impl Tailnet {
                 }
             }
         }
-        // The helper exited (or closed its socket): reap it, and start a new one if wanted.
-        unsafe {
-            libc::waitpid(pid, std::ptr::null_mut(), 0);
+        // The helper exited (or closed its socket): poll non-blocking until reaped (here or by
+        // `retire`), never holding the reaper mutex across a blocking waitpid.
+        while !reaper.try_reap() {
+            std::thread::sleep(Duration::from_millis(25));
         }
-        let restart = {
+        let (restart, hostname) = {
             let mut inner = self.inner.lock();
             if inner.helper.as_ref().map(|h| h.generation) != Some(generation) {
                 return;
@@ -546,12 +684,12 @@ impl Tailnet {
             for (_, tx) in inner.pending.drain() {
                 let _ = tx.send(Err("the Tailscale helper exited".into()));
             }
-            inner.want.any()
+            (inner.want.any(), inner.want.node.hostname.clone())
         };
         log::warn!("tailscale: helper {pid} exited");
         if !restart {
             self.set_status(TailscaleStatus {
-                hostname: self.inner.lock().want.node.hostname.clone(),
+                hostname,
                 ..Default::default()
             });
             return;
@@ -559,7 +697,7 @@ impl Tailnet {
         self.set_status(TailscaleStatus {
             state: TailscaleState::Stopped,
             error: Some("the Tailscale helper stopped; restarting it".into()),
-            hostname: self.inner.lock().want.node.hostname.clone(),
+            hostname,
             ..Default::default()
         });
         self.restart();
@@ -629,26 +767,31 @@ impl Tailnet {
 
     /// Takes in what a message from helper `generation` says about it, unless that helper was
     /// replaced: a replaced helper's last words don't describe the one that runs now. The check
-    /// and the status change happen under one lock, which `retire` takes to replace a helper, so
-    /// an old message can't land after the new helper's status. (Lock order: `inner`, then
-    /// `status`, as everywhere `set_status` runs with `inner` held.)
+    /// and the status record happen under `inner` + `status` so an old message can't land after
+    /// the new helper's status, while `on_change` is dispatched after ALL locks are dropped.
     fn take_reply(&self, generation: u64, reply: &Reply) {
-        let mut inner = self.inner.lock();
-        if inner.helper.as_ref().map(|h| h.generation) != Some(generation) {
-            return;
-        }
-        inner.dial_socket = reply.dial_socket.clone();
-        inner.build = reply.build.clone();
-        if let Some(status) = &reply.status {
-            self.set_status(status.clone());
+        let changed = {
+            let mut inner = self.inner.lock();
+            if inner.helper.as_ref().map(|h| h.generation) != Some(generation) {
+                return;
+            }
+            inner.dial_socket = reply.dial_socket.clone();
+            inner.build = reply.build.clone();
+            reply
+                .status
+                .as_ref()
+                .and_then(|status| self.record_status(status))
+        };
+        if let Some(status) = changed {
+            self.notify_status(status);
         }
     }
 
-    fn set_status(&self, status: TailscaleStatus) {
+    fn record_status(&self, status: &TailscaleStatus) -> Option<TailscaleStatus> {
         {
             let mut current = self.status.lock();
-            if *current == status {
-                return;
+            if *current == *status {
+                return None;
             }
             *current = status.clone();
         }
@@ -656,8 +799,18 @@ impl Tailnet {
         if status.state == TailscaleState::NeedsLogin && status.auth_url.is_some() {
             log::info!("tailscale: waiting for sign-in (`thurm tailscale status` shows the link)");
         }
-        if let Some(f) = self.on_change.get() {
+        Some(status.clone())
+    }
+
+    fn notify_status(&self, status: TailscaleStatus) {
+        if let Some(f) = self.on_change.get().cloned() {
             f(status);
+        }
+    }
+
+    fn set_status(&self, status: TailscaleStatus) {
+        if let Some(changed) = self.record_status(&status) {
+            self.notify_status(changed);
         }
     }
 }
@@ -695,6 +848,7 @@ mod tests {
         inner.helper = Some(Helper {
             ctl: ours,
             pid: 0,
+            reaper: ChildReaper::adopted(0),
             generation,
         });
         theirs
@@ -804,5 +958,69 @@ mod tests {
     fn login_needs_the_node_on() {
         let t = Tailnet::new("/nonexistent/thurmd.sock".into(), "/nonexistent/ts".into());
         assert!(t.login().is_err());
+    }
+
+    #[test]
+    fn on_change_runs_without_inner_or_status_locks_held() {
+        let tailnet = Tailnet::new("/nonexistent/d.sock".into(), "/nonexistent".into());
+        let _theirs = with_helper(&tailnet, 1);
+        let t_cb = tailnet.clone();
+        let (tx, rx) = bounded(1);
+        tailnet.on_change(move |s| {
+            // Re-acquiring both `inner` (via `handoff`) and `status` must not deadlock.
+            let handoff = t_cb.handoff();
+            let cur = t_cb.status();
+            let _ = tx.send((s.state, handoff.is_some(), cur.state));
+        });
+        tailnet.take_reply(1, &reply(TailscaleState::Running, "b1"));
+        let (state, has_handoff, cur_state) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("on_change did not complete");
+        assert_eq!(state, TailscaleState::Running);
+        assert!(has_handoff);
+        assert_eq!(cur_state, TailscaleState::Running);
+    }
+
+    #[test]
+    fn disable_and_rename_restore_want_on_error() {
+        let t = Tailnet::new("/nonexistent/thurmd.sock".into(), "/nonexistent/ts".into());
+        {
+            let mut inner = t.inner.lock();
+            inner.want.node.enabled = true;
+            inner.want.node.hostname = "original-host".into();
+        }
+        // With a helper whose socket has no reader/responder, both `disable()` and `rename()`
+        // fail on request and must roll back `want`.
+        let theirs = with_helper(&t, 1);
+        drop(theirs);
+        assert!(t.disable().is_err());
+        assert!(t.inner.lock().want.node.enabled);
+
+        assert!(t.rename("new-host".into()).is_err());
+        assert_eq!(t.inner.lock().want.node.hostname, "original-host");
+    }
+
+    #[test]
+    fn child_reaper_reaps_once_and_ignores_after_reaped() {
+        let child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let reaper = ChildReaper::spawned(child);
+        assert!(!reaper.try_reap());
+        reaper.kill_and_reap();
+        assert!(reaper.try_reap());
+        // Calling `kill_and_reap` or `try_reap` again after `Reaped` is a safe no-op.
+        reaper.kill_and_reap();
+        assert!(reaper.try_reap());
+        // Confirm child is no longer a zombie or live process.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) },
+            -1
+        );
     }
 }

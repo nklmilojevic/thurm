@@ -65,6 +65,16 @@ final class Extensions {
     var forwardReplies: (([String: Any]) -> Void)?
     /// Told the id of each forward request once the app is done with it, answered or not (tests).
     var forwardRequestDone: ((UInt64) -> Void)?
+    /// Takes `ui.reply` payloads in place of the daemon (tests).
+    var uiReplies: (([String: Any]) -> Void)?
+    /// Whether the app is treated as active when presenting plugin UI requests (tests).
+    var isAppActive: () -> Bool = { NSApp.isActive }
+    /// Overrides alert presentation (`beginSheetModal` / `runModal`) in tests.
+    var presentAlert: ((_ alert: NSAlert, _ window: NSWindow?, _ done: @escaping (NSApplication.ModalResponse) -> Void) -> Void)?
+    /// Current application modal window (tests).
+    var modalWindow: () -> NSWindow? = { NSApp.modalWindow }
+    /// Aborts the current application modal session (tests).
+    var abortModal: () -> Void = { NSApp.abortModal() }
 
     // MARK: Calling the daemon
 
@@ -646,9 +656,13 @@ final class Extensions {
         }
         // The app in the background: the question waits until the user comes, rather than
         // taking the focus from what they are doing. One waits at a time.
-        if !NSApp.isActive {
+        if !isAppActive() {
             if let old = pending.flatMap(UIQuestion.init) {
-                call("ui.reply", old.reply(NSNull()))
+                if let uiReplies {
+                    uiReplies(old.reply(NSNull()))
+                } else {
+                    call("ui.reply", old.reply(NSNull()))
+                }
             }
             pending = req
             NSApp.requestUserAttention(.informationalRequest)
@@ -670,14 +684,20 @@ final class Extensions {
             s.dismiss()
         }
         var answered = false
+        var cancelled = false
         let asked = connection
         let reply: (Any) -> Void = { [weak self] value in
-            guard !answered else { return }
+            guard !answered && !cancelled else { return }
             answered = true
             if self?.shown?.id == id { self?.shown = nil }
             // Not to a daemon that came since: the id may be another plugin's question there.
-            guard self?.connection == asked else { return }
-            self?.call("ui.reply", q.reply(value))
+            guard let self, self.connection == asked else { return }
+            let payload = q.reply(value)
+            if let uiReplies = self.uiReplies {
+                uiReplies(payload)
+            } else {
+                self.call("ui.reply", payload)
+            }
         }
         let window = Extensions.questionWindow()
         let title = q.title
@@ -689,7 +709,10 @@ final class Extensions {
                 }
             }
             let placeholder = q.placeholder.isEmpty ? (title.isEmpty ? "Pick one…" : title) : q.placeholder
-            shown = (id, true, { reply(NSNull()) }, { CommandPalette.shared.close() })
+            shown = (id, true, { reply(NSNull()) }, {
+                cancelled = true
+                CommandPalette.shared.close()
+            })
             // The palette hides when the app loses the focus: the question is answered with
             // nothing then, rather than left waiting behind it.
             if resignObserver == nil {
@@ -709,12 +732,13 @@ final class Extensions {
             let alert = NSAlert()
             alert.messageText = title
             // Before it shows: a modal alert answers before `present` returns.
-            shown = (id, false, { reply(NSNull()) }, { [weak alert] in
-                guard let alert else { return }
+            shown = (id, false, { reply(NSNull()) }, { [weak self, weak alert] in
+                cancelled = true
+                guard let self, let alert else { return }
                 if let parent = alert.window.sheetParent {
                     parent.endSheet(alert.window, returnCode: .cancel)
-                } else {
-                    NSApp.abortModal()
+                } else if self.modalWindow() === alert.window {
+                    self.abortModal()
                 }
             })
             if kind == "input" {
@@ -752,6 +776,10 @@ final class Extensions {
 
     /// Shows `alert` as a sheet on `window`, or on its own without one.
     private func present(_ alert: NSAlert, over window: NSWindow?, done: @escaping (NSApplication.ModalResponse) -> Void) {
+        if let presentAlert {
+            presentAlert(alert, window, done)
+            return
+        }
         if let window, window.attachedSheet == nil {
             alert.beginSheetModal(for: window, completionHandler: done)
         } else {

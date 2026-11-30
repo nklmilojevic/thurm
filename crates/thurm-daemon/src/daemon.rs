@@ -16,7 +16,7 @@ use std::fs::File;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
@@ -661,7 +661,8 @@ pub struct Pane {
     pub state: Mutex<PaneState>,
     /// Per-pane JSONL transcript parser guarded separately from `state` so file reads,
     /// directory walks, and full-file parses never block PTY output or hooks.
-    /// Lock ordering: never acquire `state` and `agent_stream` simultaneously.
+    /// Lock ordering: always acquire `agent_stream` BEFORE `state` (never `state` before
+    /// `agent_stream`; `sweep_expired_agent_stream` only uses `try_lock`).
     agent_stream: Mutex<Option<CachedAgentStream>>,
     input: Sender<Vec<u8>>,
     /// Read from the PTY, not parsed yet.
@@ -858,6 +859,86 @@ struct InstallPane {
     typed: bool,
 }
 
+const MAX_REQUEST_THREADS: usize = 128;
+const MAX_HOOK_THREADS: usize = 64;
+const MAX_TEMP_FILE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_TEMP_DIR_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Bounded concurrency slot pool for fallible background thread spawning.
+#[derive(Clone)]
+pub(super) struct ThreadLimiter {
+    active: Arc<AtomicUsize>,
+    max: usize,
+}
+
+pub(super) struct ThreadSlot {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ThreadSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl ThreadLimiter {
+    pub(super) fn new(max: usize) -> Self {
+        Self {
+            active: Arc::new(AtomicUsize::new(0)),
+            max,
+        }
+    }
+
+    pub(super) fn try_acquire(&self) -> Result<ThreadSlot, String> {
+        let mut cur = self.active.load(Ordering::Acquire);
+        loop {
+            if cur >= self.max {
+                return Err(format!("too many concurrent threads (limit {})", self.max));
+            }
+            match self.active.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(ThreadSlot {
+                        active: Arc::clone(&self.active),
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    pub(super) fn spawn<F>(&self, name: &str, f: F) -> Result<(), String>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        let slot = self.try_acquire()?;
+        self.spawn_with_slot(slot, name, f)
+    }
+
+    pub(super) fn spawn_with_slot<F>(
+        &self,
+        slot: ThreadSlot,
+        name: &str,
+        f: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                let _slot = slot;
+                f();
+            })
+            .map(|_| ())
+            .map_err(|e| format!("could not start a request thread: {e}"))
+    }
+}
+
 pub struct Daemon {
     pub config: RwLock<Config>,
     engine: RwLock<EngineConfig>,
@@ -918,6 +999,9 @@ pub struct Daemon {
     /// lack the rest of them and the layout, so saves wait (the session stays dirty).
     loading: AtomicBool,
     pub shutdown: AtomicBool,
+    /// `Request::Shutdown` arrived: session is saved, `pane_exited` / `monitor` stop mutating
+    /// panes or snapshots while client replies still flush (`main.rs` exits on `shutdown`).
+    pub shutting_down: AtomicBool,
     /// SIGTERM/SIGINT arrived. Shells dying from here on are part of the teardown (quitting
     /// the app that spawned us signals its whole tree at once) and stay in the saved session.
     pub stopping: Arc<AtomicBool>,
@@ -933,6 +1017,8 @@ pub struct Daemon {
     ext: ext::Ext,
     /// The plugins and scripts the daemon runs.
     plugins: plugins::Plugins,
+    request_threads: ThreadLimiter,
+    hook_threads: ThreadLimiter,
     next_clip: AtomicU64,
     /// Clipboard tools' pastes waiting for an app's answer.
     pending_clips: Mutex<HashMap<u64, clip::PendingClip>>,
@@ -960,6 +1046,7 @@ impl Daemon {
         let git_channel = crossbeam_channel::bounded(256);
         let ai_channel = crossbeam_channel::bounded(64);
         let push = crate::push::Pusher::new(&state_dir, !config.push.relay.is_empty());
+        push.set_configured_relay(&config.push.relay);
         let tailnet = crate::tailnet::Tailnet::new(socket.clone(), state_dir.join("tailscale"));
         let daemon = Arc::new(Daemon {
             engine: RwLock::new(EngineConfig::from_config(&config, true)),
@@ -1001,6 +1088,7 @@ impl Daemon {
             restored: AtomicBool::new(false),
             loading: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
             stopping,
             just_exited: Mutex::new(Vec::new()),
             stopped_at: std::sync::OnceLock::new(),
@@ -1008,6 +1096,8 @@ impl Daemon {
             focus: Mutex::new(focus::FocusLog::default()),
             ext: ext::Ext::default(),
             plugins: plugins::Plugins::default(),
+            request_threads: ThreadLimiter::new(MAX_REQUEST_THREADS),
+            hook_threads: ThreadLimiter::new(MAX_HOOK_THREADS),
             next_clip: AtomicU64::new(1),
             pending_clips: Mutex::new(HashMap::new()),
             clip_slots: Arc::default(),
@@ -1978,7 +2068,7 @@ impl Daemon {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        if self.stopping.load(Ordering::Relaxed) {
+        if self.stopping.load(Ordering::Relaxed) || self.shutting_down.load(Ordering::Relaxed) {
             log::info!("pane {} ended with the daemon", pane.id);
             return;
         }
@@ -2335,8 +2425,12 @@ impl Daemon {
     pub fn monitor(self: Arc<Self>) {
         let mut last_save = Instant::now();
         let mut tick: u64 = 0;
-        while !self.shutdown.load(Ordering::Relaxed) {
+        while !self.shutdown.load(Ordering::Relaxed) && !self.shutting_down.load(Ordering::Acquire)
+        {
             std::thread::sleep(Duration::from_millis(500));
+            if self.shutting_down.load(Ordering::Acquire) {
+                break;
+            }
             tick += 1;
             if !self.stopping.load(Ordering::Relaxed) {
                 self.just_exited
@@ -2536,6 +2630,9 @@ impl Daemon {
             {
                 let now = Instant::now();
                 self.resume_tickets.lock().retain(|t| t.expires > now);
+            }
+            if self.shutting_down.load(Ordering::Acquire) {
+                break;
             }
             if self.store.is_some() && (resume_expired || resume_due) {
                 // A record came or went: saved now, and again a second later if that fails.
@@ -3395,23 +3492,85 @@ impl Daemon {
     // Requests
     // -----------------------------------------------------------------------------------------
 
+    fn require_local_peer(&self, client: &Client, req: &Request) -> Result<(), String> {
+        let privileged = matches!(
+            req,
+            Request::RunCommand { .. }
+                | Request::SetSetting { .. }
+                | Request::ReloadConfig
+                | Request::Shutdown { .. }
+                | Request::RevokePhone { .. }
+                | Request::TailscaleStatus
+                | Request::TailscaleEnable { .. }
+                | Request::TailscaleDisable
+                | Request::TailscaleLogin
+                | Request::TailscaleLogout
+                | Request::TailscaleRename { .. }
+        );
+        if privileged && !client.is_local_peer() {
+            return Err("not allowed over the tailnet".into());
+        }
+        Ok(())
+    }
+
+    fn spawn_request<F>(
+        &self,
+        client: &Arc<Client>,
+        id: u64,
+        name: &str,
+        f: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<Response, String> + Send + 'static,
+    {
+        let slot = self.request_threads.try_acquire()?;
+        self.spawn_request_with_slot(slot, client, id, name, f)
+    }
+
+    fn spawn_request_with_slot<F>(
+        &self,
+        slot: ThreadSlot,
+        client: &Arc<Client>,
+        id: u64,
+        name: &str,
+        f: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<Response, String> + Send + 'static,
+    {
+        let client = client.clone();
+        self.request_threads.spawn_with_slot(slot, name, move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
+                .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
+            if id != 0 {
+                client.send(ServerMessage::Response { id, result });
+            }
+        })
+    }
+
     pub fn handle(self: &Arc<Self>, client: &Arc<Client>, id: u64, req: Request) {
         *self.last_activity.lock() = Instant::now();
+        if let Err(e) = self.require_local_peer(client, &req) {
+            if id != 0 {
+                client.send(ServerMessage::Response { id, result: Err(e) });
+            }
+            return;
+        }
         let shutting_down = matches!(req, Request::Shutdown { .. });
         let result = match req {
             // Answered once no post to the forgotten devices can still be on its way, which can
             // take the relay's timeout: off this client's request thread.
             req @ (Request::UnregisterPushDevice { .. } | Request::RevokePhone { .. }) => {
                 let daemon = self.clone();
-                let client = client.clone();
-                std::thread::spawn(move || {
-                    let result = daemon.dispatch(&client, req);
+                let c = client.clone();
+                match self.spawn_request(client, id, "push-control", move || {
+                    let result = daemon.dispatch(&c, req);
                     daemon.push.settle();
-                    if id != 0 {
-                        client.send(ServerMessage::Response { id, result });
-                    }
-                });
-                return;
+                    result
+                }) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
             }
             // The app may ask the user first. Admitted (a slot taken) before the thread.
             req if req.is_clipboard_tool() => {
@@ -3457,89 +3616,117 @@ impl Daemon {
             | Request::TailscaleLogout
             | Request::TailscaleRename { .. }) => {
                 let daemon = self.clone();
-                let client = client.clone();
-                std::thread::spawn(move || {
-                    let result = daemon.dispatch(&client, req);
-                    if id != 0 {
-                        client.send(ServerMessage::Response { id, result });
-                    }
-                });
-                return;
+                let c = client.clone();
+                match self.spawn_request(client, id, "tailnet-req", move || daemon.dispatch(&c, req))
+                {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
             }
             Request::AgentPrompt {
                 pane,
                 text,
                 wait,
                 timeout_ms,
-            } => match self.submit_agent_prompt(pane, &text, timeout_ms) {
-                Err(error) => Err(error),
-                Ok(ticket) if !wait => {
-                    let _ = ticket;
-                    Ok(Response::AgentPrompt(
-                        thurm_proto::AgentPromptOutcome::Submitted,
-                    ))
-                }
-                Ok(ticket) => {
-                    let daemon = self.clone();
-                    let client = client.clone();
-                    std::thread::spawn(move || {
-                        let result = daemon
-                            .wait_agent_prompt(client.id, pane, ticket)
-                            .map(Response::AgentPrompt);
-                        if id != 0 {
-                            client.send(ServerMessage::Response { id, result });
+            } => {
+                let slot = if wait {
+                    Some(self.request_threads.try_acquire())
+                } else {
+                    None
+                };
+                match slot {
+                    Some(Err(e)) => Err(e),
+                    slot => match self.submit_agent_prompt(pane, &text, timeout_ms) {
+                        Err(error) => Err(error),
+                        Ok(ticket) if !wait => {
+                            let _ = ticket;
+                            Ok(Response::AgentPrompt(
+                                thurm_proto::AgentPromptOutcome::Submitted,
+                            ))
                         }
-                    });
-                    return;
+                        Ok(ticket) => {
+                            let slot = slot.expect("wait slot acquired").expect("ok");
+                            let daemon = self.clone();
+                            let client_id = client.id;
+                            match self.spawn_request_with_slot(
+                                slot,
+                                client,
+                                id,
+                                "agent-prompt",
+                                move || {
+                                    daemon
+                                        .wait_agent_prompt(client_id, pane, ticket)
+                                        .map(Response::AgentPrompt)
+                                },
+                            ) {
+                                Ok(()) => return,
+                                Err(e) => Err(e),
+                            }
+                        }
+                    },
                 }
-            },
+            }
             Request::Wait {
                 pane,
                 until,
                 timeout_ms,
             } => {
                 let daemon = self.clone();
-                let client = client.clone();
-                std::thread::spawn(move || {
-                    let outcome = daemon.wait(client.id, pane, until, timeout_ms);
-                    if id != 0 {
-                        client.send(ServerMessage::Response {
-                            id,
-                            result: outcome.map(Response::Wait),
-                        });
-                    }
-                });
-                return;
+                let client_id = client.id;
+                match self.spawn_request(client, id, "wait", move || {
+                    daemon.wait(client_id, pane, until, timeout_ms).map(Response::Wait)
+                }) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
             }
             Request::Explain { pane } => {
                 let daemon = self.clone();
-                let client = client.clone();
-                std::thread::spawn(move || {
-                    let result = daemon.explain(pane).map(Response::Text);
-                    if id != 0 {
-                        client.send(ServerMessage::Response { id, result });
-                    }
-                });
-                return;
+                match self.spawn_request(client, id, "explain", move || {
+                    daemon.explain(pane).map(Response::Text)
+                }) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
             }
             Request::Ext { method, params } if ext::blocks(&method) => {
                 let daemon = self.clone();
-                let client = client.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("ext".into())
-                    .spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            daemon.ext_request(&client, &method, &params)
-                        }))
-                        .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
-                        if id != 0 {
-                            client.send(ServerMessage::Response { id, result });
-                        }
-                    });
-                if let Err(e) = spawned {
-                    Err(format!("could not start a request thread: {e}"))
-                } else {
-                    return;
+                let c = client.clone();
+                match self.spawn_request(client, id, "ext", move || {
+                    daemon.ext_request(&c, &method, &params)
+                }) {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
+                }
+            }
+            Request::SubscribeAgent { pane, limit } => {
+                let daemon = self.clone();
+                let client_inner = client.clone();
+                let reply_client = client.clone();
+                let spawned = self.request_threads.spawn("agent-stream", move || {
+                    let replied = AtomicBool::new(false);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        daemon.subscribe_agent_inner(&client_inner, pane, limit, |snap| {
+                            replied.store(true, Ordering::Release);
+                            if id != 0 {
+                                reply_client.send(ServerMessage::Response {
+                                    id,
+                                    result: Ok(Response::AgentStream(snap)),
+                                });
+                            }
+                        })
+                    }))
+                    .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
+                    if let Err(e) = result
+                        && id != 0
+                        && !replied.load(Ordering::Acquire)
+                    {
+                        client_inner.send(ServerMessage::Response { id, result: Err(e) });
+                    }
+                });
+                match spawned {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
                 }
             }
             // Slow queries and layout confirmation must not block later requests,
@@ -3547,7 +3734,6 @@ impl Daemon {
             slow @ (Request::Complete { .. }
             | Request::SearchPaths { .. }
             | Request::GitDiff { .. }
-            | Request::SubscribeAgent { .. }
             | Request::AgentStreamPage { .. }
             | Request::Processes { .. }
             | Request::Ports { .. }
@@ -3558,22 +3744,11 @@ impl Daemon {
             | Request::CopyTo { .. }
             | Request::CopyFrom { .. }) => {
                 let daemon = self.clone();
-                let client = client.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("request".into())
-                    .spawn(move || {
-                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            daemon.dispatch(&client, slow)
-                        }))
-                        .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
-                        if id != 0 {
-                            client.send(ServerMessage::Response { id, result });
-                        }
-                    });
-                if let Err(e) = spawned {
-                    Err(format!("could not start a request thread: {e}"))
-                } else {
-                    return;
+                let c = client.clone();
+                match self.spawn_request(client, id, "request", move || daemon.dispatch(&c, slow))
+                {
+                    Ok(()) => return,
+                    Err(e) => Err(e),
                 }
             }
             other => {
@@ -3705,6 +3880,7 @@ impl Daemon {
     }
 
     fn dispatch(self: &Arc<Self>, client: &Arc<Client>, req: Request) -> Result<Response, String> {
+        self.require_local_peer(client, &req)?;
         match req {
             Request::AttachTerminal { pane, size } => self.attach_terminal(client, pane, size),
             Request::DetachTerminal { pane } => self.detach_terminal(client.id, pane),
@@ -3794,7 +3970,7 @@ impl Daemon {
                         .socket
                         .lock()
                         .as_ref()
-                        .is_none_or(ext::peer_is_our_app);
+                        .is_some_and(ext::peer_is_our_app);
                     client
                         .ext_ui
                         .store(local && desktop && app, Ordering::Relaxed);
@@ -4158,13 +4334,20 @@ impl Daemon {
                 if client.revoked.load(Ordering::SeqCst) {
                     return Err("this connection was closed: a phone was revoked".into());
                 }
-                self.push.register(crate::push::Device {
-                    device: device.clone(),
-                    relay,
-                    secret,
-                    host,
-                    name,
-                })?;
+                let allow_local_http = client.is_local_peer()
+                    && (cfg!(test)
+                        || std::env::var_os("THURM_TRUST_UI_CLIENTS").is_some_and(|v| v == "1")
+                        || std::env::var_os("THURM_ALLOW_HTTP_RELAY").is_some_and(|v| v == "1"));
+                self.push.register_with_policy(
+                    crate::push::Device {
+                        device: device.clone(),
+                        relay,
+                        secret,
+                        host,
+                        name,
+                    },
+                    allow_local_http,
+                )?;
                 *client.push_device.lock() = Some(device);
                 Ok(Response::Ok)
             }
@@ -4316,6 +4499,10 @@ impl Daemon {
             Request::Shutdown { kill_panes } => {
                 log::info!("shutdown requested (kill panes: {kill_panes})");
                 let _ = self.save_session();
+                self.shutting_down.store(true, Ordering::Release);
+                if kill_panes {
+                    self.hangup_all_panes();
+                }
                 // `handle` sets `shutdown` after queuing this reply.
                 Ok(Response::Ok)
             }
@@ -4813,42 +5000,9 @@ impl Daemon {
                     .ok_or("The terminal's working folder is not available.")?;
                 crate::git::diff(&cwd).map(Response::GitDiff)
             }
-            Request::SubscribeAgent { pane, limit } => {
-                // Register as a subscriber BEFORE syncing and taking the snapshot (without ever
-                // holding `pane.state` and `pane.agent_stream` together) so no delta emitted
-                // between snapshot and registration is lost; clients deduplicate overlapping
-                // items by `seq`.
-                let p = self.with_pane(pane, |p, st| {
-                    if client.agent_stream.load(Ordering::Relaxed)
-                        && !client.gone.load(Ordering::SeqCst)
-                    {
-                        st.agent_subscribers.insert(client.id);
-                    }
-                    // Opening a pane in Agent view reads it without taking terminal resize ownership.
-                    self.pane_read(pane);
-                    st.agent.acknowledge();
-                    self.acknowledge_programs(pane, st);
-                    if let Some(new) = st.agent.refresh() {
-                        st.info.agent = new;
-                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
-                    }
-                    p.clone()
-                })?;
-                // Resolve transcript path and parse JSONL completely outside `p.state` so
-                // large session files and directory walks never block PTY output or hooks.
-                let (source, cwd) = self.resolve_pane_transcript(&p);
-                let snap = {
-                    let mut guard = p.agent_stream.lock();
-                    let cached = guard.get_or_insert_with(|| CachedAgentStream {
-                        stream: crate::agent_stream::AgentStream::new(),
-                        last_used: Instant::now(),
-                    });
-                    let _ = cached.stream.sync(pane, source, cwd.as_deref());
-                    cached.last_used = Instant::now();
-                    cached.stream.snapshot(pane, None, limit)
-                };
-                Ok(Response::AgentStream(snap))
-            }
+            Request::SubscribeAgent { pane, limit } => self
+                .subscribe_agent_inner(client, pane, limit, |_| {})
+                .map(Response::AgentStream),
             Request::UnsubscribeAgent { pane } => {
                 self.with_pane(pane, |_, st| {
                     st.agent_subscribers.remove(&client.id);
@@ -4870,13 +5024,105 @@ impl Daemon {
                         stream: crate::agent_stream::AgentStream::new(),
                         last_used: Instant::now(),
                     });
-                    let _ = cached.stream.sync(pane, source, cwd.as_deref());
+                    let delta = cached.stream.sync(pane, source, cwd.as_deref());
                     cached.last_used = Instant::now();
-                    cached.stream.page(pane, before_seq, limit, cwd.as_deref())
+                    let snap = cached.stream.page(pane, before_seq, limit, cwd.as_deref());
+                    if let Some(delta) = delta {
+                        self.broadcast_agent_stream_delta(&p, delta, None);
+                    }
+                    snap
                 };
                 Ok(Response::AgentStream(snap))
             }
         }
+    }
+
+    fn hangup_all_panes(&self) {
+        for pane in self.all_panes() {
+            pane.state.lock().pty.hangup();
+        }
+    }
+
+    /// Broadcast an incremental `AgentStreamDelta` to subscribed clients while the caller still
+    /// holds `pane.agent_stream` (strictly preserving `pane.agent_stream` -> `pane.state` ->
+    /// `self.clients` lock order and preventing delta reordering).
+    fn broadcast_agent_stream_delta(
+        &self,
+        pane: &Arc<Pane>,
+        delta: thurm_proto::AgentStreamDelta,
+        exclude_client: Option<u64>,
+    ) {
+        let sub_ids: Vec<u64> = pane
+            .state
+            .lock()
+            .agent_subscribers
+            .iter()
+            .copied()
+            .filter(|id| Some(*id) != exclude_client)
+            .collect();
+        if sub_ids.is_empty() {
+            return;
+        }
+        let targets: Vec<Arc<Client>> = {
+            let clients = self.clients.lock();
+            sub_ids
+                .iter()
+                .filter_map(|id| clients.get(id).cloned())
+                .filter(|c| c.agent_stream.load(Ordering::Relaxed))
+                .collect()
+        };
+        for c in targets {
+            c.send(ServerMessage::Event(Event::AgentStream(delta.clone())));
+        }
+    }
+
+    /// Subscribe `client` to `pane`'s agent stream. Delivers the initial snapshot via `on_snapshot`
+    /// while holding `pane.agent_stream` BEFORE inserting `client.id` into `agent_subscribers`, so
+    /// the snapshot is strictly ordered before any live `Event::AgentStream` delta.
+    fn subscribe_agent_inner(
+        &self,
+        client: &Arc<Client>,
+        pane: PaneId,
+        limit: Option<u32>,
+        on_snapshot: impl FnOnce(thurm_proto::AgentStreamSnapshot),
+    ) -> Result<thurm_proto::AgentStreamSnapshot, String> {
+        let p = self.with_pane(pane, |p, st| {
+            // Opening a pane in Agent view reads it without taking terminal resize ownership.
+            self.pane_read(pane);
+            st.agent.acknowledge();
+            self.acknowledge_programs(pane, st);
+            if let Some(new) = st.agent.refresh() {
+                st.info.agent = new;
+                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+            }
+            p.clone()
+        })?;
+        // Resolve transcript path and parse JSONL completely outside `p.state` and
+        // `p.agent_stream` so large session files and directory walks never block PTY output
+        // or hooks.
+        let (source, cwd) = self.resolve_pane_transcript(&p);
+        let snap = {
+            let mut guard = p.agent_stream.lock();
+            let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                stream: crate::agent_stream::AgentStream::new(),
+                last_used: Instant::now(),
+            });
+            let delta = cached.stream.sync(pane, source, cwd.as_deref());
+            cached.last_used = Instant::now();
+            let snap = cached.stream.snapshot(pane, None, limit);
+            if let Some(delta) = delta {
+                self.broadcast_agent_stream_delta(&p, delta, Some(client.id));
+            }
+            on_snapshot(snap.clone());
+            if client.agent_stream.load(Ordering::Relaxed) {
+                let mut st = p.state.lock();
+                if !client.gone.load(Ordering::SeqCst) {
+                    st.agent_subscribers.insert(client.id);
+                }
+            }
+            snap
+        };
+        Ok(snap)
     }
 
     /// Snapshot the pane's transcript metadata under a brief lock, then perform any filesystem
@@ -4931,45 +5177,21 @@ impl Daemon {
     /// is currently parsing the transcript so the monitor loop never stalls.
     fn push_agent_stream_delta(&self, pane: &Arc<Pane>, nonblocking: bool) {
         let (source, cwd) = self.resolve_pane_transcript(pane);
-        let delta = {
-            let mut guard = if nonblocking {
-                let Some(g) = pane.agent_stream.try_lock() else {
-                    return;
-                };
-                g
-            } else {
-                pane.agent_stream.lock()
+        let mut guard = if nonblocking {
+            let Some(g) = pane.agent_stream.try_lock() else {
+                return;
             };
-            let cached = guard.get_or_insert_with(|| CachedAgentStream {
-                stream: crate::agent_stream::AgentStream::new(),
-                last_used: Instant::now(),
-            });
-            cached.last_used = Instant::now();
-            cached.stream.sync(pane.id, source, cwd.as_deref())
+            g
+        } else {
+            pane.agent_stream.lock()
         };
-        let Some(delta) = delta else {
-            return;
-        };
-        let sub_ids: Vec<u64> = pane
-            .state
-            .lock()
-            .agent_subscribers
-            .iter()
-            .copied()
-            .collect();
-        if sub_ids.is_empty() {
-            return;
-        }
-        let targets: Vec<Arc<Client>> = {
-            let clients = self.clients.lock();
-            sub_ids
-                .iter()
-                .filter_map(|id| clients.get(id).cloned())
-                .filter(|c| c.agent_stream.load(Ordering::Relaxed))
-                .collect()
-        };
-        for c in targets {
-            c.send(ServerMessage::Event(Event::AgentStream(delta.clone())));
+        let cached = guard.get_or_insert_with(|| CachedAgentStream {
+            stream: crate::agent_stream::AgentStream::new(),
+            last_used: Instant::now(),
+        });
+        cached.last_used = Instant::now();
+        if let Some(delta) = cached.stream.sync(pane.id, source, cwd.as_deref()) {
+            self.broadcast_agent_stream_delta(pane, delta, None);
         }
     }
 }
@@ -5129,7 +5351,7 @@ impl Daemon {
         let env = self.user_exec_env(Some(info), Some(event));
         let cwd = info.cwd.clone();
         // Callers hold the pane's lock: starting a login shell is not for under it.
-        std::thread::spawn(move || {
+        if let Err(e) = self.hook_threads.spawn("hook", move || {
             for hook in hooks {
                 let label = format!("[[on]] {} {:?}", hook.event, hook.exec[0]);
                 let started = user_exec::start(
@@ -5148,7 +5370,9 @@ impl Daemon {
                     log::warn!("{label} did not start: {e}");
                 }
             }
-        });
+        }) {
+            log::warn!("skipping hooks for {}: {e}", event.name());
+        }
     }
 
     /// What a user command learns from its environment: the pane, how to reach this daemon,
@@ -5186,6 +5410,7 @@ impl Daemon {
         *self.agent_defs.write() = cfg.agent_defs();
         *self.program_defs.write() = cfg.program_defs();
         self.push.set_enabled(!cfg.push.relay.is_empty());
+        self.push.set_configured_relay(&cfg.push.relay);
         self.tailnet.configure(&cfg.tailscale);
         let session_titles = cfg.agents.session_titles;
         *self.config.write() = cfg;
@@ -5576,12 +5801,48 @@ fn prune_old_files(dir: &Path, age: Duration) {
     }
 }
 
+fn dir_regular_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| std::fs::symlink_metadata(e.path()).ok())
+        .filter(|m| m.file_type().is_file())
+        .map(|m| m.len())
+        .sum()
+}
+
 fn write_temp_file(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<PathBuf> {
+    write_temp_file_with_caps(dir, name, data, MAX_TEMP_FILE_BYTES, MAX_TEMP_DIR_BYTES)
+}
+
+fn write_temp_file_with_caps(
+    dir: &Path,
+    name: &str,
+    data: &[u8],
+    max_file_bytes: usize,
+    max_dir_bytes: u64,
+) -> std::io::Result<PathBuf> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    std::fs::create_dir_all(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    if data.len() > max_file_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("temp file exceeds {max_file_bytes} bytes"),
+        ));
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    thurm_config::ensure_private_dir(dir)?;
     prune_old_files(dir, Duration::from_secs(24 * 60 * 60));
+    let dir_bytes = dir_regular_bytes(dir);
+    if dir_bytes.saturating_add(data.len() as u64) > max_dir_bytes {
+        return Err(std::io::Error::other(format!(
+            "temp directory exceeds {max_dir_bytes} bytes"
+        )));
+    }
     let ext: String = Path::new(name)
         .extension()
         .and_then(|e| e.to_str())
@@ -5595,11 +5856,17 @@ fn write_temp_file(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<PathB
         .map(|d| d.as_millis())
         .unwrap_or_default();
     for n in 0..100u32 {
-        let path = dir.join(format!("paste-{stamp}-{n}.{ext}"));
+        let filename = if ext.is_empty() {
+            format!("paste-{stamp}-{n}")
+        } else {
+            format!("paste-{stamp}-{n}.{ext}")
+        };
+        let path = dir.join(filename);
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
         {
             Ok(mut f) => {
@@ -7499,5 +7766,551 @@ mod tests {
 
         daemon.close_pane(pane);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ext_ui_and_forwards_remain_false_when_client_socket_is_none() {
+        let dir = std::env::temp_dir().join(format!("thurm-ext-ui-none-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, _rx) = daemon.add_client();
+        assert!(client.socket.lock().is_none());
+        let resp = daemon
+            .dispatch(
+                &client,
+                Request::Hello {
+                    client: "desktop".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_EXT_UI.into(),
+                        thurm_proto::CAP_EXT_FORWARDS.into(),
+                    ],
+                },
+            )
+            .unwrap();
+        assert!(matches!(resp, Response::Hello { .. }));
+        assert!(!client.ext_ui.load(Ordering::Relaxed));
+        assert!(!client.ext_forwards.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailnet_principal_is_denied_privileged_requests_but_allowed_safe_requests() {
+        let dir = std::env::temp_dir().join(format!("thurm-tailnet-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, rx) = daemon.add_client();
+        *client.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Tailscale,
+            display: "remote@example.com".into(),
+            user_id: Some(99),
+            ..Default::default()
+        });
+
+        let denied = || {
+            vec![
+                Request::RunCommand {
+                    name: "build".into(),
+                    pane: None,
+                },
+                Request::SetSetting {
+                    key: "font.size".into(),
+                    value: "14".into(),
+                },
+                Request::ReloadConfig,
+                Request::Shutdown { kill_panes: true },
+                Request::RevokePhone {
+                    name: "iPhone".into(),
+                },
+                Request::TailscaleStatus,
+                Request::TailscaleEnable {
+                    hostname: None,
+                    allow_tailnet_members: false,
+                    advertise_tags: vec![],
+                    auth_key: None,
+                },
+                Request::TailscaleDisable,
+                Request::TailscaleLogin,
+                Request::TailscaleLogout,
+                Request::TailscaleRename {
+                    hostname: "evil".into(),
+                },
+            ]
+        };
+
+        for req in denied() {
+            assert!(
+                daemon.dispatch(&client, req).is_err(),
+                "dispatch should deny tailnet privileged request"
+            );
+        }
+        assert!(!daemon.shutdown.load(Ordering::Acquire));
+
+        for (i, req) in [
+            Request::Shutdown { kill_panes: true },
+            Request::RevokePhone {
+                name: "iPhone".into(),
+            },
+            Request::TailscaleEnable {
+                hostname: None,
+                allow_tailnet_members: false,
+                advertise_tags: vec![],
+                auth_key: None,
+            },
+            Request::TailscaleDisable,
+            Request::TailscaleLogin,
+            Request::TailscaleLogout,
+            Request::TailscaleRename {
+                hostname: "evil".into(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = (i + 1) as u64;
+            daemon.handle(&client, id, req);
+            let msg = rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("handle reply");
+            assert!(
+                matches!(msg, ServerMessage::Response { id: got, result: Err(_) } if got == id),
+                "expected Err response for id {id}, got {msg:?}"
+            );
+        }
+        assert!(!daemon.shutdown.load(Ordering::Acquire));
+
+        // Legitimate tailnet requests continue to succeed.
+        assert!(matches!(
+            daemon.dispatch(&client, Request::Ping),
+            Ok(Response::Ok)
+        ));
+        assert!(matches!(
+            daemon.dispatch(&client, Request::ListPanes),
+            Ok(Response::Panes(_))
+        ));
+        assert!(matches!(
+            daemon.dispatch(&client, Request::Whoami),
+            Ok(Response::Whoami(p)) if p.kind == thurm_proto::PrincipalKind::Tailscale
+        ));
+
+        // Tailnet caller cannot register arbitrary loopback HTTP relays even in test mode.
+        daemon.push.set_enabled(true);
+        assert!(
+            daemon
+                .dispatch(
+                    &client,
+                    Request::RegisterPushDevice {
+                        device: "d-remote".into(),
+                        relay: "http://127.0.0.1:8080".into(),
+                        secret: "s".repeat(32),
+                        host: "studio".into(),
+                        name: "Phone".into(),
+                    }
+                )
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscribe_agent_and_page_broadcast_sync_deltas_and_order_snapshot_before_live_deltas() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("thurm-stream-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let transcript = dir.join("claude.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"user\",\"isSidechain\":false,\"message\":{\"role\":\"user\",\"content\":\"one\"}}\n",
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let (desktop, _) = daemon.add_client();
+        daemon
+            .dispatch(
+                &desktop,
+                Request::AgentHook {
+                    pane,
+                    agent: "claude".into(),
+                    event: "session-start".into(),
+                    session_id: Some("sess-order".into()),
+                    message: None,
+                    transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                    pgrp: None,
+                },
+            )
+            .unwrap();
+
+        let (sub1, rx1) = daemon.add_client();
+        sub1.agent_stream.store(true, Ordering::Relaxed);
+        let Response::AgentStream(snap1) = daemon
+            .dispatch(
+                &sub1,
+                Request::SubscribeAgent {
+                    pane,
+                    limit: Some(10),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected AgentStream snapshot");
+        };
+        assert_eq!(snap1.items.len(), 1);
+        while rx1.try_recv().is_ok() {}
+
+        // Append line 2, then a second client calls SubscribeAgent: sub1 must receive delta for seq 2.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"two"}}]}}}}"#
+            )
+            .unwrap();
+        }
+        let (sub2, rx2) = daemon.add_client();
+        sub2.agent_stream.store(true, Ordering::Relaxed);
+        daemon.handle(
+            &sub2,
+            42,
+            Request::SubscribeAgent {
+                pane,
+                limit: Some(10),
+            },
+        );
+        let reply2 = rx2
+            .recv_timeout(Duration::from_secs(2))
+            .expect("sub2 SubscribeAgent reply");
+        assert!(matches!(
+            reply2,
+            ServerMessage::Response {
+                id: 42,
+                result: Ok(Response::AgentStream(ref s))
+            } if s.items.len() == 2 && s.items[1].seq == 2
+        ));
+        let delta_to_sub1 = loop {
+            match rx1.recv_timeout(Duration::from_secs(2)) {
+                Ok(ServerMessage::Event(Event::AgentStream(d))) => break d,
+                Ok(_) => continue,
+                Err(e) => panic!("sub1 did not receive delta from sub2 SubscribeAgent: {e}"),
+            }
+        };
+        assert_eq!(delta_to_sub1.items.len(), 1);
+        assert_eq!(delta_to_sub1.items[0].seq, 2);
+        // sub2 already received seq 2 in its snapshot, so it must NOT get a duplicate delta.
+        assert!(rx2.try_recv().is_err());
+
+        // Append line 3, then call AgentStreamPage: ALL subscribers (including requester) get delta 3.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"user","isSidechain":false,"message":{{"role":"user","content":"three"}}}}"#
+            )
+            .unwrap();
+        }
+        let Response::AgentStream(page) = daemon
+            .dispatch(
+                &sub2,
+                Request::AgentStreamPage {
+                    pane,
+                    before_seq: Some(2),
+                    limit: Some(10),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected AgentStream page");
+        };
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].seq, 1);
+        for (label, rx) in [("sub1", &rx1), ("sub2", &rx2)] {
+            let d = loop {
+                match rx.recv_timeout(Duration::from_secs(2)) {
+                    Ok(ServerMessage::Event(Event::AgentStream(d))) => break d,
+                    Ok(_) => continue,
+                    Err(e) => panic!("{label} missing delta from AgentStreamPage: {e}"),
+                }
+            };
+            assert_eq!(d.items.len(), 1);
+            assert_eq!(d.items[0].seq, 3);
+        }
+
+        // Verify snapshot precedes live delta even when push_agent_stream_delta races with SubscribeAgent.
+        let p = daemon.pane(pane).unwrap();
+        let (sub3, rx3) = daemon.add_client();
+        sub3.agent_stream.store(true, Ordering::Relaxed);
+        let guard = p.agent_stream.lock();
+        daemon.handle(
+            &sub3,
+            99,
+            Request::SubscribeAgent {
+                pane,
+                limit: Some(10),
+            },
+        );
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"four"}}]}}}}"#
+            )
+            .unwrap();
+        }
+        let pusher = {
+            let daemon = daemon.clone();
+            let p = p.clone();
+            std::thread::spawn(move || daemon.push_agent_stream_delta(&p, false))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        drop(guard);
+        pusher.join().unwrap();
+
+        // Append line 5 after both had a chance to run and push again.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&transcript)
+                .unwrap();
+            writeln!(
+                f,
+                r#"{{"type":"user","isSidechain":false,"message":{{"role":"user","content":"five"}}}}"#
+            )
+            .unwrap();
+        }
+        daemon.push_agent_stream_delta(&p, false);
+
+        let mut saw_snap = false;
+        let mut saw_delta_after_snap = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_delta_after_snap {
+            match rx3.recv_timeout(Duration::from_millis(200)) {
+                Ok(ServerMessage::Response {
+                    id: 99,
+                    result: Ok(Response::AgentStream(_)),
+                }) => {
+                    saw_snap = true;
+                }
+                Ok(ServerMessage::Event(Event::AgentStream(_))) => {
+                    assert!(
+                        saw_snap,
+                        "received Event::AgentStream before Response::AgentStream snapshot"
+                    );
+                    saw_delta_after_snap = true;
+                }
+                Ok(_) => {}
+                Err(_) => {}
+            }
+        }
+        assert!(saw_snap && saw_delta_after_snap);
+
+        daemon.close_pane(pane);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn write_temp_file_enforces_private_dir_caps_and_extension_formatting() {
+        let base = std::env::temp_dir().join(format!("thurm-temp-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Symlinked temp directory is rejected.
+        let target = base.join("real");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(write_temp_file(&link, "a.png", b"hi").is_err());
+
+        let paste_dir = base.join("paste");
+        // Empty filtered extension omits trailing dot.
+        let no_dot = write_temp_file(&paste_dir, "foo.---", b"hello").unwrap();
+        assert!(!no_dot.to_string_lossy().ends_with('.'));
+        assert!(no_dot.extension().is_none());
+
+        let dot_only = write_temp_file(&paste_dir, "foo.", b"hello").unwrap();
+        assert!(!dot_only.to_string_lossy().ends_with('.'));
+
+        let png = write_temp_file(&paste_dir, "img.png", b"png").unwrap();
+        assert_eq!(png.extension().and_then(|e| e.to_str()), Some("png"));
+
+        let bin = write_temp_file(&paste_dir, "noext", b"bin").unwrap();
+        assert_eq!(bin.extension().and_then(|e| e.to_str()), Some("bin"));
+
+        // Per-file cap rejects oversized payloads.
+        assert!(write_temp_file_with_caps(&paste_dir, "big.bin", &[0u8; 64], 32, 1024).is_err());
+
+        // Total directory cap rejects payloads that push usage over the limit.
+        assert!(write_temp_file_with_caps(&paste_dir, "over.bin", &[0u8; 20], 100, 25).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn shutdown_honors_kill_panes_flag() {
+        let dir = std::env::temp_dir().join(format!("thurm-shutdown-kill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, _) = daemon.add_client();
+
+        // kill_panes = false leaves running pane alive.
+        let p_keep = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sleep".into(), "60".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        daemon
+            .dispatch(&client, Request::Shutdown { kill_panes: false })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        {
+            let pane = daemon.pane(p_keep).unwrap();
+            assert!(pane.state.lock().pty.try_wait().is_none());
+        }
+        daemon.shutting_down.store(false, Ordering::Release);
+        daemon.close_pane(p_keep);
+
+        // kill_panes = true hangs up running panes.
+        let p_kill = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sleep".into(), "60".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        daemon
+            .dispatch(&client, Request::Shutdown { kill_panes: true })
+            .unwrap();
+        let pane = daemon.pane(p_kill).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pane.state.lock().pty.try_wait().is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "pane was not hung up by Shutdown {{ kill_panes: true }}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thread_limiter_caps_concurrency_and_agent_prompt_checks_before_submit() {
+        let limiter = ThreadLimiter::new(2);
+        let s1 = limiter.try_acquire().unwrap();
+        let s2 = limiter.try_acquire().unwrap();
+        assert!(limiter.try_acquire().is_err());
+        drop(s1);
+        let _s3 = limiter.try_acquire().unwrap();
+        drop(s2);
+
+        // Verify panic safety releases slot.
+        let limiter_panic = ThreadLimiter::new(1);
+        let l2 = limiter_panic.clone();
+        let j = std::thread::spawn(move || {
+            let _slot = l2.try_acquire().unwrap();
+            panic!("intentional");
+        });
+        let _ = j.join();
+        assert!(limiter_panic.try_acquire().is_ok());
+
+        // When request_threads is full, AgentPrompt { wait: true } rejects before submitting input.
+        let dir = std::env::temp_dir().join(format!("thurm-prompt-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let (client, rx) = daemon.add_client();
+        let mut held = Vec::new();
+        for _ in 0..MAX_REQUEST_THREADS {
+            held.push(daemon.request_threads.try_acquire().unwrap());
+        }
+        daemon.handle(
+            &client,
+            55,
+            Request::AgentPrompt {
+                pane,
+                text: "should not be sent".into(),
+                wait: true,
+                timeout_ms: 1000,
+            },
+        );
+        let msg = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(
+            msg,
+            ServerMessage::Response {
+                id: 55,
+                result: Err(ref e)
+            } if e.contains("too many concurrent threads")
+        ));
+        {
+            let p = daemon.pane(pane).unwrap();
+            assert!(
+                !p.state
+                    .lock()
+                    .term
+                    .screen_text()
+                    .contains("should not be sent")
+            );
+        }
+        drop(held);
+        daemon.close_pane(pane);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

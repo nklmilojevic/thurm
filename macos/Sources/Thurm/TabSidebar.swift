@@ -65,8 +65,8 @@ final class SidebarGroup {
     let name: String
     /// What its collapsed state is kept under: the name, or for a workspace its id.
     let key: String
-    let elsewhere: Bool
-    let workspace: UInt64?
+    var elsewhere: Bool
+    var workspace: UInt64?
     var tabs: [SidebarTab] = []
     /// Row objects, built once per reload (NSOutlineView tracks items by identity).
     var boxes: [TabBox] = []
@@ -217,7 +217,12 @@ final class TabSplitViewController: NSSplitViewController {
         // Also follows divider gestures and the state copied when switching tabs/workspaces.
         collapseObservation = side.observe(\.isCollapsed) { [weak self] _, _ in
             self?.syncSidebarToolbar()
+            self?.sidebar.syncAgeTimer()
         }
+    }
+
+    deinit {
+        collapseObservation?.invalidate()
     }
 
     /// Mounts `newContent` into the main split pane, replacing the previous tab's content in place.
@@ -346,6 +351,7 @@ final class TabSplitViewController: NSSplitViewController {
             self?.syncSidebarToolbar()
             self?.view.layoutSubtreeIfNeeded()
             self?.sidebar.holdReloads = false
+            self?.sidebar.syncAgeTimer()
             panes.forEach { $0.holdGridSize = false }
         })
     }
@@ -386,6 +392,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         }
     }
     private var reloadHeld = false
+    /// Counts full `reload()` passes (excluding `holdReloads`/unloaded early returns) for tests.
+    private(set) var reloadCount = 0
     /// The rows as last shown: agents retitle their panes several times a second, which
     /// mostly changes nothing the sidebar shows.
     private var shown: (names: [[String]], tabs: [[SidebarTab]], theme: Theme, compact: Bool)?
@@ -419,6 +427,10 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
     private let usage = UsagePanel()
     /// Moves the agents' "updated 20s ago" on while the activity list shows.
     private var ageTimer: Timer?
+    private var windowObservers: [NSObjectProtocol] = []
+    private var observedWindowIsClosing = false
+
+    var isAgeTimerRunning: Bool { ageTimer != nil }
 
     /// Solid sidebar color from the theme (set by the window controller). The stock sidebar
     /// material is translucent, so its shade depended on whatever was behind the window.
@@ -486,9 +498,15 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         hostsButton.setAccessibilityLabel("Hosts")
         hostsButton.translatesAutoresizingMaskIntoConstraints = false
 
-        let root = NSView()
+        let root = SidebarRootView()
         root.wantsLayer = true
         root.layer?.backgroundColor = backgroundColor?.cgColor
+        root.onWindowChange = { [weak self] in
+            self?.observeWindow()
+        }
+        root.onHierarchyOrVisibilityChange = { [weak self] in
+            self?.syncAgeTimer()
+        }
         scroll.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(hostIcon)
         root.addSubview(workspaceButton)
@@ -515,16 +533,82 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
             usage.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -8),
         ])
         view = root
-        let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self, SessionManager.shared.config.sidebarActiveOnly,
-                  self.view.window?.isVisible == true, !self.view.isHiddenOrHasHiddenAncestor else { return }
-            self.refreshAges()
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        ageTimer = timer
+        observeWindow()
+        syncAgeTimer()
     }
 
-    deinit { ageTimer?.invalidate() }
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        syncAgeTimer()
+    }
+
+    override func viewDidDisappear() {
+        super.viewDidDisappear()
+        syncAgeTimer()
+    }
+
+    deinit {
+        ageTimer?.invalidate()
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private func observeWindow() {
+        for observer in windowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowObservers = []
+        observedWindowIsClosing = false
+        guard isViewLoaded, let window = view.window else { return }
+        let center = NotificationCenter.default
+        let names: [Notification.Name] = [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didBecomeKeyNotification,
+        ]
+        for name in names {
+            windowObservers.append(center.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                self?.syncAgeTimer()
+            })
+        }
+        windowObservers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+            self?.observedWindowIsClosing = true
+            self?.syncAgeTimer()
+        })
+    }
+
+    func syncAgeTimer() {
+        let shouldRun = isViewLoaded
+            && !observedWindowIsClosing
+            && SessionManager.shared.config.sidebarActiveOnly
+            && view.window?.isVisible == true
+            && !view.isHiddenOrHasHiddenAncestor
+            && (parent as? TabSplitViewController)?.sidebarCollapsed != true
+        if shouldRun {
+            guard ageTimer == nil else { return }
+            let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
+                guard let self, self.isViewLoaded,
+                      !self.observedWindowIsClosing,
+                      SessionManager.shared.config.sidebarActiveOnly,
+                      self.view.window?.isVisible == true,
+                      !self.view.isHiddenOrHasHiddenAncestor,
+                      (self.parent as? TabSplitViewController)?.sidebarCollapsed != true
+                else {
+                    self?.syncAgeTimer()
+                    return
+                }
+                self.refreshAges()
+            }
+            timer.tolerance = 0.25
+            RunLoop.main.add(timer, forMode: .common)
+            ageTimer = timer
+        } else if let timer = ageTimer {
+            timer.invalidate()
+            ageTimer = nil
+        }
+    }
 
     /// Moves the agent rows' "updated 20s ago" on. Only the shown rows, and only their age:
     /// a status or membership change comes with a full reload.
@@ -1066,11 +1150,13 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
     }
 
     func reload() {
+        defer { syncAgeTimer() }
         guard isViewLoaded, let controller, controller.window != nil else { return }
         if holdReloads {
             reloadHeld = true
             return
         }
+        reloadCount += 1
         let sm = SessionManager.shared
         let config = sm.config
         let panes = sm.panes
@@ -1093,6 +1179,10 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         let compact = config.sidebarCompact
         if let s = shown, s.names == names, s.theme == theme, s.compact == compact,
            Self.sameRows(s.tabs.map(Self.identities), tabs.map(Self.identities)) {
+            for (g, newGroup) in zip(groups.flatMap(\.flattened), all) {
+                g.elsewhere = newGroup.elsewhere
+                g.workspace = newGroup.workspace
+            }
             // The same tabs in the same places, so only a title, status or branch changed:
             // reconfigure those rows. reloadData would rebuild every row view, and a working
             // agent retitles its tab several times a second.
@@ -1153,6 +1243,88 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         if let row = current, outline.selectedRow != row, !onNewWorkspace {
             outline.selectRowIndexes([row], byExtendingSelection: false)
         }
+    }
+
+    /// Updates only the progress bar (and cached `progress`/`active` model state) for rows
+    /// containing `key` without rebuilding sidebar groups or running a full `reload()`.
+    /// Returns `false` when the sidebar is not ready or row membership may have changed
+    /// (e.g. under `sidebarActiveOnly`), signalling the caller to run `refreshSidebars()`.
+    func updateProgress(for key: PaneKey) -> Bool {
+        guard isViewLoaded, !holdReloads, let s = shown else { return false }
+        let sm = SessionManager.shared
+        let config = sm.config
+        let panes = sm.panes
+        let leafGroups = groups.flatMap(\.flattened).filter { $0.host == nil }
+        guard leafGroups.count == s.tabs.count else { return false }
+        let listedAgentPanes = config.sidebarActiveOnly
+            ? Set(leafGroups.flatMap(\.boxes).compactMap(\.tab.pane))
+            : []
+        var updatedTabs = s.tabs
+        var matchedAny = false
+        for (leafIdx, group) in leafGroups.enumerated() {
+            guard group.boxes.count == group.tabs.count,
+                  group.boxes.count == updatedTabs[leafIdx].count
+            else { return false }
+            for rowIdx in group.boxes.indices {
+                let box = group.boxes[rowIdx]
+                let newProgress: ProgressReport?
+                let newActive: Bool
+                if let pane = box.tab.pane {
+                    guard pane == key else { continue }
+                    matchedAny = true
+                    newProgress = TerminalView.shownProgress(panes[key])
+                    newActive = box.tab.active
+                } else {
+                    let targetTab: (focused: PaneKey, panes: [PaneKey])
+                    if let tabItem = box.tab.tab {
+                        guard !tabItem.isClosed else { return false }
+                        targetTab = (tabItem.focusedPane, tabItem.content.paneIds)
+                    } else if let hidden = box.tab.hidden {
+                        guard let ws = sm.workspace(hidden.workspace),
+                              ws.hiddenTabs.indices.contains(hidden.index)
+                        else { return false }
+                        let layout = ws.hiddenTabs[hidden.index]
+                        targetTab = (layout.focusedKey, layout.panes)
+                    } else {
+                        return false
+                    }
+                    guard targetTab.panes.contains(key) else { continue }
+                    if config.sidebarActiveOnly && group.key == "activity:tabs" {
+                        let rest = targetTab.panes.filter { !listedAgentPanes.contains($0) }
+                        guard rest.contains(key) else { continue }
+                        newProgress = (rest.contains(targetTab.focused)
+                            ? TerminalView.shownProgress(panes[targetTab.focused])
+                            : nil) ?? rest.lazy.compactMap { TerminalView.shownProgress(panes[$0]) }.first
+                    } else {
+                        newProgress = Self.progress(focused: targetTab.focused, panes: targetTab.panes, info: panes)
+                    }
+                    matchedAny = true
+                    newActive = Self.isActive(targetTab.panes, info: panes, progress: newProgress)
+                }
+                if config.sidebarActiveOnly
+                    && ((box.tab.progress != nil) != (newProgress != nil) || newActive != box.tab.active) {
+                    return false
+                }
+                if box.tab.progress != newProgress || box.tab.active != newActive {
+                    box.tab.progress = newProgress
+                    box.tab.active = newActive
+                    group.tabs[rowIdx].progress = newProgress
+                    group.tabs[rowIdx].active = newActive
+                    updatedTabs[leafIdx][rowIdx].progress = newProgress
+                    updatedTabs[leafIdx][rowIdx].active = newActive
+                    let row = outline.row(forItem: box)
+                    if row >= 0 {
+                        (outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? TabRowView)?
+                            .setProgress(newProgress)
+                    }
+                }
+            }
+        }
+        if !matchedAny && config.sidebarActiveOnly && TerminalView.shownProgress(panes[key]) != nil {
+            return false
+        }
+        shown = (s.names, updatedTabs, s.theme, s.compact)
+        return true
     }
 
     /// The progress a tab's row shows. One bar for the whole tab: the focused pane's, as that is
@@ -2353,5 +2525,26 @@ final class WorkingDots: NSView {
             pulse.preferredFrameRateRange = CAFrameRateRange(minimum: 10, maximum: 30, preferred: 30)
             d.add(pulse, forKey: Self.key)
         }
+    }
+}
+
+private final class SidebarRootView: NSView {
+    var onWindowChange: (() -> Void)?
+    var onHierarchyOrVisibilityChange: (() -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onWindowChange?()
+        onHierarchyOrVisibilityChange?()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        onHierarchyOrVisibilityChange?()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        onHierarchyOrVisibilityChange?()
     }
 }

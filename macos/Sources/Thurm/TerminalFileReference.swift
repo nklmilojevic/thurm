@@ -323,14 +323,40 @@ final class RemoteFileCache {
     }
 
     /// `name` within the 255 bytes a file name may take: the part before its extension is cut,
-    /// by whole characters, and the extension kept when it fits.
+    /// by whole characters, and the extension kept when it fits. Never returns a leading-dot or
+    /// empty name when `limit > 0`.
     static func fitName(_ name: String, limit: Int = 255) -> String {
-        if name.utf8.count <= limit { return name }
+        guard limit > 0 else { return "" }
+        if name.utf8.count <= limit, !name.isEmpty, !name.hasPrefix(".") { return name }
+        func trim(_ value: String, to maxBytes: Int) -> String {
+            var s = Substring(value)
+            while s.utf8.count > maxBytes { s = s.dropLast() }
+            return String(s)
+        }
         let ext = (name as NSString).pathExtension
         let keep = ext.isEmpty || ext.utf8.count + 2 > limit ? "" : "." + ext
         var stem = Substring(keep.isEmpty ? name : String(name.dropLast(keep.count)))
         while stem.utf8.count + keep.utf8.count > limit { stem = stem.dropLast() }
-        return String(stem) + keep
+        var result: String
+        if stem.isEmpty || stem.hasPrefix(".") {
+            if !keep.isEmpty {
+                if "file".utf8.count + keep.utf8.count <= limit {
+                    result = "file" + keep
+                } else if 1 + keep.utf8.count <= limit {
+                    result = "f" + keep
+                } else {
+                    result = trim(name, to: limit)
+                }
+            } else {
+                result = trim(name, to: limit)
+            }
+        } else {
+            result = String(stem) + keep
+        }
+        if result.isEmpty || result.hasPrefix(".") {
+            result = String("file".prefix(limit))
+        }
+        return result
     }
 
     /// The cached copy in `entry` and the version it is, if any. The version is kept in the

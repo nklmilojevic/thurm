@@ -43,6 +43,9 @@ const MAX_NOTICES: usize = 1024;
 /// The timers (`thurm.after`, `thurm.every`) one plugin may have set at a time.
 const MAX_TIMERS: usize = 4096;
 
+/// Longest timer duration (`Instant` arithmetic ceiling to avoid OS `Instant` overflow).
+const MAX_TIMER: Duration = Duration::from_secs(365 * 86_400);
+
 /// The most memory a plugin's Lua state may use.
 const MEMORY_LIMIT: usize = 256 << 20;
 
@@ -218,8 +221,8 @@ struct Shared {
     managed: HashSet<usize>,
     /// The action depth of each running action coroutine, and the invocation it carries out.
     depth: HashMap<usize, (u32, u64)>,
-    /// Tickets a coroutine of this plugin waits on.
-    waiting: HashSet<u64>,
+    /// Tickets a coroutine of this plugin waits on, mapped to the expected coroutine pointer.
+    waiting: HashMap<u64, usize>,
     /// The tickets of calls running on a thread of their own.
     calls: HashSet<u64>,
     new_timers: Vec<(u64, Duration, Option<Duration>, Fire)>,
@@ -358,7 +361,7 @@ impl Engine {
         } else {
             MEMORY_LIMIT
         })?;
-        let deadline = Rc::new(Cell::new(Instant::now() + RUN_LIMIT));
+        let deadline = Rc::new(Cell::new(run_deadline()));
         {
             let deadline = deadline.clone();
             lua.set_global_hook(
@@ -437,16 +440,20 @@ impl Engine {
                     Ok(t) => t,
                     Err(e) => return Ok((None, Some(e))),
                 };
-                sh.borrow_mut().calls.insert(ticket);
                 let host = host.clone();
                 let tx = tx.clone();
-                std::thread::Builder::new()
-                    .name("lua-call".into())
-                    .spawn(move || {
-                        let result = host.call(instance, &m, params);
-                        let _ = tx.send(Job::Resume(instance, ticket, result));
-                    })
-                    .map_err(mlua::Error::external)?;
+                if let Err(e) =
+                    std::thread::Builder::new()
+                        .name("lua-call".into())
+                        .spawn(move || {
+                            let result = host.call(instance, &m, params);
+                            let _ = tx.send(Job::Resume(instance, ticket, result));
+                        })
+                {
+                    sh.borrow_mut().waiting.remove(&ticket);
+                    return Err(mlua::Error::external(e));
+                }
+                sh.borrow_mut().calls.insert(ticket);
                 Ok((Some(ticket), None))
             })?,
         )?;
@@ -575,23 +582,14 @@ impl Engine {
         // plugin shares this thread. Opened without blocking, then looked at.
         p.set(
             "open_regular",
-            lua.create_function(|_, (path, mode): (String, String)| {
+            lua.create_function(|lua, (path, mode): (String, String)| {
                 Ok(match open_regular(&path, &mode) {
                     Ok(f) => {
-                        use std::os::fd::IntoRawFd;
-                        let fd = f.into_raw_fd();
-                        (Some(fd_path(fd)), Some(fd), None)
+                        let handle = lua.create_userdata(RegularFile(Some(f.into())))?;
+                        (Some(handle), None)
                     }
-                    Err(why) => (None, None, Some(why)),
+                    Err(why) => (None, Some(why)),
                 })
-            })?,
-        )?;
-        p.set(
-            "close_fd",
-            lua.create_function(|_, fd: i32| {
-                use std::os::fd::FromRawFd;
-                drop(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) });
-                Ok(())
             })?,
         )?;
         p.set(
@@ -697,17 +695,23 @@ impl Engine {
         let Some(plugin) = self.plugins.get_mut(&instance) else {
             return;
         };
-        plugin.deadline.set(Instant::now() + RUN_LIMIT);
+        plugin.deadline.set(run_deadline());
         let result = task.thread.resume::<MultiValue>(args);
         let suspended = task.thread.status() == mlua::thread::ThreadStatus::Resumable;
         let outcome = match result {
             Ok(values) if suspended => {
+                let me = ptr(&task.thread);
                 let ticket = match values.front() {
-                    Some(mlua::Value::Integer(t)) => Some(*t as u64),
+                    Some(mlua::Value::Integer(t)) => u64::try_from(*t).ok(),
                     _ => None,
                 };
-                match ticket.filter(|t| plugin.shared.borrow().waiting.contains(t)) {
+                let valid = ticket.is_some_and(|t| {
+                    plugin.shared.borrow().waiting.get(&t) == Some(&me)
+                        && !plugin.tasks.contains_key(&t)
+                });
+                match ticket.filter(|_| valid) {
                     Some(t) => {
+                        plugin.shared.borrow_mut().waiting.remove(&t);
                         plugin.tasks.insert(t, task);
                         return;
                     }
@@ -746,6 +750,7 @@ impl Engine {
             let mut s = p.shared.borrow_mut();
             s.managed.remove(&me);
             s.depth.remove(&me);
+            s.waiting.retain(|_, &mut owner| owner != me);
         }
     }
 
@@ -860,10 +865,21 @@ impl Engine {
     /// Takes the timers plugins set up or cancelled since the last look.
     fn collect_timers(&mut self) {
         let now = Instant::now();
+        let mut failed_wakes = Vec::new();
         for (&instance, plugin) in &self.plugins {
             let mut s = plugin.shared.borrow_mut();
-            for (id, after, every, fire) in s.new_timers.drain(..) {
-                self.timers.push(Reverse((now + after, id)));
+            let new_timers = std::mem::take(&mut s.new_timers);
+            for (id, after, every, fire) in new_timers {
+                let Some(at) = now.checked_add(after) else {
+                    if let Fire::Wake(ticket) = fire {
+                        s.waiting.remove(&ticket);
+                        failed_wakes.push((instance, ticket));
+                    } else {
+                        s.timers.remove(&id);
+                    }
+                    continue;
+                };
+                self.timers.push(Reverse((at, id)));
                 self.timer_info.insert(
                     id,
                     Timer {
@@ -876,6 +892,9 @@ impl Engine {
             for id in s.cancelled.drain() {
                 self.timer_info.remove(&id);
             }
+        }
+        for (instance, ticket) in failed_wakes {
+            self.wake(instance, ticket, Err("timer duration overflow".into()));
         }
         self.prune_timers();
     }
@@ -907,15 +926,19 @@ impl Engine {
                         p.shared.borrow_mut().timers.remove(&id);
                     }
                     if let Some(every) = timer.every {
-                        self.timers.push(Reverse((now + every, id)));
-                        self.timer_info.insert(
-                            id,
-                            Timer {
-                                instance,
-                                every: Some(every),
-                                fire: Fire::Call(f.clone()),
-                            },
-                        );
+                        if let Some(at) = now.checked_add(every) {
+                            self.timers.push(Reverse((at, id)));
+                            self.timer_info.insert(
+                                id,
+                                Timer {
+                                    instance,
+                                    every: Some(every),
+                                    fire: Fire::Call(f.clone()),
+                                },
+                            );
+                        } else if let Some(p) = self.plugins.get(&instance) {
+                            p.shared.borrow_mut().timers.remove(&id);
+                        }
                     }
                     self.start(instance, f, MultiValue::new(), TaskKind::Timer, None);
                 }
@@ -937,12 +960,24 @@ fn waiting_ticket(lua: &Lua, shared: &Rc<RefCell<Shared>>, ids: &AtomicU64) -> R
         );
     }
     let ticket = ids.fetch_add(1, Ordering::Relaxed);
-    s.waiting.insert(ticket);
+    s.waiting.insert(ticket, me);
     Ok(ticket)
 }
 
+fn run_deadline() -> Instant {
+    Instant::now()
+        .checked_add(RUN_LIMIT)
+        .unwrap_or_else(Instant::now)
+}
+
 fn seconds(secs: f64) -> Duration {
-    Duration::try_from_secs_f64(secs.max(0.0)).unwrap_or(Duration::from_secs(365 * 86_400))
+    if secs.is_nan() || secs <= 0.0 {
+        Duration::ZERO
+    } else if !secs.is_finite() || secs >= MAX_TIMER.as_secs_f64() {
+        MAX_TIMER
+    } else {
+        Duration::try_from_secs_f64(secs).unwrap_or(MAX_TIMER)
+    }
 }
 
 /// JSON for the API's results: a null field is a missing one (nil), while a null in an array
@@ -1071,6 +1106,28 @@ fn open_regular(path: &str, mode: &str) -> Result<std::fs::File, String> {
         Ok(m) if m.is_file() => Ok(f),
         Ok(_) => Err(format!("{path}: not a regular file")),
         Err(e) => Err(format!("{path}: {}", os_message(&e))),
+    }
+}
+
+struct RegularFile(Option<std::os::fd::OwnedFd>);
+
+impl mlua::UserData for RegularFile {
+    fn add_methods<M: mlua::UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_method("path", |_, this, ()| {
+            use std::os::fd::AsRawFd;
+            this.0
+                .as_ref()
+                .map(|fd| fd_path(fd.as_raw_fd()))
+                .ok_or_else(|| mlua::Error::runtime("file handle is closed"))
+        });
+        methods.add_method_mut("close", |_, this, ()| {
+            this.0.take();
+            Ok(())
+        });
+        methods.add_meta_method_mut(mlua::MetaMethod::Close, |_, this, _: mlua::Value| {
+            this.0.take();
+            Ok(())
+        });
     }
 }
 

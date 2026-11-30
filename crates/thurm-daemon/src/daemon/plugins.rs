@@ -23,8 +23,11 @@ use thurm_proto::ext::{self, method, notice};
 use thurm_proto::{Event, ServerMessage};
 
 use super::ext::send_ext;
-use super::{Client, Daemon};
+use super::{Client, Daemon, ThreadLimiter};
 use crate::user_exec;
+
+const MAX_PLUGIN_CALL_THREADS: usize = 64;
+const MAX_PLUGIN_AUX_THREADS: usize = 64;
 
 /// The most scripts that may run at once (each has a Lua state of its own). With
 /// [`thurm_lua`]'s 64 MiB for each, scripts take at most 512 MiB together.
@@ -42,7 +45,6 @@ const MAX_BACKOFF: Duration = Duration::from_secs(60);
 /// How long a stopped program plugin has before SIGKILL.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 
-#[derive(Default)]
 pub struct Plugins {
     lua: OnceLock<Option<thurm_lua::Runtime>>,
     instances: Mutex<HashMap<u64, Instance>>,
@@ -58,6 +60,25 @@ pub struct Plugins {
     /// Entries of the plugins directory that are not plugins it could run, as the last look
     /// found them: listed, with why.
     broken: Mutex<Vec<thurm_config::plugins::Broken>>,
+    call_threads: ThreadLimiter,
+    aux_threads: ThreadLimiter,
+}
+
+impl Default for Plugins {
+    fn default() -> Self {
+        Self {
+            lua: OnceLock::new(),
+            instances: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(0),
+            records: Mutex::new(BTreeMap::new()),
+            config_edits: Mutex::new(()),
+            scripts: std::sync::atomic::AtomicUsize::new(0),
+            processes: Mutex::new((false, Vec::new())),
+            broken: Mutex::new(Vec::new()),
+            call_threads: ThreadLimiter::new(MAX_PLUGIN_CALL_THREADS),
+            aux_threads: ThreadLimiter::new(MAX_PLUGIN_AUX_THREADS),
+        }
+    }
 }
 
 /// A running plugin or script, and its client.
@@ -539,9 +560,10 @@ impl Daemon {
             return Ok(());
         }
         let daemon = Arc::downgrade(self);
+        let found_name = found.name.clone();
         let found = found.clone();
         let main = main.to_owned();
-        std::thread::spawn(move || {
+        if let Err(e) = self.plugins.aux_threads.spawn("plugin-lua-load", move || {
             let Some(d) = daemon.upgrade() else { return };
             let result = done.recv();
             let mut records = d.plugins.records.lock();
@@ -581,7 +603,9 @@ impl Daemon {
                 },
                 Err(_) => {}
             }
-        });
+        }) {
+            log::warn!("plugin {found_name}: could not start Lua load watcher thread: {e}");
+        }
         Ok(())
     }
 
@@ -779,6 +803,8 @@ impl Daemon {
         let id = msg.get("id").cloned();
         let params = msg.get("params").cloned().unwrap_or(Value::Null);
         let blocks = ext::method_blocks(&method);
+        let id_err = id.clone();
+        let process_err = process.clone();
         let answer = {
             let daemon = self.clone();
             let client = client.clone();
@@ -800,7 +826,33 @@ impl Daemon {
             }
         };
         if blocks {
-            std::thread::spawn(answer);
+            let spawned = self.plugins.call_threads.try_acquire().and_then(|slot| {
+                let process_panic = process_err.clone();
+                let id_panic = id_err.clone();
+                self.plugins
+                    .call_threads
+                    .spawn_with_slot(slot, "plugin-call", move || {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(answer)).is_err()
+                            && let Some(id) = id_panic
+                        {
+                            process_panic.send(&json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": { "code": -32000, "message": "the daemon hit an internal error" }
+                            }));
+                        }
+                    })
+            });
+            if let Err(e) = spawned {
+                log::warn!("plugin call thread failed: {e}");
+                if let Some(id) = id_err {
+                    process_err.send(&json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32000, "message": e }
+                    }));
+                }
+            }
         } else {
             answer();
         }
@@ -853,8 +905,9 @@ impl Daemon {
         log::warn!("plugin {name} {how}");
         self.plugins_changed();
         let daemon = Arc::downgrade(self);
-        let name = name.to_owned();
-        std::thread::spawn(move || {
+        let plugin_name = name.to_owned();
+        let name = plugin_name.clone();
+        if let Err(e) = self.plugins.aux_threads.spawn("plugin-restart", move || {
             std::thread::sleep(delay);
             let Some(d) = daemon.upgrade() else { return };
             let current = d
@@ -867,7 +920,9 @@ impl Daemon {
                 d.start_plugin_if(&name, Some(generation));
                 d.plugins_changed();
             }
-        });
+        }) {
+            log::warn!("plugin {plugin_name}: could not schedule restart thread: {e}");
+        }
     }
 
     /// Stops plugin `name`, leaving it in `state` (`stopped`, `disabled`).

@@ -98,4 +98,57 @@ final class LastTabCloseTests: XCTestCase {
         XCTAssertTrue(c.isClosed)
         XCTAssertNotNil(manager.workspace(shown.id))
     }
+
+    func testCloseWorkspaceAndShowNextSkipEmptyDisconnectedRemoteWorkspace() throws {
+        let savedIsConnected = TabSidebarViewController.isConnected
+        defer { TabSidebarViewController.isConnected = savedIsConnected }
+        TabSidebarViewController.isConnected = { _ in false }
+
+        // Most-recent hidden workspace is an empty disconnected remote workspace.
+        let deadRemote = manager.makeWorkspace(name: "dead-remote", host: "offline-box")
+        deadRemote.lastActive = Date(timeIntervalSinceNow: -10)
+        // Older hidden workspace is valid and local.
+        let validLocal = manager.makeWorkspace(name: "valid-local")
+        validLocal.hiddenTabs = [TabLayout(title: nil, root: .pane(pane(2)), focused: 2, zoomed: nil)]
+        validLocal.lastActive = Date(timeIntervalSinceNow: -60)
+
+        let shown = manager.makeWorkspace(name: "shown")
+        let c = manager.makeController(root: .leaf(pane(1)), focused: pane(1), zoomed: nil, title: nil, frame: nil)
+        c.workspaceID = shown.id
+
+        // showNextWorkspace skips `deadRemote` and switches cleanly to `validLocal`.
+        XCTAssertTrue(manager.showNextWorkspace(closing: c))
+        XCTAssertEqual(c.workspaceID, validLocal.id)
+        XCTAssertNil(manager.workspace(shown.id))
+
+        // Now only `deadRemote` remains: showNextWorkspace returns false without stranding workspaceID == 0.
+        XCTAssertFalse(manager.showNextWorkspace(closing: c))
+        XCTAssertEqual(c.workspaceID, validLocal.id)
+
+        // Closing the workspace via closeWorkspaceAfterConfirmation closes the window instead of stranding at 0.
+        manager.closeWorkspaceAfterConfirmation(validLocal)
+        XCTAssertTrue(c.isClosed)
+        XCTAssertNil(manager.workspace(validLocal.id))
+    }
+
+    func testCloseWorkspaceSkipsEmptyDisconnectedRemoteAndSwitchesToValidHidden() {
+        let savedIsConnected = TabSidebarViewController.isConnected
+        defer { TabSidebarViewController.isConnected = savedIsConnected }
+        TabSidebarViewController.isConnected = { _ in false }
+
+        let deadRemote = manager.makeWorkspace(name: "dead-remote", host: "offline-box")
+        deadRemote.lastActive = Date(timeIntervalSinceNow: -10)
+        let validHidden = manager.makeWorkspace(name: "valid-hidden")
+        validHidden.hiddenTabs = [TabLayout(title: nil, root: .pane(pane(20)), focused: 20, zoomed: nil)]
+        validHidden.lastActive = Date(timeIntervalSinceNow: -60)
+
+        let shown = manager.makeWorkspace(name: "shown")
+        let c = manager.makeController(root: .leaf(pane(10)), focused: pane(10), zoomed: nil, title: nil, frame: nil)
+        c.workspaceID = shown.id
+
+        manager.closeWorkspaceAfterConfirmation(shown)
+        XCTAssertFalse(c.isClosed)
+        XCTAssertEqual(c.workspaceID, validHidden.id)
+        XCTAssertEqual(c.content.paneIds, [pane(20)])
+    }
 }

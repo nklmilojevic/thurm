@@ -153,6 +153,39 @@ final class Remotes {
             Dictionary(uniqueKeysWithValues: closes.compactMap { k, v in UInt64(k).map { ($0, v.uint32Value) } })
         }
     }
+
+    /// Prunes stale keys from `pendingCloses[host]` (keys present in `snapshot` that are not in
+    /// `matchedIds`), preserving any keys added outside `snapshot` and clearing the host entry if empty.
+    func prunePendingCloses(for host: HostId, snapshot: [UInt64: UInt32], keeping matchedIds: Set<UInt64>) {
+        guard var current = pendingCloses[host] else { return }
+        for key in snapshot.keys where !matchedIds.contains(key) {
+            current.removeValue(forKey: key)
+        }
+        pendingCloses[host] = current.isEmpty ? nil : current
+    }
+
+    /// Updates `pendingCloses[host]` for one `ClosePane` reply without clobbering concurrent closes
+    /// or other in-flight entries.
+    func applyPendingCloseResult(
+        for host: HostId,
+        pane paneId: UInt64,
+        expectedPid: UInt32,
+        resolvedPid: UInt32?,
+        succeeded: Bool
+    ) {
+        guard var current = pendingCloses[host], let storedPid = current[paneId] else { return }
+        guard storedPid == expectedPid else { return }
+        if succeeded {
+            current.removeValue(forKey: paneId)
+            pendingCloses[host] = current.isEmpty ? nil : current
+        } else {
+            let nextPid = resolvedPid ?? expectedPid
+            if nextPid != storedPid {
+                current[paneId] = nextPid
+                pendingCloses[host] = current
+            }
+        }
+    }
     private(set) var handoffs: [String: HandoffInfo] = [:]
     /// Every open forward (`forwardsChanged`).
     var forwards: [ForwardInfo] = []
@@ -239,7 +272,6 @@ final class Remotes {
                     connectFailed(host, err)
                 } else {
                     SessionManager.shared.remoteConnected(host)
-                    if Core.shared.isConnected(host) { connectFailures[host] = nil }
                 }
             }
         } else {
@@ -257,6 +289,10 @@ final class Remotes {
         RemoteHosts.shared.reload()
         SessionManager.shared.refreshSidebars()
         Notices.shared.refresh()
+    }
+
+    func markConnected(_ host: HostId) {
+        connectFailures[host] = nil
     }
 
     /// `host`'s connection dropped (the daemon went away or the tunnel did).
@@ -349,10 +385,22 @@ final class Remotes {
 
     // MARK: Policy (clipboard)
 
+    /// The most an OSC 52 read returns: 16 MiB (its base64-encoded reply stays well within
+    /// `clipMax` / frame limits).
+    static let osc52ClipMax = 16 * 1024 * 1024
+
+    static func osc52ClipboardText(_ pb: NSPasteboard, allowed: Bool,
+                                   maxBytes: Int = osc52ClipMax) -> String {
+        guard allowed, let text = pb.string(forType: .string),
+              text.utf8.count <= maxBytes
+        else { return "" }
+        return text
+    }
+
     /// OSC 52 read: this Mac's panes as before; a remote pane asks (per `clipboard_read`).
     func clipboardRequest(_ key: PaneKey) {
         let allowed = clipboardReadAllowed(key, asker: "OSC 52")
-        let text = allowed ? NSPasteboard.general.string(forType: .string) ?? "" : ""
+        let text = Self.osc52ClipboardText(NSPasteboard.general, allowed: allowed)
         Core.shared.send(object: ["ClipboardReply": ["pane": key.number, "text": text]], host: key.host)
     }
 
@@ -635,15 +683,33 @@ extension SessionManager {
 
     // MARK: Connecting
 
+    private func isCurrentConnection(_ host: HostId, epoch: Int) -> Bool {
+        Core.shared.isConnected(host) && Core.shared.connectionEpoch(for: host) == epoch
+    }
+
     /// `host` connected (again): its panes attach, vanished ones close with a notice, unknown
     /// ones open as new tabs in its workspace, and the current agent state shows (no missed
     /// notifications are replayed).
     func remoteConnected(_ host: HostId) {
+        let epoch = Core.shared.connectionEpoch(for: host)
+        guard isCurrentConnection(host, epoch: epoch) else { return }
         sendAppearance(to: host)
-        guard let fetched = fetchPanes(host: host) else {
-            Remotes.shared.connectFailed(host, "its panes could not be listed")
-            return
+        Core.shared.requestAsync(object: "ListPanes", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
+            guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
+            guard let v = JSON.variant(resp), ["Panes", "PanesWithActivity"].contains(v.name),
+                  let list = v.payload as? [Any]
+            else {
+                Remotes.shared.connectFailed(host, "its panes could not be listed")
+                return
+            }
+            Remotes.shared.markConnected(host)
+            let fetched = list.compactMap { PaneInfo(json: $0, host: host) }
+            self.finishRemoteConnected(host, epoch: epoch, fetched: fetched)
         }
+    }
+
+    private func finishRemoteConnected(_ host: HostId, epoch: Int, fetched: [PaneInfo]) {
+        guard isCurrentConnection(host, epoch: epoch) else { return }
         // Closes queued while it was away. They apply to the pane still running the process
         // it had, or restored from the daemon's session (same number, a new shell); any other
         // pane under that number is a new one and the close is dropped. One the daemon doesn't
@@ -653,18 +719,31 @@ extension SessionManager {
             guard let pid = pending[info.id] else { return false }
             return info.restored || (pid != 0 && info.pid == pid)
         }
-        var stillPending: [UInt64: UInt32] = [:]
-        for info in fetched where isClosed(info) {
-            let answer = JSON.variant(Core.shared.request(object: ["ClosePane": ["pane": NSNumber(value: info.id)]],
-                                                          host: host))
-            if answer?.name != "Ok" { stillPending[info.id] = info.pid ?? pending[info.id] ?? 0 }
+        let toClose = fetched.filter(isClosed)
+        Remotes.shared.prunePendingCloses(for: host, snapshot: pending, keeping: Set(toClose.map(\.id)))
+        for info in toClose {
+            let expectedPid = pending[info.id] ?? 0
+            Core.shared.requestAsync(object: ["ClosePane": ["pane": NSNumber(value: info.id)]],
+                                     host: host, timeout: Core.mainThreadTimeout) { resp in
+                let succeeded = JSON.variant(resp)?.name == "Ok"
+                if succeeded || Core.shared.connectionEpoch(for: host) == epoch {
+                    Remotes.shared.applyPendingCloseResult(
+                        for: host,
+                        pane: info.id,
+                        expectedPid: expectedPid,
+                        resolvedPid: info.pid,
+                        succeeded: succeeded
+                    )
+                }
+            }
         }
-        Remotes.shared.pendingCloses[host] = stillPending.isEmpty ? nil : stillPending
         let infos = fetched.filter { !isClosed($0) }
         // Its forwards learn which panes it has: a host back with no pane sends no port list,
         // and a forward listed before would otherwise never close on its own.
-        _ = Core.shared.remoteCall(["op": "host_panes", "host": host,
-                                    "panes": infos.map { NSNumber(value: $0.id) }])
+        let paneNumbers = infos.map { NSNumber(value: $0.id) }
+        DispatchQueue.global(qos: .utility).async {
+            _ = Core.shared.remoteCall(["op": "host_panes", "host": host, "panes": paneNumbers])
+        }
         let listed = Set(infos.map(\.key))
         for key in panes.keys where key.host == host && !listed.contains(key) {
             panes.removeValue(forKey: key)
@@ -696,8 +775,11 @@ extension SessionManager {
         let unknown = infos.filter { !known.contains($0.key) }.map(\.key).sorted { $0.id < $1.id }
         if !unknown.isEmpty { adoptRemotePanes(unknown, host: host) }
 
-        if let resp = JSON.variant(Core.shared.request("\"ListAgentPresets\"", host: host)),
-           resp.name == "AgentPresets", let list = resp.payload as? [[String: Any]] {
+        Core.shared.requestAsync(object: "ListAgentPresets", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
+            guard let self, self.isCurrentConnection(host, epoch: epoch),
+                  let v = JSON.variant(resp), v.name == "AgentPresets",
+                  let list = v.payload as? [[String: Any]]
+            else { return }
             Remotes.shared.presets[host] = list.compactMap { p in
                 jsonString(p["name"]).map { AgentPreset(name: $0, command: (p["command"] as? [String]) ?? []) }
             }
@@ -710,28 +792,59 @@ extension SessionManager {
         // shows in the sidebar. Taken once it has its shell, or once the host shows it has
         // panes or a workspace already: an empty host that connects again gets none, and one
         // whose first shell couldn't be made gets another try.
-        if (Core.shared.remoteCall(["op": "added", "name": host]) as? Bool) == true {
-            let empty = infos.isEmpty && !workspaces.contains(where: { $0.host == host })
-            if !empty || openFirstWorkspace(on: host) {
-                _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let wasAdded = (Core.shared.remoteCall(["op": "added", "name": host]) as? Bool) == true
+            guard wasAdded else { return }
+            DispatchQueue.main.async {
+                guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
+                let empty = !self.panes.keys.contains(where: { $0.host == host })
+                    && !self.workspaces.contains(where: { $0.host == host })
+                if !empty {
+                    DispatchQueue.global(qos: .utility).async {
+                        _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+                    }
+                } else {
+                    self.openFirstWorkspaceAsync(on: host, epoch: epoch)
+                }
             }
         }
         runPendingHandoffCleanups(host)
         prewarmHiddenWorkspaces(for: host)
+        PhonePairing.flushPendingPushRevokes(for: host)
         refreshSidebars()
         updateDockBadge()
         for c in liveControllers { c.updateTitle() }
         scheduleLayoutSave()
     }
 
-    /// A new workspace on `host` with one shell, left in the background: the window in front
-    /// keeps what it shows. False when the host made no shell.
-    private func openFirstWorkspace(on host: HostId) -> Bool {
+    /// Creates a new workspace's first shell on `host` asynchronously and marks `added` taken once created.
+    private func openFirstWorkspaceAsync(on host: HostId, epoch: Int) {
         let size = currentController.map { gridSize(forPoints: $0.content.bounds.size) }
             ?? (cols: config.columns, rows: config.rows)
-        guard let pane = createPane(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host) else { return false }
-        adoptRemotePanes([pane], host: host)
-        return true
+        let payload = createPanePayload(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host)
+        Core.shared.requestAsync(object: payload, host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
+            guard let self, self.isCurrentConnection(host, epoch: epoch),
+                  let v = JSON.variant(resp), v.name == "PaneCreated",
+                  let body = v.payload as? [String: Any], let id = jsonUInt64(body["pane"])
+            else { return }
+            let key = PaneKey(host, id)
+            self.adoptRemotePanes([key], host: host)
+            self.refreshSidebars()
+            self.updateDockBadge()
+            for c in self.liveControllers { c.updateTitle() }
+            self.scheduleLayoutSave()
+            Core.shared.requestAsync(object: ["PaneInfo": ["pane": key.number]], host: host,
+                                     timeout: Core.mainThreadTimeout) { [weak self] infoResp in
+                guard let self, self.isCurrentConnection(host, epoch: epoch),
+                      let iv = JSON.variant(infoResp), ["PaneInfo", "PaneActivity"].contains(iv.name),
+                      let info = PaneInfo(json: iv.payload, host: host)
+                else { return }
+                self.paneInfoUpdated(info)
+            }
+            DispatchQueue.global(qos: .utility).async {
+                _ = Core.shared.remoteCall(["op": "take_added", "name": host])
+            }
+        }
     }
 
     /// Opens `keys` (all on `host`) as tabs of the host's workspace, shown or not.
