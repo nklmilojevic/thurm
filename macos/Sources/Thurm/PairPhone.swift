@@ -251,10 +251,16 @@ enum PhonePairing {
         case failure(String)
     }
 
-    /// Phone names whose key on this Mac was (or may have been) replaced but whose push cleanup
-    /// (`RevokePhone`) has not been confirmed. Written durably before the key file changes,
-    /// removed once the daemon revoked. Cleanup is name-wide and harmless to repeat, so a name
-    /// left for an edit that never happened costs nothing but a reconnect.
+    enum RevokeResult: Equatable {
+        case revoked
+        case revokedKeyPushPending(String)
+        case failed(String)
+    }
+
+    /// Phone names whose key on a host was (or may have been) replaced or revoked, and whose
+    /// push cleanup (`RevokePhone`) has not been confirmed. Written durably before the key file
+    /// changes, removed once that host's daemon confirmed. Cleanup is name-wide and harmless to
+    /// repeat, so a name left for an edit that never happened costs nothing but a reconnect.
     final class PendingPushRevokesStore {
         static let shared = PendingPushRevokesStore(
             file: FileManager.default.homeDirectoryForCurrentUser
@@ -267,39 +273,70 @@ enum PhonePairing {
 
         var path: String { file.path }
 
-        /// Only a missing record is empty. One that can't be read or decoded is an error: it may
-        /// hold other phones' cleanups, so it is neither guessed at nor written over.
-        private func load() throws -> Set<String> {
-            guard FileManager.default.fileExists(atPath: file.path) else { return [] }
-            return Set(try JSONDecoder().decode([String].self, from: Data(contentsOf: file)))
+        /// Only a missing record is empty. One that can't be read or decoded (or is a symlink) is
+        /// an error: it may hold other phones' cleanups, so it is neither guessed at nor written over.
+        private func load() throws -> [HostId: Set<String>] {
+            guard let data = try PhonePairing.readRegularFileData(file) else { return [:] }
+            if let byHost = try? JSONDecoder().decode([String: [String]].self, from: data) {
+                var out: [HostId: Set<String>] = [:]
+                for (host, names) in byHost where !names.isEmpty {
+                    out[host] = Set(names)
+                }
+                return out
+            }
+            let legacy = try JSONDecoder().decode([String].self, from: data)
+            return legacy.isEmpty ? [:] : [localHost: Set(legacy)]
         }
 
-        private func save(_ names: Set<String>) throws {
+        private func save(_ byHost: [HostId: Set<String>]) throws {
             try FileManager.default.createDirectory(
-                at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            // `.atomic` writes a temporary file and renames it over; the rename is what a crash
-            // leaves either way.
-            try JSONEncoder().encode(names.sorted()).write(to: file, options: [.atomic])
+                at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            let encoded = byHost.filter { !$0.value.isEmpty }.mapValues { $0.sorted() }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(encoded)
+            try PhonePairing.writeAtomicSecure(data, to: file)
         }
 
-        func contains(_ device: String) throws -> Bool {
+        func contains(_ device: String, host: HostId = localHost) throws -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            return try load().contains(device)
+            return try load()[host]?.contains(device) ?? false
         }
 
-        func insert(_ device: String) throws {
+        func insert(_ device: String, host: HostId = localHost) throws {
             lock.lock()
             defer { lock.unlock() }
-            var names = try load()
-            if names.insert(device).inserted { try save(names) }
+            var byHost = try load()
+            var names = byHost[host] ?? []
+            if names.insert(device).inserted {
+                byHost[host] = names
+                try save(byHost)
+            }
         }
 
-        func remove(_ device: String) {
+        func remove(_ device: String, host: HostId = localHost) {
             lock.lock()
             defer { lock.unlock() }
-            guard var names = try? load(), names.remove(device) != nil else { return }
-            try? save(names)
+            guard var byHost = try? load(), var names = byHost[host], names.remove(device) != nil else { return }
+            byHost[host] = names.isEmpty ? nil : names
+            try? save(byHost)
+        }
+
+        func pending(for host: HostId) -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return (try? load()[host]).map { $0.sorted() } ?? []
+        }
+
+        func allPending() -> [(host: HostId, device: String)] {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let byHost = try? load() else { return [] }
+            return byHost.keys.sorted().flatMap { host in
+                (byHost[host] ?? []).sorted().map { (host: host, device: $0) }
+            }
         }
     }
 
@@ -308,9 +345,76 @@ enum PhonePairing {
         case failed(String)
     }
 
+    enum AuthorizedKeysError: LocalizedError, Equatable {
+        case readOnlySymlink(path: String, target: String)
+        case invalidSymlinkTarget(path: String, reason: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .readOnlySymlink(let path, let target):
+                return "\(path) is a read-only symlink to \(target) (for example, managed by Nix or Home Manager); edit the managed configuration instead."
+            case .invalidSymlinkTarget(let path, let reason):
+                return "\(path) is a symlink that \(reason)."
+            }
+        }
+    }
+
+    /// Resolves `file` for reading or writing `authorized_keys`. Regular and missing files resolve
+    /// to `file` directly; symlinks resolve via `realpath` and must point to a regular file (and,
+    /// when `forWriting` is true, be writable and owned by `expectedUID`).
+    static func resolveAuthorizedKeysTarget(
+        _ file: URL,
+        forWriting: Bool,
+        expectedUID: uid_t = getuid()
+    ) throws -> URL {
+        var st = stat()
+        if lstat(file.path, &st) != 0 {
+            if errno == ENOENT { return file }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if (st.st_mode & S_IFMT) != S_IFLNK {
+            guard (st.st_mode & S_IFMT) == S_IFREG else {
+                throw POSIXError(.EINVAL)
+            }
+            return file
+        }
+        guard let raw = realpath(file.path, nil) else {
+            let reason = errno == ENOENT ? "points to a missing target" : "could not be resolved"
+            throw AuthorizedKeysError.invalidSymlinkTarget(path: file.path, reason: reason)
+        }
+        defer { free(raw) }
+        let resolved = URL(fileURLWithPath: String(cString: raw))
+        var targetSt = stat()
+        guard lstat(resolved.path, &targetSt) == 0 else {
+            let reason = errno == ENOENT ? "points to a missing target" : "could not be resolved"
+            throw AuthorizedKeysError.invalidSymlinkTarget(path: file.path, reason: reason)
+        }
+        guard (targetSt.st_mode & S_IFMT) == S_IFREG else {
+            throw AuthorizedKeysError.invalidSymlinkTarget(
+                path: file.path,
+                reason: "does not point to a regular file"
+            )
+        }
+        if forWriting {
+            let notWritable = access(resolved.path, W_OK) != 0
+                || access(resolved.deletingLastPathComponent().path, W_OK) != 0
+            if notWritable {
+                throw AuthorizedKeysError.readOnlySymlink(path: file.path, target: resolved.path)
+            }
+            if targetSt.st_uid != expectedUID {
+                throw AuthorizedKeysError.invalidSymlinkTarget(
+                    path: file.path,
+                    reason: "points to a file not owned by the current user"
+                )
+            }
+        }
+        return resolved
+    }
+
     /// Whether `file` currently holds a different Thurm device key under `device`.
     static func willReplaceDifferentKey(key: String, device: String, in file: URL = authorizedKeys) throws -> Bool {
-        let existingLines = try lines(of: file)
+        let target = try resolveAuthorizedKeysTarget(file, forWriting: false)
+        let existingLines = try lines(of: target)
         return existingLines.contains { line in
             guard let existing = parseDeviceLine(line[...]) else { return false }
             return existing.device == device && existing.key != key
@@ -381,8 +485,166 @@ enum PhonePairing {
         }
     }
 
+    private struct PendingRevokeKey: Hashable {
+        let host: HostId
+        let device: String
+    }
+
+    private static let pendingFlushLock = NSLock()
+    private static var flushingPendingRevokes: Set<PendingRevokeKey> = []
+
+    /// Records `device` in `pendingStore` before removing its local SSH key, then notifies this
+    /// Mac's daemon (`RevokePhone`). If the daemon is unreachable or fails, the entry stays in
+    /// `pendingStore` for later retry on connect.
+    static func revokeLocalWithPushCleanup(
+        device: Device,
+        in file: URL = authorizedKeys,
+        pendingStore: PendingPushRevokesStore = .shared,
+        revokeKey: (Device, URL) throws -> Void = { try revoke($0, in: $1) },
+        revokePhone: @escaping (_ name: String, _ done: @escaping (CleanupResult) -> Void) -> Void,
+        completion: @escaping (RevokeResult) -> Void
+    ) {
+        let wasPending: Bool
+        do {
+            wasPending = try pendingStore.contains(device.name, host: localHost)
+            try pendingStore.insert(device.name, host: localHost)
+        } catch {
+            completion(.failed("Could not revoke \(device.name): could not record cleanup at \(pendingStore.path) (\(error.localizedDescription))."))
+            return
+        }
+        do {
+            try revokeKey(device, file)
+        } catch {
+            if !wasPending { pendingStore.remove(device.name, host: localHost) }
+            completion(.failed("Could not revoke \(device.name): its key still works. ~/.ssh/authorized_keys: \(error.localizedDescription)"))
+            return
+        }
+        revokePhone(device.name) { result in
+            switch result {
+            case .success:
+                pendingStore.remove(device.name, host: localHost)
+                completion(.revoked)
+            case .failure(let why):
+                completion(.revokedKeyPushPending("Revoked \(device.name)'s key, but it may still get notifications: \(why)"))
+            }
+        }
+    }
+
+    /// Records `(host, device)` in `pendingStore` before invoking `revoke_device` on `host`, then
+    /// notifies `host`'s daemon (`RevokePhone`).
+    static func revokeRemoteWithPushCleanup(
+        host: HostId,
+        device: String,
+        pendingStore: PendingPushRevokesStore = .shared,
+        revokeRemoteKey: @escaping (_ host: HostId, _ device: String, _ done: @escaping (Result<Void, Error>) -> Void) -> Void,
+        revokePhone: @escaping (_ host: HostId, _ name: String, _ done: @escaping (CleanupResult) -> Void) -> Void,
+        completion: @escaping (RevokeResult) -> Void
+    ) {
+        let wasPending: Bool
+        do {
+            wasPending = try pendingStore.contains(device, host: host)
+            try pendingStore.insert(device, host: host)
+        } catch {
+            completion(.failed("Could not revoke \(device) on \(host): could not record cleanup at \(pendingStore.path) (\(error.localizedDescription))."))
+            return
+        }
+        revokeRemoteKey(host, device) { keyResult in
+            switch keyResult {
+            case .failure(let error):
+                if !wasPending { pendingStore.remove(device, host: host) }
+                completion(.failed("Could not revoke \(device) on \(host): its key still works. \(error.localizedDescription)"))
+            case .success:
+                revokePhone(host, device) { cleanupResult in
+                    switch cleanupResult {
+                    case .success:
+                        pendingStore.remove(device, host: host)
+                        completion(.revoked)
+                    case .failure(let why):
+                        completion(.revokedKeyPushPending("Revoked \(device) on \(host)'s key, but it may still get notifications: \(why)"))
+                    }
+                }
+            }
+        }
+    }
+
+    /// Retries any unconfirmed `RevokePhone` calls recorded for `host` once `host` is connected.
+    static func flushPendingPushRevokes(
+        for host: HostId,
+        pendingStore: PendingPushRevokesStore = .shared,
+        isConnected: (HostId) -> Bool = { Core.shared.isConnected($0) },
+        revokePhone: @escaping (_ host: HostId, _ name: String, _ done: @escaping (CleanupResult) -> Void) -> Void = { host, name, done in
+            requestRevokePhone(name, on: host, timeout: 15, done: done)
+        },
+        completion: (() -> Void)? = nil
+    ) {
+        guard isConnected(host) else {
+            completion?()
+            return
+        }
+        let candidates = pendingStore.pending(for: host)
+        var toFlush: [String] = []
+        pendingFlushLock.lock()
+        for name in candidates {
+            let key = PendingRevokeKey(host: host, device: name)
+            if flushingPendingRevokes.insert(key).inserted {
+                toFlush.append(name)
+            }
+        }
+        pendingFlushLock.unlock()
+
+        guard !toFlush.isEmpty else {
+            completion?()
+            return
+        }
+
+        let countLock = NSLock()
+        var remaining = toFlush.count
+        for name in toFlush {
+            revokePhone(host, name) { result in
+                if case .success = result {
+                    pendingStore.remove(name, host: host)
+                }
+                pendingFlushLock.lock()
+                flushingPendingRevokes.remove(PendingRevokeKey(host: host, device: name))
+                pendingFlushLock.unlock()
+
+                countLock.lock()
+                remaining -= 1
+                let done = remaining == 0
+                countLock.unlock()
+                if done { completion?() }
+            }
+        }
+    }
+
+    static func requestRevokePhone(
+        _ name: String,
+        on host: HostId,
+        timeout: TimeInterval = 15,
+        done: @escaping (CleanupResult) -> Void
+    ) {
+        guard Core.shared.isConnected(host) else {
+            let why = host == localHost
+                ? "this Mac's Thurm daemon is not connected"
+                : "\(host) is not connected"
+            done(.failure(why))
+            return
+        }
+        Core.shared.requestAsync(object: ["RevokePhone": ["name": name]], host: host, timeout: timeout) { resp in
+            if (resp as? String) == "Ok" {
+                done(.success)
+            } else {
+                let why = ((resp as? [String: Any])?["error"] as? String) ?? "the daemon did not answer"
+                done(.failure(why))
+            }
+        }
+    }
+
     static func devices(in file: URL = authorizedKeys) -> [Device] {
-        guard let text = try? String(contentsOf: file, encoding: .utf8) else { return [] }
+        guard let target = try? resolveAuthorizedKeysTarget(file, forWriting: false),
+              let data = try? readRegularFileData(target),
+              let text = String(data: data, encoding: .utf8)
+        else { return [] }
         return text.split(separator: "\n").compactMap { line in
             deviceName(ofLine: line).map { Device(name: $0, line: String(line)) }
         }
@@ -404,66 +666,219 @@ enum PhonePairing {
         parseDeviceLine(line)?.device
     }
 
+    /// Resolves `file` for writing, optionally ensures its target directory exists, acquires the
+    /// lock beside the resolved target, and re-verifies the target has not changed under the lock.
+    private static func withLockedWriteTarget<T>(
+        for file: URL,
+        createDirectory: Bool,
+        _ body: (URL) throws -> T
+    ) throws -> T {
+        let target = try resolveAuthorizedKeysTarget(file, forWriting: true)
+        if createDirectory {
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        return try withFileLock(beside: target) {
+            let confirmed = try resolveAuthorizedKeysTarget(file, forWriting: true)
+            guard confirmed.path == target.path else {
+                throw AuthorizedKeysError.invalidSymlinkTarget(path: file.path, reason: "changed concurrently")
+            }
+            try ensureNotSymlink(target)
+            return try body(target)
+        }
+    }
+
     /// Adds a device key, deduplicating by public key blob (so renaming a phone never leaves an
     /// unrevoked duplicate line) and by device name (so key rotation replaces old keys and each
     /// device name maps 1:1 to `RevokePhone`). Returns `true` when an existing *different* public
     /// key under the same device name was replaced. Creates ~/.ssh (0700) and the file (0600).
     @discardableResult
     static func add(key: String, device: String, to file: URL = authorizedKeys) throws -> Bool {
-        let fm = FileManager.default
-        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
-                               attributes: [.posixPermissions: 0o700])
-        var lines = try lines(of: file)
-        var replacedDifferentKey = false
-        lines.removeAll { line in
-            guard let existing = parseDeviceLine(line[...]) else { return false }
-            if existing.device == device && existing.key != key {
-                replacedDifferentKey = true
-                return true
+        try withLockedWriteTarget(for: file, createDirectory: true) { target in
+            var lines = try lines(of: target)
+            var replacedDifferentKey = false
+            lines.removeAll { line in
+                guard let existing = parseDeviceLine(line[...]) else { return false }
+                if existing.device == device && existing.key != key {
+                    replacedDifferentKey = true
+                    return true
+                }
+                return existing.key == key || existing.device == device
             }
-            return existing.key == key || existing.device == device
+            lines.append("\(keyOptions) \(key) \(commentPrefix)\(device)")
+            try write(lines, to: target)
+            return replacedDifferentKey
         }
-        lines.append("\(keyOptions) \(key) \(commentPrefix)\(device)")
-        try write(lines, to: file)
-        return replacedDifferentKey
     }
 
     static func revoke(_ device: Device, in file: URL = authorizedKeys) throws {
-        let lines = try lines(of: file)
-        guard lines.contains(device.line) else { return }
-        try write(lines.filter { $0 != device.line }, to: file)
+        var dirSt = stat()
+        if lstat(file.deletingLastPathComponent().path, &dirSt) != 0 && errno == ENOENT {
+            return
+        }
+        try withLockedWriteTarget(for: file, createDirectory: false) { target in
+            let lines = try lines(of: target)
+            guard lines.contains(device.line) else { return }
+            try write(lines.filter { $0 != device.line }, to: target)
+        }
+    }
+
+    /// Fails closed if `file` exists as a symbolic link (or cannot be lstat'd for a non-ENOENT error).
+    static func ensureNotSymlink(_ file: URL) throws {
+        var st = stat()
+        if lstat(file.path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                throw POSIXError(.ELOOP)
+            }
+        } else if errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    /// Reads `file` using `O_NOFOLLOW` so symlinks are never traversed; nil if `file` does not exist.
+    static func readRegularFileData(_ file: URL) throws -> Data? {
+        let fd = open(file.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        defer { _ = close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw POSIXError(.EINVAL)
+        }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        while true {
+            let n = buffer.withUnsafeMutableBytes { raw in
+                Darwin.read(fd, raw.baseAddress, raw.count)
+            }
+            if n > 0 {
+                data.append(buffer, count: n)
+            } else if n == 0 {
+                break
+            } else if errno != EINTR {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        return data
+    }
+
+    /// Coordinates read-modify-write access on `file` across threads and processes (`thurm-remote`).
+    private static func withFileLock<T>(beside file: URL, _ body: () throws -> T) throws -> T {
+        let lockURL = file.deletingLastPathComponent()
+            .appendingPathComponent(".\(file.lastPathComponent).thurm-lock")
+        try ensureNotSymlink(lockURL)
+        let lockFd = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var st = stat()
+        guard fstat(lockFd, &st) == 0 else {
+            let err = errno
+            _ = close(lockFd)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            _ = close(lockFd)
+            throw POSIXError(.EINVAL)
+        }
+        while flock(lockFd, LOCK_EX) != 0 {
+            if errno != EINTR {
+                let err = errno
+                _ = close(lockFd)
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
+        }
+        defer {
+            _ = flock(lockFd, LOCK_UN)
+            _ = close(lockFd)
+        }
+        return try body()
     }
 
     /// The file's lines, none when it does not exist. Any other read error is thrown: writing
     /// back what could not be read would drop every other key.
     private static func lines(of file: URL) throws -> [String] {
-        let text: String
-        do {
-            text = try String(contentsOf: file, encoding: .utf8)
-        } catch CocoaError.fileReadNoSuchFile {
-            return []
+        guard let data = try readRegularFileData(file) else { return [] }
+        guard let text = String(data: data, encoding: .utf8) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
         }
         var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         if lines.last == "" { lines.removeLast() }
         return lines
     }
 
-    /// Replaces the file in one step: the new contents go to a temporary file beside it, which gets
-    /// its permissions before `rename(2)` puts it in place. Whatever fails before that leaves the
-    /// file as it was, so an error means no key was added or removed.
-    private static func write(_ lines: [String], to file: URL) throws {
-        let fm = FileManager.default
+    /// Replaces the file atomically: creates a temporary file exclusively at mode `0o600`, writes
+    /// all bytes, `fsync`s, closes, and atomically `rename(2)`s over `file`.
+    static func writeAtomicSecure(_ data: Data, to file: URL) throws {
+        try ensureNotSymlink(file)
         let tmp = file.deletingLastPathComponent()
             .appendingPathComponent(".\(file.lastPathComponent).thurm-\(UUID().uuidString)")
+        let fd = open(tmp.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var closed = false
         do {
-            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: tmp, options: .withoutOverwriting)
-            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+            if fchmod(fd, 0o600) != 0 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    offset += n
+                }
+            }
+            while fsync(fd) != 0 {
+                if errno != EINTR {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+            }
+            closed = true
+            guard close(fd) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try ensureNotSymlink(file)
             guard rename(tmp.path, file.path) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
         } catch {
-            try? fm.removeItem(at: tmp)
+            if !closed { _ = close(fd) }
+            _ = unlink(tmp.path)
             throw error
+        }
+    }
+
+    private static func write(_ lines: [String], to file: URL) throws {
+        let text = lines.isEmpty ? "" : lines.joined(separator: "\n") + "\n"
+        try writeAtomicSecure(Data(text.utf8), to: file)
+    }
+
+    static func runProcessOutput(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        timeout: TimeInterval = 3
+    ) -> Data? {
+        switch BoundedProcess.run(executable: executable, arguments: arguments,
+                                  environment: environment, timeout: timeout) {
+        case .exited(let status, let data) where status == 0:
+            return data
+        default:
+            return nil
         }
     }
 
@@ -471,19 +886,11 @@ enum PhonePairing {
     static func defaultHostName() -> String {
         for cli in ["/Applications/Tailscale.app/Contents/MacOS/Tailscale", "/usr/local/bin/tailscale",
                     "/opt/homebrew/bin/tailscale"] where FileManager.default.isExecutableFile(atPath: cli) {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: cli)
-            p.arguments = ["status", "--json"]
             // Without a terminal, the Tailscale app's binary starts its GUI instead of the CLI.
             var env = ProcessInfo.processInfo.environment
             env["TAILSCALE_BE_CLI"] = "1"
-            p.environment = env
-            let out = Pipe()
-            p.standardOutput = out
-            p.standardError = FileHandle.nullDevice
-            guard (try? p.run()) != nil else { continue }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
+            guard let data = runProcessOutput(executable: cli, arguments: ["status", "--json"],
+                                              environment: env, timeout: 3) else { continue }
             if let d = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let me = d["Self"] as? [String: Any], let dns = me["DNSName"] as? String, !dns.isEmpty {
                 return dns.hasSuffix(".") ? String(dns.dropLast()) : dns
@@ -701,6 +1108,10 @@ struct PairPhoneSheet: View {
             checkCLI()
             loadRemoteHosts()
             tailscale.refresh()
+            PhonePairing.flushPendingPushRevokes(for: localHost)
+            for remoteHost in Core.shared.connectedRemotes {
+                PhonePairing.flushPendingPushRevokes(for: remoteHost)
+            }
         }
         .onDisappear {
             remoteLoginGeneration &+= 1
@@ -886,20 +1297,7 @@ struct PairPhoneSheet: View {
                 Core.shared.isConnected(localHost) ? nil : "this Mac's Thurm daemon is not connected"
             },
             revokePhone: { name, done in
-                guard Core.shared.isConnected(localHost) else {
-                    done(.failure("this Mac's Thurm daemon is not connected"))
-                    return
-                }
-                Core.shared.requestAsync(object: ["RevokePhone": ["name": name]],
-                                         host: localHost, timeout: 20) { resp in
-                    if (resp as? String) == "Ok" {
-                        done(.success)
-                    } else {
-                        let why = ((resp as? [String: Any])?["error"] as? String)
-                            ?? "the daemon did not answer"
-                        done(.failure(why))
-                    }
-                }
+                PhonePairing.requestRevokePhone(name, on: localHost, timeout: 20, done: done)
             },
             completion: { result in
                 addingLocalKey = false
@@ -950,43 +1348,60 @@ struct PairPhoneSheet: View {
     /// notices or Live Activity updates) and drop the phones' open connections (the others
     /// reconnect).
     private func revoke(_ device: PhonePairing.Device) {
-        do {
-            try PhonePairing.revoke(device)
-        } catch {
-            message = "Could not revoke \(device.name): its key still works. "
-                + "~/.ssh/authorized_keys: \(error.localizedDescription)"
-            devices = PhonePairing.devices()
-            return
-        }
-        devices = PhonePairing.devices()
-        message = "Revoked \(device.name)."
-        forgetPhone(device.name, on: localHost, label: device.name)
+        PhonePairing.revokeLocalWithPushCleanup(
+            device: device,
+            revokeKey: { target, file in
+                try PhonePairing.revoke(target, in: file)
+                devices = PhonePairing.devices()
+            },
+            revokePhone: { name, done in
+                PhonePairing.requestRevokePhone(name, on: localHost, timeout: 15, done: done)
+            },
+            completion: { result in
+                devices = PhonePairing.devices()
+                switch result {
+                case .revoked:
+                    message = "Revoked \(device.name)."
+                case .revokedKeyPushPending(let msg), .failed(let msg):
+                    message = msg
+                }
+            }
+        )
     }
 
     /// The same on a remote host, through ssh, then its daemon.
     private func revoke(_ device: RemoteDevice) {
         message = "Revoking \(device.name) on \(device.host)…"
-        DispatchQueue.global(qos: .userInitiated).async {
-            let r = Core.shared.remoteCall(["op": "revoke_device", "name": device.host, "device": device.name])
-            DispatchQueue.main.async {
-                if let e = (r as? [String: Any])?["error"] as? String ?? (r == nil ? "no answer" : nil) {
-                    message = "Could not revoke \(device.name) on \(device.host): its key still works. \(e)"
-                } else {
+        PhonePairing.revokeRemoteWithPushCleanup(
+            host: device.host,
+            device: device.name,
+            revokeRemoteKey: { host, name, done in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let r = Core.shared.remoteCall(["op": "revoke_device", "name": host, "device": name])
+                    let err = (r as? [String: Any])?["error"] as? String ?? (r == nil ? "no answer" : nil)
+                    DispatchQueue.main.async {
+                        if let err {
+                            done(.failure(NSError(domain: "PhonePairing", code: 1,
+                                                  userInfo: [NSLocalizedDescriptionKey: err])))
+                        } else {
+                            done(.success(()))
+                        }
+                    }
+                }
+            },
+            revokePhone: { host, name, done in
+                PhonePairing.requestRevokePhone(name, on: host, timeout: 15, done: done)
+            },
+            completion: { result in
+                switch result {
+                case .revoked:
                     message = "Revoked \(device.name) on \(device.host)."
-                    forgetPhone(device.name, on: device.host, label: "\(device.name) on \(device.host)")
+                case .revokedKeyPushPending(let msg), .failed(let msg):
+                    message = msg
                 }
                 loadDevices(on: device.host)
             }
-        }
-    }
-
-    private func forgetPhone(_ name: String, on host: HostId, label: String) {
-        Core.shared.requestAsync(object: ["RevokePhone": ["name": name]], host: host, timeout: 15) { resp in
-            if resp == nil || (resp as? [String: Any])?["error"] != nil {
-                let why = ((resp as? [String: Any])?["error"] as? String) ?? "the daemon did not answer"
-                message = "Revoked \(label)'s key, but it may still get notifications: \(why)"
-            }
-        }
+        )
     }
 
     /// Asks this Mac's `thurm` the way sshd's login environment would find it.

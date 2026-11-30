@@ -244,4 +244,32 @@ final class ClipboardToolsTests: XCTestCase {
         pb.setString(String(repeating: "a", count: Remotes.clipMax + 1), forType: .string)
         XCTAssertNil(Remotes.clipboardData(pb, mime: "text/plain"))
     }
+
+    func testTerminalViewPngDataRejectsOversizedTIFFAndConvertsValidTIFF() {
+        pb.clearContents()
+        pb.setData(hugeTIFF(), forType: .tiff)
+        XCTAssertNil(TerminalView.pngData(pb), "TerminalView.pngData must enforce TIFF size/pixel caps")
+
+        let validTIFF = NSBitmapImageRep(data: png())!.tiffRepresentation!
+        pb.clearContents()
+        pb.setData(validTIFF, forType: .tiff)
+        let converted = TerminalView.pngData(pb)
+        XCTAssertNotNil(converted)
+        XCTAssertEqual(converted.map { Array($0.prefix(4)) }, [0x89, 0x50, 0x4E, 0x47])
+    }
+
+    func testOSC52ClipboardReadIsCappedAndRespectsPermission() {
+        XCTAssertEqual(Remotes.clipMax, 32 * 1024 * 1024)
+        XCTAssertEqual(Remotes.osc52ClipMax, 16 * 1024 * 1024)
+
+        pb.clearContents()
+        pb.setString("secret", forType: .string)
+        XCTAssertEqual(Remotes.osc52ClipboardText(pb, allowed: false, maxBytes: 100), "")
+        XCTAssertEqual(Remotes.osc52ClipboardText(pb, allowed: true, maxBytes: 6), "secret")
+        XCTAssertEqual(Remotes.osc52ClipboardText(pb, allowed: true, maxBytes: 5), "")
+
+        pb.clearContents()
+        pb.setString(String(repeating: "x", count: Remotes.osc52ClipMax + 1), forType: .string)
+        XCTAssertEqual(Remotes.osc52ClipboardText(pb, allowed: true), "")
+    }
 }

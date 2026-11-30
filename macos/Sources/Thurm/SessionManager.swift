@@ -194,32 +194,88 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     private func connectAndHello() -> Bool {
-        guard Core.shared.connect() else {
+        Self.performConnectAndHello(
+            connect: { Core.shared.connect() },
+            lastError: { Core.shared.lastError },
+            sendHello: { version in
+                Core.shared.request(object: ["Hello": ["client": "Thurm.app", "version": version, "ui": true]])
+            },
+            disconnect: { Core.shared.disconnect() },
+            upgradeInPlace: { self.upgradeDaemonInPlace() },
+            helloRefused: { self.helloRefused($0) },
+            setLocalDaemonBuild: { Notices.shared.localDaemonBuild = $0 },
+            onConnected: {
+                self.sendAppearance()
+                Extensions.shared.connected()
+                PhonePairing.flushPendingPushRevokes(for: localHost)
+            }
+        )
+    }
+
+    static func performConnectAndHello(
+        buildId: String = Core.buildId,
+        protocolVersion: UInt32 = thurm_protocol_version(),
+        connect: () -> Bool,
+        lastError: () -> String?,
+        sendHello: (UInt32) -> Any?,
+        disconnect: () -> Void,
+        upgradeInPlace: () -> Bool,
+        helloRefused: (String) -> Bool,
+        setLocalDaemonBuild: (String?) -> Void,
+        onConnected: () -> Void
+    ) -> Bool {
+        guard connect() else {
             // The client says Hello while connecting, so a daemon on another protocol fails here.
-            if let e = Core.shared.lastError, e.contains("protocol mismatch") { return helloRefused(e) }
+            if let e = lastError(), e.contains("protocol mismatch") { return helloRefused(e) }
             return false
         }
-        let resp = Core.shared.request(object: ["Hello": ["client": "Thurm.app", "version": thurm_protocol_version(), "ui": true]])
+        let resp = sendHello(protocolVersion)
         if let d = resp as? [String: Any], let e = d["error"] as? String {
-            Core.shared.disconnect()
+            disconnect()
             return helloRefused(e)
         }
-        guard resp != nil else { return false }
-        if let hello = (resp as? [String: Any])?["Hello"] as? [String: Any],
-           let build = hello["build"] as? String, build != Core.buildId
-        {
-            tlog("thurmd runs build \(build), this app \(Core.buildId)")
-            Core.shared.disconnect()
-            if upgradeDaemonInPlace() { return connectAndHello() }
-            // Compatible: carry on with it, and say so when it is known to be older.
-            guard Core.shared.connect() else { return false }
-            Core.shared.request(object: ["Hello": ["client": "Thurm.app", "version": thurm_protocol_version(), "ui": true]])
-            Notices.shared.localDaemonBuild = Notices.isNewer(Core.buildId, than: build) ? build : nil
-        } else {
-            Notices.shared.localDaemonBuild = nil
+        guard resp != nil else {
+            disconnect()
+            return false
         }
-        sendAppearance()
-        Extensions.shared.connected()
+        if let hello = (resp as? [String: Any])?["Hello"] as? [String: Any],
+           let build = hello["build"] as? String, build != buildId
+        {
+            tlog("thurmd runs build \(build), this app \(buildId)")
+            disconnect()
+            if upgradeInPlace() {
+                return performConnectAndHello(
+                    buildId: buildId,
+                    protocolVersion: protocolVersion,
+                    connect: connect,
+                    lastError: lastError,
+                    sendHello: sendHello,
+                    disconnect: disconnect,
+                    upgradeInPlace: upgradeInPlace,
+                    helloRefused: helloRefused,
+                    setLocalDaemonBuild: setLocalDaemonBuild,
+                    onConnected: onConnected
+                )
+            }
+            // Compatible: carry on with it, and say so when it is known to be older.
+            guard connect() else {
+                if let e = lastError(), e.contains("protocol mismatch") { return helloRefused(e) }
+                return false
+            }
+            let fallbackResp = sendHello(protocolVersion)
+            if let d = fallbackResp as? [String: Any], let e = d["error"] as? String {
+                disconnect()
+                return helloRefused(e)
+            }
+            guard fallbackResp != nil else {
+                disconnect()
+                return false
+            }
+            setLocalDaemonBuild(Notices.isNewer(buildId, than: build) ? build : nil)
+        } else {
+            setLocalDaemonBuild(nil)
+        }
+        onConnected()
         return true
     }
 
@@ -450,18 +506,8 @@ final class SessionManager: NSObject, CoreDelegate {
             return nil
         }
         // Only a pane of the same daemon can pass on its directory or session.
-        let inherit = inheritFrom.flatMap { $0.host == host ? $0 : nil }
-        let fork = forkFrom.flatMap { $0.host == host ? $0 : nil }
-        let request: [String: Any] = ["CreatePane": [
-            "fork_from": orNull(fork?.number),
-            "command": orNull(command),
-            "cwd": orNull(cwd),
-            "env": [Any](),
-            "size": paneSizeObject(cols: cols, rows: rows),
-            "agent_preset": orNull(preset),
-            "inherit_cwd_from": orNull(inherit?.number),
-            "hold": hold,
-        ] as [String: Any]]
+        let request = createPanePayload(cols: cols, rows: rows, inheritFrom: inheritFrom, preset: preset,
+                                        forkFrom: forkFrom, host: host, cwd: cwd, command: command, hold: hold)
         let resp = Core.shared.request(object: request, host: host)
         guard let v = JSON.variant(resp), v.name == "PaneCreated",
               let payload = v.payload as? [String: Any], let id = jsonUInt64(payload["pane"])
@@ -473,6 +519,24 @@ final class SessionManager: NSObject, CoreDelegate {
         let key = PaneKey(host, id)
         if let info = fetchPaneInfo(key) { panes[key] = info }
         return key
+    }
+
+    func createPanePayload(cols: Int, rows: Int, inheritFrom: PaneKey?, preset: String? = nil,
+                           forkFrom: PaneKey? = nil, host: HostId, cwd: String? = nil,
+                           command: [String]? = nil, hold: Bool = false) -> [String: Any] {
+        // Only a pane of the same daemon can pass on its directory or session.
+        let inherit = inheritFrom.flatMap { $0.host == host ? $0 : nil }
+        let fork = forkFrom.flatMap { $0.host == host ? $0 : nil }
+        return ["CreatePane": [
+            "fork_from": orNull(fork?.number),
+            "command": orNull(command),
+            "cwd": orNull(cwd),
+            "env": [Any](),
+            "size": paneSizeObject(cols: cols, rows: rows),
+            "agent_preset": orNull(preset),
+            "inherit_cwd_from": orNull(inherit?.number),
+            "hold": hold,
+        ] as [String: Any]]
     }
 
     /// The backing scale of the window new panes open in (not the main screen's: the window
@@ -1798,16 +1862,32 @@ final class SessionManager: NSObject, CoreDelegate {
         // its agent would hold the Dock badge with no tab to read it in.
         if old == nil && !info.alive { return }
         panes[key] = info
-        if let t = tab(for: key) {
-            if t.isSelected {
-                t.windowController?.updateTitle()
-            } else {
-                refreshSidebars()
-            }
-            t.content.refreshHeaders()
-            t.content.views[key]?.maybeShowRestoredToast()
+        let liveTab = tab(for: key)
+        let nonProgressDisplayChanged = old == nil
+            || old?.title != info.title
+            || old?.displayTitle != info.displayTitle
+            || old?.cwd != info.cwd
+            || old?.git != info.git
+            || old?.foregroundName != info.foregroundName
+            || old?.alive != info.alive
+            || old?.agent != info.agent
+            || PaneIcon(old) != PaneIcon(info)
+            || old?.restored != info.restored
+        let progressChanged = old?.progress != info.progress
+        let isProgressOnly = !nonProgressDisplayChanged && progressChanged
+        var needsSidebarRefresh = false
+        if let t = liveTab {
             let progress = TerminalView.shownProgress(info)
             if TerminalView.shownProgress(old) != progress { t.content.views[key]?.setProgress(progress) }
+            if !isProgressOnly {
+                if t.isSelected {
+                    t.windowController?.updateTitle()
+                } else {
+                    needsSidebarRefresh = true
+                }
+                t.content.refreshHeaders()
+                t.content.views[key]?.maybeShowRestoredToast()
+            }
         }
         // A handoff's agent finished or asks for something: bring its commits back.
         if let status = info.agent?.status, status == .done || status == .error || status == .needsInput,
@@ -1835,9 +1915,24 @@ final class SessionManager: NSObject, CoreDelegate {
             NSApp.requestUserAttention(.informationalRequest)
         }
         updateDockBadge()
-        // The sidebar's agent list covers every pane, including hidden workspaces'; its tiles
-        // follow the program even when the title stays.
-        if old?.agent != info.agent || PaneIcon(old) != PaneIcon(info) { refreshSidebars() }
+        // High-frequency OSC 9;4 progress-only ticks update sidebar progress bars in place so
+        // they never trigger full `buildGroups` + outline reloads. When All Workspaces or By Host
+        // is enabled, non-progress updates on parked/hidden workspaces still refresh the sidebar.
+        if isProgressOnly {
+            if liveTab != nil || config.sidebarAllWorkspaces || config.sidebarByHost || config.sidebarActiveOnly {
+                for c in liveControllers {
+                    if let sidebar = c.sidebar, !sidebar.updateProgress(for: key) {
+                        needsSidebarRefresh = true
+                    }
+                }
+            }
+        } else if old?.agent != info.agent || PaneIcon(old) != PaneIcon(info) {
+            needsSidebarRefresh = true
+        } else if liveTab == nil && nonProgressDisplayChanged
+            && (config.sidebarAllWorkspaces || config.sidebarByHost) {
+            needsSidebarRefresh = true
+        }
+        if needsSidebarRefresh { refreshSidebars() }
         // Progress, git, the directory or the program: only the card shows those.
         TabHoverCard.shared.refresh()
         if old?.passwordInput != info.passwordInput {

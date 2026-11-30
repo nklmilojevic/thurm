@@ -106,8 +106,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             let xattr = Process()
             xattr.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
             xattr.arguments = ["-dr", "com.apple.quarantine", dest.path]
-            try? xattr.run()
-            xattr.waitUntilExit()
+            if (try? xattr.run()) != nil {
+                xattr.waitUntilExit()
+            }
             // This copy quits only once the moved one runs; if it can't be opened, this one
             // carries on.
             NSWorkspace.shared.openApplication(at: dest, configuration: NSWorkspace.OpenConfiguration()) { app, error in
