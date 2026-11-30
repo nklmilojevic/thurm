@@ -957,7 +957,8 @@ extension SessionManager {
             }
         }
         runPendingHandoffCleanups(host)
-        prewarmHiddenWorkspaces(for: host)
+        let visiblePanes = Set(views(of: host).filter(\.subscribed).map(\.pane))
+        scheduleStaggeredPrewarm(for: host, epoch: epoch, waitingFor: visiblePanes)
         PhonePairing.flushPendingPushRevokes(for: host)
         refreshSidebars()
         updateDockBadge()

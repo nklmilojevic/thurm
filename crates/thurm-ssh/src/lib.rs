@@ -710,6 +710,7 @@ pub const MOBILE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_DEFLATE,
+    thurm_proto::CAP_DEFLATE_V2,
 ];
 
 /// Connects to `target`, starts its daemon when none runs, and says Hello as a mobile client.

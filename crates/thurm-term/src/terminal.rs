@@ -556,6 +556,226 @@ fn tail_after_esc(tail: &[u8]) -> EscTail {
     }
 }
 
+struct AttachRow {
+    row: Row,
+    marks: Vec<(usize, char)>,
+}
+
+struct AttachPrompt {
+    start_row: usize,
+    redraws: bool,
+    input: Option<(u16, usize)>,
+    at_prompt: bool,
+}
+
+/// Captured terminal state for off-lock serialization into an [`Event::Attach`] byte stream.
+pub struct AttachSnapshot {
+    alt_rows: Option<Vec<Row>>,
+    primary_rows: Vec<AttachRow>,
+    clustered: bool,
+    prompt: Option<AttachPrompt>,
+    primary_cursor: Point,
+    scroll_region: Option<(u16, u16)>,
+    mode: TermMode,
+    cursor: Point,
+    cursor_style_pen: Pen,
+    mouse_format: MouseFormat,
+    mouse_modes: [bool; 4],
+    cursor_style_code: u8,
+    palette_overrides: Vec<(usize, u32)>,
+    color_overrides: Vec<(u8, u32)>,
+    title: Option<String>,
+}
+
+impl AttachSnapshot {
+    /// Serializes this snapshot into the exact VT replay stream expected by [`Terminal::replay`].
+    /// Pure CPU/string formatting with no [`Terminal`] or `pane.state` references.
+    pub fn serialize(self) -> Vec<u8> {
+        let mut out = String::new();
+        let mut sgr = SgrState::default();
+        let count = self.primary_rows.len();
+        for (i, AttachRow { row, marks }) in self.primary_rows.into_iter().enumerate() {
+            let wrapped = row.wrapped;
+            let mut text = format_styled_row(&row, &mut sgr);
+            for (col, kind) in marks.into_iter().rev() {
+                let at = byte_offset_of_column(&text, col, self.clustered);
+                text.insert_str(
+                    at,
+                    &format!("\x1b]133;{kind};{}\x07", crate::osc::REPLAY_MARK),
+                );
+            }
+            out.push_str(&text);
+            if !wrapped && i + 1 < count {
+                out.push_str("\r\n");
+            }
+        }
+        out.push_str("\x1b[0m");
+        if let Some(prompt) = self.prompt {
+            let redraw = if prompt.redraws {
+                ";redraw=1"
+            } else {
+                ";redraw=0"
+            };
+            out.push_str(&format!(
+                "\x1b[{};1H\x1b]133;A{redraw}\x07",
+                prompt.start_row + 1
+            ));
+            if let Some((x, row)) = prompt.input {
+                out.push_str(&format!("\x1b[{};{}H\x1b]133;B\x07", row + 1, x + 1));
+            }
+            if !prompt.at_prompt {
+                out.push_str("\x1b]133;C\x07");
+            }
+        }
+        if let Some(alt_rows) = self.alt_rows {
+            out.push_str(&format!(
+                "\x1b[{};{}H",
+                self.primary_cursor.line + 1,
+                self.primary_cursor.col + 1
+            ));
+            out.push_str("\x1b[?1049h");
+            let mut alt_sgr = SgrState::default();
+            for (r, row) in alt_rows.iter().enumerate() {
+                let text = format_styled_row(row, &mut alt_sgr);
+                out.push_str(&format!("\x1b[{};1H", r + 1));
+                out.push_str(&text);
+                out.push_str("\x1b[0m");
+            }
+        }
+        if let Some((top, bottom)) = self.scroll_region {
+            out.push_str(&format!("\x1b[{top};{bottom}r"));
+        }
+        let set = |out: &mut String, on: bool, code: &str| {
+            if on {
+                out.push_str(&format!("\x1b[?{code}h"));
+            }
+        };
+        set(&mut out, self.mode.contains(TermMode::ORIGIN), "6");
+        let origin_top = if self.mode.contains(TermMode::ORIGIN) {
+            self.scroll_region.map_or(1, |(t, _)| t as i32)
+        } else {
+            1
+        };
+        out.push_str(&format!(
+            "\x1b[{};{}H",
+            self.cursor.line + 2 - origin_top,
+            self.cursor.col + 1
+        ));
+        SgrState::default().transition(&self.cursor_style_pen, &mut out);
+        set(&mut out, self.mode.contains(TermMode::APP_CURSOR), "1");
+        set(
+            &mut out,
+            self.mode.contains(TermMode::MOUSE_REPORT_CLICK),
+            "1000",
+        );
+        set(&mut out, self.mode.contains(TermMode::MOUSE_DRAG), "1002");
+        set(&mut out, self.mode.contains(TermMode::MOUSE_MOTION), "1003");
+        set(&mut out, self.mode.contains(TermMode::FOCUS_IN_OUT), "1004");
+        for (i, &(f, _, code)) in MOUSE_FORMATS.iter().enumerate() {
+            set(&mut out, f != self.mouse_format && self.mouse_modes[i], code);
+        }
+        match MOUSE_FORMATS
+            .iter()
+            .enumerate()
+            .find(|&(_, &(f, ..))| f == self.mouse_format)
+        {
+            Some((i, &(_, _, code))) => set(&mut out, self.mouse_modes[i], code),
+            None => {
+                if self.mouse_modes.iter().any(|&on| on)
+                    && let Some((_, &(_, _, code))) = MOUSE_FORMATS
+                        .iter()
+                        .enumerate()
+                        .find(|&(i, _)| !self.mouse_modes[i])
+                {
+                    out.push_str(&format!("\x1b[?{code}l"));
+                }
+            }
+        }
+        set(
+            &mut out,
+            self.mode.contains(TermMode::BRACKETED_PASTE),
+            "2004",
+        );
+        if !self.mode.contains(TermMode::ALTERNATE_SCROLL) {
+            out.push_str("\x1b[?1007l");
+        }
+        if !self.mode.contains(TermMode::LINE_WRAP) {
+            out.push_str("\x1b[?7l");
+        }
+        if !self.mode.contains(TermMode::SHOW_CURSOR) {
+            out.push_str("\x1b[?25l");
+        }
+        if self.mode.contains(TermMode::APP_KEYPAD) {
+            out.push_str("\x1b=");
+        }
+        if self.mode.contains(TermMode::INSERT) {
+            out.push_str("\x1b[4h");
+        }
+        if self.mode.contains(TermMode::LINE_FEED_NEW_LINE) {
+            out.push_str("\x1b[20h");
+        }
+        let kitty = [
+            (TermMode::DISAMBIGUATE_ESC_CODES, 1),
+            (TermMode::REPORT_EVENT_TYPES, 2),
+            (TermMode::REPORT_ALTERNATE_KEYS, 4),
+            (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
+            (TermMode::REPORT_ASSOCIATED_TEXT, 16),
+        ]
+        .iter()
+        .filter(|(m, _)| self.mode.contains(*m))
+        .map(|(_, v)| v)
+        .sum::<u32>();
+        if kitty != 0 {
+            out.push_str(&format!("\x1b[={kitty};1u"));
+        }
+        out.push_str(&format!("\x1b[{} q", self.cursor_style_code));
+        for (i, c) in self.palette_overrides {
+            out.push_str(&format!(
+                "\x1b]4;{i};rgb:{:02x}/{:02x}/{:02x}\x07",
+                (c >> 16) & 0xff,
+                (c >> 8) & 0xff,
+                c & 0xff
+            ));
+        }
+        for (osc, c) in self.color_overrides {
+            out.push_str(&format!(
+                "\x1b]{osc};rgb:{:02x}/{:02x}/{:02x}\x07",
+                (c >> 16) & 0xff,
+                (c >> 8) & 0xff,
+                c & 0xff
+            ));
+        }
+        if let Some(title) = self.title {
+            out.push_str(&format!(
+                "\x1b]2;{}\x07",
+                title.replace(['\x07', '\x1b'], "")
+            ));
+        }
+        out.into_bytes()
+    }
+}
+
+fn format_styled_row(row: &Row, sgr: &mut SgrState) -> String {
+    let wrapped = row.wrapped;
+    let mut text = String::new();
+    for c in &row.cells[..exported_cells(row)] {
+        if c.is_spacer() {
+            continue;
+        }
+        sgr.transition(&c.pen, &mut text);
+        text.push(c.ch);
+        text.extend(c.zw.iter());
+    }
+    if !wrapped && sgr.has_bg() {
+        // Don't let a background color bleed into the next line on replay.
+        text.push_str("\x1b[49m");
+        if let Some(p) = &mut sgr.pen {
+            p.bg = Color::Default;
+        }
+    }
+    text
+}
+
 impl Terminal {
     pub fn new(size: PaneSize, cfg: EngineConfig) -> Self {
         let cols = size.cols.max(2);
@@ -2664,158 +2884,103 @@ impl Terminal {
     /// keyboard flags, scroll region, cursor style, palette overrides, title and prompt marks.
     /// Feed it to a fresh `Terminal` of the same size with [`Terminal::replay`].
     pub fn serialize_state(&mut self) -> Vec<u8> {
+        self.capture_attach_snapshot().serialize()
+    }
+
+    /// Captures the terminal's raw grid and state in a single pass so [`AttachSnapshot::serialize`]
+    /// can format the replay stream without holding `pane.state`.
+    pub fn capture_attach_snapshot(&mut self) -> AttachSnapshot {
+        use vt::Semantic;
+
         let alt = self.is_alt_screen();
-        // The alternate screen: every row positioned explicitly.
-        let alt_screen = alt.then(|| self.export_screen_exact());
-        // Where leaving the alternate screen puts the cursor, for the copy to save on entering it.
+        let alt_rows =
+            alt.then(|| (0..self.rows as i32).map(|line| self.read_row(line)).collect());
         let saved_cursor = alt.then(|| self.vt.saved_primary_cursor()).flatten();
         if alt {
             // Look at the primary screen (mode 47 switches screens without clearing either; it
             // carries the cursor across, and back unchanged).
             self.vt.write(b"\x1b[?47l");
         }
-        let mut out = String::new();
-        let history = self.vt.history() as i32;
-        let screen = self.rows as i32;
-        let lines = self.export_lines_marked(-history, screen - 1);
-        let count = lines.len();
-        for (i, (text, wrapped)) in lines.into_iter().enumerate() {
-            out.push_str(&text);
-            if !wrapped && i + 1 < count {
-                out.push_str("\r\n");
-            }
-        }
-        out.push_str("\x1b[0m");
-        // The current prompt's marks (events in the copy too, unlike the replayed ones): where
-        // it began, so the copy clears it on resize as this terminal does, and where its input
-        // starts, for the copy's completion.
         let history = self.vt.history();
-        let on_screen =
-            |row: usize| (row >= history && row - history < screen as usize).then(|| row - history);
-        if let Some(start) = Self::tracked_row(&self.prompt_start).and_then(on_screen) {
-            let redraw = if self.shell_redraws {
-                ";redraw=1"
-            } else {
-                ";redraw=0"
+        let screen = self.rows;
+        let total_rows = history + screen;
+        let row_refs = if total_rows > 0 {
+            self.vt.row_refs(0, total_rows as u32 - 1)
+        } else {
+            None
+        };
+        let top = -(history as i32);
+        let bottom = screen as i32 - 1;
+        let mut primary_rows = Vec::with_capacity(total_rows);
+        let mut current = Semantic::OUTPUT;
+        for (i, line) in (top..=bottom).enumerate() {
+            let r0 = row_refs
+                .as_ref()
+                .and_then(|refs| refs.get(i))
+                .copied()
+                .or_else(|| self.row_ref(line));
+            let Some(r0) = r0 else {
+                primary_rows.push(AttachRow {
+                    row: Row {
+                        cells: vec![GCell::blank(); self.cols],
+                        wrapped: false,
+                    },
+                    marks: Vec::new(),
+                });
+                continue;
             };
-            out.push_str(&format!("\x1b[{};1H\x1b]133;A{redraw}\x07", start + 1));
-            if let Some((x, y)) = self.input_start.as_ref().and_then(|t| t.screen_point())
-                && let Some(row) = on_screen(y as usize)
-            {
-                out.push_str(&format!("\x1b[{};{}H\x1b]133;B\x07", row + 1, x + 1));
+            let row = self.read_row_at(&r0);
+            let row_prompt = vt::row_prompt(&r0);
+            let mut marks = Vec::new();
+            if !(row_prompt == vt::RowPrompt::NONE && current == Semantic::OUTPUT) {
+                let end = exported_cells(&row);
+                for x in 0..self.cols.min(end + 1) {
+                    let s = vt::cell_semantic(&GridRef { x: x as u16, ..r0 });
+                    let starts_prompt =
+                        x == 0 && row_prompt == vt::RowPrompt::PROMPT && s == Semantic::PROMPT;
+                    if s != current || starts_prompt {
+                        let kind = match s {
+                            Semantic::PROMPT => 'P',
+                            Semantic::INPUT => 'B',
+                            _ => 'C',
+                        };
+                        marks.push((x, kind));
+                        current = s;
+                    }
+                }
             }
-            if !self.at_prompt {
-                out.push_str("\x1b]133;C\x07");
-            }
+            primary_rows.push(AttachRow { row, marks });
         }
+        let clustered = self.vt.mode(vt::mode(2027, false));
+        let on_screen = |row: usize| (row >= history && row - history < screen).then(|| row - history);
+        let prompt = Self::tracked_row(&self.prompt_start)
+            .and_then(on_screen)
+            .map(|start_row| AttachPrompt {
+                start_row,
+                redraws: self.shell_redraws,
+                input: self
+                    .input_start
+                    .as_ref()
+                    .and_then(|t| t.screen_point())
+                    .and_then(|(x, y)| on_screen(y as usize).map(|row| (x, row))),
+                at_prompt: self.at_prompt,
+            });
         let primary_cursor = saved_cursor
             .map(|(col, row)| Point::new(row as i32, col as usize))
             .unwrap_or_else(|| self.cursor_point());
-        if let Some(alt_screen) = &alt_screen {
-            // Back to the alternate screen, and have the copy switch to it (after saving the
-            // primary cursor) and draw it.
-            out.push_str(&format!(
-                "\x1b[{};{}H",
-                primary_cursor.line + 1,
-                primary_cursor.col + 1
-            ));
-            out.push_str("\x1b[?1049h");
+        if alt {
             self.vt.write(b"\x1b[?47h");
-            out.push_str(alt_screen);
         }
         self.collect_events();
         let mode = self.mode();
         let cursor = self.cursor_point();
-        if let Some((top, bottom)) = self.scroll_region {
-            out.push_str(&format!("\x1b[{top};{bottom}r"));
-        }
-        let set = |out: &mut String, on: bool, code: &str| {
-            if on {
-                out.push_str(&format!("\x1b[?{code}h"));
-            }
-        };
-        set(&mut out, mode.contains(TermMode::ORIGIN), "6");
-        let origin_top = if mode.contains(TermMode::ORIGIN) {
-            self.scroll_region.map_or(1, |(t, _)| t as i32)
-        } else {
-            1
-        };
-        out.push_str(&format!(
-            "\x1b[{};{}H",
-            cursor.line + 2 - origin_top,
-            cursor.col + 1
-        ));
-        // SGR for text printed next.
-        let template = Pen::from_style(&self.vt.cursor_style());
-        SgrState::default().transition(&template, &mut out);
-        set(&mut out, mode.contains(TermMode::APP_CURSOR), "1");
-        set(
-            &mut out,
-            mode.contains(TermMode::MOUSE_REPORT_CLICK),
-            "1000",
-        );
-        set(&mut out, mode.contains(TermMode::MOUSE_DRAG), "1002");
-        set(&mut out, mode.contains(TermMode::MOUSE_MOTION), "1003");
-        set(&mut out, mode.contains(TermMode::FOCUS_IN_OUT), "1004");
-        // The report format is the last format mode set, or X10 after one was reset: the
-        // format in use goes last, and X10 with a format mode still set ends on a reset of
-        // one that isn't.
-        for &(f, m, code) in &MOUSE_FORMATS {
-            set(&mut out, f != self.mouse_format && self.vt.mode(m), code);
-        }
-        match MOUSE_FORMATS
-            .iter()
-            .find(|&&(f, ..)| f == self.mouse_format)
-        {
-            Some(&(_, m, code)) => set(&mut out, self.vt.mode(m), code),
-            None => {
-                if MOUSE_FORMATS.iter().any(|&(_, m, _)| self.vt.mode(m))
-                    && let Some(&(.., code)) =
-                        MOUSE_FORMATS.iter().find(|&&(_, m, _)| !self.vt.mode(m))
-                {
-                    out.push_str(&format!("\x1b[?{code}l"));
-                }
-            }
-        }
-        set(&mut out, mode.contains(TermMode::BRACKETED_PASTE), "2004");
-        if !mode.contains(TermMode::ALTERNATE_SCROLL) {
-            out.push_str("\x1b[?1007l");
-        }
-        if !mode.contains(TermMode::LINE_WRAP) {
-            out.push_str("\x1b[?7l");
-        }
-        if !mode.contains(TermMode::SHOW_CURSOR) {
-            out.push_str("\x1b[?25l");
-        }
-        if mode.contains(TermMode::APP_KEYPAD) {
-            out.push_str("\x1b=");
-        }
-        if mode.contains(TermMode::INSERT) {
-            out.push_str("\x1b[4h");
-        }
-        if mode.contains(TermMode::LINE_FEED_NEW_LINE) {
-            out.push_str("\x1b[20h");
-        }
-        let kitty = [
-            (TermMode::DISAMBIGUATE_ESC_CODES, 1),
-            (TermMode::REPORT_EVENT_TYPES, 2),
-            (TermMode::REPORT_ALTERNATE_KEYS, 4),
-            (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
-            (TermMode::REPORT_ASSOCIATED_TEXT, 16),
-        ]
-        .iter()
-        .filter(|(m, _)| mode.contains(*m))
-        .map(|(_, v)| v)
-        .sum::<u32>();
-        if kitty != 0 {
-            out.push_str(&format!("\x1b[={kitty};1u"));
-        }
-        // DECSCUSR (the render state's update keeps its dirty rows for the next frame). A
-        // cursor that follows the configured one goes as a reset, so the copy keeps following
-        // `cursor.style` and `cursor.blink` when they change.
+        let scroll_region = self.scroll_region;
+        let cursor_style_pen = Pen::from_style(&self.vt.cursor_style());
+        let mouse_format = self.mouse_format;
+        let mouse_modes = MOUSE_FORMATS.map(|(_, m, _)| self.vt.mode(m));
         self.render.update(&self.vt);
         let rc = self.render.cursor();
-        let code = if self.cursor_follows_default(rc.style) {
+        let cursor_style_code = if self.cursor_follows_default(rc.style) {
             0
         } else {
             let steady = match rc.style {
@@ -2825,100 +2990,43 @@ impl Terminal {
             };
             steady - u8::from(rc.blinking)
         };
-        out.push_str(&format!("\x1b[{code} q"));
         let (palette, defaults) = (self.vt.palette(), self.vt.default_palette());
+        let mut palette_overrides = Vec::new();
         for i in 0..256usize {
             if palette[i] != defaults[i] {
-                let c = palette[i];
-                out.push_str(&format!(
-                    "\x1b]4;{i};rgb:{:02x}/{:02x}/{:02x}\x07",
-                    (c >> 16) & 0xff,
-                    (c >> 8) & 0xff,
-                    c & 0xff
-                ));
+                palette_overrides.push((i, palette[i]));
             }
         }
+        let mut color_overrides = Vec::new();
         for (current, default, osc) in [
-            (self.vt.fg(), self.vt.default_fg(), 10),
-            (self.vt.bg(), self.vt.default_bg(), 11),
-            (self.vt.cursor_color(), self.vt.default_cursor_color(), 12),
+            (self.vt.fg(), self.vt.default_fg(), 10u8),
+            (self.vt.bg(), self.vt.default_bg(), 11u8),
+            (self.vt.cursor_color(), self.vt.default_cursor_color(), 12u8),
         ] {
             if let Some(c) = current
                 && current != default
             {
-                out.push_str(&format!(
-                    "\x1b]{osc};rgb:{:02x}/{:02x}/{:02x}\x07",
-                    (c >> 16) & 0xff,
-                    (c >> 8) & 0xff,
-                    c & 0xff
-                ));
+                color_overrides.push((osc, c));
             }
         }
-        if let Some(title) = &self.title {
-            out.push_str(&format!(
-                "\x1b]2;{}\x07",
-                title.replace(['\x07', '\x1b'], "")
-            ));
+        let title = self.title.clone();
+        AttachSnapshot {
+            alt_rows,
+            primary_rows,
+            clustered,
+            prompt,
+            primary_cursor,
+            scroll_region,
+            mode,
+            cursor,
+            cursor_style_pen,
+            mouse_format,
+            mouse_modes,
+            cursor_style_code,
+            palette_overrides,
+            color_overrides,
+            title,
         }
-        out.into_bytes()
-    }
-
-    /// The active screen, each row placed with an explicit cursor position (no scrolling).
-    fn export_screen_exact(&self) -> String {
-        let rows = self.rows as i32;
-        let mut out = String::new();
-        for (r, (text, _)) in self.export_lines(0, rows - 1, true).into_iter().enumerate() {
-            out.push_str(&format!("\x1b[{};1H", r + 1));
-            out.push_str(&text);
-            out.push_str("\x1b[0m");
-        }
-        out
-    }
-
-    /// Like `export_lines` with SGR, with the shell prompt marks (OSC 133) the cells carry, so
-    /// prompt jumping works in the copy. They are replay marks: no events there.
-    fn export_lines_marked(&self, top: i32, bottom: i32) -> Vec<(String, bool)> {
-        use vt::Semantic;
-        let mut out = self.export_lines(top, bottom, true);
-        let clustered = self.vt.mode(vt::mode(2027, false));
-        // What the copy has: a change in the trimmed blank cells at the end of a row is not
-        // marked there (it would land at the end of the text, columns early), but where the
-        // next row starts.
-        let mut current = Semantic::OUTPUT;
-        for (i, line) in (top..=bottom).enumerate() {
-            let Some(r0) = self.row_ref(line) else {
-                continue;
-            };
-            let row_prompt = vt::row_prompt(&r0);
-            if row_prompt == vt::RowPrompt::NONE && current == Semantic::OUTPUT {
-                continue;
-            }
-            let end = exported_cells(&self.read_row_at(&r0));
-            let mut marks = Vec::new();
-            for x in 0..self.cols.min(end + 1) {
-                let s = vt::cell_semantic(&GridRef { x: x as u16, ..r0 });
-                let starts_prompt =
-                    x == 0 && row_prompt == vt::RowPrompt::PROMPT && s == Semantic::PROMPT;
-                if s != current || starts_prompt {
-                    let kind = match s {
-                        Semantic::PROMPT => 'P',
-                        Semantic::INPUT => 'B',
-                        _ => 'C',
-                    };
-                    marks.push((x, kind));
-                    current = s;
-                }
-            }
-            let (text, _) = &mut out[i];
-            for (col, kind) in marks.into_iter().rev() {
-                let at = byte_offset_of_column(text, col, clustered);
-                text.insert_str(
-                    at,
-                    &format!("\x1b]133;{kind};{}\x07", crate::osc::REPLAY_MARK),
-                );
-            }
-        }
-        out
     }
 
     /// Replay previously serialized history (session restore).

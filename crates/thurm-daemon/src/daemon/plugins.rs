@@ -1038,12 +1038,12 @@ impl Daemon {
                     let Some(counted) = weak.upgrade() else {
                         return;
                     };
-                    counted.queued.fetch_sub(
-                        super::message_weight(&msg).min(counted.queued.load(Ordering::Relaxed)),
-                        Ordering::Relaxed,
-                    );
-                    counted.clip_written(&msg);
-                    counted.unflushed.fetch_sub(1, Ordering::AcqRel);
+                    counted.mark_written(&msg);
+                    let _ = counted
+                        .unflushed
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                            Some(n.saturating_sub(1))
+                        });
                     if let ServerMessage::Event(Event::Ext { name, payload }) = msg {
                         let payload = serde_json::from_str(&payload).unwrap_or(Value::Null);
                         sink(instance, &name, payload);

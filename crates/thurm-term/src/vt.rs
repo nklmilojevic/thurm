@@ -1254,7 +1254,7 @@ impl Vt {
     /// Grid references to the rows `sy..=ey` (column 0), in order. A lookup by row walks the
     /// pages from the top of the scrollback, so rather than one per row, each page's run of
     /// rows is found with a few (the rows of a page are consecutive) and stepped through.
-    fn row_refs(&self, sy: u32, ey: u32) -> Option<Vec<GridRef>> {
+    pub(crate) fn row_refs(&self, sy: u32, ey: u32) -> Option<Vec<GridRef>> {
         let mut out = Vec::with_capacity((ey - sy + 1) as usize);
         let mut y = sy;
         while y <= ey {

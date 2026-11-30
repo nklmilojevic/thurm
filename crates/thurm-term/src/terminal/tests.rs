@@ -3172,3 +3172,55 @@ fn key_state_bits_caches_modify_other_keys_2_and_skips_probe_on_plain_output() {
     assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
     assert_eq!(t.modify_other_keys_probes, probes_before_reset + 1);
 }
+
+#[test]
+fn attach_snapshot_roundtrips_rich_state_and_alt_screen() {
+    let mut t = term(40, 10);
+    // Scrollback with SGR colors/backgrounds, wide chars, OSC 133 marks, palette/colors, title.
+    t.advance(b"\x1b]2;my-session\x07\x1b]4;1;rgb:aa/bb/cc\x07\x1b]10;rgb:11/22/33\x07");
+    for i in 0..30 {
+        t.advance(
+            format!(
+                "\x1b]133;A\x07\x1b[32m$ \x1b]133;B\x07cmd-{i} \x1b[44mbg\x1b[0m\r\n\x1b]133;C\x07line-{i}-\u{4e2d}\u{6587}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    t.advance(b"\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07echo hi\x1b[?1000h\x1b[?1006h\x1b[=3;1u\x1b[6 q");
+
+    let snap_bytes = t.capture_attach_snapshot().serialize();
+    let state_bytes = t.serialize_state();
+    assert_eq!(snap_bytes, state_bytes);
+
+    let mut copy = term(40, 10);
+    copy.replay(&snap_bytes);
+    assert_eq!(copy.title(), t.title());
+    assert_eq!(copy.cursor_point(), t.cursor_point());
+    assert_eq!(copy.mode(), t.mode());
+    assert_eq!(
+        copy.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: true,
+        }),
+        t.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: true,
+        })
+    );
+
+    // Also test alt-screen state.
+    t.advance(b"\x1b[?1049h\x1b[2;8r\x1b[4;3H\x1b[1;31malt-screen");
+    let alt_snap = t.capture_attach_snapshot().serialize();
+    let alt_state = t.serialize_state();
+    assert_eq!(alt_snap, alt_state);
+
+    let mut copy_alt = term(40, 10);
+    copy_alt.replay(&alt_snap);
+    assert_eq!(copy_alt.screen_text(), t.screen_text());
+    assert_eq!(copy_alt.cursor_point(), t.cursor_point());
+    t.advance(b"\x1b[?1049l");
+    copy_alt.advance(b"\x1b[?1049l");
+    assert_eq!(copy_alt.cursor_point(), t.cursor_point());
+}

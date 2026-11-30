@@ -218,6 +218,10 @@ pub const CAP_PENDING_PROMPT: &str = "pending-prompt";
 /// deflates the events it sends them, as [`Event::Compressed`] (see [`codec::encode_frame`]).
 pub const CAP_DEFLATE: &str = "deflate";
 
+/// Remote clients supporting v2 compression (`512 B` threshold, [`Response::Compressed`],
+/// and chunked [`Event::AttachChunk`] for large attachments).
+pub const CAP_DEFLATE_V2: &str = "deflate-v2";
+
 /// The daemon takes [`Request::ClipboardSet`], [`Request::ClipboardGet`] and
 /// [`Request::ClipboardClear`] from clipboard tools in its panes. A client that says it answers
 /// [`Event::ClipboardQuery`] and [`Event::ClipboardWrite`] with [`Request::ClipboardAnswer`]; the
@@ -919,6 +923,11 @@ pub enum Response {
     GitDiff(GitDiff),
     /// Structured agent transcript page or initial subscription snapshot.
     AgentStream(AgentStreamSnapshot),
+    /// A response sent deflated to a client with [`CAP_DEFLATE_V2`].
+    Compressed {
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+    },
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1157,6 +1166,15 @@ pub enum Event {
     /// Structured agent transcript update for a pane subscribed via [`Request::SubscribeAgent`].
     /// Sent only to clients with [`CAP_AGENT_STREAM`].
     AgentStream(AgentStreamDelta),
+    /// One chunk of a large [`Event::Attach`] for a client with [`CAP_DEFLATE_V2`].
+    AttachChunk {
+        pane: PaneId,
+        size: PaneSize,
+        seq: u32,
+        total: u32,
+        #[serde(with = "bytes")]
+        data: Vec<u8>,
+    },
 }
 
 /// An extended pane snapshot. The original `PaneInfo` binary format stays unchanged.

@@ -68,6 +68,18 @@ final class SessionManager: NSObject, CoreDelegate {
     var replacingDaemon = false
     var lastSentDark: Bool?
     private var sidebarRefreshPending = false
+    lazy var remotePrewarmGate = RemotePrewarmGate(
+        waiters: Core.shared.prewarmWaiters,
+        isConnectionValid: { host, epoch in
+            Core.shared.isConnected(host) && Core.shared.connectionEpoch(for: host) == epoch
+        },
+        planForHost: { [weak self] host in
+            self?.plannedHiddenPanes(for: host) ?? []
+        },
+        prewarmPane: { pane in
+            Core.shared.prewarm(pane)
+        }
+    )
 
     private override init() {
         super.init()
@@ -105,15 +117,35 @@ final class SessionManager: NSObject, CoreDelegate {
     /// for `host` (or all connected hosts when nil) so even the first switch to a local or remote
     /// workspace paints immediately with zero RTT.
     func prewarmHiddenWorkspaces(for host: HostId? = nil) {
+        for pane in plannedHiddenPanes(for: host) {
+            Core.shared.prewarm(pane)
+        }
+    }
+
+    func plannedHiddenPanes(for host: HostId? = nil) -> [PaneKey] {
         let hidden = workspacesByRecency
             .filter { !isShown($0) && (host == nil || $0.host == host) }
             .map { (host: $0.host, selectedIndex: $0.hiddenSelectedTab, tabPanes: $0.hiddenTabs.map(\.panes)) }
-        for pane in SessionStringLogic.prewarmPlan(hiddenWorkspaces: hidden,
-                                                   filterHost: host,
-                                                   limitPerHost: Int(Core.warmPaneLimit),
-                                                   isConnected: { Core.shared.isConnected($0) }) {
-            Core.shared.prewarm(pane)
-        }
+        return SessionStringLogic.prewarmPlan(hiddenWorkspaces: hidden,
+                                              filterHost: host,
+                                              limitPerHost: Int(Core.warmPaneLimit),
+                                              isConnected: { Core.shared.isConnected($0) })
+    }
+
+    func scheduleStaggeredPrewarm(for host: HostId, epoch: Int, waitingFor visiblePanes: Set<PaneKey>) {
+        remotePrewarmGate.schedule(for: host, epoch: epoch, waitingFor: visiblePanes)
+    }
+
+    func notePaneFrameArrived(_ pane: PaneKey, epoch: Int) {
+        remotePrewarmGate.notePaneFrameArrived(pane, epoch: epoch)
+    }
+
+    func cancelPrewarmScheduling(for host: HostId) {
+        remotePrewarmGate.cancel(for: host)
+    }
+
+    func cancelAllPrewarmScheduling() {
+        remotePrewarmGate.cancelAll()
     }
 
     // MARK: - Daemon queries
@@ -760,5 +792,137 @@ final class SessionManager: NSObject, CoreDelegate {
         SecureInput.shared.setAppActive(false)
         for c in liveControllers { c.content.focusedView?.reportFocus() }
         refreshLockBadges()
+    }
+}
+
+/// Gates and paces hidden workspace prewarming behind visible pane `Event::Attach` arrivals
+/// (with a bounded fallback timer) so hidden panes never compete with visible panes on reconnect.
+@MainActor
+final class RemotePrewarmGate {
+    private struct PendingVisible {
+        let epoch: Int
+        var remaining: Set<PaneKey>
+        let fallback: DispatchWorkItem
+    }
+
+    private struct StaggerState {
+        let epoch: Int
+        var work: DispatchWorkItem?
+    }
+
+    private let waiters: ActivePrewarmWaiters
+    private let isConnectionValid: @MainActor (HostId, Int) -> Bool
+    private let planForHost: @MainActor (HostId) -> [PaneKey]
+    private let prewarmPane: @MainActor (PaneKey) -> Void
+    private let fallbackDelayMs: Int
+    private let batchSize: Int
+    private let batchIntervalMs: Int
+
+    private var pendingVisible: [HostId: PendingVisible] = [:]
+    private var staggered: [HostId: StaggerState] = [:]
+
+    init(
+        waiters: ActivePrewarmWaiters = ActivePrewarmWaiters(),
+        isConnectionValid: @escaping @MainActor (HostId, Int) -> Bool,
+        planForHost: @escaping @MainActor (HostId) -> [PaneKey],
+        prewarmPane: @escaping @MainActor (PaneKey) -> Void,
+        fallbackDelayMs: Int = 750,
+        batchSize: Int = 2,
+        batchIntervalMs: Int = 25
+    ) {
+        self.waiters = waiters
+        self.isConnectionValid = isConnectionValid
+        self.planForHost = planForHost
+        self.prewarmPane = prewarmPane
+        self.fallbackDelayMs = fallbackDelayMs
+        self.batchSize = max(1, batchSize)
+        self.batchIntervalMs = max(0, batchIntervalMs)
+    }
+
+    var hasPendingVisible: Bool { !pendingVisible.isEmpty }
+    var isStaggering: Bool { !staggered.isEmpty }
+
+    func schedule(for host: HostId, epoch: Int, waitingFor visiblePanes: Set<PaneKey>) {
+        cancel(for: host)
+        guard isConnectionValid(host, epoch) else { return }
+        if visiblePanes.isEmpty {
+            startStaggered(for: host, epoch: epoch)
+            return
+        }
+        waiters.setWaiting(for: host, epoch: epoch, panes: visiblePanes)
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      let entry = self.pendingVisible[host],
+                      entry.epoch == epoch,
+                      self.isConnectionValid(host, epoch)
+                else { return }
+                self.pendingVisible.removeValue(forKey: host)
+                self.waiters.clear(for: host)
+                self.startStaggered(for: host, epoch: epoch)
+            }
+        }
+        pendingVisible[host] = PendingVisible(epoch: epoch, remaining: visiblePanes, fallback: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(fallbackDelayMs), execute: work)
+    }
+
+    func notePaneFrameArrived(_ pane: PaneKey, epoch: Int) {
+        guard var entry = pendingVisible[pane.host],
+              entry.epoch == epoch,
+              isConnectionValid(pane.host, epoch),
+              entry.remaining.remove(pane) != nil
+        else { return }
+        if entry.remaining.isEmpty {
+            entry.fallback.cancel()
+            pendingVisible.removeValue(forKey: pane.host)
+            waiters.clear(for: pane.host)
+            startStaggered(for: pane.host, epoch: epoch)
+        } else {
+            waiters.remove(pane, epoch: epoch)
+            pendingVisible[pane.host] = entry
+        }
+    }
+
+    func cancel(for host: HostId) {
+        waiters.clear(for: host)
+        pendingVisible.removeValue(forKey: host)?.fallback.cancel()
+        staggered.removeValue(forKey: host)?.work?.cancel()
+    }
+
+    func cancelAll() {
+        waiters.clearAll()
+        for entry in pendingVisible.values { entry.fallback.cancel() }
+        pendingVisible.removeAll()
+        for entry in staggered.values { entry.work?.cancel() }
+        staggered.removeAll()
+    }
+
+    private func startStaggered(for host: HostId, epoch: Int) {
+        let plan = planForHost(host)
+        guard !plan.isEmpty else { return }
+        staggered[host] = StaggerState(epoch: epoch, work: nil)
+        runBatch(host: host, epoch: epoch, plan: plan, index: 0)
+    }
+
+    private func runBatch(host: HostId, epoch: Int, plan: [PaneKey], index: Int) {
+        guard let state = staggered[host],
+              state.epoch == epoch,
+              isConnectionValid(host, epoch)
+        else { return }
+        let end = min(index + batchSize, plan.count)
+        for i in index..<end {
+            prewarmPane(plan[i])
+        }
+        if end >= plan.count {
+            staggered.removeValue(forKey: host)
+            return
+        }
+        let next = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.runBatch(host: host, epoch: epoch, plan: plan, index: end)
+            }
+        }
+        staggered[host] = StaggerState(epoch: epoch, work: next)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(batchIntervalMs), execute: next)
     }
 }

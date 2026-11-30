@@ -570,46 +570,11 @@ fn title_commands_name_only_the_foreground_program() {
 
 #[test]
 fn client_backlog_counts_bytes() {
-    let (tx, _rx) = unbounded();
-    let c = Client {
-        id: 1,
-        tx,
-        ui: AtomicBool::new(false),
-        mobile: AtomicBool::new(false),
-        push_device: Mutex::new(None),
-        socket: Mutex::new(None),
-        revoked: AtomicBool::new(false),
-        active_size: AtomicBool::new(false),
-        pane_pager: AtomicBool::new(false),
-        pane_owner: AtomicBool::new(false),
-        state_events: AtomicBool::new(false),
-        agent_activity: AtomicBool::new(false),
-        pending_prompt: AtomicBool::new(false),
-        agent_stream: AtomicBool::new(false),
-        ui_layout: AtomicBool::new(false),
-        agent_wall: AtomicBool::new(false),
-        floating: AtomicBool::new(false),
-        floating_new: AtomicBool::new(false),
-        floating_place: AtomicBool::new(false),
-        floating_minimize: AtomicBool::new(false),
-        ext: AtomicBool::new(false),
-        ext_ui: AtomicBool::new(false),
-        ext_forwards: AtomicBool::new(false),
-        port_events: AtomicBool::new(false),
-        plugin: Mutex::new(None),
-        gone: AtomicBool::new(false),
-        exit: parking_lot::ReentrantMutex::new(()),
-        deflate: Arc::new(AtomicBool::new(false)),
-        principal: Mutex::new(None),
-        peer_pid: Mutex::new(None),
-        name: Mutex::new(String::new()),
-        queued: std::sync::atomic::AtomicUsize::new(0),
-        unflushed: std::sync::atomic::AtomicUsize::new(0),
-        last_written: Arc::new(Mutex::new(Instant::now())),
-        clip_query: AtomicBool::new(false),
-        clip_verified: AtomicBool::new(false),
-        clip_queued: std::sync::atomic::AtomicUsize::new(0),
+    let queue = ClientSendQueue::new();
+    let _rx = ClientReceiver {
+        queue: queue.clone(),
     };
+    let c = Client::new_with_queue(1, queue);
     // A few big outputs are a backlog, not only thousands of messages.
     for _ in 0..70 {
         c.send(ServerMessage::Event(Event::Output {
@@ -2494,7 +2459,7 @@ fn setup_hooked_cat_pane(daemon: &Arc<Daemon>, client: &Arc<Client>) -> (PaneId,
 }
 
 fn recv_response(
-    rx: &Receiver<ServerMessage>,
+    rx: &ClientReceiver,
     expected_id: u64,
     timeout: Duration,
 ) -> Result<Response, String> {
@@ -2510,7 +2475,7 @@ fn recv_response(
     }
 }
 
-fn wait_for_state_waiter(daemon: &Daemon, rx: &Receiver<ServerMessage>, min_waiters: usize) {
+fn wait_for_state_waiter(daemon: &Daemon, rx: &ClientReceiver, min_waiters: usize) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while daemon.state_notify.waiters.load(Ordering::SeqCst) < min_waiters {
         if let Ok(ServerMessage::Response { id, result }) = rx.try_recv() {
@@ -3492,6 +3457,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 hold: false,
                 closed: false,
                 subscribers: HashMap::new(),
+                next_attach_gen: 0,
                 agent_subscribers: HashSet::new(),
                 terminal_attachment: None,
                 attachment_owner_atomic: attachment_owner,
@@ -3883,6 +3849,54 @@ fn pending_meta_flushes_before_agent_hook_and_report() {
 }
 
 #[test]
+fn priority_lanes_deliver_high_and_focused_output_ahead_of_bulk_attach() {
+    let dir = test_dir("prio-lanes");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    // Pane 1 is focused (Normal); pane 2 is unfocused/hidden (Bulk).
+    client.set_focus(1, true);
+
+    client.send(ServerMessage::Event(Event::Attach {
+        pane: 2,
+        size: PaneSize::default(),
+        state: vec![b'w'; 128 * 1024],
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: 1,
+        data: b"focused-output".to_vec(),
+    }));
+    client.send(ServerMessage::Response {
+        id: 42,
+        result: Ok(Response::Ok),
+    });
+
+    let first = rx.recv().unwrap();
+    let second = rx.recv().unwrap();
+    let third = rx.recv().unwrap();
+    assert!(matches!(
+        first,
+        ServerMessage::Response {
+            id: 42,
+            result: Ok(Response::Ok)
+        }
+    ));
+    assert!(matches!(
+        second,
+        ServerMessage::Event(Event::Output { pane: 1, .. })
+    ));
+    assert!(matches!(
+        third,
+        ServerMessage::Event(Event::Attach { pane: 2, .. })
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state() {
     use std::os::fd::FromRawFd;
 
@@ -3933,6 +3947,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             hold: false,
             closed: false,
             subscribers: HashMap::new(),
+            next_attach_gen: 0,
             agent_subscribers: HashSet::new(),
             terminal_attachment: None,
             attachment_owner_atomic: attachment_owner,
@@ -4230,6 +4245,433 @@ fn agy_subagent_hooks_do_not_clobber_root_session_while_root_switches_do() {
         );
         assert_eq!(hint.conversation_path.as_ref(), Some(&new_tx));
     }
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bulk_to_normal_promotion_preserves_per_pane_attach_before_output_order() {
+    let dir = test_dir("bulk-normal-fifo");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    // Pane 1 is owned/visible (Normal) while pane 2 is not active yet (Bulk).
+    client.add_owned(&[1]);
+
+    client.send(ServerMessage::Event(Event::Attach {
+        pane: 2,
+        size: PaneSize::default(),
+        state: b"initial-state".to_vec(),
+    }));
+    // Promote pane 2 to focused BEFORE any Bulk item is drained, then queue Output for pane 2.
+    client.set_focus(2, true);
+    client.send(ServerMessage::Event(Event::Output {
+        pane: 2,
+        data: b"delta-after-attach".to_vec(),
+    }));
+    // Also queue a focused Output for pane 1 (which has nothing in Bulk) — it can use Normal.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: 1,
+        data: b"pane1-normal".to_vec(),
+    }));
+
+    let m1 = rx.recv().unwrap();
+    let m2 = rx.recv().unwrap();
+    let m3 = rx.recv().unwrap();
+    assert!(matches!(
+        m1,
+        ServerMessage::Event(Event::Output { pane: 1, .. })
+    ));
+    assert!(matches!(
+        m2,
+        ServerMessage::Event(Event::Attach { pane: 2, .. })
+    ));
+    assert!(matches!(
+        m3,
+        ServerMessage::Event(Event::Output { pane: 2, .. })
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn non_output_queue_ceiling_evicts_slow_reader_and_reclaims_memory() {
+    let dir = test_dir("non-output-ceiling");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let (peer_a, mut peer_b) = std::os::unix::net::UnixStream::pair().unwrap();
+    *client.socket.lock() = Some(peer_a);
+    client.set_max_non_output_bytes(64 * 1024);
+
+    let info = PaneInfo {
+        title: "x".repeat(8 * 1024),
+        ..Default::default()
+    };
+    for _ in 0..32 {
+        client.send(ServerMessage::Event(Event::PaneInfo(info.clone())));
+        if client.evicted.load(Ordering::Acquire) {
+            break;
+        }
+    }
+    assert!(client.evicted.load(Ordering::Acquire));
+    assert_eq!(client.non_output_queued.load(Ordering::Relaxed), 0);
+    assert_eq!(client.non_output_msgs.load(Ordering::Relaxed), 0);
+    assert_eq!(client.queued.load(Ordering::Relaxed), 0);
+    assert_eq!(client.unflushed.load(Ordering::Relaxed), 0);
+    assert!(matches!(
+        rx.try_recv(),
+        Err(TryRecvError::Disconnected)
+    ));
+    let mut byte = [0u8; 1];
+    assert_eq!(std::io::Read::read(&mut peer_b, &mut byte).unwrap(), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pty_outbox_is_bounded() {
+    let dir = test_dir("pty-outbox-bound");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    daemon.handle(
+        &client,
+        1,
+        Request::CreatePane(CreatePane {
+            command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+            ..Default::default()
+        }),
+    );
+    let Response::PaneCreated { pane } = recv_response(&rx, 1, Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    let p = daemon.pane(pane).unwrap();
+    // Hold `writer_busy` so chunks enqueue in `PtyOutboxInner` up to `MAX_PTY_OUTBOX_BYTES`.
+    p.pty_outbox.mu.lock().writer_busy = true;
+    assert!(p.try_write(vec![b'a'; 8 * 1024 * 1024]));
+    assert!(p.try_write(vec![b'b'; 8 * 1024 * 1024]));
+    assert!(
+        !p.try_write(vec![b'c'; 1024]),
+        "excess write past MAX_PTY_OUTBOX_BYTES must be rejected"
+    );
+    assert!(p.pty_outbox.mu.lock().queued_bytes <= MAX_PTY_OUTBOX_BYTES);
+    p.pty_outbox.close();
+    p.pty_outbox.mu.lock().writer_busy = false;
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn attach_state_snapshot_serializes_off_pane_state_lock_and_preserves_output_order() {
+    let dir = test_dir("offlock-attach");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let (other_client, other_rx) = daemon.add_client();
+    daemon.handle(
+        &client,
+        1,
+        Request::CreatePane(CreatePane {
+            command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+            ..Default::default()
+        }),
+    );
+    let Response::PaneCreated { pane } = recv_response(&rx, 1, Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    let p = daemon.pane(pane).unwrap();
+
+    // 1) Normal two-phase attach with concurrent `forward_output` while `pane.state` is unlocked.
+    let pending = {
+        let mut st = p.state.lock();
+        st.term.advance(b"initial-prompt ");
+        let direct_bytes = st.attach_state();
+        let pending = st
+            .prepare_attach(&p, vec![(client.clone(), false)])
+            .expect("pending attach");
+        assert_eq!(pending.snap.serialize(), direct_bytes);
+        // Re-prepare so we still have `pending` to commit after dropping `st`.
+        st.prepare_attach(&p, vec![(client.clone(), false)])
+            .expect("pending attach 2")
+    };
+    // Simulate concurrent output arriving BEFORE Step 3 commits.
+    {
+        let mut st = p.state.lock();
+        let _ = daemon.forward_output(&p, &mut st, b"concurrent-chunk".to_vec());
+    }
+    pending.commit();
+    let m1 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let m2 = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(m1, ServerMessage::Event(Event::Attach { .. })));
+    assert!(matches!(
+        m2,
+        ServerMessage::Event(Event::Output { data, .. }) if data == b"concurrent-chunk"
+    ));
+
+    // 2) Concurrent Resize during `Attaching` bumps subscriber to `Resync` and avoids stale Attach.
+    let pending_resize = {
+        let mut st = p.state.lock();
+        st.prepare_attach(&p, vec![(other_client.clone(), false)])
+            .expect("other pending")
+    };
+    {
+        let mut st = p.state.lock();
+        daemon.send_subscribers(
+            &mut st,
+            Event::Resized {
+                pane,
+                size: PaneSize {
+                    cols: 100,
+                    rows: 30,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+            },
+        );
+        assert!(matches!(
+            st.subscribers.get(&other_client.id).unwrap().state,
+            SubState::Resync
+        ));
+    }
+    pending_resize.commit();
+    assert!(other_rx.try_recv().is_err());
+
+    // 3) Pending buffer overflow (> OUTPUT_BACKLOG_BYTES) transitions Attaching -> Resync.
+    let pending_overflow = {
+        let mut st = p.state.lock();
+        st.prepare_attach(&p, vec![(other_client.clone(), false)])
+            .expect("overflow pending")
+    };
+    {
+        let mut st = p.state.lock();
+        let _ = daemon.forward_output(&p, &mut st, vec![b'z'; OUTPUT_BACKLOG_BYTES + 1]);
+        assert!(matches!(
+            st.subscribers.get(&other_client.id).unwrap().state,
+            SubState::Resync
+        ));
+    }
+    pending_overflow.commit();
+    assert!(other_rx.try_recv().is_err());
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn send_lanes_do_not_starve_high_after_solo_pops_and_alternate_16_to_8() {
+    let dir = test_dir("send-lanes-16-8");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    client.set_focus(1, true);
+
+    // 20 solo High pops while Normal and Bulk are empty.
+    for i in 1..=20u64 {
+        client.send(ServerMessage::Response {
+            id: i,
+            result: Ok(Response::Ok),
+        });
+        assert!(matches!(
+            rx.recv().unwrap(),
+            ServerMessage::Response { id, .. } if id == i
+        ));
+    }
+
+    // Queue Normal then High with Bulk empty: High must still preempt Normal.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: 1,
+        data: b"normal".to_vec(),
+    }));
+    client.send(ServerMessage::Response {
+        id: 99,
+        result: Ok(Response::Ok),
+    });
+    assert!(matches!(
+        rx.recv().unwrap(),
+        ServerMessage::Response { id: 99, .. }
+    ));
+    assert!(matches!(
+        rx.recv().unwrap(),
+        ServerMessage::Event(Event::Output { pane: 1, .. })
+    ));
+
+    // Saturated High + Normal with Bulk empty must alternate 16 High : 8 Normal.
+    for i in 100..140u64 {
+        client.send(ServerMessage::Event(Event::Output {
+            pane: 1,
+            data: b"out".to_vec(),
+        }));
+        client.send(ServerMessage::Response {
+            id: i,
+            result: Ok(Response::Ok),
+        });
+    }
+    let mut is_high = Vec::with_capacity(80);
+    for _ in 0..80 {
+        is_high.push(matches!(
+            rx.recv().unwrap(),
+            ServerMessage::Response { .. }
+        ));
+    }
+    assert!(is_high[0..16].iter().all(|&h| h));
+    assert!(is_high[16..24].iter().all(|&h| !h));
+    assert!(is_high[24..40].iter().all(|&h| h));
+    assert!(is_high[40..48].iter().all(|&h| !h));
+    assert!(is_high[48..56].iter().all(|&h| h));
+    assert!(is_high[56..80].iter().all(|&h| !h));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pty_outbox_preserves_partial_write_on_concurrent_fill() {
+    let dir = test_dir("pty-outbox-partial");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    daemon.handle(
+        &client,
+        1,
+        Request::CreatePane(CreatePane {
+            command: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                "stty raw && printf READY && sleep 5".into(),
+            ]),
+            ..Default::default()
+        }),
+    );
+    let Response::PaneCreated { pane } = recv_response(&rx, 1, Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    let p = daemon.pane(pane).unwrap();
+    let ready_deadline = Instant::now() + Duration::from_secs(5);
+    while !p.state.lock().term.screen_text().contains("READY") {
+        assert!(
+            Instant::now() < ready_deadline,
+            "pane did not finish `stty raw`"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Write 512 KiB without newlines so the PTY input buffer accepts `offset > 0` bytes and hits
+    // WouldBlock; concurrently fill `ob.queue` to `MAX_PTY_OUTBOX_BYTES` before requeuing.
+    let saw_partial = AtomicUsize::new(0);
+    let mut verified_front = false;
+    let ok = p.try_write_inner(
+        vec![b'a'; 512 * 1024],
+        |offset| {
+            saw_partial.store(offset, Ordering::Relaxed);
+            assert!(
+                offset > 0 && offset < 512 * 1024,
+                "expected partial write before WouldBlock, got {offset}"
+            );
+            assert!(p.try_write(vec![b'b'; MAX_PTY_OUTBOX_BYTES]));
+            assert!(!p.try_write(vec![b'c'; 1024]));
+        },
+        |ob, offset| {
+            assert_eq!(ob.queue.len(), 2);
+            let (front_data, front_off) = ob.queue.front().unwrap();
+            assert_eq!(front_data[0], b'a');
+            assert_eq!(*front_off, offset);
+            let (back_data, back_off) = ob.queue.back().unwrap();
+            assert_eq!(back_data[0], b'b');
+            assert_eq!(*back_off, 0);
+            assert_eq!(ob.queued_bytes, MAX_PTY_OUTBOX_BYTES + (512 * 1024 - offset));
+            verified_front = true;
+        },
+    );
+    assert!(
+        ok && verified_front,
+        "already-started partial PTY write (offset={}) must not be dropped",
+        saw_partial.load(Ordering::Relaxed)
+    );
+
+    p.pty_outbox.close();
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reattach_during_subscribe_offlock_still_delivers_size_owner() {
+    let dir = test_dir("reattach-size-owner");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    client.pane_owner.store(true, Ordering::Relaxed);
+    daemon.handle(
+        &client,
+        1,
+        Request::CreatePane(CreatePane {
+            command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+            ..Default::default()
+        }),
+    );
+    let Response::PaneCreated { pane } = recv_response(&rx, 1, Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    let p = daemon.pane(pane).unwrap();
+
+    // Start Subscribe's off-lock attach phase (`send_size_owner = true`).
+    let pending_sub = {
+        let mut st = p.state.lock();
+        st.prepare_attach(&p, vec![(client.clone(), true)])
+            .expect("pending subscribe")
+    };
+    // Interrupt with `reattach(pane)` before `pending_sub.commit()` runs.
+    daemon.reattach(pane);
+    pending_sub.commit();
+
+    let mut attaches = 0usize;
+    let mut size_owners = 0usize;
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            ServerMessage::Event(Event::Attach { pane: ep, .. }) if ep == pane => {
+                attaches += 1;
+            }
+            ServerMessage::Event(Event::SizeOwner { pane: ep, .. }) if ep == pane => {
+                size_owners += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(attaches, 1);
+    assert_eq!(
+        size_owners, 1,
+        "Event::SizeOwner must still be delivered once when reattach interrupts Subscribe"
+    );
 
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
