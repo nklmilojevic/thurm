@@ -1,0 +1,433 @@
+import AppKit
+
+extension SessionManager {
+    // MARK: - Events
+
+    func coreDidReceiveEvent(_ name: String, payload: Any?, host: HostId) {
+        guard !isTerminating else { return }
+        let dict = payload as? [String: Any]
+        let key = jsonUInt64(dict?["pane"]).map { PaneKey(host, $0) }
+        switch name {
+        case "PaneInfo", "PaneActivity":
+            if let info = PaneInfo(json: payload, host: host) { paneInfoUpdated(info) }
+        case "PaneExited":
+            if let id = key {
+                Notifications.shared.withdraw(pane: id)
+                panes[id]?.alive = false
+                updateDockBadge()
+            }
+        case "PaneClosed":
+            if let id = key {
+                evictWarmPane(id)
+                Notifications.shared.withdraw(pane: id)
+                panes.removeValue(forKey: id)
+                removePaneFromUI(id)
+                updateDockBadge()
+            }
+        case "TailscaleStatusChanged":
+            if host == localHost { TailscaleService.shared.update(payload) }
+        case "PaneRead":
+            // Read here or on a phone: off the Dock badge and out of Notification Center.
+            if let id = key {
+                Notifications.shared.withdraw(pane: id)
+                seenAlerts.insert(id)
+                updateDockBadge()
+            }
+        case "Bell":
+            if let id = key {
+                view(for: id)?.flash()
+                if !NSApp.isActive || !isPaneFocused(id) {
+                    NSApp.requestUserAttention(.informationalRequest)
+                }
+                if !isPaneFocused(id) {
+                    NotificationCenter.default.post(name: .tabAttention, object: controller(for: id)?.window)
+                }
+            }
+        case "Notify":
+            if let id = key {
+                var title = jsonString(dict?["title"]) ?? "Thurm"
+                if id.isRemote { title = "\(host) · \(title)" }
+                let body = jsonString(dict?["body"]) ?? ""
+                if config.notificationsEnabled && (!NSApp.isActive || !isPaneFocused(id)) {
+                    Notifications.shared.post(pane: id, title: title, body: body,
+                                              sound: jsonString(dict?["sound"]) ?? "default",
+                                              permission: jsonUInt64(dict?["permission"]))
+                }
+            }
+        case "ClipboardStore":
+            // The user's own selection always; a program's OSC 52 write per the Mac's policy.
+            if let text = jsonString(dict?["text"]),
+               jsonBool(dict?["user"]) == true || Remotes.shared.clipboardWriteAllowed(host) {
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+            }
+        case "ClipboardWrite":
+            if let key, let id = jsonUInt64(dict?["id"]) {
+                Remotes.shared.clipboardWrite(key, id: id, text: jsonString(dict?["text"]))
+            }
+        case "ClipboardRequest":
+            if let id = key { Remotes.shared.clipboardRequest(id) }
+        case "PortsChanged":
+            remotePortsChanged(dict, host: host)
+        case "ClipboardQuery":
+            if let key, let id = jsonUInt64(dict?["id"]), let mime = jsonString(dict?["mime"]) {
+                Remotes.shared.clipboardQuery(key, id: id, mime: mime)
+            }
+        case "Ui":
+            handleUi(payload, host: host)
+        case "Ext":
+            // A remote daemon's plugins ask its own users.
+            if host == localHost, let dict { Extensions.shared.handle(dict) }
+        case "ConfigReloaded":
+            // A remote daemon's config is its own business.
+            if host == localHost { reloadConfig(notifyDaemon: false) }
+        case "Disconnected":
+            handleDisconnect(host: host)
+        default:
+            // Attach / Output / Resized are consumed by the Rust core.
+            break
+        }
+    }
+
+    func paneInfoUpdated(_ info: PaneInfo) {
+        let key = info.key
+        let old = panes[key]
+        // A dead pane we no longer know: an older daemon's last word after PaneClosed. Kept,
+        // its agent would hold the Dock badge with no tab to read it in.
+        let liveTab = tab(for: key)
+        let plan = SessionPaneUpdatePlan.plan(
+            old: old,
+            new: info,
+            hasLiveTab: liveTab != nil,
+            isSelectedTab: liveTab?.isSelected == true,
+            sidebarAllWorkspaces: config.sidebarAllWorkspaces,
+            sidebarByHost: config.sidebarByHost,
+            sidebarActiveOnly: config.sidebarActiveOnly,
+            isFocused: (old == nil && !info.alive) ? false : isPaneFocused(key),
+            iconChanged: PaneIcon(old) != PaneIcon(info)
+        )
+        if plan.shouldIgnore { return }
+        panes[key] = info
+        var needsSidebarRefresh = plan.needsFullSidebarRefresh
+        if let t = liveTab {
+            if plan.shownProgressChanged { t.content.views[key]?.setProgress(plan.shownProgress) }
+            if plan.shouldUpdateSelectedTitle { t.windowController?.updateTitle() }
+            if plan.shouldRefreshHeadersAndToast {
+                t.content.refreshHeaders()
+                t.content.views[key]?.maybeShowRestoredToast()
+            }
+        }
+        // A handoff's agent finished or asks for something: bring its commits back.
+        if plan.agentSettled { Remotes.shared.agentSettled(key) }
+        if plan.shouldPostDoneAttention {
+            NotificationCenter.default.post(name: .tabAttention, object: controller(for: key)?.window)
+        }
+        // A new state, message, or permission prompt is unread again.
+        if plan.shouldClearSeenAlert { seenAlerts.remove(key) }
+        // Answered, or retired by keys typed in the pane: its buttons would do nothing.
+        if plan.shouldWithdrawPermission { Notifications.shared.withdrawPermission(pane: key) }
+        if plan.shouldRequestUserAttention { NSApp.requestUserAttention(.informationalRequest) }
+        updateDockBadge()
+        // High-frequency OSC 9;4 progress-only ticks update sidebar progress bars in place so
+        // they never trigger full `buildGroups` + outline reloads. When All Workspaces or By Host
+        // is enabled, non-progress updates on parked/hidden workspaces still refresh the sidebar.
+        if plan.shouldAttemptInPlaceSidebarProgress {
+            for c in liveControllers {
+                if let sidebar = c.sidebar, !sidebar.updateProgress(for: key) {
+                    needsSidebarRefresh = true
+                }
+            }
+        }
+        if needsSidebarRefresh { refreshSidebars() }
+        // Progress, git, the directory or the program: only the card shows those.
+        TabHoverCard.shared.refresh()
+        if plan.shouldUpdateSecureInput { updateSecureInput() }
+        // Not at launch (no `old`): those agents were where they are when the app quit.
+        if plan.agentJustStarted { agentStarted(key) }
+    }
+
+    /// Commands sent by the `thurm` CLI through a daemon (`host`'s: its pane ids).
+    func swapPanes(_ a: PaneKey, _ b: PaneKey) {
+        guard a != b, let ta = tab(for: a), let tb = tab(for: b) else { return }
+        if ta === tb {
+            ta.content.swap(a, b)
+        } else {
+            let history = tabHistory
+            ta.content.replace(a, with: b)
+            tb.content.replace(b, with: a)
+            tabHistory = history
+            tabHistory.swapPanes(a, b)
+            // Each pane's old view let go of it after its new one took it.
+            ta.content.views[b]?.resubscribe()
+            tb.content.views[a]?.resubscribe()
+            if ta.isSelected { ta.windowController?.updateTitle() }
+            if tb.isSelected { tb.windowController?.updateTitle() }
+            focusChanged()
+        }
+        scheduleLayoutSave()
+    }
+
+    private func handleUi(_ payload: Any?, host daemon: HostId) {
+        guard let v = JSON.variant(payload), let d = v.payload as? [String: Any] else { return }
+        let key = { (field: String) in jsonUInt64(d[field]).map { PaneKey(daemon, $0) } }
+        switch v.name {
+        case "OpenLayout":
+            guard let requestID = jsonUInt64(d["request_id"]) else { return }
+            var failure: String? = "the desktop could not install the layout"
+            defer {
+                Core.shared.send(object: ["LayoutApplied": [
+                    "request_id": requestID,
+                    "error": failure.map { $0 as Any } ?? NSNull()
+                ]], host: daemon)
+            }
+            guard let json = jsonString(d["json"]), let data = json.data(using: .utf8),
+                  var tab = try? JSONDecoder().decode(TabLayout.self, from: data) else { return }
+            func onHost(_ node: LayoutNode) -> LayoutNode {
+                switch node {
+                case .pane(let pane): return .pane(PaneKey(daemon, pane.id))
+                case .split(let dir, let ratio, let first, let second):
+                    return .split(dir: dir, ratio: ratio, first: onHost(first), second: onHost(second))
+                }
+            }
+            tab.root = onHost(tab.root)
+            let moved = Set(tab.root.panes)
+            for pane in tab.root.panes {
+                guard let info = fetchPaneInfo(pane) else {
+                    failure = "a layout pane no longer exists"
+                    return
+                }
+                panes[pane] = info
+            }
+            guard JSON.variant(Core.shared.request(object: ["CommitLayout": [
+                "request_id": requestID
+            ]], host: daemon))?.name == "Ok" else {
+                failure = "layout was cancelled before installation"
+                return
+            }
+            var emptied: [TabItem] = []
+            for pane in tab.root.panes {
+                if let t = self.tab(for: pane) {
+                    if t.content.remove(pane: pane) {
+                        emptied.append(t)
+                    } else if t.isSelected {
+                        t.windowController?.updateTitle()
+                    }
+                }
+            }
+            for ws in workspaces {
+                ws.retainHiddenPanes { !moved.contains($0) }
+            }
+            let ws = makeWorkspace(name: tab.title, host: daemon)
+            ws.hiddenTabs = [tab]
+            openWorkspaceInNewWindow(ws)
+            // Open the new window before closing an empty last window.
+            for t in emptied {
+                guard let c = t.windowController else { continue }
+                if c.usesSingleWindowTabs && c.tabs.count > 1 {
+                    _ = c.removeTab(t, detach: true)
+                } else {
+                    c.closingWithoutConfirmation = true
+                    c.window?.close()
+                }
+            }
+            scheduleLayoutSave()
+            if tab.root.panes.allSatisfy({ self.tab(for: $0)?.workspaceID == ws.id }) {
+                failure = nil
+            }
+        case "NewTab":
+            guard let pane = key("pane") else { return }
+            let ownWorkspace = jsonBool(d["new_window"]) ?? false
+            if let t = tab(for: pane), let c = t.windowController {
+                // Adopted while the app started (this command launched it): `--window` still
+                // gets its own workspace, unless that would leave the window without a tab.
+                if ownWorkspace, t.content.paneIds.count == 1, windowTabs(of: c).count > 1 {
+                    moveTabToNewWorkspace(t)
+                } else {
+                    focusPane(pane, activate: true)
+                }
+                return
+            }
+            if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
+            // Launched by this command, the app may have adopted the pane as an orphan already:
+            // it moves to where the command says.
+            takeHiddenTab(pane)
+            if ownWorkspace {
+                // `thurm new-tab --window`: its own workspace, in the background (Thurm stays
+                // where it is too).
+                newWindow(pane: pane, background: true)
+            } else {
+                // `thurm handoff` opened it: tag and group it.
+                newTab(from: currentController, pane: pane,
+                       handoff: Remotes.shared.handoff(host: daemon, pane: pane.id)?.id)
+                NSApp.activate()
+            }
+        case "Split":
+            guard let pane = key("pane") else { return }
+            if tab(for: pane) != nil {
+                focusPane(pane, activate: true)
+                return
+            }
+            if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
+            let dir = SplitDirName(rawValue: jsonString(d["dir"]) ?? "right") ?? .right
+            let target = key("target")
+            let host = target.flatMap { tab(for: $0) }
+                ?? (currentController?.host == daemon ? currentController?.selectedTab : nil)
+            if let host = host {
+                host.content.split(target: target, newPane: pane, direction: dir)
+                scheduleLayoutSave()
+            } else {
+                newTab(from: currentController, pane: pane)
+            }
+        case "Focus":
+            if let pane = key("pane") { focusPane(pane, activate: true) }
+        case "Equalize":
+            if let pane = key("pane") { tab(for: pane)?.content.equalize() }
+        case "Scroll":
+            // The viewport lives in the app's copy of the terminal.
+            if let pane = key("pane"), let scroll = d["scroll"] {
+                Core.shared.send(object: ["Scroll": ["pane": pane.number, "scroll": scroll]], host: daemon)
+            }
+        case "SetTabTitle":
+            if let pane = key("pane"), let t = tab(for: pane) {
+                let title = jsonString(d["title"])
+                t.titleOverride = (title?.isEmpty ?? true) ? nil : title
+                scheduleLayoutSave()
+            }
+        case "RenameWorkspace":
+            let name = (jsonString(d["name"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if let pane = key("pane"), !name.isEmpty, let ws = workspace(containing: pane) {
+                ws.name = name
+                refreshSidebars()
+                scheduleLayoutSave()
+            }
+        case "Open":
+            // `thurm new-tab` / `split` with options (`--background`, `--size`).
+            guard let pane = key("pane") else { return }
+            let background = jsonBool(d["background"]) ?? false
+            if tab(for: pane) != nil {
+                if !background { focusPane(pane, activate: true) }
+                return
+            }
+            if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
+            takeHiddenTab(pane)
+            let share = jsonUInt64(d["percent"]).map { CGFloat(min(99, max(1, $0))) / 100 }
+            if let dir = jsonString(d["split"]).flatMap(SplitDirName.init(rawValue:)) {
+                let target = key("target")
+                let host = target.flatMap { tab(for: $0) }
+                    ?? (currentController?.host == daemon ? currentController?.selectedTab : nil)
+                if let host {
+                    host.content.split(target: target, newPane: pane, direction: dir, share: share,
+                                       takeFocus: !background)
+                    scheduleLayoutSave()
+                } else {
+                    newTab(from: currentController, pane: pane, background: background)
+                }
+            } else if jsonBool(d["new_window"]) ?? false {
+                newWindow(pane: pane, background: true)
+            } else {
+                newCommandTab(pane, target: key("target"), background: background)
+            }
+            if !background { NSApp.activate() }
+        case "Zoom":
+            if let pane = key("pane") { tab(for: pane)?.content.zoom(pane, jsonBool(d["zoom"])) }
+        case "MovePane":
+            guard let pane = key("pane"), let target = key("target"), pane != target,
+                  let from = tab(for: pane), let to = tab(for: target),
+                  !from.isQuick, !to.isQuick,
+                  let dir = SplitDirName(rawValue: jsonString(d["dir"]) ?? "right") else { return }
+            let share = jsonUInt64(d["percent"]).map { CGFloat(min(99, max(1, $0))) / 100 }
+            if from === to {
+                to.content.move(pane, nextTo: target, direction: dir, share: share)
+            } else {
+                // Out of its tab first, so its view there lets go of the pane before the new one
+                // takes it; an emptied tab closes once the pane is in its new place.
+                let emptied = from.content.remove(pane: pane)
+                to.content.split(target: target, newPane: pane, direction: dir, share: share, takeFocus: false)
+                if to.isSelected { to.windowController?.updateTitle() }
+                if emptied, let fc = from.windowController {
+                    if fc.usesSingleWindowTabs && fc.tabs.count > 1 {
+                        _ = fc.removeTab(from, detach: true)
+                    } else {
+                        fc.closingWithoutConfirmation = true
+                        fc.window?.close()
+                    }
+                } else if from.isSelected {
+                    from.windowController?.updateTitle()
+                }
+                focusChanged()
+            }
+            scheduleLayoutSave()
+        case "AgentWall":
+            if let pane = key("pane"), let c = controller(for: pane) { toggleAgentWall(in: c, on: jsonBool(d["on"])) }
+        case "Float":
+            guard let pane = key("pane"), let t = tab(for: pane), !t.isQuick || t.content.isFloating(pane) else { return }
+            t.content.setFloating(pane, jsonBool(d["on"]))
+        case "OpenFloating", "OpenFloatingAt":
+            // `thurm new-float`, with `--frame` or `--cells` for `OpenFloatingAt`.
+            guard let pane = key("pane") else { return }
+            let background = jsonBool(d["background"]) ?? false
+            let place = FloatPlace(json: d["place"])
+            if let t = tab(for: pane) {
+                if let place, !t.isQuick { t.content.placeFloating(pane, at: place) }
+                if !background { focusPane(pane, activate: true) }
+                return
+            }
+            if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
+            takeHiddenTab(pane)
+            // Placed in cells, it goes on the tab of the pane it counts from.
+            var anchor: UInt64? = nil
+            if case let .cells(a, _, _, _) = place { anchor = a }
+            let host = anchor.flatMap { tab(for: PaneKey(daemon, $0)) }
+                ?? key("target").flatMap { tab(for: $0) }
+                ?? (currentController?.host == daemon ? currentController?.selectedTab : nil)
+            if let host, !host.isQuick, let hc = host.windowController {
+                host.content.addNewFloating(pane, place: place, takeFocus: !background)
+                if host.isSelected { hc.updateTitle() } else { refreshSidebars() }
+                if !background {
+                    if hc.usesSingleWindowTabs && !host.isSelected { hc.selectTab(host, focus: false) }
+                    hc.window?.makeKeyAndOrderFront(nil)
+                }
+            } else {
+                newTab(from: currentController, pane: pane, background: background)
+            }
+            if !background { NSApp.activate() }
+        case "OpenFloatingMinimized":
+            // `thurm new-float --minimized`: a chip from the start, that never takes the focus.
+            guard let pane = key("pane") else { return }
+            let place = FloatPlace(json: d["place"])
+            if let t = tab(for: pane) {
+                if !t.isQuick { t.content.minimize(pane, true, at: place) }
+                return
+            }
+            if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
+            takeHiddenTab(pane)
+            var anchor: UInt64? = nil
+            if case let .cells(a, _, _, _) = place { anchor = a }
+            let host = anchor.flatMap { tab(for: PaneKey(daemon, $0)) }
+                ?? key("target").flatMap { tab(for: $0) }
+                ?? (currentController?.host == daemon ? currentController?.selectedTab : nil)
+            if let host, !host.isQuick {
+                host.content.addNewFloating(pane, place: place, takeFocus: false, minimized: true)
+                if host.isSelected { host.windowController?.updateTitle() } else { refreshSidebars() }
+            } else {
+                newTab(from: currentController, pane: pane, background: true)
+            }
+        case "MinimizeFloating":
+            // `thurm float --minimize/--restore`.
+            guard let pane = key("pane"), let t = tab(for: pane),
+                  !t.isQuick || t.content.isFloating(pane) else { return }
+            t.content.minimize(pane, jsonBool(d["minimized"]) ?? true, at: FloatPlace(json: d["place"]))
+        case "PlaceFloating":
+            // `thurm float --frame/--cells`.
+            guard let pane = key("pane"), let place = FloatPlace(json: d["place"]),
+                  let t = tab(for: pane), !t.isQuick else { return }
+            t.content.placeFloating(pane, at: place)
+        case "SwapPanes":
+            guard let a = key("a"), let b = key("b") else { return }
+            swapPanes(a, b)
+        default:
+            tlog("unknown UI command \(v.name)")
+        }
+    }
+}

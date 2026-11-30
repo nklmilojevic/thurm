@@ -1,0 +1,440 @@
+import Foundation
+import CoreGraphics
+
+/// Orientation of a split: `.horizontal` places children side by side (vertical divider),
+/// `.vertical` stacks them (horizontal divider).
+enum SplitAxis {
+    case horizontal
+    case vertical
+}
+
+enum FocusDirection {
+    case left, right, up, down
+}
+
+/// A divider between the two children of a split.
+struct SplitDivider: Equatable {
+    /// Visible 1pt line.
+    let rect: CGRect
+    /// Wider area that accepts drags.
+    let hitRect: CGRect
+    let axis: SplitAxis
+    /// Path from the root to the split (false = first child, true = second child).
+    let path: [Bool]
+    /// Rectangle occupied by that split.
+    let container: CGRect
+}
+
+/// Binary split tree of pane ids, mirroring `LayoutNode`.
+indirect enum SplitNode {
+    case leaf(PaneKey)
+    case split(axis: SplitAxis, ratio: CGFloat, first: SplitNode, second: SplitNode)
+
+    var panes: [PaneKey] {
+        switch self {
+        case .leaf(let id):
+            return [id]
+        case .split(_, _, let first, let second):
+            return first.panes + second.panes
+        }
+    }
+
+    func contains(_ id: PaneKey) -> Bool {
+        switch self {
+        case .leaf(let leaf):
+            return leaf == id
+        case .split(_, _, let first, let second):
+            return first.contains(id) || second.contains(id)
+        }
+    }
+
+    /// Splits `target`, putting `newPane` on the given side with `share` of the space.
+    func inserting(_ newPane: PaneKey, at target: PaneKey, direction: SplitDirName,
+                   share: CGFloat = 0.5) -> SplitNode {
+        switch self {
+        case .leaf(let id):
+            guard id == target else { return self }
+            switch direction {
+            case .right: return .split(axis: .horizontal, ratio: 1 - share, first: self, second: .leaf(newPane))
+            case .left: return .split(axis: .horizontal, ratio: share, first: .leaf(newPane), second: self)
+            case .down: return .split(axis: .vertical, ratio: 1 - share, first: self, second: .leaf(newPane))
+            case .up: return .split(axis: .vertical, ratio: share, first: .leaf(newPane), second: self)
+            }
+        case .split(let axis, let ratio, let first, let second):
+            return .split(axis: axis, ratio: ratio,
+                          first: first.inserting(newPane, at: target, direction: direction, share: share),
+                          second: second.inserting(newPane, at: target, direction: direction, share: share))
+        }
+    }
+
+    /// `newPane` on the `edge` side of the whole tree, with `share` of the space.
+    func wrapping(_ newPane: PaneKey, edge: SplitDirName, share: CGFloat = 0.5) -> SplitNode {
+        switch edge {
+        case .right: return .split(axis: .horizontal, ratio: 1 - share, first: self, second: .leaf(newPane))
+        case .left: return .split(axis: .horizontal, ratio: share, first: .leaf(newPane), second: self)
+        case .down: return .split(axis: .vertical, ratio: 1 - share, first: self, second: .leaf(newPane))
+        case .up: return .split(axis: .vertical, ratio: share, first: .leaf(newPane), second: self)
+        }
+    }
+
+    /// Exchanges the places of two panes (their splits stay where they are).
+    func swapping(_ a: PaneKey, _ b: PaneKey) -> SplitNode {
+        switch self {
+        case .leaf(let id):
+            if id == a { return .leaf(b) }
+            if id == b { return .leaf(a) }
+            return self
+        case .split(let axis, let ratio, let first, let second):
+            return .split(axis: axis, ratio: ratio, first: first.swapping(a, b), second: second.swapping(a, b))
+        }
+    }
+
+    /// Removes a pane; nil when the tree becomes empty.
+    func removing(_ id: PaneKey) -> SplitNode? {
+        switch self {
+        case .leaf(let leaf):
+            return leaf == id ? nil : self
+        case .split(let axis, let ratio, let first, let second):
+            let a = first.removing(id)
+            let b = second.removing(id)
+            if let a = a, let b = b { return .split(axis: axis, ratio: ratio, first: a, second: b) }
+            return a ?? b
+        }
+    }
+
+    /// The split that holds `id` as a direct child: its axis, and whether `id` is the second
+    /// (right or bottom) child. Nil for a lone pane or one not in the tree.
+    func side(of id: PaneKey) -> (axis: SplitAxis, second: Bool)? {
+        guard case .split(let axis, _, let first, let second) = self else { return nil }
+        if case .leaf(let leaf) = first, leaf == id { return (axis, false) }
+        if case .leaf(let leaf) = second, leaf == id { return (axis, true) }
+        return first.side(of: id) ?? second.side(of: id)
+    }
+
+    /// `rect` flattened onto its outer edge along `axis`: the far edge for a second child, the
+    /// near one for a first. A pane opens out of this edge and closes into it.
+    static func collapsed(_ rect: CGRect, axis: SplitAxis, second: Bool) -> CGRect {
+        switch axis {
+        case .horizontal:
+            return CGRect(x: second ? rect.maxX : rect.minX, y: rect.minY, width: 0, height: rect.height)
+        case .vertical:
+            return CGRect(x: rect.minX, y: second ? rect.maxY : rect.minY, width: rect.width, height: 0)
+        }
+    }
+
+    /// Frames of every pane inside `rect`, leaving `gap` points for each divider.
+    func frames(in rect: CGRect, gap: CGFloat) -> [(PaneKey, CGRect)] {
+        switch self {
+        case .leaf(let id):
+            return [(id, rect)]
+        case .split(let axis, let ratio, let first, let second):
+            let (a, b, _) = SplitNode.divide(rect, axis: axis, ratio: ratio, gap: gap)
+            return first.frames(in: a, gap: gap) + second.frames(in: b, gap: gap)
+        }
+    }
+
+    func dividers(in rect: CGRect, gap: CGFloat, path: [Bool] = []) -> [SplitDivider] {
+        guard case .split(let axis, let ratio, let first, let second) = self else { return [] }
+        let (a, b, line) = SplitNode.divide(rect, axis: axis, ratio: ratio, gap: gap)
+        let hit = axis == .horizontal ? line.insetBy(dx: -3, dy: 0) : line.insetBy(dx: 0, dy: -3)
+        var out = [SplitDivider(rect: line, hitRect: hit, axis: axis, path: path, container: rect)]
+        out += first.dividers(in: a, gap: gap, path: path + [false])
+        out += second.dividers(in: b, gap: gap, path: path + [true])
+        return out
+    }
+
+    /// Splits `rect` into (first, second, divider line).
+    static func divide(_ rect: CGRect, axis: SplitAxis, ratio: CGFloat, gap: CGFloat) -> (CGRect, CGRect, CGRect) {
+        let r = min(0.95, max(0.05, ratio))
+        switch axis {
+        case .horizontal:
+            let avail = max(0, rect.width - gap)
+            let w1 = (avail * r).rounded()
+            let a = CGRect(x: rect.minX, y: rect.minY, width: w1, height: rect.height)
+            let line = CGRect(x: rect.minX + w1, y: rect.minY, width: gap, height: rect.height)
+            let b = CGRect(x: rect.minX + w1 + gap, y: rect.minY, width: avail - w1, height: rect.height)
+            return (a, b, line)
+        case .vertical:
+            let avail = max(0, rect.height - gap)
+            let h1 = (avail * r).rounded()
+            let a = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: h1)
+            let line = CGRect(x: rect.minX, y: rect.minY + h1, width: rect.width, height: gap)
+            let b = CGRect(x: rect.minX, y: rect.minY + h1 + gap, width: rect.width, height: avail - h1)
+            return (a, b, line)
+        }
+    }
+
+    func settingRatio(at path: [Bool], to newRatio: CGFloat) -> SplitNode {
+        guard case .split(let axis, let ratio, let first, let second) = self else { return self }
+        if path.isEmpty {
+            return .split(axis: axis, ratio: min(0.95, max(0.05, newRatio)), first: first, second: second)
+        }
+        let rest = Array(path.dropFirst())
+        if path[0] {
+            return .split(axis: axis, ratio: ratio, first: first, second: second.settingRatio(at: rest, to: newRatio))
+        }
+        return .split(axis: axis, ratio: ratio, first: first.settingRatio(at: rest, to: newRatio), second: second)
+    }
+
+    /// Number of panes along `axis` (for equalizing).
+    func weight(along axis: SplitAxis) -> Int {
+        switch self {
+        case .leaf:
+            return 1
+        case .split(let a, _, let first, let second):
+            if a == axis {
+                return first.weight(along: axis) + second.weight(along: axis)
+            }
+            return max(first.weight(along: axis), second.weight(along: axis))
+        }
+    }
+
+    func equalized() -> SplitNode {
+        guard case .split(let axis, _, let first, let second) = self else { return self }
+        let w1 = CGFloat(first.weight(along: axis))
+        let w2 = CGFloat(second.weight(along: axis))
+        return .split(axis: axis, ratio: w1 / max(1, w1 + w2), first: first.equalized(), second: second.equalized())
+    }
+
+    /// Moves the nearest divider of `axis` around `pane` by `delta` (fraction of the split).
+    func resizing(_ pane: PaneKey, axis: SplitAxis, delta: CGFloat) -> (SplitNode, Bool) {
+        guard case .split(let a, let ratio, let first, let second) = self else { return (self, false) }
+        if first.contains(pane) {
+            let (node, done) = first.resizing(pane, axis: axis, delta: delta)
+            if done { return (.split(axis: a, ratio: ratio, first: node, second: second), true) }
+        } else if second.contains(pane) {
+            let (node, done) = second.resizing(pane, axis: axis, delta: delta)
+            if done { return (.split(axis: a, ratio: ratio, first: first, second: node), true) }
+        } else {
+            return (self, false)
+        }
+        if a == axis {
+            return (.split(axis: a, ratio: min(0.95, max(0.05, ratio + delta)), first: first, second: second), true)
+        }
+        return (self, false)
+    }
+
+    // MARK: Layout conversion
+
+    init(layout: LayoutNode) {
+        switch layout {
+        case .pane(let id):
+            self = .leaf(id)
+        case .split(let dir, let ratio, let first, let second):
+            let axis: SplitAxis = (dir == .right || dir == .left) ? .horizontal : .vertical
+            // `left`/`up` put `second` before `first`; the tree stores panes in screen order
+            // (left/top child first), with `ratio` the share of the left/top child.
+            if dir == .left || dir == .up {
+                self = .split(axis: axis, ratio: CGFloat(1 - ratio), first: SplitNode(layout: second),
+                              second: SplitNode(layout: first))
+            } else {
+                self = .split(axis: axis, ratio: CGFloat(ratio), first: SplitNode(layout: first),
+                              second: SplitNode(layout: second))
+            }
+        }
+    }
+
+    var layoutNode: LayoutNode {
+        switch self {
+        case .leaf(let id):
+            return .pane(id)
+        case .split(let axis, let ratio, let first, let second):
+            return .split(dir: axis == .horizontal ? .right : .down, ratio: Double(ratio),
+                          first: first.layoutNode, second: second.layoutNode)
+        }
+    }
+}
+
+/// Target pane, side, and preview rect when docking a dragged pane or floating card.
+struct SplitDockTarget: Equatable {
+    let pane: PaneKey
+    let side: SplitDirName
+    let rect: CGRect
+}
+
+/// Resolved drop target for a floating card drag step.
+enum SplitCardDropResult: Equatable {
+    case dock(SplitDockTarget)
+    case sidebarGap
+    case edge(SplitDirName)
+    case freeMove
+}
+
+/// Pure layout, hit-testing, focus-navigation, and drop geometry for `TabContentView` and `CardChrome`.
+enum SplitLayoutGeometry {
+    static func blend(_ a: CGRect, _ b: CGRect, _ t: CGFloat) -> CGRect {
+        CGRect(x: a.minX + (b.minX - a.minX) * t, y: a.minY + (b.minY - a.minY) * t,
+               width: max(0, a.width + (b.width - a.width) * t),
+               height: max(0, a.height + (b.height - a.height) * t))
+    }
+
+    static func dividerRatio(for point: CGPoint, divider: SplitDivider) -> CGFloat {
+        switch divider.axis {
+        case .horizontal:
+            return (point.x - divider.container.minX) / max(1, divider.container.width)
+        case .vertical:
+            return (point.y - divider.container.minY) / max(1, divider.container.height)
+        }
+    }
+
+    static func dividerAt(_ point: CGPoint, dividers: [SplitDivider], cardFrames: [(PaneKey, CGRect)],
+                          band: CGFloat) -> SplitDivider? {
+        guard !cardFrames.contains(where: { $0.1.insetBy(dx: -band, dy: -band).contains(point) }) else { return nil }
+        return dividers.first { $0.hitRect.contains(point) }
+    }
+
+    /// The frame next to `cur` in `direction`: overlapping ones first, then the closest. A card
+    /// and a pane it lies over go by their centers.
+    static func neighbor(of cur: CGRect, among frames: [(PaneKey, CGRect)],
+                         _ direction: FocusDirection) -> PaneKey? {
+        var best: (PaneKey, CGFloat)?
+        for (id, f) in frames {
+            let overlap: Bool
+            let distance: CGFloat
+            if f.intersects(cur.insetBy(dx: 2, dy: 2)) {
+                let ahead: CGFloat
+                switch direction {
+                case .left: ahead = cur.midX - f.midX
+                case .right: ahead = f.midX - cur.midX
+                case .up: ahead = cur.midY - f.midY
+                case .down: ahead = f.midY - cur.midY
+                }
+                guard ahead > 0 else { continue }
+                overlap = true
+                distance = 0
+            } else {
+                switch direction {
+                case .left:
+                    guard f.maxX <= cur.minX + 2 else { continue }
+                    overlap = f.maxY > cur.minY && f.minY < cur.maxY
+                    distance = cur.minX - f.maxX
+                case .right:
+                    guard f.minX >= cur.maxX - 2 else { continue }
+                    overlap = f.maxY > cur.minY && f.minY < cur.maxY
+                    distance = f.minX - cur.maxX
+                case .up:
+                    guard f.maxY <= cur.minY + 2 else { continue }
+                    overlap = f.maxX > cur.minX && f.minX < cur.maxX
+                    distance = cur.minY - f.maxY
+                case .down:
+                    guard f.minY >= cur.maxY - 2 else { continue }
+                    overlap = f.maxX > cur.minX && f.minX < cur.maxX
+                    distance = f.minY - cur.maxY
+                }
+            }
+            // Prefer overlapping neighbours, then the closest center.
+            let centerDistance = hypot(f.midX - cur.midX, f.midY - cur.midY)
+            let score = (overlap ? 0 : 100_000) + distance * 10 + centerDistance
+            if best == nil || score < best!.1 {
+                best = (id, score)
+            }
+        }
+        return best?.0
+    }
+
+    static func nearestPane(to center: CGPoint, among frames: [(PaneKey, CGRect)]) -> PaneKey? {
+        frames.min(by: { a, b in
+            hypot(a.1.midX - center.x, a.1.midY - center.y) < hypot(b.1.midX - center.x, b.1.midY - center.y)
+        })?.0
+    }
+
+    /// The pane of the splits under `point` a card dropped there docks next to, its side, and
+    /// the part of it the card would take.
+    static func dockTarget(at point: CGPoint, excluding pane: PaneKey, tiledFrames: [(PaneKey, CGRect)],
+                           gap: CGFloat) -> SplitDockTarget? {
+        guard let (id, rect) = tiledFrames.first(where: { $0.0 != pane && $0.1.contains(point) }) else {
+            return nil
+        }
+        let side = FloatingGeometry.dockSide(point, in: rect)
+        return SplitDockTarget(pane: id, side: side, rect: FloatingGeometry.dockRect(rect, side: side, gap: gap))
+    }
+
+    /// Where Dock Pane puts a card: next to the pane of the splits focused last (else the one
+    /// nearest the card), on the side the card is over.
+    static func dockAnchor(for cardRect: CGRect, tiledFocus: PaneKey, tiles: [(PaneKey, CGRect)],
+                           fallbackPane: PaneKey) -> (pane: PaneKey, side: SplitDirName) {
+        let center = CGPoint(x: cardRect.midX, y: cardRect.midY)
+        let anchor = tiles.first { $0.0 == tiledFocus }
+            ?? tiles.min { hypot($0.1.midX - center.x, $0.1.midY - center.y) < hypot($1.1.midX - center.x, $1.1.midY - center.y) }
+        guard let anchor else { return (fallbackPane, .right) }
+        return (anchor.0, FloatingGeometry.dockSide(center, in: anchor.1))
+    }
+
+    static func resolveCardDrop(point: CGPoint, tiledArea: CGRect, hasSidebarDrop: Bool,
+                                commandPressed: Bool, preferEdges: Bool, excluding pane: PaneKey,
+                                tiledFrames: [(PaneKey, CGRect)], gap: CGFloat) -> SplitCardDropResult {
+        guard !hasSidebarDrop else { return .sidebarGap }
+        let edge = FloatingGeometry.edge(at: point, in: tiledArea)
+        if commandPressed && !(preferEdges && edge != nil),
+           let target = dockTarget(at: point, excluding: pane, tiledFrames: tiledFrames, gap: gap) {
+            return .dock(target)
+        }
+        if let edge { return .edge(edge) }
+        return .freeMove
+    }
+
+    /// A pane's terminal in its rectangle: all of it, or with cards inside the card's 1pt
+    /// border and below the header.
+    static func terminalFrame(in rect: CGRect, cards: Bool, headerHeight: CGFloat) -> CGRect {
+        guard cards else { return rect }
+        let inner = CGRect(x: rect.minX + 1, y: rect.minY + 1, width: max(0, rect.width - 2),
+                           height: max(0, rect.height - 2))
+        return CGRect(x: inner.minX, y: inner.minY + headerHeight, width: inner.width,
+                      height: max(0, inner.height - headerHeight))
+    }
+
+    /// A top pane at the window's leading edge (sidebar collapsed) keeps its header's icon and
+    /// title clear of the traffic lights and toolbar buttons.
+    static func headerInset(inner: CGRect, rect: CGRect, splitAreaMinY: CGFloat, controlsMaxX: CGFloat?,
+                            defaultLeading: CGFloat) -> CGFloat {
+        if let controlsMaxX, inner.minX < controlsMaxX, rect.minY <= splitAreaMinY + 1 {
+            return controlsMaxX - inner.minX + 10
+        }
+        return defaultLeading
+    }
+
+    /// Radii of `rect`'s corners (top left, top right, bottom right, bottom left): the window's,
+    /// less the distance, where a window corner is close; else the cards' own.
+    static func cornerRadii(of rect: CGRect, baseRadius: CGFloat, windowRadius: CGFloat,
+                            windowCorners: [CGPoint]) -> [CGFloat] {
+        let points = [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
+                      CGPoint(x: rect.maxX, y: rect.maxY), CGPoint(x: rect.minX, y: rect.maxY)]
+        return points.map { p in
+            guard windowRadius > baseRadius else { return baseRadius }
+            let inset = windowCorners.map { max(abs($0.x - p.x), abs($0.y - p.y)) }.min() ?? .infinity
+            return inset < windowRadius ? max(baseRadius, windowRadius - inset) : baseRadius
+        }
+    }
+}
+
+/// The split cards' shapes, apart from `CardChrome` for tests.
+enum CardPath {
+    /// The pane area with the cards cut out. Cards are cut out of their union rather than with an
+    /// even-odd path: during a zoom they overlap, and the overlap would flip back to gutter over
+    /// the terminals.
+    static func gutter(_ area: CGRect, cards: [(rect: CGRect, radii: [CGFloat])]) -> CGPath {
+        let full = CGPath(rect: area, transform: nil)
+        let holes = cards.map { rounded($0.rect, radii: $0.radii) }.reduce(nil) { (union: CGPath?, card: CGPath) in
+            union.map { $0.union(card) } ?? card
+        }
+        return holes.map { full.subtracting($0) } ?? full
+    }
+
+    /// A rounded rectangle with its own radius per corner, clockwise from the top left (flipped).
+    static func rounded(_ r: CGRect, radii: [CGFloat]) -> CGPath {
+        let limit = min(r.width, r.height) / 2
+        let (tl, tr, br, bl) = (min(radii[0], limit), min(radii[1], limit), min(radii[2], limit), min(radii[3], limit))
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: r.minX + tl, y: r.minY))
+        p.addLine(to: CGPoint(x: r.maxX - tr, y: r.minY))
+        p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.minY), tangent2End: CGPoint(x: r.maxX, y: r.minY + tr), radius: tr)
+        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - br))
+        p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.maxY), tangent2End: CGPoint(x: r.maxX - br, y: r.maxY), radius: br)
+        p.addLine(to: CGPoint(x: r.minX + bl, y: r.maxY))
+        p.addArc(tangent1End: CGPoint(x: r.minX, y: r.maxY), tangent2End: CGPoint(x: r.minX, y: r.maxY - bl), radius: bl)
+        p.addLine(to: CGPoint(x: r.minX, y: r.minY + tl))
+        p.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY), tangent2End: CGPoint(x: r.minX + tl, y: r.minY), radius: tl)
+        p.closeSubpath()
+        return p
+    }
+}

@@ -1,0 +1,669 @@
+import AppKit
+import CThurm
+
+extension SessionManager {
+    // MARK: - Restore
+
+    func restoreSession() {
+        // Nothing is changed (or saved over the daemon's layout) unless both answered: a failed
+        // request is not an empty session.
+        guard let infos = fetchPanes(), let saved = fetchLayout() else {
+            restoreFailures += 1
+            tlog("restoring the session failed (\(restoreFailures))")
+            if let delay = SessionReconnectPolicy.restoreRetryDelay(failureCount: restoreFailures) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, !self.sessionReady else { return }
+                    self.restoreSession()
+                }
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "Could not read the saved session"
+                alert.informativeText = "thurmd did not answer. Your tabs are left as they were: quit and reopen Thurm to try again."
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+            return
+        }
+        restoreFailures = 0
+        panes = panes.filter { $0.key.isRemote }
+        for info in infos { panes[info.key] = info }
+        let listed = Set(infos.map(\.key))
+        // Remote tabs come back as they were and attach once their host connects (tabs of a
+        // host no longer configured go).
+        let remotes = Set(config.remoteNames)
+
+        // A pane shows in one place. Skip the ones a window already shows, and the ones an
+        // earlier window of the layout claimed (a layout saved after a double restore lists
+        // them twice).
+        var placed = Set(liveTabs.flatMap { $0.content.paneIds })
+        var layout = saved
+        layout.retainPanes { key in
+            !placed.contains(key) && (key.isRemote ? remotes.contains(key.host) : listed.contains(key))
+        }
+        workspaces = layout.workspaces.map { Workspace(layout: $0) }
+        if let quick = layout.quick {
+            QuickTerminal.shared.restore(quick)
+            placed.formUnion(quick.panes)
+        }
+
+        // Hidden workspaces' panes are in use too (they run until a window shows them), and
+        // the quick terminal's.
+        var used = Set(layout.workspaces.flatMap { $0.tabs.flatMap { $0.panes } })
+        used.formUnion(layout.quick?.panes ?? [])
+        for var w in layout.windows {
+            w.tabs = w.tabs.filter { tab in tab.panes.allSatisfy { !placed.contains($0) } }
+            placed.formUnion(w.tabs.flatMap { $0.panes })
+            // Thurm has one window: the front one of the layout. Older layouts' other windows
+            // come back as workspaces in the background.
+            if regularControllers.isEmpty {
+                restoreWindow(w)
+            } else {
+                hideWindowLayout(w)
+            }
+            used.formUnion(w.tabs.flatMap { $0.panes })
+        }
+
+        // Panes that exist but are not in the layout: tabs of a workspace in the background.
+        let orphans = infos.filter { !used.contains($0.key) }.map { $0.key }
+            .sorted { $0.id < $1.id }
+        if !orphans.isEmpty {
+            makeWorkspace().hiddenTabs = orphans.map { TabLayout(title: nil, root: .pane($0), focused: $0.id, zoomed: nil) }
+        }
+
+        if regularControllers.isEmpty {
+            if let ws = workspacesByRecency.first(where: { !$0.hiddenTabs.isEmpty }) {
+                openWorkspaceInNewWindow(ws)
+            } else {
+                newWindow()
+            }
+        }
+        sessionReady = true
+        prewarmHiddenWorkspaces()
+        TailscaleService.shared.refresh()
+        saveLayoutNow(force: true)
+        focusChanged()
+        onSessionReady?()
+    }
+
+    /// A saved window's tabs as a workspace in the background.
+    private func hideWindowLayout(_ w: WindowLayout) {
+        guard !w.tabs.isEmpty else { return }
+        var ws = workspace(w.workspace)
+        if ws == nil || (ws.map { isShown($0) || !$0.hiddenTabs.isEmpty } ?? false) {
+            ws = makeWorkspace(host: w.tabs.first?.focusedKey.host ?? localHost)
+        }
+        ws?.hiddenTabs = w.tabs
+        ws?.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
+    }
+
+    private func restoreWindow(_ w: WindowLayout) {
+        var frame: NSRect?
+        if let f = w.frame, f.count == 4, f[2] > 50, f[3] > 50 {
+            frame = clampToScreens(NSRect(x: f[0], y: f[1], width: f[2], height: f[3]))
+        }
+        // Older layouts have no workspaces, and two windows can't show the same one.
+        var ws = workspace(w.workspace)
+        if ws == nil || (ws.map { isShown($0) } ?? false) {
+            ws = makeWorkspace(host: w.tabs.first?.focusedKey.host ?? localHost)
+        }
+        if config.sidebarTabs {
+            let items = w.tabs.map { TabItem(layout: $0) }
+            guard !items.isEmpty else { return }
+            let selectedIndex = min(max(0, w.selectedTab), items.count - 1)
+            let c = makeController(tabs: items, selectedIndex: selectedIndex, frame: frame)
+            c.workspaceID = ws?.id ?? 0
+            showAsNewWindow(c, frame: frame)
+            prewarmWorkspaceTabs(items, excluding: c.selectedTab)
+            if w.fullscreen, let win = c.window, !win.styleMask.contains(.fullScreen) {
+                win.toggleFullScreen(nil)
+            }
+            return
+        }
+        var created: [TerminalWindowController] = []
+        withWorkspaceSwitchBatch {
+            for tab in w.tabs {
+                let c = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
+                                       title: tab.title, frame: frame, floating: tab.floating,
+                                       floatingHidden: tab.floatingHidden)
+                c.workspaceID = ws?.id ?? 0
+                c.adopt(tab)
+                if let prev = created.last {
+                    attachAsTab(c, to: prev)
+                } else {
+                    showAsNewWindow(c, frame: frame)
+                }
+                created.append(c)
+            }
+        }
+        guard !created.isEmpty else { return }
+        let selected = created[min(max(0, w.selectedTab), created.count - 1)]
+        selected.window?.makeKeyAndOrderFront(nil)
+        for c in created { c.updateTitle() }
+        (selected.window as? TerminalWindow)?.finishWorkspaceSwitchSync()
+        if w.fullscreen, let win = selected.window, !win.styleMask.contains(.fullScreen) {
+            win.toggleFullScreen(nil)
+        }
+    }
+
+    /// Keeps restored windows on a connected screen.
+    private func clampToScreens(_ frame: NSRect) -> NSRect {
+        let screens = NSScreen.screens.map(\.visibleFrame)
+        return SessionReconnectPolicy.clampWindowFrame(frame, to: screens, preferredScreen: NSScreen.main?.visibleFrame)
+    }
+
+    // MARK: - Layout persistence
+
+    func buildLayout() -> Layout {
+        let live = liveControllers
+        // Front-to-back window order first, then the rest.
+        var ordered: [TerminalWindowController] = []
+        for w in NSApp.orderedWindows {
+            if let c = w.windowController as? TerminalWindowController, !c.isClosed, !c.isQuick,
+               !ordered.contains(where: { $0 === c }) {
+                ordered.append(c)
+            }
+        }
+        for c in live where !c.isQuick && !ordered.contains(where: { $0 === c }) {
+            ordered.append(c)
+        }
+
+        // Window groups (tab groups), front to back.
+        var groups: [[TerminalWindowController]] = []
+        var selectedWindows: [NSWindow] = []
+        var seen = Set<ObjectIdentifier>()
+        for c in ordered {
+            guard let w = c.window, !seen.contains(ObjectIdentifier(w)) else { continue }
+            let group: [NSWindow] = w.tabGroup?.windows ?? [w]
+            group.forEach { seen.insert(ObjectIdentifier($0)) }
+            seen.insert(ObjectIdentifier(w))
+            let tcs = group.compactMap { $0.windowController as? TerminalWindowController }
+                .filter { !$0.isClosed && !$0.content.isEmpty }
+            guard !tcs.isEmpty else { continue }
+            groups.append(tcs)
+            selectedWindows.append(w.tabGroup?.selectedWindow ?? w)
+        }
+        let selectedControllers = zip(groups, selectedWindows).map { g, sw in
+            g.first { $0.window === sw } ?? g[0]
+        }
+        normalizeWorkspaces(groups: groups, selected: selectedControllers)
+
+        var windows: [WindowLayout] = []
+        for (g, selectedWindow) in zip(groups, selectedWindows) {
+            let tabItems = g.flatMap(\.tabs).filter { !$0.isClosed && !$0.content.isEmpty }
+            guard !tabItems.isEmpty else { continue }
+            let selectedController = g.first { $0.window === selectedWindow } ?? g[0]
+            let selectedTab = selectedController.selectedTab
+            let selected = tabItems.firstIndex { $0 === selectedTab } ?? 0
+            let tabs = tabItems.map { $0.tabLayout() }
+            let f = selectedWindow.frame
+            windows.append(WindowLayout(frame: [Double(f.minX), Double(f.minY), Double(f.width), Double(f.height)],
+                                        tabs: tabs, selectedTab: selected,
+                                        fullscreen: selectedWindow.styleMask.contains(.fullScreen),
+                                        workspace: selectedController.workspaceID))
+        }
+        return Layout(windows: windows, workspaces: workspaceLayouts(), quick: QuickTerminal.shared.tabLayout)
+    }
+
+    /// Sends the layout to the daemon when it changed (or always with `force`).
+    func saveLayoutNow(force: Bool = false, blocking: Bool = false) {
+        guard sessionReady, Core.shared.isConnected else { return }
+        guard let json = buildLayout().jsonString() else { return }
+        if !force && json == lastLayoutJSON { return }
+        lastLayoutJSON = json
+        let request: [String: Any] = ["SetLayout": ["json": json]]
+        if blocking {
+            // At quit: a daemon that stopped answering must not hold up Quit (or an update).
+            Core.shared.request(object: request, timeout: 3)
+        } else {
+            Core.shared.send(object: request)
+        }
+    }
+
+    /// Debounced (500 ms) layout save.
+    func scheduleLayoutSave() {
+        guard !isTerminating, !isSwitchingWorkspace else { return }
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(debouncedSave), object: nil)
+        perform(#selector(debouncedSave), with: nil, afterDelay: 0.5)
+    }
+
+    @objc private func debouncedSave() {
+        foldExtraWindows()
+        saveLayoutNow()
+    }
+
+    /// Catches changes without a notification (e.g. tabs reordered by dragging).
+    @objc func periodicSave() {
+        if !isTerminating { saveLayoutNow() }
+    }
+
+    // MARK: - Appearance and themes
+
+    func sendAppearance() {
+        let dark = systemIsDark
+        lastSentDark = dark
+        Core.shared.send(object: ["SetAppearance": ["dark": dark]])
+        for host in Core.shared.connectedRemotes { sendAppearance(to: host) }
+    }
+
+    /// Remote panes are drawn in this Mac's appearance too.
+    func sendAppearance(to host: HostId) {
+        Core.shared.send(object: ["SetAppearance": ["dark": systemIsDark]], host: host)
+    }
+
+    /// System light/dark switch: the daemon re-resolves colors (and broadcasts
+    /// ConfigReloaded) when the theme follows the appearance.
+    func appearanceChanged() {
+        guard systemIsDark != lastSentDark else { return }
+        sendAppearance()
+        if config.followsAppearance {
+            reloadConfig(notifyDaemon: false)
+        }
+    }
+
+    /// Writes `colors.theme` through the daemon, which reloads every client. When the config
+    /// cannot be written, the theme switches for this session only.
+    @discardableResult
+    func setTheme(_ spec: String) -> Bool {
+        let resp = Core.shared.request(object: ["SetTheme": ["spec": spec]])
+        // Saved: the reload that follows carries it. An error, no answer or anything else:
+        // switch for this session only.
+        if JSON.variant(resp)?.name == "Ok" {
+            // The daemon's reload may have come first and still used the session's theme.
+            if sessionTheme {
+                sessionTheme = false
+                _ = Core.shared.setSessionTheme(nil)
+                reloadConfig(notifyDaemon: false)
+            }
+            return true
+        }
+        if let e = Core.shared.setSessionTheme(spec) {
+            currentController?.content.focusedView?.showToast("Theme: \(e)", duration: 6)
+            return false
+        }
+        sessionTheme = true
+        reloadConfig(notifyDaemon: false)
+        return true
+    }
+
+    // MARK: Theme picker
+
+    /// Shows `name` in every window without saving it (nil: back to the configured theme).
+    /// Only colors change, so this is cheap enough to follow the arrow keys.
+    func previewTheme(_ name: String?) {
+        guard let json = Core.shared.previewTheme(name),
+              let t = JSON.decode(json) as? [String: Any] else { return }
+        config.theme = Theme(json: t)
+        configGeneration &+= 1
+        for c in liveControllers {
+            c.applyConfig()
+            for tab in c.tabs {
+                tab.appliedConfigGeneration = configGeneration
+                for view in tab.content.views.values { view.needsRender = true }
+            }
+        }
+    }
+
+    /// View > Theme > Browse Themes…: every theme in a filterable list. Moving through it shows
+    /// each one live; Enter keeps it (saved like choosing it from the menu), Escape goes back.
+    func showThemePicker() {
+        let current = config.followsAppearance ? (config.theme.isDark ? config.themeDark : config.themeLight)
+            : config.theme.name
+        let items = config.themes.map { t in
+            CommandPalette.Item(title: t.name,
+                                detail: (t.dark ? "Dark" : "Light") + (t.own ? " · Thurm" : ""),
+                                shortcut: t.name == current ? "current" : "",
+                                preview: { [weak self] in self?.previewTheme(t.name) },
+                                action: { [weak self] in
+                                    guard let self else { return }
+                                    // Saving reloads the config, which ends the preview.
+                                    if !self.chooseTheme(t.name) { self.previewTheme(nil) }
+                                })
+        }
+        let row = config.themes.firstIndex { $0.name == current } ?? 0
+        CommandPalette.shared.show(items: items, over: currentController?.window,
+                                   placeholder: "Search \(items.count) themes…",
+                                   footer: "↑↓ preview · ↩ keep · esc cancel", initialRow: row,
+                                   onCancel: { [weak self] in self?.previewTheme(nil) })
+    }
+
+    /// Picks `name`. When following the appearance, it replaces the half it belongs to.
+    @discardableResult
+    func chooseTheme(_ name: String) -> Bool {
+        guard config.followsAppearance else {
+            return setTheme(name)
+        }
+        let dark = config.themes.first { $0.name == name }?.dark ?? true
+        let light = dark ? config.themeLight : name
+        let darkName = dark ? name : config.themeDark
+        return setTheme("light:\(light),dark:\(darkName)")
+    }
+
+    func toggleFollowAppearance() {
+        if config.followsAppearance {
+            setTheme(config.theme.name)
+            return
+        }
+        let current = config.themeDark
+        let isDark = config.themes.first { $0.name == current }?.dark ?? true
+        let partner = SessionManager.themePartner(current, wantDark: !isDark)
+        let light = isDark ? partner : current
+        let dark = isDark ? current : partner
+        setTheme("light:\(light),dark:\(dark)")
+    }
+
+    /// The light (or dark) sibling of a theme, for turning on "Match System Appearance".
+    static func themePartner(_ name: String, wantDark: Bool) -> String {
+        SessionStringLogic.themePartner(name, wantDark: wantDark)
+    }
+
+    // MARK: - Config, fonts, and sidebar settings
+
+    func reloadConfig(notifyDaemon: Bool) {
+        if notifyDaemon {
+            Core.shared.request("\"ReloadConfig\"")
+        }
+        config = AppConfig.load()
+        config.loadWarnings += applyKeys()
+        if let o = sidebarTabsOverride { config.sidebarTabs = o }
+        if let o = activePaneBorderOverride { config.activePaneBorder = o }
+        for (path, on) in sidebarListingOverride { config[keyPath: path] = on }
+        if let h = sidebarHostOverride { config.sidebarHost = h.isEmpty ? nil : h }
+        for (p, on) in sidebarUsageOverride {
+            if on { config.sidebarUsage.insert(p) } else { config.sidebarUsage.remove(p) }
+        }
+        applyConfigToUI()
+        UsageLimits.shared.configChanged()
+        Core.shared.reloadRemoteEngines()
+        Remotes.shared.configChanged()
+        Updater.shared.configChanged()
+        TailscaleService.shared.configChanged()
+        let quickError = QuickTerminal.shared.configChanged()
+        let view = currentController?.content.focusedView
+        if let err = config.loadError {
+            view?.showToast("Config error: \(err)", duration: 8)
+        } else if let err = quickError {
+            view?.showToast(err, duration: 8)
+        } else if let warning = config.warningSummary {
+            view?.showToast(warning, duration: 8)
+        } else if notifyDaemon {
+            view?.showToast("Configuration reloaded")
+        }
+    }
+
+    func applyConfigToUI() {
+        FontShaper.invalidateAll()
+        configGeneration &+= 1
+        reconcileTabStyleMode()
+        for c in liveControllers {
+            c.applyConfig()
+            for tab in c.tabs {
+                tab.appliedConfigGeneration = configGeneration
+                for view in tab.content.views.values {
+                    view.metricsChanged()
+                }
+                tab.content.needsDisplay = true
+            }
+            c.updateTitle()
+        }
+        refreshSidebars()
+        updateDockBadge()
+        updateSecureInput()
+    }
+
+    /// Converts multi-tab live windows cleanly between single-window hosted tabs
+    /// (`sidebarTabs == true`) and native `NSWindowTabGroup` tabs (`sidebarTabs == false`)
+    /// before `applyConfigToUI()` applies `applyTabStyle()` to every remaining window.
+    private func reconcileTabStyleMode() {
+        if config.sidebarTabs {
+            var groups: [[TerminalWindowController]] = []
+            for c in regularControllers where c.window != nil && !groups.contains(where: { $0.contains { $0 === c } }) {
+                let g = group(of: c)
+                if g.count > 1 { groups.append(g) }
+            }
+            guard !groups.isEmpty else { return }
+            withWorkspaceSwitchBatch {
+                for g in groups {
+                    let selected = g.first { $0.window?.tabGroup?.selectedWindow === $0.window } ?? g[0]
+                    let allTabs = g.flatMap(\.tabs).filter { !$0.isClosed }
+                    let selIdx = allTabs.firstIndex { $0 === selected.selectedTab } ?? 0
+                    for other in g where other !== selected {
+                        other.markTabsTransferred()
+                        other.window?.close()
+                    }
+                    selected.applyTabStyle()
+                    selected.adoptHostedTabs(allTabs, selectedIndex: selIdx)
+                    selected.window?.makeKeyAndOrderFront(nil)
+                }
+            }
+        } else {
+            for ws in workspaces { ws.invalidateCachedTabs() }
+            let multi = regularControllers.filter { $0.tabs.count > 1 }
+            guard !multi.isEmpty else { return }
+            var syncedWindows: [TerminalWindow] = []
+            withWorkspaceSwitchBatch {
+                for c in multi {
+                    let frame = c.window?.frame
+                    let wsID = c.workspaceID
+                    let (allTabs, selIdx) = c.keepOnlySelectedTab()
+                    c.applyTabStyle()
+                    guard let hostWindow = c.window else { continue }
+                    // Tabs before `selIdx`: inserting each `.below` `hostWindow` preserves order
+                    // `[t0, t1, ..., t_{selIdx-1}, sel]`.
+                    for tab in allTabs[0..<selIdx] {
+                        let nc = makeController(tabs: [tab], selectedIndex: 0, frame: frame)
+                        nc.workspaceID = wsID
+                        if let w = nc.window {
+                            w.setFrame(hostWindow.frame, display: false)
+                            hostWindow.addTabbedWindow(w, ordered: .below)
+                        }
+                    }
+                    var anchor = hostWindow
+                    if selIdx + 1 < allTabs.count {
+                        for tab in allTabs[(selIdx + 1)...] {
+                            let nc = makeController(tabs: [tab], selectedIndex: 0, frame: frame)
+                            nc.workspaceID = wsID
+                            if let w = nc.window {
+                                w.setFrame(hostWindow.frame, display: false)
+                                anchor.addTabbedWindow(w, ordered: .above)
+                                anchor = w
+                            }
+                        }
+                    }
+                    hostWindow.tabGroup?.selectedWindow = hostWindow
+                    hostWindow.makeKeyAndOrderFront(nil)
+                    if let tw = hostWindow as? TerminalWindow { syncedWindows.append(tw) }
+                }
+            }
+            for tw in syncedWindows { tw.finishWorkspaceSwitchSync() }
+        }
+    }
+
+    func changeFontSize(by delta: CGFloat) {
+        fontSizeOverride = SessionReconnectPolicy.nextFontSize(current: effectiveFontSize, delta: delta)
+        applyConfigToUI()
+    }
+
+    func resetFontSize() {
+        fontSizeOverride = nil
+        applyConfigToUI()
+    }
+
+    /// Asks this Mac's daemon to run the `[[commands]]` entry `name`, for the focused pane when
+    /// it is one of this Mac's (a remote pane's id means nothing to it). A failure to start shows
+    /// in the pane; one later comes as a notification.
+    func runUserCommand(_ name: String, args: String? = nil) {
+        let view = currentController?.content.focusedView
+        var pane: Any = NSNull()
+        if let focused = currentController?.focusedPane, focused.host == localHost { pane = focused.id }
+        if Extensions.shared.available {
+            let focused = currentController?.focusedPane
+            let remote = focused.map { $0.host != localHost } ?? false
+            // What the action learns of where it runs: another host's pane by its host's name;
+            // in one of this Mac's, the selection and the file under the pointer.
+            var context: [String: Any] = [:]
+            if remote, let host = focused?.host {
+                context["remote"] = host
+            } else if let view {
+                if let text = view.selectedText() { context["selection"] = text }
+                if let file = view.pointedFile() { context["file"] = file }
+            }
+            Extensions.shared.run(name, args: args, pane: pane as? UInt64, noPane: remote,
+                                  context: context) { error in
+                if let error { view?.showToast("\(name): \(error)", duration: 5) }
+            }
+            return
+        }
+        Core.shared.requestAsync(object: ["RunCommand": ["name": name, "pane": pane]], timeout: 10) { resp in
+            let error = (resp as? [String: Any]).flatMap { jsonString($0["error"]) }
+                ?? (resp == nil ? "Thurm's daemon is not connected" : nil)
+            if let error { view?.showToast("\(name): \(error)", duration: 5) }
+        }
+    }
+
+    /// Applies `[keybindings]` and the Commands menu (the daemon's actions, or `[[commands]]`
+    /// from an older daemon) to the menus; returns what could not be used.
+    @discardableResult
+    func applyKeys() -> [String] {
+        let (keys, commands) = Extensions.shared.menuInput(keybindings: config.keybindings, commands: config.commands)
+        return MainMenu.applyKeys(keys, commands: commands)
+    }
+
+    func openConfigFile() {
+        var path = config.configPath
+        if path.isEmpty, let raw = thurm_config_path() {
+            path = String(cString: raw)
+            thurm_string_free(raw)
+        }
+        guard !path.isEmpty else { return }
+        if !FileManager.default.fileExists(atPath: path) {
+            _ = AppConfig.load() // writes the commented default config
+        }
+        let url = URL(fileURLWithPath: path)
+        if !NSWorkspace.shared.open(url) {
+            let textEdit = URL(fileURLWithPath: "/System/Applications/TextEdit.app")
+            NSWorkspace.shared.open([url], withApplicationAt: textEdit,
+                                    configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+        }
+    }
+
+    // MARK: - Command palette
+
+    /// ⌘⇧P: every command of the main menu (as enabled for the front window, with its
+    /// shortcut), plus agent launch presets and forking the focused agent's session.
+    func showCommandPalette() {
+        var items = CommandPalette.menuCommands(NSApp.mainMenu)
+        if let c = currentController, let agent = panes[c.focusedPane]?.agent, agent.sessionId != nil {
+            items.append(CommandPalette.Item(title: "Fork \(agent.name) Session", detail: "in a split") {
+                SessionManager.shared.splitFocused(in: c, direction: .right, fork: true)
+            })
+        }
+        items += remotePaletteItems()
+        for preset in presets(for: currentHost) {
+            let name = preset.name
+            let detail = preset.command.joined(separator: " ")
+            items.append(CommandPalette.Item(title: "Launch \(name)", detail: detail) {
+                SessionManager.shared.newTab(from: SessionManager.shared.currentController, preset: name)
+            })
+            items.append(CommandPalette.Item(title: "Launch \(name) in Split", detail: detail) {
+                if let c = SessionManager.shared.currentController {
+                    SessionManager.shared.splitFocused(in: c, direction: .right, preset: name)
+                } else {
+                    SessionManager.shared.newWindow(preset: name)
+                }
+            })
+        }
+        CommandPalette.shared.show(items: items, over: currentController?.window)
+    }
+
+    /// View > Tabs in Sidebar: switch `window.tab_style` (every window follows). Saved to the
+    /// config when it can be written; otherwise it switches for this session only.
+    func toggleSidebarTabs() {
+        let sidebar = !config.sidebarTabs
+        let resp = Core.shared.request(object: ["SetSetting": ["key": "window.tab_style",
+                                                               "value": sidebar ? "\"sidebar\"" : "\"native\""]])
+        // Saved, the daemon answers with the config's path; the reload that follows carries it.
+        // An error, no answer or anything else: switch for this session only.
+        if JSON.variant(resp)?.name == "Text" {
+            sidebarTabsOverride = nil
+        } else {
+            sidebarTabsOverride = sidebar
+            config.sidebarTabs = sidebar
+            applyConfigToUI()
+        }
+    }
+
+    /// How the sidebar lists tabs (View > Group Tabs by Repository, Tabs from All Workspaces,
+    /// Only Active Tabs, Compact Tabs, and the filter button next to the sidebar button): switch
+    /// the setting `key` that `path` reads. Saved to the config when it can be written; otherwise
+    /// it switches for this session only.
+    func toggleSidebarListing(_ key: String, _ path: WritableKeyPath<AppConfig, Bool>) {
+        let on = !config[keyPath: path]
+        sidebarListingOverride[path] = toggleSetting(key, to: on)
+        if sidebarListingOverride[path] != nil {
+            config[keyPath: path] = on
+            applyConfigToUI()
+        }
+    }
+
+    /// View > Show Active Pane Border: switch `window.active_pane_border`, as
+    /// `toggleSidebarListing`.
+    func toggleActivePaneBorder() {
+        let on = !config.activePaneBorder
+        activePaneBorderOverride = toggleSetting("window.active_pane_border", to: on)
+        if activePaneBorderOverride != nil {
+            config.activePaneBorder = on
+            applyConfigToUI()
+        }
+    }
+
+    /// View > Usage Limits in Sidebar: switch `window.sidebar_usage_<provider>`, as
+    /// `toggleSidebarListing`.
+    func toggleSidebarUsage(_ provider: UsageProvider) {
+        let on = !config.sidebarUsage.contains(provider)
+        sidebarUsageOverride[provider] = toggleSetting("window.sidebar_usage_\(provider.rawValue)", to: on)
+        if sidebarUsageOverride[provider] != nil {
+            if on { config.sidebarUsage.insert(provider) } else { config.sidebarUsage.remove(provider) }
+            applyConfigToUI()
+            UsageLimits.shared.configChanged()
+        }
+    }
+
+    /// Saves a switched setting. Saved, the daemon answers with the config's path and the reload
+    /// that follows carries it (nil). An error, no answer or anything else: the value to keep for
+    /// this session only.
+    private func toggleSetting(_ key: String, to value: Bool) -> Bool? {
+        let resp = Core.shared.request(object: ["SetSetting": ["key": key, "value": value ? "true" : "false"]])
+        return JSON.variant(resp)?.name == "Text" ? nil : value
+    }
+
+    /// The sidebar's hosts button and View > Tabs by Host: whether the sidebar lists every
+    /// host's tabs under the host, and the one host it narrows to (nil: every host). Saved as
+    /// `toggleSidebarListing` saves.
+    func setSidebarHosts(byHost: Bool, host: HostId?) {
+        var changed = false
+        if byHost != config.sidebarByHost {
+            sidebarListingOverride[\.sidebarByHost] = toggleSetting("window.sidebar_by_host", to: byHost)
+            if sidebarListingOverride[\.sidebarByHost] != nil {
+                config.sidebarByHost = byHost
+                changed = true
+            }
+        }
+        if byHost, host != config.sidebarHost {
+            let value = host ?? ""
+            let resp = Core.shared.request(object: ["SetSetting": ["key": "window.sidebar_host",
+                                                                   "value": Self.tomlString(value)]])
+            sidebarHostOverride = JSON.variant(resp)?.name == "Text" ? nil : value
+            if sidebarHostOverride != nil {
+                config.sidebarHost = host
+                changed = true
+            }
+        }
+        if changed { applyConfigToUI() }
+    }
+
+    /// `s` as a TOML basic string, the value `SetSetting` parses: quotes, backslashes and
+    /// control characters escaped, so any host name saves as itself.
+    static func tomlString(_ s: String) -> String {
+        SessionStringLogic.tomlString(s)
+    }
+}

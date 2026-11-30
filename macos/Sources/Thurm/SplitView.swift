@@ -1,251 +1,5 @@
 import AppKit
 
-/// Orientation of a split: `.horizontal` places children side by side (vertical divider),
-/// `.vertical` stacks them (horizontal divider).
-enum SplitAxis {
-    case horizontal
-    case vertical
-}
-
-enum FocusDirection {
-    case left, right, up, down
-}
-
-/// A divider between the two children of a split.
-struct SplitDivider {
-    /// Visible 1pt line.
-    let rect: CGRect
-    /// Wider area that accepts drags.
-    let hitRect: CGRect
-    let axis: SplitAxis
-    /// Path from the root to the split (false = first child, true = second child).
-    let path: [Bool]
-    /// Rectangle occupied by that split.
-    let container: CGRect
-}
-
-/// Binary split tree of pane ids, mirroring `LayoutNode`.
-indirect enum SplitNode {
-    case leaf(PaneKey)
-    case split(axis: SplitAxis, ratio: CGFloat, first: SplitNode, second: SplitNode)
-
-    var panes: [PaneKey] {
-        switch self {
-        case .leaf(let id):
-            return [id]
-        case .split(_, _, let first, let second):
-            return first.panes + second.panes
-        }
-    }
-
-    func contains(_ id: PaneKey) -> Bool {
-        switch self {
-        case .leaf(let leaf):
-            return leaf == id
-        case .split(_, _, let first, let second):
-            return first.contains(id) || second.contains(id)
-        }
-    }
-
-    /// Splits `target`, putting `newPane` on the given side with `share` of the space.
-    func inserting(_ newPane: PaneKey, at target: PaneKey, direction: SplitDirName,
-                   share: CGFloat = 0.5) -> SplitNode {
-        switch self {
-        case .leaf(let id):
-            guard id == target else { return self }
-            switch direction {
-            case .right: return .split(axis: .horizontal, ratio: 1 - share, first: self, second: .leaf(newPane))
-            case .left: return .split(axis: .horizontal, ratio: share, first: .leaf(newPane), second: self)
-            case .down: return .split(axis: .vertical, ratio: 1 - share, first: self, second: .leaf(newPane))
-            case .up: return .split(axis: .vertical, ratio: share, first: .leaf(newPane), second: self)
-            }
-        case .split(let axis, let ratio, let first, let second):
-            return .split(axis: axis, ratio: ratio,
-                          first: first.inserting(newPane, at: target, direction: direction, share: share),
-                          second: second.inserting(newPane, at: target, direction: direction, share: share))
-        }
-    }
-
-    /// `newPane` on the `edge` side of the whole tree, with `share` of the space.
-    func wrapping(_ newPane: PaneKey, edge: SplitDirName, share: CGFloat = 0.5) -> SplitNode {
-        switch edge {
-        case .right: return .split(axis: .horizontal, ratio: 1 - share, first: self, second: .leaf(newPane))
-        case .left: return .split(axis: .horizontal, ratio: share, first: .leaf(newPane), second: self)
-        case .down: return .split(axis: .vertical, ratio: 1 - share, first: self, second: .leaf(newPane))
-        case .up: return .split(axis: .vertical, ratio: share, first: .leaf(newPane), second: self)
-        }
-    }
-
-    /// Exchanges the places of two panes (their splits stay where they are).
-    func swapping(_ a: PaneKey, _ b: PaneKey) -> SplitNode {
-        switch self {
-        case .leaf(let id):
-            if id == a { return .leaf(b) }
-            if id == b { return .leaf(a) }
-            return self
-        case .split(let axis, let ratio, let first, let second):
-            return .split(axis: axis, ratio: ratio, first: first.swapping(a, b), second: second.swapping(a, b))
-        }
-    }
-
-    /// Removes a pane; nil when the tree becomes empty.
-    func removing(_ id: PaneKey) -> SplitNode? {
-        switch self {
-        case .leaf(let leaf):
-            return leaf == id ? nil : self
-        case .split(let axis, let ratio, let first, let second):
-            let a = first.removing(id)
-            let b = second.removing(id)
-            if let a = a, let b = b { return .split(axis: axis, ratio: ratio, first: a, second: b) }
-            return a ?? b
-        }
-    }
-
-    /// The split that holds `id` as a direct child: its axis, and whether `id` is the second
-    /// (right or bottom) child. Nil for a lone pane or one not in the tree.
-    func side(of id: PaneKey) -> (axis: SplitAxis, second: Bool)? {
-        guard case .split(let axis, _, let first, let second) = self else { return nil }
-        if case .leaf(let leaf) = first, leaf == id { return (axis, false) }
-        if case .leaf(let leaf) = second, leaf == id { return (axis, true) }
-        return first.side(of: id) ?? second.side(of: id)
-    }
-
-    /// `rect` flattened onto its outer edge along `axis`: the far edge for a second child, the
-    /// near one for a first. A pane opens out of this edge and closes into it.
-    static func collapsed(_ rect: CGRect, axis: SplitAxis, second: Bool) -> CGRect {
-        switch axis {
-        case .horizontal:
-            return CGRect(x: second ? rect.maxX : rect.minX, y: rect.minY, width: 0, height: rect.height)
-        case .vertical:
-            return CGRect(x: rect.minX, y: second ? rect.maxY : rect.minY, width: rect.width, height: 0)
-        }
-    }
-
-    /// Frames of every pane inside `rect`, leaving `gap` points for each divider.
-    func frames(in rect: CGRect, gap: CGFloat) -> [(PaneKey, CGRect)] {
-        switch self {
-        case .leaf(let id):
-            return [(id, rect)]
-        case .split(let axis, let ratio, let first, let second):
-            let (a, b, _) = SplitNode.divide(rect, axis: axis, ratio: ratio, gap: gap)
-            return first.frames(in: a, gap: gap) + second.frames(in: b, gap: gap)
-        }
-    }
-
-    func dividers(in rect: CGRect, gap: CGFloat, path: [Bool] = []) -> [SplitDivider] {
-        guard case .split(let axis, let ratio, let first, let second) = self else { return [] }
-        let (a, b, line) = SplitNode.divide(rect, axis: axis, ratio: ratio, gap: gap)
-        let hit = axis == .horizontal ? line.insetBy(dx: -3, dy: 0) : line.insetBy(dx: 0, dy: -3)
-        var out = [SplitDivider(rect: line, hitRect: hit, axis: axis, path: path, container: rect)]
-        out += first.dividers(in: a, gap: gap, path: path + [false])
-        out += second.dividers(in: b, gap: gap, path: path + [true])
-        return out
-    }
-
-    /// Splits `rect` into (first, second, divider line).
-    static func divide(_ rect: CGRect, axis: SplitAxis, ratio: CGFloat, gap: CGFloat) -> (CGRect, CGRect, CGRect) {
-        let r = min(0.95, max(0.05, ratio))
-        switch axis {
-        case .horizontal:
-            let avail = max(0, rect.width - gap)
-            let w1 = (avail * r).rounded()
-            let a = CGRect(x: rect.minX, y: rect.minY, width: w1, height: rect.height)
-            let line = CGRect(x: rect.minX + w1, y: rect.minY, width: gap, height: rect.height)
-            let b = CGRect(x: rect.minX + w1 + gap, y: rect.minY, width: avail - w1, height: rect.height)
-            return (a, b, line)
-        case .vertical:
-            let avail = max(0, rect.height - gap)
-            let h1 = (avail * r).rounded()
-            let a = CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: h1)
-            let line = CGRect(x: rect.minX, y: rect.minY + h1, width: rect.width, height: gap)
-            let b = CGRect(x: rect.minX, y: rect.minY + h1 + gap, width: rect.width, height: avail - h1)
-            return (a, b, line)
-        }
-    }
-
-    func settingRatio(at path: [Bool], to newRatio: CGFloat) -> SplitNode {
-        guard case .split(let axis, let ratio, let first, let second) = self else { return self }
-        if path.isEmpty {
-            return .split(axis: axis, ratio: min(0.95, max(0.05, newRatio)), first: first, second: second)
-        }
-        let rest = Array(path.dropFirst())
-        if path[0] {
-            return .split(axis: axis, ratio: ratio, first: first, second: second.settingRatio(at: rest, to: newRatio))
-        }
-        return .split(axis: axis, ratio: ratio, first: first.settingRatio(at: rest, to: newRatio), second: second)
-    }
-
-    /// Number of panes along `axis` (for equalizing).
-    func weight(along axis: SplitAxis) -> Int {
-        switch self {
-        case .leaf:
-            return 1
-        case .split(let a, _, let first, let second):
-            if a == axis {
-                return first.weight(along: axis) + second.weight(along: axis)
-            }
-            return max(first.weight(along: axis), second.weight(along: axis))
-        }
-    }
-
-    func equalized() -> SplitNode {
-        guard case .split(let axis, _, let first, let second) = self else { return self }
-        let w1 = CGFloat(first.weight(along: axis))
-        let w2 = CGFloat(second.weight(along: axis))
-        return .split(axis: axis, ratio: w1 / max(1, w1 + w2), first: first.equalized(), second: second.equalized())
-    }
-
-    /// Moves the nearest divider of `axis` around `pane` by `delta` (fraction of the split).
-    func resizing(_ pane: PaneKey, axis: SplitAxis, delta: CGFloat) -> (SplitNode, Bool) {
-        guard case .split(let a, let ratio, let first, let second) = self else { return (self, false) }
-        if first.contains(pane) {
-            let (node, done) = first.resizing(pane, axis: axis, delta: delta)
-            if done { return (.split(axis: a, ratio: ratio, first: node, second: second), true) }
-        } else if second.contains(pane) {
-            let (node, done) = second.resizing(pane, axis: axis, delta: delta)
-            if done { return (.split(axis: a, ratio: ratio, first: first, second: node), true) }
-        } else {
-            return (self, false)
-        }
-        if a == axis {
-            return (.split(axis: a, ratio: min(0.95, max(0.05, ratio + delta)), first: first, second: second), true)
-        }
-        return (self, false)
-    }
-
-    // MARK: Layout conversion
-
-    init(layout: LayoutNode) {
-        switch layout {
-        case .pane(let id):
-            self = .leaf(id)
-        case .split(let dir, let ratio, let first, let second):
-            let axis: SplitAxis = (dir == .right || dir == .left) ? .horizontal : .vertical
-            // `left`/`up` put `second` before `first`; the tree stores panes in screen order
-            // (left/top child first), with `ratio` the share of the left/top child.
-            if dir == .left || dir == .up {
-                self = .split(axis: axis, ratio: CGFloat(1 - ratio), first: SplitNode(layout: second),
-                              second: SplitNode(layout: first))
-            } else {
-                self = .split(axis: axis, ratio: CGFloat(ratio), first: SplitNode(layout: first),
-                              second: SplitNode(layout: second))
-            }
-        }
-    }
-
-    var layoutNode: LayoutNode {
-        switch self {
-        case .leaf(let id):
-            return .pane(id)
-        case .split(let axis, let ratio, let first, let second):
-            return .split(dir: axis == .horizontal ? .right : .down, ratio: Double(ratio),
-                          first: first.layoutNode, second: second.layoutNode)
-        }
-    }
-}
-
-// MARK: - Tab content
-
 /// The content of one tab: terminal views laid out according to a split tree, with draggable
 /// dividers. Also hosts the find bar overlay.
 final class TabContentView: NSView {
@@ -256,7 +10,7 @@ final class TabContentView: NSView {
         set { _controller = newValue }
     }
 
-    private(set) var root: SplitNode {
+    var root: SplitNode {
         didSet { panesChanged(from: oldValue.panes + floating.map(\.pane)) }
     }
     private(set) var views: [PaneKey: TerminalView] = [:]
@@ -269,34 +23,34 @@ final class TabContentView: NSView {
     private(set) var focusedPane: PaneKey
     /// How many times the focus went to another pane.
     private(set) var focusMoves = 0
-    private(set) var zoomedPane: PaneKey?
+    var zoomedPane: PaneKey?
     /// Panes floating above the splits, back to front (see FloatingPanes.swift).
-    private(set) var floating: [FloatingCard] = [] {
+    var floating: [FloatingCard] = [] {
         didSet { panesChanged(from: root.panes + oldValue.map(\.pane)) }
     }
     /// The cards are hidden (their programs keep running) until shown again.
-    private(set) var floatingHidden = false
+    var floatingHidden = false
     /// The cards on screen: none while hidden, and never the minimized ones.
-    private var shownCards: [FloatingCard] { floatingHidden ? [] : floating.filter { !$0.minimized } }
+    var shownCards: [FloatingCard] { floatingHidden ? [] : floating.filter { !$0.minimized } }
     let minimizedBar = MinimizedCardsBar()
     /// The chips of minimized cards dragged out of the row, by pane.
-    private(set) var placedChips: [PaneKey: MinimizedCardChip] = [:]
+    var placedChips: [PaneKey: MinimizedCardChip] = [:]
     /// Each card's fill and outline, by pane.
     private var cardParts: [PaneKey: (back: FloatingCardBack, rim: FloatingCardRim)] = [:]
     /// The pane of the splits focused last: where they split while a card has the focus.
     private var lastTiledFocus: PaneKey?
     /// Where docked panes floated, for when they float again.
-    private var floatedFrames: [PaneKey: CGRect] = [:]
+    var floatedFrames: [PaneKey: CGRect] = [:]
     /// Closing panes that were cards: they shrink in place instead of into a split edge.
     private var leavingCards: Set<PaneKey> = []
-    private let dockIndicator = DockIndicator()
+    let dockIndicator = DockIndicator()
     /// A card whose edges a drag is moving: the edges, and its rectangle and the pointer at the
     /// start.
-    private var resizing: (pane: PaneKey, edges: FloatingEdges, start: CGRect, from: NSPoint)?
+    var resizing: (pane: PaneKey, edges: FloatingEdges, start: CGRect, from: NSPoint)?
 
     private(set) var findBar: FindBar?
     private var noticeBadges: [NoticeBadge] = []
-    private var dragging: SplitDivider?
+    var dragging: SplitDivider?
     /// Pane rectangles where a layout move (zoom, a pane opening or closing) started;
     /// `layoutProgress` eases them to the layout.
     private var motionFrom: [PaneKey: CGRect] = [:]
@@ -339,7 +93,7 @@ final class TabContentView: NSView {
     }
 
     /// Where the split tree lays out, and the space between its panes.
-    private var splitArea: NSRect {
+    var splitArea: NSRect {
         guard showsHeaders else { return paneArea }
         var area = paneArea.insetBy(dx: cardGap, dy: cardGap)
         // The top headers' text lines up with the traffic lights.
@@ -351,7 +105,7 @@ final class TabContentView: NSView {
         }
         return area
     }
-    private var splitGap: CGFloat { showsHeaders ? cardGap : Self.gap }
+    var splitGap: CGFloat { showsHeaders ? cardGap : Self.gap }
 
     private var isMoving: Bool { !layoutProgress.isFinished(at: CACurrentMediaTime()) }
 
@@ -364,7 +118,7 @@ final class TabContentView: NSView {
         return layoutProgress.isFinished(at: now) ? now : layoutProgress.end
     }
 
-    private var visibleFrames: [(PaneKey, CGRect)] { frames(at: layoutTime) }
+    var visibleFrames: [(PaneKey, CGRect)] { frames(at: layoutTime) }
 
     /// Each visible pane's rectangle at `now`: its card with headers, else its whole view. During
     /// a layout move, the rectangles on the way from where the panes were.
@@ -373,13 +127,13 @@ final class TabContentView: NSView {
         guard !layoutProgress.isFinished(at: now) else { return targets }
         let t = CGFloat(layoutProgress.value(at: now))
         let moving = targets.map { id, rect in
-            (id, Self.blend(motionFrom[id] ?? entering[id] ?? motionFrom.values.first ?? rect, rect, t))
+            (id, SplitLayoutGeometry.blend(motionFrom[id] ?? entering[id] ?? motionFrom.values.first ?? rect, rect, t))
         }
         // Panes hidden by a zoom hold their old rectangles until it settles; closing ones
         // shrink into their split edge.
         let held = motionFrom.filter { id, _ in leaving[id] == nil && !targets.contains { $0.0 == id } }
         let closing = leaving.compactMap { id, pane in
-            motionFrom[id].map { (id, Self.blend($0, pane.to, t)) }
+            motionFrom[id].map { (id, SplitLayoutGeometry.blend($0, pane.to, t)) }
         }
         return moving + held.map { ($0.key, $0.value) } + closing
     }
@@ -394,14 +148,14 @@ final class TabContentView: NSView {
         return 1
     }
 
-    private var targetFrames: [(PaneKey, CGRect)] {
+    var targetFrames: [(PaneKey, CGRect)] {
         let tiled = zoomedPane.map { [($0, showsHeaders ? splitArea : paneArea)] }
             ?? root.frames(in: splitArea, gap: splitGap)
         return tiled + shownCards.map { ($0.pane, cardRect($0)) }
     }
 
     /// Where cards go: the tab below the titlebar, clear of its edges.
-    private var floatArea: NSRect {
+    var floatArea: NSRect {
         let inset = safeAreaInsets
         return NSRect(x: bounds.minX + inset.left, y: bounds.minY + inset.top,
                       width: max(0, bounds.width - inset.left - inset.right),
@@ -411,13 +165,13 @@ final class TabContentView: NSView {
     /// The cell size and grid padding of this tab's terminals, in points. One font and one
     /// padding for all of them, so a card placed in cells counts in its anchor's cells and is
     /// sized in the same ones.
-    private var gridMetrics: (cell: CGSize, padding: CGPoint)? {
+    var gridMetrics: (cell: CGSize, padding: CGPoint)? {
         TerminalView.gridMetrics(scale: window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2)
     }
 
     /// The least `card` keeps to while dragged or resized: a card placed in cells, 2 columns by 1
     /// row of its terminal; others, `FloatingGeometry.minSize`.
-    private func minCardSize(_ card: FloatingCard) -> CGSize {
+    func minCardSize(_ card: FloatingCard) -> CGSize {
         guard card.cells != nil, let m = gridMetrics else { return card.minSize }
         return FloatingGeometry.cellMinSize(cell: m.cell, padding: m.padding)
     }
@@ -433,15 +187,9 @@ final class TabContentView: NSView {
     }
 
     /// The cards' rectangles as laid out now, back to front.
-    private var cardFrames: [(PaneKey, CGRect)] {
+    var cardFrames: [(PaneKey, CGRect)] {
         let frames = Dictionary(visibleFrames, uniquingKeysWith: { first, _ in first })
         return shownCards.compactMap { card in frames[card.pane].map { (card.pane, $0) } }
-    }
-
-    private static func blend(_ a: CGRect, _ b: CGRect, _ t: CGFloat) -> CGRect {
-        CGRect(x: a.minX + (b.minX - a.minX) * t, y: a.minY + (b.minY - a.minY) * t,
-               width: max(0, a.width + (b.width - a.width) * t),
-               height: max(0, a.height + (b.height - a.height) * t))
     }
 
     init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, floating: [FloatingPane] = [],
@@ -544,7 +292,7 @@ final class TabContentView: NSView {
     /// Orders the subviews: the splits under their chrome, then the cards back to front (each
     /// its fill, terminal, header and outline), the dock indicator, and overlays (find bar,
     /// notices) on top. Sorted in place: a view being clicked is never taken out of the window.
-    private func restack() {
+    func restack() {
         var rank: [ObjectIdentifier: Int] = [:]
         func set(_ view: NSView?, _ r: Int) { if let view { rank[ObjectIdentifier(view)] = r } }
         for (i, view) in subviews.enumerated() { rank[ObjectIdentifier(view)] = 100_000 + i }
@@ -587,6 +335,23 @@ final class TabContentView: NSView {
         layoutPanes()
     }
 
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        if let bar = findBar, !bar.isHidden, bar.frame.contains(local) {
+            return super.hitTest(point)
+        }
+        if !minimizedBar.isHidden, minimizedBar.frame.contains(local) {
+            return super.hitTest(point)
+        }
+        if placedChips.values.contains(where: { !$0.isHidden && $0.frame.contains(local) }) {
+            return super.hitTest(point)
+        }
+        if cardEdges(at: local) != nil || dividerAt(local) != nil {
+            return self
+        }
+        return super.hitTest(point)
+    }
+
     /// `bounds` minus the safe-area insets (the titlebar and tab bar sit on top of the rest).
     var paneArea: NSRect {
         var inset = safeAreaInsets
@@ -595,6 +360,8 @@ final class TabContentView: NSView {
                       width: max(0, bounds.width - inset.left - inset.right),
                       height: max(0, bounds.height - inset.top - inset.bottom))
     }
+
+    // MARK: Layout & Motion
 
     func layoutPanes() {
         let full = paneArea
@@ -709,10 +476,8 @@ final class TabContentView: NSView {
     /// A top pane at the window's leading edge (sidebar collapsed) keeps its header's icon and
     /// title clear of the traffic lights and toolbar buttons.
     private func headerInset(inner: CGRect, rect: CGRect, controls: CGFloat?) -> CGFloat {
-        if let controls, inner.minX < controls, rect.minY <= splitArea.minY + 1 {
-            return controls - inner.minX + 10
-        }
-        return PaneHeader.leading
+        SplitLayoutGeometry.headerInset(inner: inner, rect: rect, splitAreaMinY: splitArea.minY,
+                                        controlsMaxX: controls, defaultLeading: PaneHeader.leading)
     }
 
     /// The header of `id`, made on first use.
@@ -748,12 +513,8 @@ final class TabContentView: NSView {
 
     /// A pane's terminal in its rectangle: all of it, or with cards inside the card's 1pt
     /// border and below the header.
-    private func terminalFrame(in rect: CGRect, cards: Bool) -> CGRect {
-        guard cards else { return rect }
-        let inner = CGRect(x: rect.minX + 1, y: rect.minY + 1, width: max(0, rect.width - 2),
-                           height: max(0, rect.height - 2))
-        return NSRect(x: inner.minX, y: inner.minY + PaneHeader.height, width: inner.width,
-                      height: max(0, inner.height - PaneHeader.height))
+    func terminalFrame(in rect: CGRect, cards: Bool) -> CGRect {
+        SplitLayoutGeometry.terminalFrame(in: rect, cards: cards, headerHeight: PaneHeader.height)
     }
 
     /// `titlebarControlsMaxX` while a move is recorded: the titlebar holds still, and finding its
@@ -779,7 +540,7 @@ final class TabContentView: NSView {
         }
     }
 
-    private var currentDividers: [SplitDivider] {
+    var currentDividers: [SplitDivider] {
         if zoomedPane != nil { return [] }
         return root.dividers(in: splitArea, gap: splitGap)
     }
@@ -810,7 +571,7 @@ final class TabContentView: NSView {
     }
 
     /// Highlights the divider at `path` (nil: none) and eases the highlight in or out.
-    private func setDividerHighlight(_ path: [Bool]?) {
+    func setDividerHighlight(_ path: [Bool]?) {
         let pathChanged = path != nil && path != highlightedPath
         if let path { highlightedPath = path }
         let target = path == nil ? 0.0 : 1.0
@@ -842,7 +603,7 @@ final class TabContentView: NSView {
     /// new panes grow out of their split edge and fade in, and closed ones shrink into theirs
     /// and fade out. Terminals hold their grid until it settles, so the text does not reflow
     /// per frame; a new pane sizes its grid for its place first, so it opens at its final size.
-    private func transitionLayout(_ change: () -> Void) {
+    func transitionLayout(_ change: () -> Void) {
         let duration = Motion.duration(Motion.paneSettle)
         let from = Dictionary(frames(at: CACurrentMediaTime()), uniquingKeysWith: { first, _ in first })
         let oldRoot = root
@@ -947,7 +708,7 @@ final class TabContentView: NSView {
     }
 
     /// Settles the layout move in progress, if any: closed panes go, terminals take their size.
-    private func finishLayoutMove() {
+    func finishLayoutMove() {
         moveGeneration += 1
         BakedMotion.stop(movingLayers)
         movingLayers = []
@@ -1019,160 +780,6 @@ final class TabContentView: NSView {
         }
     }
 
-    func dividerAt(_ point: NSPoint) -> SplitDivider? {
-        let band = FloatingGeometry.band
-        guard !cardFrames.contains(where: { $0.1.insetBy(dx: -band, dy: -band).contains(point) }) else { return nil }
-        return currentDividers.first { $0.hitRect.contains(point) }
-    }
-
-    /// The card whose edge is at `point`, and which edges: the frontmost card there, as a
-    /// card covers the edges of those behind it.
-    private func cardEdges(at point: NSPoint) -> (pane: PaneKey, edges: FloatingEdges, rect: CGRect)? {
-        for (id, rect) in cardFrames.reversed() {
-            let edges = FloatingGeometry.edges(at: point, of: rect)
-            if !edges.isEmpty {
-                return floating.first { $0.pane == id }?.zoomed == true ? nil : (id, edges, rect)
-            }
-            if rect.contains(point) { return nil }
-        }
-        return nil
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        let local = convert(point, from: superview)
-        if let bar = findBar, !bar.isHidden, bar.frame.contains(local) {
-            return super.hitTest(point)
-        }
-        if !minimizedBar.isHidden, minimizedBar.frame.contains(local) {
-            return super.hitTest(point)
-        }
-        if placedChips.values.contains(where: { !$0.isHidden && $0.frame.contains(local) }) {
-            return super.hitTest(point)
-        }
-        if cardEdges(at: local) != nil || dividerAt(local) != nil {
-            return self
-        }
-        return super.hitTest(point)
-    }
-
-    // MARK: Divider dragging
-
-    override func mouseDown(with event: NSEvent) {
-        let p = convert(event.locationInWindow, from: nil)
-        if let hit = cardEdges(at: p) {
-            focus(hit.pane)
-            resizing = (hit.pane, hit.edges, hit.rect, p)
-            return
-        }
-        dragging = dividerAt(p)
-        if let path = dragging?.path {
-            setDividerHighlight(path)
-        } else {
-            super.mouseDown(with: event)
-        }
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        if let r = resizing, let i = floating.firstIndex(where: { $0.pane == r.pane }) {
-            let p = convert(event.locationInWindow, from: nil)
-            let area = floatArea
-            let rect = FloatingGeometry.resized(r.start, edges: r.edges,
-                                                by: CGVector(dx: p.x - r.from.x, dy: p.y - r.from.y), in: area,
-                                                minSize: minCardSize(floating[i]))
-            floating[i].frame = FloatingGeometry.fraction(of: rect, in: area)
-            // A card placed in cells stays one, in whole cells of its new size.
-            if floating[i].cells != nil, let m = gridMetrics,
-               let cells = FloatingGeometry.cells(of: rect.size, cell: m.cell, padding: m.padding) {
-                floating[i].cells = cells
-            }
-            needsLayout = true
-            return
-        }
-        guard let d = dragging else {
-            super.mouseDragged(with: event)
-            return
-        }
-        let p = convert(event.locationInWindow, from: nil)
-        let ratio: CGFloat
-        switch d.axis {
-        case .horizontal:
-            ratio = (p.x - d.container.minX) / max(1, d.container.width)
-        case .vertical:
-            ratio = (p.y - d.container.minY) / max(1, d.container.height)
-        }
-        root = root.settingRatio(at: d.path, to: ratio)
-        // Refresh the stored divider geometry so later drags use the new container rects.
-        dragging = root.dividers(in: splitArea, gap: splitGap).first { $0.path == d.path }
-        needsLayout = true
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        if resizing != nil {
-            resizing = nil
-            window?.invalidateCursorRects(for: self)
-            SessionManager.shared.scheduleLayoutSave()
-            return
-        }
-        if dragging != nil {
-            dragging = nil
-            setDividerHighlight(dividerAt(convert(event.locationInWindow, from: nil))?.path)
-            SessionManager.shared.scheduleLayoutSave()
-        } else {
-            super.mouseUp(with: event)
-        }
-    }
-
-    override func mouseMoved(with event: NSEvent) {
-        setDividerHighlight(dividerAt(convert(event.locationInWindow, from: nil))?.path)
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        if dragging == nil { setDividerHighlight(nil) }
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: bounds,
-                                       options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-                                       owner: self))
-    }
-
-    override func resetCursorRects() {
-        let band = FloatingGeometry.band
-        let cards = cardFrames
-        let holes = cards.map { $0.1.insetBy(dx: -band, dy: -band) }
-        for d in currentDividers {
-            for rect in FloatingGeometry.uncovered(d.hitRect, axis: d.axis, by: holes) {
-                addCursorRect(rect, cursor: d.axis == .horizontal ? .resizeLeftRight : .resizeUpDown)
-            }
-        }
-        for (i, (id, r)) in cards.enumerated() where floating.first(where: { $0.pane == id })?.zoomed == false {
-            // A card's edges under the cards in front of it don't resize it (see `cardEdges`).
-            let above = holes[(i + 1)...]
-            let b2 = band * 2
-            let parts: [(CGRect, FloatingEdges)] = [
-                (CGRect(x: r.minX - band, y: r.minY + band, width: b2, height: r.height - b2), .left),
-                (CGRect(x: r.maxX - band, y: r.minY + band, width: b2, height: r.height - b2), .right),
-                (CGRect(x: r.minX + band, y: r.minY - band, width: r.width - b2, height: b2), .top),
-                (CGRect(x: r.minX + band, y: r.maxY - band, width: r.width - b2, height: b2), .bottom),
-                (CGRect(x: r.minX - band, y: r.minY - band, width: b2, height: b2), [.top, .left]),
-                (CGRect(x: r.maxX - band, y: r.minY - band, width: b2, height: b2), [.top, .right]),
-                (CGRect(x: r.minX - band, y: r.maxY - band, width: b2, height: b2), [.bottom, .left]),
-                (CGRect(x: r.maxX - band, y: r.maxY - band, width: b2, height: b2), [.bottom, .right]),
-            ]
-            for (rect, edges) in parts {
-                let pieces: [CGRect]
-                switch edges {
-                case .left, .right: pieces = FloatingGeometry.uncovered(rect, axis: .horizontal, by: Array(above))
-                case .top, .bottom: pieces = FloatingGeometry.uncovered(rect, axis: .vertical, by: Array(above))
-                default: pieces = above.contains { $0.intersects(rect) } ? [] : [rect]
-                }
-                for piece in pieces { addCursorRect(piece, cursor: FloatingGeometry.cursor(for: edges)) }
-            }
-        }
-    }
-
     // MARK: Tree operations
 
     /// Inserts `newPane` next to `target` (default: focused pane) and focuses it. `share` is its
@@ -1191,7 +798,7 @@ final class TabContentView: NSView {
 
     /// The pane of the splits the splits act on: the focused one, or while a card has the focus,
     /// the one focused before it.
-    private var tiledFocus: PaneKey {
+    var tiledFocus: PaneKey {
         if root.contains(focusedPane) { return focusedPane }
         return lastTiledFocus.flatMap { root.contains($0) ? $0 : nil } ?? root.panes[0]
     }
@@ -1287,9 +894,8 @@ final class TabContentView: NSView {
             let oldFrame = views[pane]?.frame ?? .zero
             let center = CGPoint(x: oldFrame.midX, y: oldFrame.midY)
             let frames = newRoot.frames(in: splitArea, gap: splitGap)
-            nextFocus = frames.min(by: { a, b in
-                hypot(a.1.midX - center.x, a.1.midY - center.y) < hypot(b.1.midX - center.x, b.1.midY - center.y)
-            })?.0 ?? (newRoot.panes.first ?? pane)
+            nextFocus = SplitLayoutGeometry.nearestPane(to: center, among: frames)
+                ?? (newRoot.panes.first ?? pane)
         }
         transitionLayout {
             root = newRoot
@@ -1355,50 +961,9 @@ final class TabContentView: NSView {
 
     /// The frame next to `cur` in `direction`: overlapping ones first, then the closest. A card
     /// and a pane it lies over go by their centers.
-    static func neighbor(of cur: CGRect, among frames: [(PaneKey, CGRect)], _ direction: FocusDirection) -> PaneKey? {
-        var best: (PaneKey, CGFloat)?
-        for (id, f) in frames {
-            let overlap: Bool
-            let distance: CGFloat
-            if f.intersects(cur.insetBy(dx: 2, dy: 2)) {
-                let ahead: CGFloat
-                switch direction {
-                case .left: ahead = cur.midX - f.midX
-                case .right: ahead = f.midX - cur.midX
-                case .up: ahead = cur.midY - f.midY
-                case .down: ahead = f.midY - cur.midY
-                }
-                guard ahead > 0 else { continue }
-                overlap = true
-                distance = 0
-            } else {
-                switch direction {
-                case .left:
-                    guard f.maxX <= cur.minX + 2 else { continue }
-                    overlap = f.maxY > cur.minY && f.minY < cur.maxY
-                    distance = cur.minX - f.maxX
-                case .right:
-                    guard f.minX >= cur.maxX - 2 else { continue }
-                    overlap = f.maxY > cur.minY && f.minY < cur.maxY
-                    distance = f.minX - cur.maxX
-                case .up:
-                    guard f.maxY <= cur.minY + 2 else { continue }
-                    overlap = f.maxX > cur.minX && f.minX < cur.maxX
-                    distance = cur.minY - f.maxY
-                case .down:
-                    guard f.minY >= cur.maxY - 2 else { continue }
-                    overlap = f.maxX > cur.minX && f.minX < cur.maxX
-                    distance = f.minY - cur.maxY
-                }
-            }
-            // Prefer overlapping neighbours, then the closest center.
-            let centerDistance = hypot(f.midX - cur.midX, f.midY - cur.midY)
-            let score = (overlap ? 0 : 100_000) + distance * 10 + centerDistance
-            if best == nil || score < best!.1 {
-                best = (id, score)
-            }
-        }
-        return best?.0
+    static func neighbor(of cur: CGRect, among frames: [(PaneKey, CGRect)],
+                         _ direction: FocusDirection) -> PaneKey? {
+        SplitLayoutGeometry.neighbor(of: cur, among: frames, direction)
     }
 
     /// Swaps the focused pane with its neighbour in `direction`; the focus stays on it.
@@ -1443,518 +1008,6 @@ final class TabContentView: NSView {
         if let view = views[focusedPane] { window?.makeFirstResponder(view) }
         SessionManager.shared.withdrawNotificationsOnScreen()
         SessionManager.shared.scheduleLayoutSave()
-    }
-
-    // MARK: Floating panes
-
-    /// Floats `pane` above the splits (true), docks it back into them (false), or toggles
-    /// (nil). False when it cannot float: the splits keep at least one pane.
-    @discardableResult
-    func setFloating(_ pane: PaneKey, _ on: Bool?) -> Bool {
-        let floats = isFloating(pane)
-        guard on ?? !floats else {
-            if floats {
-                let anchor = dockAnchor(for: pane)
-                dock(pane, nextTo: anchor.pane, direction: anchor.side, share: nil)
-                focus(pane)
-            }
-            return true
-        }
-        guard !floats else { return true }
-        guard lift(pane) else { return false }
-        focus(pane)
-        SessionManager.shared.scheduleLayoutSave()
-        return true
-    }
-
-    /// Takes `pane` out of the splits as a card where it floated last (or where new cards go),
-    /// leaving the focus alone. A `minimized` one goes straight to a chip, and hidden cards stay
-    /// hidden; another shows them. False when the splits would lose their last pane.
-    private func lift(_ pane: PaneKey, minimized: Bool = false) -> Bool {
-        guard canFloat(pane), let rest = root.removing(pane) else { return false }
-        let frame = floatedFrames[pane] ?? FloatingGeometry.defaultFraction(index: floating.count)
-        transitionLayout {
-            if zoomedPane == pane { zoomedPane = nil }
-            root = SessionManager.shared.config.autoBalance ? rest.equalized() : rest
-            floating.append(FloatingCard(pane: pane, frame: frame, minimized: minimized))
-            if !minimized { floatingHidden = false }
-        }
-        window?.invalidateCursorRects(for: self)
-        return true
-    }
-
-    /// Floats `cards`, panes of other tabs that left them first, above the splits: shown or
-    /// hidden like the tab's other cards, or with none, as `hidden` says.
-    func addFloating(_ cards: [FloatingPane], hidden: Bool) {
-        let new = cards.filter { !contains($0.pane) }
-        guard !new.isEmpty else { return }
-        transitionLayout {
-            if floating.isEmpty { floatingHidden = hidden }
-            floating += new.map(FloatingCard.init)
-        }
-        window?.invalidateCursorRects(for: self)
-    }
-
-    /// Floats `pane`, a new pane of this tab, above the splits (at `place`, or where new cards
-    /// go) and focuses it (unless `takeFocus` is false, or it starts `minimized` to a chip).
-    /// Hidden cards show again, but for a `minimized` one: its chip shows without them.
-    func addNewFloating(_ pane: PaneKey, place: FloatPlace? = nil, takeFocus: Bool = true,
-                        minimized: Bool = false) {
-        guard !contains(pane) else { return }
-        let placed = place.flatMap { cardFrame(for: $0) }
-        if place != nil && placed == nil { tlog("new floating pane \(pane): its place's anchor is not shown here") }
-        let frame = placed?.frame ?? FloatingGeometry.defaultFraction(index: floating.count)
-        transitionLayout {
-            floating.append(FloatingCard(pane: pane, frame: frame, cells: placed?.cells, minimized: minimized))
-            if !minimized { floatingHidden = false }
-        }
-        if takeFocus && !minimized { focus(pane) }
-        window?.invalidateCursorRects(for: self)
-        SessionManager.shared.scheduleLayoutSave()
-    }
-
-    /// Moves and resizes floating `pane` to `place`, floating it first when it is in the splits.
-    /// False when it cannot: `place` counts from a pane not in this tab, or the splits would
-    /// lose their last pane.
-    @discardableResult
-    func placeFloating(_ pane: PaneKey, at place: FloatPlace) -> Bool {
-        guard contains(pane), cardFrame(for: place, excluding: pane) != nil else { return false }
-        // Out of the splits first: the panes left there, the anchor among them, take their space.
-        if !isFloating(pane) {
-            guard setFloating(pane, true) else { return false }
-        }
-        guard let placed = cardFrame(for: place, excluding: pane),
-              let i = floating.firstIndex(where: { $0.pane == pane }) else { return false }
-        transitionLayout {
-            floating[i].frame = placed.frame
-            floating[i].cells = placed.cells
-            floating[i].zoomed = false
-            floating[i].minimized = false
-            floatingHidden = false
-        }
-        window?.invalidateCursorRects(for: self)
-        SessionManager.shared.scheduleLayoutSave()
-        return true
-    }
-
-    /// A card's frame for `place`, as fractions of the cards' area, and its terminal's size in
-    /// cells when placed in cells: then its terminal is that many cells of the anchor's font, its
-    /// first cell over the anchor's (`col`, `row`) cell; nil when the anchor is not shown in this
-    /// tab (or is `excluding`, the card being placed).
-    func cardFrame(for place: FloatPlace, excluding: PaneKey? = nil) -> (frame: CGRect, cells: CardCells?)? {
-        switch place {
-        case .fraction(let frame):
-            return (frame, nil)
-        case let .cells(anchorID, col, row, size):
-            // Where layout puts the anchor's terminal, not where it is mid-move.
-            guard let anchor = paneIds.first(where: { $0.id == anchorID }), anchor != excluding,
-                  let rect = targetFrames.first(where: { $0.0 == anchor })?.1, let m = gridMetrics else { return nil }
-            let terminal = showsHeaders || isFloating(anchor) ? terminalFrame(in: rect, cards: true) : rect
-            let card = FloatingGeometry.cardRect(anchor: terminal.origin, cell: m.cell, padding: m.padding,
-                                                 col: col, row: row, cells: size)
-            return (FloatingGeometry.fraction(of: card, in: floatArea), size)
-        }
-    }
-
-    /// The rectangle a new card gets, for sizing its terminal before it opens.
-    var newCardRect: CGRect {
-        let rect = FloatingGeometry.rect(FloatingGeometry.defaultFraction(index: floating.count), in: floatArea)
-        return terminalFrame(in: rect, cards: true)
-    }
-
-    /// Hides the cards (their programs keep running), focusing the splits, or shows them again,
-    /// focusing the frontmost (with `focusing`).
-    func setFloatingHidden(_ hidden: Bool, focusing: Bool = true) {
-        guard hidden != floatingHidden, !floating.isEmpty else { return }
-        let refocus = hidden && isFloating(focusedPane)
-        floatingHidden = hidden
-        layoutPanes()
-        window?.invalidateCursorRects(for: self)
-        if refocus {
-            focus(tiledFocus)
-        } else if !hidden && focusing, let front = shownCards.last {
-            focus(front.pane)
-        }
-        SessionManager.shared.scheduleLayoutSave()
-    }
-
-    /// Puts `pane`, floating or in the splits, on the `edge` side of the whole tab, with half of
-    /// it.
-    func moveToEdge(_ pane: PaneKey, _ edge: SplitDirName) {
-        if let i = floating.firstIndex(where: { $0.pane == pane }) {
-            floatedFrames[pane] = floating[i].frame
-            transitionLayout {
-                zoomedPane = nil
-                floating.remove(at: i)
-                if floating.isEmpty { floatingHidden = false }
-                root = root.wrapping(pane, edge: edge)
-            }
-        } else {
-            guard let rest = root.removing(pane), root.contains(pane) else { return }
-            transitionLayout {
-                zoomedPane = nil
-                root = rest.wrapping(pane, edge: edge)
-            }
-        }
-        window?.invalidateCursorRects(for: self)
-        SessionManager.shared.scheduleLayoutSave()
-    }
-
-    /// A split pane can move if another pane remains in the split tree.
-    func canMoveSplit(_ pane: PaneKey) -> Bool { root.contains(pane) && root.panes.count > 1 }
-
-    /// Moves a split pane to an edge of the tab or to one side of another pane. Esc cancels.
-    /// Returns whether the press became a drag (or was cancelled): false for a click.
-    @discardableResult
-    func trackPaneDrag(_ pane: PaneKey, from event: NSEvent) -> Bool {
-        guard let window, canMoveSplit(pane) else { return false }
-        let origin = convert(event.locationInWindow, from: nil)
-        var moved = false
-        var cancelled = false
-        var edge: SplitDirName?
-        var target: (pane: PaneKey, side: SplitDirName, rect: CGRect)?
-        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown], timeout: NSEvent.foreverDuration,
-                           mode: .eventTracking) { [weak self] e, stop in
-            guard let self, let e else {
-                stop.pointee = true
-                return
-            }
-            switch e.type {
-            case .leftMouseUp:
-                stop.pointee = true
-            case .keyDown:
-                guard e.keyCode == 53 else { return }
-                cancelled = true
-                stop.pointee = true
-            default:
-                let p = self.convert(e.locationInWindow, from: nil)
-                if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
-                moved = true
-                let tiled = self.showsHeaders ? self.splitArea : self.paneArea
-                edge = FloatingGeometry.edge(at: p, in: tiled)
-                target = edge == nil ? self.dockTarget(at: p, excluding: pane) : nil
-                self.dockIndicator.show(edge.map { FloatingGeometry.edgeRect($0, in: tiled) } ?? target?.rect)
-            }
-        }
-        dockIndicator.show(nil)
-        guard moved, !cancelled else { return moved || cancelled }
-        if let edge {
-            moveToEdge(pane, edge)
-        } else if let target {
-            move(pane, nextTo: target.pane, direction: target.side, share: nil)
-        } else {
-            return true
-        }
-        focus(pane)
-        SessionManager.shared.scheduleLayoutSave()
-        return true
-    }
-
-    /// Minimizes `pane` to a chip (floating it first when it is in the splits), or brings it
-    /// back (showing hidden cards), at `place` when given. The focus never goes to `pane`: it
-    /// stays where it is, or when it was on `pane`, goes to the card on top or the splits.
-    /// False when it cannot float (the splits keep at least one pane) or `place` counts from a
-    /// pane not in this tab.
-    @discardableResult
-    func minimize(_ pane: PaneKey, _ on: Bool, at place: FloatPlace? = nil) -> Bool {
-        guard contains(pane) else { return false }
-        if let place, cardFrame(for: place, excluding: pane) == nil { return false }
-        if !isFloating(pane) {
-            // Bringing back a pane of the splits with no place: nothing to do.
-            guard on || place != nil else { return true }
-            guard lift(pane, minimized: on) else { return false }
-        }
-        // Out of the splits first: the panes left there, the anchor among them, take their space.
-        if let place, let placed = cardFrame(for: place, excluding: pane),
-           let i = floating.firstIndex(where: { $0.pane == pane }) {
-            floating[i].frame = placed.frame
-            floating[i].cells = placed.cells
-            floating[i].zoomed = false
-        }
-        setMinimized(pane, on)
-        if !on && floatingHidden { setFloatingHidden(false, focusing: false) }
-        if on && pane == focusedPane { focus(shownCards.last?.pane ?? tiledFocus) }
-        layoutPanes()
-        SessionManager.shared.scheduleLayoutSave()
-        return true
-    }
-
-    func setMinimized(_ pane: PaneKey, _ on: Bool) {
-        guard let i = floating.firstIndex(where: { $0.pane == pane }), floating[i].minimized != on else { return }
-        let refocus = on && pane == focusedPane
-        finishLayoutMove()
-        floating[i].minimized = on
-        if !on { floating.append(floating.remove(at: i)) }
-        restack()
-        layoutPanes()
-        window?.invalidateCursorRects(for: self)
-        if refocus { focus(shownCards.last?.pane ?? tiledFocus) }
-        SessionManager.shared.scheduleLayoutSave()
-    }
-
-    /// Puts floating `pane` back into the splits, on `direction`'s side of `target`.
-    func dock(_ pane: PaneKey, nextTo target: PaneKey, direction: SplitDirName, share: CGFloat?) {
-        guard let i = floating.firstIndex(where: { $0.pane == pane }), root.contains(target) else { return }
-        floatedFrames[pane] = floating[i].frame
-        transitionLayout {
-            zoomedPane = nil
-            floating.remove(at: i)
-            if floating.isEmpty { floatingHidden = false }
-            root = root.inserting(pane, at: target, direction: direction, share: share ?? 0.5)
-            if share == nil && SessionManager.shared.config.autoBalance { root = root.equalized() }
-        }
-        window?.invalidateCursorRects(for: self)
-        SessionManager.shared.scheduleLayoutSave()
-    }
-
-    /// Where Dock Pane puts a card: next to the pane of the splits focused last (else the one
-    /// nearest the card), on the side the card is over.
-    private func dockAnchor(for pane: PaneKey) -> (pane: PaneKey, side: SplitDirName) {
-        let card = cardFrames.first { $0.0 == pane }?.1 ?? floatArea
-        let center = CGPoint(x: card.midX, y: card.midY)
-        let tiles = root.frames(in: splitArea, gap: splitGap)
-        let anchor = tiles.first { $0.0 == tiledFocus }
-            ?? tiles.min { hypot($0.1.midX - center.x, $0.1.midY - center.y) < hypot($1.1.midX - center.x, $1.1.midY - center.y) }
-        guard let anchor else { return (root.panes[0], .right) }
-        return (anchor.0, FloatingGeometry.dockSide(center, in: anchor.1))
-    }
-
-    /// Zooms a card over the whole tab (true), back to its place (false), or toggles (nil).
-    private func zoomCard(_ pane: PaneKey, _ on: Bool?) {
-        guard let i = floating.firstIndex(where: { $0.pane == pane }) else { return }
-        let zoomed = on ?? !floating[i].zoomed
-        guard zoomed != floating[i].zoomed else { return }
-        transitionLayout { floating[i].zoomed = zoomed }
-        if focusedPane != pane { focus(pane) }
-        window?.invalidateCursorRects(for: self)
-        SessionManager.shared.scheduleLayoutSave()
-    }
-
-    /// The pane of the splits under `point` a card dropped there docks next to, its side, and
-    /// the part of it the card would take.
-    private func dockTarget(at point: NSPoint, excluding pane: PaneKey) -> (pane: PaneKey, side: SplitDirName, rect: CGRect)? {
-        let tiles = visibleFrames.filter { root.contains($0.0) && $0.0 != pane }
-        guard let (id, rect) = tiles.first(where: { $0.1.contains(point) }) else { return nil }
-        let side = FloatingGeometry.dockSide(point, in: rect)
-        return (id, side, FloatingGeometry.dockRect(rect, side: side, gap: splitGap))
-    }
-
-    /// Shows the chips of the minimized cards dragged out of the row where they were left,
-    /// inside `full`.
-    private func layoutPlacedChips(in full: NSRect) {
-        let placed = floating.compactMap { card in
-            card.minimized ? card.chip.map { (card.pane, $0) } : nil
-        }
-        let keep = Set(placed.map(\.0))
-        for (pane, chip) in placedChips where !keep.contains(pane) {
-            chip.removeFromSuperview()
-            placedChips[pane] = nil
-        }
-        var added = false
-        for (pane, fraction) in placed {
-            let chip = placedChips[pane] ?? {
-                let chip = MinimizedCardChip(pane: pane)
-                chip.onClick = { [weak self] in self?.focus(pane) }
-                chip.onPress = { [weak self] event in self?.trackChipDrag(pane, from: event) ?? false }
-                addSubview(chip)
-                placedChips[pane] = chip
-                added = true
-                return chip
-            }()
-            let size = CGSize(width: chip.fittingSize.width, height: MinimizedCardChip.height)
-            chip.frame = FloatingGeometry.chipRect(fraction, size: size, in: full)
-            chip.isHidden = false
-        }
-        if added { restack() }
-    }
-
-    /// The chip of minimized `pane`, where it is on screen: in the row or on its own.
-    private func chipFrame(_ pane: PaneKey) -> CGRect? {
-        if let chip = placedChips[pane], !chip.isHidden { return chip.frame }
-        guard !minimizedBar.isHidden,
-              let chip = minimizedBar.chips.first(where: { $0.pane == pane && !$0.isHidden }) else { return nil }
-        return convert(chip.frame, from: minimizedBar)
-    }
-
-    /// Moves the chip of minimized `pane` until the mouse button is released: anywhere in the
-    /// tab, where it stays; back into the row of chips when dropped on it; or onto the sidebar,
-    /// where the pane becomes a tab there. Esc puts it back. Returns false for a click (released
-    /// over the chip without a drag), true for anything else.
-    @discardableResult
-    func trackChipDrag(_ pane: PaneKey, from event: NSEvent) -> Bool {
-        guard let window, let first = floating.first(where: { $0.pane == pane && $0.minimized }),
-              let startRect = chipFrame(pane) else { return false }
-        let start = first.chip
-        let row = minimizedBar.isHidden ? nil : minimizedBar.frame
-        let origin = convert(event.locationInWindow, from: nil)
-        var moved = false
-        var cancelled = false
-        var dropped = startRect
-        var released = origin
-        var tabGap: TabGap?
-        let sidebar = self.sidebar
-        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown],
-                           timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] e, stop in
-            guard let self, let e, let i = self.floating.firstIndex(where: { $0.pane == pane && $0.minimized }) else {
-                stop.pointee = true
-                return
-            }
-            // The chip and where it would drop follow the pointer, up to where the button comes up.
-            func follow(_ p: CGPoint) {
-                let area = self.paneArea
-                dropped = startRect.offsetBy(dx: p.x - origin.x, dy: p.y - origin.y)
-                self.floating[i].chip = FloatingGeometry.chipFraction(
-                    of: FloatingGeometry.chipRect(FloatingGeometry.chipFraction(of: dropped, in: area),
-                                                  size: dropped.size, in: area), in: area)
-                let drop = sidebar?.cardDrop(at: self.convert(p, to: nil), for: pane)
-                tabGap = drop?.gap
-                sidebar?.showCardDrop(drop?.line)
-                self.needsLayout = true
-            }
-            switch e.type {
-            case .leftMouseUp:
-                released = self.convert(e.locationInWindow, from: nil)
-                if moved { follow(released) }
-                stop.pointee = true
-            case .keyDown:
-                guard e.keyCode == 53 else { return }
-                cancelled = true
-                self.floating[i].chip = start
-                stop.pointee = true
-            default:
-                let p = self.convert(e.locationInWindow, from: nil)
-                if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
-                moved = true
-                follow(p)
-            }
-        }
-        sidebar?.showCardDrop(nil)
-        if let tabGap, !cancelled, let source = tab ?? controller?.selectedTab {
-            SessionManager.shared.moveCardToNewTab(pane, from: source, next: tabGap)
-            return true
-        }
-        // Dropped on the row of chips (the row it left, or another's): back into it.
-        if moved, !cancelled, let row, row.intersects(dropped),
-           let i = floating.firstIndex(where: { $0.pane == pane }) {
-            floating[i].chip = nil
-        }
-        needsLayout = true
-        if moved && !cancelled { SessionManager.shared.scheduleLayoutSave() }
-        return !MinimizedCardChip.isClick(moved: moved, cancelled: cancelled, released: released, chip: startRect)
-    }
-
-    /// Moves a card until the mouse button is released. Command docks it beside a split pane.
-    /// A drag from the terminal body gives tab edges priority. Esc restores the card's position.
-    /// Returns whether the press became a drag (or was cancelled): false for a click.
-    @discardableResult
-    func trackCardDrag(_ pane: PaneKey, from event: NSEvent, preferEdges: Bool = false) -> Bool {
-        guard let window, let start = floating.first(where: { $0.pane == pane }), !start.zoomed,
-              let startRect = cardFrames.first(where: { $0.0 == pane })?.1 else { return false }
-        let origin = convert(event.locationInWindow, from: nil)
-        var moved = false
-        var cancelled = false
-        var target: (pane: PaneKey, side: SplitDirName, rect: CGRect)?
-        var tabGap: TabGap?
-        var edge: SplitDirName?
-        let sidebar = self.sidebar
-        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown, .flagsChanged],
-                           timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] e, stop in
-            guard let self, let e, let i = self.floating.firstIndex(where: { $0.pane == pane }) else {
-                stop.pointee = true
-                return
-            }
-            switch e.type {
-            case .leftMouseUp:
-                stop.pointee = true
-            case .keyDown:
-                guard e.keyCode == 53 else { return }
-                cancelled = true
-                self.floating[i].frame = start.frame
-                stop.pointee = true
-            default:
-                let p = self.convert(e.type == .flagsChanged ? window.mouseLocationOutsideOfEventStream
-                                     : e.locationInWindow, from: nil)
-                if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
-                moved = true
-                let area = self.floatArea
-                let rect = startRect.offsetBy(dx: p.x - origin.x, dy: p.y - origin.y)
-                self.floating[i].frame = FloatingGeometry.fraction(of: FloatingGeometry.rect(
-                    FloatingGeometry.fraction(of: rect, in: area), in: area, minSize: self.minCardSize(self.floating[i])),
-                                                                   in: area)
-                let windowPoint = self.convert(p, to: nil)
-                let drop = sidebar?.cardDrop(at: windowPoint, for: pane)
-                tabGap = drop?.gap
-                sidebar?.showCardDrop(drop?.line)
-                let tiled = self.showsHeaders ? self.splitArea : self.paneArea
-                edge = tabGap == nil ? FloatingGeometry.edge(at: p, in: tiled) : nil
-                target = tabGap == nil && e.modifierFlags.contains(.command) && !(preferEdges && edge != nil)
-                    ? self.dockTarget(at: p, excluding: pane) : nil
-                if target != nil { edge = nil }
-                self.dockIndicator.show(target?.rect ?? edge.map { FloatingGeometry.edgeRect($0, in: tiled) })
-                self.needsLayout = true
-            }
-        }
-        dockIndicator.show(nil)
-        sidebar?.showCardDrop(nil)
-        if let target, !cancelled {
-            dock(pane, nextTo: target.pane, direction: target.side, share: nil)
-            focus(pane)
-            return true
-        }
-        if let tabGap, !cancelled, let source = tab ?? controller?.selectedTab {
-            SessionManager.shared.moveCardToNewTab(pane, from: source, next: tabGap)
-            return true
-        }
-        if let edge, moved, !cancelled {
-            moveToEdge(pane, edge)
-            focus(pane)
-            return true
-        }
-        needsLayout = true
-        window.invalidateCursorRects(for: self)
-        if moved && !cancelled { SessionManager.shared.scheduleLayoutSave() }
-        return moved || cancelled
-    }
-
-    private var sidebar: TabSidebarViewController? {
-        guard let target = tab ?? controller?.selectedTab else { return nil }
-        return SessionManager.shared.canMoveCards(target) ? controller?.sidebar : nil
-    }
-
-    func centeredCardFrame(at point: CGPoint) -> CGRect {
-        FloatingGeometry.centered(at: point, in: floatArea, index: floating.count)
-    }
-
-    private func floatSource(_ info: NSDraggingInfo) -> TabItem? {
-        guard let target = tab ?? controller?.selectedTab,
-              let src = TabSidebarViewController.draggedTabItem(info)
-        else { return nil }
-        return SessionManager.shared.canFloat(src, into: target) ? src : nil
-    }
-
-    private func showTabDrop(_ info: NSDraggingInfo) -> NSDragOperation {
-        guard floatSource(info) != nil else {
-            dockIndicator.show(nil)
-            return []
-        }
-        let p = convert(info.draggingLocation, from: nil)
-        dockIndicator.show(FloatingGeometry.rect(centeredCardFrame(at: p), in: floatArea))
-        return .move
-    }
-
-    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { showTabDrop(sender) }
-
-    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation { showTabDrop(sender) }
-
-    override func draggingExited(_ sender: NSDraggingInfo?) { dockIndicator.show(nil) }
-
-    override func draggingEnded(_ sender: NSDraggingInfo) { dockIndicator.show(nil) }
-
-    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        dockIndicator.show(nil)
-        guard let target = tab ?? controller?.selectedTab, let src = floatSource(sender) else { return false }
-        SessionManager.shared.floatTab(src, into: target, at: convert(sender.draggingLocation, from: nil))
-        return true
     }
 
     func equalize() {
@@ -2056,230 +1109,4 @@ final class TabContentView: NSView {
 
     /// The host of this tab's panes.
     var host: HostId { root.panes.first?.host ?? localHost }
-}
-
-/// Flat fills under the terminals (see `TabContentView.updateBackdrop`), one layer each.
-/// Clicks pass through.
-private final class SplitBackdrop: NSView {
-    private var fills: [CALayer] = []
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    override var isFlipped: Bool { true }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    func show(_ rects: [(NSRect, NSColor)]) {
-        guard let layer else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        while fills.count < rects.count {
-            let fill = CALayer()
-            layer.addSublayer(fill)
-            fills.append(fill)
-        }
-        for (i, fill) in fills.enumerated() {
-            guard i < rects.count else {
-                fill.isHidden = true
-                continue
-            }
-            fill.isHidden = false
-            fill.frame = rects[i].0
-            fill.backgroundColor = rects[i].1.cgColor
-        }
-        CATransaction.commit()
-    }
-}
-
-/// The accent ring around the focused pane in splits without cards (`window.active_pane_border`),
-/// over the terminals, inside the pane's rectangle. Clicks pass through.
-private final class FocusRing: NSView {
-    static let width: CGFloat = 1.5
-
-    var ring: NSRect?
-
-    private let shape = CAShapeLayer()
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        shape.fillColor = nil
-        layer?.addSublayer(shape)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    override var isFlipped: Bool { true }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func viewDidChangeBackingProperties() {
-        super.viewDidChangeBackingProperties()
-        shape.contentsScale = window?.backingScaleFactor ?? 2
-    }
-
-    func refresh() {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        guard let ring, ring.width > Self.width, ring.height > Self.width else {
-            shape.isHidden = true
-            return
-        }
-        shape.isHidden = false
-        shape.frame = bounds
-        shape.path = CGPath(rect: ring.insetBy(dx: Self.width / 2, dy: Self.width / 2), transform: nil)
-        shape.strokeColor = SessionManager.shared.config.chrome.accent.cgColor
-        shape.lineWidth = Self.width
-    }
-}
-
-/// Split cards' gutters (in the sidebar's color) and faint outlines, over the panes so the rounded
-/// corners cover the terminals' square ones. Clicks pass through. A card corner near a window
-/// corner follows the window's curve, so the two stay concentric. Shape layers, not a drawn
-/// view: a layout move changes their paths each frame, which the render server rasterizes,
-/// instead of the app repainting and uploading a window-sized bitmap.
-private final class CardChrome: NSView {
-    var area: NSRect = .zero
-    var cards: [(rect: NSRect, focused: Bool)] = []
-    /// `window.active_pane_border`: the focused card's outline in the accent color.
-    var accentsFocused = false
-    var opacity: CGFloat = 1
-    var windowRadius: CGFloat = 0
-    /// The window's corners, in this view.
-    var windowCorners: [NSPoint] = []
-    /// The divider being hovered or dragged, and how far its highlight has eased in (0...1).
-    var highlight: (rect: NSRect, axis: SplitAxis, amount: CGFloat)?
-    var scale: CGFloat = 2
-
-    private let gutter = CAShapeLayer()
-    private var outlines: [CAShapeLayer] = []
-    private let bar = CALayer()
-
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        layer?.addSublayer(gutter)
-        layer?.addSublayer(bar)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    override var isFlipped: Bool { true }
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    /// Applies the properties above to the layers.
-    func refresh() {
-        guard let layer else { return }
-        let chrome = SessionManager.shared.config.chrome
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        defer { CATransaction.commit() }
-        // A card opening or closing can be flatter than its outline; it has nothing to show.
-        let cards = cards.filter { $0.rect.width >= 1 && $0.rect.height >= 1 }
-        let radii = cards.map { corners(of: $0.rect) }
-        gutter.frame = bounds
-        gutter.contentsScale = scale
-        gutter.path = CardPath.gutter(area, cards: zip(cards, radii).map { ($0.rect, $1) })
-        gutter.fillColor = chrome.surface.withAlphaComponent(opacity).cgColor
-        // A hairline around each card, a touch brighter around the focused pane. Light on dark
-        // themes, so it reads as an edge. Each outline layer covers only its card, which bounds
-        // the blend.
-        while outlines.count < cards.count {
-            let outline = CAShapeLayer()
-            outline.fillColor = nil
-            layer.insertSublayer(outline, below: bar)
-            outlines.append(outline)
-        }
-        let blend = chrome.isDark ? CIFilter(name: "CIAdditionCompositing") : nil
-        for (i, outline) in outlines.enumerated() {
-            guard i < cards.count else {
-                outline.isHidden = true
-                continue
-            }
-            let (card, r) = (cards[i], radii[i])
-            outline.isHidden = false
-            outline.frame = card.rect
-            outline.contentsScale = scale
-            let accent = card.focused && accentsFocused
-            let inset = accent ? FocusRing.width / 2 : 0.5
-            let local = CGRect(origin: .zero, size: card.rect.size).insetBy(dx: inset, dy: inset)
-            outline.path = CardPath.rounded(local, radii: r.map { $0 - inset })
-            let color = card.focused ? chrome.strokeStrong : chrome.stroke
-            outline.strokeColor = accent ? chrome.accent.cgColor
-                : color.withAlphaComponent(color.alphaComponent * max(opacity, 0.6)).cgColor
-            outline.lineWidth = accent ? FocusRing.width : ChromeStroke.width
-            let filter = accent ? nil : blend
-            if (outline.compositingFilter == nil) != (filter == nil) { outline.compositingFilter = filter }
-        }
-        if let highlight, highlight.amount > 0 {
-            let r = highlight.rect
-            let width = 1 + 2 * highlight.amount
-            bar.isHidden = false
-            bar.frame = highlight.axis == .horizontal
-                ? NSRect(x: r.midX - width / 2, y: r.minY, width: width, height: r.height)
-                : NSRect(x: r.minX, y: r.midY - width / 2, width: r.width, height: width)
-            bar.backgroundColor = (chrome.surface.blended(withFraction: 0.35 * highlight.amount, of: chrome.contentPrimary)
-                ?? chrome.contentPrimary).cgColor
-        } else {
-            bar.isHidden = true
-        }
-    }
-
-    /// Radii of `rect`'s corners (top left, top right, bottom right, bottom left): the window's,
-    /// less the distance, where a window corner is close; else the cards' own.
-    private func corners(of rect: NSRect) -> [CGFloat] {
-        let base = TabContentView.cardRadius
-        let points = [NSPoint(x: rect.minX, y: rect.minY), NSPoint(x: rect.maxX, y: rect.minY),
-                      NSPoint(x: rect.maxX, y: rect.maxY), NSPoint(x: rect.minX, y: rect.maxY)]
-        return points.map { p in
-            guard windowRadius > base else { return base }
-            let inset = windowCorners.map { max(abs($0.x - p.x), abs($0.y - p.y)) }.min() ?? .infinity
-            return inset < windowRadius ? max(base, windowRadius - inset) : base
-        }
-    }
-}
-
-/// The split cards' shapes, apart from `CardChrome` for tests.
-enum CardPath {
-    /// The pane area with the cards cut out. Cards are cut out of their union rather than with an
-    /// even-odd path: during a zoom they overlap, and the overlap would flip back to gutter over
-    /// the terminals.
-    static func gutter(_ area: CGRect, cards: [(rect: CGRect, radii: [CGFloat])]) -> CGPath {
-        let full = CGPath(rect: area, transform: nil)
-        let holes = cards.map { rounded($0.rect, radii: $0.radii) }.reduce(nil) { (union: CGPath?, card: CGPath) in
-            union.map { $0.union(card) } ?? card
-        }
-        return holes.map { full.subtracting($0) } ?? full
-    }
-
-    /// A rounded rectangle with its own radius per corner, clockwise from the top left (flipped).
-    static func rounded(_ r: NSRect, radii: [CGFloat]) -> CGPath {
-        let limit = min(r.width, r.height) / 2
-        let (tl, tr, br, bl) = (min(radii[0], limit), min(radii[1], limit), min(radii[2], limit), min(radii[3], limit))
-        let p = CGMutablePath()
-        p.move(to: CGPoint(x: r.minX + tl, y: r.minY))
-        p.addLine(to: CGPoint(x: r.maxX - tr, y: r.minY))
-        p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.minY), tangent2End: CGPoint(x: r.maxX, y: r.minY + tr), radius: tr)
-        p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - br))
-        p.addArc(tangent1End: CGPoint(x: r.maxX, y: r.maxY), tangent2End: CGPoint(x: r.maxX - br, y: r.maxY), radius: br)
-        p.addLine(to: CGPoint(x: r.minX + bl, y: r.maxY))
-        p.addArc(tangent1End: CGPoint(x: r.minX, y: r.maxY), tangent2End: CGPoint(x: r.minX, y: r.maxY - bl), radius: bl)
-        p.addLine(to: CGPoint(x: r.minX, y: r.minY + tl))
-        p.addArc(tangent1End: CGPoint(x: r.minX, y: r.minY), tangent2End: CGPoint(x: r.minX + tl, y: r.minY), radius: tl)
-        p.closeSubpath()
-        return p
-    }
 }
