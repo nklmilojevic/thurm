@@ -296,20 +296,19 @@ type EncodedRow = (Vec<proto::Cell>, Vec<(u16, String)>, u64);
 /// Rows read on demand, for walks over the grid.
 struct Rows<'a> {
     t: &'a Terminal,
-    cache: HashMap<i32, Row>,
+    current: Option<(i32, Row)>,
 }
 
 impl<'a> Rows<'a> {
     fn new(t: &'a Terminal) -> Self {
-        Self {
-            t,
-            cache: HashMap::new(),
-        }
+        Self { t, current: None }
     }
 
     fn row(&mut self, line: i32) -> &Row {
-        let t = self.t;
-        self.cache.entry(line).or_insert_with(|| t.read_row(line))
+        if self.current.as_ref().is_none_or(|(l, _)| *l != line) {
+            self.current = Some((line, self.t.read_row(line)));
+        }
+        &self.current.as_ref().unwrap().1
     }
 
     fn cell(&mut self, p: Point) -> &GCell {
@@ -317,32 +316,8 @@ impl<'a> Rows<'a> {
         &self.row(p.line).cells[p.col.min(cols - 1)]
     }
 
-    fn top(&self) -> i32 {
-        -(self.t.vt.history() as i32)
-    }
-
-    fn bottom(&self) -> i32 {
-        self.t.rows as i32 - 1
-    }
-
     fn next(&self, p: Point) -> Option<Point> {
-        if p.col + 1 < self.t.cols {
-            Some(Point::new(p.line, p.col + 1))
-        } else if p.line < self.bottom() {
-            Some(Point::new(p.line + 1, 0))
-        } else {
-            None
-        }
-    }
-
-    fn prev(&self, p: Point) -> Option<Point> {
-        if p.col > 0 {
-            Some(Point::new(p.line, p.col - 1))
-        } else if p.line > self.top() {
-            Some(Point::new(p.line - 1, self.t.cols - 1))
-        } else {
-            None
-        }
+        self.t.next_point(p)
     }
 }
 
@@ -983,6 +958,30 @@ impl Terminal {
         } else {
             let y = self.vt.history() as i32 + line;
             (y >= 0).then(|| self.vt.screen_ref(0, y as u32)).flatten()
+        }
+    }
+
+    fn row_wrapped(&self, line: i32) -> bool {
+        self.row_ref(line).is_some_and(|r| vt::row_wrapped(&r))
+    }
+
+    fn next_point(&self, p: Point) -> Option<Point> {
+        if p.col + 1 < self.cols {
+            Some(Point::new(p.line, p.col + 1))
+        } else if p.line < self.rows as i32 - 1 {
+            Some(Point::new(p.line + 1, 0))
+        } else {
+            None
+        }
+    }
+
+    fn prev_point(&self, p: Point, top: i32) -> Option<Point> {
+        if p.col > 0 {
+            Some(Point::new(p.line, p.col - 1))
+        } else if p.line > top {
+            Some(Point::new(p.line - 1, self.cols - 1))
+        } else {
+            None
         }
     }
 
@@ -2036,7 +2035,7 @@ impl Terminal {
 
     /// Lines where prompts begin (libghostty-vt's OSC 133 prompt rows).
     fn prompt_lines(&self) -> Vec<i32> {
-        let top = -(self.vt.history() as i32);
+        let top = -i32::try_from(self.vt.history()).unwrap_or(i32::MAX);
         (top..self.rows as i32)
             .filter(|&line| {
                 self.row_ref(line)
@@ -2052,7 +2051,8 @@ impl Terminal {
         let [.., start, end] = prompts[..] else {
             return None;
         };
-        let top = start.max(end - max_lines as i32);
+        let max_lines = i32::try_from(max_lines).unwrap_or(i32::MAX);
+        let top = start.max(end.saturating_sub(max_lines));
         let lines: Vec<String> = self
             .export_lines(top, end - 1, false)
             .into_iter()
@@ -2275,30 +2275,45 @@ impl Terminal {
                 focused: None,
             },
         };
-        let top = -(self.vt.history() as i32);
+        let top = -i32::try_from(self.vt.history()).unwrap_or(i32::MAX);
         let bottom = self.rows as i32 - 1;
-        let found = {
-            let mut rows = Rows::new(self);
-            let all = find_matches(&mut rows, &state.regex, top, bottom, usize::MAX);
-            match dir {
-                SearchDirection::Backward => {
-                    let origin = state
-                        .focused
-                        .and_then(|m| rows.prev(m.0))
-                        .unwrap_or(Point::new(bottom, self.cols - 1));
-                    all.iter()
-                        .rev()
-                        .find(|m| m.0 <= origin)
-                        .or(all.last())
-                        .copied()
-                }
-                SearchDirection::Forward => {
-                    let origin = state
-                        .focused
-                        .and_then(|m| rows.next(m.1))
-                        .unwrap_or(Point::new(top, 0));
-                    all.iter().find(|m| m.0 >= origin).or(all.first()).copied()
-                }
+        let found = match dir {
+            SearchDirection::Backward => {
+                let origin = state
+                    .focused
+                    .and_then(|m| self.prev_point(m.0, top))
+                    .unwrap_or(Point::new(bottom, self.cols - 1));
+                let mut before = None;
+                let mut last = None;
+                for_each_match(self, &state.regex, top, bottom, |m| {
+                    if m.0 <= origin {
+                        before = Some(m);
+                    } else if before.is_some() {
+                        return false;
+                    }
+                    last = Some(m);
+                    true
+                });
+                before.or(last)
+            }
+            SearchDirection::Forward => {
+                let origin = state
+                    .focused
+                    .and_then(|m| self.next_point(m.1))
+                    .unwrap_or(Point::new(top, 0));
+                let mut first = None;
+                let mut after = None;
+                for_each_match(self, &state.regex, top, bottom, |m| {
+                    if first.is_none() {
+                        first = Some(m);
+                    }
+                    if m.0 >= origin {
+                        after = Some(m);
+                        return false;
+                    }
+                    true
+                });
+                after.or(first)
             }
         };
         if let Some(m) = &found {
@@ -2327,8 +2342,7 @@ impl Terminal {
         let offset = self.display_offset() as i32;
         let top = -offset;
         let bottom = self.rows as i32 - 1 - offset;
-        let mut rows = Rows::new(self);
-        find_matches(&mut rows, &state.regex, top, bottom, 1000)
+        find_matches(self, &state.regex, top, bottom, 1000)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2387,9 +2401,12 @@ impl Terminal {
     /// Text of the screen / scrollback as requested by `opts`.
     pub fn capture(&self, opts: &CaptureOpts) -> String {
         let screen = self.rows as i32;
-        let history = self.vt.history() as i32;
+        let history = i32::try_from(self.vt.history()).unwrap_or(i32::MAX);
         let top = match (opts.lines, opts.scrollback) {
-            (Some(n), _) => (screen - n as i32).max(-history),
+            (Some(n), _) => {
+                let n = i32::try_from(n).unwrap_or(i32::MAX);
+                screen.saturating_sub(n).max(-history)
+            }
             (None, true) => -history,
             (None, false) => 0,
         };
@@ -2414,8 +2431,8 @@ impl Terminal {
     /// Lines `top..=bottom` by libghostty-vt's formatter: VT sequences or plain text, soft
     /// wraps joined or not, trailing blanks trimmed.
     fn format_lines(&self, top: i32, bottom: i32, vt: bool, unwrap: bool) -> String {
-        let history = self.vt.history() as i32;
-        let (top, bottom) = (top + history, bottom + history);
+        let history = i32::try_from(self.vt.history()).unwrap_or(i32::MAX);
+        let (top, bottom) = (top.saturating_add(history), bottom.saturating_add(history));
         if top > bottom || top < 0 {
             return String::new();
         }
@@ -2424,10 +2441,14 @@ impl Terminal {
             end: (self.cols as u16 - 1, bottom as u32),
             rectangle: false,
         };
-        let bytes = self
-            .vt
-            .format(vt, unwrap, true, vt::FormatExtras::default(), Some(range));
-        String::from_utf8_lossy(&bytes).into_owned()
+        if vt {
+            let bytes =
+                self.vt
+                    .format(true, unwrap, true, vt::FormatExtras::default(), Some(range));
+            String::from_utf8_lossy(&bytes).into_owned()
+        } else {
+            self.vt.format_plain(unwrap, Some(range))
+        }
     }
 
     /// Lines `top..=bottom` as (text, soft-wrapped) with optional SGR attributes.
@@ -2788,9 +2809,13 @@ fn text_between(rows: &mut Rows, start: Point, end: Point, zw: bool) -> String {
     while p < end {
         let cell = rows.cell(p);
         if cell.wide != Width::Spacer {
-            text.push(cell.ch);
-            if zw {
-                text.extend(cell.zw.iter());
+            if cell.pen.attrs & A_HIDDEN != 0 {
+                text.push_str(if cell.wide == Width::Wide { "  " } else { " " });
+            } else {
+                text.push(cell.ch);
+                if zw {
+                    text.extend(cell.zw.iter());
+                }
             }
         }
         match rows.next(p) {
@@ -2801,35 +2826,45 @@ fn text_between(rows: &mut Rows, start: Point, end: Point, zw: bool) -> String {
     text
 }
 
-/// Matches of `regex` in the lines overlapping `top..=bottom` (soft-wrapped lines are searched
-/// as one), in order, at most `limit`.
-fn find_matches(
-    rows: &mut Rows,
+const MAX_VISIBLE_MATCHES: usize = 10_000;
+
+/// Streams matches of `regex` in the logical lines overlapping `top..=bottom` (soft-wrapped
+/// lines are searched as one), in order, without caching scrollback rows; stops when `on_match`
+/// returns `false`.
+fn for_each_match(
+    t: &Terminal,
     regex: &regex::Regex,
     top: i32,
     bottom: i32,
-    limit: usize,
-) -> Vec<Match> {
-    let mut out = Vec::new();
-    let top_limit = rows.top();
+    mut on_match: impl FnMut(Match) -> bool,
+) {
+    let top_limit = -i32::try_from(t.vt.history()).unwrap_or(i32::MAX);
+    let last_line = t.rows as i32 - 1;
+    let end = bottom.min(last_line);
+    if top > end {
+        return;
+    }
     let mut line = top.max(top_limit);
-    while line > top_limit && rows.row(line - 1).wrapped {
+    while line > top_limit && t.row_wrapped(line - 1) {
         line -= 1;
     }
-    let last_line = rows.bottom();
-    while line <= bottom.min(last_line) && out.len() < limit {
+    while line <= end {
         // One logical line: its text and where each character is.
         let mut text = String::new();
         let mut at: Vec<(usize, Point)> = Vec::new();
         loop {
-            let row = rows.row(line);
+            let row = t.read_row(line);
             for (col, c) in row.cells.iter().enumerate() {
                 if c.is_spacer() {
                     continue;
                 }
                 at.push((text.len(), Point::new(line, col)));
-                text.push(c.ch);
-                text.extend(c.zw.iter());
+                if c.pen.attrs & A_HIDDEN != 0 {
+                    text.push_str(if c.wide == Width::Wide { "  " } else { " " });
+                } else {
+                    text.push(c.ch);
+                    text.extend(c.zw.iter());
+                }
             }
             let wrapped = row.wrapped;
             line += 1;
@@ -2849,12 +2884,31 @@ fn find_matches(
             if e.line < top || s.line > bottom {
                 continue;
             }
-            out.push((s, e));
-            if out.len() >= limit {
-                break;
+            if !on_match((s, e)) {
+                return;
             }
         }
     }
+}
+
+/// Matches of `regex` in the lines overlapping `top..=bottom` (soft-wrapped lines are searched
+/// as one), in order, at most `limit`.
+fn find_matches(
+    t: &Terminal,
+    regex: &regex::Regex,
+    top: i32,
+    bottom: i32,
+    limit: usize,
+) -> Vec<Match> {
+    let cap = limit.min(MAX_VISIBLE_MATCHES);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for_each_match(t, regex, top, bottom, |m| {
+        out.push(m);
+        out.len() < cap
+    });
     out
 }
 

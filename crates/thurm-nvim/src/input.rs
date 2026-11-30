@@ -472,13 +472,8 @@ enum Key {
 /// Neovim key notation for `mods` (MOD_* bits) and `key`.
 fn encode(mods: u8, key: Key) -> String {
     match key {
-        Key::Char(c) if mods == 0 => {
-            if c == '<' {
-                "<lt>".to_owned()
-            } else {
-                c.to_string()
-            }
-        }
+        Key::Char('<') if mods == 0 || mods == MOD_SHIFT => "<lt>".to_owned(),
+        Key::Char(c) if mods == 0 => c.to_string(),
         Key::Char(c) if mods == MOD_SHIFT => c.to_uppercase().collect(),
         _ => {
             let mut s = String::from("<");
@@ -685,6 +680,8 @@ mod tests {
     fn lt_is_escaped() {
         assert_eq!(one(b"<"), vec![keys("<lt>")]);
         assert_eq!(one(b"a<b"), vec![keys("a<lt>b")]);
+        assert_eq!(one(b"\x1b[60;2u"), vec![keys("<lt>")]);
+        assert_eq!(one(b"\x1b[60;2uCR>"), vec![keys("<lt>CR>")]);
     }
 
     #[test]

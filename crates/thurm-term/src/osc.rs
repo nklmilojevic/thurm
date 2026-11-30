@@ -1,6 +1,7 @@
 //! Interpretation of the OSC sequences intercepted by [`crate::filter`].
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 
 use base64::Engine;
 
@@ -31,10 +32,27 @@ pub enum OscEvent {
     CommandLine(String),
 }
 
+const MAX_KITTY_PENDING: usize = 32;
+const MAX_KITTY_ID_BYTES: usize = 256;
+const MAX_KITTY_NOTIFY_BYTES: usize = 64 * 1024;
+const MAX_KITTY_B64_BYTES: usize = MAX_KITTY_NOTIFY_BYTES.div_ceil(3) * 4;
+
+fn prefix_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// State for multi-part kitty (OSC 99) notifications.
 #[derive(Default, Debug)]
 pub struct OscState {
     kitty_pending: HashMap<String, (String, String)>,
+    kitty_order: VecDeque<String>,
 }
 
 impl OscState {
@@ -61,7 +79,7 @@ impl OscState {
         for kv in meta.split(':').filter(|s| !s.is_empty()) {
             let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
             match k {
-                "i" => id = v.to_owned(),
+                "i" => id = prefix_utf8(v, MAX_KITTY_ID_BYTES).to_owned(),
                 "d" => done = v != "0",
                 "p" => {
                     kind = if v == "body" {
@@ -80,23 +98,51 @@ impl OscState {
             // Queries / icons / buttons: not supported, ignore.
             return None;
         }
-        let payload = if base64 {
+        let payload: Cow<'_, str> = if base64 {
+            let trimmed = payload.trim().as_bytes();
+            let capped = &trimmed[..trimmed.len().min(MAX_KITTY_B64_BYTES)];
             let bytes = base64::engine::general_purpose::STANDARD
-                .decode(payload.trim())
+                .decode(capped)
                 .ok()?;
-            String::from_utf8_lossy(&bytes).into_owned()
+            Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
         } else {
-            payload.to_owned()
+            Cow::Borrowed(payload)
         };
-        let entry = self.kitty_pending.entry(id.clone()).or_default();
-        if kind == "title" {
-            entry.0.push_str(&payload);
-        } else {
-            entry.1.push_str(&payload);
+        if done && !self.kitty_pending.contains_key(&id) {
+            let capped = prefix_utf8(&payload, MAX_KITTY_NOTIFY_BYTES);
+            if capped.is_empty() {
+                return None;
+            }
+            let (title, body) = if kind == "title" {
+                (capped.to_owned(), String::new())
+            } else {
+                (String::new(), capped.to_owned())
+            };
+            return Some(OscEvent::Notify { title, body });
         }
+        if !self.kitty_pending.contains_key(&id) {
+            while self.kitty_pending.len() >= MAX_KITTY_PENDING {
+                if let Some(old) = self.kitty_order.pop_front() {
+                    self.kitty_pending.remove(&old);
+                } else {
+                    break;
+                }
+            }
+            self.kitty_order.push_back(id.clone());
+        }
+        let entry = self.kitty_pending.entry(id.clone()).or_default();
+        let used = entry.0.len().saturating_add(entry.1.len());
+        let remaining = MAX_KITTY_NOTIFY_BYTES.saturating_sub(used);
+        let dst = if kind == "title" {
+            &mut entry.0
+        } else {
+            &mut entry.1
+        };
+        dst.push_str(prefix_utf8(&payload, remaining));
         if !done {
             return None;
         }
+        self.kitty_order.retain(|k| k != &id);
         let (title, body) = self.kitty_pending.remove(&id).unwrap_or_default();
         if title.is_empty() && body.is_empty() {
             return None;
@@ -266,5 +312,83 @@ mod tests {
             p("633;E;ls -la"),
             Some(OscEvent::CommandLine("ls -la".into()))
         );
+    }
+
+    #[test]
+    fn kitty_pending_bounds_ids_and_evicts_oldest() {
+        let mut s = OscState::default();
+        for i in 0..40 {
+            assert_eq!(
+                s.parse(format!("99;i=id-{i}:d=0;chunk-{i}").as_bytes()),
+                None
+            );
+            assert!(s.kitty_pending.len() <= MAX_KITTY_PENDING);
+            assert_eq!(s.kitty_pending.len(), s.kitty_order.len());
+        }
+        assert_eq!(s.kitty_pending.len(), MAX_KITTY_PENDING);
+        assert!(!s.kitty_pending.contains_key("id-0"));
+        assert!(!s.kitty_pending.contains_key("id-7"));
+        assert!(s.kitty_pending.contains_key("id-8"));
+
+        // Single-shot d=1 notification still works and does not evict any of the 32 pending IDs.
+        assert_eq!(
+            s.parse(b"99;i=single;Hello"),
+            Some(OscEvent::Notify {
+                title: "Hello".into(),
+                body: "".into(),
+            })
+        );
+        assert_eq!(s.kitty_pending.len(), MAX_KITTY_PENDING);
+        assert!(s.kitty_pending.contains_key("id-8"));
+
+        // Completing a kept pending ID still works and removes it from both map and queue.
+        assert_eq!(
+            s.parse(b"99;i=id-8:p=body;done"),
+            Some(OscEvent::Notify {
+                title: "chunk-8".into(),
+                body: "done".into(),
+            })
+        );
+        assert_eq!(s.kitty_pending.len(), MAX_KITTY_PENDING - 1);
+        assert_eq!(s.kitty_order.len(), MAX_KITTY_PENDING - 1);
+    }
+
+    #[test]
+    fn kitty_notification_bounds_id_and_payload_bytes_with_utf8() {
+        let mut s = OscState::default();
+        let long_id = "🦀".repeat(100);
+        let msg = format!("99;i={long_id}:d=0;hi");
+        assert_eq!(s.parse(msg.as_bytes()), None);
+        let stored_id = s.kitty_order.front().unwrap();
+        assert!(stored_id.len() <= MAX_KITTY_ID_BYTES);
+        assert!(stored_id.chars().all(|c| c == '🦀'));
+
+        // Plain chunks totaling > 64 KiB (with multi-byte UTF-8 boundary right across the limit).
+        let mut s = OscState::default();
+        let pad = "a".repeat(MAX_KITTY_NOTIFY_BYTES - 2);
+        assert_eq!(s.parse(format!("99;i=utf:d=0;{pad}").as_bytes()), None);
+        // 4-byte emoji only has 2 bytes remaining, so it must be dropped cleanly on char boundary.
+        let Some(OscEvent::Notify { title, body }) =
+            s.parse("99;i=utf:p=body:d=1;🦀tail".as_bytes())
+        else {
+            panic!("expected notify");
+        };
+        assert_eq!(title, pad);
+        assert_eq!(body, "");
+        assert!(title.len() + body.len() <= MAX_KITTY_NOTIFY_BYTES);
+
+        // Giant base64 payload (> 64 KiB decoded) is capped before decoding and keeps valid UTF-8.
+        let mut s = OscState::default();
+        let raw = "€".repeat(30_000); // 90,000 bytes (> 64 KiB)
+        let b64 = base64::engine::general_purpose::STANDARD.encode(raw.as_bytes());
+        let Some(OscEvent::Notify { title, body }) =
+            s.parse(format!("99;i=b64:e=1;{b64}").as_bytes())
+        else {
+            panic!("expected notify");
+        };
+        assert!(body.is_empty());
+        assert!(title.len() <= MAX_KITTY_NOTIFY_BYTES);
+        assert!(title.len() > MAX_KITTY_NOTIFY_BYTES - 4);
+        assert!(title.chars().all(|c| c == '€'));
     }
 }
