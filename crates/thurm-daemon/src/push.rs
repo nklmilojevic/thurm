@@ -282,6 +282,16 @@ fn normalize_device_name(name: &str) -> String {
     name.replace(' ', "-")
 }
 
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .max_redirects(0)
+        // `post` reads the status and headers of an error itself.
+        .http_status_as_error(false)
+        .build()
+        .into()
+}
+
 impl Pusher {
     /// Devices are kept in `state_dir/push-devices.json`. `enabled`: see [`Pusher::set_enabled`].
     pub fn new(state_dir: &Path, enabled: bool) -> Pusher {
@@ -366,13 +376,7 @@ impl Pusher {
         std::thread::Builder::new()
             .name(format!("thurm-push-{relay_key}"))
             .spawn(move || {
-                let agent: ureq::Agent = ureq::Agent::config_builder()
-                    .timeout_global(Some(Duration::from_secs(10)))
-                    .max_redirects(0)
-                    // `post` reads the status and headers of an error itself.
-                    .http_status_as_error(false)
-                    .build()
-                    .into();
+                let agent = http_agent();
                 let still_active =
                     || on.load(Ordering::Acquire) && !queue.shutdown_flag.load(Ordering::Acquire);
                 let send = |path: &str,
@@ -1194,6 +1198,7 @@ impl Store {
     }
 }
 
+#[derive(Debug)]
 enum PostError {
     /// The relay has no such device: a `404` or `410` with `X-Thurm-Device: unknown`. Any other
     /// `404`/`410` (a proxy, a route an older relay lacks) is not that.
@@ -1397,12 +1402,74 @@ pub fn read_body(device: &Device, pane: PaneId, seq: u64) -> String {
     .to_string()
 }
 
-/// `hex(HMAC-SHA256(secret, "<timestamp>.<body>"))`, the `X-Thurm-Signature` header.
-pub fn signature(secret: &str, timestamp: u64, body: &str) -> String {
+/// Resolved relay URL, canonical signed path, and normalized endpoint path for a push request.
+struct RequestTarget<'a> {
+    url: String,
+    canonical_path: String,
+    relative_path: &'a str,
+}
+
+/// Derives the request URL and canonical signed path together so [`post`] and
+/// [`canonical_request_path`] share one source of truth.
+fn request_target<'a>(relay: &str, path: &'a str) -> RequestTarget<'a> {
+    let relay_clean = relay.trim().split(['?', '#']).next().unwrap_or("");
+    let rel = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('/');
+    let (origin, raw_base) = match relay_clean.parse::<ureq::http::Uri>() {
+        Ok(uri)
+            if (uri.scheme().is_some() && uri.authority().is_some())
+                || (relay_clean.starts_with('/') && !relay_clean.starts_with("//")) =>
+        {
+            let origin = match (uri.scheme(), uri.authority()) {
+                (Some(scheme), Some(auth)) => format!("{scheme}://{auth}"),
+                _ => String::new(),
+            };
+            (origin, uri.path().to_owned())
+        }
+        _ => {
+            let (scheme_prefix, rest) = match relay_clean.split_once("://") {
+                Some((scheme, after)) => (format!("{scheme}://"), after),
+                None => (String::new(), relay_clean),
+            };
+            match rest.find('/') {
+                Some(idx) => (
+                    format!("{scheme_prefix}{}", &rest[..idx]),
+                    rest[idx..].to_owned(),
+                ),
+                None => (format!("{scheme_prefix}{rest}"), String::new()),
+            }
+        }
+    };
+    let base = raw_base.trim_end_matches('/');
+    let canonical_path = match (base.is_empty(), rel.is_empty()) {
+        (true, true) => "/".to_owned(),
+        (true, false) => format!("/{rel}"),
+        (false, true) => base.to_owned(),
+        (false, false) => format!("{base}/{rel}"),
+    };
+    let url = format!("{origin}{canonical_path}");
+    RequestTarget {
+        url,
+        canonical_path,
+        relative_path: rel,
+    }
+}
+
+/// Computes the canonical HTTP request path sent on the wire when posting `path` to `relay`,
+/// matching `req.URL.Path` on `thurm-push-relay` and `Push.canonicalPath(for:)` in `thurm-ios`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn canonical_request_path(relay: &str, path: &str) -> String {
+    request_target(relay, path).canonical_path
+}
+
+fn hmac_sha256_hex(secret: &str, parts: &[&[u8]]) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("any key length");
-    mac.update(timestamp.to_string().as_bytes());
-    mac.update(b".");
-    mac.update(body.as_bytes());
+    for part in parts {
+        mac.update(part);
+    }
     mac.finalize()
         .into_bytes()
         .iter()
@@ -1410,14 +1477,42 @@ pub fn signature(secret: &str, timestamp: u64, body: &str) -> String {
         .collect()
 }
 
+/// `hex(HMAC-SHA256(secret, "<timestamp>.<body>"))`, the `X-Thurm-Signature` header.
+pub fn signature(secret: &str, timestamp: u64, body: &str) -> String {
+    let ts = timestamp.to_string();
+    hmac_sha256_hex(secret, &[ts.as_bytes(), b".", body.as_bytes()])
+}
+
+/// `hex(HMAC-SHA256(secret, "<METHOD>\n<PATH>\n<timestamp>.<body>"))`, the
+/// `X-Thurm-Signature-V2` header.
+pub fn signature_v2(secret: &str, method: &str, path: &str, timestamp: u64, body: &str) -> String {
+    let method = method.to_ascii_uppercase();
+    let ts = timestamp.to_string();
+    hmac_sha256_hex(
+        secret,
+        &[
+            method.as_bytes(),
+            b"\n",
+            path.as_bytes(),
+            b"\n",
+            ts.as_bytes(),
+            b".",
+            body.as_bytes(),
+        ],
+    )
+}
+
 fn post(agent: &ureq::Agent, device: &Device, path: &str, body: &str) -> Result<(), PostError> {
     let ts = now_secs();
-    let url = format!("{}{path}", device.relay.trim_end_matches('/'));
+    let target = request_target(&device.relay, path);
+    let v1 = signature(&device.secret, ts, body);
+    let v2 = signature_v2(&device.secret, "POST", &target.canonical_path, ts, body);
     agent
-        .post(&url)
+        .post(&target.url)
         .header("Content-Type", "application/json")
         .header("X-Thurm-Timestamp", ts.to_string())
-        .header("X-Thurm-Signature", signature(&device.secret, ts, body))
+        .header("X-Thurm-Signature", v1)
+        .header("X-Thurm-Signature-V2", v2)
         .send(body)
         .map_err(|e| PostError::Other(e.to_string()))
         .and_then(|response| {
@@ -1435,7 +1530,7 @@ fn post(agent: &ureq::Agent, device: &Device, path: &str, body: &str) -> Result<
             match status.as_u16() {
                 200..=299 => Ok(()),
                 404 | 410 if unknown_device => Err(PostError::Gone),
-                404 | 410 if path == "/v1/activity" && unknown_activity => {
+                404 | 410 if target.relative_path == "v1/activity" && unknown_activity => {
                     Err(PostError::ActivityGone)
                 }
                 _ => Err(PostError::Other(format!("http status: {status}"))),
@@ -3837,5 +3932,675 @@ mod tests {
         p.settle();
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_request_path_handles_prefixes_slashes_ports_ipv6_and_edge_cases() {
+        let cases = [
+            ("https://relay.example.com", "/v1/push", "/v1/push"),
+            ("https://relay.example.com/", "/v1/push", "/v1/push"),
+            ("https://relay.example.com///", "/v1/push", "/v1/push"),
+            ("https://example.com/relay", "/v1/push", "/relay/v1/push"),
+            ("https://example.com/relay/", "/v1/push", "/relay/v1/push"),
+            (
+                "https://example.com/a/b///",
+                "v1/activity",
+                "/a/b/v1/activity",
+            ),
+            ("http://127.0.0.1:8080/relay", "/v1/read", "/relay/v1/read"),
+            ("http://[::1]:8080/relay/", "/v1/push", "/relay/v1/push"),
+            ("http://[::1]:8080", "/v1/push", "/v1/push"),
+            ("https://example.com/relay/", "", "/relay"),
+            ("https://example.com/relay/", "/", "/relay"),
+            ("https://example.com", "", "/"),
+            ("https://example.com", "/", "/"),
+            // Explicit port, whitespace, uppercase scheme/host (preserving path case)
+            ("https://relay.example.com:8443", "v1/push", "/v1/push"),
+            (
+                "  HTTPS://Relay.Example.COM:8443/Relay/  ",
+                "/v1/push",
+                "/Relay/v1/push",
+            ),
+            // Defensive stripping of query and fragment on both relay and path
+            (
+                "https://example.com/relay/?token=1#frag",
+                "/v1/push?x=2#y",
+                "/relay/v1/push",
+            ),
+            (
+                "https://example.com?q=1",
+                "/v1/read#section?ignored=1",
+                "/v1/read",
+            ),
+            (
+                "https://example.com/relay/#frag?q=1",
+                "/?ignored=1",
+                "/relay",
+            ),
+            // Clean fallback when relay fails URI parsing or parses as scheme-only host:port
+            ("https://bad host/relay/", "/v1/push", "/relay/v1/push"),
+            ("https://bad host", "/v1/push", "/v1/push"),
+            ("example.com/relay/", "v1/read", "/relay/v1/read"),
+            ("localhost:8080/relay/", "/v1/push", "/relay/v1/push"),
+            ("example.com:8443/relay/", "/v1/read", "/relay/v1/read"),
+            ("localhost:8080", "/v1/push", "/v1/push"),
+            ("[::1]:8080/relay/", "/v1/push", "/relay/v1/push"),
+            ("/relay/", "/v1/push", "/relay/v1/push"),
+            ("", "/v1/push", "/v1/push"),
+            ("", "", "/"),
+        ];
+        for (relay, path, expected) in cases {
+            let target = request_target(relay, path);
+            assert_eq!(
+                target.canonical_path, expected,
+                "relay={relay:?} path={path:?}"
+            );
+            assert_eq!(
+                canonical_request_path(relay, path),
+                expected,
+                "relay={relay:?} path={path:?}"
+            );
+            let relay_clean = relay.trim().split(['?', '#']).next().unwrap_or("");
+            if let Ok(relay_uri) = relay_clean.parse::<ureq::http::Uri>()
+                && relay_uri.scheme().is_some()
+                && relay_uri.authority().is_some()
+            {
+                let parsed: ureq::http::Uri = target.url.parse().unwrap_or_else(|e| {
+                    panic!(
+                        "target.url {:?} must parse as Uri for relay={relay:?} path={path:?}: {e}",
+                        target.url
+                    )
+                });
+                assert_eq!(
+                    parsed.path(),
+                    target.canonical_path,
+                    "relay={relay:?} path={path:?} url={:?}",
+                    target.url
+                );
+                assert_eq!(
+                    parsed.path(),
+                    canonical_request_path(relay, path),
+                    "relay={relay:?} path={path:?} url={:?}",
+                    target.url
+                );
+                assert!(
+                    parsed.query().is_none(),
+                    "relay={relay:?} path={path:?} url={:?}",
+                    target.url
+                );
+            }
+        }
+        for activity_path in ["/v1/activity", "v1/activity", "/v1/activity?foo=1"] {
+            let target = request_target("https://example.com/relay/", activity_path);
+            assert_eq!(
+                target.relative_path, "v1/activity",
+                "activity_path={activity_path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn signature_v2_matches_cross_repo_golden_vectors_and_domain_separates() {
+        let secret = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+        let ts = 1_700_000_000u64;
+
+        let vectors = [
+            (
+                "POST",
+                "/v1/push",
+                r#"{"device":"dev-1","host":"studio","pane":3,"title":"Claude Code","body":"Allow tool?","permission":9,"seq":1}"#,
+                Some("e9c354d941523229ad321f1d87d06b9a75b7de9e904ea8563f4b249abad27b24"),
+                "f9a12c1d59f7de89838b17956eda16931719e30c4985dcfdfce372cf160c5cf4",
+            ),
+            (
+                "POST",
+                "/v1/activity",
+                r#"{"device":"dev-1","host":"studio","pane":3,"token":"ab12cd","event":"update","state":{"agent":"Claude Code","status":"working","title":"thurm","since":1700000000}}"#,
+                Some("f43d2c98e168ad0d313bd5fb57bd6e6e2be8bca609cd7eb4544cfb8e3287b42c"),
+                "ca47924e703b2217ee336923f2890f7f3566cfd1eb978fa09e63d11a578ade2d",
+            ),
+            (
+                "POST",
+                "/v1/read",
+                r#"{"device":"dev-1","host":"studio","pane":3,"seq":41}"#,
+                Some("67fd47fae0ed53a2c497e76ef91efba2df16f2b2d84a5e9c7eec8f33cfda5aeb"),
+                "b62d920346d9252c4c7a3dc248701c9092f623b64fbf5e244cf7a25aaab797dc",
+            ),
+            (
+                "PUT",
+                "/v1/devices/dev-1",
+                r#"{"apns_token":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","sandbox":false}"#,
+                Some("cd365ee8d6034d8066d7dd088103f2e61c85a90a166b9feb34b2446c8fe4afca"),
+                "ed3d65bb9be0b957990ea31c717d7d3a240d24fea24c374940eca195e1822173",
+            ),
+            (
+                "DELETE",
+                "/v1/devices/dev-1",
+                "dev-1",
+                Some("2eb2ce2733c50d6138a7446ad625f2ff75a5badc791cb212a5d360c100811501"),
+                "d0ad154d7dd794926ae6edfcecc4956e39edc0e85ee001ba312d8d812e49786b",
+            ),
+            (
+                "POST",
+                "/v1/push",
+                r#"{"device":"dev-1","title":"t","body":"b"}"#,
+                None,
+                "cd26a45b34f1a8e4d9a23cf0cd7fd62da269e2aea5e020762ad85e0fa1c27327",
+            ),
+        ];
+
+        for (method, path, body, expected_v1, expected_v2) in vectors {
+            let v1 = signature(secret, ts, body);
+            let v2 = signature_v2(secret, method, path, ts, body);
+            assert_eq!(v2.len(), 64);
+            assert!(
+                v2.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "v2 must be lowercase hex: {v2}"
+            );
+            assert_ne!(v2, v1, "v2 must differ from v1 for {method} {path}");
+            if let Some(ev1) = expected_v1 {
+                assert_eq!(v1, ev1, "v1 mismatch for {method} {path}");
+            }
+            assert_eq!(v2, expected_v2, "v2 mismatch for {method} {path}");
+        }
+
+        // Method normalization (lowercase/mixed-case -> ASCII uppercase).
+        assert_eq!(
+            signature_v2(secret, "post", "/v1/push", ts, vectors[0].2),
+            vectors[0].4
+        );
+        assert_eq!(
+            signature_v2(secret, "PoSt", "/v1/push", ts, vectors[0].2),
+            vectors[0].4
+        );
+        assert_eq!(
+            signature_v2(secret, "put", "/v1/devices/dev-1", ts, vectors[3].2),
+            vectors[3].4
+        );
+        assert_eq!(
+            signature_v2(secret, "delete", "/v1/devices/dev-1", ts, "dev-1"),
+            vectors[4].4
+        );
+
+        // Domain separation across method, path, timestamp, body, and secret.
+        let base_body = r#"{"device":"dev-1","seq":1}"#;
+        let baseline = signature_v2(secret, "POST", "/v1/push", ts, base_body);
+        assert_ne!(
+            baseline,
+            signature_v2(secret, "PUT", "/v1/push", ts, base_body)
+        );
+        assert_ne!(
+            baseline,
+            signature_v2(secret, "POST", "/v1/activity", ts, base_body)
+        );
+        assert_ne!(
+            baseline,
+            signature_v2(secret, "POST", "/v1/read", ts, base_body)
+        );
+        assert_ne!(
+            baseline,
+            signature_v2(secret, "POST", "/relay/v1/push", ts, base_body)
+        );
+        assert_ne!(
+            baseline,
+            signature_v2(secret, "POST", "/v1/push", ts + 1, base_body)
+        );
+        assert_ne!(
+            baseline,
+            signature_v2(
+                secret,
+                "POST",
+                "/v1/push",
+                ts,
+                r#"{"device":"dev-1","seq":2}"#
+            )
+        );
+        assert_ne!(
+            baseline,
+            signature_v2("ff".repeat(32).as_str(), "POST", "/v1/push", ts, base_body)
+        );
+    }
+
+    #[derive(Debug)]
+    struct CapturedRequest {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: String,
+    }
+
+    fn start_capturing_http_server() -> (String, crossbeam_channel::Receiver<CapturedRequest>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let mut parts = request_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+
+                let mut headers = HashMap::new();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some((name, val)) = line.split_once(':') {
+                        let key = name.trim().to_ascii_lowercase();
+                        let value = val.trim().to_owned();
+                        if key == "content-length" {
+                            content_len = value.parse().unwrap_or(0);
+                        }
+                        headers.insert(key, value);
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                if reader.read_exact(&mut body).is_err() {
+                    continue;
+                }
+                let body_str = String::from_utf8(body).expect("request body must be UTF-8");
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                let _ = tx.send(CapturedRequest {
+                    method,
+                    path,
+                    headers,
+                    body: body_str,
+                });
+            }
+        });
+        (url, rx)
+    }
+
+    fn assert_pusher_http_contracts(tag: &str, relay_suffix: &str, expected_prefix: &str) {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-push-http-contract-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (base_url, rx) = start_capturing_http_server();
+        let relay = format!("{base_url}{relay_suffix}");
+        let secret = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".to_owned();
+
+        let p = Pusher::new(&dir, true);
+        p.register(Device {
+            device: "dev-1".into(),
+            relay: relay.clone(),
+            secret: secret.clone(),
+            host: "studio".into(),
+            name: "Phone".into(),
+        })
+        .unwrap();
+
+        let wait = Duration::from_secs(5);
+        let assert_req =
+            |endpoint: &str, before_ts: u64, expected_event: Option<&str>| -> CapturedRequest {
+                let req = rx.recv_timeout(wait).unwrap_or_else(|e| {
+                    panic!("[{tag}] missing request for {endpoint}: {e}");
+                });
+                let after_ts = now_secs();
+                let expected_wire_path = format!("{expected_prefix}{endpoint}");
+                assert_eq!(req.method, "POST", "[{tag}] method");
+                assert_eq!(req.path, expected_wire_path, "[{tag}] wire path");
+                assert_eq!(
+                    req.path,
+                    canonical_request_path(&relay, endpoint),
+                    "[{tag}] canonical path parity"
+                );
+                assert_eq!(
+                    req.headers.get("content-type").map(String::as_str),
+                    Some("application/json"),
+                    "[{tag}] content-type"
+                );
+                let ts_hdr = req
+                    .headers
+                    .get("x-thurm-timestamp")
+                    .expect("missing x-thurm-timestamp");
+                let ts: u64 = ts_hdr.parse().expect("timestamp header must parse as u64");
+                assert!(
+                    ts >= before_ts.saturating_sub(2) && ts <= after_ts.saturating_add(2),
+                    "[{tag}] timestamp {ts} outside [{before_ts}..{after_ts}]"
+                );
+                assert_eq!(
+                    req.headers.get("x-thurm-signature").map(String::as_str),
+                    Some(signature(&secret, ts, &req.body).as_str()),
+                    "[{tag}] v1 signature mismatch on {endpoint}"
+                );
+                let expected_v2 = signature_v2(&secret, "POST", &req.path, ts, &req.body);
+                assert_eq!(
+                    req.headers.get("x-thurm-signature-v2").map(String::as_str),
+                    Some(expected_v2.as_str()),
+                    "[{tag}] v2 signature mismatch on {endpoint}"
+                );
+                if !expected_prefix.is_empty() {
+                    let unprefixed_v2 = signature_v2(&secret, "POST", endpoint, ts, &req.body);
+                    assert_ne!(
+                        expected_v2, unprefixed_v2,
+                        "[{tag}] prefixed v2 signature must bind base prefix"
+                    );
+                }
+                if let Some(ev) = expected_event {
+                    let parsed: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+                    assert_eq!(parsed["event"], ev, "[{tag}] activity event");
+                }
+                req
+            };
+
+        let before = now_secs();
+        p.notify(
+            Notice {
+                pane: 3,
+                title: "Claude Code".into(),
+                permission: Some(9),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        assert_req("/v1/push", before, None);
+
+        let before = now_secs();
+        p.read(3, &[]);
+        assert_req("/v1/read", before, None);
+
+        let before = now_secs();
+        p.follow(
+            "dev-1",
+            3,
+            "ab12cd".into(),
+            Some(ActivityState {
+                agent: "Claude Code".into(),
+                status: "working".into(),
+                title: "thurm".into(),
+                since: before,
+                permission: None,
+            }),
+        )
+        .unwrap();
+        assert_req("/v1/activity", before, Some("update"));
+
+        let before = now_secs();
+        p.agent_changed(3, None, &[]);
+        assert_req("/v1/activity", before, Some("end"));
+
+        p.settle();
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pusher_sends_v1_and_v2_signatures_and_canonical_paths_for_all_endpoints() {
+        assert_pusher_http_contracts("root", "", "");
+        assert_pusher_http_contracts("prefixed-slash", "/relay/", "/relay");
+        assert_pusher_http_contracts("prefixed-noslash", "/relay", "/relay");
+    }
+
+    #[test]
+    fn push_payloads_match_strict_relay_schemas() {
+        use std::collections::BTreeSet;
+        let device = Device {
+            device: "dev-1".into(),
+            relay: "https://relay.example.com".into(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Phone".into(),
+        };
+
+        // 1. POST /v1/push payload schema across all NoticeKind variants + None
+        let expected_push_keys: BTreeSet<&str> = [
+            "body",
+            "device",
+            "host",
+            "pane",
+            "permission",
+            "seq",
+            "title",
+        ]
+        .into_iter()
+        .collect();
+        for (kind, permission) in [
+            (Some(NoticeKind::Permission), Some(9)),
+            (Some(NoticeKind::NeedsInput), None),
+            (Some(NoticeKind::Done), None),
+            (Some(NoticeKind::Error), None),
+            (None, None),
+            (None, Some(9)),
+        ] {
+            let raw = body(
+                &device,
+                &Notice {
+                    pane: 3,
+                    title: "Claude Code".into(),
+                    permission,
+                    kind,
+                },
+                42,
+            );
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let obj = v.as_object().unwrap();
+            let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+            assert_eq!(
+                keys, expected_push_keys,
+                "kind={kind:?} perm={permission:?}"
+            );
+            assert!(obj["device"].is_string());
+            assert!(obj["host"].is_string());
+            assert!(obj["pane"].is_u64());
+            assert!(obj["title"].is_string());
+            assert!(obj["body"].is_string());
+            assert_eq!(obj["seq"].as_u64(), Some(42));
+            match permission {
+                Some(p) => assert_eq!(obj["permission"].as_u64(), Some(p)),
+                None => assert!(obj["permission"].is_null()),
+            }
+        }
+
+        // 2. POST /v1/activity payload schema for update/end and Some/None permission
+        let expected_activity_keys: BTreeSet<&str> =
+            ["device", "event", "host", "pane", "state", "token"]
+                .into_iter()
+                .collect();
+        let expected_state_keys: BTreeSet<&str> =
+            ["agent", "permission", "since", "status", "title"]
+                .into_iter()
+                .collect();
+        for (end, expected_event, permission) in [
+            (false, "update", Some(7)),
+            (false, "update", None),
+            (true, "end", None),
+        ] {
+            let raw = activity_body(
+                &device,
+                "ab12cd",
+                3,
+                &ActivityState {
+                    agent: "Claude Code".into(),
+                    status: if permission.is_some() {
+                        "permission".into()
+                    } else if end {
+                        "ended".into()
+                    } else {
+                        "working".into()
+                    },
+                    title: "thurm".into(),
+                    since: 1_700_000_000,
+                    permission,
+                },
+                end,
+            );
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let obj = v.as_object().unwrap();
+            let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+            assert_eq!(keys, expected_activity_keys);
+            assert!(obj["device"].is_string());
+            assert!(obj["host"].is_string());
+            assert_eq!(obj["pane"].as_u64(), Some(3));
+            assert!(obj["token"].is_string());
+            assert_eq!(obj["event"].as_str(), Some(expected_event));
+
+            let state_obj = obj["state"].as_object().unwrap();
+            let state_keys: BTreeSet<&str> = state_obj.keys().map(String::as_str).collect();
+            assert_eq!(state_keys, expected_state_keys);
+            assert!(state_obj["agent"].is_string());
+            assert!(state_obj["status"].is_string());
+            assert!(state_obj["title"].is_string());
+            assert_eq!(state_obj["since"].as_u64(), Some(1_700_000_000));
+            match permission {
+                Some(p) => assert_eq!(state_obj["permission"].as_u64(), Some(p)),
+                None => assert!(state_obj["permission"].is_null()),
+            }
+        }
+
+        // 3. POST /v1/read payload schema
+        let expected_read_keys: BTreeSet<&str> =
+            ["device", "host", "pane", "seq"].into_iter().collect();
+        let raw = read_body(&device, 3, 41);
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let obj = v.as_object().unwrap();
+        let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        assert_eq!(keys, expected_read_keys);
+        assert!(obj["device"].is_string());
+        assert!(obj["host"].is_string());
+        assert_eq!(obj["pane"].as_u64(), Some(3));
+        assert_eq!(obj["seq"].as_u64(), Some(41));
+        assert!(!obj["seq"].is_null());
+    }
+
+    #[test]
+    fn post_status_and_header_contract_and_no_redirect_leak() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        let start_fixed_server = |raw_response: &'static str| -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { return };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; len];
+                    let _ = reader.read_exact(&mut body);
+                    let _ = stream.write_all(raw_response.as_bytes());
+                }
+            });
+            url
+        };
+
+        let agent = http_agent();
+        let make_device = |relay: String| Device {
+            device: "dev-1".into(),
+            relay,
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Phone".into(),
+        };
+
+        // 404 & 410 with X-Thurm-Device: unknown (and uppercase UNKNOWN) -> Gone
+        for resp in [
+            "HTTP/1.1 404 Not Found\r\nX-Thurm-Device: unknown\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 410 Gone\r\nX-Thurm-Device: UNKNOWN\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ] {
+            let dev = make_device(start_fixed_server(resp));
+            for path in ["/v1/push", "/v1/read", "/v1/activity"] {
+                let res = post(&agent, &dev, path, "{}");
+                assert!(matches!(res, Err(PostError::Gone)), "{path}: {res:?}");
+            }
+        }
+
+        // 404 & 410 without X-Thurm-Device: unknown -> Other
+        for resp in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 410 Gone\r\nX-Thurm-Device: other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ] {
+            let dev = make_device(start_fixed_server(resp));
+            for path in ["/v1/push", "/v1/read", "/v1/activity"] {
+                let res = post(&agent, &dev, path, "{}");
+                assert!(matches!(res, Err(PostError::Other(_))), "{path}: {res:?}");
+            }
+        }
+
+        // 404 & 410 with X-Thurm-Activity: unknown -> ActivityGone on /v1/activity, Other on /v1/push & /v1/read
+        for resp in [
+            "HTTP/1.1 404 Not Found\r\nX-Thurm-Activity: unknown\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 410 Gone\r\nX-Thurm-Activity: UNKNOWN\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ] {
+            let dev = make_device(start_fixed_server(resp));
+            let res = post(&agent, &dev, "/v1/activity", "{}");
+            assert!(matches!(res, Err(PostError::ActivityGone)), "{res:?}");
+            for path in ["/v1/push", "/v1/read"] {
+                let res = post(&agent, &dev, path, "{}");
+                assert!(matches!(res, Err(PostError::Other(_))), "{path}: {res:?}");
+            }
+        }
+
+        // 404 with BOTH X-Thurm-Device: unknown and X-Thurm-Activity: unknown on /v1/activity -> Gone
+        let both_dev = make_device(start_fixed_server(
+            "HTTP/1.1 404 Not Found\r\nX-Thurm-Device: unknown\r\nX-Thurm-Activity: unknown\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ));
+        let res = post(&agent, &both_dev, "/v1/activity", "{}");
+        assert!(matches!(res, Err(PostError::Gone)), "{res:?}");
+
+        // 302 redirect to a second local TCP listener -> Other, zero connections to target
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_url = format!("http://127.0.0.1:{}", target.local_addr().unwrap().port());
+        let (target_tx, target_rx) = crossbeam_channel::bounded::<()>(1);
+        std::thread::spawn(move || {
+            if target.accept().is_ok() {
+                let _ = target_tx.send(());
+            }
+        });
+
+        let redirect_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_url = format!(
+            "http://127.0.0.1:{}",
+            redirect_listener.local_addr().unwrap().port()
+        );
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {target_url}/v1/push\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let redir_dev = make_device(redirect_url);
+        let res = post(&agent, &redir_dev, "/v1/push", "{}");
+        assert!(matches!(res, Err(PostError::Other(_))), "{res:?}");
+        assert!(
+            target_rx.recv_timeout(Duration::from_millis(250)).is_err(),
+            "redirect target must receive zero connections"
+        );
     }
 }
