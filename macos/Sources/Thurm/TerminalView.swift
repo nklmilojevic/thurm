@@ -3,18 +3,51 @@ import QuartzCore
 import QuickLookUI
 import CThurm
 
+private final class TerminalViewTeardown: @unchecked Sendable {
+    // Synchronizes teardown state (transfers, owned temp files, Quick Look hold) between MainActor mutations and `deinit`.
+    private let lock = NSLock()
+    private var ownedUploadURLs: [URL] = []
+    private var transfers: [PaneTransfer] = []
+    private var preview: (cache: RemoteFileCache, url: URL)?
+
+    func setTransfers(_ transfers: [PaneTransfer], ownedURLs: [URL]) {
+        lock.lock()
+        self.transfers = transfers
+        self.ownedUploadURLs = ownedURLs
+        lock.unlock()
+    }
+
+    func setPreview(_ url: URL?, cache: RemoteFileCache?) {
+        lock.lock()
+        self.preview = url.flatMap { u in cache.map { ($0, u) } }
+        lock.unlock()
+    }
+
+    func take() -> (ownedURLs: [URL], transfers: [PaneTransfer], preview: (cache: RemoteFileCache, url: URL)?) {
+        lock.lock()
+        defer { lock.unlock() }
+        let out = (ownedUploadURLs, transfers, preview)
+        ownedUploadURLs = []
+        transfers = []
+        preview = nil
+        return out
+    }
+}
+
 /// One terminal pane: a CAMetalLayer backed view that renders the daemon's grid and forwards
 /// keyboard (NSTextInputClient, IME), mouse and scroll input.
-final class TerminalView: NSView, NSTextInputClient {
+@MainActor
+final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     typealias UploadPlan = TerminalUploadPlan
 
     let pane: PaneKey
 
     let renderer = TerminalRenderer()
     var shaper: FontShaper?
-    private var frameLink: CADisplayLink?
+    // DisplayLink / Timer / DispatchWorkItem teardown handles invalidated synchronously in `deinit`.
+    private nonisolated(unsafe) var frameLink: CADisplayLink?
     /// Wakes the paused display link for the next cursor blink phase.
-    private var blinkTimer: Timer?
+    private nonisolated(unsafe) var blinkTimer: Timer?
     /// Force a redraw on the next display refresh.
     var needsRender = true {
         didSet { if needsRender { wakeLink() } }
@@ -28,7 +61,8 @@ final class TerminalView: NSView, NSTextInputClient {
     private(set) var hasDrawn = false
     /// The daemon didn't answer a resize in time: draw the frame we have at the new size.
     private(set) var resizeTimedOut = false
-    private var resizeFrameTimeout: DispatchWorkItem?
+    // DispatchWorkItem teardown handle cancelled synchronously in `deinit`.
+    private nonisolated(unsafe) var resizeFrameTimeout: DispatchWorkItem?
     /// Counts delivered window notifications (used by tests to guard against duplicate observers).
     private(set) var windowNotificationCount = 0
     private(set) var cols = 0
@@ -63,11 +97,13 @@ final class TerminalView: NSView, NSTextInputClient {
     var hoverSpan: (row: Int, start: Int, end: Int)?
 
     // Preview & transfer test hooks / state.
+    private nonisolated let teardown = TerminalViewTeardown()
     var previewURL: URL? {
         // A remote file stays in the cache while Quick Look shows it.
         didSet {
             guard previewURL != oldValue else { return }
             previewCache.switchHeld(from: oldValue, to: previewURL)
+            teardown.setPreview(previewURL, cache: previewURL == nil ? nil : previewCache)
         }
     }
     weak var previewPanel: QLPreviewPanel?
@@ -102,17 +138,25 @@ final class TerminalView: NSView, NSTextInputClient {
     var markedLabel: NSTextField?
     var toastView: NSView?
     /// The transfers under way from this pane, the first shown in the toast, and that toast.
-    var transfers: [PaneTransfer] = []
+    var transfers: [PaneTransfer] = [] {
+        didSet { syncTeardownTransfers() }
+    }
     var transferToast: (box: NSView, label: NSTextField)?
     /// Batches waiting for the one being sent: each goes when the one before it ends, so their
     /// paths are typed in the order they were dropped.
     /// `owned`: a file made here for the batch (a pasted image), deleted when the batch ends.
     var uploadQueue: [(files: [(path: String, name: String?)], what: String, item: PaneTransfer,
-                       owned: URL?)] = []
+                       owned: URL?)] = [] {
+        didSet { syncTeardownTransfers() }
+    }
     var uploading = false
     var restoredToastShown = false
     var progressBar: ProgressBarView?
     var offlineOverlay: OfflineOverlay?
+
+    private func syncTeardownTransfers() {
+        teardown.setTransfers(transfers, ownedURLs: uploadQueue.compactMap(\.owned))
+    }
 
     init(pane: PaneKey) {
         self.pane = pane
@@ -136,8 +180,23 @@ final class TerminalView: NSView, NSTextInputClient {
         blinkTimer?.invalidate()
         resizeFrameTimeout?.cancel()
         NotificationCenter.default.removeObserver(self)
-        endTransfers()
-        if let previewURL { previewCache.release(previewURL) }
+        let state = teardown.take()
+        for url in state.ownedURLs { try? FileManager.default.removeItem(at: url) }
+        if !state.transfers.isEmpty || state.preview != nil {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    for transfer in state.transfers { transfer.cancel() }
+                    if let preview = state.preview { preview.cache.release(preview.url) }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        for transfer in state.transfers { transfer.cancel() }
+                        if let preview = state.preview { preview.cache.release(preview.url) }
+                    }
+                }
+            }
+        }
     }
 
     // MARK: Layer
@@ -613,7 +672,7 @@ final class TerminalView: NSView, NSTextInputClient {
         let elapsed = CACurrentMediaTime() - blinkEpoch
         let next = TerminalRenderPolicy.nextBlinkDelay(elapsed: elapsed)
         let timer = Timer(timeInterval: next + 0.001, repeats: false) { [weak self] _ in
-            self?.wakeLink()
+            MainActor.assumeIsolated { self?.wakeLink() }
         }
         RunLoop.main.add(timer, forMode: .common)
         blinkTimer = timer
@@ -689,10 +748,12 @@ final class TerminalView: NSView, NSTextInputClient {
         }
         renderScheduled = true
         DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
-            guard let self else { return }
-            self.renderScheduled = false
-            guard self.window != nil, self.subscribed, !self.isHiddenOrHasHiddenAncestor else { return }
-            if Core.shared.takeDirty(self.pane) { self.renderNow() }
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.renderScheduled = false
+                guard self.window != nil, self.subscribed, !self.isHiddenOrHasHiddenAncestor else { return }
+                if Core.shared.takeDirty(self.pane) { self.renderNow() }
+            }
         }
     }
 

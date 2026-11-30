@@ -3,6 +3,7 @@ import QuartzCore
 
 /// Stable host container inside `TabSplitViewController`'s main pane so switching tabs or
 /// workspaces swaps one `TabContentView` subview in place without rebuilding the split view.
+@MainActor
 private final class TabContentHostView: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
@@ -22,6 +23,7 @@ private final class TabContentHostView: NSView {
 }
 
 /// Split view hosting the sidebar next to the active tab's split tree.
+@MainActor
 final class TabSplitViewController: NSSplitViewController {
     /// New windows open with the sidebar the way it was last toggled (Cmd+B).
     private static var collapsedByDefault = false
@@ -32,7 +34,8 @@ final class TabSplitViewController: NSSplitViewController {
     private(set) weak var mountedContent: TabContentView?
     /// `window.sidebar_width` as last applied, so a reload moves the divider only when it changed.
     private var configuredWidth: CGFloat
-    private var collapseObservation: NSKeyValueObservation?
+    // KVO token invalidated synchronously in `deinit`.
+    private nonisolated(unsafe) var collapseObservation: NSKeyValueObservation?
 
     init(content: TabContentView, width: CGFloat) {
         configuredWidth = width
@@ -52,8 +55,10 @@ final class TabSplitViewController: NSSplitViewController {
         setContent(content)
         // Also follows divider gestures and the state copied when switching tabs/workspaces.
         collapseObservation = side.observe(\.isCollapsed) { [weak self] _, _ in
-            self?.syncSidebarToolbar()
-            self?.sidebar.syncAgeTimer()
+            MainActor.assumeIsolated {
+                self?.syncSidebarToolbar()
+                self?.sidebar.syncAgeTimer()
+            }
         }
     }
 
@@ -182,13 +187,15 @@ final class TabSplitViewController: NSSplitViewController {
             ctx.timingFunction = Motion.timingFunction
             side.animator().isCollapsed = collapse
         }, completionHandler: { [weak self] in
-            if !collapse { self?.placeDivider() }
-            self?.togglingSidebar = false
-            self?.syncSidebarToolbar()
-            self?.view.layoutSubtreeIfNeeded()
-            self?.sidebar.holdReloads = false
-            self?.sidebar.syncAgeTimer()
-            panes.forEach { $0.holdGridSize = false }
+            MainActor.assumeIsolated {
+                if !collapse { self?.placeDivider() }
+                self?.togglingSidebar = false
+                self?.syncSidebarToolbar()
+                self?.view.layoutSubtreeIfNeeded()
+                self?.sidebar.holdReloads = false
+                self?.sidebar.syncAgeTimer()
+                panes.forEach { $0.holdGridSize = false }
+            }
         })
     }
 
@@ -217,6 +224,7 @@ final class TabSplitViewController: NSSplitViewController {
 
 /// A group's heading in the tab list. Its label starts where the workspace title above it does,
 /// wherever the outline places the row.
+@MainActor
 final class SidebarHeadingView: NSView {
     static let height: CGFloat = 22
     /// A host's header, in the list by host.
@@ -294,6 +302,7 @@ final class SidebarHeadingView: NSView {
 
 /// "New Workspace on <host>" under a connected host without one: a plus and the title, quieter
 /// than a tab.
+@MainActor
 final class NewWorkspaceRowView: NSView {
     static let height: CGFloat = 28
     private let icon = NSImageView()
@@ -343,6 +352,7 @@ final class NewWorkspaceRowView: NSView {
 }
 
 /// The sidebar's outline: Return, Enter or Space opens the selected row, as a click does.
+@MainActor
 final class SidebarOutlineView: NSOutlineView {
     var activate: (() -> Void)?
     /// Runs right after `super.mouseDown(with:)` completes so post-click responder updates in
@@ -367,6 +377,7 @@ final class SidebarOutlineView: NSOutlineView {
 
 /// A sidebar row whose selection is a capsule in the chrome's colors, like the tab strip's
 /// selected tab. Its table highlights nothing itself (`selectionHighlightStyle = .none`).
+@MainActor
 final class SidebarRowView: NSTableRowView {
     override var isSelected: Bool {
         didSet { if isSelected != oldValue { needsDisplay = true } }
@@ -401,6 +412,7 @@ final class SidebarRowView: NSTableRowView {
 
 /// Single-line label that optionally fades its trailing edge instead of truncating with an
 /// ellipsis when its text overflows the available width.
+@MainActor
 final class FadingLabelView: NSView {
     static let fadeWidth: CGFloat = 22
 
@@ -481,6 +493,7 @@ final class FadingLabelView: NSView {
 /// One sidebar row: icon tile with a status dot, title over branch/diff (or directory) and the
 /// progress bar, working dots and the Cmd+N hint (shown while Command is held). In compact mode
 /// (`window.sidebar_compact`), it collapses to a single line with just the icon and fading title.
+@MainActor
 final class TabRowView: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("TabRow")
     static let normalHeight: CGFloat = 40
@@ -717,9 +730,10 @@ final class TabRowView: NSTableCellView {
 
 /// Whether Command alone has been held a moment, for the sidebar's Cmd+N hints. The delay keeps
 /// them from flashing on every Command shortcut.
+@MainActor
 final class CommandHold {
     static let shared = CommandHold()
-    static let changed = Notification.Name("ThurmCommandHoldChanged")
+    nonisolated static let changed = Notification.Name("ThurmCommandHoldChanged")
     private(set) var held = false {
         didSet { if held != oldValue { NotificationCenter.default.post(name: Self.changed, object: self) } }
     }
@@ -730,7 +744,7 @@ final class CommandHold {
     private convenience init() {
         self.init { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: $0) }
         NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
-            self?.update(event.type, event.modifierFlags)
+            MainActor.assumeIsolated { self?.update(event.type, event.modifierFlags) }
             return event
         }
     }
@@ -739,7 +753,9 @@ final class CommandHold {
         self.schedule = schedule
         // Posted on the main thread, so the reset runs there without a hop.
         NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
-                                               object: nil, queue: nil) { [weak self] _ in self?.reset() }
+                                               object: nil, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reset() }
+        }
     }
 
     func update(_ type: NSEvent.EventType, _ flags: NSEvent.ModifierFlags) {
@@ -765,6 +781,7 @@ final class CommandHold {
 /// each dot's opacity, so the render server runs it: no timer, no redraw, nothing per frame on
 /// the main thread. It runs only while shown in a window, at a capped frame rate, and stands
 /// still under reduce motion. Hidden, it takes no width.
+@MainActor
 final class WorkingDots: NSView {
     static let size: CGFloat = 3.5
     static let gap: CGFloat = 2.5
@@ -890,6 +907,7 @@ final class WorkingDots: NSView {
     }
 }
 
+@MainActor
 final class SidebarRootView: NSView {
     var onWindowChange: (() -> Void)?
     var onHierarchyOrVisibilityChange: (() -> Void)?

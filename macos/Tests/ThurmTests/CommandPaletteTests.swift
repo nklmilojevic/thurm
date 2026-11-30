@@ -2,12 +2,19 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class CommandPaletteTests: XCTestCase {
-    private var palette = CommandPalette()
+    private var palette: CommandPalette!
 
-    override func tearDown() {
-        palette.close()
-        super.tearDown()
+    override func setUp() async throws {
+        try await super.setUp()
+        palette = CommandPalette()
+    }
+
+    override func tearDown() async throws {
+        palette?.close()
+        palette = nil
+        try await super.tearDown()
     }
 
     private func descendant<T: NSView>(_ type: T.Type, in view: NSView) -> T? {

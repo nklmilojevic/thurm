@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class TerminalShellEscapeTests: XCTestCase {
     private var shells: [String] {
         var list = ["/bin/sh", "/bin/bash", "/bin/zsh"]

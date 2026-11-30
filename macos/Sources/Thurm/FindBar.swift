@@ -2,6 +2,7 @@ import AppKit
 
 /// Scrollback search overlay (Cmd+F). Enter searches backwards (older output), Shift+Enter
 /// forwards, Esc closes and clears the search.
+@MainActor
 final class FindBar: NSView, NSSearchFieldDelegate {
     weak var content: TabContentView?
 

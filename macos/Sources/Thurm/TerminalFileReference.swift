@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 
 /// A file reference from the clicked terminal cell.
-enum TerminalFileReference: Equatable {
+enum TerminalFileReference: Equatable, Sendable {
     case path(String)
     case fileURL(URL)
 
@@ -155,7 +155,7 @@ enum TerminalFileReference: Equatable {
     }
 }
 
-enum FilePreviewError: Error, LocalizedError {
+enum FilePreviewError: Error, LocalizedError, Sendable {
     case remote, invalid, noDirectory, missing, unsupported, unreadable
 
     var errorDescription: String? {
@@ -177,6 +177,7 @@ enum FilePreviewError: Error, LocalizedError {
 /// An entry is a directory per host and path. Each fetched copy goes in a folder of its own
 /// inside it (`c-<id>/<name>`), and `.current` names the one in use: a refresh never replaces a
 /// file Quick Look is showing, and a copy it shows is deleted only once let go. Main thread only.
+@MainActor
 final class RemoteFileCache {
     static let shared = RemoteFileCache()
 
@@ -626,7 +627,7 @@ final class RemoteFileCache {
         use(entry)
         var cancel: (() -> Void)?
         var tooMuch = false
-        let onProgress: (TransferProgress) -> Void = { [self] p in
+        let onProgress: @MainActor @Sendable (TransferProgress) -> Void = { [self] p in
             // The size is known from the first report: it is reserved, and must fit beside the
             // rest, or the download stops.
             progress(p)
@@ -678,7 +679,7 @@ final class RemoteFileCache {
     }
 }
 
-enum RemoteFileError: Error, LocalizedError, Equatable {
+enum RemoteFileError: Error, LocalizedError, Equatable, Sendable {
     case failed(String)
     /// Its request was cancelled.
     case cancelled

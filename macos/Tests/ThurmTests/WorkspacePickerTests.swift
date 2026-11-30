@@ -2,25 +2,28 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class WorkspacePickerTests: XCTestCase {
-    private let manager = SessionManager.shared
+    private var manager: SessionManager { SessionManager.shared }
     private var savedWorkspaces: [Workspace] = []
     private var controller: TerminalWindowController?
-    private var picker = WorkspacePicker()
+    private var picker: WorkspacePicker!
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
+        picker = WorkspacePicker()
         savedWorkspaces = manager.workspaces
     }
 
-    override func tearDown() {
-        picker.close()
+    override func tearDown() async throws {
+        picker?.close()
+        picker = nil
         controller?.closingWithoutConfirmation = true
         controller?.window?.close()
         controller = nil
         manager.workspaces = savedWorkspaces
-        super.tearDown()
+        try await super.tearDown()
     }
 
     func testFilteringByNameOrRemoteHostPreservesWorkspaceShortcuts() {

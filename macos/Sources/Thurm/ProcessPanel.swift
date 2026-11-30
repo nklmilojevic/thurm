@@ -3,6 +3,7 @@ import AppKit
 /// Shell > Processes & Ports: what runs in every pane and which TCP ports it listens on (dev
 /// servers, databases). Click a row to focus its pane; double-click one with a port to open
 /// http://localhost:PORT, through a forward for a remote host's.
+@MainActor
 final class ProcessPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     static let shared = ProcessPanel()
 
@@ -25,7 +26,9 @@ final class ProcessPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         refresh()
         panel?.makeKeyAndOrderFront(nil)
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refresh() }
+        timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
     }
 
     private func build() {

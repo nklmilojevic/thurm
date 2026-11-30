@@ -30,7 +30,7 @@ extension FontSettings {
 }
 
 /// One positioned glyph of a shaped row.
-struct ShapedGlyph {
+struct ShapedGlyph: Sendable {
     /// Grid column of the glyph's cluster.
     var col: Int
     /// Pixel offset from the column's left edge (non zero for ligature pieces and marks).
@@ -45,21 +45,25 @@ struct ShapedGlyph {
 }
 
 /// Cache key for shaped rows: per cell scalar + style bits, plus grapheme clusters.
-struct ShapeKey: Hashable {
+struct ShapeKey: Hashable, Sendable {
     var cells: [UInt32]
     var clusters: [Int: String]
 }
 
 /// Fonts, cell metrics, shaping (CoreText, with ligatures and fallback) and the glyph atlas for
 /// one backing scale factor. All metrics are in device pixels.
-final class FontShaper {
+final class FontShaper: MacOSMainActor {
     // MARK: Shared instances (one per backing scale)
 
     private static var instances: [CGFloat: FontShaper] = [:]
 
     /// The current font settings and size (points), read when an instance is made. The app
     /// sets it at launch.
+    #if os(macOS)
+    static var settings: (@MainActor () -> (any FontSettings, CGFloat))?
+    #else
     static var settings: (() -> (any FontSettings, CGFloat))?
+    #endif
 
     static func shared(scale: CGFloat) -> FontShaper? {
         let s = max(1, scale)
@@ -94,10 +98,10 @@ final class FontShaper {
     }
 
     /// Family of the bundled icon font (Resources/fonts/SymbolsNerdFontMono-Regular.ttf).
-    static let symbolsFamily = "Symbols Nerd Font Mono"
+    nonisolated static let symbolsFamily = "Symbols Nerd Font Mono"
 
     /// Makes the fonts shipped in the app bundle available to this process.
-    static func registerBundledFonts() {
+    nonisolated static func registerBundledFonts() {
         guard let dir = Bundle.main.resourceURL?.appendingPathComponent("fonts"),
               let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
         else { return }
@@ -135,8 +139,8 @@ final class FontShaper {
     private var rowCache: [ShapeKey: [ShapedGlyph]] = [:]
     private var oldRowCache: [ShapeKey: [ShapedGlyph]] = [:]
     private var rowCacheBytes = 0
-    private static let rowCacheGeneration = 4096
-    private static let rowCacheGenerationBytes = 6 << 20
+    nonisolated private static let rowCacheGeneration = 4096
+    nonisolated private static let rowCacheGenerationBytes = 6 << 20
     private var boxCache: [UInt32: [BoxRect]] = [:]
     private let fontAttributeKey = NSAttributedString.Key(rawValue: kCTFontAttributeName as String)
 
@@ -194,7 +198,7 @@ final class FontShaper {
     // MARK: Font construction
 
     /// OpenType feature settings: "calt" / "+calt" enable, "-calt" disable, "cv01=2" value.
-    static func featureSettings(_ list: [String]) -> [[String: Any]] {
+    nonisolated static func featureSettings(_ list: [String]) -> [[String: Any]] {
         var out: [[String: Any]] = []
         for raw in list {
             var tag = raw.trimmingCharacters(in: .whitespaces)
@@ -219,7 +223,7 @@ final class FontShaper {
     }
 
     /// OpenType features and the fallback cascade (user fallbacks, then the bundled icons).
-    private static func extraAttributes(config: any FontSettings) -> [String: Any] {
+    nonisolated private static func extraAttributes(config: any FontSettings) -> [String: Any] {
         var attrs: [String: Any] = [:]
         let features = featureSettings(config.fontFeatures)
         if !features.isEmpty { attrs[kCTFontFeatureSettingsAttribute as String] = features }
@@ -235,12 +239,12 @@ final class FontShaper {
 
     /// A family ("TX02 Nerd Font") or a single face by its full or PostScript name
     /// ("TX-02 Retina ExtraCondensed"), like Ghostty's font-family. Nil when not installed.
-    private static func resolve(_ name: String, size: CGFloat, extra: [String: Any]) -> CTFont? {
+    nonisolated private static func resolve(_ name: String, size: CGFloat, extra: [String: Any]) -> CTFont? {
         return resolveWithDescriptor(name, size: size, extra: extra)?.0
     }
 
-    private static func resolveWithDescriptor(_ name: String, size: CGFloat,
-                                              extra: [String: Any]) -> (CTFont, CTFontDescriptor)? {
+    nonisolated private static func resolveWithDescriptor(_ name: String, size: CGFloat,
+                                                          extra: [String: Any]) -> (CTFont, CTFontDescriptor)? {
         let same = { (a: String, b: String) in a.caseInsensitiveCompare(b) == .orderedSame }
         var byFamily = extra
         byFamily[kCTFontFamilyNameAttribute as String] = name
@@ -265,7 +269,7 @@ final class FontShaper {
 
     #if canImport(AppKit)
     /// The terminal font as an NSFont (point size), for UI that should match the grid.
-    static func terminalFont(config: any FontSettings, size: CGFloat) -> NSFont {
+    nonisolated static func terminalFont(config: any FontSettings, size: CGFloat) -> NSFont {
         let (font, _, _) = makeBaseFont(config: config, pixelSize: size)
         return font as NSFont
     }
@@ -273,8 +277,8 @@ final class FontShaper {
 
     /// Resolves the configured font (then the fallbacks, then Menlo), with features and the
     /// fallback cascade list applied, and whether it is the face `fontStyle` names.
-    private static func makeBaseFont(config: any FontSettings,
-                                     pixelSize: CGFloat) -> (CTFont, CTFontDescriptor, styled: Bool) {
+    nonisolated private static func makeBaseFont(config: any FontSettings,
+                                                 pixelSize: CGFloat) -> (CTFont, CTFontDescriptor, styled: Bool) {
         let extra = extraAttributes(config: config)
         if let style = config.fontStyle,
            let (font, desc) = face(config.fontFamily, style: style, size: pixelSize, extra: extra) {
@@ -298,10 +302,10 @@ final class FontShaper {
     }
 
     /// The traits that pick a style face: italic alone must not come out bold.
-    private static let styleTraits: CTFontSymbolicTraits = [.traitBold, .traitItalic]
+    nonisolated private static let styleTraits: CTFontSymbolicTraits = [.traitBold, .traitItalic]
 
-    private static func variant(of base: CTFont, descriptor: CTFontDescriptor,
-                                traits: CTFontSymbolicTraits, size: CGFloat) -> CTFont {
+    nonisolated private static func variant(of base: CTFont, descriptor: CTFontDescriptor,
+                                            traits: CTFontSymbolicTraits, size: CGFloat) -> CTFont {
         if let desc = CTFontDescriptorCreateCopyWithSymbolicTraits(descriptor, traits, styleTraits) {
             let font = CTFontCreateWithFontDescriptor(desc, size, nil)
             if CTFontGetSymbolicTraits(font).contains(traits) { return font }
@@ -313,35 +317,35 @@ final class FontShaper {
     }
 
     /// The faces of an installed family.
-    static func faces(ofFamily family: String) -> [CTFontDescriptor] {
+    nonisolated static func faces(ofFamily family: String) -> [CTFontDescriptor] {
         let desc = CTFontDescriptorCreateWithAttributes([kCTFontFamilyNameAttribute as String: family] as CFDictionary)
         let mandatory = Set([kCTFontFamilyNameAttribute as String]) as CFSet
         return CTFontDescriptorCreateMatchingFontDescriptors(desc, mandatory) as? [CTFontDescriptor] ?? []
     }
 
-    static func styleName(_ desc: CTFontDescriptor) -> String {
+    nonisolated static func styleName(_ desc: CTFontDescriptor) -> String {
         CTFontDescriptorCopyAttribute(desc, kCTFontStyleNameAttribute) as? String ?? ""
     }
 
-    private static func traitValue(_ desc: CTFontDescriptor, _ key: CFString) -> Double {
+    nonisolated private static func traitValue(_ desc: CTFontDescriptor, _ key: CFString) -> Double {
         let traits = CTFontDescriptorCopyAttribute(desc, kCTFontTraitsAttribute) as? [String: Any]
         return (traits?[key as String] as? NSNumber)?.doubleValue ?? 0
     }
 
-    private static func symbolicTraits(_ desc: CTFontDescriptor) -> CTFontSymbolicTraits {
+    nonisolated private static func symbolicTraits(_ desc: CTFontDescriptor) -> CTFontSymbolicTraits {
         let traits = CTFontDescriptorCopyAttribute(desc, kCTFontTraitsAttribute) as? [String: Any]
         return CTFontSymbolicTraits(rawValue: (traits?[kCTFontSymbolicTrait as String] as? NSNumber)?.uint32Value ?? 0)
     }
 
     /// The words of a style name that tell faces of one weight and slant apart ("Retina
     /// ExtraCondensed Oblique" → retina, extracondensed).
-    private static func styleWords(_ desc: CTFontDescriptor) -> Set<String> {
+    nonisolated private static func styleWords(_ desc: CTFontDescriptor) -> Set<String> {
         let words = styleName(desc).lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
         return Set(words).subtracting(["italic", "oblique", "regular"])
     }
 
     /// A face by its PostScript name, with the features and the fallback cascade.
-    private static func named(_ desc: CTFontDescriptor, size: CGFloat, extra: [String: Any]) -> (CTFont, CTFontDescriptor)? {
+    nonisolated private static func named(_ desc: CTFontDescriptor, size: CGFloat, extra: [String: Any]) -> (CTFont, CTFontDescriptor)? {
         guard let name = CTFontDescriptorCopyAttribute(desc, kCTFontNameAttribute) as? String else { return nil }
         var attrs = extra
         attrs[kCTFontNameAttribute as String] = name
@@ -351,8 +355,8 @@ final class FontShaper {
 
     /// The face of `family` whose style name is `style`. Nil when the family has none (or
     /// `family` names a single face).
-    private static func face(_ family: String, style: String, size: CGFloat,
-                             extra: [String: Any]) -> (CTFont, CTFontDescriptor)? {
+    nonisolated private static func face(_ family: String, style: String, size: CGFloat,
+                                         extra: [String: Any]) -> (CTFont, CTFontDescriptor)? {
         let match = faces(ofFamily: family).first {
             styleName($0).caseInsensitiveCompare(style) == .orderedSame
         }
@@ -364,14 +368,14 @@ final class FontShaper {
     }
 
     /// Core Text's weight trait of a Bold face (`NSFont.Weight.bold`).
-    private static let boldWeight = 0.4
+    nonisolated private static let boldWeight = 0.4
 
     /// The face of `base`'s family with `traits` most like `base`: the same width (by its trait,
     /// then by the words of its style name, as TX-02's Condensed and ExtraCondensed share one
     /// width trait), then the weight nearest to `base`'s, or to bold for bold. Italic must match;
     /// a face asked for bold must be bold. Nil when the family has no such face.
-    static func sibling(of base: CTFont, traits: CTFontSymbolicTraits, size: CGFloat,
-                        extra: [String: Any]) -> CTFont? {
+    nonisolated static func sibling(of base: CTFont, traits: CTFontSymbolicTraits, size: CGFloat,
+                                    extra: [String: Any]) -> CTFont? {
         let baseDesc = CTFontCopyFontDescriptor(base)
         let words = styleWords(baseDesc)
         let width = traitValue(baseDesc, kCTFontWidthTrait)
@@ -422,7 +426,7 @@ final class FontShaper {
 
     /// The scalar that takes part in shaping for `cell`; 32 for anything drawn as blank
     /// (empty, hidden, control characters, procedural box drawing).
-    static func shapedScalar(_ cell: thurm_cell) -> UInt32 {
+    nonisolated static func shapedScalar(_ cell: thurm_cell) -> UInt32 {
         let ch = cell.ch
         if ch <= 32 || ch == 0x7F || cell.flags & CellFlag.hidden != 0 { return 32 }
         if ch > 0x10FFFF || (ch >= 0xD800 && ch <= 0xDFFF) { return 32 }

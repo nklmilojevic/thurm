@@ -301,25 +301,27 @@ extension TabContentView {
         var target: SplitDockTarget?
         window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown], timeout: NSEvent.foreverDuration,
                            mode: .eventTracking) { [weak self] e, stop in
-            guard let self, let e else {
-                stop.pointee = true
-                return
-            }
-            switch e.type {
-            case .leftMouseUp:
-                stop.pointee = true
-            case .keyDown:
-                guard e.keyCode == 53 else { return }
-                cancelled = true
-                stop.pointee = true
-            default:
-                let p = self.convert(e.locationInWindow, from: nil)
-                if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
-                moved = true
-                let tiled = self.showsHeaders ? self.splitArea : self.paneArea
-                edge = FloatingGeometry.edge(at: p, in: tiled)
-                target = edge == nil ? self.dockTarget(at: p, excluding: pane) : nil
-                self.dockIndicator.show(edge.map { FloatingGeometry.edgeRect($0, in: tiled) } ?? target?.rect)
+            MainActor.assumeIsolated {
+                guard let self, let e else {
+                    stop.pointee = true
+                    return
+                }
+                switch e.type {
+                case .leftMouseUp:
+                    stop.pointee = true
+                case .keyDown:
+                    guard e.keyCode == 53 else { return }
+                    cancelled = true
+                    stop.pointee = true
+                default:
+                    let p = self.convert(e.locationInWindow, from: nil)
+                    if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
+                    moved = true
+                    let tiled = self.showsHeaders ? self.splitArea : self.paneArea
+                    edge = FloatingGeometry.edge(at: p, in: tiled)
+                    target = edge == nil ? self.dockTarget(at: p, excluding: pane) : nil
+                    self.dockIndicator.show(edge.map { FloatingGeometry.edgeRect($0, in: tiled) } ?? target?.rect)
+                }
             }
         }
         dockIndicator.show(nil)
@@ -476,37 +478,40 @@ extension TabContentView {
         let sidebar = self.sidebar
         window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown],
                            timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] e, stop in
-            guard let self, let e, let i = self.floating.firstIndex(where: { $0.pane == pane && $0.minimized }) else {
-                stop.pointee = true
-                return
-            }
-            // The chip and where it would drop follow the pointer, up to where the button comes up.
-            func follow(_ p: CGPoint) {
-                let area = self.paneArea
-                dropped = startRect.offsetBy(dx: p.x - origin.x, dy: p.y - origin.y)
-                self.floating[i].chip = FloatingGeometry.chipFraction(
-                    of: FloatingGeometry.chipRect(FloatingGeometry.chipFraction(of: dropped, in: area),
-                                                  size: dropped.size, in: area), in: area)
-                let drop = sidebar?.cardDrop(at: self.convert(p, to: nil), for: pane)
-                tabGap = drop?.gap
-                sidebar?.showCardDrop(drop?.line)
-                self.needsLayout = true
-            }
-            switch e.type {
-            case .leftMouseUp:
-                released = self.convert(e.locationInWindow, from: nil)
-                if moved { follow(released) }
-                stop.pointee = true
-            case .keyDown:
-                guard e.keyCode == 53 else { return }
-                cancelled = true
-                self.floating[i].chip = start
-                stop.pointee = true
-            default:
-                let p = self.convert(e.locationInWindow, from: nil)
-                if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
-                moved = true
-                follow(p)
+            MainActor.assumeIsolated {
+                guard let self, let e, let i = self.floating.firstIndex(where: { $0.pane == pane && $0.minimized }) else {
+                    stop.pointee = true
+                    return
+                }
+                // The chip and where it would drop follow the pointer, up to where the button comes up.
+                @MainActor
+                func follow(_ p: CGPoint) {
+                    let area = self.paneArea
+                    dropped = startRect.offsetBy(dx: p.x - origin.x, dy: p.y - origin.y)
+                    self.floating[i].chip = FloatingGeometry.chipFraction(
+                        of: FloatingGeometry.chipRect(FloatingGeometry.chipFraction(of: dropped, in: area),
+                                                      size: dropped.size, in: area), in: area)
+                    let drop = sidebar?.cardDrop(at: self.convert(p, to: nil), for: pane)
+                    tabGap = drop?.gap
+                    sidebar?.showCardDrop(drop?.line)
+                    self.needsLayout = true
+                }
+                switch e.type {
+                case .leftMouseUp:
+                    released = self.convert(e.locationInWindow, from: nil)
+                    if moved { follow(released) }
+                    stop.pointee = true
+                case .keyDown:
+                    guard e.keyCode == 53 else { return }
+                    cancelled = true
+                    self.floating[i].chip = start
+                    stop.pointee = true
+                default:
+                    let p = self.convert(e.locationInWindow, from: nil)
+                    if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
+                    moved = true
+                    follow(p)
+                }
             }
         }
         sidebar?.showCardDrop(nil)
@@ -540,57 +545,59 @@ extension TabContentView {
         let sidebar = self.sidebar
         window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown, .flagsChanged],
                            timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] e, stop in
-            guard let self, let e, let i = self.floating.firstIndex(where: { $0.pane == pane }) else {
-                stop.pointee = true
-                return
-            }
-            switch e.type {
-            case .leftMouseUp:
-                stop.pointee = true
-            case .keyDown:
-                guard e.keyCode == 53 else { return }
-                cancelled = true
-                self.floating[i].frame = start.frame
-                stop.pointee = true
-            default:
-                let p = self.convert(e.type == .flagsChanged ? window.mouseLocationOutsideOfEventStream
-                                     : e.locationInWindow, from: nil)
-                if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
-                moved = true
-                let area = self.floatArea
-                let rect = startRect.offsetBy(dx: p.x - origin.x, dy: p.y - origin.y)
-                self.floating[i].frame = FloatingGeometry.fraction(of: FloatingGeometry.rect(
-                    FloatingGeometry.fraction(of: rect, in: area), in: area, minSize: self.minCardSize(self.floating[i])),
-                                                                   in: area)
-                let windowPoint = self.convert(p, to: nil)
-                let drop = sidebar?.cardDrop(at: windowPoint, for: pane)
-                tabGap = drop?.gap
-                sidebar?.showCardDrop(drop?.line)
-                let tiled = self.showsHeaders ? self.splitArea : self.paneArea
-                let tiledFrames = self.visibleFrames.filter { self.root.contains($0.0) && $0.0 != pane }
-                switch SplitLayoutGeometry.resolveCardDrop(
-                    point: p, tiledArea: tiled, hasSidebarDrop: tabGap != nil,
-                    commandPressed: e.modifierFlags.contains(.command), preferEdges: preferEdges,
-                    excluding: pane, tiledFrames: tiledFrames, gap: self.splitGap
-                ) {
-                case .dock(let resolved):
-                    target = resolved
-                    edge = nil
-                    self.dockIndicator.show(resolved.rect)
-                case .sidebarGap:
-                    target = nil
-                    edge = nil
-                    self.dockIndicator.show(nil)
-                case .edge(let dir):
-                    target = nil
-                    edge = dir
-                    self.dockIndicator.show(FloatingGeometry.edgeRect(dir, in: tiled))
-                case .freeMove:
-                    target = nil
-                    edge = nil
-                    self.dockIndicator.show(nil)
+            MainActor.assumeIsolated {
+                guard let self, let e, let i = self.floating.firstIndex(where: { $0.pane == pane }) else {
+                    stop.pointee = true
+                    return
                 }
-                self.needsLayout = true
+                switch e.type {
+                case .leftMouseUp:
+                    stop.pointee = true
+                case .keyDown:
+                    guard e.keyCode == 53 else { return }
+                    cancelled = true
+                    self.floating[i].frame = start.frame
+                    stop.pointee = true
+                default:
+                    let p = self.convert(e.type == .flagsChanged ? window.mouseLocationOutsideOfEventStream
+                                         : e.locationInWindow, from: nil)
+                    if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
+                    moved = true
+                    let area = self.floatArea
+                    let rect = startRect.offsetBy(dx: p.x - origin.x, dy: p.y - origin.y)
+                    self.floating[i].frame = FloatingGeometry.fraction(of: FloatingGeometry.rect(
+                        FloatingGeometry.fraction(of: rect, in: area), in: area, minSize: self.minCardSize(self.floating[i])),
+                                                                       in: area)
+                    let windowPoint = self.convert(p, to: nil)
+                    let drop = sidebar?.cardDrop(at: windowPoint, for: pane)
+                    tabGap = drop?.gap
+                    sidebar?.showCardDrop(drop?.line)
+                    let tiled = self.showsHeaders ? self.splitArea : self.paneArea
+                    let tiledFrames = self.visibleFrames.filter { self.root.contains($0.0) && $0.0 != pane }
+                    switch SplitLayoutGeometry.resolveCardDrop(
+                        point: p, tiledArea: tiled, hasSidebarDrop: tabGap != nil,
+                        commandPressed: e.modifierFlags.contains(.command), preferEdges: preferEdges,
+                        excluding: pane, tiledFrames: tiledFrames, gap: self.splitGap
+                    ) {
+                    case .dock(let resolved):
+                        target = resolved
+                        edge = nil
+                        self.dockIndicator.show(resolved.rect)
+                    case .sidebarGap:
+                        target = nil
+                        edge = nil
+                        self.dockIndicator.show(nil)
+                    case .edge(let dir):
+                        target = nil
+                        edge = dir
+                        self.dockIndicator.show(FloatingGeometry.edgeRect(dir, in: tiled))
+                    case .freeMove:
+                        target = nil
+                        edge = nil
+                        self.dockIndicator.show(nil)
+                    }
+                    self.needsLayout = true
+                }
             }
         }
         dockIndicator.show(nil)

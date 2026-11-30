@@ -4,7 +4,7 @@ import CThurm
 /// Selectable icons for `[[remote]]` hosts. Preset names map to SF Symbols on macOS; any other
 /// valid SF Symbol name works too (as `[programs]` does), falling back to `"globe"`.
 enum RemoteIcon {
-    struct Preset: Equatable, Identifiable {
+    struct Preset: Equatable, Identifiable, Sendable {
         /// Value written to `[[remote]].icon` (`""` resets to the default globe).
         let id: String
         let label: String
@@ -60,17 +60,17 @@ enum RemoteIcon {
 }
 
 /// `config.window.option_as_alt`.
-enum OptionAsAlt: String {
+enum OptionAsAlt: String, Sendable {
     case none, left, right, both
 }
 
 /// `config.quick_terminal.position`: the screen edge the quick terminal slides in from.
-enum QuickTerminalPosition: String {
+enum QuickTerminalPosition: String, Sendable {
     case top, bottom, left, right, center
 }
 
 /// Resolved color theme (colors are 0xRRGGBB).
-struct Theme: Equatable {
+struct Theme: Equatable, Sendable {
     var name: String
     var foreground: UInt32
     var background: UInt32
@@ -114,7 +114,7 @@ extension Theme {
     }
 }
 
-struct ThemeChoice {
+struct ThemeChoice: Sendable {
     let name: String
     let dark: Bool
     /// One of Thurm's own themes (the rest come from the bundled collection).
@@ -130,18 +130,19 @@ func luminance(_ rgb: UInt32) -> Double {
 }
 
 /// Whether the app is currently drawn in a dark appearance.
+@MainActor
 var systemIsDark: Bool {
     NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
 }
 
-struct AgentPreset {
+struct AgentPreset: Sendable {
     let name: String
     let command: [String]
 }
 
 /// An entry of the Commands menu: a `[[commands]]` entry, or an action of a plugin. The daemon
 /// runs it by name; `key` is a `[keybindings]`-style chord.
-struct UserCommand: Equatable {
+struct UserCommand: Equatable, Sendable {
     let name: String
     let key: String
     var title: String = ""
@@ -157,9 +158,11 @@ struct UserCommand: Equatable {
 
 /// `colors.display_p3` of the loaded config: theme colors are Display P3 values, as the
 /// terminal draws them, so the chrome around it matches.
+@MainActor
 var themeColorsAreDisplayP3 = false
 
 /// Converts 0xRRGGBB to an NSColor.
+@MainActor
 func colorFromRGB(_ rgb: UInt32, alpha: CGFloat = 1) -> NSColor {
     let r = CGFloat((rgb >> 16) & 0xFF) / 255
     let g = CGFloat((rgb >> 8) & 0xFF) / 255
@@ -265,7 +268,7 @@ final class AppConfig {
     var aiExplain = false
 
     // [push]
-    struct Push {
+    struct Push: Sendable {
         var relay: String?
         var code: String?
     }
@@ -335,6 +338,7 @@ final class AppConfig {
 
     /// Loads (and on first run creates) the config through the Rust core, resolving the
     /// theme for the current system appearance.
+    @MainActor
     static func load() -> AppConfig {
         let cfg = AppConfig()
         if let raw = thurm_config_json(systemIsDark) {
@@ -353,6 +357,7 @@ final class AppConfig {
         return cfg
     }
 
+    @MainActor
     func apply(_ root: [String: Any]) {
         loadError = jsonString(root["error"])
         loadWarnings = root["warnings"] as? [String] ?? []
@@ -517,11 +522,13 @@ final class AppConfig {
 
     /// The sidebar's background (and the gutters between split cards): a step off the terminal
     /// background, darker like Catppuccin's mantle.
+    @MainActor
     var sidebarColor: NSColor {
         chrome.surface.withAlphaComponent(opacity)
     }
 
     /// Color used for the thin split dividers.
+    @MainActor
     var dividerColor: NSColor {
         chrome.divider
     }

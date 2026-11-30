@@ -1,12 +1,13 @@
 import AppKit
 
-struct RecentPath: Codable, Equatable {
+struct RecentPath: Codable, Equatable, Sendable {
     let host: HostId
     let cwd: String
     let path: String
     let isDirectory: Bool
 }
 
+@MainActor
 final class PathHistory {
     private let defaults: UserDefaults
     private let key = "insertPathHistory"
@@ -31,14 +32,15 @@ final class PathHistory {
 }
 
 /// Search on the pane's host. Keep results tied to the pane and folder that supplied them.
+@MainActor
 final class InsertPathPicker {
     static let shared = InsertPathPicker()
     private let history: PathHistory
     private let palette: CommandPalette
-    private let requestPaths: (PaneKey, String, @escaping (Any?) -> Void) -> Void
+    private let requestPaths: (PaneKey, String, @escaping @MainActor @Sendable (Any?) -> Void) -> Void
 
     init(history: PathHistory = PathHistory(), palette: CommandPalette = .shared,
-         requestPaths: @escaping (PaneKey, String, @escaping (Any?) -> Void) -> Void = { pane, query, reply in
+         requestPaths: @escaping (PaneKey, String, @escaping @MainActor @Sendable (Any?) -> Void) -> Void = { pane, query, reply in
              Core.shared.requestAsync(object: ["SearchPaths": ["pane": pane.number, "query": query]],
                                       host: pane.host, timeout: 3, completion: reply)
          }) {

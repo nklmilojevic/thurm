@@ -2,7 +2,7 @@ import AppKit
 
 /// What a pane runs, as its icon shows it: pane headers draw a monochrome glyph, sidebar rows
 /// a small app-style tile.
-enum PaneIcon: Equatable {
+enum PaneIcon: Equatable, Sendable {
     case shell
     /// A program other than the shell in the foreground: one the daemon recognized (Neovim,
     /// htop), or any other (nil).
@@ -26,6 +26,7 @@ enum PaneIcon: Equatable {
     }
 
     /// A template image (tinted by the view) for pane headers.
+    @MainActor
     func glyph(size: CGFloat) -> NSImage {
         let key = "\(self)-\(size)"
         if let cached = Self.cache[key] { return cached }
@@ -50,6 +51,7 @@ enum PaneIcon: Equatable {
     }
 
     /// A rounded tile with the glyph on it, for sidebar rows.
+    @MainActor
     func tile(size: CGFloat) -> NSImage {
         let key = "tile-\(self)-\(size)"
         if let cached = Self.cache[key] { return cached }
@@ -96,6 +98,7 @@ enum PaneIcon: Equatable {
     static let maxBehind = 2
 
     /// The icons of a tab's panes other than the focused one, in pane order, for `tile(behind:)`.
+    @MainActor
     static func behind(_ c: TerminalWindowController) -> [PaneIcon] {
         let panes = SessionManager.shared.panes
         return c.content.paneIds.lazy.filter { $0 != c.focusedPane }.prefix(maxBehind).map { PaneIcon(panes[$0]) }
@@ -104,6 +107,7 @@ enum PaneIcon: Equatable {
     /// The tile for a tab: the tiles of its other panes (`behind`, nearest first) peek out above
     /// it, each smaller and darker than the one in front, and `badge` puts the agent status on
     /// its corner. The front tile sits at the bottom of the image, whatever is stacked above it.
+    @MainActor
     func tile(size: CGFloat, behind: [PaneIcon], badge: AgentStatus?) -> NSImage {
         let front = tile(size: size)
         let cards = behind.prefix(Self.maxBehind).enumerated().map { i, icon in
@@ -142,6 +146,7 @@ enum PaneIcon: Equatable {
         return NSRect(x: (size - side) / 2, y: (size - side) / 2 - size * 0.17 * d, width: side, height: side)
     }
 
+    @MainActor
     private static var cache: [String: NSImage] = [:]
 
     /// SF Symbols for the kinds of program in `programs.rs`' `CATEGORIES`.
@@ -173,6 +178,7 @@ enum PaneIcon: Equatable {
     }
 
     /// The program's own mark (Neovim's, Sofka's), if it has one.
+    @MainActor
     private static func mark(_ p: ProgramMatch) -> NSBezierPath? {
         SessionManager.shared.config.programMarks[p.icon].map(parse)
     }

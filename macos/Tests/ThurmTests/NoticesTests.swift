@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class NoticesTests: XCTestCase {
     private let ours = "0.12.1+412.3fa1c2e"
 

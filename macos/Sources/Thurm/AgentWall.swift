@@ -114,11 +114,13 @@ enum AgentWall {
     }
 
     /// A pane of the tab before `i` in `tabs`, for `WallOrigin.after`.
+    @MainActor
     static func anchor(before i: Int, in tabs: [TabItem]) -> UInt64? {
         i > 0 ? tabs[i - 1].content.paneIds.first?.id : nil
     }
 
     /// A pane of the tab before `i` in `tabs`, for `WallOrigin.after`.
+    @MainActor
     static func anchor(before i: Int, in tabs: [TerminalWindowController]) -> UInt64? {
         i > 0 ? tabs[i - 1].content.paneIds.first?.id : nil
     }

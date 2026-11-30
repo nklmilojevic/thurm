@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class FloatingPaneTests: XCTestCase {
     private func key(_ id: UInt64) -> PaneKey { .local(id) }
     private let area = CGRect(x: 0, y: 40, width: 1000, height: 600)

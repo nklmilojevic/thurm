@@ -4,6 +4,7 @@ import AppKit
 /// AppKit's tab bar. The workspace on the left, then the window's tabs as pills in a track (icon
 /// tile, title, close on hover), the command palette and New Tab on the right. The tabs are
 /// still the window's native tab group, so Cmd+1…9, the Window menu and restoring work as before.
+@MainActor
 final class TabStrip: NSView {
     weak var controller: TerminalWindowController?
 
@@ -88,6 +89,7 @@ final class TabStrip: NSView {
 
 /// The workspace, as Rex shows the session: an icon over its name and where it runs. Opens the
 /// workspace picker.
+@MainActor
 private final class WorkspaceBlock: NSView {
     private let icon = NSImageView()
     private let name = NSTextField(labelWithString: "")
@@ -165,6 +167,7 @@ extension Notification.Name {
 /// separators between the others. A pill dragged sideways moves its tab. Pills shrink to fit
 /// (to just the icon when narrow); tabs that still do not fit go into an overflow menu, the
 /// selected one always staying in view.
+@MainActor
 private final class TabTrack: NSView {
     struct Tab {
         weak var window: NSWindow?
@@ -361,6 +364,7 @@ private final class TabTrack: NSView {
 
 /// One tab: icon tile (a split tab's other panes stacked behind it, the agent status as a badge),
 /// title, and a close button on hover. Click selects it, a middle click closes it.
+@MainActor
 private final class TabPill: NSView {
     var tab: TabTrack.Tab? {
         didSet { update() }
@@ -380,7 +384,8 @@ private final class TabPill: NSView {
     /// The one-shot attention ring: 0 when it starts, 1 when it has faded out.
     private var ring = Tween(1)
     private let ringMotion = MotionDriver()
-    private var attention: NSObjectProtocol?
+    // NotificationCenter observer token removed synchronously in `deinit`.
+    private nonisolated(unsafe) var attention: NSObjectProtocol?
 
     init() {
         super.init(frame: .zero)
@@ -416,8 +421,11 @@ private final class TabPill: NSView {
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
                                        owner: self))
         attention = NotificationCenter.default.addObserver(forName: .tabAttention, object: nil, queue: .main) { [weak self] note in
-            guard let self, let window = note.object as? NSWindow, window === self.tab?.window else { return }
-            self.pulse()
+            let window = note.object as? NSWindow
+            MainActor.assumeIsolated {
+                guard let self, let window, window === self.tab?.window else { return }
+                self.pulse()
+            }
         }
     }
 

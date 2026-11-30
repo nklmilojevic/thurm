@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class ProgressTests: XCTestCase {
     private func pane(progress: String?, percent: Int? = nil, agent: String?) -> PaneInfo? {
         var d: [String: Any] = ["id": 1]

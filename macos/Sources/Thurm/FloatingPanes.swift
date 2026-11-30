@@ -2,7 +2,7 @@ import AppKit
 
 /// A pane lifted out of a tab's splits: a card above them that the user moves and resizes.
 /// Its frame is kept as fractions of the tab's area, so cards scale with the window.
-struct FloatingCard: Equatable {
+struct FloatingCard: Equatable, Sendable {
     var pane: PaneKey
     var frame: CGRect
     /// Shown over the whole tab.
@@ -44,7 +44,7 @@ struct FloatingCard: Equatable {
 }
 
 /// The edges of a card a drag resizes.
-struct FloatingEdges: OptionSet, Hashable {
+struct FloatingEdges: OptionSet, Hashable, Sendable {
     let rawValue: Int
     static let left = FloatingEdges(rawValue: 1)
     static let right = FloatingEdges(rawValue: 2)
@@ -259,6 +259,7 @@ enum FloatingGeometry {
 
 /// Under a card: its fill and shadow. The terminal's background color, opaque, so the panes
 /// below never show through (even in a translucent window), and the header sits on it.
+@MainActor
 final class FloatingCardBack: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -284,6 +285,7 @@ final class FloatingCardBack: NSView {
 }
 
 /// Over a card: its outline, in the accent color while it has the focus. Clicks pass through.
+@MainActor
 final class FloatingCardRim: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -307,6 +309,7 @@ final class FloatingCardRim: NSView {
 }
 
 /// Where a card dragged with ⌘ would dock: a tinted rectangle over that part of the pane.
+@MainActor
 final class DockIndicator: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -336,6 +339,7 @@ final class DockIndicator: NSView {
     }
 }
 
+@MainActor
 final class MinimizedCardsBar: NSView {
     static let spacing: CGFloat = 6
 
@@ -430,6 +434,7 @@ final class MinimizedCardsBar: NSView {
     }
 }
 
+@MainActor
 final class MinimizedCardChip: NSView {
     static let height: CGFloat = 26
     static let maxTitleWidth: CGFloat = 180

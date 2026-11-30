@@ -2,6 +2,7 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class IntegrationsTests: XCTestCase {
     private func runShell(_ script: String) throws -> Int32 {
         let p = Process()

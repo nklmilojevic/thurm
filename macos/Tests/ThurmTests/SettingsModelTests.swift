@@ -280,6 +280,7 @@ final class SettingsModelTests: XCTestCase {
     }
 }
 
+@MainActor
 final class SettingsStoreNavigationTests: XCTestCase {
     func testPickingASectionLeavesTheSearch() {
         let store = SettingsStore()
@@ -350,6 +351,7 @@ final class RemoteHostEntryTests: XCTestCase {
     }
 }
 
+@MainActor
 final class RemoteIconTests: XCTestCase {
     func testAllPresetSymbolsExistOnMacOS() {
         for preset in RemoteIcon.presets {

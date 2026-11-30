@@ -133,7 +133,9 @@ extension TabSidebarViewController {
         guard let moving = draggedTab(info) else { return false }
         if let target = workspaceGroup(at: item) {
             guard let ws = moveTarget(moving, into: target) else { return false }
-            DispatchQueue.main.async { SessionManager.shared.moveTab(moving, to: ws) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { SessionManager.shared.moveTab(moving, to: ws) }
+            }
             return true
         }
         guard allowsDrop(moving, into: item, at: index), let controller,

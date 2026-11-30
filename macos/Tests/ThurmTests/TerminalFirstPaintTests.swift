@@ -67,13 +67,14 @@ private final class OcclusionControllableWindow: NSWindow {
     }
 }
 
+@MainActor
 final class TerminalFirstPaintTests: XCTestCase {
-    private var savedConfig: AppConfig!
-    private var savedFontSettings: (() -> (any FontSettings, CGFloat))?
+    private var savedConfig: AppConfig?
+    private var savedFontSettings: (@MainActor () -> (any FontSettings, CGFloat))?
     private var windows: [NSWindow] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
         savedConfig = SessionManager.shared.config
         let config = AppConfig()
@@ -83,7 +84,7 @@ final class TerminalFirstPaintTests: XCTestCase {
         FontShaper.invalidateAll()
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         MetalContext.shared?.waitForGPU()
         for window in windows {
             window.close()
@@ -91,8 +92,11 @@ final class TerminalFirstPaintTests: XCTestCase {
         windows = []
         FontShaper.settings = savedFontSettings
         FontShaper.invalidateAll()
-        SessionManager.shared.config = savedConfig
-        super.tearDown()
+        if let savedConfig {
+            SessionManager.shared.config = savedConfig
+            self.savedConfig = nil
+        }
+        try await super.tearDown()
     }
 
     private func requireMetal() throws {

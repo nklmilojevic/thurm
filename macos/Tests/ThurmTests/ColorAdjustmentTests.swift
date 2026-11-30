@@ -2,6 +2,7 @@ import Metal
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class ColorAdjustmentTests: XCTestCase {
     private func ratio(_ a: UInt32, _ b: UInt32, p3: Bool = false) -> Double {
         let (la, lb) = (ColorAdjuster.luminance(a, p3: p3), ColorAdjuster.luminance(b, p3: p3))

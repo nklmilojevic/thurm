@@ -3,10 +3,11 @@ import AppKit
 /// The extension API of this Mac's daemon: the actions and key bindings that plugins, init.lua
 /// and `[[commands]]` provide (the Commands menu and the palette show them), the app's own
 /// actions offered to them, and what plugins ask the user.
+@MainActor
 final class Extensions {
     static let shared = Extensions()
 
-    struct Action: Equatable {
+    struct Action: Equatable, Sendable {
         let name: String
         let title: String
         let category: String
@@ -14,7 +15,7 @@ final class Extensions {
         let hidden: Bool
     }
 
-    struct Binding: Equatable {
+    struct Binding: Equatable, Sendable {
         let key: String
         let action: String
         /// What the action gets on this key, as JSON; `nil` for none.
@@ -57,8 +58,12 @@ final class Extensions {
     let forwardCloses = ForwardCloses()
     /// Remote hosts' port lists, passed on to plugins.
     private var remotePorts = RemotePorts()
-    /// The Rust core's `thurm_remote_call` (a stand-in in tests). Called on any thread.
-    var remoteCall: ([String: Any]) -> Any? = { Core.shared.remoteCall($0) }
+    /// The Rust core's `thurm_remote_call` taking encoded JSON and returning encoded JSON (a stand-in in tests).
+    var remoteCall: @Sendable (_ json: String) -> String? = { Core.shared.remoteCallRaw($0) }
+
+    private func callRemote(_ object: [String: Any]) -> Any? {
+        remoteCall(JSON.encode(object)).flatMap(JSON.decode)
+    }
     /// Opens a link in the browser (a stand-in in tests).
     var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }
     /// Takes the answers to plugins' forward requests in place of the daemon (tests).
@@ -158,7 +163,9 @@ final class Extensions {
                     }
                 } else if self.refreshFailures < 5 {
                     self.refreshFailures += 1
-                    DispatchQueue.main.asyncAfter(deadline: .now() + Double(self.refreshFailures)) { self.refresh() }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + Double(self.refreshFailures)) {
+                        MainActor.assumeIsolated { self.refresh() }
+                    }
                 }
                 return
             }
@@ -217,8 +224,10 @@ final class Extensions {
             guard error == nil, value is [String: Any] else {
                 if attempt < 5 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + Double(attempt + 1)) {
-                        guard self.connection == asked else { return }
-                        self.registerAppActions(attempt: attempt + 1)
+                        MainActor.assumeIsolated {
+                            guard self.connection == asked else { return }
+                            self.registerAppActions(attempt: attempt + 1)
+                        }
                     }
                 } else {
                     self.registering = false
@@ -251,8 +260,10 @@ final class Extensions {
                 }
                 if attempt < 5 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + Double(attempt + 1)) {
-                        guard self.connection == asked else { return }
-                        self.registerAppActions(attempt: attempt + 1)
+                        MainActor.assumeIsolated {
+                            guard self.connection == asked else { return }
+                            self.registerAppActions(attempt: attempt + 1)
+                        }
                     }
                 } else {
                     self.registering = false
@@ -354,8 +365,10 @@ final class Extensions {
             guard !refreshQueued else { return }
             refreshQueued = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                self.refreshQueued = false
-                self.refresh()
+                MainActor.assumeIsolated {
+                    self.refreshQueued = false
+                    self.refresh()
+                }
             }
         case "action.invoke":
             invoke(payload)
@@ -506,8 +519,9 @@ final class Extensions {
         for id in ids {
             tlog("closing forward \(id): the plugin that asked for it no longer waits")
             closes.begin(host)
+            let requestJSON = JSON.encode(["op": "forward_close", "id": NSNumber(value: id)])
             DispatchQueue.global(qos: .utility).async {
-                _ = call(["op": "forward_close", "id": NSNumber(value: id)])
+                _ = call(requestJSON)
                 closes.end(host)
             }
         }
@@ -519,7 +533,7 @@ final class Extensions {
         guard let id = jsonUInt64(req["id"]) else { return }
         let asked = connection
         let key = ForwardRequests.Key(connection: asked, id: id)
-        let answer = { [weak self] (result: Any, error: String?) in
+        let answer: @MainActor @Sendable (Any, String?) -> Void = { [weak self] result, error in
             guard let self, self.connection == asked else { return }
             var reply: [String: Any] = ["id": id, "result": result]
             if let error { reply["error"] = error }
@@ -530,7 +544,7 @@ final class Extensions {
             self.call("ui.reply", reply)
         }
         let op: [String: Any]
-        var opening: HostId?
+        let opening: HostId?
         switch jsonString(req["kind"]) {
         case "forward_open":
             guard let host = jsonString(req["host"]), let port = jsonInt(req["port"]) else {
@@ -545,13 +559,14 @@ final class Extensions {
                 return
             }
             op = ["op": "forward_close", "id": NSNumber(value: forward)]
+            opening = nil
         default:
             answer(NSNull(), "the app cannot do \(jsonString(req["kind"]) ?? "that")")
             return
         }
         let browse = jsonBool(req["browse"]) == true
         forwardRequests.begin(key, opening: opening)
-        let done = { [weak self] (v: [String: Any]?) in
+        let done: @MainActor @Sendable ([String: Any]?) -> Void = { [weak self] v in
             guard let self else { return }
             defer { self.forwardRequestDone?(id) }
             // The daemon gave up on it meanwhile: it changes nothing. A forward it opened is
@@ -575,7 +590,7 @@ final class Extensions {
             // program's now. Nothing is shown or opened for it, and the plugin hears so.
             guard let f = ForwardInfo(json: v),
                   let link = ForwardInfo.requestedLink(
-                      f, answer: self.remoteCall(["op": "forward_get", "id": NSNumber(value: f.id)]))
+                      f, answer: self.callRemote(["op": "forward_get", "id": NSNumber(value: f.id)]))
             else {
                 answer(NSNull(), "the forward closed, or moved to another local port, before it could be used")
                 return
@@ -594,10 +609,15 @@ final class Extensions {
         // it, and only keeps it from being answered); off the main thread, as it waits for the
         // forward's listeners to let go.
         let call = remoteCall
+        let requestJSON = JSON.encode(op)
         guard opening != nil else {
             DispatchQueue.global(qos: .userInitiated).async {
-                let v = call(op) as? [String: Any]
-                DispatchQueue.main.async { done(v) }
+                let responseJSON = call(requestJSON)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        done(responseJSON.flatMap(JSON.decode) as? [String: Any])
+                    }
+                }
             }
             return
         }
@@ -608,9 +628,15 @@ final class Extensions {
         let closes = forwardCloses
         DispatchQueue.global(qos: .userInitiated).async {
             if let opening { closes.wait(opening) }
-            let live = DispatchQueue.main.sync { self.forwardRequests.isLive(key) }
-            let v = live ? call(op) as? [String: Any] : nil
-            DispatchQueue.main.async { done(v) }
+            let live = DispatchQueue.main.sync {
+                MainActor.assumeIsolated { self.forwardRequests.isLive(key) }
+            }
+            let responseJSON = live ? call(requestJSON) : nil
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    done(responseJSON.flatMap(JSON.decode) as? [String: Any])
+                }
+            }
         }
     }
 
@@ -670,9 +696,11 @@ final class Extensions {
                 activeObserver = NotificationCenter.default.addObserver(
                     forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
                 ) { [weak self] _ in
-                    guard let self, let req = self.pending else { return }
-                    self.pending = nil
-                    self.show(req)
+                    MainActor.assumeIsolated {
+                        guard let self, let req = self.pending else { return }
+                        self.pending = nil
+                        self.show(req)
+                    }
                 }
             }
             return
@@ -719,10 +747,12 @@ final class Extensions {
                 resignObserver = NotificationCenter.default.addObserver(
                     forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
                 ) { [weak self] _ in
-                    guard let self, let s = self.shown, s.pick else { return }
-                    self.shown = nil
-                    s.cancel()
-                    s.dismiss()
+                    MainActor.assumeIsolated {
+                        guard let self, let s = self.shown, s.pick else { return }
+                        self.shown = nil
+                        s.cancel()
+                        s.dismiss()
+                    }
                 }
             }
             CommandPalette.shared.show(items: items, over: window, placeholder: placeholder,

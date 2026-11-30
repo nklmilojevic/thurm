@@ -1,16 +1,19 @@
 import AppKit
 
+@MainActor
 private final class WorkspacePickerPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
 
+@MainActor
 private final class WorkspacePickerContent: NSView {
     override var isFlipped: Bool { true }
 }
 
 /// The workspace button's anchored picker, shared by the titlebar and sidebar.
 /// The menu bar and its shortcuts continue to use the standard workspace menu.
+@MainActor
 final class WorkspacePicker: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     static let shared = WorkspacePicker()
 
@@ -70,18 +73,25 @@ final class WorkspacePicker: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         // or reopen the picker when the user clicks its button a second time.
         clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) {
             [weak self] event in
-            guard let self, self.isVisible, event.window !== self.panel else { return event }
-            self.close(restoreFocus: event.window === self.targetWindow)
-            return nil
+            let eventWindow = event.window
+            let handled = MainActor.assumeIsolated {
+                guard let self, self.isVisible, eventWindow !== self.panel else { return false }
+                self.close(restoreFocus: eventWindow === self.targetWindow)
+                return true
+            }
+            return handled ? nil : event
         }
         for name in [NSWindow.willCloseNotification, NSWindow.willMoveNotification, NSWindow.didResizeNotification] {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: window, queue: .main) {
-                [weak self] _ in self?.close(restoreFocus: false)
+                [weak self] _ in
+                MainActor.assumeIsolated { self?.close(restoreFocus: false) }
             })
         }
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.close(restoreFocus: false) })
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.close(restoreFocus: false) }
+        })
     }
 
     func close(restoreFocus: Bool = true) {
@@ -315,6 +325,7 @@ final class WorkspacePicker: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 }
 
 /// A real button for accessibility, with menu-like hover and a rounded theme accent.
+@MainActor
 private final class WorkspacePickerRow: NSButton {
     let isCurrent: Bool
     private let symbol: String

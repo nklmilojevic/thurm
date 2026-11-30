@@ -3,14 +3,15 @@ import QuartzCore
 /// Frame timing, logged once a second when `THURM_PERF=1` is set in the app's environment:
 /// display ticks, frames rendered, new daemon frames shown, and render time (avg / max).
 /// Written to `$THURM_PERF_LOG` (default /tmp/thurm-perf.log).
+@MainActor
 final class Perf {
-    static let enabled = ProcessInfo.processInfo.environment["THURM_PERF"] == "1"
+    nonisolated static let enabled = ProcessInfo.processInfo.environment["THURM_PERF"] == "1"
     static let shared = Perf()
     /// `THURM_RENDER=tick`: the old scheduling (draw on display-link ticks, present on vsync),
     /// for A/B comparisons.
     /// `THURM_PERF_IGNORE_OCCLUSION=1`: keep drawing while covered (measuring with the screen locked).
-    static let ignoreOcclusion = ProcessInfo.processInfo.environment["THURM_PERF_IGNORE_OCCLUSION"] == "1"
-    static let tickRendering = ProcessInfo.processInfo.environment["THURM_RENDER"] == "tick"
+    nonisolated static let ignoreOcclusion = ProcessInfo.processInfo.environment["THURM_PERF_IGNORE_OCCLUSION"] == "1"
+    nonisolated static let tickRendering = ProcessInfo.processInfo.environment["THURM_RENDER"] == "tick"
 
     private struct Stats {
         var ticks = 0

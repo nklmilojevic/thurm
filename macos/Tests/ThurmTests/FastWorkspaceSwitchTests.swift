@@ -4,8 +4,9 @@ import XCTest
 
 /// Verifies single-window tab/workspace switching in sidebar mode (zero NSWindow churn)
 /// and batched workspace switching in native-tab mode.
+@MainActor
 final class FastWorkspaceSwitchTests: XCTestCase {
-    private let manager = SessionManager.shared
+    private var manager: SessionManager { SessionManager.shared }
     private var savedWorkspaces: [Workspace] = []
     private var savedPanes: [PaneKey: PaneInfo] = [:]
     private var savedSidebarTabs = true
@@ -14,11 +15,11 @@ final class FastWorkspaceSwitchTests: XCTestCase {
     private var savedSidebarHost: HostId?
     private var savedSidebarActiveOnly = false
     private var savedRemoteNames: [HostId] = []
-    private var savedIsConnected: (HostId) -> Bool = TabSidebarViewController.isConnected
+    private var savedIsConnected: (@MainActor (HostId) -> Bool)?
     private var savedHistory = TabHistory()
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
         savedWorkspaces = manager.workspaces
         savedPanes = manager.panes
@@ -42,7 +43,7 @@ final class FastWorkspaceSwitchTests: XCTestCase {
         Remotes.shared.pendingCloses = [:]
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for c in manager.liveControllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
@@ -53,12 +54,15 @@ final class FastWorkspaceSwitchTests: XCTestCase {
         manager.config.sidebarHost = savedSidebarHost
         manager.config.sidebarActiveOnly = savedSidebarActiveOnly
         manager.config.remoteNames = savedRemoteNames
-        TabSidebarViewController.isConnected = savedIsConnected
+        if let savedIsConnected {
+            TabSidebarViewController.isConnected = savedIsConnected
+            self.savedIsConnected = nil
+        }
         manager.workspaces = savedWorkspaces
         manager.panes = savedPanes
         manager.tabHistory = savedHistory
         Remotes.shared.pendingCloses = [:]
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func pane(_ id: UInt64, host: HostId = localHost) -> PaneKey { PaneKey(host, id) }

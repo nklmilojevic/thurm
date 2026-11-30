@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class SidebarTests: XCTestCase {
     /// Distinct live objects standing in for the tabs' window controllers.
     private let a = NSObject(), b = NSObject(), c = NSObject(), d = NSObject()
@@ -210,6 +211,7 @@ final class SidebarTests: XCTestCase {
     }
 }
 
+@MainActor
 final class SidebarHostsTests: XCTestCase {
     /// Workspaces in the order they were made: local 1, devbox 2, local 3, buildbox 4, and 5 on
     /// a host gone from the config.
@@ -352,6 +354,7 @@ final class SidebarHostsTests: XCTestCase {
     }
 }
 
+@MainActor
 final class CommandHoldTests: XCTestCase {
     private var scheduled: [DispatchWorkItem] = []
     private lazy var hold = CommandHold { [unowned self] in scheduled.append($0) }
@@ -425,15 +428,16 @@ final class CommandHoldTests: XCTestCase {
     }
 }
 
+@MainActor
 final class CompactTabSidebarTests: XCTestCase {
-    private let manager = SessionManager.shared
-    private var savedConfig: AppConfig!
+    private var manager: SessionManager { SessionManager.shared }
+    private var savedConfig: AppConfig?
     private var savedWorkspaces: [Workspace] = []
     private var savedPanes: [PaneKey: PaneInfo] = [:]
     private var controllers: [TerminalWindowController] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
         savedConfig = manager.config
         savedWorkspaces = manager.workspaces
@@ -445,16 +449,19 @@ final class CompactTabSidebarTests: XCTestCase {
         manager.config.sidebarGroupByRepo = false
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for c in controllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
         }
         controllers = []
-        manager.config = savedConfig
+        if let savedConfig {
+            manager.config = savedConfig
+            self.savedConfig = nil
+        }
         manager.workspaces = savedWorkspaces
         manager.panes = savedPanes
-        super.tearDown()
+        try await super.tearDown()
     }
 
     private func outline(_ sidebar: TabSidebarViewController) throws -> NSOutlineView {

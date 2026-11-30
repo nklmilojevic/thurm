@@ -2,6 +2,7 @@ import AppKit
 
 /// Programmatic main menu (no nib). Actions are sent to the first responder, so they reach the
 /// focused TerminalView, its TerminalWindowController or the AppDelegate.
+@MainActor
 enum MainMenu {
     // Function-key characters used as key equivalents.
     private static let upArrow = "\u{F700}"
@@ -554,6 +555,7 @@ enum MainMenu {
     }
 }
 
+@MainActor
 final class FloatTabMenu: NSObject, NSMenuDelegate {
     static let shared = FloatTabMenu()
 
@@ -577,6 +579,7 @@ final class FloatTabMenu: NSObject, NSMenuDelegate {
 }
 
 /// View > Theme, rebuilt every time it opens from the current config.
+@MainActor
 final class ThemeMenu: NSObject, NSMenuDelegate {
     static let shared = ThemeMenu()
 
@@ -660,6 +663,7 @@ final class ThemeMenu: NSObject, NSMenuDelegate {
 }
 
 /// Window > Workspaces: the list, rebuilt when opened.
+@MainActor
 final class WorkspaceMenuDelegate: NSObject, NSMenuDelegate {
     static let shared = WorkspaceMenuDelegate()
 
@@ -671,6 +675,7 @@ final class WorkspaceMenuDelegate: NSObject, NSMenuDelegate {
     }
 }
 
+@MainActor
 final class MoveTabMenuDelegate: NSObject, NSMenuDelegate {
     static let shared = MoveTabMenuDelegate()
 

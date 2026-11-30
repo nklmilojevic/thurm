@@ -3,6 +3,7 @@ import Carbon
 
 /// Borderless panel of the quick terminal: above other apps' windows, on every Space (full
 /// screen ones too), and never part of a tab group.
+@MainActor
 final class QuickTerminalWindow: NSPanel {
     init(contentRect: NSRect) {
         super.init(contentRect: contentRect, styleMask: [.borderless, .closable, .resizable],
@@ -76,6 +77,7 @@ final class QuickTerminalWindow: NSPanel {
 /// A terminal that slides in from a screen edge on a global hotkey (`[quick_terminal]`), like
 /// Ghostty's quick terminal. Hiding only orders the panel out: its panes keep running, and
 /// the layout keeps its tab (`Layout.quick`) so it comes back after a restart.
+@MainActor
 final class QuickTerminal {
     static let shared = QuickTerminal()
 
@@ -161,7 +163,7 @@ final class QuickTerminal {
         }
     }
 
-    private func animateTo(_ w: NSWindow, frame: NSRect, alpha: CGFloat, completion: (() -> Void)?) {
+    private func animateTo(_ w: NSWindow, frame: NSRect, alpha: CGFloat, completion: (@MainActor @Sendable () -> Void)?) {
         let duration = Motion.duration(config.quickAnimationDuration)
         guard duration > 0 else {
             w.setFrame(frame, display: true)
@@ -169,12 +171,15 @@ final class QuickTerminal {
             completion?()
             return
         }
+        let completionHandler: (@Sendable () -> Void)? = completion.map { done -> @Sendable () -> Void in
+            { MainActor.assumeIsolated { done() } }
+        }
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = duration
             ctx.timingFunction = Motion.timingFunction
             w.animator().setFrame(frame, display: true)
             w.animator().alphaValue = alpha
-        }, completionHandler: completion)
+        }, completionHandler: completionHandler)
     }
 
     /// Autohide: another app or another Thurm window took focus. Sheets, alerts and the
@@ -182,11 +187,13 @@ final class QuickTerminal {
     func didResignKey() {
         guard config.quickAutohide, isShown else { return }
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isShown else { return }
-            if !NSApp.isActive {
-                self.hide(restoreFocus: false)
-            } else if let c = NSApp.keyWindow?.windowController as? TerminalWindowController, !c.isQuick {
-                self.hide(restoreFocus: false)
+            MainActor.assumeIsolated {
+                guard let self, self.isShown else { return }
+                if !NSApp.isActive {
+                    self.hide(restoreFocus: false)
+                } else if let c = NSApp.keyWindow?.windowController as? TerminalWindowController, !c.isQuick {
+                    self.hide(restoreFocus: false)
+                }
             }
         }
     }
@@ -320,7 +327,9 @@ final class QuickTerminal {
         guard !handlerInstalled else { return }
         var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         let status = InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            DispatchQueue.main.async { QuickTerminal.shared.toggle() }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { QuickTerminal.shared.toggle() }
+            }
             return noErr
         }, 1, &type, nil, nil)
         handlerInstalled = status == noErr

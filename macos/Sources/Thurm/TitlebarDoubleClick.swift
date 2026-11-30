@@ -19,17 +19,13 @@ enum TitlebarDoubleClick: Equatable {
                                    legacyMinimize: defaults.bool(forKey: "AppleMiniaturizeOnDoubleClick"))
     }
 
+    @MainActor
     func perform(on window: NSWindow) {
         switch self {
         case .zoom:
             window.performZoom(nil)
         case .fill:
-            let fill = Selector(("_zoomFill:"))
-            if window.responds(to: fill) {
-                window.perform(fill, with: nil)
-            } else {
-                window.performZoom(nil)
-            }
+            AppKitSPI.performZoomFill(on: window)
         case .minimize:
             window.performMiniaturize(nil)
         case .ignore:

@@ -3,6 +3,7 @@ import QuartzCore
 
 /// The motion the chrome shares: one easing curve, a few duration tokens and the reduce-motion
 /// switch. Nothing here runs a free timer: a `MotionDriver` lives only as long as its animation.
+@MainActor
 enum Motion {
     /// `window.animation_speed`, kept in step with the config: it scales `fast`, `standard` and
     /// `paneSettle`. The attention pulse keeps its time, so it still catches the eye.
@@ -13,16 +14,16 @@ enum Motion {
     /// Layout moves: sidebar, zoom and tab drag.
     static var standard: TimeInterval { 0.072 * speed.scale }
     /// The one-shot attention ring on a tab.
-    static let pulse: TimeInterval = 0.6
+    nonisolated static let pulse: TimeInterval = 0.6
 
     /// cubic-bezier(0.4, -0.4, 0.2, 1.2): a quick start that settles with a 1.7% overshoot.
-    static let curve = CubicBezier(x1: 0.4, y1: -0.4, x2: 0.2, y2: 1.2)
+    nonisolated static let curve = CubicBezier(x1: 0.4, y1: -0.4, x2: 0.2, y2: 1.2)
     static let timingFunction = CAMediaTimingFunction(controlPoints: 0.4, -0.4, 0.2, 1.2)
     /// Split panes opening, closing, moving and zooming: a critically damped spring (stiffness
     /// 3250, mass 1), which settles without overshoot, so a growing pane never pokes past its
     /// place. Half the way in 30 ms, 90% in 68 ms, settled at `paneSettle`. A slower `speed`
     /// plays the same curve over more time: a softer spring, still critically damped.
-    static let paneSpring = CriticalSpring(stiffness: 3250)
+    nonisolated static let paneSpring = CriticalSpring(stiffness: 3250)
     static var paneSettle: TimeInterval { paneSpring.settlingDuration * speed.scale }
 
     /// Whether the user asked for less motion (Accessibility > Display > Reduce motion).
@@ -34,7 +35,7 @@ enum Motion {
     /// The opacity of content that appears or disappears with a layout move at eased progress
     /// `t`: leaving content smoothsteps out over the first half, arriving content waits out the
     /// first half and smoothsteps in over the second, so the two never show at once.
-    static func crossFade(_ t: Double, appearing: Bool) -> Double {
+    nonisolated static func crossFade(_ t: Double, appearing: Bool) -> Double {
         func smoothstep(_ u: Double) -> Double {
             let u = min(1, max(0, u))
             return u * u * (3 - 2 * u)
@@ -44,7 +45,7 @@ enum Motion {
 }
 
 /// `window.animation_speed`.
-enum AnimationSpeed: String {
+enum AnimationSpeed: String, Sendable {
     case normal, slow, slower
 
     /// How many times the normal duration an animation takes.
@@ -58,13 +59,13 @@ enum AnimationSpeed: String {
 }
 
 /// Maps a time fraction (0...1) to eased progress, 0 at the start and 1 at the end.
-protocol Easing {
+protocol Easing: Sendable {
     func value(at x: Double) -> Double
 }
 
 /// A critically damped spring with mass 1 over the time Core Animation takes to settle it:
 /// `1 - (1 + ωt)·e^(-ωt)` with ω = √stiffness, ending at exactly 1.
-struct CriticalSpring: Easing {
+struct CriticalSpring: Easing, Sendable {
     let stiffness: Double
     /// `CASpringAnimation.settlingDuration` for this spring.
     let settlingDuration: TimeInterval
@@ -89,7 +90,7 @@ struct CriticalSpring: Easing {
 /// A CSS-style cubic-bezier timing curve. `value(at:)` maps a time fraction to eased progress: it
 /// solves the x curve for the curve parameter (Newton's method, bisection as a fallback), then
 /// reads the y curve at that parameter.
-struct CubicBezier: Easing {
+struct CubicBezier: Easing, Sendable {
     let x1: Double
     let y1: Double
     let x2: Double
@@ -132,7 +133,7 @@ struct CubicBezier: Easing {
 
 /// A value that eases from where it is toward a target over a time box. Moving the target
 /// mid-flight starts from the value on screen, so a change of mind never snaps.
-struct Tween {
+struct Tween: Sendable {
     private(set) var from: Double
     private(set) var to: Double
     private var start: CFTimeInterval = 0
@@ -165,6 +166,7 @@ struct Tween {
 
     /// Eases toward `target` over `duration` seconds from the value at `now`. A zero duration
     /// (reduce motion) jumps to the target.
+    @MainActor
     mutating func move(to target: Double, duration: TimeInterval, at now: CFTimeInterval) {
         guard target != to else { return }
         from = value(at: now)
@@ -178,8 +180,10 @@ struct Tween {
 /// Calls `frame` on each display refresh of one short animation, then stops. The display link
 /// exists only while the animation runs: once its deadline passes it is invalidated, so an idle
 /// window keeps no timer. The last call comes at or after the deadline.
+@MainActor
 final class MotionDriver: NSObject {
-    private var link: CADisplayLink?
+    // Stopped synchronously in `stop()` on MainActor and invalidated unconditionally in `deinit`.
+    private nonisolated(unsafe) var link: CADisplayLink?
     private var deadline: CFTimeInterval = 0
     private var frame: ((CFTimeInterval) -> Void)?
 

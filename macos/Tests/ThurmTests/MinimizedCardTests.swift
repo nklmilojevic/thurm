@@ -2,6 +2,7 @@ import Metal
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class MinimizedCardTests: XCTestCase {
     private func key(_ id: UInt64) -> PaneKey { .local(id) }
 

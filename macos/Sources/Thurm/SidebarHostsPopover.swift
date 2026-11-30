@@ -2,6 +2,7 @@ import AppKit
 
 /// The sidebar's hosts button: list this workspace's tabs as before, every host's tabs under
 /// the host, or one host's (`window.sidebar_by_host`, `window.sidebar_host`).
+@MainActor
 final class SidebarHostsPopover: NSObject, NSPopoverDelegate {
     static let shared = SidebarHostsPopover()
 
@@ -76,6 +77,7 @@ final class SidebarHostsPopover: NSObject, NSPopoverDelegate {
 
 /// The popover's list: as tall as its rows, but no taller than `maxHeight`, past which it
 /// scrolls, so every host stays within reach however many there are.
+@MainActor
 final class HostsListController: NSViewController {
     private let rows: [SidebarHostsPopover.Row]
     private let choose: (SidebarHostsPopover.Choice) -> Void
@@ -133,11 +135,13 @@ final class HostsListController: NSViewController {
     }
 }
 
+@MainActor
 private final class TopDownView: NSView {
     override var isFlipped: Bool { true }
 }
 
 /// One choice: icon, title, the host's state, and a checkmark on the current one.
+@MainActor
 private final class HostChoiceRow: NSView {
     static let height: CGFloat = 26
     private let action: () -> Void

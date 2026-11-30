@@ -2,6 +2,7 @@ import Foundation
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class LifecycleAndSafetyTests: XCTestCase {
     func testPerformConnectAndHelloDisconnectsWhenHelloReturnsNilOrFallbackFails() {
         // 1. Primary Hello returns nil -> must disconnect and return false.

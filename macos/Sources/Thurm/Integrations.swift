@@ -2,12 +2,13 @@ import AppKit
 
 /// Thurm > Integrations: what Thurm can set up outside the app, each done only when chosen
 /// (the command palette lists them too). Shell integration needs nothing: the daemon injects it.
+@MainActor
 final class Integrations: NSObject, NSMenuDelegate {
     static let shared = Integrations()
 
     private let fm = FileManager.default
     private var home: URL { fm.homeDirectoryForCurrentUser }
-    private var cli: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/thurm") }
+    nonisolated private var cli: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/thurm") }
     /// `thurm-nvim`, linked next to the CLI.
     private var nvim: URL { Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/thurm-nvim") }
     private var launchAgent: URL { home.appendingPathComponent("Library/LaunchAgents/com.thurm.daemon.plist") }
@@ -116,11 +117,13 @@ final class Integrations: NSObject, NSMenuDelegate {
             let hooks = self.hookStatus()
             let skills = self.skillStatus()
             DispatchQueue.main.async {
-                self.statusRefreshInFlight = false
-                self.cachedHooks = hooks
-                self.cachedSkills = skills
-                if let menu = self.activeMenu {
-                    self.populateMenu(menu)
+                MainActor.assumeIsolated {
+                    self.statusRefreshInFlight = false
+                    self.cachedHooks = hooks
+                    self.cachedSkills = skills
+                    if let menu = self.activeMenu {
+                        self.populateMenu(menu)
+                    }
                 }
             }
         }
@@ -208,7 +211,7 @@ final class Integrations: NSObject, NSMenuDelegate {
 
     // MARK: Agent hooks
 
-    private struct HookAgent {
+    private struct HookAgent: Sendable {
         let kind: String
         let name: String
         let installed: Int
@@ -217,7 +220,7 @@ final class Integrations: NSObject, NSMenuDelegate {
         let path: String
     }
 
-    private func hookStatus() -> [HookAgent] {
+    nonisolated private func hookStatus() -> [HookAgent] {
         guard let out = capture(["--json", "hooks", "status"]).output.data(using: .utf8),
               let list = try? JSONSerialization.jsonObject(with: out) as? [[String: Any]]
         else { return [] }
@@ -244,13 +247,13 @@ final class Integrations: NSObject, NSMenuDelegate {
 
     // MARK: Agent skill
 
-    private struct SkillTarget {
+    private struct SkillTarget: Sendable {
         let name: String
         let present: Bool
         let state: String
     }
 
-    private func skillStatus() -> [SkillTarget] {
+    nonisolated private func skillStatus() -> [SkillTarget] {
         guard let out = capture(["--json", "skill", "status"]).output.data(using: .utf8),
               let list = try? JSONSerialization.jsonObject(with: out) as? [[String: Any]]
         else { return [] }
@@ -263,7 +266,7 @@ final class Integrations: NSObject, NSMenuDelegate {
 
     // MARK: Running things
 
-    private func capture(_ args: [String], timeout: TimeInterval = 3) -> (ok: Bool, output: String) {
+    nonisolated private func capture(_ args: [String], timeout: TimeInterval = 3) -> (ok: Bool, output: String) {
         switch BoundedProcess.run(executable: cli.path, arguments: args, combineStderr: true, timeout: timeout) {
         case .exited(let status, let data):
             return (status == 0, String(decoding: data, as: UTF8.self))
@@ -283,12 +286,14 @@ final class Integrations: NSObject, NSMenuDelegate {
             let hooks = self.hookStatus()
             let skills = self.skillStatus()
             DispatchQueue.main.async {
-                self.cachedHooks = hooks
-                self.cachedSkills = skills
-                if let menu = self.activeMenu {
-                    self.populateMenu(menu)
+                MainActor.assumeIsolated {
+                    self.cachedHooks = hooks
+                    self.cachedSkills = skills
+                    if let menu = self.activeMenu {
+                        self.populateMenu(menu)
+                    }
+                    self.report(title, out.trimmingCharacters(in: .whitespacesAndNewlines), ok: ok)
                 }
-                self.report(title, out.trimmingCharacters(in: .whitespacesAndNewlines), ok: ok)
             }
         }
     }

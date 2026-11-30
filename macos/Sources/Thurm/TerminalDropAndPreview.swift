@@ -2,6 +2,7 @@ import AppKit
 import QuickLookUI
 
 /// A transfer a pane's toast shows: what it says, and what Cancel does.
+@MainActor
 final class PaneTransfer {
     var text: String
     var cancel: () -> Void = {}
@@ -12,7 +13,7 @@ final class PaneTransfer {
 }
 
 /// Keep the directory from the time the context menu opened.
-struct FilePreviewRequest {
+struct FilePreviewRequest: Sendable {
     let reference: TerminalFileReference
     let cwd: String?
     let isRemote: Bool
@@ -679,18 +680,22 @@ extension TerminalView {
     }
 
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
-        previewURL != nil && window != nil
+        MainActor.assumeIsolated { previewURL != nil && window != nil }
     }
 
     override func beginPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        previewPanel = panel
-        panel.dataSource = self
+        MainActor.assumeIsolated {
+            previewPanel = panel
+            panel.dataSource = self
+        }
     }
 
     override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
-        panel.dataSource = nil
-        previewPanel = nil
-        previewURL = nil
+        MainActor.assumeIsolated {
+            panel.dataSource = nil
+            previewPanel = nil
+            previewURL = nil
+        }
     }
 
     @objc func openLinkFromMenu(_ sender: NSMenuItem) {
@@ -710,7 +715,7 @@ extension TerminalView {
     }
 }
 
-extension TerminalView: QLPreviewPanelDataSource {
+extension TerminalView: @preconcurrency QLPreviewPanelDataSource {
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
         previewURL == nil ? 0 : 1
     }

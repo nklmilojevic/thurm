@@ -1,8 +1,8 @@
 import AppKit
 
 /// A pill in the bottom right of every window (`NoticeBadge`).
-struct Notice: Equatable {
-    enum Kind: Equatable {
+struct Notice: Equatable, Sendable {
+    enum Kind: Equatable, Sendable {
         /// An app update is waiting (`Updater`).
         case update
         /// The local daemon still runs an older build (`Notices.localDaemonBuild`).
@@ -24,6 +24,7 @@ struct Notice: Equatable {
 /// local one in `SessionManager.connectAndHello`, a remote one from Settings › Remotes); these
 /// say when one still runs an older build, so features that need it don't work, and a click
 /// offers the upgrade.
+@MainActor
 final class Notices {
     static let shared = Notices()
 
@@ -141,6 +142,7 @@ final class Notices {
 
 /// A notice's pill (see `Notices`): a click acts on it, the cross dismisses it. Colors follow
 /// the terminal theme.
+@MainActor
 final class NoticeBadge: NSView {
     let notice: Notice
     private let dot = NSView()

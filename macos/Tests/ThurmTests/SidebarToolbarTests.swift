@@ -2,26 +2,30 @@ import AppKit
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class SidebarToolbarTests: XCTestCase {
-    private let manager = SessionManager.shared
-    private var savedConfig: AppConfig!
+    private var manager: SessionManager { SessionManager.shared }
+    private var savedConfig: AppConfig?
     private var controllers: [TerminalWindowController] = []
 
-    override func setUp() {
-        super.setUp()
+    override func setUp() async throws {
+        try await super.setUp()
         _ = NSApplication.shared
         savedConfig = manager.config
         manager.config = AppConfig()
     }
 
-    override func tearDown() {
+    override func tearDown() async throws {
         for c in controllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
         }
         controllers = []
-        manager.config = savedConfig
-        super.tearDown()
+        if let savedConfig {
+            manager.config = savedConfig
+            self.savedConfig = nil
+        }
+        try await super.tearDown()
     }
 
     private func controller() throws -> (TerminalWindowController, TerminalWindow, TabSplitViewController) {

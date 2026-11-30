@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class HoverCardTests: XCTestCase {
     private func key(_ id: UInt64, host: HostId = localHost) -> PaneKey { PaneKey(host, id) }
 

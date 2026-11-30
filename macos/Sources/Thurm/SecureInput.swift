@@ -9,6 +9,7 @@ import Carbon
 ///  * the global user toggle (menu "Secure Keyboard Entry", persisted in UserDefaults), and
 ///  * a scoped automatic request while the focused pane shows a password prompt.
 /// It is only ever active while the app is frontmost.
+@MainActor
 final class SecureInput {
     static let shared = SecureInput()
 

@@ -1,6 +1,7 @@
 import XCTest
 @testable import Thurm
 
+@MainActor
 final class SplitMotionTests: XCTestCase {
     private let a = PaneKey(localHost, 1)
     private let b = PaneKey(localHost, 2)

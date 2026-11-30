@@ -1,5 +1,6 @@
 import AppKit
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     /// URLs and files that arrive before the session is up (a cold launch).
     private var sessionStarted = false
@@ -112,16 +113,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             // This copy quits only once the moved one runs; if it can't be opened, this one
             // carries on.
             NSWorkspace.shared.openApplication(at: dest, configuration: NSWorkspace.OpenConfiguration()) { app, error in
+                let launched = app != nil && error == nil
+                let description = error?.localizedDescription ?? ""
                 DispatchQueue.main.async {
-                    if app != nil && error == nil {
-                        NSApp.terminate(nil)
-                        return
+                    MainActor.assumeIsolated {
+                        if launched {
+                            NSApp.terminate(nil)
+                            return
+                        }
+                        let failed = NSAlert()
+                        failed.messageText = "Thurm Could Not Be Opened from Applications"
+                        failed.informativeText = "It was copied to \(dest.path). \(description)"
+                        failed.runModal()
+                        (NSApp.delegate as? AppDelegate)?.startUp()
                     }
-                    let failed = NSAlert()
-                    failed.messageText = "Thurm Could Not Be Opened from Applications"
-                    failed.informativeText = "It was copied to \(dest.path). \(error?.localizedDescription ?? "")"
-                    failed.runModal()
-                    (NSApp.delegate as? AppDelegate)?.startUp()
                 }
             }
             return true

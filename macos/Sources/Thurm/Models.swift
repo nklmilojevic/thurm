@@ -1,5 +1,13 @@
 import Foundation
 
+#if os(macOS)
+/// Isolates macOS UI/renderer classes on `@MainActor` while staying nonisolated on iOS.
+@MainActor
+protocol MacOSMainActor {}
+#else
+protocol MacOSMainActor {}
+#endif
+
 // MARK: - Logging
 
 /// NSLog wrapper that never interprets the message as a format string.
@@ -17,7 +25,7 @@ let localHost: HostId = "local"
 
 /// A pane is identified by its daemon and that daemon's id: two daemons number their panes
 /// independently, so ids alone collide.
-struct PaneKey: Hashable, CustomStringConvertible {
+struct PaneKey: Hashable, CustomStringConvertible, Sendable {
     let host: HostId
     let id: UInt64
 
@@ -173,7 +181,7 @@ func orNull(_ value: Any?) -> Any { value ?? NSNull() }
 
 // MARK: - Pane metadata
 
-enum AgentStatus: String {
+enum AgentStatus: String, Sendable {
     case working = "Working"
     case idle = "Idle"
     case needsInput = "NeedsInput"
@@ -194,7 +202,7 @@ enum AgentStatus: String {
     }
 }
 
-struct AgentState: Equatable {
+struct AgentState: Equatable, Sendable {
     var updatedAtMs: UInt64? = nil
     var name: String
     var kind: String
@@ -307,7 +315,7 @@ func formatDuration(_ ms: UInt64) -> String {
 }
 
 /// Swift view of `thurm_proto::GitInfo`.
-struct GitInfo: Equatable {
+struct GitInfo: Equatable, Sendable {
     var root: String
     var branch: String
     var added: UInt32
@@ -315,8 +323,8 @@ struct GitInfo: Equatable {
 }
 
 /// Swift view of `thurm_proto::Progress` (ConEmu OSC 9;4).
-struct ProgressReport: Equatable {
-    enum State: String {
+struct ProgressReport: Equatable, Sendable {
+    enum State: String, Sendable {
         case normal, error, indeterminate, paused
     }
     var state: State
@@ -326,7 +334,7 @@ struct ProgressReport: Equatable {
 
 /// Swift view of `thurm_proto::PaneInfo`.
 /// A foreground process the daemon recognized (`[[programs.define]]`).
-struct ProgramMatch: Hashable {
+struct ProgramMatch: Hashable, Sendable {
     var id: String
     var name: String
     /// A kind of program ("editor"), a mark ("neovim"), or an SF Symbol name.
@@ -336,7 +344,7 @@ struct ProgramMatch: Hashable {
     var ink: UInt32?
 }
 
-struct PaneInfo {
+struct PaneInfo: Sendable {
     var id: UInt64
     /// The daemon it came from.
     var host: HostId
@@ -424,11 +432,11 @@ struct PaneInfo {
 
 // MARK: - Layout (mirrors crates/thurm-proto/src/layout.rs)
 
-enum SplitDirName: String, Codable {
+enum SplitDirName: String, Codable, Sendable {
     case right, down, left, up
 }
 
-indirect enum LayoutNode: Codable, Equatable {
+indirect enum LayoutNode: Codable, Equatable, Sendable {
     /// A pane of this Mac's daemon, or (with `host`) of a remote one's.
     case pane(PaneKey)
     case split(dir: SplitDirName, ratio: Double, first: LayoutNode, second: LayoutNode)
@@ -495,7 +503,7 @@ indirect enum LayoutNode: Codable, Equatable {
     }
 }
 
-struct TabLayout: Codable, Equatable {
+struct TabLayout: Codable, Equatable, Sendable {
     var title: String?
     var root: LayoutNode
     /// A pane id of `root` or of a floating pane (a tab's panes share one host).
@@ -535,7 +543,7 @@ struct TabLayout: Codable, Equatable {
 }
 
 /// `thurm_proto::FloatingPane`: a pane lifted out of a tab's splits, shown as a card above them.
-struct FloatingPane: Codable, Equatable {
+struct FloatingPane: Codable, Equatable, Sendable {
     var pane: PaneKey
     /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
     var frame: [Double]
@@ -587,7 +595,7 @@ struct FloatingPane: Codable, Equatable {
 }
 
 /// A card's terminal size in cells: at least 2 columns (the terminal's least) by 1 row.
-struct CardCells: Equatable {
+struct CardCells: Equatable, Sendable {
     var cols: Int
     var rows: Int
 
@@ -604,7 +612,7 @@ struct CardCells: Equatable {
 }
 
 /// `thurm_proto::FloatPlace`: where a floating pane goes.
-enum FloatPlace: Equatable {
+enum FloatPlace: Equatable, Sendable {
     /// Fractions of the tab's area, from its top left corner.
     case fraction(CGRect)
     /// A terminal of `size`, its first cell (`col`, `row`) cells from `anchor`'s.
@@ -633,7 +641,7 @@ enum FloatPlace: Equatable {
 
 /// `thurm_proto::WallOrigin`: a tab the agent wall took agents from, its place among the
 /// window's tabs and how it looked.
-struct WallOrigin: Codable, Equatable {
+struct WallOrigin: Codable, Equatable, Sendable {
     var index: Int
     /// A pane of the tab before it (nil: it was the first), which places it among tabs opened
     /// since; `index` when that pane is gone.
@@ -641,7 +649,7 @@ struct WallOrigin: Codable, Equatable {
     var tab: TabLayout
 }
 
-struct WindowLayout: Codable, Equatable {
+struct WindowLayout: Codable, Equatable, Sendable {
     var frame: [Double]?
     var tabs: [TabLayout]
     var selectedTab: Int
@@ -687,7 +695,7 @@ struct WindowLayout: Codable, Equatable {
 }
 
 /// `thurm_proto::Workspace`: tabs are only stored here while no window shows it.
-struct WorkspaceLayout: Codable, Equatable {
+struct WorkspaceLayout: Codable, Equatable, Sendable {
     var id: UInt64
     var name: String
     var lastActive: UInt64
@@ -757,7 +765,7 @@ func retainTabs(_ tabs: [TabLayout], _ keep: (PaneKey) -> Bool) -> [TabLayout] {
     }
 }
 
-struct Layout: Codable, Equatable {
+struct Layout: Codable, Equatable, Sendable {
     var windows: [WindowLayout]
     var workspaces: [WorkspaceLayout] = []
     /// The quick terminal's tab (see QuickTerminal.swift).
