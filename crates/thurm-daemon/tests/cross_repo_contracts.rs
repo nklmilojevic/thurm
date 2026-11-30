@@ -1,0 +1,816 @@
+//! Cross-repo wire JSON & capability contract tests between `thurm_proto` (emitted by `thurmd` /
+//! `thurm-ffi`) and `thurm-ios` (`AgentStream.swift`, `GitDiffView.swift`, `HostSession.swift`,
+//! `Models.swift`).
+
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use thurm_proto::{
+    AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
+    CAP_AGENT_ACTIVITY, CAP_AGENT_STREAM, CAP_GIT_DIFF, CAP_MOBILE, CAP_PENDING_PROMPT,
+    CAPABILITIES, Envelope, Event, GitDiff, GitDiffFile, GitFileStatus, GitInfo, PaneActivity,
+    PaneInfo, PaneSize, ProcessInfo, ProgramMatch, ProgramRecord, ProgramState, Progress,
+    ProgressState, Request, Response, ServerMessage, codec,
+};
+
+fn assert_keys(value: &Value, expected: &[&str], context: &str) {
+    let obj = value
+        .as_object()
+        .unwrap_or_else(|| panic!("{context}: expected JSON object, got {value}"));
+    let actual: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+    let expected_set: BTreeSet<&str> = expected.iter().copied().collect();
+    assert_eq!(actual, expected_set, "{context}: key mismatch");
+}
+
+fn assert_variant<'a>(value: &'a Value, variant: &str, context: &str) -> &'a Value {
+    let obj = value.as_object().unwrap_or_else(|| {
+        panic!("{context}: expected externally tagged enum object, got {value}")
+    });
+    assert_eq!(
+        obj.len(),
+        1,
+        "{context}: externally tagged enum must have 1 key, got {obj:?}"
+    );
+    obj.get(variant)
+        .unwrap_or_else(|| panic!("{context}: missing variant {variant:?} in {obj:?}"))
+}
+
+fn json_roundtrip<T: Serialize + DeserializeOwned>(value: &T) -> T {
+    let raw = serde_json::to_string(value).expect("json serialize");
+    serde_json::from_str(&raw).expect("json deserialize")
+}
+
+fn postcard_roundtrip<T: Serialize + DeserializeOwned>(value: &T) -> T {
+    let frame = codec::encode(value).expect("postcard encode");
+    let mut slice = frame.as_slice();
+    codec::read_message(&mut slice)
+        .expect("postcard decode")
+        .expect("expected postcard frame")
+}
+
+fn sample_agent_items() -> Vec<AgentItem> {
+    vec![
+        AgentItem {
+            seq: 1,
+            timestamp_ms: Some(1_700_000_000_001),
+            kind: AgentItemKind::User {
+                text: "Fix the failing test".into(),
+            },
+        },
+        AgentItem {
+            seq: 2,
+            timestamp_ms: Some(1_700_000_000_002),
+            kind: AgentItemKind::Thinking {
+                text: "Checking the diff first".into(),
+            },
+        },
+        AgentItem {
+            seq: 3,
+            timestamp_ms: Some(1_700_000_000_003),
+            kind: AgentItemKind::ToolCall {
+                call_id: "call_1".into(),
+                name: "Edit".into(),
+                summary: "src/lib.rs".into(),
+                detail: Some("-old\n+new".into()),
+                is_diff: true,
+            },
+        },
+        AgentItem {
+            seq: 4,
+            timestamp_ms: None,
+            kind: AgentItemKind::ToolCall {
+                call_id: "call_2".into(),
+                name: "Read".into(),
+                summary: "README.md".into(),
+                detail: None,
+                is_diff: false,
+            },
+        },
+        AgentItem {
+            seq: 5,
+            timestamp_ms: Some(1_700_000_000_005),
+            kind: AgentItemKind::ToolResult {
+                call_id: "call_1".into(),
+                name: Some("Edit".into()),
+                output: "updated".into(),
+                is_error: false,
+                truncated: false,
+            },
+        },
+        AgentItem {
+            seq: 6,
+            timestamp_ms: None,
+            kind: AgentItemKind::ToolResult {
+                call_id: "call_2".into(),
+                name: None,
+                output: "permission denied".into(),
+                is_error: true,
+                truncated: true,
+            },
+        },
+        AgentItem {
+            seq: 7,
+            timestamp_ms: Some(1_700_000_000_007),
+            kind: AgentItemKind::Assistant {
+                text: "Done — the test passes now.".into(),
+            },
+        },
+        AgentItem {
+            seq: 8,
+            timestamp_ms: None,
+            kind: AgentItemKind::Notice {
+                text: "Session compacted".into(),
+                is_error: false,
+            },
+        },
+        AgentItem {
+            seq: 9,
+            timestamp_ms: Some(1_700_000_000_009),
+            kind: AgentItemKind::Other {
+                label: "Plan".into(),
+                text: "Verify edge cases".into(),
+            },
+        },
+    ]
+}
+
+#[test]
+fn agent_stream_snapshot_and_item_kinds_wire_contract() {
+    let items = sample_agent_items();
+    let snap = AgentStreamSnapshot {
+        pane: 9,
+        supported: true,
+        agent_kind: Some("claude".into()),
+        session_id: Some("sess-1".into()),
+        items: items.clone(),
+        has_more: true,
+        total_items: 25,
+    };
+
+    let resp = Response::AgentStream(snap.clone());
+    let resp_json = serde_json::to_value(&resp).expect("serialize Response::AgentStream");
+    let inner = assert_variant(&resp_json, "AgentStream", "Response::AgentStream");
+    assert_keys(
+        inner,
+        &[
+            "pane",
+            "supported",
+            "agent_kind",
+            "session_id",
+            "items",
+            "has_more",
+            "total_items",
+        ],
+        "AgentStreamSnapshot",
+    );
+    assert_eq!(inner["pane"].as_u64(), Some(9));
+    assert_eq!(inner["supported"].as_bool(), Some(true));
+    assert_eq!(inner["agent_kind"].as_str(), Some("claude"));
+    assert_eq!(inner["session_id"].as_str(), Some("sess-1"));
+    assert_eq!(inner["has_more"].as_bool(), Some(true));
+    assert_eq!(inner["total_items"].as_u64(), Some(25));
+
+    let json_items = inner["items"].as_array().expect("items array");
+    assert_eq!(json_items.len(), 9);
+    for (idx, item) in json_items.iter().enumerate() {
+        assert_keys(
+            item,
+            &["seq", "timestamp_ms", "kind"],
+            &format!("AgentItem[{idx}]"),
+        );
+    }
+    assert_eq!(json_items[0]["seq"].as_u64(), Some(1));
+    assert_eq!(
+        json_items[0]["timestamp_ms"].as_u64(),
+        Some(1_700_000_000_001)
+    );
+    assert!(json_items[3]["timestamp_ms"].is_null());
+
+    // All 7 AgentItemKind variants with exact externally-tagged keys & optional field shapes.
+    let user = assert_variant(&json_items[0]["kind"], "User", "User");
+    assert_keys(user, &["text"], "User");
+
+    let thinking = assert_variant(&json_items[1]["kind"], "Thinking", "Thinking");
+    assert_keys(thinking, &["text"], "Thinking");
+
+    let tool_call_with_detail =
+        assert_variant(&json_items[2]["kind"], "ToolCall", "ToolCall(Some)");
+    assert_keys(
+        tool_call_with_detail,
+        &["call_id", "name", "summary", "detail", "is_diff"],
+        "ToolCall(Some)",
+    );
+    assert_eq!(tool_call_with_detail["detail"].as_str(), Some("-old\n+new"));
+    assert_eq!(tool_call_with_detail["is_diff"].as_bool(), Some(true));
+
+    let tool_call_no_detail = assert_variant(&json_items[3]["kind"], "ToolCall", "ToolCall(None)");
+    assert_keys(
+        tool_call_no_detail,
+        &["call_id", "name", "summary", "detail", "is_diff"],
+        "ToolCall(None)",
+    );
+    assert!(tool_call_no_detail["detail"].is_null());
+    assert_eq!(tool_call_no_detail["is_diff"].as_bool(), Some(false));
+
+    let tool_res_with_name =
+        assert_variant(&json_items[4]["kind"], "ToolResult", "ToolResult(Some)");
+    assert_keys(
+        tool_res_with_name,
+        &["call_id", "name", "output", "is_error", "truncated"],
+        "ToolResult(Some)",
+    );
+    assert_eq!(tool_res_with_name["name"].as_str(), Some("Edit"));
+
+    let tool_res_no_name = assert_variant(&json_items[5]["kind"], "ToolResult", "ToolResult(None)");
+    assert_keys(
+        tool_res_no_name,
+        &["call_id", "name", "output", "is_error", "truncated"],
+        "ToolResult(None)",
+    );
+    assert!(tool_res_no_name["name"].is_null());
+    assert_eq!(tool_res_no_name["is_error"].as_bool(), Some(true));
+    assert_eq!(tool_res_no_name["truncated"].as_bool(), Some(true));
+
+    let assistant = assert_variant(&json_items[6]["kind"], "Assistant", "Assistant");
+    assert_keys(assistant, &["text"], "Assistant");
+
+    let notice = assert_variant(&json_items[7]["kind"], "Notice", "Notice");
+    assert_keys(notice, &["text", "is_error"], "Notice");
+    assert_eq!(notice["is_error"].as_bool(), Some(false));
+
+    let other = assert_variant(&json_items[8]["kind"], "Other", "Other");
+    assert_keys(other, &["label", "text"], "Other");
+
+    // JSON & postcard roundtrips.
+    assert_eq!(json_roundtrip(&snap), snap);
+    assert_eq!(postcard_roundtrip(&snap), snap);
+
+    let msg = ServerMessage::Response {
+        id: 11,
+        result: Ok(Response::AgentStream(snap.clone())),
+    };
+    let decoded_json: ServerMessage = json_roundtrip(&msg);
+    assert!(matches!(
+        decoded_json,
+        ServerMessage::Response {
+            id: 11,
+            result: Ok(Response::AgentStream(ref s))
+        } if s == &snap
+    ));
+    let decoded_postcard: ServerMessage = postcard_roundtrip(&msg);
+    assert!(matches!(
+        decoded_postcard,
+        ServerMessage::Response {
+            id: 11,
+            result: Ok(Response::AgentStream(ref s))
+        } if s == &snap
+    ));
+}
+
+#[test]
+fn agent_stream_delta_wire_contract() {
+    let append_delta = AgentStreamDelta {
+        pane: 9,
+        supported: true,
+        agent_kind: Some("claude".into()),
+        session_id: Some("sess-1".into()),
+        reset: false,
+        items: vec![sample_agent_items().remove(6)],
+        has_more: true,
+        total_items: 26,
+    };
+
+    let ev_json = serde_json::to_value(Event::AgentStream(append_delta.clone()))
+        .expect("serialize Event::AgentStream");
+    let inner = assert_variant(&ev_json, "AgentStream", "Event::AgentStream");
+    assert_keys(
+        inner,
+        &[
+            "pane",
+            "supported",
+            "agent_kind",
+            "session_id",
+            "reset",
+            "items",
+            "has_more",
+            "total_items",
+        ],
+        "AgentStreamDelta(append)",
+    );
+    assert_eq!(inner["reset"].as_bool(), Some(false));
+    assert_eq!(inner["supported"].as_bool(), Some(true));
+    assert_eq!(inner["items"].as_array().map(Vec::len), Some(1));
+
+    // Session switch / unsupported shape (`reset: true`, `supported: false`).
+    let reset_unsupported = AgentStreamDelta {
+        pane: 9,
+        supported: false,
+        agent_kind: None,
+        session_id: None,
+        reset: true,
+        items: Vec::new(),
+        has_more: false,
+        total_items: 0,
+    };
+    let reset_json = serde_json::to_value(Event::AgentStream(reset_unsupported.clone()))
+        .expect("serialize reset delta");
+    let reset_inner = assert_variant(&reset_json, "AgentStream", "Event::AgentStream(reset)");
+    assert_keys(
+        reset_inner,
+        &[
+            "pane",
+            "supported",
+            "agent_kind",
+            "session_id",
+            "reset",
+            "items",
+            "has_more",
+            "total_items",
+        ],
+        "AgentStreamDelta(reset)",
+    );
+    assert_eq!(reset_inner["supported"].as_bool(), Some(false));
+    assert_eq!(reset_inner["reset"].as_bool(), Some(true));
+    assert!(reset_inner["agent_kind"].is_null());
+    assert!(reset_inner["session_id"].is_null());
+    assert_eq!(reset_inner["items"].as_array().map(Vec::len), Some(0));
+    assert_eq!(reset_inner["total_items"].as_u64(), Some(0));
+
+    for delta in [&append_delta, &reset_unsupported] {
+        assert_eq!(&json_roundtrip(delta), delta);
+        assert_eq!(&postcard_roundtrip(delta), delta);
+        let msg = ServerMessage::Event(Event::AgentStream(delta.clone()));
+        let back: ServerMessage = postcard_roundtrip(&msg);
+        assert!(matches!(
+            back,
+            ServerMessage::Event(Event::AgentStream(ref d)) if d == delta
+        ));
+    }
+}
+
+#[test]
+fn git_diff_and_all_file_statuses_wire_contract() {
+    let status_cases = [
+        (GitFileStatus::Modified, "modified"),
+        (GitFileStatus::Added, "added"),
+        (GitFileStatus::Deleted, "deleted"),
+        (GitFileStatus::Renamed, "renamed"),
+        (GitFileStatus::Untracked, "untracked"),
+        (GitFileStatus::Unmerged, "unmerged"),
+        (GitFileStatus::Copied, "copied"),
+        (GitFileStatus::TypeChanged, "type_changed"),
+        (GitFileStatus::Other, "other"),
+    ];
+    for (status, expected_str) in status_cases {
+        let v = serde_json::to_value(status).expect("serialize GitFileStatus");
+        assert_eq!(v.as_str(), Some(expected_str), "{status:?}");
+        assert_eq!(json_roundtrip(&status), status);
+        assert_eq!(postcard_roundtrip(&status), status);
+    }
+
+    let diff = GitDiff {
+        root: "/repo".into(),
+        branch: "main".into(),
+        files: vec![
+            GitDiffFile {
+                path: "src/lib.rs".into(),
+                old_path: None,
+                status: GitFileStatus::Modified,
+                added: 4,
+                removed: 1,
+                patch: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                binary: false,
+                truncated: false,
+            },
+            GitDiffFile {
+                path: "src/new_name.rs".into(),
+                old_path: Some("src/old_name.rs".into()),
+                status: GitFileStatus::Renamed,
+                added: 0,
+                removed: 0,
+                patch: String::new(),
+                binary: false,
+                truncated: false,
+            },
+            GitDiffFile {
+                path: "assets/logo.png".into(),
+                old_path: None,
+                status: GitFileStatus::Added,
+                added: 0,
+                removed: 0,
+                patch: String::new(),
+                binary: true,
+                truncated: true,
+            },
+        ],
+        truncated: true,
+    };
+
+    let resp_json =
+        serde_json::to_value(Response::GitDiff(diff.clone())).expect("serialize Response::GitDiff");
+    let inner = assert_variant(&resp_json, "GitDiff", "Response::GitDiff");
+    assert_keys(inner, &["root", "branch", "files", "truncated"], "GitDiff");
+    assert_eq!(inner["root"].as_str(), Some("/repo"));
+    assert_eq!(inner["branch"].as_str(), Some("main"));
+    assert_eq!(inner["truncated"].as_bool(), Some(true));
+
+    let files = inner["files"].as_array().expect("files array");
+    assert_eq!(files.len(), 3);
+    for (idx, f) in files.iter().enumerate() {
+        assert_keys(
+            f,
+            &[
+                "path",
+                "old_path",
+                "status",
+                "added",
+                "removed",
+                "patch",
+                "binary",
+                "truncated",
+            ],
+            &format!("GitDiffFile[{idx}]"),
+        );
+    }
+
+    assert_eq!(files[0]["status"].as_str(), Some("modified"));
+    assert!(files[0]["old_path"].is_null());
+    assert_eq!(files[0]["binary"].as_bool(), Some(false));
+    assert_eq!(files[0]["truncated"].as_bool(), Some(false));
+
+    assert_eq!(files[1]["status"].as_str(), Some("renamed"));
+    assert_eq!(files[1]["old_path"].as_str(), Some("src/old_name.rs"));
+
+    assert_eq!(files[2]["status"].as_str(), Some("added"));
+    assert_eq!(files[2]["binary"].as_bool(), Some(true));
+    assert_eq!(files[2]["truncated"].as_bool(), Some(true));
+
+    assert_eq!(json_roundtrip(&diff), diff);
+    assert_eq!(postcard_roundtrip(&diff), diff);
+
+    let msg = ServerMessage::Response {
+        id: 22,
+        result: Ok(Response::GitDiff(diff.clone())),
+    };
+    let back: ServerMessage = postcard_roundtrip(&msg);
+    assert!(matches!(
+        back,
+        ServerMessage::Response {
+            id: 22,
+            result: Ok(Response::GitDiff(ref d))
+        } if d == &diff
+    ));
+}
+
+#[test]
+fn pane_info_activity_agent_state_and_metadata_wire_contract() {
+    for (status, expected) in [
+        (AgentStatus::Working, "Working"),
+        (AgentStatus::Idle, "Idle"),
+        (AgentStatus::NeedsInput, "NeedsInput"),
+        (AgentStatus::Done, "Done"),
+        (AgentStatus::Error, "Error"),
+    ] {
+        let v = serde_json::to_value(status).expect("serialize AgentStatus");
+        assert_eq!(v.as_str(), Some(expected), "{status:?}");
+        assert_eq!(json_roundtrip(&status), status);
+    }
+
+    for (state, expected) in [
+        (ProgressState::Normal, "normal"),
+        (ProgressState::Error, "error"),
+        (ProgressState::Indeterminate, "indeterminate"),
+        (ProgressState::Paused, "paused"),
+    ] {
+        let v = serde_json::to_value(state).expect("serialize ProgressState");
+        assert_eq!(v.as_str(), Some(expected), "{state:?}");
+        assert_eq!(json_roundtrip(&state), state);
+    }
+
+    let agent = AgentState {
+        updated_at_ms: Some(1_700_000_000_500),
+        status_since_ms: Some(1_700_000_000_100),
+        name: "Claude Code".into(),
+        kind: "claude".into(),
+        status: AgentStatus::NeedsInput,
+        session_id: Some("sess-1".into()),
+        message: Some("Allow command?".into()),
+        turn_ms: Some(1250),
+        turns: 3,
+        hooked: true,
+        topic: Some("Fix tests".into()),
+        permission: Some(9),
+    };
+
+    let agent_json = serde_json::to_value(&agent).expect("serialize AgentState");
+    assert_keys(
+        &agent_json,
+        &[
+            "name",
+            "kind",
+            "status",
+            "session_id",
+            "message",
+            "turn_ms",
+            "turns",
+            "hooked",
+            "topic",
+            "permission",
+        ],
+        "AgentState",
+    );
+    assert!(agent_json.get("updated_at_ms").is_none());
+    assert!(agent_json.get("status_since_ms").is_none());
+    assert_eq!(agent_json["status"].as_str(), Some("NeedsInput"));
+    assert_eq!(agent_json["permission"].as_u64(), Some(9));
+
+    let git_info = GitInfo {
+        root: "/repo".into(),
+        branch: "main".into(),
+        added: 12,
+        removed: 3,
+    };
+    let git_json = serde_json::to_value(&git_info).expect("serialize GitInfo");
+    assert_keys(
+        &git_json,
+        &["root", "branch", "added", "removed"],
+        "GitInfo",
+    );
+
+    let program = ProgramMatch {
+        id: "neovim".into(),
+        name: "Neovim".into(),
+        icon: "neovim".into(),
+        color: Some(0x1e66f5),
+        ink: Some(0xffffff),
+    };
+    let program_json = serde_json::to_value(&program).expect("serialize ProgramMatch");
+    assert_keys(
+        &program_json,
+        &["id", "name", "icon", "color", "ink"],
+        "ProgramMatch",
+    );
+
+    let progress = Progress {
+        state: ProgressState::Normal,
+        percent: Some(65),
+    };
+    let progress_json = serde_json::to_value(progress).expect("serialize Progress");
+    assert_keys(&progress_json, &["state", "percent"], "Progress");
+    assert_eq!(progress_json["state"].as_str(), Some("normal"));
+    assert_eq!(progress_json["percent"].as_u64(), Some(65));
+
+    let info = PaneInfo {
+        id: 3,
+        title: "studio".into(),
+        cwd: Some("/repo".into()),
+        pid: Some(4242),
+        foreground: Some(ProcessInfo {
+            pid: 4243,
+            name: "claude".into(),
+            argv: vec!["claude".into()],
+        }),
+        agent: Some(agent.clone()),
+        alive: true,
+        exit_code: None,
+        size: PaneSize {
+            cols: 120,
+            rows: 40,
+            cell_width: 9,
+            cell_height: 18,
+        },
+        password_input: false,
+        at_prompt: false,
+        last_exit_status: Some(0),
+        idle_ms: 250,
+        restored: false,
+        progress: Some(progress),
+        git: Some(git_info),
+        programs: vec![ProgramRecord {
+            id: "build".into(),
+            state: ProgramState::Working,
+            kind: None,
+            progress: Some(50),
+            app: Some("cargo".into()),
+            title: Some("Build".into()),
+            message: Some("Compiling".into()),
+            seen: false,
+        }],
+        program: Some(program),
+    };
+
+    let pane_ev_json =
+        serde_json::to_value(Event::PaneInfo(info.clone())).expect("serialize Event::PaneInfo");
+    let pane_inner = assert_variant(&pane_ev_json, "PaneInfo", "Event::PaneInfo");
+    assert_keys(
+        pane_inner,
+        &[
+            "id",
+            "title",
+            "cwd",
+            "pid",
+            "foreground",
+            "agent",
+            "alive",
+            "exit_code",
+            "size",
+            "password_input",
+            "at_prompt",
+            "last_exit_status",
+            "idle_ms",
+            "restored",
+            "progress",
+            "git",
+            "programs",
+            "program",
+        ],
+        "PaneInfo",
+    );
+    assert!(pane_inner["agent"].get("updated_at_ms").is_none());
+    assert!(pane_inner["agent"].get("status_since_ms").is_none());
+
+    let activity = PaneActivity::from(info.clone());
+    assert_eq!(activity.updated_at_ms, Some(1_700_000_000_500));
+
+    for (outer_val, label) in [
+        (
+            serde_json::to_value(Event::PaneActivity(activity.clone()))
+                .expect("Event::PaneActivity"),
+            "Event::PaneActivity",
+        ),
+        (
+            serde_json::to_value(Response::PaneActivity(activity.clone()))
+                .expect("Response::PaneActivity"),
+            "Response::PaneActivity",
+        ),
+    ] {
+        let act_inner = assert_variant(&outer_val, "PaneActivity", label);
+        assert_keys(act_inner, &["info", "updated_at_ms"], label);
+        assert_eq!(act_inner["updated_at_ms"].as_u64(), Some(1_700_000_000_500));
+        assert!(act_inner["info"]["agent"].get("updated_at_ms").is_none());
+        assert!(act_inner["info"]["agent"].get("status_since_ms").is_none());
+    }
+
+    // Roundtrip checks: skipped fields stay None after wire decoding.
+    let decoded_agent: AgentState = postcard_roundtrip(&agent);
+    assert_eq!(decoded_agent.updated_at_ms, None);
+    assert_eq!(decoded_agent.status_since_ms, None);
+    assert_eq!(decoded_agent.status, AgentStatus::NeedsInput);
+    assert_eq!(decoded_agent.permission, Some(9));
+
+    let msg = ServerMessage::Event(Event::PaneActivity(activity));
+    let back: ServerMessage = postcard_roundtrip(&msg);
+    assert!(matches!(
+        back,
+        ServerMessage::Event(Event::PaneActivity(ref a))
+            if a.info.id == 3 && a.updated_at_ms == Some(1_700_000_000_500)
+    ));
+}
+
+#[test]
+fn client_request_json_envelopes_and_capability_constants_contract() {
+    let requests = [
+        (
+            r#"{"SubscribeAgent":{"pane":9,"limit":50}}"#,
+            "SubscribeAgent(with limit)",
+        ),
+        (
+            r#"{"SubscribeAgent":{"pane":9}}"#,
+            "SubscribeAgent(default limit)",
+        ),
+        (r#"{"UnsubscribeAgent":{"pane":9}}"#, "UnsubscribeAgent"),
+        (
+            r#"{"AgentStreamPage":{"pane":9,"before_seq":40,"limit":25}}"#,
+            "AgentStreamPage(paged)",
+        ),
+        (
+            r#"{"AgentStreamPage":{"pane":9,"before_seq":null,"limit":null}}"#,
+            "AgentStreamPage(nulls)",
+        ),
+        (r#"{"GitDiff":{"pane":4}}"#, "GitDiff"),
+        (
+            r#"{"RegisterPushDevice":{"device":"dev-1","relay":"https://relay.example.com","secret":"00112233445566778899aabbccddeeff","host":"studio","name":"Phone"}}"#,
+            "RegisterPushDevice",
+        ),
+        (
+            r#"{"UnregisterPushDevice":{"device":"dev-1"}}"#,
+            "UnregisterPushDevice",
+        ),
+        (
+            r#"{"FollowAgent":{"device":"dev-1","pane":3,"token":"ab12cd"}}"#,
+            "FollowAgent",
+        ),
+        (
+            r#"{"UnfollowAgent":{"device":"dev-1","pane":3}}"#,
+            "UnfollowAgent",
+        ),
+        (r#"{"GetPendingPrompt":{"pane":7}}"#, "GetPendingPrompt"),
+        (
+            r#"{"AnswerPermission":{"pane":7,"prompt":42,"allow":true}}"#,
+            "AnswerPermission(allow)",
+        ),
+        (
+            r#"{"AnswerPermission":{"pane":7,"prompt":42,"allow":false}}"#,
+            "AnswerPermission(deny)",
+        ),
+    ];
+
+    for (idx, (json, label)) in requests.iter().enumerate() {
+        let req: Request = serde_json::from_str(json)
+            .unwrap_or_else(|e| panic!("{label}: failed to decode {json}: {e}"));
+        let env = Envelope {
+            id: idx as u64 + 1,
+            request: req,
+        };
+        let back = postcard_roundtrip(&env);
+        assert_eq!(back.id, env.id, "{label}");
+        assert_eq!(
+            serde_json::to_value(&back.request).unwrap(),
+            serde_json::to_value(&env.request).unwrap(),
+            "{label}"
+        );
+    }
+
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[0].0).unwrap(),
+        Request::SubscribeAgent {
+            pane: 9,
+            limit: Some(50)
+        }
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[1].0).unwrap(),
+        Request::SubscribeAgent {
+            pane: 9,
+            limit: None
+        }
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[2].0).unwrap(),
+        Request::UnsubscribeAgent { pane: 9 }
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[3].0).unwrap(),
+        Request::AgentStreamPage {
+            pane: 9,
+            before_seq: Some(40),
+            limit: Some(25)
+        }
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[5].0).unwrap(),
+        Request::GitDiff { pane: 4 }
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[6].0).unwrap(),
+        Request::RegisterPushDevice {
+            ref device,
+            ref relay,
+            ref host,
+            ref name,
+            ..
+        } if device == "dev-1" && relay == "https://relay.example.com" && host == "studio" && name == "Phone"
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[7].0).unwrap(),
+        Request::UnregisterPushDevice { ref device } if device == "dev-1"
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[8].0).unwrap(),
+        Request::FollowAgent {
+            ref device,
+            pane: 3,
+            ref token
+        } if device == "dev-1" && token == "ab12cd"
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[9].0).unwrap(),
+        Request::UnfollowAgent {
+            ref device,
+            pane: 3
+        } if device == "dev-1"
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[10].0).unwrap(),
+        Request::GetPendingPrompt { pane: 7 }
+    ));
+    assert!(matches!(
+        serde_json::from_str::<Request>(requests[11].0).unwrap(),
+        Request::AnswerPermission {
+            pane: 7,
+            prompt: 42,
+            allow: true
+        }
+    ));
+
+    assert_eq!(CAP_AGENT_STREAM, "agent-stream");
+    assert_eq!(CAP_GIT_DIFF, "git-diff");
+    assert_eq!(CAP_AGENT_ACTIVITY, "agent-activity");
+    assert_eq!(CAP_PENDING_PROMPT, "pending-prompt");
+    assert_eq!(CAP_MOBILE, "mobile");
+
+    assert!(CAPABILITIES.contains(&CAP_AGENT_STREAM));
+    assert!(CAPABILITIES.contains(&CAP_GIT_DIFF));
+}
