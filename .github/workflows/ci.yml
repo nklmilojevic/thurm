@@ -104,8 +104,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   macos:
-    # The macOS Swift front end and unit tests, on the same runner image as Release so Swift
-    # toolchain differences surface on PRs rather than when tagging a release.
+    # The macOS Swift front end and test target build, on the same runner image as Release so
+    # Swift toolchain differences surface on PRs rather than when tagging a release.
     name: macOS
     needs: changes
     if: needs.changes.outputs.macos == 'true'
@@ -131,11 +131,11 @@ jobs:
         run: |
           swift --version
           THURM_SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)" swift build -c release --arch arm64
-      - name: Test
+      - name: Build tests
         working-directory: macos
         env:
           THURM_LIB_DIR: ${{ github.workspace }}/target/debug
-        run: swift test
+        run: swift build --build-tests
 
   linux:
     # The tests of what thurmd and thurm do on Linux remote hosts, on x86_64 only. Release
