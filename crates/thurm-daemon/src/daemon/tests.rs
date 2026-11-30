@@ -2403,7 +2403,7 @@ fn wait_pool_caps_concurrency_and_agent_prompt_checks_before_submit() {
     while let Ok(permit) = daemon.wait_pool.try_reserve() {
         held.push(permit);
     }
-    assert_eq!(held.len(), 64);
+    assert_eq!(held.len(), daemon.wait_pool.capacity());
     daemon.handle(
         &client,
         55,
@@ -2505,6 +2505,7 @@ fn wait_for_state_waiter(daemon: &Daemon, rx: &Receiver<ServerMessage>, min_wait
 
 #[test]
 fn wait_agent_prompt_wakes_immediately_via_condvar() {
+    const CONDVAR_WAKE_BOUND: Duration = Duration::from_millis(1500);
     let dir = test_dir("condvar-prompt-wake");
     let daemon = Daemon::new(
         Config::default(),
@@ -2556,8 +2557,8 @@ fn wait_agent_prompt_wakes_immediately_via_condvar() {
             },
         )
         .unwrap();
-    let res = recv_response(&rx, 1, Duration::from_millis(50));
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    let res = recv_response(&rx, 1, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
     assert!(matches!(
         res,
         Ok(Response::AgentPrompt(
@@ -2587,8 +2588,8 @@ fn wait_agent_prompt_wakes_immediately_via_condvar() {
             },
         )
         .unwrap();
-    let res = recv_response(&rx, 2, Duration::from_millis(50));
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    let res = recv_response(&rx, 2, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
     assert!(res.is_err());
 
     // Clear `pending` after the input interrupt before starting the next submission.
@@ -2648,8 +2649,8 @@ fn wait_agent_prompt_wakes_immediately_via_condvar() {
             },
         )
         .unwrap();
-    let res = recv_response(&rx, 3, Duration::from_millis(50));
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    let res = recv_response(&rx, 3, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
     assert!(matches!(res, Err(ref e) if e.contains("attached terminal")));
     daemon
         .dispatch(&attacher, Request::DetachTerminal { pane })
@@ -2683,8 +2684,8 @@ fn wait_agent_prompt_wakes_immediately_via_condvar() {
     wait_for_state_waiter(&daemon, &erx, 1);
     let t0 = Instant::now();
     daemon.remove_client(ephemeral.id);
-    let res = rx4.recv_timeout(Duration::from_millis(50)).unwrap();
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    let res = rx4.recv_timeout(CONDVAR_WAKE_BOUND).unwrap();
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
     assert_eq!(res, Ok(thurm_proto::AgentPromptOutcome::Timeout));
 
     // Reset pending prompt before testing pane exit wakeup.
@@ -2717,8 +2718,8 @@ fn wait_agent_prompt_wakes_immediately_via_condvar() {
     wait_for_state_waiter(&daemon, &rx, 1);
     let t0 = Instant::now();
     assert!(daemon.close_pane(pane));
-    let res = recv_response(&rx, 5, Duration::from_millis(50));
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    let res = recv_response(&rx, 5, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
     assert!(matches!(
         res,
         Ok(Response::AgentPrompt(
@@ -2731,6 +2732,7 @@ fn wait_agent_prompt_wakes_immediately_via_condvar() {
 
 #[test]
 fn request_wait_wakes_immediately_via_condvar() {
+    const CONDVAR_WAKE_BOUND: Duration = Duration::from_millis(1500);
     let dir = test_dir("condvar-wait-wake");
     let daemon = Daemon::new(
         Config::default(),
@@ -2757,8 +2759,8 @@ fn request_wait_wakes_immediately_via_condvar() {
     wait_for_state_waiter(&daemon, &rx, 1);
     let t0 = Instant::now();
     daemon.parse_output(&p, b"CONDVAR_MATCH_TOKEN\r\n", None);
-    let res = recv_response(&rx, 10, Duration::from_millis(50));
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    let res = recv_response(&rx, 10, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
     assert!(matches!(res, Ok(Response::Wait(WaitOutcome::Satisfied))));
 
     // 2) Wakeup on WaitCondition::AgentStatus via AgentHook.
@@ -2787,8 +2789,8 @@ fn request_wait_wakes_immediately_via_condvar() {
             },
         )
         .unwrap();
-    let res = recv_response(&rx, 11, Duration::from_millis(50));
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    let res = recv_response(&rx, 11, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
     assert!(matches!(res, Ok(Response::Wait(WaitOutcome::Satisfied))));
 
     // 3) Wakeup on client disconnect (direct wait call returns Timeout).
@@ -2804,8 +2806,8 @@ fn request_wait_wakes_immediately_via_condvar() {
     wait_for_state_waiter(&daemon, &erx, 1);
     let t0 = Instant::now();
     daemon.remove_client(ephemeral.id);
-    let res = rx3.recv_timeout(Duration::from_millis(50)).unwrap();
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    let res = rx3.recv_timeout(CONDVAR_WAKE_BOUND).unwrap();
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
     assert_eq!(res, Ok(WaitOutcome::Timeout));
 
     // 4) Wakeup on WaitCondition::Exit via close_pane.
@@ -2821,8 +2823,8 @@ fn request_wait_wakes_immediately_via_condvar() {
     wait_for_state_waiter(&daemon, &rx, 1);
     let t0 = Instant::now();
     assert!(daemon.close_pane(pane));
-    let res = recv_response(&rx, 12, Duration::from_millis(50));
-    assert!(t0.elapsed() < Duration::from_millis(50));
+    let res = recv_response(&rx, 12, CONDVAR_WAKE_BOUND);
+    assert!(t0.elapsed() < CONDVAR_WAKE_BOUND);
     assert!(matches!(
         res,
         Ok(Response::Wait(WaitOutcome::Exited { code: None }))

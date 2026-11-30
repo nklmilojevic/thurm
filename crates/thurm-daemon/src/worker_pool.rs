@@ -126,6 +126,13 @@ impl WorkerPool {
         }
     }
 
+    /// Returns the total in-flight capacity (`max_workers + queue_capacity`).
+    pub fn capacity(&self) -> usize {
+        self.inner
+            .max_workers
+            .saturating_add(self.inner.queue_capacity)
+    }
+
     /// Atomically reserves one unit of capacity in the pool.
     pub fn try_reserve(&self) -> Result<PoolPermit, PoolError> {
         let mut st = self.inner.state.lock();
@@ -134,10 +141,7 @@ impl WorkerPool {
                 name: self.inner.name.clone(),
             });
         }
-        let capacity = self
-            .inner
-            .max_workers
-            .saturating_add(self.inner.queue_capacity);
+        let capacity = self.capacity();
         if st.in_flight >= capacity {
             return Err(PoolError::Full {
                 name: self.inner.name.clone(),

@@ -838,7 +838,7 @@ impl Pusher {
         }
         save_json(&self.follows_path, &next_follows)?;
         *follows = next_follows;
-        let evicted = if post {
+        let (queued, evicted) = if post {
             let active_relays: HashSet<String> = devices
                 .iter()
                 .map(|d| normalize_relay_key(&d.relay))
@@ -856,11 +856,24 @@ impl Pusher {
                 Some(&active_relays),
             )
         } else {
-            Vec::new()
+            (false, Vec::new())
         };
+        let queue_failed = post && !queued;
+        if queue_failed && state.is_some() {
+            if let Some(f) = follows
+                .iter_mut()
+                .find(|f| f.device == device && f.pane == pane && f.generation == generation)
+            {
+                f.last = None;
+            }
+            let _ = save_json(&self.follows_path, &*follows);
+        }
         drop(follows);
         drop(devices);
         shutdown_evicted(evicted);
+        if queue_failed && state.is_none() {
+            return Err("push relay worker limit reached; could not end live activity".into());
+        }
         Ok(())
     }
 
@@ -916,7 +929,7 @@ impl Pusher {
                 return false;
             };
             let (shown, end) = shown_state(f.last.as_ref(), state.as_ref());
-            evicted.extend(self.queue_activity_with_active(
+            let (queued, ev) = self.queue_activity_with_active(
                 ActivityJob {
                     device: device.clone(),
                     token: f.token.clone(),
@@ -926,7 +939,11 @@ impl Pusher {
                     end,
                 },
                 Some(&active_relays),
-            ));
+            );
+            evicted.extend(ev);
+            if !queued {
+                return true;
+            }
             changed = true;
             f.last = state.clone();
             state.is_some()
@@ -940,11 +957,14 @@ impl Pusher {
     }
 
     /// Hands `job` to its relay worker, replacing an update of the same activity still waiting.
+    ///
+    /// Returns `(queued, evicted)` where `queued` is `true` iff `job` was enqueued on a
+    /// non-shutdown relay worker.
     fn queue_activity_with_active(
         &self,
         job: ActivityJob,
         active_relays: Option<&HashSet<String>>,
-    ) -> Vec<RelayWorker> {
+    ) -> (bool, Vec<RelayWorker>) {
         let key = normalize_relay_key(&job.device.relay);
         let (q_opt, evicted) = self.ensure_worker_with_active(&key, active_relays);
         if let Some(queue) = q_opt {
@@ -954,9 +974,15 @@ impl Pusher {
                     .retain(|w| !(w.device.device == job.device.device && w.token == job.token));
                 st.activities.push(job);
                 queue.wake.notify_one();
+                return (true, evicted);
             }
         }
-        evicted
+        log::warn!(
+            "live activity to {} for {}: could not queue update (relay worker unavailable)",
+            job.device.relay,
+            job.device.device
+        );
+        (false, evicted)
     }
 
     #[cfg(test)]
@@ -3585,6 +3611,231 @@ mod tests {
         assert!(p.has_worker(&extra_relay));
         assert_eq!(p.worker_count(), MAX_RELAY_WORKERS);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saturated_relay_workers_retain_follow_and_retry_when_slot_frees() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        struct BusyRelays {
+            release_txs: Vec<crossbeam_channel::Sender<()>>,
+            threads: Vec<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for BusyRelays {
+            fn drop(&mut self) {
+                for tx in self.release_txs.drain(..) {
+                    let _ = tx.send(());
+                }
+                for handle in self.threads.drain(..) {
+                    let _ = handle.join();
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-push-saturated-activity-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let p = Pusher::new(&dir, true);
+        let mut busy_relays = Vec::with_capacity(MAX_RELAY_WORKERS);
+        let mut in_flight_rxs = Vec::with_capacity(MAX_RELAY_WORKERS);
+        let mut release_txs = Vec::with_capacity(MAX_RELAY_WORKERS);
+        let mut busy_threads = Vec::with_capacity(MAX_RELAY_WORKERS);
+
+        for i in 0..MAX_RELAY_WORKERS {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let relay = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let (in_flight_tx, in_flight_rx) = crossbeam_channel::bounded::<()>(1);
+            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+            let handle = std::thread::spawn(move || {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                let _ = reader.read_exact(&mut body);
+                let _ = in_flight_tx.send(());
+                let _ = release_rx.recv();
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            });
+            p.register(Device {
+                device: format!("busy-{i}"),
+                relay: relay.clone(),
+                secret: "s".repeat(32),
+                host: "studio".into(),
+                name: format!("Busy {i}"),
+            })
+            .unwrap();
+            busy_relays.push(relay);
+            in_flight_rxs.push(in_flight_rx);
+            release_txs.push(release_tx);
+            busy_threads.push(handle);
+        }
+
+        // Saturate all MAX_RELAY_WORKERS relay workers mid-HTTP-POST, then unregister their devices
+        // so every worker is unreferenced yet non-evictable (`sending` held).
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(1),
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        for (i, rx) in in_flight_rxs.iter().enumerate() {
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("busy relay {i} POST did not enter flight: {e}"));
+        }
+        let mut busy = BusyRelays {
+            release_txs,
+            threads: busy_threads,
+        };
+        assert_eq!(p.worker_count(), MAX_RELAY_WORKERS);
+        for i in 0..MAX_RELAY_WORKERS {
+            p.unregister(&format!("busy-{i}")).unwrap();
+        }
+        assert!(p.devices.lock().is_empty());
+
+        // Register a 17th device on a fresh relay and seed a follow without spawning its worker
+        // (active permission prompt sets `post = false`).
+        let (target_relay, target_posts) = capturing_relay();
+        p.register(Device {
+            device: "d-target".into(),
+            relay: target_relay.clone(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Target".into(),
+        })
+        .unwrap();
+        let asking = ActivityState {
+            agent: "Claude Code".into(),
+            status: "permission".into(),
+            title: "Fix the sidebar".into(),
+            since: 1,
+            permission: Some(7),
+        };
+        p.follow("d-target", 9, "aa11".into(), Some(asking.clone()))
+            .unwrap();
+        assert!(!p.has_worker(&target_relay));
+
+        // Follow calls under saturation: ending an already-exited agent returns Err, and starting
+        // a non-permission follow leaves `last` as `None` so a later update retries it.
+        let working = ActivityState {
+            status: "working".into(),
+            permission: None,
+            ..asking.clone()
+        };
+        let end_err = p
+            .follow("d-target", 10, "bb22".into(), None)
+            .expect_err("follow with None must fail when relay worker limit is saturated");
+        assert!(
+            end_err.contains("push relay worker limit reached"),
+            "{end_err}"
+        );
+        p.follow("d-target", 11, "cc33".into(), Some(working.clone()))
+            .unwrap();
+
+        // Ending pane 9 while all 16 workers are busy fails to queue the end job and must retain
+        // the follow with `f.last` intact instead of dropping it.
+        p.agent_changed(9, None, &[]);
+        assert!(!p.has_worker(&target_relay));
+        assert!(
+            target_posts
+                .recv_timeout(Duration::from_millis(100))
+                .is_err()
+        );
+        {
+            let follows = p.follows.lock();
+            assert_eq!(follows.len(), 2);
+            let f9 = follows.iter().find(|f| f.pane == 9).unwrap();
+            assert_eq!(f9.device, "d-target");
+            assert_eq!(f9.token, "aa11");
+            assert_eq!(f9.last, Some(asking.clone()));
+            let f11 = follows.iter().find(|f| f.pane == 11).unwrap();
+            assert_eq!(f11.last, None);
+        }
+        {
+            let persisted = Pusher::new(&dir, true).follows.lock().clone();
+            assert_eq!(persisted.len(), 2);
+            assert_eq!(
+                persisted.iter().find(|f| f.pane == 9).unwrap().last,
+                Some(asking)
+            );
+            assert_eq!(persisted.iter().find(|f| f.pane == 11).unwrap().last, None);
+        }
+
+        // Release busy relay 0 and wait until its worker releases `sending`, freeing one slot.
+        let q0 = {
+            let workers = p.workers.lock();
+            Arc::clone(
+                &workers
+                    .get(&normalize_relay_key(&busy_relays[0]))
+                    .unwrap()
+                    .queue,
+            )
+        };
+        busy.release_txs.remove(0).send(()).unwrap();
+        busy.threads.remove(0).join().unwrap();
+        drop(q0.sending.lock());
+
+        // Retrying `agent_changed(9, None, &[])` now evicts the idle unreferenced worker, queues
+        // and delivers the end job, and removes the follow cleanly.
+        p.agent_changed(9, None, &[]);
+        let end: serde_json::Value = serde_json::from_str(
+            &target_posts
+                .recv_timeout(Duration::from_secs(5))
+                .expect("end job after slot freed"),
+        )
+        .unwrap();
+        assert_eq!(end["event"], "end");
+        assert_eq!(end["token"], "aa11");
+        assert_eq!(end["state"]["status"], "ended");
+        assert_eq!(end["state"]["title"], "Fix the sidebar");
+
+        // Pane 11's follow had `last: None`, so sending `working` again delivers it now.
+        p.agent_changed(11, Some(working), &[]);
+        let upd: serde_json::Value = serde_json::from_str(
+            &target_posts
+                .recv_timeout(Duration::from_secs(5))
+                .expect("retried working update after slot freed"),
+        )
+        .unwrap();
+        assert_eq!(upd["event"], "update");
+        assert_eq!(upd["token"], "cc33");
+        assert_eq!(upd["state"]["status"], "working");
+
+        assert!(!p.has_worker(&busy_relays[0]));
+        assert!(p.has_worker(&target_relay));
+        assert_eq!(p.worker_count(), MAX_RELAY_WORKERS);
+        {
+            let follows = p.follows.lock();
+            assert_eq!(follows.len(), 1);
+            assert_eq!(follows[0].pane, 11);
+            assert_eq!(
+                follows[0].last.as_ref().map(|s| s.status.as_str()),
+                Some("working")
+            );
+        }
+
+        // Unblock and join all remaining stalled relay threads/streams before dropping `Pusher`.
+        drop(busy);
+        p.settle();
+        drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
