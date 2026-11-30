@@ -31,6 +31,13 @@ pub fn install_integration(state_dir: &Path) -> std::io::Result<PathBuf> {
             std::fs::write(&path, content)?;
         }
     }
+    if let Err(e) = cleanup_stale_resume_tickets(
+        &state_dir.join(".resume-tickets"),
+        std::time::Duration::ZERO,
+    ) && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("failed to clean stale resume tickets: {e}");
+    }
     Ok(dir)
 }
 
@@ -183,14 +190,218 @@ pub fn uses_hook_resume(cfg: &Config, integration_dir: Option<&Path>) -> bool {
 
 const ENV_RESUME_EXEC: &str = "THURM_RESUME_EXEC";
 const ENV_RESUME_TICKET: &str = "THURM_RESUME_TICKET";
-/// The fish integration script a restored fish sources from its `-C` command (a path as
-/// data, never interpolated into the command).
 const ENV_RESUME_INIT: &str = "THURM_RESUME_INIT";
 
-/// Sets `key` in `env` (replacing an earlier value).
-fn set_env(env: &mut [(String, String)], key: &str, value: String) {
-    if let Some(e) = env.iter_mut().find(|(k, _)| k == key) {
-        e.1 = value;
+/// Maximum age of stale ticket files swept from `.resume-tickets` on new writes.
+const RESUME_TICKET_STALE_AGE: std::time::Duration = std::time::Duration::from_secs(300);
+
+struct DirStream(*mut libc::DIR);
+
+impl Drop for DirStream {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
+    }
+}
+
+/// Opens `tickets_dir` (`create` makes it with `0o700` if absent) without following symlinks and
+/// verifies it is a directory owned by the effective user with no group or world permissions.
+fn open_private_tickets_dir(
+    tickets_dir: &Path,
+    create: bool,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_dir = CString::new(tickets_dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "resume tickets directory contains NUL byte",
+        )
+    })?;
+    if create && unsafe { libc::mkdir(c_dir.as_ptr(), 0o700) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EEXIST) {
+            return Err(err);
+        }
+    }
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let uid = unsafe { libc::geteuid() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || st.st_uid != uid || (st.st_mode & 0o077) != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "resume tickets directory is not a private directory owned by current user",
+        ));
+    }
+    Ok(owned)
+}
+
+fn cleanup_tickets_in_dir(
+    dir_fd: std::os::fd::BorrowedFd<'_>,
+    max_age: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dir_ptr = unsafe { libc::fdopendir(dup_fd) };
+    if dir_ptr.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+    let _dir = DirStream(dir_ptr);
+    let now = SystemTime::now();
+    loop {
+        let ent = unsafe { libc::readdir(dir_ptr) };
+        if ent.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if !name.to_bytes().starts_with(b"t-") {
+            continue;
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe {
+            libc::fstatat(
+                dir_fd.as_raw_fd(),
+                name.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        } != 0
+        {
+            continue;
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            continue;
+        }
+        let stale = if max_age.is_zero() {
+            true
+        } else if st.st_mtime >= 0 {
+            UNIX_EPOCH
+                .checked_add(Duration::from_secs(st.st_mtime as u64))
+                .is_some_and(|mtime| now.duration_since(mtime).is_ok_and(|age| age >= max_age))
+        } else {
+            true
+        };
+        if stale {
+            unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name.as_ptr(), 0) };
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_stale_resume_tickets(
+    tickets_dir: &Path,
+    max_age: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::os::fd::AsFd;
+    let dir_fd = open_private_tickets_dir(tickets_dir, false)?;
+    cleanup_tickets_in_dir(dir_fd.as_fd(), max_age)
+}
+
+/// Writes a fish resume handoff (`{ticket}\0{exec}\0`) to an exclusive `0o600` file with a fresh
+/// random name inside `<state_dir>/.resume-tickets` (`0o700`), without following symlinks.
+fn write_fish_resume_ticket(
+    state_dir: &Path,
+    ticket: &str,
+    exec: &Path,
+) -> std::io::Result<PathBuf> {
+    use std::ffi::CString;
+    use std::fmt::Write as _;
+    use std::io::{Read, Write};
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+
+    if ticket.is_empty() || ticket.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid resume ticket",
+        ));
+    }
+    let exec_str = exec.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "resume exec path is not valid UTF-8",
+        )
+    })?;
+    if exec_str.is_empty() || exec_str.contains('\0') {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid resume exec path",
+        ));
+    }
+
+    let tickets_dir = state_dir.join(".resume-tickets");
+    let dir_fd = open_private_tickets_dir(&tickets_dir, true)?;
+    let _ = cleanup_tickets_in_dir(dir_fd.as_fd(), RESUME_TICKET_STALE_AGE);
+
+    let mut rnd = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut rnd)?;
+    let mut filename = String::with_capacity(2 + 32);
+    filename.push_str("t-");
+    for b in rnd {
+        let _ = write!(filename, "{b:02x}");
+    }
+    let c_name = CString::new(filename.as_str()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "resume ticket filename contains NUL byte",
+        )
+    })?;
+
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let payload = format!("{ticket}\0{exec_str}\0");
+    if let Err(e) = file.write_all(payload.as_bytes()) {
+        drop(file);
+        unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
+        return Err(e);
+    }
+    drop(file);
+    drop(dir_fd);
+    Ok(tickets_dir.join(&filename))
+}
+
+fn unlink_resume_ticket(state_dir: &Path, ticket_path: &Path) {
+    use std::ffi::CString;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let Some(name) = ticket_path.file_name() else {
+        return;
+    };
+    let Ok(c_name) = CString::new(name.as_bytes()) else {
+        return;
+    };
+    if let Ok(dir_fd) = open_private_tickets_dir(&state_dir.join(".resume-tickets"), false) {
+        unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_name.as_ptr(), 0) };
     }
 }
 
@@ -288,13 +499,18 @@ fn spawn_options_with(
         .resume_hook
         .filter(|_| cfg.terminal.shell_integration && l.integration_dir.is_some())
         .filter(|(_, ticket)| is_resume_ticket(ticket));
-    // fish captures and removes THURM_RESUME_* at the top of thurm.fish (before
-    // config.fish runs), and triggers resume only from `-C` via `__thurm_resume_ready`
-    // so the ticket never appears in `fish`'s argv.
+    // For fish, all THURM_RESUME_* env vars stay empty even when resuming: even if a system-wide
+    // setup clobbers XDG_DATA_DIRS so vendor_conf.d/thurm.fish does not run before config.fish,
+    // config.fish and its children never inherit the ticket. The handoff goes through a private
+    // 0600 file referenced by `-C` instead.
     let fish_hook = resume_hook.is_some() && interactive_shell_name(cfg) == "fish";
-    let (resume_exec, resume_ticket) = resume_hook
-        .map(|(exec, ticket)| (exec.display().to_string(), ticket.to_owned()))
-        .unwrap_or_default();
+    let (resume_exec, resume_ticket) = if fish_hook {
+        (String::new(), String::new())
+    } else {
+        resume_hook
+            .map(|(exec, ticket)| (exec.display().to_string(), ticket.to_owned()))
+            .unwrap_or_default()
+    };
     env.push((ENV_RESUME_EXEC.into(), resume_exec));
     env.push((ENV_RESUME_TICKET.into(), resume_ticket));
     env.push((ENV_RESUME_INIT.into(), String::new()));
@@ -367,19 +583,45 @@ fn spawn_options_with(
                 };
                 env.push(("XDG_DATA_DIRS".into(), format!("{}:{base}", dir.display())));
                 // A system-wide fish setup may replace XDG_DATA_DIRS before fish reads it: the
-                // resume hook must load regardless (a second load does nothing).
-                if fish_hook {
+                // resume hook must load regardless (a second load does nothing). Pass only a
+                // random-named 0600 ticket file and the script path to `-C`, never the ticket.
+                if let Some((exec, ticket)) = resume_hook.filter(|_| fish_hook) {
+                    let state_dir = dir.parent().unwrap_or(dir);
                     let script = dir.join("fish/vendor_conf.d/thurm.fish");
-                    set_env(&mut env, ENV_RESUME_INIT, script.display().to_string());
-                    // A fixed secret-free command: the ticket and script path stay in the
-                    // environment (captured and removed before config.fish runs).
-                    let init = "set -l f $THURM_RESUME_INIT; set -e THURM_RESUME_INIT; \
-                                if test -n \"$f\"; set -g __thurm_resume_ready 1; \
-                                builtin source -- $f; end"
-                        .to_owned();
-                    // Options go before a configured `--` (after it fish reads a script name).
-                    let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
-                    args.splice(at..at, ["-C".to_owned(), init]);
+                    if let Some(q_script) = script.to_str().and_then(|s| try_fish_quote(s).ok()) {
+                        match write_fish_resume_ticket(state_dir, ticket, exec) {
+                            Ok(ticket_path) => {
+                                if let Some(q_ticket_path) =
+                                    ticket_path.to_str().and_then(|p| try_fish_quote(p).ok())
+                                {
+                                    let init = format!(
+                                        "begin; set -l fish_trace; \
+                                         set -g __thurm_resume_file {q_ticket_path}; end; \
+                                         set -g __thurm_resume_ready 1; builtin source -- {q_script}"
+                                    );
+                                    // Options go before a configured `--` (after it fish reads a
+                                    // script name).
+                                    let at =
+                                        args.iter().position(|a| a == "--").unwrap_or(args.len());
+                                    args.splice(at..at, ["-C".to_owned(), init]);
+                                } else {
+                                    log::warn!(
+                                        "fish resume ticket path contains unsupported bytes; \
+                                         skipping resume hook"
+                                    );
+                                    unlink_resume_ticket(state_dir, &ticket_path);
+                                }
+                            }
+                            Err(e) => {
+                                log::warn!("failed to write fish resume ticket: {e}");
+                            }
+                        }
+                    } else {
+                        log::warn!(
+                            "fish integration path contains unsupported bytes; \
+                             skipping resume hook"
+                        );
+                    }
                 }
             }
             _ => {}
@@ -464,6 +706,23 @@ fn add_clip_shims(
     env.push((ENV_CLIP_SHIMS.into(), dir));
     true
 }
+
+/// Portable POSIX `sh` snippet that executes `"$1"` with `"$@"`, guarding leading `-` on
+/// command names without non-standard `exec --` (rejected by `dash`), and without single quotes
+/// or backslashes so it can be single-quoted identically across POSIX shells and `fish`.
+pub(crate) const POSIX_EXEC_SH: &str = concat!(
+    "case \"$1\" in ",
+    "-*/*) c=./$1; shift; exec \"$c\" \"$@\" ;; ",
+    "-*) c=$1; shift; p=; _o=; _s=0; ",
+    "[ \"${IFS+x}\" = x ] && { _o=$IFS; _s=1; }; ",
+    "IFS=:; set -f; ",
+    "for d in $PATH; do [ -z \"$d\" ] && d=.; ",
+    "case \"$d\" in /*) ;; *) d=./$d ;; esac; ",
+    "if [ -f \"$d/$c\" ] && [ -x \"$d/$c\" ]; then p=$d/$c; break; fi; done; ",
+    "if [ \"$_s\" = 1 ]; then IFS=$_o; else unset IFS; fi; set +f; ",
+    "[ -n \"$p\" ] && exec \"$p\" \"$@\"; exit 127 ;; ",
+    "*) exec \"$@\" ;; esac",
+);
 
 /// What a pane's command runs through when the clipboard tools apply, after the login shell's
 /// profile (which may set PATH or a display anew): the shims leave PATH, and come back first
@@ -691,29 +950,44 @@ mod tests {
     }
 
     #[test]
+    fn posix_exec_sh_has_no_quotes_or_backslashes() {
+        assert!(!POSIX_EXEC_SH.contains('\''));
+        assert!(!POSIX_EXEC_SH.contains('\\'));
+        assert!(!POSIX_EXEC_SH.contains("exec --"));
+    }
+
+    #[test]
     fn fish_gets_the_ticket_in_its_init_command_before_end_of_options() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let state_dir =
+            std::env::temp_dir().join(format!("thurm-fish-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state_dir);
+        let integ = install_integration(&state_dir).unwrap();
         let sock = PathBuf::from("/tmp/s.sock");
-        let integ = PathBuf::from("/integration");
         let mut cfg = Config::default();
         cfg.terminal.shell = Some(vec!["/usr/bin/fish".into(), "-l".into(), "--".into()]);
         let ticket = "ab".repeat(16);
-        let opts = spawn_options_with(
-            PaneLaunch {
-                id: 1,
-                command: None,
-                cwd: None,
-                extra_env: Vec::new(),
-                size: PaneSize::default(),
-                config: &cfg,
-                socket: &sock,
-                integration_dir: Some(&integ),
-                token: "abc",
-                resume_token: None,
-                resume_hook: Some((Path::new("/bin/thurmd"), &ticket)),
-            },
-            None,
-            |_| None,
-        );
+        let launch_fish = || {
+            spawn_options_with(
+                PaneLaunch {
+                    id: 1,
+                    command: None,
+                    cwd: None,
+                    extra_env: Vec::new(),
+                    size: PaneSize::default(),
+                    config: &cfg,
+                    socket: &sock,
+                    integration_dir: Some(&integ),
+                    token: "abc",
+                    resume_token: None,
+                    resume_hook: Some((Path::new("/bin/thurmd"), &ticket)),
+                },
+                None,
+                |_| None,
+            )
+        };
+        let opts = launch_fish();
         let c = opts.args.iter().position(|a| a == "-C").expect("-C");
         let end = opts.args.iter().position(|a| a == "--").expect("--");
         assert!(c < end, "{:?}", opts.args);
@@ -723,27 +997,100 @@ mod tests {
             "resume ticket must never appear in fish argv: {:?}",
             opts.args
         );
+        let tickets_dir = state_dir.join(".resume-tickets");
+        let dir_meta = std::fs::symlink_metadata(&tickets_dir).unwrap();
+        assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+        let files: Vec<PathBuf> = std::fs::read_dir(&tickets_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let ticket_file = &files[0];
+        let file_meta = std::fs::symlink_metadata(ticket_file).unwrap();
+        assert_eq!(file_meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::read(ticket_file).unwrap(),
+            format!("{ticket}\0/bin/thurmd\0").into_bytes()
+        );
+        let q_ticket_file = try_fish_quote(ticket_file.to_str().unwrap()).unwrap();
+        let script = integ.join("fish/vendor_conf.d/thurm.fish");
+        let q_script = try_fish_quote(script.to_str().unwrap()).unwrap();
+        assert!(opts.args[c + 1].contains("__thurm_resume_file"));
+        assert!(opts.args[c + 1].contains(&q_ticket_file));
         assert!(opts.args[c + 1].contains("__thurm_resume_ready"));
         assert!(
-            opts.args[c + 1].contains(
-                r#"if test -n "$f"; set -g __thurm_resume_ready 1; builtin source -- $f; end"#
-            ),
+            opts.args[c + 1].contains(&format!("builtin source -- {q_script}")),
             "{:?}",
             opts.args[c + 1]
         );
-        let value = |key: &str| {
-            opts.env
-                .iter()
+        let value = |env: &[(String, String)], key: &str| {
+            env.iter()
                 .filter(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(value("THURM_RESUME_TICKET"), [ticket]);
-        assert_eq!(value("THURM_RESUME_EXEC"), ["/bin/thurmd"]);
-        assert_eq!(
-            value("THURM_RESUME_INIT"),
-            ["/integration/fish/vendor_conf.d/thurm.fish"]
+        assert_eq!(value(&opts.env, "THURM_RESUME_TICKET"), [""]);
+        assert_eq!(value(&opts.env, "THURM_RESUME_EXEC"), [""]);
+        assert_eq!(value(&opts.env, "THURM_RESUME_INIT"), [""]);
+
+        // Stale ticket sweep (>5m on new write, all on install_integration).
+        let stale = tickets_dir.join("t-stale");
+        std::fs::write(&stale, b"stale").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let fresh = tickets_dir.join("t-fresh");
+        std::fs::write(&fresh, b"fresh").unwrap();
+        let newer =
+            write_fish_resume_ticket(&state_dir, &ticket, Path::new("/bin/thurmd")).unwrap();
+        assert!(!stale.exists(), "stale ticket should be swept on write");
+        assert!(fresh.exists(), "fresh ticket should stay until startup");
+        assert!(newer.exists());
+        install_integration(&state_dir).unwrap();
+        assert!(!fresh.exists(), "install_integration must sweep leftovers");
+        assert!(!newer.exists(), "install_integration must sweep leftovers");
+
+        // Group/world-accessible `.resume-tickets` fails closed without leaking ticket.
+        std::fs::set_permissions(&tickets_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(write_fish_resume_ticket(&state_dir, &ticket, Path::new("/bin/thurmd")).is_err());
+        let opts_bad_perms = launch_fish();
+        assert!(
+            !opts_bad_perms
+                .args
+                .iter()
+                .any(|a| a == "-C" || a.contains(&ticket)),
+            "{:?}",
+            opts_bad_perms.args
         );
+        assert_eq!(value(&opts_bad_perms.env, "THURM_RESUME_TICKET"), [""]);
+        assert_eq!(value(&opts_bad_perms.env, "THURM_RESUME_EXEC"), [""]);
+        assert_eq!(value(&opts_bad_perms.env, "THURM_RESUME_INIT"), [""]);
+
+        // Symlink `.resume-tickets` fails closed without following or leaking ticket.
+        std::fs::remove_dir_all(&tickets_dir).unwrap();
+        let symlink_target = state_dir.join("symlink-target");
+        std::fs::create_dir_all(&symlink_target).unwrap();
+        std::os::unix::fs::symlink(&symlink_target, &tickets_dir).unwrap();
+        assert!(write_fish_resume_ticket(&state_dir, &ticket, Path::new("/bin/thurmd")).is_err());
+        let opts_symlink = launch_fish();
+        assert!(
+            !opts_symlink
+                .args
+                .iter()
+                .any(|a| a == "-C" || a.contains(&ticket)),
+            "{:?}",
+            opts_symlink.args
+        );
+        assert_eq!(value(&opts_symlink.env, "THURM_RESUME_TICKET"), [""]);
+        assert_eq!(value(&opts_symlink.env, "THURM_RESUME_EXEC"), [""]);
+        assert_eq!(value(&opts_symlink.env, "THURM_RESUME_INIT"), [""]);
+        assert_eq!(std::fs::read_dir(&symlink_target).unwrap().count(), 0);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[test]
@@ -1264,13 +1611,18 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("thurm-fish-sec-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let integ = install_integration(&dir.join("integ")).unwrap();
+        let state_dir = dir.join("state");
+        let integ = install_integration(&state_dir).unwrap();
         let fish_script = integ.join("fish/vendor_conf.d/thurm.fish");
+        let tickets_dir = state_dir.join(".resume-tickets");
         let home = dir.join("home");
         std::fs::create_dir_all(home.join(".config/fish")).unwrap();
         let config_env = dir.join("config-env");
+        let config_full_env = dir.join("config-full-env");
         let resumed_out = dir.join("resumed-out");
-        let helper = dir.join("helper");
+        let helper_dir = dir.join("helper dir with spaces");
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        let helper = helper_dir.join("resume helper");
         std::fs::write(
             &helper,
             format!(
@@ -1284,31 +1636,61 @@ mod tests {
         std::fs::write(
             home.join(".config/fish/config.fish"),
             format!(
-                "printf 'T=%s|E=%s|I=%s\\n' \"$THURM_RESUME_TICKET\" \"$THURM_RESUME_EXEC\" \"$THURM_RESUME_INIT\" > '{}'\n",
+                "set -g IFS :\n\
+                 command env > '{}'\n\
+                 printf 'T=%s|E=%s|I=%s\\n' \"$THURM_RESUME_TICKET\" \"$THURM_RESUME_EXEC\" \"$THURM_RESUME_INIT\" > '{}'\n",
+                config_full_env.display(),
                 config_env.display()
             ),
         )
         .unwrap();
 
         let ticket = "fedcba9876543210fedcba9876543210";
-        let init_cmd = "set -l f $THURM_RESUME_INIT; set -e THURM_RESUME_INIT; \
-                        if test -n \"$f\"; set -g __thurm_resume_ready 1; \
-                        builtin source -- $f; end";
+        let sock = dir.join("s.sock");
+        let mut cfg = Config::default();
+        cfg.terminal.shell = Some(vec![fish.to_string_lossy().into(), "-i".into()]);
+        let launch_fish = || {
+            spawn_options_with(
+                PaneLaunch {
+                    id: 1,
+                    command: None,
+                    cwd: None,
+                    extra_env: Vec::new(),
+                    size: PaneSize::default(),
+                    config: &cfg,
+                    socket: &sock,
+                    integration_dir: Some(&integ),
+                    token: "abc",
+                    resume_token: None,
+                    resume_hook: Some((&helper, ticket)),
+                },
+                None,
+                |_| None,
+            )
+        };
+        let only_ticket_file = || {
+            let entries: Vec<PathBuf> = std::fs::read_dir(&tickets_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            entries.into_iter().next().unwrap()
+        };
 
-        // 1. Normal XDG_DATA_DIRS load + fish_trace=all: config.fish sees no ticket/exec,
-        // helper runs with `--exec-resume <ticket>`, and trace never prints the ticket.
+        // 1. Normal XDG_DATA_DIRS load + fish_trace=all + `set -g IFS :` + helper with spaces:
+        // config.fish sees no ticket/exec/init, helper runs with `--exec-resume <ticket>`,
+        // trace never prints the ticket, and the 0600 ticket file is unlinked afterwards.
+        let opts1 = launch_fish();
+        let ticket_file1 = only_ticket_file();
         let out = std::process::Command::new(&fish)
-            .args(["-i", "-C", init_cmd])
+            .args(&opts1.args)
             .stdin(std::process::Stdio::null())
             .env_clear()
+            .envs(opts1.env.iter().cloned())
             .env("PATH", "/bin:/usr/bin")
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_DATA_DIRS", format!("{}:/usr/share", integ.display()))
-            .env("THURM_RESUME_TICKET", ticket)
-            .env("THURM_RESUME_EXEC", &helper)
-            .env("THURM_RESUME_INIT", &fish_script)
             .env("fish_trace", "all")
             .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
             .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
@@ -1317,11 +1699,22 @@ mod tests {
         assert!(out.status.success(), "{out:?}");
         assert_eq!(
             std::fs::read_to_string(&config_env).unwrap().trim(),
-            format!("T=|E=|I={}", fish_script.display())
+            "T=|E=|I="
+        );
+        let dumped1 = std::fs::read_to_string(&config_full_env).unwrap();
+        assert!(!dumped1.contains(ticket), "env leaked ticket:\n{dumped1}");
+        assert!(
+            !dumped1.contains(&helper.display().to_string()),
+            "env leaked helper path:\n{dumped1}"
         );
         assert_eq!(
             std::fs::read_to_string(&resumed_out).unwrap(),
             format!("--exec-resume {ticket}")
+        );
+        assert!(
+            !ticket_file1.exists(),
+            "ticket file was not unlinked: {}",
+            ticket_file1.display()
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1330,26 +1723,46 @@ mod tests {
             "fish_trace leaked ticket!\nstdout: {stdout}\nstderr: {stderr}"
         );
 
-        // 2. Clobbered XDG_DATA_DIRS fallback: `-C` still sources thurm.fish and resumes.
+        // 2. Clobbered XDG_DATA_DIRS="/nonexistent": vendor_conf.d/thurm.fish does not run before
+        // config.fish, yet config.fish's full `env` still NEVER contains the ticket or helper path,
+        // `-C` still loads thurm.fish, resumes the helper, and unlinks the ticket file.
         let _ = std::fs::remove_file(&resumed_out);
+        let _ = std::fs::remove_file(&config_full_env);
+        let opts2 = launch_fish();
+        let ticket_file2 = only_ticket_file();
         let out2 = std::process::Command::new(&fish)
-            .args(["-i", "-C", init_cmd])
+            .args(&opts2.args)
             .stdin(std::process::Stdio::null())
             .env_clear()
+            .envs(opts2.env.iter().cloned())
             .env("PATH", "/bin:/usr/bin")
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", dir.join("xdg-data"))
             .env("XDG_DATA_DIRS", "/nonexistent")
-            .env("THURM_RESUME_TICKET", ticket)
-            .env("THURM_RESUME_EXEC", &helper)
-            .env("THURM_RESUME_INIT", &fish_script)
+            .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
+            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
             .output()
             .unwrap();
         assert!(out2.status.success(), "{out2:?}");
+        let dumped2 = std::fs::read_to_string(&config_full_env).unwrap();
+        assert!(!dumped2.contains(ticket), "env leaked ticket:\n{dumped2}");
+        assert!(
+            !dumped2.contains(&helper.display().to_string()),
+            "env leaked helper path:\n{dumped2}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_env).unwrap().trim(),
+            "T=|E=|I="
+        );
         assert_eq!(
             std::fs::read_to_string(&resumed_out).unwrap(),
             format!("--exec-resume {ticket}")
+        );
+        assert!(
+            !ticket_file2.exists(),
+            "ticket file was not unlinked: {}",
+            ticket_file2.display()
         );
 
         // 3. Non-resume pane: empty THURM_RESUME_* vars are all unset before config.fish.
@@ -1381,48 +1794,44 @@ mod tests {
         assert!(out3.status.success(), "{out3:?}");
         assert_eq!(std::fs::read_to_string(&config_env).unwrap().trim(), "");
 
-        // 4. If config.fish clears THURM_RESUME_INIT, `-C` skips `builtin source -- $f`
-        // rather than reading stdin or setting `__thurm_resume_ready`.
+        // 4. Symlink `__thurm_resume_file` is never followed or unlinked by thurm.fish.
         let _ = std::fs::remove_file(&resumed_out);
+        let real_ticket = dir.join("real-ticket");
         std::fs::write(
-            home.join(".config/fish/config.fish"),
-            "set -e THURM_RESUME_INIT\n",
+            &real_ticket,
+            format!("{ticket}\0{}\0", helper.display()).as_bytes(),
         )
         .unwrap();
-        let mut cmd4 = std::process::Command::new(&fish);
-        cmd4.args(["-i", "-C", init_cmd])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+        let sym_ticket = dir.join("sym-ticket");
+        std::os::unix::fs::symlink(&real_ticket, &sym_ticket).unwrap();
+        let q_sym = try_fish_quote(sym_ticket.to_str().unwrap()).unwrap();
+        let q_script = try_fish_quote(fish_script.to_str().unwrap()).unwrap();
+        let sym_init = format!(
+            "set -g __thurm_resume_file {q_sym}; set -g __thurm_resume_ready 1; \
+             builtin source -- {q_script}"
+        );
+        let out4 = std::process::Command::new(&fish)
+            .args(["-i", "-C", &sym_init])
+            .stdin(std::process::Stdio::null())
             .env_clear()
             .env("PATH", "/bin:/usr/bin")
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
             .env("XDG_DATA_HOME", dir.join("xdg-data"))
-            .env("XDG_DATA_DIRS", format!("{}:/usr/share", integ.display()))
-            .env("THURM_RESUME_TICKET", ticket)
-            .env("THURM_RESUME_EXEC", &helper)
-            .env("THURM_RESUME_INIT", &fish_script)
+            .env("XDG_DATA_DIRS", "/nonexistent")
             .env("__NIX_DARWIN_SET_ENVIRONMENT_DONE", "1")
-            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1");
-        let mut child4 = crate::pty::spawn_locked(&mut cmd4).unwrap();
-        {
-            use std::io::Write;
-            child4
-                .stdin
-                .take()
-                .unwrap()
-                .write_all(b"if set -q __thurm_resume_ready; echo READY; else; echo SAFE; end\n")
-                .unwrap();
-        }
-        let out4 = child4.wait_with_output().unwrap();
+            .env("__NIXOS_SET_ENVIRONMENT_DONE", "1")
+            .output()
+            .unwrap();
         assert!(out4.status.success(), "{out4:?}");
-        let stdout4 = String::from_utf8_lossy(&out4.stdout);
-        assert!(
-            stdout4.contains("SAFE") && !stdout4.contains("READY"),
-            "unexpected stdout when THURM_RESUME_INIT cleared: {stdout4:?}"
-        );
-        assert!(!resumed_out.exists());
+        assert!(!resumed_out.exists(), "thurm.fish followed symlink ticket");
+        assert!(real_ticket.exists());
+
+        // 5. `install_integration` sweeps leftover `t-*` files in `.resume-tickets`.
+        let leftover = tickets_dir.join("t-leftover");
+        std::fs::write(&leftover, b"leftover").unwrap();
+        install_integration(&state_dir).unwrap();
+        assert!(!leftover.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

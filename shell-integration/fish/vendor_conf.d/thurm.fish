@@ -8,17 +8,12 @@ if set -q THURM_ORIG_XDG_DATA_DIRS
     set -e THURM_ORIG_XDG_DATA_DIRS
 end
 
-# One-shot program resume after a restart (Thurm session restore): capture and remove the
+# One-shot program resume after a restart (Thurm session restore): scrub any inherited
 # handoff variables before config.fish runs so nothing it starts inherits them. Untraced:
-# with $fish_trace set the trace would print the ticket.
+# with $fish_trace set, tracing stays off for this block.
 begin
     set -l fish_trace
-    if test -n "$THURM_RESUME_TICKET"; and test -n "$THURM_RESUME_EXEC"
-        set -g __thurm_resume_ticket "$THURM_RESUME_TICKET"
-        set -g __thurm_resume_exec "$THURM_RESUME_EXEC"
-    end
-    set -e THURM_RESUME_TICKET THURM_RESUME_EXEC
-    test -z "$THURM_RESUME_INIT"; and set -e THURM_RESUME_INIT
+    set -e THURM_RESUME_TICKET THURM_RESUME_EXEC THURM_RESUME_INIT
 end
 
 if status is-interactive; and not set -q __thurm_fish_loaded
@@ -102,6 +97,27 @@ if status is-interactive; and set -q __thurm_resume_ready
     set -l __thurm_do_resume 0
     begin
         set -l fish_trace
+        set -e __thurm_resume_ticket __thurm_resume_exec
+        if set -q __thurm_resume_file; and test -n "$__thurm_resume_file"
+            set -l rf $__thurm_resume_file
+            set -e __thurm_resume_file
+            if test -f "$rf"; and not test -L "$rf"
+                set -l IFS
+                set -l ticket
+                set -l exec
+                begin
+                    read -z ticket
+                    read -z exec
+                end < "$rf"
+                command rm -f -- "$rf"
+                if test -n "$ticket"; and test -n "$exec"
+                    set -g __thurm_resume_ticket "$ticket"
+                    set -g __thurm_resume_exec "$exec"
+                end
+            end
+        else
+            set -e __thurm_resume_file
+        end
         if test -n "$__thurm_resume_ticket"; and test -n "$__thurm_resume_exec"
             set __thurm_do_resume 1
         else
