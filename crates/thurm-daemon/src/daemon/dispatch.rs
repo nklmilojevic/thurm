@@ -374,6 +374,9 @@ impl Daemon {
                 if has(thurm_proto::CAP_AGENT_STREAM) {
                     client.agent_stream.store(true, Ordering::Relaxed);
                 }
+                if has(thurm_proto::CAP_DELTA_ATTACH) {
+                    client.delta_attach.store(true, Ordering::Relaxed);
+                }
                 if has(thurm_proto::CAP_UI_LAYOUT) {
                     client.ui_layout.store(true, Ordering::Relaxed);
                 }
@@ -768,6 +771,59 @@ impl Daemon {
                 }
                 Ok(Response::Ok)
             }
+            Request::SubscribeSince { pane, since_seq } => {
+                let pending = self.with_pane(pane, |p, st| {
+                    if !client.backlogged()
+                        && let Some(steps) = st.ring.delta_since(since_seq)
+                    {
+                        let needs_anchor =
+                            !matches!(steps.last(), Some(DeltaStep::Output { .. }));
+                        for step in steps {
+                            match step {
+                                DeltaStep::Output { end_seq, data } => {
+                                    client.send(ServerMessage::Event(Event::AttachDelta {
+                                        pane,
+                                        seq: end_seq,
+                                        data,
+                                    }));
+                                }
+                                DeltaStep::Resize(size) => {
+                                    client.send(ServerMessage::Event(Event::Resized {
+                                        pane,
+                                        size,
+                                    }));
+                                }
+                            }
+                        }
+                        if needs_anchor {
+                            client.send(ServerMessage::Event(Event::AttachDelta {
+                                pane,
+                                seq: st.ring.head_seq(),
+                                data: Vec::new(),
+                            }));
+                        }
+                        let emit_size_owner = st
+                            .subscribers
+                            .get(&client.id)
+                            .is_some_and(|s| s.pending_size_owner)
+                            || client.pane_owner.load(Ordering::Relaxed);
+                        st.subscribers.insert(client.id, Subscriber::default());
+                        if emit_size_owner && client.pane_owner.load(Ordering::Relaxed) {
+                            client.send(ServerMessage::Event(Event::SizeOwner {
+                                pane,
+                                yours: st.size_owner == Some(client.id),
+                            }));
+                        }
+                        None
+                    } else {
+                        st.prepare_attach(p, vec![(client.clone(), true)])
+                    }
+                })?;
+                if let Some(pending) = pending {
+                    pending.commit();
+                }
+                Ok(Response::Ok)
+            }
             Request::Unsubscribe { pane } => {
                 client.remove_pane(pane);
                 self.with_pane(pane, |p, st| {
@@ -981,17 +1037,26 @@ impl Daemon {
                 }))
             }
             Request::ClearScrollback { pane } => {
-                self.with_pane(pane, |_, st| st.term.clear_scrollback())?;
+                self.with_pane(pane, |_, st| {
+                    st.term.clear_scrollback();
+                    st.invalidate_ring();
+                })?;
                 self.reattach(pane);
                 Ok(Response::Ok)
             }
             Request::ClearScreen { pane } => {
-                self.with_pane(pane, |_, st| st.term.clear_screen())?;
+                self.with_pane(pane, |_, st| {
+                    st.term.clear_screen();
+                    st.invalidate_ring();
+                })?;
                 self.reattach(pane);
                 Ok(Response::Ok)
             }
             Request::Reset { pane } => {
-                self.with_pane(pane, |_, st| st.term.reset())?;
+                self.with_pane(pane, |_, st| {
+                    st.term.reset();
+                    st.invalidate_ring();
+                })?;
                 self.reattach(pane);
                 Ok(Response::Ok)
             }
@@ -1556,10 +1621,10 @@ impl Daemon {
                 // upgrade): what let it resume may no longer.
                 if policy != resume_policy(&self.config.read()) {
                     if let Some(pane) = self.pane(pane) {
-                        pane.state
-                            .lock()
-                            .term
+                        let mut st = pane.state.lock();
+                        st.term
                             .print("\r\n[automatic resume skipped: resume settings changed]\r\n");
+                        st.invalidate_ring();
                     }
                     return Err(
                         "skipped: resume settings changed since the pane was restored".into(),
@@ -1573,6 +1638,7 @@ impl Daemon {
                     if st.typed || pane.typed_flag.load(Ordering::Acquire) {
                         st.term
                             .print("\r\n[automatic resume skipped: the terminal was busy]\r\n");
+                        st.invalidate_ring();
                         return Err("skipped: input was typed before the shell was ready".into());
                     }
                 }

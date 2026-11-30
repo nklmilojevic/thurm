@@ -325,6 +325,7 @@ impl Daemon {
                 compress_activity: 0,
                 compress_done: false,
                 next_attach_gen: 0,
+                ring: OutputRing::new(),
             }),
         });
         self.panes.lock().insert(id, pane.clone());
@@ -580,6 +581,7 @@ impl Daemon {
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
                 update_carry(&mut st.forwarded_carry, &data);
+                st.ring.push_output(&data);
                 let pending_attach = if !st.subscribers.is_empty() {
                     self.forward_output(pane, &mut st, data)
                 } else {
@@ -824,6 +826,7 @@ impl Daemon {
                                 st.term.print(
                                     "\r\n[automatic resume skipped: the terminal was busy]\r\n",
                                 );
+                                st.invalidate_ring();
                             } else {
                                 pane.write(input);
                             }
@@ -967,6 +970,7 @@ impl Daemon {
                     None => "\r\n\x1b[2m[process exited]\x1b[0m".to_owned(),
                 };
                 st.term.print(&msg);
+                st.invalidate_ring();
             }
             // The exit hook hears what exited, agent included.
             let info = st.info.clone();

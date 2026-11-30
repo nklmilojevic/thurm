@@ -9,10 +9,10 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thurm_proto::{
     AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
-    CAP_AGENT_ACTIVITY, CAP_AGENT_STREAM, CAP_GIT_DIFF, CAP_MOBILE, CAP_PENDING_PROMPT,
-    CAPABILITIES, Envelope, Event, GitDiff, GitDiffFile, GitFileStatus, GitInfo, PaneActivity,
-    PaneInfo, PaneSize, ProcessInfo, ProgramMatch, ProgramRecord, ProgramState, Progress,
-    ProgressState, Request, Response, ServerMessage, codec,
+    CAP_AGENT_ACTIVITY, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF, CAP_MOBILE,
+    CAP_PENDING_PROMPT, CAPABILITIES, Envelope, Event, GitDiff, GitDiffFile, GitFileStatus,
+    GitInfo, PaneActivity, PaneInfo, PaneSize, ProcessInfo, ProgramMatch, ProgramRecord,
+    ProgramState, Progress, ProgressState, Request, Response, ServerMessage, codec,
 };
 
 fn assert_keys(value: &Value, expected: &[&str], context: &str) {
@@ -818,11 +818,104 @@ fn client_request_json_envelopes_and_capability_constants_contract() {
     ));
 
     assert_eq!(CAP_AGENT_STREAM, "agent-stream");
+    assert_eq!(CAP_DELTA_ATTACH, "delta-attach");
     assert_eq!(CAP_GIT_DIFF, "git-diff");
     assert_eq!(CAP_AGENT_ACTIVITY, "agent-activity");
     assert_eq!(CAP_PENDING_PROMPT, "pending-prompt");
     assert_eq!(CAP_MOBILE, "mobile");
 
     assert!(CAPABILITIES.contains(&CAP_AGENT_STREAM));
+    assert!(CAPABILITIES.contains(&CAP_DELTA_ATTACH));
     assert!(CAPABILITIES.contains(&CAP_GIT_DIFF));
+}
+
+#[test]
+fn delta_attach_wire_and_json_contract() {
+    let req_json = r#"{"SubscribeSince":{"pane":9,"since_seq":123456}}"#;
+    let req: Request = serde_json::from_str(req_json).unwrap();
+    let env = Envelope { id: 77, request: req };
+    let back = postcard_roundtrip(&env);
+    assert_eq!(back.id, 77);
+    assert!(matches!(
+        back.request,
+        Request::SubscribeSince {
+            pane: 9,
+            since_seq: 123456
+        }
+    ));
+
+    let ev = ServerMessage::Event(Event::AttachDelta {
+        pane: 9,
+        seq: 123500,
+        data: b"missed bytes".to_vec(),
+    });
+    let ev_back: ServerMessage = postcard_roundtrip(&ev);
+    assert!(matches!(
+        ev_back,
+        ServerMessage::Event(Event::AttachDelta { pane: 9, seq: 123500, ref data })
+            if data == b"missed bytes"
+    ));
+
+    // Frozen positional indices must remain stable for v18 peers (`codec::encode` prepends a 4-byte length).
+    assert_eq!(
+        codec::encode(&Event::Attach {
+            pane: 1,
+            size: PaneSize::default(),
+            state: vec![1],
+        })
+        .unwrap()[4],
+        0
+    );
+    assert_eq!(
+        codec::encode(&Event::Output {
+            pane: 1,
+            data: vec![1],
+        })
+        .unwrap()[4],
+        1
+    );
+    assert_eq!(
+        codec::encode(&Event::Resized {
+            pane: 1,
+            size: PaneSize::default(),
+        })
+        .unwrap()[4],
+        2
+    );
+    assert_eq!(
+        codec::encode(&Request::Subscribe { pane: 1 }).unwrap()[4],
+        13
+    );
+    assert_eq!(
+        codec::encode(&Response::Compressed { data: vec![1] }).unwrap()[4],
+        31
+    );
+    assert_eq!(
+        codec::encode(&Event::AttachChunk {
+            pane: 1,
+            size: PaneSize::default(),
+            seq: 0,
+            total: 1,
+            data: vec![1],
+        })
+        .unwrap()[4],
+        24
+    );
+    assert_eq!(
+        codec::encode(&Request::SubscribeSince {
+            pane: 1,
+            since_seq: 1
+        })
+        .unwrap()[4],
+        90
+    );
+    assert_eq!(
+        codec::encode(&Event::AttachDelta {
+            pane: 1,
+            seq: 1,
+            data: Vec::new()
+        })
+        .unwrap()[4],
+        25
+    );
 }

@@ -885,4 +885,102 @@ mod tests {
         let err = decode_message(payload(&smuggled_compressed)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
+
+    #[test]
+    fn delta_attach_postcard_indices_and_deflate_roundtrip() {
+        assert_eq!(CAP_DELTA_ATTACH, "delta-attach");
+        assert!(CAPABILITIES.contains(&CAP_DELTA_ATTACH));
+
+        // Frozen existing indices must never drift.
+        assert_eq!(
+            postcard::to_stdvec(&Event::Attach {
+                pane: 1,
+                size: PaneSize::default(),
+                state: vec![1],
+            })
+            .unwrap()[0],
+            0
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Event::Output {
+                pane: 1,
+                data: vec![1],
+            })
+            .unwrap()[0],
+            1
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Event::Resized {
+                pane: 1,
+                size: PaneSize::default(),
+            })
+            .unwrap()[0],
+            2
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Request::Subscribe { pane: 1 }).unwrap()[0],
+            13
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Response::Compressed { data: vec![1] }).unwrap()[0],
+            31
+        );
+        assert_eq!(
+            postcard::to_stdvec(&Event::AttachChunk {
+                pane: 1,
+                size: PaneSize::default(),
+                seq: 0,
+                total: 1,
+                data: vec![1],
+            })
+            .unwrap()[0],
+            24
+        );
+
+        // New trailing variants: Request::SubscribeSince = 90, Event::AttachDelta = 25.
+        let sub_since = Request::SubscribeSince {
+            pane: 42,
+            since_seq: 9001,
+        };
+        let sub_bytes = postcard::to_stdvec(&sub_since).unwrap();
+        assert_eq!(sub_bytes[0], 90);
+        assert!(matches!(
+            postcard::from_bytes::<Request>(&sub_bytes).unwrap(),
+            Request::SubscribeSince {
+                pane: 42,
+                since_seq: 9001
+            }
+        ));
+
+        let delta = Event::AttachDelta {
+            pane: 42,
+            seq: 9001,
+            data: b"hello delta".repeat(200),
+        };
+        let delta_bytes = postcard::to_stdvec(&delta).unwrap();
+        assert_eq!(delta_bytes[0], 25);
+
+        // Empty anchor AttachDelta stays uncompressed even under V2; large delta compresses and roundtrips.
+        let anchor = ServerMessage::Event(Event::AttachDelta {
+            pane: 42,
+            seq: 12345,
+            data: Vec::new(),
+        });
+        assert_eq!(
+            encode_frame_mode(&anchor, DeflateMode::V2).unwrap(),
+            encode(&anchor).unwrap()
+        );
+        for mode in [DeflateMode::Off, DeflateMode::V1, DeflateMode::V2] {
+            let msg = ServerMessage::Event(delta.clone());
+            let frame = encode_frame_mode(&msg, mode).unwrap();
+            match decode_message(payload(&frame)).unwrap() {
+                ServerMessage::Event(Event::AttachDelta { pane, seq, data }) => {
+                    assert_eq!(pane, 42);
+                    assert_eq!(seq, 9001);
+                    assert_eq!(data, b"hello delta".repeat(200));
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+    }
 }

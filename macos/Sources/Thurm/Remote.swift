@@ -358,6 +358,7 @@ final class Remotes {
             connectRetries[host] = nil
             connectFailures[host] = nil
             Core.shared.disconnect(host)
+            Core.shared.clearRetained(host: host)
         }
         syncCountdown()
         syncSleepCheckTimer()

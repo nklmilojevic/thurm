@@ -105,6 +105,7 @@ fn request_priority(req: &Request) -> WritePriority {
         | Request::OwnPanes { .. }
         | Request::DisownPanes { .. }
         | Request::Subscribe { .. }
+        | Request::SubscribeSince { .. }
         | Request::Unsubscribe { .. }
         | Request::AttachTerminal { .. }
         | Request::DetachTerminal { .. }
@@ -4732,6 +4733,25 @@ mod tests {
         assert!(
             matches!(order[3], Request::ClipboardAnswer { id: 7, .. }),
             "{order:?}"
+        );
+    }
+
+    #[test]
+    fn subscribe_since_shares_high_priority_lane_with_subscribe() {
+        assert_eq!(
+            request_priority(&Request::Subscribe { pane: 7 }),
+            WritePriority::High
+        );
+        assert_eq!(
+            request_priority(&Request::SubscribeSince {
+                pane: 7,
+                since_seq: 42,
+            }),
+            WritePriority::High
+        );
+        assert_eq!(
+            request_priority(&Request::Unsubscribe { pane: 7 }),
+            WritePriority::High
         );
     }
 }

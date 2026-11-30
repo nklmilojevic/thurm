@@ -519,6 +519,7 @@ pub(super) struct PendingAttach {
     pub(super) snap: thurm_term::AttachSnapshot,
     pub(super) carry: Vec<u8>,
     pub(super) size: PaneSize,
+    pub(super) attach_seq: u64,
     pub(super) targets: Vec<AttachTarget>,
 }
 
@@ -568,6 +569,13 @@ impl PendingAttach {
                             current.size,
                             attach_bytes,
                         );
+                        if target.client.delta_attach.load(Ordering::Relaxed) {
+                            target.client.send(ServerMessage::Event(Event::AttachDelta {
+                                pane: current.pane.id,
+                                seq: current.attach_seq,
+                                data: Vec::new(),
+                            }));
+                        }
                         if emit_size_owner && target.client.pane_owner.load(Ordering::Relaxed) {
                             target.client.send(ServerMessage::Event(Event::SizeOwner {
                                 pane: current.pane.id,
@@ -983,6 +991,8 @@ pub struct Client {
     /// Accepts [`Event::AgentStream`] deltas for panes subscribed via `SubscribeAgent`
     /// ([`thurm_proto::CAP_AGENT_STREAM`]).
     pub agent_stream: AtomicBool,
+    /// Accepts sequence-numbered delta attach replays ([`thurm_proto::CAP_DELTA_ATTACH`]).
+    pub delta_attach: AtomicBool,
     /// A UI that carries out the newer UI commands ([`thurm_proto::CAP_UI_LAYOUT`]).
     pub ui_layout: AtomicBool,
     /// A UI that gathers agents into a wall ([`thurm_proto::CAP_AGENT_WALL`]).
@@ -1065,6 +1075,7 @@ impl Client {
             agent_activity: AtomicBool::new(false),
             pending_prompt: AtomicBool::new(false),
             agent_stream: AtomicBool::new(false),
+            delta_attach: AtomicBool::new(false),
             ui_layout: AtomicBool::new(false),
             agent_wall: AtomicBool::new(false),
             floating: AtomicBool::new(false),
@@ -1417,6 +1428,7 @@ fn stream_pane_id(msg: &ServerMessage) -> Option<PaneId> {
         ServerMessage::Event(
             Event::Attach { pane, .. }
             | Event::AttachChunk { pane, .. }
+            | Event::AttachDelta { pane, .. }
             | Event::Output { pane, .. }
             | Event::Resized { pane, .. }
             | Event::SizeOwner { pane, .. }
@@ -1474,7 +1486,8 @@ fn classify_outbound(client: &Client, msg: &ServerMessage, _is_output: bool, wei
                     Lane::Bulk
                 }
             }
-            Event::Output { pane, .. }
+            Event::AttachDelta { pane, .. }
+            | Event::Output { pane, .. }
             | Event::Resized { pane, .. }
             | Event::SizeOwner { pane, .. }
             | Event::PaneExited { pane, .. }
@@ -1508,6 +1521,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
             Event::Output { data, .. } => (true, data.len()),
             Event::Attach { state, .. } => (true, state.len()),
             Event::AttachChunk { data, .. } => (true, data.len()),
+            Event::AttachDelta { data, .. } => (true, data.len()),
             Event::ClipboardStore { text, .. } => (false, text.len().max(256)),
             Event::ClipboardWrite { text, .. } => {
                 (false, text.as_ref().map_or(0, String::len).max(256))
@@ -1947,6 +1961,267 @@ impl Pane {
     }
 }
 
+pub(super) const OUTPUT_RING_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const RING_CHUNK_TARGET: usize = 64 * 1024;
+pub(super) const MAX_RING_ENTRIES: usize = 4096;
+pub(super) const ATTACH_DELTA_CHUNK: usize = 512 * 1024;
+pub(super) const INVALIDATE_SEQ_GAP: u64 = 1u64 << 30;
+
+const SEQ_MASK_50: u64 = (1u64 << 50) - 1;
+static SEQ_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn random_base_seq() -> u64 {
+    use std::io::Read as _;
+    let mut buf = [0u8; 8];
+    let seeded = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok();
+    let raw = if seeded {
+        u64::from_le_bytes(buf)
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let ctr = SEQ_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = u64::from(std::process::id());
+        nanos ^ ctr.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pid << 16)
+    };
+    (raw & SEQ_MASK_50).max(1)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RingEntry {
+    Output { start_seq: u64, data: Vec<u8> },
+    Resize { seq: u64, size: PaneSize },
+}
+
+impl RingEntry {
+    fn start_seq(&self) -> u64 {
+        match self {
+            Self::Output { start_seq, .. } => *start_seq,
+            Self::Resize { seq, .. } => *seq,
+        }
+    }
+
+    fn end_seq(&self) -> u64 {
+        match self {
+            Self::Output { start_seq, data } => start_seq.saturating_add(data.len() as u64),
+            Self::Resize { seq, .. } => seq.saturating_add(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum DeltaStep {
+    Output { end_seq: u64, data: Vec<u8> },
+    Resize(PaneSize),
+}
+
+/// Bounded per-pane stream ring storing recent VT output bytes and resize transitions keyed by
+/// monotonic `u64` stream sequence numbers so reconnecting clients can catch up without a full
+/// `Event::Attach` snapshot.
+pub(super) struct OutputRing {
+    entries: VecDeque<RingEntry>,
+    min_seq: u64,
+    head_seq: u64,
+    total_bytes: usize,
+}
+
+impl Default for OutputRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OutputRing {
+    pub(super) fn new() -> Self {
+        let base = random_base_seq();
+        Self {
+            entries: VecDeque::new(),
+            min_seq: base,
+            head_seq: base,
+            total_bytes: 0,
+        }
+    }
+
+    pub(super) fn head_seq(&self) -> u64 {
+        self.head_seq
+    }
+
+    #[cfg(test)]
+    pub(super) fn min_seq(&self) -> u64 {
+        self.min_seq
+    }
+
+    #[cfg(test)]
+    pub(super) fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_base_seq(base: u64) -> Self {
+        let base = base.max(1);
+        Self {
+            entries: VecDeque::new(),
+            min_seq: base,
+            head_seq: base,
+            total_bytes: 0,
+        }
+    }
+
+    fn reseed(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        let base = random_base_seq();
+        self.min_seq = base;
+        self.head_seq = base;
+    }
+
+    fn evict_to_cap(&mut self) {
+        while self.total_bytes > OUTPUT_RING_BYTES || self.entries.len() > MAX_RING_ENTRIES {
+            let Some(old) = self.entries.pop_front() else {
+                self.total_bytes = 0;
+                self.min_seq = self.head_seq;
+                return;
+            };
+            if let RingEntry::Output { data, .. } = old {
+                self.total_bytes = self.total_bytes.saturating_sub(data.len());
+            }
+            self.min_seq = self
+                .entries
+                .front()
+                .map_or(self.head_seq, RingEntry::start_seq);
+        }
+    }
+
+    pub(super) fn push_output(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let Some(new_head) = self.head_seq.checked_add(data.len() as u64) else {
+            self.reseed();
+            return;
+        };
+        if data.len() > OUTPUT_RING_BYTES {
+            let tail = &data[data.len() - OUTPUT_RING_BYTES..];
+            let start_seq = new_head - OUTPUT_RING_BYTES as u64;
+            self.entries.clear();
+            self.entries.push_back(RingEntry::Output {
+                start_seq,
+                data: tail.to_vec(),
+            });
+            self.total_bytes = OUTPUT_RING_BYTES;
+            self.min_seq = start_seq;
+            self.head_seq = new_head;
+            return;
+        }
+        let coalesced = matches!(
+            self.entries.back(),
+            Some(RingEntry::Output { data: last, .. })
+                if last.len().saturating_add(data.len()) <= RING_CHUNK_TARGET
+        );
+        if coalesced {
+            if let Some(RingEntry::Output { data: last, .. }) = self.entries.back_mut() {
+                last.extend_from_slice(data);
+            }
+        } else {
+            self.entries.push_back(RingEntry::Output {
+                start_seq: self.head_seq,
+                data: data.to_vec(),
+            });
+        }
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
+        self.head_seq = new_head;
+        self.evict_to_cap();
+    }
+
+    pub(super) fn push_resize(&mut self, size: PaneSize) {
+        let Some(new_head) = self.head_seq.checked_add(1) else {
+            self.reseed();
+            return;
+        };
+        self.entries.push_back(RingEntry::Resize {
+            seq: self.head_seq,
+            size,
+        });
+        self.head_seq = new_head;
+        self.evict_to_cap();
+    }
+
+    /// Invalidates all retained entries after an out-of-band terminal mutation (reset, clear,
+    /// or direct `term.print`) and jumps `head_seq` by [`INVALIDATE_SEQ_GAP`] so pre-invalidation
+    /// active/attaching clients receiving subsequent output can never drift into `[min_seq, head_seq]`.
+    pub(super) fn invalidate(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+        match self.head_seq.checked_add(INVALIDATE_SEQ_GAP) {
+            Some(next) => {
+                self.head_seq = next;
+                self.min_seq = next;
+            }
+            None => self.reseed(),
+        }
+    }
+
+    pub(super) fn delta_since(&self, since_seq: u64) -> Option<Vec<DeltaStep>> {
+        if since_seq < self.min_seq || since_seq > self.head_seq {
+            return None;
+        }
+        if since_seq == self.head_seq {
+            return Some(Vec::new());
+        }
+        let idx = self.entries.partition_point(|e| e.end_seq() <= since_seq);
+        let mut steps = Vec::new();
+        let mut pending_out = Vec::new();
+        let mut pending_end_seq = since_seq;
+
+        for entry in self.entries.iter().skip(idx) {
+            match entry {
+                RingEntry::Output { start_seq, data } => {
+                    let offset = since_seq.saturating_sub(*start_seq) as usize;
+                    let slice = &data[offset..];
+                    let mut pos = 0;
+                    while pos < slice.len() {
+                        let room = ATTACH_DELTA_CHUNK.saturating_sub(pending_out.len());
+                        let take = room.min(slice.len() - pos);
+                        pending_out.extend_from_slice(&slice[pos..pos + take]);
+                        pos += take;
+                        pending_end_seq = start_seq + (offset + pos) as u64;
+                        if pending_out.len() >= ATTACH_DELTA_CHUNK {
+                            steps.push(DeltaStep::Output {
+                                end_seq: pending_end_seq,
+                                data: std::mem::take(&mut pending_out),
+                            });
+                        }
+                    }
+                }
+                RingEntry::Resize { seq, size } => {
+                    if !pending_out.is_empty() {
+                        steps.push(DeltaStep::Output {
+                            end_seq: pending_end_seq,
+                            data: std::mem::take(&mut pending_out),
+                        });
+                    }
+                    steps.push(DeltaStep::Resize(*size));
+                    pending_end_seq = seq + 1;
+                }
+            }
+        }
+        if !pending_out.is_empty() {
+            steps.push(DeltaStep::Output {
+                end_seq: pending_end_seq,
+                data: pending_out,
+            });
+        }
+        Some(steps)
+    }
+}
+
 pub struct PaneState {
     pub term: Terminal,
     pub pty: Pty,
@@ -2019,12 +2294,22 @@ pub struct PaneState {
     pub(super) compress_activity: u64,
     pub(super) compress_done: bool,
     pub(super) next_attach_gen: u64,
+    pub(super) ring: OutputRing,
 }
 
 impl PaneState {
     pub(super) fn next_gen(&mut self) -> u64 {
         self.next_attach_gen = self.next_attach_gen.wrapping_add(1).max(1);
         self.next_attach_gen
+    }
+
+    pub(super) fn invalidate_ring(&mut self) {
+        self.ring.invalidate();
+        for sub in self.subscribers.values_mut() {
+            if matches!(sub.state, SubState::Attaching { .. }) {
+                sub.state = SubState::Resync;
+            }
+        }
     }
 
     /// Captures an [`AttachSnapshot`] and transitions `targets` to [`SubState::Attaching`] so
@@ -2075,6 +2360,7 @@ impl PaneState {
             snap: self.term.capture_attach_snapshot(),
             carry: self.forwarded_carry.clone(),
             size: self.term.size(),
+            attach_seq: self.ring.head_seq(),
             targets: attach_targets,
         })
     }
@@ -2783,6 +3069,7 @@ impl Daemon {
                 st.pending_input = None;
                 st.term
                     .print("\r\n[automatic resume skipped: resume settings changed]\r\n");
+                st.invalidate_ring();
             }
         }
     }

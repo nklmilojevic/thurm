@@ -225,6 +225,7 @@ pub unsafe extern "C" fn thurm_ssh_connect_with_key_drop(
     let name = unsafe { opt_str(client_name) }
         .unwrap_or("Thurm iOS")
         .to_owned();
+    let ssh_key_host = format!("ssh:{}:{}", target.host, target.port);
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
         let remote = thurm_ssh::connect(&target, key, &name, on_ev, on_disc)
             .map_err(|e| map_ssh_connect_error(&e))?;
@@ -232,7 +233,10 @@ pub unsafe extern "C" fn thurm_ssh_connect_with_key_drop(
         Ok((remote.client, Some(transport)))
     });
     match connected {
-        Ok(c) => c,
+        Ok(c) => {
+            unsafe { (*c).shared.set_retention_key(Some(ssh_key_host)) };
+            c
+        }
         Err(e) => {
             set_err(err, e);
             std::ptr::null_mut()
@@ -247,6 +251,20 @@ pub unsafe extern "C" fn thurm_ssh_connect_with_key_drop(
 /// seconds: a device whose Tailscale is off fails fast, to fall back to ssh), so call it off the
 /// main thread. NULL with `err` set on failure (free it); otherwise a client like `thurm_connect`'s,
 /// freed with `thurm_disconnect`.
+fn tailnet_host_key(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("wss://")
+        .or_else(|| url.strip_prefix("ws://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        bracketed.split(']').next()?
+    } else {
+        authority.split(':').next()?
+    };
+    (!host.is_empty()).then(|| format!("host:{host}"))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_tailnet_connect(
     url: *const c_char,
@@ -263,6 +281,7 @@ pub unsafe extern "C" fn thurm_tailnet_connect(
     let name = unsafe { opt_str(client_name) }
         .unwrap_or("Thurm iOS")
         .to_owned();
+    let host_key = tailnet_host_key(&url);
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
         let remote =
             thurm_tailnet_client::connect(&url, &name, REMOTE_CAPABILITIES, on_ev, on_disc)
@@ -271,7 +290,10 @@ pub unsafe extern "C" fn thurm_tailnet_connect(
         Ok((remote.client, Some(transport)))
     });
     match connected {
-        Ok(c) => c,
+        Ok(c) => {
+            unsafe { (*c).shared.set_retention_key(host_key) };
+            c
+        }
         Err(e) => {
             set_err(err, e);
             std::ptr::null_mut()
@@ -300,6 +322,7 @@ pub unsafe extern "C" fn thurm_tailnet_connect_plain(
     let name = unsafe { opt_str(client_name) }
         .unwrap_or("Thurm iOS")
         .to_owned();
+    let host_key = tailnet_host_key(&url);
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
         let remote =
             thurm_tailnet_client::connect_plain(&url, &name, REMOTE_CAPABILITIES, on_ev, on_disc)
@@ -308,7 +331,10 @@ pub unsafe extern "C" fn thurm_tailnet_connect_plain(
         Ok((remote.client, Some(transport)))
     });
     match connected {
-        Ok(c) => c,
+        Ok(c) => {
+            unsafe { (*c).shared.set_retention_key(host_key) };
+            c
+        }
         Err(e) => {
             set_err(err, e);
             std::ptr::null_mut()
@@ -376,6 +402,7 @@ unsafe fn tailnet_connect_fd(
     let name = unsafe { opt_str(client_name) }
         .unwrap_or("Thurm iOS")
         .to_owned();
+    let host_key = tailnet_host_key(&url);
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
         let remote = if plain {
             thurm_tailnet_client::connect_tailnet_fd(
@@ -394,7 +421,10 @@ unsafe fn tailnet_connect_fd(
         Ok((remote.client, Some(transport)))
     });
     match connected {
-        Ok(c) => c,
+        Ok(c) => {
+            unsafe { (*c).shared.set_retention_key(host_key) };
+            c
+        }
         Err(e) => {
             set_err(err, e);
             std::ptr::null_mut()

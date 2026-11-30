@@ -354,6 +354,7 @@ impl Daemon {
         }
         st.term.resize(size);
         st.info.size = size;
+        st.ring.push_resize(size);
         self.send_subscribers(
             st,
             Event::Resized {
