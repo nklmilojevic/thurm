@@ -536,6 +536,9 @@ const char *thurm_build_id(void);
 /* Protocol version to send in the Hello request. */
 uint32_t thurm_protocol_version(void);
 
+/* Cached Response::Hello JSON from the initial handshake, or NULL. Free the result. */
+char *thurm_hello_json(thurm_client *client);
+
 /* Path of the config file. Free the result. */
 char *thurm_config_path(void);
 

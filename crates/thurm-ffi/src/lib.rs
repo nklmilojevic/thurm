@@ -659,6 +659,8 @@ pub unsafe extern "C" fn thurm_connect(
             on_event,
             on_frame,
             ctx,
+            None,
+            false,
             err,
         )
     }
@@ -684,33 +686,30 @@ pub unsafe extern "C" fn thurm_connect_socket(
     let socket = std::path::PathBuf::from(socket);
     unsafe {
         connect_to(
-            remote_capabilities(&socket),
+            remote_capabilities(),
             socket,
             daemon_path,
             client_name,
             on_event,
             on_frame,
             ctx,
+            Some(std::time::Duration::from_secs(15)),
+            true,
             err,
         )
     }
 }
 
-/// What a connection to `socket` says in `Hello` besides the build's capabilities. A tailnet
-/// relay splices the bytes unchanged, so the daemon gets this Mac's capabilities as they are, and
-/// it asks for deflated events there. An ssh tunnel compresses on its own (`Compression=yes`), so
-/// it isn't asked twice. The desktop app hears a remote host's ports, to forward them.
-fn remote_capabilities(socket: &Path) -> &'static [&'static str] {
+/// What a remote connection says in `Hello` besides the build's capabilities. Both tailnet
+/// relays and desktop ssh tunnels (`-o Compression=no`) leave compression to the inner protocol
+/// (`CAP_DEFLATE`), and the desktop app hears a remote host's ports to forward them.
+fn remote_capabilities() -> &'static [&'static str] {
     #[cfg(feature = "desktop")]
     {
-        if remote::is_tailnet_socket(socket) {
-            return &[thurm_proto::CAP_DEFLATE, thurm_proto::CAP_PORT_EVENTS];
-        }
-        &[thurm_proto::CAP_PORT_EVENTS]
+        &[thurm_proto::CAP_DEFLATE, thurm_proto::CAP_PORT_EVENTS]
     }
     #[cfg(not(feature = "desktop"))]
     {
-        let _ = socket;
         &[]
     }
 }
@@ -724,6 +723,8 @@ unsafe fn connect_to(
     on_event: thurm_event_cb,
     on_frame: thurm_frame_cb,
     ctx: *mut c_void,
+    hello_timeout: Option<std::time::Duration>,
+    keepalive: bool,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
     let daemon = unsafe { opt_str(daemon_path) }.map(Path::new);
@@ -735,7 +736,7 @@ unsafe fn connect_to(
     capabilities.push(thurm_proto::CAP_PENDING_PROMPT);
     let streams_on = socket.clone();
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
-        Client::connect_with(
+        Client::connect_with_timeout(
             ConnectOptions {
                 socket,
                 spawn_daemon: daemon,
@@ -743,10 +744,19 @@ unsafe fn connect_to(
                 ui: true,
             },
             &capabilities,
+            hello_timeout,
             on_ev,
             on_disc,
         )
-        .map(|c| (c, None))
+        .map(|c| {
+            if keepalive {
+                c.enable_keepalive(
+                    std::time::Duration::from_secs(15),
+                    std::time::Duration::from_secs(45),
+                );
+            }
+            (c, None)
+        })
         .map_err(|e| e.to_string())
     });
     match connected {
@@ -2543,6 +2553,23 @@ pub extern "C" fn thurm_build_id() -> *const c_char {
 #[unsafe(no_mangle)]
 pub extern "C" fn thurm_protocol_version() -> u32 {
     thurm_proto::PROTOCOL_VERSION
+}
+
+/// The cached `Response::Hello` JSON from the initial handshake (NULL if not connected or
+/// unavailable). Free the result with `thurm_string_free()`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_hello_json(client: *mut thurm_client) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let guard = c.client.hello.lock();
+    let Some(hello) = guard.as_ref() else {
+        return std::ptr::null_mut();
+    };
+    match serde_json::to_string(hello) {
+        Ok(s) => into_c(s),
+        Err(_) => std::ptr::null_mut(),
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -4705,5 +4732,195 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn hello_json_avoids_second_wire_hello() {
+        use std::ffi::{CStr, CString};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicUsize;
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let dir = std::env::temp_dir().join(format!("thurm-ffi-hello-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let ln = UnixListener::bind(&sock).unwrap();
+        let hello_count = Arc::new(AtomicUsize::new(0));
+        let hello_count_bg = hello_count.clone();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = ln.accept().unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let result = match env.request {
+                    Request::Hello { .. } => {
+                        hello_count_bg.fetch_add(1, Ordering::SeqCst);
+                        Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 42,
+                            restored: false,
+                            build: "hello-build-1".into(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .map(|c| (*c).to_owned())
+                                .collect(),
+                        })
+                    }
+                    Request::Ping => Ok(Response::Ok),
+                    _ => Ok(Response::Ok),
+                };
+                if codec::write_message(&mut peer, &ServerMessage::Response { id: env.id, result })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let c_sock = CString::new(sock.to_string_lossy().as_bytes()).unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_connect_socket(
+                c_sock.as_ptr(),
+                std::ptr::null(),
+                c"ThurmTest".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(!client.is_null());
+        assert!(err.is_null());
+
+        let raw_json = unsafe { thurm_hello_json(client) };
+        assert!(!raw_json.is_null());
+        let json_str = unsafe { CStr::from_ptr(raw_json) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(raw_json) };
+        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(v["Hello"]["build"], "hello-build-1");
+        assert_eq!(v["Hello"]["daemon_pid"], 42);
+        assert_eq!(hello_count.load(Ordering::SeqCst), 1);
+
+        assert!(unsafe { thurm_hello_json(std::ptr::null_mut()) }.is_null());
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_capabilities_includes_deflate_for_ssh_and_tailnet() {
+        use std::ffi::CString;
+        use std::os::unix::net::UnixListener;
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        #[cfg(feature = "desktop")]
+        {
+            let caps = remote_capabilities();
+            assert!(caps.contains(&thurm_proto::CAP_DEFLATE));
+            assert!(caps.contains(&thurm_proto::CAP_PORT_EVENTS));
+        }
+
+        let dir = std::env::temp_dir().join(format!("thurm-ffi-rcaps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ssh-like.sock");
+        let ln = UnixListener::bind(&sock).unwrap();
+        let (caps_tx, caps_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = ln.accept().unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let result = match env.request {
+                    Request::Hello { capabilities, .. } => {
+                        let _ = caps_tx.send(capabilities);
+                        Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .map(|c| (*c).to_owned())
+                                .collect(),
+                        })
+                    }
+                    _ => Ok(Response::Ok),
+                };
+                if codec::write_message(&mut peer, &ServerMessage::Response { id: env.id, result })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let c_sock = CString::new(sock.to_string_lossy().as_bytes()).unwrap();
+        let client = unsafe {
+            thurm_connect_socket(
+                c_sock.as_ptr(),
+                std::ptr::null(),
+                c"ThurmTest".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!client.is_null());
+        let seen = caps_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let _ = &seen;
+        #[cfg(feature = "desktop")]
+        {
+            assert!(seen.iter().any(|c| c == thurm_proto::CAP_DEFLATE), "{seen:?}");
+            assert!(
+                seen.iter().any(|c| c == thurm_proto::CAP_PORT_EVENTS),
+                "{seen:?}"
+            );
+        }
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connect_socket_times_out_on_stalled_hello() {
+        use std::os::unix::net::UnixListener;
+        use thurm_proto::{Envelope, codec};
+
+        let dir = std::env::temp_dir().join(format!("thurm-ffi-hstout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("stalled.sock");
+        let ln = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = ln.accept().unwrap();
+            // Read Hello and intentionally never reply until the client closes.
+            let _hello: Option<Envelope> = codec::read_message(&mut peer).ok().flatten();
+            let mut buf = [0u8; 1];
+            let _ = std::io::Read::read(&mut peer, &mut buf);
+        });
+
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let started = Instant::now();
+        let client = unsafe {
+            connect_to(
+                remote_capabilities(),
+                sock.clone(),
+                std::ptr::null(),
+                c"ThurmTest".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                Some(std::time::Duration::from_millis(120)),
+                true,
+                &mut err,
+            )
+        };
+        assert!(client.is_null());
+        assert!(!err.is_null());
+        unsafe { thurm_string_free(err) };
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

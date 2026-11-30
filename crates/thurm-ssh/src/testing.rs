@@ -113,6 +113,7 @@ impl server::Handler for Server {
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(String::from_utf8_lossy(data).into_owned())
+            .env("SHELL", "/bin/sh")
             .output()
             .unwrap();
         session.data(channel, out.stdout)?;
@@ -283,6 +284,7 @@ pub fn serve_with(device: &TestKey, opts: Options) -> TestServer {
     let config = Arc::new(server::Config {
         keys: vec![host_key()],
         auth_rejection_time: Duration::from_millis(10),
+        nodelay: true,
         ..Default::default()
     });
     rt.spawn(async move {

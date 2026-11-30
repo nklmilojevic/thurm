@@ -76,8 +76,8 @@ extension SessionManager {
         Self.performConnectAndHello(
             connect: { Core.shared.connect() },
             lastError: { Core.shared.lastError },
-            sendHello: { version in
-                Core.shared.request(object: ["Hello": ["client": "Thurm.app", "version": version, "ui": true]])
+            sendHello: { _ in
+                Core.shared.helloResponse()
             },
             disconnect: { Core.shared.disconnect() },
             upgradeInPlace: { self.upgradeDaemonInPlace() },

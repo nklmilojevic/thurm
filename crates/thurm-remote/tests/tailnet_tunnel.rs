@@ -315,3 +315,107 @@ fn a_connection_says_which_settings_it_was_made_with() {
     let s = wait_for(&sup, |s| s.phase == Phase::Connected && s.settings == 1);
     assert_eq!(s.settings, 1);
 }
+
+#[test]
+fn connect_tailnet_reuses_initial_ws() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let d = stand_in_daemon("ws-reuse");
+    dial_socket();
+
+    let rt = fakes::rt();
+    let ln = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = ln.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = accepts.clone();
+    let (stop_tx, mut stop) = tokio::sync::watch::channel(false);
+    rt.spawn(async move {
+        loop {
+            let (tcp, _) = tokio::select! {
+                a = ln.accept() => match a { Ok(a) => a, Err(_) => break },
+                _ = stop.changed() => break,
+            };
+            let daemon = d.clone();
+            let accepts_bg = accepts_bg.clone();
+            let mut stop = stop.clone();
+            tokio::spawn(async move {
+                let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                    return;
+                };
+                accepts_bg.fetch_add(1, Ordering::SeqCst);
+                let Ok(unix) = tokio::net::UnixStream::connect(&daemon).await else {
+                    return;
+                };
+                let (mut sink, mut stream) = ws.split();
+                let (mut rd, mut wr) = unix.into_split();
+                let down = async {
+                    let mut buf = vec![0u8; 64 * 1024];
+                    while let Ok(n) = rd.read(&mut buf).await {
+                        if n == 0
+                            || sink
+                                .send(Message::Binary(buf[..n].to_vec().into()))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                };
+                let up = async {
+                    while let Some(Ok(msg)) = stream.next().await {
+                        if let Message::Binary(b) = msg
+                            && wr.write_all(&b).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = down => {}
+                    _ = up => {}
+                    _ = stop.changed() => {}
+                }
+            });
+        }
+    });
+
+    let sup = start(remote(
+        "ws-reuse",
+        &format!("ws://127.0.0.1:{port}/v1/connect"),
+    ));
+    wait_for(&sup, |s| s.phase == Phase::Connected);
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    let local = thurm_config::remote_socket_path("ws-reuse");
+    let c = thurm_client::Client::connect(
+        thurm_client::ConnectOptions {
+            socket: local.clone(),
+            spawn_daemon: None,
+            client_name: "reuse-client",
+            ui: true,
+        },
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    assert!(matches!(
+        c.request(thurm_proto::Request::Ping),
+        Ok(thurm_proto::Response::Ok)
+    ));
+    // First client reused the initial WS; total gateway accepts must still be 1.
+    assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+    // Second client opens a fresh WS.
+    let (v, _) = ping(&local, Duration::from_secs(10)).unwrap();
+    assert_eq!(v, thurm_proto::PROTOCOL_VERSION);
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    drop(c);
+    drop(sup);
+    let _ = stop_tx.send(true);
+}

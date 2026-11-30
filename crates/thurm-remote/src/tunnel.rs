@@ -9,7 +9,8 @@
 //! anything: a host without Thurm or with another protocol only reports that.
 
 use std::collections::HashMap;
-use std::io::{BufReader, Read};
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -24,7 +25,7 @@ use thurm_proto::{Envelope, PROTOCOL_VERSION, Request, Response, ServerMessage, 
 
 use crate::ssh::{Ssh, SshError};
 use crate::tailnet::{self as tn, OpenError, Via};
-use crate::{HostInfo, probe, start_daemon};
+use crate::{HostInfo, probe_and_start};
 use thurm_tailnet_client::ConnectError;
 
 pub const MAX_BACKOFF: Duration = Duration::from_secs(120);
@@ -198,6 +199,7 @@ pub fn ping_stream(stream: UnixStream, timeout: Duration) -> Result<(u32, String
 pub struct Hello {
     pub version: u32,
     pub build: String,
+    pub capabilities: Vec<String>,
     /// Its [`Request::DaemonId`], when asked for and it has one (a daemon from before
     /// [`thurm_proto::CAP_DAEMON_ID`] doesn't).
     pub daemon_id: Option<String>,
@@ -205,8 +207,12 @@ pub struct Hello {
 
 /// Like [`ping`], also asking for the daemon's identifier.
 pub fn identify(socket: &Path, timeout: Duration) -> Result<Hello, PingError> {
+    identify_opt(socket, timeout, true)
+}
+
+fn identify_opt(socket: &Path, timeout: Duration, need_daemon_id: bool) -> Result<Hello, PingError> {
     let stream = UnixStream::connect(socket).map_err(|e| PingError::Unreachable(e.to_string()))?;
-    hello_stream(stream, timeout, true)
+    hello_stream(stream, timeout, need_daemon_id)
 }
 
 /// Says Hello on `stream`; with `identify`, then asks a daemon that can say for its identifier.
@@ -215,13 +221,22 @@ pub fn hello_stream(
     timeout: Duration,
     identify: bool,
 ) -> Result<Hello, PingError> {
+    hello_stream_reusable(stream, timeout, identify).map(|(_, hello)| hello)
+}
+
+/// Like [`hello_stream`], reading directly from `stream` without a `BufReader` and clearing
+/// read/write timeouts before returning `(Some(stream), Hello)` so the stream can be spliced
+/// cleanly. If the optional `Request::DaemonId` exchange fails or times out, returns `(None, Hello)`
+/// so callers never splice a mid-frame or desynchronized stream.
+fn hello_stream_reusable(
+    mut stream: UnixStream,
+    timeout: Duration,
+    identify: bool,
+) -> Result<(Option<UnixStream>, Hello), PingError> {
     stream.set_read_timeout(Some(timeout)).ok();
     stream.set_write_timeout(Some(timeout)).ok();
-    let mut w = stream
-        .try_clone()
-        .map_err(|e| PingError::Unreachable(e.to_string()))?;
     codec::write_message(
-        &mut w,
+        &mut stream,
         &Envelope {
             id: 1,
             request: Request::Hello {
@@ -233,9 +248,8 @@ pub fn hello_stream(
         },
     )
     .map_err(|e| PingError::Unreachable(e.to_string()))?;
-    let mut r = BufReader::new(stream);
     let (version, build, capabilities) = loop {
-        match codec::read_message::<_, ServerMessage>(&mut r) {
+        match codec::read_message::<_, ServerMessage>(&mut stream) {
             Ok(Some(ServerMessage::Response { id: 1, result })) => {
                 break match result {
                     Ok(Response::Hello {
@@ -266,34 +280,39 @@ pub fn hello_stream(
     let mut hello = Hello {
         version,
         build,
+        capabilities: capabilities.clone(),
         daemon_id: None,
     };
-    if !identify || !capabilities.iter().any(|c| c == thurm_proto::CAP_DAEMON_ID) {
-        return Ok(hello);
-    }
-    // Answered or not, the daemon is there: an identifier it can't give is an unknown one.
-    let asked = codec::write_message(
-        &mut w,
-        &Envelope {
-            id: 2,
-            request: Request::DaemonId,
-        },
-    );
-    if asked.is_ok() {
-        loop {
-            match codec::read_message::<_, ServerMessage>(&mut r) {
-                Ok(Some(ServerMessage::Response { id: 2, result })) => {
-                    if let Ok(Response::Text(id)) = result {
-                        hello.daemon_id = Some(id).filter(|i| !i.trim().is_empty());
+    let mut reusable = true;
+    if identify && capabilities.iter().any(|c| c == thurm_proto::CAP_DAEMON_ID) {
+        // Answered or not, the daemon is there: an identifier it can't give is an unknown one.
+        reusable = false;
+        let asked = codec::write_message(
+            &mut stream,
+            &Envelope {
+                id: 2,
+                request: Request::DaemonId,
+            },
+        );
+        if asked.is_ok() {
+            loop {
+                match codec::read_message::<_, ServerMessage>(&mut stream) {
+                    Ok(Some(ServerMessage::Response { id: 2, result })) => {
+                        if let Ok(Response::Text(id)) = result {
+                            hello.daemon_id = Some(id).filter(|i| !i.trim().is_empty());
+                        }
+                        reusable = true;
+                        break;
                     }
-                    break;
+                    Ok(Some(_)) => continue,
+                    _ => break,
                 }
-                Ok(Some(_)) => continue,
-                _ => break,
             }
         }
     }
-    Ok(hello)
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+    Ok((reusable.then_some(stream), hello))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -460,6 +479,7 @@ impl Drop for Supervisor {
     }
 }
 
+#[derive(Debug)]
 enum Failure {
     Attention(String),
     Transient(String),
@@ -482,6 +502,7 @@ impl From<SshError> for Failure {
 struct Tunnel {
     child: Child,
     stderr: Arc<Mutex<String>>,
+    eof_r: Option<OwnedFd>,
 }
 
 impl Tunnel {
@@ -506,6 +527,180 @@ impl Drop for Tunnel {
     }
 }
 
+fn set_fd_cloexec(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn set_fd_nonblocking(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    let status = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if status < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, status | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn cloexec_nonblocking_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0 as libc::c_int; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    set_fd_cloexec(r.as_raw_fd())?;
+    set_fd_cloexec(w.as_raw_fd())?;
+    set_fd_nonblocking(r.as_raw_fd())?;
+    set_fd_nonblocking(w.as_raw_fd())?;
+    Ok((r, w))
+}
+
+fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> std::io::Result<libc::c_int> {
+    loop {
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc >= 0 {
+            return Ok(rc);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn wait_stderr_eof(eof_r: Option<&OwnedFd>, timeout: Duration) -> bool {
+    let Some(fd) = eof_r else {
+        std::thread::sleep(timeout.min(Duration::from_millis(50)));
+        return false;
+    };
+    let mut fds = [libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLHUP,
+        revents: 0,
+    }];
+    match poll_fds(
+        &mut fds,
+        timeout.as_millis().min(i32::MAX as u128) as libc::c_int,
+    ) {
+        Ok(rc) => {
+            rc > 0
+                && (fds[0].revents
+                    & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
+                    != 0
+        }
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+struct TunnelWaiter {
+    kq: OwnedFd,
+    _dir: Option<OwnedFd>,
+}
+
+#[cfg(target_vendor = "apple")]
+impl TunnelWaiter {
+    fn new(local: &Path, eof_r: Option<&OwnedFd>) -> Option<Self> {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let kq_raw = unsafe { libc::kqueue() };
+        if kq_raw < 0 {
+            return None;
+        }
+        let kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
+        if set_fd_cloexec(kq.as_raw_fd()).is_err() {
+            return None;
+        }
+        let dir = local.parent().and_then(|p| {
+            let c_dir = CString::new(p.as_os_str().as_bytes()).ok()?;
+            let fd = unsafe { libc::open(c_dir.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd >= 0 {
+                Some(unsafe { OwnedFd::from_raw_fd(fd) })
+            } else {
+                None
+            }
+        });
+        let mut changes = Vec::new();
+        if let Some(ref d) = dir {
+            changes.push(libc::kevent {
+                ident: d.as_raw_fd() as libc::uintptr_t,
+                filter: libc::EVFILT_VNODE,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: libc::NOTE_WRITE | libc::NOTE_RENAME | libc::NOTE_EXTEND,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            });
+        }
+        if let Some(e) = eof_r {
+            changes.push(libc::kevent {
+                ident: e.as_raw_fd() as libc::uintptr_t,
+                filter: libc::EVFILT_READ,
+                flags: libc::EV_ADD | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            });
+        }
+        if !changes.is_empty() {
+            let rc = unsafe {
+                libc::kevent(
+                    kq.as_raw_fd(),
+                    changes.as_ptr(),
+                    changes.len() as libc::c_int,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if rc < 0 {
+                return None;
+            }
+        }
+        Some(Self { kq, _dir: dir })
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let mut out = [libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        }; 2];
+        let ts = libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as libc::c_long,
+        };
+        loop {
+            let rc = unsafe {
+                libc::kevent(
+                    self.kq.as_raw_fd(),
+                    std::ptr::null(),
+                    0,
+                    out.as_mut_ptr(),
+                    out.len() as libc::c_int,
+                    &ts,
+                )
+            };
+            if rc >= 0 {
+                break;
+            }
+            if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+}
+
 /// A connected host's tunnel.
 enum Link {
     Ssh(Tunnel),
@@ -527,8 +722,9 @@ enum RelayFailure {
     Local(String),
 }
 
+type Preopened = (UnixStream, thurm_tailnet_client::Session);
+
 /// What a relay's connections tell it, and the supervisor reads.
-#[derive(Default)]
 struct RelayShared {
     stop: AtomicBool,
     /// Why the last connection couldn't be opened, until the supervisor looks.
@@ -539,18 +735,45 @@ struct RelayShared {
     /// Every accepted local connection, from accept on, so stopping closes each one, even one
     /// still dialing.
     conns: Mutex<HashMap<u64, UnixStream>>,
+    wake_w: OwnedFd,
+    preopened: Mutex<Option<Preopened>>,
+}
+
+impl RelayShared {
+    fn new(wake_w: OwnedFd, preopened: Option<Preopened>) -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            failure: Mutex::new(None),
+            route: Mutex::new(None),
+            conns: Mutex::new(HashMap::new()),
+            wake_w,
+            preopened: Mutex::new(preopened),
+        }
+    }
 }
 
 impl Relay {
+    #[cfg(test)]
     fn start(
         listener: UnixListener,
         target: TailnetTarget,
         dial_socket: PathBuf,
         name: &str,
     ) -> std::io::Result<Relay> {
+        Self::start_with_preopened(listener, target, dial_socket, name, None)
+    }
+
+    fn start_with_preopened(
+        listener: UnixListener,
+        target: TailnetTarget,
+        dial_socket: PathBuf,
+        name: &str,
+        preopened: Option<Preopened>,
+    ) -> std::io::Result<Relay> {
         // Polled, so stopping doesn't wait for a connection.
         listener.set_nonblocking(true)?;
-        let shared = Arc::new(RelayShared::default());
+        let (wake_r, wake_w) = cloexec_nonblocking_pipe()?;
+        let shared = Arc::new(RelayShared::new(wake_w, preopened));
         let ours = shared.clone();
         let target = Arc::new(target);
         let dial_socket = Arc::new(dial_socket);
@@ -558,7 +781,7 @@ impl Relay {
             .name(format!("relay-{name}"))
             .spawn(move || {
                 let next = AtomicU64::new(0);
-                while !ours.stop.load(Ordering::SeqCst) {
+                while !ours.stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((conn, _)) => {
                             let id = next.fetch_add(1, Ordering::Relaxed);
@@ -568,18 +791,43 @@ impl Relay {
                             };
                             let (target, dial_socket) = (target.clone(), dial_socket.clone());
                             let shared = ours.clone();
-                            std::thread::spawn(move || {
-                                relay_one(conn, &target, &dial_socket, &shared);
-                                shared.conns.lock().remove(&id);
-                            });
+                            if let Err(e) = std::thread::Builder::new()
+                                .name("thurm-relay-conn".into())
+                                .spawn(move || {
+                                    relay_one(conn, &target, &dial_socket, &shared);
+                                    shared.conns.lock().remove(&id);
+                                })
+                            {
+                                ours.conns.lock().remove(&id);
+                                *ours.failure.lock() = Some(RelayFailure::Local(format!(
+                                    "spawning relay handler: {e}"
+                                )));
+                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(50));
+                            let mut fds = [
+                                libc::pollfd {
+                                    fd: listener.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                                libc::pollfd {
+                                    fd: wake_r.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                },
+                            ];
+                            let _ = poll_fds(&mut fds, -1);
                         }
                         Err(e) => {
                             *ours.failure.lock() =
                                 Some(RelayFailure::Local(format!("the local socket: {e}")));
-                            std::thread::sleep(Duration::from_millis(500));
+                            let mut fds = [libc::pollfd {
+                                fd: wake_r.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            }];
+                            let _ = poll_fds(&mut fds, 500);
                         }
                     }
                 }
@@ -593,14 +841,57 @@ impl Relay {
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.stop.store(true, Ordering::Release);
+        let b = [1u8];
+        unsafe {
+            libc::write(
+                self.shared.wake_w.as_raw_fd(),
+                b.as_ptr().cast(),
+                b.len(),
+            );
+        }
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
         for (_, conn) in self.shared.conns.lock().drain() {
             let _ = conn.shutdown(std::net::Shutdown::Both);
         }
+        drop(self.shared.preopened.lock().take());
     }
+}
+
+fn preopened_healthy(stream: &UnixStream) -> bool {
+    let mut fds = [libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,
+        revents: 0,
+    }];
+    let Ok(_) = poll_fds(&mut fds, 0) else {
+        return false;
+    };
+    if (fds[0].revents & (libc::POLLERR | libc::POLLHUP)) != 0 {
+        return false;
+    }
+    if (fds[0].revents & libc::POLLIN) != 0 {
+        // Distinguish queued unsolicited frames (e.g. ConfigReloaded) from peer EOF.
+        let mut b = 0u8;
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut b as *mut u8).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return false;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            return err.kind() == std::io::ErrorKind::WouldBlock;
+        }
+    }
+    true
 }
 
 /// Carries one local connection over its own tailnet connection until either side ends, unless
@@ -610,6 +901,22 @@ fn relay_one(conn: UnixStream, target: &TailnetTarget, dial_socket: &Path, share
     if conn.set_nonblocking(false).is_err() {
         return;
     }
+    if shared.stop.load(Ordering::Acquire) {
+        return;
+    }
+    let preopened = shared.preopened.lock().take();
+    if let Some((pre_stream, pre_session)) = preopened {
+        if preopened_healthy(&pre_stream) && pre_stream.set_nonblocking(false).is_ok() {
+            if shared.stop.load(Ordering::Acquire) {
+                return;
+            }
+            splice(conn, pre_stream);
+            drop(pre_session);
+            return;
+        }
+        drop(pre_stream);
+        drop(pre_session);
+    }
     let opened = match tn::open(target, dial_socket, thurm_tailnet_client::CONNECT_TIMEOUT) {
         Ok(o) => o,
         Err(e) => {
@@ -618,7 +925,7 @@ fn relay_one(conn: UnixStream, target: &TailnetTarget, dial_socket: &Path, share
         }
     };
     // Stopped while dialing: the host was disabled, removed or moved; don't reach the old one.
-    if shared.stop.load(Ordering::SeqCst) {
+    if shared.stop.load(Ordering::Acquire) {
         return;
     }
     let tn::Opened {
@@ -644,11 +951,17 @@ fn splice(a: UnixStream, b: UnixStream) {
         let _ = x.shutdown(std::net::Shutdown::Both);
         let _ = y.shutdown(std::net::Shutdown::Both);
     };
-    let up = std::thread::spawn(move || {
-        let mut b_wr = &b2;
-        let _ = std::io::copy(&mut a_rd, &mut b_wr);
-        close(&a2, &b2);
-    });
+    let Ok(up) = std::thread::Builder::new()
+        .name("thurm-relay-splice".into())
+        .spawn(move || {
+            let mut b_wr = &b2;
+            let _ = std::io::copy(&mut a_rd, &mut b_wr);
+            close(&a2, &b2);
+        })
+    else {
+        close(&a, &b);
+        return;
+    };
     let mut a_wr = &a;
     let _ = std::io::copy(&mut b_rd, &mut a_wr);
     close(&a, &b);
@@ -835,18 +1148,27 @@ impl Inner {
             via,
             ..
         } = opened;
-        let pinged = hello_stream(stream, Duration::from_secs(10), true);
-        drop(session);
-        let (version, build, daemon_id) = match pinged {
-            Ok(h) => (h.version, h.build, h.daemon_id),
-            Err(PingError::Protocol(v)) => (v, String::new(), None),
+        let pinged = hello_stream_reusable(stream, Duration::from_secs(10), true);
+        let (preopened, version, build, capabilities, daemon_id) = match pinged {
+            Ok((stream, h)) => (
+                stream.map(|s| (s, session)),
+                h.version,
+                h.build,
+                h.capabilities,
+                h.daemon_id,
+            ),
+            Err(PingError::Protocol(v)) => {
+                drop(session);
+                (None, v, String::new(), Vec::new(), None)
+            }
             Err(PingError::Unreachable(e)) => {
+                drop(session);
                 return Err(Failure::Transient(format!(
                     "the daemon on {name} does not answer over the tailnet: {e}"
                 )));
             }
         };
-        if version != PROTOCOL_VERSION || build.is_empty() {
+        if !thurm_proto::hello_compatible(version, &capabilities) || build.is_empty() {
             return Err(Failure::Upgrade(format!(
                 "the daemon on {name} speaks protocol {version}, this app {PROTOCOL_VERSION}; \
                  installing this build there needs ssh (`thurm remote install {name}`)"
@@ -861,7 +1183,7 @@ impl Inner {
             std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| Failure::Attention(format!("{}: {e}", local.display())))?;
         }
-        let relay = Relay::start(listener, target, dial_socket, &name)
+        let relay = Relay::start_with_preopened(listener, target, dial_socket, &name, preopened)
             .map_err(|e| Failure::Attention(format!("starting the relay: {e}")))?;
         let upgrade_available = !crate::install::same_build(thurm_proto::BUILD, &build);
         self.set(|s| {
@@ -926,11 +1248,17 @@ impl Inner {
         let name = self.remote.lock().name.clone();
         let (ssh, configured) = (dest.ssh, dest.socket);
         let ssh = ssh.ok_or_else(|| crate::no_ssh_target(&name))?;
-        let host = probe(&ssh).map_err(|e| e.to_string())?;
-        let socket = configured
-            .or(host.info.map(|i| i.socket))
-            .ok_or("the thurm there is too old to say where its daemon listens")?;
-        start_daemon(&ssh, &socket).map_err(|e| e.to_string())
+        let (host, start_rc) =
+            probe_and_start(&ssh, configured.as_deref()).map_err(|e| e.to_string())?;
+        if configured.is_none() && host.info.is_none() {
+            return Err("the thurm there is too old to say where its daemon listens".into());
+        }
+        match start_rc {
+            Some(0) => Ok(()),
+            Some(3) => Err("thurmd is not installed".into()),
+            Some(code) => Err(format!("starting thurmd exited with {code}")),
+            None => Err("thurm is not installed on the host".into()),
+        }
     }
 
     fn connect_ssh(&self, dest: &Destination) -> Result<Tunnel, Failure> {
@@ -943,7 +1271,8 @@ impl Inner {
         crate::ssh::prepare_dir().map_err(|e| Failure::Attention(e.to_string()))?;
         let effective = ssh.effective_config()?;
         crate::ssh::check_forwards(&effective).map_err(Failure::Attention)?;
-        let host: HostInfo = probe(&ssh)?;
+        let (host, start_rc): (HostInfo, Option<i32>) =
+            probe_and_start(&ssh, configured_socket.as_deref())?;
         self.set(|s| {
             s.os = Some(host.os.clone());
             s.arch = Some(host.arch.clone());
@@ -971,7 +1300,16 @@ impl Inner {
                 s.remote_protocol = Some(info.protocol);
             });
         }
-        start_daemon(&ssh, &remote_socket)?;
+        match start_rc {
+            Some(0) => {}
+            Some(3) => return Err(Failure::Transient("thurmd is not installed".into())),
+            Some(code) => {
+                return Err(Failure::Transient(format!(
+                    "starting thurmd exited with {code}"
+                )));
+            }
+            None => return Err(Failure::Transient("failed to start thurmd".into())),
+        }
 
         let local = self.local_socket();
         let _ = std::fs::remove_file(&local);
@@ -983,28 +1321,56 @@ impl Inner {
             .spawn()
             .map_err(|e| Failure::Attention(format!("cannot run ssh: {e}")))?;
         let stderr = Arc::new(Mutex::new(String::new()));
+        let (eof_r, eof_w) = cloexec_nonblocking_pipe()
+            .map(|(r, w)| (Some(r), Some(w)))
+            .unwrap_or((None, None));
         if let Some(mut pipe) = child.stderr.take() {
             let sink = stderr.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                while let Ok(n) = pipe.read(&mut buf) {
-                    if n == 0 {
-                        break;
+            if std::thread::Builder::new()
+                .name("thurm-ssh-stderr".into())
+                .spawn(move || {
+                    let eof_w = eof_w;
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = pipe.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        let mut s = sink.lock();
+                        s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if s.len() > 16 * 1024 {
+                            let cut = s.len() - 8 * 1024;
+                            let cut = (cut..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+                            s.drain(..cut);
+                        }
                     }
-                    let mut s = sink.lock();
-                    s.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if s.len() > 16 * 1024 {
-                        let cut = s.len() - 8 * 1024;
-                        let cut = (cut..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(0);
-                        s.drain(..cut);
+                    if let Some(ref w) = eof_w {
+                        let b = [1u8];
+                        unsafe {
+                            libc::write(w.as_raw_fd(), b.as_ptr().cast(), b.len());
+                        }
                     }
-                }
-            });
+                })
+                .is_err()
+            {
+                // Thread spawn failed; wake waiter anyway.
+            }
+        } else {
+            drop(eof_w);
         }
-        let mut tunnel = Tunnel { child, stderr };
-        let (version, build, daemon_id) = self.await_tunnel(&mut tunnel, &local)?;
+        let mut tunnel = Tunnel {
+            child,
+            stderr,
+            eof_r,
+        };
+        let need_daemon_id = host
+            .info
+            .as_ref()
+            .and_then(|i| i.daemon_id.as_ref())
+            .is_none();
+        let (version, build, capabilities, daemon_id) =
+            self.await_tunnel(&mut tunnel, &local, need_daemon_id)?;
         let daemon_id = daemon_id.or(host.info.as_ref().and_then(|i| i.daemon_id.clone()));
-        if version != PROTOCOL_VERSION {
+        if !thurm_proto::hello_compatible(version, &capabilities) {
             return Err(Failure::Upgrade(format!(
                 "the daemon on {} speaks protocol {version}, this app {PROTOCOL_VERSION}",
                 ssh.target
@@ -1032,30 +1398,37 @@ impl Inner {
         Ok(tunnel)
     }
 
-    /// Waits for the forward to answer. Returns the daemon's protocol, build and identifier.
+    /// Waits for the forward to answer. Returns the daemon's protocol, build, capabilities and
+    /// optional identifier.
     fn await_tunnel(
         &self,
         t: &mut Tunnel,
         local: &Path,
-    ) -> Result<(u32, String, Option<String>), Failure> {
+        need_daemon_id: bool,
+    ) -> Result<(u32, String, Vec<String>, Option<String>), Failure> {
         let deadline = Instant::now() + Duration::from_secs(20);
+        #[cfg(target_vendor = "apple")]
+        let waiter = TunnelWaiter::new(local, t.eof_r.as_ref());
+        let mut eof_signaled = false;
+        #[cfg(not(target_vendor = "apple"))]
+        let mut poll_delay = Duration::from_millis(2);
         loop {
             if self.stopped() {
                 return Err(Failure::Transient("stopped".into()));
             }
             if let Some(code) = t.exited() {
-                // Let the reader thread collect ssh's last words.
-                std::thread::sleep(Duration::from_millis(50));
+                let _ = wait_stderr_eof(t.eof_r.as_ref(), Duration::from_millis(200));
                 let err = t.stderr();
                 return Err(match code {
                     Some(255) | None => crate::ssh::classify(&err).into(),
                     Some(code) => Failure::Transient(format!("ssh exited ({code}): {err}")),
                 });
             }
-            if local.exists() {
-                match identify(local, Duration::from_secs(5)) {
-                    Ok(h) => return Ok((h.version, h.build, h.daemon_id)),
-                    Err(PingError::Protocol(v)) => return Ok((v, String::new(), None)),
+            let exists = local.exists();
+            if exists {
+                match identify_opt(local, Duration::from_secs(5), need_daemon_id) {
+                    Ok(h) => return Ok((h.version, h.build, h.capabilities, h.daemon_id)),
+                    Err(PingError::Protocol(v)) => return Ok((v, String::new(), Vec::new(), None)),
                     Err(PingError::Unreachable(e)) if Instant::now() > deadline => {
                         return Err(Failure::Transient(format!(
                             "the tunnel is up but the daemon does not answer: {e} (an ssh server \
@@ -1067,10 +1440,43 @@ impl Inner {
                     Err(_) => {}
                 }
             }
-            if Instant::now() > deadline {
+            let Some(rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
                 return Err(Failure::Transient("timed out setting up the tunnel".into()));
+            };
+            #[cfg(target_vendor = "apple")]
+            {
+                let cap = if exists {
+                    Duration::from_millis(2)
+                } else {
+                    Duration::from_millis(100)
+                };
+                if let Some(ref w) = waiter {
+                    w.wait(rem.min(cap));
+                } else {
+                    let wait_for = rem.min(Duration::from_millis(5));
+                    if eof_signaled {
+                        std::thread::sleep(wait_for);
+                    } else {
+                        eof_signaled = wait_stderr_eof(t.eof_r.as_ref(), wait_for);
+                    }
+                }
             }
-            std::thread::sleep(Duration::from_millis(50));
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                let wait_for = rem.min(poll_delay);
+                if eof_signaled {
+                    std::thread::sleep(wait_for);
+                } else {
+                    eof_signaled = wait_stderr_eof(t.eof_r.as_ref(), wait_for);
+                }
+                poll_delay = match poll_delay.as_millis() {
+                    2 => Duration::from_millis(5),
+                    _ => Duration::from_millis(10),
+                };
+            }
         }
     }
 
@@ -1099,6 +1505,9 @@ impl Inner {
             if !restart && failed.is_none() {
                 continue;
             }
+            // A probe must test a fresh tailnet connection rather than consuming an unused
+            // preopened WS that was opened before a kick or failure.
+            drop(relay.shared.preopened.lock().take());
             // One connection failing may be a blip: the host is gone once a fresh one fails.
             match ping(&local, PROBE_TIMEOUT) {
                 Ok((_, build)) => self.note_build(build),
@@ -1483,5 +1892,373 @@ mod tests {
                 panic!("Supervisor::drop deadlocked (lost wakeup) within 15s");
             }
         }
+    }
+
+    #[test]
+    fn relay_drop_wakes_immediately_without_accept_sleep() {
+        let dir = scratch("rdrop");
+        let local = dir.join("l.sock");
+        let target = thurm_config::parse_remote_tailnet("ws://127.0.0.1:1").unwrap();
+        let relay =
+            Relay::start(UnixListener::bind(&local).unwrap(), target, dir.join("d.sock"), "t")
+                .unwrap();
+        // Let the accept thread enter `poll([listener, wake_r], -1)`.
+        std::thread::sleep(Duration::from_millis(5));
+        let started = Instant::now();
+        drop(relay);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "Relay::drop waited on accept poll: {elapsed:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn counting_gateway(daemon: PathBuf) -> (u16, Arc<AtomicU64>, tokio::sync::watch::Sender<bool>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let rt = fakes::rt();
+        let ln = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = ln.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicU64::new(0));
+        let accepts_bg = accepts.clone();
+        let (stop_tx, mut stop) = tokio::sync::watch::channel(false);
+        rt.spawn(async move {
+            loop {
+                let (tcp, _) = tokio::select! {
+                    a = ln.accept() => match a { Ok(a) => a, Err(_) => break },
+                    _ = stop.changed() => break,
+                };
+                let daemon = daemon.clone();
+                let accepts_bg = accepts_bg.clone();
+                let mut stop = stop.clone();
+                tokio::spawn(async move {
+                    let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
+                        return;
+                    };
+                    accepts_bg.fetch_add(1, Ordering::SeqCst);
+                    let Ok(unix) = tokio::net::UnixStream::connect(&daemon).await else {
+                        return;
+                    };
+                    let (mut sink, mut stream) = ws.split();
+                    let (mut rd, mut wr) = unix.into_split();
+                    let down = async {
+                        let mut buf = vec![0u8; 64 * 1024];
+                        while let Ok(n) = rd.read(&mut buf).await {
+                            if n == 0
+                                || sink
+                                    .send(Message::Binary(buf[..n].to_vec().into()))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    };
+                    let up = async {
+                        while let Some(Ok(msg)) = stream.next().await {
+                            if let Message::Binary(b) = msg
+                                && wr.write_all(&b).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = down => {}
+                        _ = up => {}
+                        _ = stop.changed() => {}
+                    }
+                });
+            }
+        });
+        (port, accepts, stop_tx)
+    }
+
+    #[test]
+    fn relay_reuses_preopened_ws_and_falls_back_when_closed() {
+        let dir = scratch("reuse");
+        let daemon_sock = dir.join("daemon.sock");
+        fakes::daemon(&daemon_sock);
+        let dial_sock = dir.join("d.sock");
+        fakes::dial_socket(&dial_sock);
+        let (port, accepts, _stop) = counting_gateway(daemon_sock);
+        let target = thurm_config::parse_remote_tailnet(&format!("ws://127.0.0.1:{port}")).unwrap();
+
+        // 1. Preopened WS from hello_stream_reusable is reused on the first local connection.
+        let opened = tn::open(&target, &dial_sock, thurm_tailnet_client::CONNECT_TIMEOUT).unwrap();
+        let (pre_stream, hello) =
+            hello_stream_reusable(opened.stream, Duration::from_secs(5), true).unwrap();
+        let pre_stream = pre_stream.expect("clean DaemonId exchange should keep stream reusable");
+        assert_eq!(hello.version, PROTOCOL_VERSION);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        let local = dir.join("l.sock");
+        let relay = Relay::start_with_preopened(
+            UnixListener::bind(&local).unwrap(),
+            target.clone(),
+            dial_sock.clone(),
+            "reuse",
+            Some((pre_stream, opened.session)),
+        )
+        .unwrap();
+
+        let (v, _) = ping(&local, Duration::from_secs(5)).unwrap();
+        assert_eq!(v, PROTOCOL_VERSION);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "first client should reuse preopened WS"
+        );
+
+        let (v2, _) = ping(&local, Duration::from_secs(5)).unwrap();
+        assert_eq!(v2, PROTOCOL_VERSION);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "second client should open a fresh WS"
+        );
+        drop(relay);
+
+        // 2. If the preopened stream closed before the first local client arrives, relay_one
+        // discards it and falls back to opening a new WS.
+        let (dead_stream, dead_peer) = UnixStream::pair().unwrap();
+        drop(dead_peer);
+        let opened2 = tn::open(&target, &dial_sock, thurm_tailnet_client::CONNECT_TIMEOUT).unwrap();
+        let local2 = dir.join("l2.sock");
+        let relay2 = Relay::start_with_preopened(
+            UnixListener::bind(&local2).unwrap(),
+            target,
+            dial_sock,
+            "fallback",
+            Some((dead_stream, opened2.session)),
+        )
+        .unwrap();
+        let before = accepts.load(Ordering::SeqCst);
+        let (v3, _) = ping(&local2, Duration::from_secs(5)).unwrap();
+        assert_eq!(v3, PROTOCOL_VERSION);
+        assert_eq!(accepts.load(Ordering::SeqCst), before + 1);
+        drop(relay2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supervisor_accepts_hello_compatible() {
+        let dir = scratch("compat");
+        let sock = dir.join("daemon.sock");
+        let ln = UnixListener::bind(&sock).unwrap();
+        std::thread::spawn(move || {
+            for conn in ln.incoming() {
+                let Ok(mut conn) = conn else { break };
+                std::thread::spawn(move || {
+                    while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut conn) {
+                        let result = match env.request {
+                            Request::Hello { .. } => Ok(Response::Hello {
+                                version: thurm_proto::MIN_COMPATIBLE_PROTOCOL,
+                                daemon_pid: 1,
+                                restored: false,
+                                build: "compat-build".into(),
+                                capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.into()],
+                            }),
+                            _ => Ok(Response::Ok),
+                        };
+                        if codec::write_message(
+                            &mut conn,
+                            &ServerMessage::Response { id: env.id, result },
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        let stream = UnixStream::connect(&sock).unwrap();
+        let (reusable, hello) = hello_stream_reusable(stream, Duration::from_secs(5), false).unwrap();
+        assert!(reusable.is_some());
+        assert!(thurm_proto::hello_compatible(
+            hello.version,
+            &hello.capabilities
+        ));
+        assert_eq!(hello.build, "compat-build");
+        assert!(
+            hello
+                .capabilities
+                .iter()
+                .any(|c| c == thurm_proto::CAP_ACTIVE_SIZE)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hello_stream_reusable_discards_stream_when_daemon_id_stalls() {
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            assert!(matches!(hello.request, Request::Hello { .. }));
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: thurm_proto::BUILD.into(),
+                        capabilities: vec![
+                            thurm_proto::CAP_ACTIVE_SIZE.into(),
+                            thurm_proto::CAP_DAEMON_ID.into(),
+                        ],
+                    }),
+                },
+            )
+            .unwrap();
+            // Read DaemonId, write only a partial frame prefix (no full response), and stall.
+            let did: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            assert!(matches!(did.request, Request::DaemonId));
+            let _ = std::io::Write::write_all(&mut peer, &[0x10, 0x00, 0x00, 0x00, 0x01]);
+            let _ = stop_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let (reusable, hello) =
+            hello_stream_reusable(client, Duration::from_millis(100), true).unwrap();
+        assert!(
+            reusable.is_none(),
+            "partially read/stalled DaemonId must discard stream rather than splicing mid-frame"
+        );
+        assert_eq!(hello.version, PROTOCOL_VERSION);
+        assert!(hello.daemon_id.is_none());
+
+        let _ = stop_tx.send(());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn await_tunnel_wakes_on_socket_and_fast_exits_on_stderr_eof() {
+        let dir = scratch("await");
+        let remote = RemoteConfig {
+            name: "await-test".into(),
+            host: "me@nowhere".into(),
+            socket: None,
+            enabled: true,
+            clipboard_read: Default::default(),
+            tailnet: None,
+            forward_links: true,
+            daemon_id: None,
+            icon: None,
+        };
+        let inner = Inner {
+            remote: Mutex::new(remote),
+            ssh: Mutex::new(None),
+            status: Mutex::new(Status::new(&RemoteConfig {
+                name: "await-test".into(),
+                host: "me@nowhere".into(),
+                socket: None,
+                enabled: true,
+                clipboard_read: Default::default(),
+                tailnet: None,
+                forward_links: true,
+                daemon_id: None,
+                icon: None,
+            })),
+            wake: Mutex::new(None),
+            reconfigured: AtomicBool::new(false),
+            settings: AtomicU64::new(0),
+            connecting: Mutex::new(None),
+            cond: Condvar::new(),
+            stop: AtomicBool::new(false),
+            write_state: false,
+            listener: Box::new(|_| {}),
+        };
+
+        // 1. Socket creation wakes kqueue/poll and completes without waiting for a 50ms sleep.
+        let local = dir.join("tunnel.sock");
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 10"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (_eof_r, eof_w) = cloexec_nonblocking_pipe().unwrap();
+        let mut tunnel = Tunnel {
+            child,
+            stderr: Arc::new(Mutex::new(String::new())),
+            eof_r: Some(_eof_r),
+        };
+        let local_bg = local.clone();
+        let server_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let ln = UnixListener::bind(&local_bg).unwrap();
+            if let Ok((mut conn, _)) = ln.accept()
+                && let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut conn)
+            {
+                let _ = codec::write_message(
+                    &mut conn,
+                    &ServerMessage::Response {
+                        id: env.id,
+                        result: Ok(Response::Hello {
+                            version: PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: thurm_proto::BUILD.into(),
+                            capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.into()],
+                        }),
+                    },
+                );
+            }
+        });
+        let (ver, build, caps, _id) = inner.await_tunnel(&mut tunnel, &local, false).unwrap();
+        assert_eq!(ver, PROTOCOL_VERSION);
+        assert_eq!(build, thurm_proto::BUILD);
+        assert!(thurm_proto::hello_compatible(ver, &caps));
+        drop(eof_w);
+        drop(tunnel);
+        server_thread.join().unwrap();
+
+        // 2. Exited child + stderr EOF returns immediately without 50ms sleep.
+        let mut child2 = std::process::Command::new("/bin/sh")
+            .args(["-c", "echo 'Permission denied (publickey)' >&2; exit 255"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (eof_r2, eof_w2) = cloexec_nonblocking_pipe().unwrap();
+        let stderr2 = Arc::new(Mutex::new(String::new()));
+        let mut pipe2 = child2.stderr.take().unwrap();
+        let sink2 = stderr2.clone();
+        let reader2 = std::thread::spawn(move || {
+            let mut s = String::new();
+            let _ = pipe2.read_to_string(&mut s);
+            *sink2.lock() = s;
+            let b = [1u8];
+            unsafe { libc::write(eof_w2.as_raw_fd(), b.as_ptr().cast(), b.len()) };
+        });
+        let _ = reader2.join();
+        let _ = child2.wait();
+        let mut tunnel2 = Tunnel {
+            child: child2,
+            stderr: stderr2,
+            eof_r: Some(eof_r2),
+        };
+        let local2 = dir.join("missing.sock");
+        let started = Instant::now();
+        let err = inner.await_tunnel(&mut tunnel2, &local2, false).unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(45),
+            "await_tunnel slept on exit: {elapsed:?}"
+        );
+        assert!(
+            matches!(err, Failure::Attention(ref m) if m.contains("Permission denied")),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

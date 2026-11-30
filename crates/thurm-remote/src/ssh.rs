@@ -190,9 +190,9 @@ impl Ssh {
                 "-o",
                 "StreamLocalBindMask=0177",
                 // Behind the extra options (`THURM_SSH_OPTIONS`), which ssh reads first: a
-                // `Compression=no` there wins.
+                // `Compression=yes` there wins.
                 "-o",
-                "Compression=yes",
+                "Compression=no",
                 "-L",
             ])
             .arg(format!("{}:{remote}", local.display()))
@@ -366,18 +366,29 @@ pub fn run_command(
         v
     });
     let deadline = Instant::now() + timeout;
+    let mut poll_delay = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
-            Ok(None) if Instant::now() > deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(SshError::Transient(format!(
-                    "ssh did not finish within {} s",
-                    timeout.as_secs()
-                )));
+            Ok(None) => {
+                let Some(rem) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(SshError::Transient(format!(
+                        "ssh did not finish within {} s",
+                        timeout.as_secs()
+                    )));
+                };
+                std::thread::sleep(poll_delay.min(rem));
+                poll_delay = match poll_delay.as_millis() {
+                    1 => Duration::from_millis(2),
+                    2 => Duration::from_millis(5),
+                    _ => Duration::from_millis(10),
+                };
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => return Err(SshError::Transient(e.to_string())),
         }
     };
@@ -516,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_compresses_unless_the_extra_options_say_otherwise() {
+    fn tunnel_disables_compression_unless_extra_options_override() {
         let args = |extra: Vec<String>| -> Vec<String> {
             let ssh = Ssh {
                 target: "me@box".into(),
@@ -532,12 +543,12 @@ mod tests {
         assert!(
             args(vec![])
                 .windows(2)
-                .any(|w| w == ["-o", "Compression=yes"])
+                .any(|w| w == ["-o", "Compression=no"])
         );
         // ssh takes the first value: the user's option, placed before this one, wins.
-        let user = args(vec!["-o".into(), "Compression=no".into()]);
-        let first = user.iter().position(|a| a == "Compression=no").unwrap();
-        let ours = user.iter().position(|a| a == "Compression=yes").unwrap();
+        let user = args(vec!["-o".into(), "Compression=yes".into()]);
+        let first = user.iter().position(|a| a == "Compression=yes").unwrap();
+        let ours = user.iter().position(|a| a == "Compression=no").unwrap();
         assert!(first < ours);
     }
 

@@ -165,11 +165,33 @@ fn put_mpint(out: &mut Vec<u8>, n: &[u8]) {
     out.extend_from_slice(n);
 }
 
-fn client_preferred() -> Preferred {
+fn client_preferred_for(ssh_compression: bool) -> Preferred {
     Preferred {
         // Post-auth delayed compression only (`zlib@openssh.com`); omit pre-auth `ZLIB_LEGACY`.
-        compression: Cow::Borrowed(&[compression::ZLIB, compression::NONE]),
+        // When `CAP_DEFLATE` is active on the inner protocol stream, disable SSH transport
+        // compression to avoid double-compressing frames.
+        compression: if ssh_compression {
+            Cow::Borrowed(&[compression::ZLIB, compression::NONE])
+        } else {
+            Cow::Borrowed(&[compression::NONE])
+        },
         ..Preferred::DEFAULT
+    }
+}
+
+#[cfg(test)]
+fn client_preferred() -> Preferred {
+    client_preferred_for(true)
+}
+
+fn client_config(ssh_compression: bool) -> client::Config {
+    client::Config {
+        keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 3,
+        nodelay: true,
+        // Our order wins negotiation: delayed zlib where the server has it, else none.
+        preferred: client_preferred_for(ssh_compression),
+        ..Default::default()
     }
 }
 
@@ -200,6 +222,16 @@ impl Session {
         key: Arc<dyn DeviceKey>,
         timeout: Duration,
     ) -> Result<Session, SessionError> {
+        Self::connect_checked_with(target, key, timeout, true)
+    }
+
+    /// Like [`Session::connect_checked`], with explicit control over SSH transport compression.
+    pub fn connect_checked_with(
+        target: &Target,
+        key: Arc<dyn DeviceKey>,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("thurm-ssh")
@@ -212,13 +244,7 @@ impl Session {
             pinned: target.host_keys.clone(),
             rejection: rejection.clone(),
         };
-        let config = Arc::new(client::Config {
-            keepalive_interval: Some(Duration::from_secs(15)),
-            keepalive_max: 3,
-            // Our order wins negotiation: delayed zlib where the server has it, else none.
-            preferred: client_preferred(),
-            ..Default::default()
-        });
+        let config = Arc::new(client_config(ssh_compression));
         let public = public_key(key.as_ref())?;
         let addr = (target.host.clone(), target.port);
         let user = target.user.clone();
@@ -695,7 +721,9 @@ pub fn connect(
     on_event: impl Fn(Event) + Send + 'static,
     on_disconnect: impl FnOnce() + Send + 'static,
 ) -> Result<Remote, ConnectError> {
-    let session = Session::connect_checked(target, key, CONNECT_TIMEOUT).map_err(|e| match e {
+    // `MOBILE_CAPABILITIES` already includes `CAP_DEFLATE`; disable SSH transport compression
+    // to avoid double-compressing daemon frames.
+    let session = Session::connect_checked_with(target, key, CONNECT_TIMEOUT, false).map_err(|e| match e {
         SessionError::KeyRejected => ConnectError::KeyRejected,
         SessionError::UnknownHostKey(seen) => ConnectError::UnknownHostKey(seen),
         SessionError::HostKeyChanged(seen) => ConnectError::HostKeyChanged(seen),
@@ -792,6 +820,24 @@ mod unit_tests {
             pref.compression.as_ref(),
             &[compression::ZLIB, compression::NONE]
         );
+    }
+
+    #[test]
+    fn preferred_compression_none_when_app_deflate_active() {
+        let no_ssh_comp = client_preferred_for(false);
+        assert!(!no_ssh_comp.compression.contains(&compression::ZLIB_LEGACY));
+        assert!(!no_ssh_comp.compression.contains(&compression::ZLIB));
+        assert_eq!(no_ssh_comp.compression.as_ref(), &[compression::NONE]);
+
+        let with_ssh_comp = client_preferred_for(true);
+        assert!(!with_ssh_comp.compression.contains(&compression::ZLIB_LEGACY));
+        assert_eq!(
+            with_ssh_comp.compression.as_ref(),
+            &[compression::ZLIB, compression::NONE]
+        );
+
+        assert!(client_config(false).nodelay);
+        assert!(client_config(true).nodelay);
     }
 
     #[test]
