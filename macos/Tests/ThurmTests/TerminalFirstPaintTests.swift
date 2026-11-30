@@ -1,5 +1,6 @@
 import AppKit
 import Metal
+import os
 import QuartzCore
 import XCTest
 @testable import Thurm
@@ -12,6 +13,8 @@ private final class FirstPaintDrawable: NSObject, CAMetalDrawable {
     var presentedTime: CFTimeInterval = 0
     let drawableID: Int = 0
     private let onPresent: () -> Void
+    private var presentScheduledHandlers: [(any MTLDrawable) -> Void] = []
+    private var presentedHandlers: [MTLDrawablePresentedHandler] = []
 
     init(texture: MTLTexture, layer: CAMetalLayer, onPresent: @escaping () -> Void) {
         self.texture = texture
@@ -22,14 +25,29 @@ private final class FirstPaintDrawable: NSObject, CAMetalDrawable {
     func present() {
         presentedTime = CACurrentMediaTime()
         onPresent()
+        let scheduled = presentScheduledHandlers
+        presentScheduledHandlers.removeAll()
+        for handler in scheduled { handler(self) }
+        let presented = presentedHandlers
+        presentedHandlers.removeAll()
+        for handler in presented { handler(self) }
     }
     func present(at presentationTime: CFTimeInterval) { present() }
     func present(afterMinimumDuration duration: CFTimeInterval) { present() }
-    func addPresentedHandler(_ block: @escaping MTLDrawablePresentedHandler) {}
+    func addPresentedHandler(_ block: @escaping MTLDrawablePresentedHandler) {
+        presentedHandlers.append(block)
+    }
+    @objc(addPresentScheduledHandler:)
+    func addPresentScheduledHandler(_ block: @escaping (any MTLDrawable) -> Void) {
+        presentScheduledHandlers.append(block)
+    }
 }
 
 private final class FirstPaintMetalLayer: CAMetalLayer {
-    var presentCount = 0
+    private let countLock = OSAllocatedUnfairLock(initialState: 0)
+    var presentCount: Int {
+        countLock.withLock { $0 }
+    }
 
     override func nextDrawable() -> (any CAMetalDrawable)? {
         guard let device, drawableSize.width >= 1, drawableSize.height >= 1 else { return nil }
@@ -43,7 +61,7 @@ private final class FirstPaintMetalLayer: CAMetalLayer {
         descriptor.storageMode = .shared
         guard let texture = device.makeTexture(descriptor: descriptor) else { return nil }
         return FirstPaintDrawable(texture: texture, layer: self) { [weak self] in
-            self?.presentCount += 1
+            self?.countLock.withLock { $0 += 1 }
         }
     }
 }
@@ -333,12 +351,22 @@ final class TerminalFirstPaintTests: XCTestCase {
         XCTAssertTrue(view.hasDrawn)
         XCTAssertFalse(view.needsRender)
 
-        // Hiding and unhiding (e.g. single-window tab swap) also paints immediately on warm hit.
+        // Hiding and unhiding when unchanged skips redundant GPU work (layer keeps its image).
         view.isHidden = true
         XCTAssertFalse(view.subscribed)
         XCTAssertTrue(view.isFrameLinkPaused)
 
         view.isHidden = false
+        XCTAssertTrue(view.subscribed)
+        XCTAssertFalse(view.waitingForResizeFrame)
+        XCTAssertEqual(layer.presentCount, 1)
+        XCTAssertFalse(view.needsRender)
+
+        // When the warm snapshot updated while hidden, unhiding paints synchronously at once.
+        view.isHidden = true
+        view.accessibilitySnapshot.show(lines: Array(repeating: "warm-updated", count: view.rows), cols: view.cols)
+        view.isHidden = false
+        MetalContext.shared?.waitForGPU()
         XCTAssertTrue(view.subscribed)
         XCTAssertFalse(view.waitingForResizeFrame)
         XCTAssertEqual(layer.presentCount, 2)

@@ -18,6 +18,7 @@ extension SessionManager {
             }
         case "PaneClosed":
             if let id = key {
+                Core.shared.removeDirtyState(id)
                 evictWarmPane(id)
                 Notifications.shared.withdraw(pane: id)
                 panes.removeValue(forKey: id)

@@ -1,4 +1,5 @@
 import Foundation
+import os
 import QuartzCore
 import CThurm
 
@@ -263,36 +264,89 @@ let coreTokenDropCallback: thurm_ctx_drop_cb = { ctx in
     Unmanaged<ConnectionToken>.fromOpaque(ctx).release()
 }
 
-/// Lock-protected frame dirty/arrival state shared between Rust frame callbacks and `@MainActor`.
-private final class DirtyTracker: @unchecked Sendable {
-    // Synchronizes `dirtyPanes` and `arrivals` across Rust callback threads and the main actor.
-    private let lock = NSLock()
-    private var dirtyPanes = Set<PaneKey>()
-    private var arrivals: [PaneKey: (count: Int, first: CFTimeInterval, last: CFTimeInterval)] = [:]
+/// Per-pane lock-protected frame dirty/arrival state shared between Rust frame callbacks and `@MainActor`.
+final class PaneDirtyState: Sendable {
+    struct State: Sendable {
+        var dirtySeq: UInt64 = 0
+        var consumedSeq: UInt64 = 0
+        var scheduled = false
+        var arrivals: (count: Int, first: CFTimeInterval, last: CFTimeInterval)?
+    }
 
-    func mark(_ pane: PaneKey) -> Bool {
-        let now = Perf.enabled ? CACurrentMediaTime() : 0
-        lock.lock()
-        let first = dirtyPanes.insert(pane).inserted
-        if Perf.enabled {
-            var a = arrivals[pane] ?? (0, now, now)
-            a = (a.count + 1, a.count == 0 ? now : a.first, now)
-            arrivals[pane] = a
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+
+    /// Marks the pane dirty from any thread. Returns `true` if the caller must dispatch `frameArrived()`.
+    func mark(now: CFTimeInterval, recordArrival: Bool) -> Bool {
+        lock.withLock { s in
+            s.dirtySeq &+= 1
+            if recordArrival {
+                if var a = s.arrivals {
+                    a.count += 1
+                    a.last = now
+                    s.arrivals = a
+                } else {
+                    s.arrivals = (1, now, now)
+                }
+            }
+            guard !s.scheduled else { return false }
+            s.scheduled = true
+            return true
         }
-        lock.unlock()
-        return first
     }
 
-    func takeArrivals(_ pane: PaneKey) -> (count: Int, first: CFTimeInterval, last: CFTimeInterval)? {
-        lock.lock()
-        defer { lock.unlock() }
-        return arrivals.removeValue(forKey: pane)
+    func clearScheduled() {
+        lock.withLock { $0.scheduled = false }
     }
 
-    func takeDirty(_ pane: PaneKey) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return dirtyPanes.remove(pane) != nil
+    var isDirty: Bool {
+        lock.withLock { $0.dirtySeq != $0.consumedSeq }
+    }
+
+    /// Atomically consumes any pending dirty sequence immediately before `snapshot.update()`.
+    @discardableResult
+    func consume() -> Bool {
+        lock.withLock { s in
+            s.scheduled = false
+            let wasDirty = s.dirtySeq != s.consumedSeq
+            s.consumedSeq = s.dirtySeq
+            return wasDirty
+        }
+    }
+
+    func takeArrivals() -> (count: Int, first: CFTimeInterval, last: CFTimeInterval)? {
+        lock.withLock { s in
+            let out = s.arrivals
+            s.arrivals = nil
+            return out
+        }
+    }
+}
+
+/// Partitioned per-pane dirty tracker shared between Rust frame callbacks and `@MainActor`.
+private final class DirtyTracker: Sendable {
+    private let panes = OSAllocatedUnfairLock<[PaneKey: PaneDirtyState]>(initialState: [:])
+
+    func entry(for pane: PaneKey) -> PaneDirtyState {
+        panes.withLock { map in
+            if let existing = map[pane] { return existing }
+            let created = PaneDirtyState()
+            map[pane] = created
+            return created
+        }
+    }
+
+    func existingEntry(for pane: PaneKey) -> PaneDirtyState? {
+        panes.withLock { $0[pane] }
+    }
+
+    func remove(_ pane: PaneKey) {
+        _ = panes.withLock { $0.removeValue(forKey: pane) }
+    }
+
+    func removeAll(host: HostId) {
+        panes.withLock { map in
+            map = map.filter { $0.key.host != host }
+        }
     }
 }
 
@@ -440,6 +494,7 @@ final class Core {
 
     /// Closes the connection on purpose. Panes keep running inside the daemon.
     func disconnect(_ host: HostId = localHost) {
+        dirtyTracker.removeAll(host: host)
         guard let c = clients.removeValue(forKey: host) else { return }
         epochs[host] = (epochs[host] ?? 0) + 1 // late events from the old connection are ignored
         thurm_disconnect(c)
@@ -467,13 +522,19 @@ final class Core {
     }
 
     nonisolated fileprivate func markDirty(_ pane: PaneKey) {
-        let first = dirtyTracker.mark(pane)
+        let record = Perf.enabled
+        let now = record ? CACurrentMediaTime() : 0
+        let entry = dirtyTracker.entry(for: pane)
         // Draw from the event rather than waiting for the view's next display tick. One hop
         // per batch: while the pane stays dirty, the pending hop (or the tick) picks it up.
-        if first {
+        if entry.mark(now: now, recordArrival: record) {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    SessionManager.shared.view(for: pane)?.frameArrived()
+                    if let view = SessionManager.shared.view(for: pane) {
+                        view.frameArrived()
+                    } else {
+                        entry.clearScheduled()
+                    }
                 }
             }
         }
@@ -482,12 +543,29 @@ final class Core {
     /// Perf: daemon frames received for `pane` since the last call, with the first and last
     /// arrival times.
     nonisolated func takeArrivals(_ pane: PaneKey) -> (count: Int, first: CFTimeInterval, last: CFTimeInterval)? {
-        dirtyTracker.takeArrivals(pane)
+        dirtyTracker.existingEntry(for: pane)?.takeArrivals()
+    }
+
+    nonisolated func isDirty(_ pane: PaneKey) -> Bool {
+        dirtyTracker.existingEntry(for: pane)?.isDirty ?? false
+    }
+
+    @discardableResult
+    nonisolated func consumeDirty(_ pane: PaneKey) -> Bool {
+        dirtyTracker.existingEntry(for: pane)?.consume() ?? false
+    }
+
+    nonisolated func clearScheduledDirty(_ pane: PaneKey) {
+        dirtyTracker.existingEntry(for: pane)?.clearScheduled()
+    }
+
+    nonisolated func removeDirtyState(_ pane: PaneKey) {
+        dirtyTracker.remove(pane)
     }
 
     /// True (once) when a new frame arrived for `pane` since the last call.
     nonisolated func takeDirty(_ pane: PaneKey) -> Bool {
-        dirtyTracker.takeDirty(pane)
+        consumeDirty(pane)
     }
 
     // MARK: Requests
@@ -570,6 +648,7 @@ final class Core {
     }
 
     func evictPane(_ pane: PaneKey) {
+        dirtyTracker.remove(pane)
         guard let c = clients[pane.host] else { return }
         thurm_evict_pane(c, pane.id)
     }
