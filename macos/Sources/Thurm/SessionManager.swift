@@ -1862,17 +1862,32 @@ final class SessionManager: NSObject, CoreDelegate {
         // its agent would hold the Dock badge with no tab to read it in.
         if old == nil && !info.alive { return }
         panes[key] = info
+        let liveTab = tab(for: key)
+        let nonProgressDisplayChanged = old == nil
+            || old?.title != info.title
+            || old?.displayTitle != info.displayTitle
+            || old?.cwd != info.cwd
+            || old?.git != info.git
+            || old?.foregroundName != info.foregroundName
+            || old?.alive != info.alive
+            || old?.agent != info.agent
+            || PaneIcon(old) != PaneIcon(info)
+            || old?.restored != info.restored
+        let progressChanged = old?.progress != info.progress
+        let isProgressOnly = !nonProgressDisplayChanged && progressChanged
         var needsSidebarRefresh = false
-        if let t = tab(for: key) {
-            if t.isSelected {
-                t.windowController?.updateTitle()
-            } else {
-                needsSidebarRefresh = true
-            }
-            t.content.refreshHeaders()
-            t.content.views[key]?.maybeShowRestoredToast()
+        if let t = liveTab {
             let progress = TerminalView.shownProgress(info)
             if TerminalView.shownProgress(old) != progress { t.content.views[key]?.setProgress(progress) }
+            if !isProgressOnly {
+                if t.isSelected {
+                    t.windowController?.updateTitle()
+                } else {
+                    needsSidebarRefresh = true
+                }
+                t.content.refreshHeaders()
+                t.content.views[key]?.maybeShowRestoredToast()
+            }
         }
         // A handoff's agent finished or asks for something: bring its commits back.
         if let status = info.agent?.status, status == .done || status == .error || status == .needsInput,
@@ -1900,18 +1915,22 @@ final class SessionManager: NSObject, CoreDelegate {
             NSApp.requestUserAttention(.informationalRequest)
         }
         updateDockBadge()
-        // The sidebar's agent list covers every pane, including hidden workspaces'; its tiles
-        // follow the program even when the title stays. When All Workspaces or By Host is enabled,
-        // parked/hidden workspace rows also display title, cwd, git, and progress.
-        if old?.agent != info.agent || PaneIcon(old) != PaneIcon(info) {
-            needsSidebarRefresh = true
-        } else if config.sidebarAllWorkspaces || config.sidebarByHost {
-            if old?.title != info.title || old?.displayTitle != info.displayTitle
-                || old?.cwd != info.cwd || old?.git != info.git
-                || old?.progress != info.progress
-                || old?.foregroundName != info.foregroundName || old?.alive != info.alive {
-                needsSidebarRefresh = true
+        // High-frequency OSC 9;4 progress-only ticks update sidebar progress bars in place so
+        // they never trigger full `buildGroups` + outline reloads. When All Workspaces or By Host
+        // is enabled, non-progress updates on parked/hidden workspaces still refresh the sidebar.
+        if isProgressOnly {
+            if liveTab != nil || config.sidebarAllWorkspaces || config.sidebarByHost || config.sidebarActiveOnly {
+                for c in liveControllers {
+                    if let sidebar = c.sidebar, !sidebar.updateProgress(for: key) {
+                        needsSidebarRefresh = true
+                    }
+                }
             }
+        } else if old?.agent != info.agent || PaneIcon(old) != PaneIcon(info) {
+            needsSidebarRefresh = true
+        } else if liveTab == nil && nonProgressDisplayChanged
+            && (config.sidebarAllWorkspaces || config.sidebarByHost) {
+            needsSidebarRefresh = true
         }
         if needsSidebarRefresh { refreshSidebars() }
         // Progress, git, the directory or the program: only the card shows those.

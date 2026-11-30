@@ -634,27 +634,246 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertEqual(mode, 0o600)
     }
 
-    func testAddAndRevokeRefuseSymlinkAndLeaveTargetUntouched() throws {
+    func testWritableSymlinkToOwnedRegularFileUpdatesTargetAndPreservesSymlink() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let ssh = dir.appendingPathComponent(".ssh")
+        let dotfiles = dir.appendingPathComponent("dotfiles/ssh")
+        try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dotfiles, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let target = dotfiles.appendingPathComponent("authorized_keys")
+        let (key1, device1) = try XCTUnwrap(PhonePairing.validDeviceKey(deviceKey))
+        let line1 = "\(PhonePairing.keyOptions) \(key1) \(PhonePairing.commentPrefix)\(device1)"
+        try ("ssh-ed25519 AAAA other@laptop\n" + line1 + "\n").write(to: target, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target.path)
+
+        let symlink = ssh.appendingPathComponent("authorized_keys")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: target)
+
+        XCTAssertEqual(PhonePairing.devices(in: symlink).map(\.name), [device1])
+        XCTAssertFalse(try PhonePairing.willReplaceDifferentKey(key: key1, device: device1, in: symlink))
+
+        let key2 = "ecdsa-sha2-nistp256 AAAAotherKeyBlobForSymlinkTarget"
+        XCTAssertTrue(try PhonePairing.willReplaceDifferentKey(key: key2, device: device1, in: symlink))
+        XCTAssertTrue(try PhonePairing.add(key: key2, device: device1, to: symlink))
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: symlink.path)
+        XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeSymbolicLink)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: symlink.path), target.path)
+        let targetMode = try FileManager.default.attributesOfItem(atPath: target.path)[.posixPermissions] as? Int
+        XCTAssertEqual(targetMode, 0o600)
+        XCTAssertEqual(PhonePairing.devices(in: symlink).map(\.name), [device1])
+
+        let added = try XCTUnwrap(PhonePairing.devices(in: symlink).first)
+        XCTAssertTrue(added.line.contains(key2))
+        try PhonePairing.revoke(added, in: symlink)
+        XCTAssertTrue(PhonePairing.devices(in: symlink).isEmpty)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "ssh-ed25519 AAAA other@laptop\n")
+        let attrsAfterRevoke = try FileManager.default.attributesOfItem(atPath: symlink.path)
+        XCTAssertEqual(attrsAfterRevoke[.type] as? FileAttributeType, .typeSymbolicLink)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: symlink.path), target.path)
+    }
+
+    func testReadOnlySymlinkTargetShowsDevicesButRefusesAddAndRevokeWithClearError() throws {
+        try XCTSkipIf(getuid() == 0, "root bypasses read-only POSIX permissions")
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let ssh = dir.appendingPathComponent(".ssh")
+        let nixStore = dir.appendingPathComponent("nix-store")
+        try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: nixStore, withIntermediateDirectories: true)
+        let target = nixStore.appendingPathComponent("authorized_keys")
+        let (key, device) = try XCTUnwrap(PhonePairing.validDeviceKey(deviceKey))
+        let line = "\(PhonePairing.keyOptions) \(key) \(PhonePairing.commentPrefix)\(device)"
+        try (line + "\n").write(to: target, atomically: true, encoding: .utf8)
+        let symlink = ssh.appendingPathComponent("authorized_keys")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: target)
+
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: nixStore.path)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        // Case 1: Read-only file (0o444) in writable dir.
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: target.path)
+        let expectedTargetPath = realpath(target.path, nil).map { raw in
+            defer { free(raw) }
+            return String(cString: raw)
+        } ?? target.path
+
+        let listed = PhonePairing.devices(in: symlink)
+        XCTAssertEqual(listed.map(\.name), [device], "paired phones on a read-only symlink must still be listed")
+
+        let key2 = "ecdsa-sha2-nistp256 AAAAotherKeyBlobForReadOnlySymlink"
+        XCTAssertThrowsError(try PhonePairing.add(key: key2, device: "AnotherPhone", to: symlink)) { err in
+            guard case .readOnlySymlink(let path, let resolved)? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected readOnlySymlink, got \(err)")
+            }
+            XCTAssertEqual(path, symlink.path)
+            XCTAssertEqual(resolved, expectedTargetPath)
+            XCTAssertTrue(err.localizedDescription.contains("read-only symlink"))
+            XCTAssertTrue(err.localizedDescription.contains("Nix") || err.localizedDescription.contains("Home Manager"))
+        }
+        XCTAssertThrowsError(try PhonePairing.revoke(.init(name: device, line: line), in: symlink)) { err in
+            guard case .readOnlySymlink(let path, let resolved)? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected readOnlySymlink, got \(err)")
+            }
+            XCTAssertEqual(path, symlink.path)
+            XCTAssertEqual(resolved, expectedTargetPath)
+        }
+        // Even if owned by another UID (like root/nixbld in /nix/store), read-only target still yields readOnlySymlink.
+        XCTAssertThrowsError(
+            try PhonePairing.resolveAuthorizedKeysTarget(symlink, forWriting: true, expectedUID: getuid() &+ 1)
+        ) { err in
+            guard case .readOnlySymlink? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected readOnlySymlink for unowned read-only target, got \(err)")
+            }
+        }
+
+        // Case 2: Writable file permissions (0o644) inside read-only directory (0o555), e.g. Nix store dir.
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: target.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: nixStore.path)
+        XCTAssertEqual(PhonePairing.devices(in: symlink).map(\.name), [device])
+        XCTAssertThrowsError(try PhonePairing.add(key: key2, device: "AnotherPhone", to: symlink)) { err in
+            guard case .readOnlySymlink? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected readOnlySymlink for read-only parent dir, got \(err)")
+            }
+        }
+        XCTAssertThrowsError(try PhonePairing.revoke(.init(name: device, line: line), in: symlink)) { err in
+            guard case .readOnlySymlink? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected readOnlySymlink for read-only parent dir, got \(err)")
+            }
+        }
+
+        // Push-cleanup wrappers surface the read-only symlink error cleanly and keep pending store clean.
+        let store = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
+        var revokeRes: PhonePairing.RevokeResult?
+        PhonePairing.revokeLocalWithPushCleanup(
+            device: .init(name: device, line: line),
+            in: symlink,
+            pendingStore: store,
+            revokePhone: { _, _ in XCTFail("daemon revoke must not run when file edit failed") },
+            completion: { revokeRes = $0 }
+        )
+        guard case .failed(let revokeMsg) = revokeRes else {
+            return XCTFail("expected .failed, got \(String(describing: revokeRes))")
+        }
+        XCTAssertTrue(revokeMsg.contains("read-only symlink"), revokeMsg)
+        XCTAssertFalse(try store.contains(device))
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: symlink.path)
+        XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeSymbolicLink)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), line + "\n")
+    }
+
+    func testInvalidSymlinkTargetsAreRejectedAndLeaveTargetUntouched() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let ssh = dir.appendingPathComponent(".ssh")
         try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
-        let target = dir.appendingPathComponent("victim.txt")
         let (key, device) = try XCTUnwrap(PhonePairing.validDeviceKey(deviceKey))
         let line = "\(PhonePairing.keyOptions) \(key) \(PhonePairing.commentPrefix)\(device)"
-        try (line + "\n").write(to: target, atomically: true, encoding: .utf8)
-
         let symlink = ssh.appendingPathComponent("authorized_keys")
-        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: target)
 
-        XCTAssertThrowsError(try PhonePairing.add(key: key, device: "AnotherPhone", to: symlink))
-        XCTAssertThrowsError(try PhonePairing.revoke(.init(name: device, line: line), in: symlink))
-        XCTAssertTrue(PhonePairing.devices(in: symlink).isEmpty, "devices(in:) must not follow symlinks")
+        // 1. Symlink to directory.
+        let subdir = dir.appendingPathComponent("some-dir")
+        try FileManager.default.createDirectory(at: subdir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: subdir)
+        XCTAssertTrue(PhonePairing.devices(in: symlink).isEmpty)
+        XCTAssertThrowsError(try PhonePairing.add(key: key, device: device, to: symlink)) { err in
+            guard case .invalidSymlinkTarget(let path, let reason)? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected invalidSymlinkTarget, got \(err)")
+            }
+            XCTAssertEqual(path, symlink.path)
+            XCTAssertTrue(reason.contains("regular file"), reason)
+        }
+        XCTAssertThrowsError(try PhonePairing.revoke(.init(name: device, line: line), in: symlink)) { err in
+            XCTAssertTrue(err is PhonePairing.AuthorizedKeysError, "got \(err)")
+        }
+        XCTAssertEqual((try FileManager.default.attributesOfItem(atPath: symlink.path))[.type] as? FileAttributeType,
+                       .typeSymbolicLink)
 
-        let attrs = try FileManager.default.attributesOfItem(atPath: symlink.path)
-        XCTAssertEqual(attrs[.type] as? FileAttributeType, .typeSymbolicLink)
-        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), line + "\n")
+        // 2. Dangling symlink.
+        try FileManager.default.removeItem(at: symlink)
+        let missing = dir.appendingPathComponent("does-not-exist")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: missing)
+        XCTAssertTrue(PhonePairing.devices(in: symlink).isEmpty)
+        XCTAssertThrowsError(try PhonePairing.add(key: key, device: device, to: symlink)) { err in
+            guard case .invalidSymlinkTarget(let path, let reason)? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected invalidSymlinkTarget, got \(err)")
+            }
+            XCTAssertEqual(path, symlink.path)
+            XCTAssertTrue(reason.contains("missing"), reason)
+        }
+        XCTAssertThrowsError(try PhonePairing.revoke(.init(name: device, line: line), in: symlink)) { err in
+            guard case .invalidSymlinkTarget? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected invalidSymlinkTarget, got \(err)")
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: missing.path))
+
+        // 3. Symlink to FIFO (non-regular file).
+        try FileManager.default.removeItem(at: symlink)
+        let fifo = dir.appendingPathComponent("pipe")
+        XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: fifo)
+        XCTAssertTrue(PhonePairing.devices(in: symlink).isEmpty)
+        XCTAssertThrowsError(try PhonePairing.add(key: key, device: device, to: symlink)) { err in
+            guard case .invalidSymlinkTarget(_, let reason)? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected invalidSymlinkTarget, got \(err)")
+            }
+            XCTAssertTrue(reason.contains("regular file"), reason)
+        }
+
+        // 4. Symlink to writable regular file not owned by expectedUID.
+        try FileManager.default.removeItem(at: symlink)
+        let unowned = dir.appendingPathComponent("other-users-file")
+        try (line + "\n").write(to: unowned, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: unowned)
+        XCTAssertThrowsError(
+            try PhonePairing.resolveAuthorizedKeysTarget(symlink, forWriting: true, expectedUID: getuid() &+ 1)
+        ) { err in
+            guard case .invalidSymlinkTarget(let path, let reason)? = err as? PhonePairing.AuthorizedKeysError else {
+                return XCTFail("expected invalidSymlinkTarget, got \(err)")
+            }
+            XCTAssertEqual(path, symlink.path)
+            XCTAssertTrue(reason.contains("not owned"), reason)
+            XCTAssertTrue(err.localizedDescription.contains("symlink"))
+        }
+        XCTAssertEqual(try String(contentsOf: unowned, encoding: .utf8), line + "\n")
+    }
+
+    func testStrictSymlinkGuardsStayEnforcedForLockFileAndPendingStore() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let ssh = dir.appendingPathComponent(".ssh")
+        try FileManager.default.createDirectory(at: ssh, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = ssh.appendingPathComponent("authorized_keys")
+        let target = dir.appendingPathComponent("victim.txt")
+        try "untouched\n".write(to: target, atomically: true, encoding: .utf8)
+
+        let lockFile = ssh.appendingPathComponent(".authorized_keys.thurm-lock")
+        try FileManager.default.createSymbolicLink(at: lockFile, withDestinationURL: target)
+
+        let (key, device) = try XCTUnwrap(PhonePairing.validDeviceKey(deviceKey))
+        XCTAssertThrowsError(try PhonePairing.add(key: key, device: device, to: file)) { err in
+            XCTAssertEqual((err as? POSIXError)?.code, .ELOOP)
+        }
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "untouched\n")
+
+        let pendingSymlink = dir.appendingPathComponent("pending.json")
+        try FileManager.default.createSymbolicLink(at: pendingSymlink, withDestinationURL: target)
+        let store = PhonePairing.PendingPushRevokesStore(file: pendingSymlink)
+        XCTAssertThrowsError(try store.contains(device)) { err in
+            XCTAssertEqual((err as? POSIXError)?.code, .ELOOP)
+        }
+        XCTAssertThrowsError(try store.insert(device)) { err in
+            XCTAssertEqual((err as? POSIXError)?.code, .ELOOP)
+        }
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "untouched\n")
     }
 
     func testRunProcessOutputTimesOutCleanly() {

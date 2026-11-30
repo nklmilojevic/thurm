@@ -921,4 +921,259 @@ final class FastWorkspaceSwitchTests: XCTestCase {
         let progressBars = parkedView.subviews.compactMap { $0 as? ProgressBarView }
         XCTAssertEqual(progressBars.first?.report, ProgressReport(state: .normal, percent: 65))
     }
+
+    func testProgressOnlyUpdatesAvoidFullSidebarReloadInAllWorkspacesAndByHost() throws {
+        func verify(modeName: String, allWorkspaces: Bool, byHost: Bool) throws {
+            manager.workspaces = []
+            manager.panes = [:]
+            manager.config.sidebarAllWorkspaces = allWorkspaces
+            manager.config.sidebarByHost = byHost
+            manager.config.sidebarActiveOnly = false
+
+            let wsA = manager.makeWorkspace(name: "alpha-\(modeName)")
+            let wsB = manager.makeWorkspace(name: "beta-\(modeName)")
+            wsB.hiddenTabs = [
+                TabLayout(title: nil, root: .pane(pane(20)), focused: 20, zoomed: nil),
+            ]
+            let wsC = manager.makeWorkspace(name: "gamma-\(modeName)")
+            wsC.hiddenTabs = [
+                TabLayout(title: nil, root: .pane(pane(30)), focused: 30, zoomed: nil),
+            ]
+
+            manager.panes[pane(1)] = PaneInfo(json: ["id": 1, "title": "active-initial"])
+            manager.panes[pane(20)] = PaneInfo(json: ["id": 20, "title": "warm-initial", "cwd": "/tmp/warm1"])
+            manager.panes[pane(30)] = PaneInfo(json: ["id": 30, "title": "cold-initial", "cwd": "/tmp/cold1"])
+
+            let c = makeSingleWindow(workspace: wsA, paneIDs: [1])
+            defer {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            let window = try XCTUnwrap(c.window)
+            let split = try XCTUnwrap(c.tabSplit)
+            split.splitViewItems[0].isCollapsed = false
+            window.makeKeyAndOrderFront(nil)
+
+            // Park wsB warm (cachedTabs != nil) while keeping wsC cold (hiddenTabs only).
+            manager.switchWorkspace(in: c, to: wsB)
+            let warmParkedTab = try XCTUnwrap(c.tabs.first)
+            manager.switchWorkspace(in: c, to: wsA)
+
+            let activeTab = try XCTUnwrap(c.selectedTab)
+            let activeView = try XCTUnwrap(activeTab.content.views[pane(1)])
+            let sidebar = try XCTUnwrap(c.sidebar)
+            let outline = try XCTUnwrap(findOutline(in: sidebar.view))
+            sidebar.reload()
+            window.layoutIfNeeded()
+            outline.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let baseReloadCount = sidebar.reloadCount
+
+            func box(for paneID: UInt64) throws -> TabBox {
+                let boxes = (0..<outline.numberOfRows).compactMap { outline.item(atRow: $0) as? TabBox }
+                return try XCTUnwrap(boxes.first {
+                    if let tab = $0.tab.tab {
+                        return tab.content.paneIds.contains(pane(paneID))
+                    }
+                    if let hidden = $0.tab.hidden, let ws = manager.workspace(hidden.workspace) {
+                        return ws.hiddenTabs[hidden.index].panes.contains(pane(paneID))
+                    }
+                    return false
+                }, "\(modeName): missing row for pane \(paneID)")
+            }
+
+            func rowBar(for box: TabBox) -> ProgressBarView? {
+                let row = outline.row(forItem: box)
+                guard row >= 0,
+                      let cell = outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? TabRowView
+                else { return nil }
+                return cell.subviews.compactMap { $0 as? ProgressBarView }.first
+            }
+
+            for percent in [10, 50, 90] {
+                let expected = ProgressReport(state: .normal, percent: percent)
+                // Active/selected tab progress tick.
+                let activeInfo = try XCTUnwrap(PaneInfo(json: [
+                    "id": 1,
+                    "title": "active-initial",
+                    "progress": ["state": "normal", "percent": percent],
+                ]))
+                manager.paneInfoUpdated(activeInfo)
+                let activeBox = try box(for: 1)
+                XCTAssertEqual(activeBox.tab.progress, expected, modeName)
+                if let bar = rowBar(for: activeBox) {
+                    XCTAssertEqual(bar.report, expected, modeName)
+                    XCTAssertFalse(bar.isHidden, modeName)
+                }
+                let activeTerminalBar = activeView.subviews.compactMap { $0 as? ProgressBarView }.first
+                XCTAssertEqual(activeTerminalBar?.report, expected, modeName)
+
+                // Warm-parked workspace tab progress tick.
+                let warmInfo = try XCTUnwrap(PaneInfo(json: [
+                    "id": 20,
+                    "title": "warm-initial",
+                    "cwd": "/tmp/warm1",
+                    "progress": ["state": "normal", "percent": percent],
+                ]))
+                manager.paneInfoUpdated(warmInfo)
+                let warmBox = try box(for: 20)
+                XCTAssertTrue(warmBox.tab.tab === warmParkedTab, modeName)
+                XCTAssertEqual(warmBox.tab.progress, expected, modeName)
+                if let bar = rowBar(for: warmBox) {
+                    XCTAssertEqual(bar.report, expected, modeName)
+                    XCTAssertFalse(bar.isHidden, modeName)
+                }
+
+                // Cold-hidden workspace tab progress tick.
+                let coldInfo = try XCTUnwrap(PaneInfo(json: [
+                    "id": 30,
+                    "title": "cold-initial",
+                    "cwd": "/tmp/cold1",
+                    "progress": ["state": "normal", "percent": percent],
+                ]))
+                manager.paneInfoUpdated(coldInfo)
+                let coldBox = try box(for: 30)
+                XCTAssertEqual(coldBox.tab.progress, expected, modeName)
+                if let bar = rowBar(for: coldBox) {
+                    XCTAssertEqual(bar.report, expected, modeName)
+                    XCTAssertFalse(bar.isHidden, modeName)
+                }
+            }
+
+            // Clearing progress (90% -> nil) is also progress-only.
+            manager.paneInfoUpdated(try XCTUnwrap(PaneInfo(json: ["id": 1, "title": "active-initial"])))
+            manager.paneInfoUpdated(try XCTUnwrap(PaneInfo(json: ["id": 20, "title": "warm-initial", "cwd": "/tmp/warm1"])))
+            manager.paneInfoUpdated(try XCTUnwrap(PaneInfo(json: ["id": 30, "title": "cold-initial", "cwd": "/tmp/cold1"])))
+
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertEqual(sidebar.reloadCount, baseReloadCount,
+                           "\(modeName): progress-only ticks must never trigger full sidebar reload")
+            XCTAssertNil(try box(for: 1).tab.progress, modeName)
+            XCTAssertNil(try box(for: 20).tab.progress, modeName)
+            XCTAssertNil(try box(for: 30).tab.progress, modeName)
+            XCTAssertTrue(activeView.subviews.compactMap { $0 as? ProgressBarView }.isEmpty, modeName)
+
+            // Non-progress metadata change on a parked tab MUST still trigger refreshSidebars() and update the row.
+            let metadataUpdate = try XCTUnwrap(PaneInfo(json: [
+                "id": 20,
+                "title": "warm-renamed",
+                "cwd": "/tmp/warm2",
+                "git": ["root": "/tmp/warm2", "branch": "feat/metadata", "added": 4, "removed": 1],
+            ]))
+            manager.paneInfoUpdated(metadataUpdate)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            XCTAssertGreaterThan(sidebar.reloadCount, baseReloadCount,
+                                 "\(modeName): title/cwd/git update on parked tab must refresh sidebars")
+            let updatedWarmBox = try box(for: 20)
+            XCTAssertEqual(updatedWarmBox.tab.title, "warm-renamed", modeName)
+            XCTAssertEqual(updatedWarmBox.tab.subtitle, "/t/warm2", modeName)
+            XCTAssertEqual(updatedWarmBox.tab.branch, "feat/metadata", modeName)
+            XCTAssertEqual(updatedWarmBox.tab.added, 4, modeName)
+            XCTAssertEqual(updatedWarmBox.tab.removed, 1, modeName)
+        }
+
+        try verify(modeName: "sidebarAllWorkspaces", allWorkspaces: true, byHost: false)
+        try verify(modeName: "sidebarByHost", allWorkspaces: false, byHost: true)
+    }
+
+    func testSidebarActiveOnlyFallsBackToReloadWhenProgressMembershipChanges() throws {
+        manager.config.sidebarAllWorkspaces = true
+        manager.config.sidebarByHost = false
+        manager.config.sidebarActiveOnly = true
+
+        let ws = manager.makeWorkspace(name: "main")
+        manager.panes[pane(1)] = PaneInfo(json: ["id": 1, "title": "selected-shell"])
+        manager.panes[pane(2)] = PaneInfo(json: ["id": 2, "title": "idle-background"])
+        manager.panes[pane(3)] = PaneInfo(json: [
+            "id": 3,
+            "title": "agent-pane",
+            "agent": ["name": "Claude", "status": "Working"],
+        ])
+
+        let c = makeSingleWindow(workspace: ws, paneIDs: [1, 2, 3])
+        let window = try XCTUnwrap(c.window)
+        let split = try XCTUnwrap(c.tabSplit)
+        split.splitViewItems[0].isCollapsed = false
+        window.makeKeyAndOrderFront(nil)
+
+        let sidebar = try XCTUnwrap(c.sidebar)
+        let outline = try XCTUnwrap(findOutline(in: sidebar.view))
+        sidebar.reload()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        func boxes() -> [TabBox] {
+            (0..<outline.numberOfRows).compactMap { outline.item(atRow: $0) as? TabBox }
+        }
+        func hasTabRow(forPane id: UInt64) -> Bool {
+            boxes().contains { $0.tab.pane == nil && $0.tab.tab?.content.paneIds.contains(pane(id)) == true }
+        }
+
+        // Initially: selected tab (pane 1) and working agent (pane 3) are listed; idle pane 2 is absent.
+        XCTAssertTrue(hasTabRow(forPane: 1))
+        XCTAssertFalse(hasTabRow(forPane: 2))
+        XCTAssertTrue(boxes().contains { $0.tab.pane == pane(3) })
+
+        // 1. Background pane 2 transitions nil -> 10%: MUST fall back to refreshSidebars() and insert row.
+        var reloads = sidebar.reloadCount
+        manager.paneInfoUpdated(try XCTUnwrap(PaneInfo(json: [
+            "id": 2,
+            "title": "idle-background",
+            "progress": ["state": "normal", "percent": 10],
+        ])))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(sidebar.reloadCount, reloads + 1, "nil -> active progress must insert tab via reload")
+        XCTAssertTrue(hasTabRow(forPane: 2))
+
+        // 2. Subsequent progress ticks 10% -> 50% -> 90% on pane 2 must NOT reload again.
+        reloads = sidebar.reloadCount
+        for pct in [50, 90] {
+            manager.paneInfoUpdated(try XCTUnwrap(PaneInfo(json: [
+                "id": 2,
+                "title": "idle-background",
+                "progress": ["state": "normal", "percent": pct],
+            ])))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(sidebar.reloadCount, reloads, "active -> active progress ticks must update in place")
+        let pane2Box = try XCTUnwrap(boxes().first { $0.tab.tab?.content.paneIds.contains(pane(2)) == true })
+        XCTAssertEqual(pane2Box.tab.progress, ProgressReport(state: .normal, percent: 90))
+
+        // 3. Background pane 2 transitions 90% -> nil: MUST fall back to refreshSidebars() and remove row.
+        reloads = sidebar.reloadCount
+        manager.paneInfoUpdated(try XCTUnwrap(PaneInfo(json: [
+            "id": 2,
+            "title": "idle-background",
+        ])))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(sidebar.reloadCount, reloads + 1, "active -> nil progress must remove tab via reload")
+        XCTAssertFalse(hasTabRow(forPane: 2))
+
+        // 4. Selected pane 1 transitions nil -> 25% -> 75% -> nil: reload at boundaries, 0 reloads in between.
+        reloads = sidebar.reloadCount
+        manager.paneInfoUpdated(try XCTUnwrap(PaneInfo(json: [
+            "id": 1,
+            "title": "selected-shell",
+            "progress": ["state": "normal", "percent": 25],
+        ])))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(sidebar.reloadCount, reloads + 1)
+
+        reloads = sidebar.reloadCount
+        manager.paneInfoUpdated(try XCTUnwrap(PaneInfo(json: [
+            "id": 1,
+            "title": "selected-shell",
+            "progress": ["state": "normal", "percent": 75],
+        ])))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(sidebar.reloadCount, reloads)
+
+        reloads = sidebar.reloadCount
+        manager.paneInfoUpdated(try XCTUnwrap(PaneInfo(json: [
+            "id": 1,
+            "title": "selected-shell",
+        ])))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(sidebar.reloadCount, reloads + 1)
+    }
 }

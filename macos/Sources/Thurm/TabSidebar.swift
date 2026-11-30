@@ -392,6 +392,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         }
     }
     private var reloadHeld = false
+    /// Counts full `reload()` passes (excluding `holdReloads`/unloaded early returns) for tests.
+    private(set) var reloadCount = 0
     /// The rows as last shown: agents retitle their panes several times a second, which
     /// mostly changes nothing the sidebar shows.
     private var shown: (names: [[String]], tabs: [[SidebarTab]], theme: Theme, compact: Bool)?
@@ -1154,6 +1156,7 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
             reloadHeld = true
             return
         }
+        reloadCount += 1
         let sm = SessionManager.shared
         let config = sm.config
         let panes = sm.panes
@@ -1240,6 +1243,88 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         if let row = current, outline.selectedRow != row, !onNewWorkspace {
             outline.selectRowIndexes([row], byExtendingSelection: false)
         }
+    }
+
+    /// Updates only the progress bar (and cached `progress`/`active` model state) for rows
+    /// containing `key` without rebuilding sidebar groups or running a full `reload()`.
+    /// Returns `false` when the sidebar is not ready or row membership may have changed
+    /// (e.g. under `sidebarActiveOnly`), signalling the caller to run `refreshSidebars()`.
+    func updateProgress(for key: PaneKey) -> Bool {
+        guard isViewLoaded, !holdReloads, let s = shown else { return false }
+        let sm = SessionManager.shared
+        let config = sm.config
+        let panes = sm.panes
+        let leafGroups = groups.flatMap(\.flattened).filter { $0.host == nil }
+        guard leafGroups.count == s.tabs.count else { return false }
+        let listedAgentPanes = config.sidebarActiveOnly
+            ? Set(leafGroups.flatMap(\.boxes).compactMap(\.tab.pane))
+            : []
+        var updatedTabs = s.tabs
+        var matchedAny = false
+        for (leafIdx, group) in leafGroups.enumerated() {
+            guard group.boxes.count == group.tabs.count,
+                  group.boxes.count == updatedTabs[leafIdx].count
+            else { return false }
+            for rowIdx in group.boxes.indices {
+                let box = group.boxes[rowIdx]
+                let newProgress: ProgressReport?
+                let newActive: Bool
+                if let pane = box.tab.pane {
+                    guard pane == key else { continue }
+                    matchedAny = true
+                    newProgress = TerminalView.shownProgress(panes[key])
+                    newActive = box.tab.active
+                } else {
+                    let targetTab: (focused: PaneKey, panes: [PaneKey])
+                    if let tabItem = box.tab.tab {
+                        guard !tabItem.isClosed else { return false }
+                        targetTab = (tabItem.focusedPane, tabItem.content.paneIds)
+                    } else if let hidden = box.tab.hidden {
+                        guard let ws = sm.workspace(hidden.workspace),
+                              ws.hiddenTabs.indices.contains(hidden.index)
+                        else { return false }
+                        let layout = ws.hiddenTabs[hidden.index]
+                        targetTab = (layout.focusedKey, layout.panes)
+                    } else {
+                        return false
+                    }
+                    guard targetTab.panes.contains(key) else { continue }
+                    if config.sidebarActiveOnly && group.key == "activity:tabs" {
+                        let rest = targetTab.panes.filter { !listedAgentPanes.contains($0) }
+                        guard rest.contains(key) else { continue }
+                        newProgress = (rest.contains(targetTab.focused)
+                            ? TerminalView.shownProgress(panes[targetTab.focused])
+                            : nil) ?? rest.lazy.compactMap { TerminalView.shownProgress(panes[$0]) }.first
+                    } else {
+                        newProgress = Self.progress(focused: targetTab.focused, panes: targetTab.panes, info: panes)
+                    }
+                    matchedAny = true
+                    newActive = Self.isActive(targetTab.panes, info: panes, progress: newProgress)
+                }
+                if config.sidebarActiveOnly
+                    && ((box.tab.progress != nil) != (newProgress != nil) || newActive != box.tab.active) {
+                    return false
+                }
+                if box.tab.progress != newProgress || box.tab.active != newActive {
+                    box.tab.progress = newProgress
+                    box.tab.active = newActive
+                    group.tabs[rowIdx].progress = newProgress
+                    group.tabs[rowIdx].active = newActive
+                    updatedTabs[leafIdx][rowIdx].progress = newProgress
+                    updatedTabs[leafIdx][rowIdx].active = newActive
+                    let row = outline.row(forItem: box)
+                    if row >= 0 {
+                        (outline.view(atColumn: 0, row: row, makeIfNecessary: false) as? TabRowView)?
+                            .setProgress(newProgress)
+                    }
+                }
+            }
+        }
+        if !matchedAny && config.sidebarActiveOnly && TerminalView.shownProgress(panes[key]) != nil {
+            return false
+        }
+        shown = (s.names, updatedTabs, s.theme, s.compact)
+        return true
     }
 
     /// The progress a tab's row shows. One bar for the whole tab: the focused pane's, as that is

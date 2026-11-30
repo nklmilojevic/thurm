@@ -345,9 +345,76 @@ enum PhonePairing {
         case failed(String)
     }
 
+    enum AuthorizedKeysError: LocalizedError, Equatable {
+        case readOnlySymlink(path: String, target: String)
+        case invalidSymlinkTarget(path: String, reason: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .readOnlySymlink(let path, let target):
+                return "\(path) is a read-only symlink to \(target) (for example, managed by Nix or Home Manager); edit the managed configuration instead."
+            case .invalidSymlinkTarget(let path, let reason):
+                return "\(path) is a symlink that \(reason)."
+            }
+        }
+    }
+
+    /// Resolves `file` for reading or writing `authorized_keys`. Regular and missing files resolve
+    /// to `file` directly; symlinks resolve via `realpath` and must point to a regular file (and,
+    /// when `forWriting` is true, be writable and owned by `expectedUID`).
+    static func resolveAuthorizedKeysTarget(
+        _ file: URL,
+        forWriting: Bool,
+        expectedUID: uid_t = getuid()
+    ) throws -> URL {
+        var st = stat()
+        if lstat(file.path, &st) != 0 {
+            if errno == ENOENT { return file }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        if (st.st_mode & S_IFMT) != S_IFLNK {
+            guard (st.st_mode & S_IFMT) == S_IFREG else {
+                throw POSIXError(.EINVAL)
+            }
+            return file
+        }
+        guard let raw = realpath(file.path, nil) else {
+            let reason = errno == ENOENT ? "points to a missing target" : "could not be resolved"
+            throw AuthorizedKeysError.invalidSymlinkTarget(path: file.path, reason: reason)
+        }
+        defer { free(raw) }
+        let resolved = URL(fileURLWithPath: String(cString: raw))
+        var targetSt = stat()
+        guard lstat(resolved.path, &targetSt) == 0 else {
+            let reason = errno == ENOENT ? "points to a missing target" : "could not be resolved"
+            throw AuthorizedKeysError.invalidSymlinkTarget(path: file.path, reason: reason)
+        }
+        guard (targetSt.st_mode & S_IFMT) == S_IFREG else {
+            throw AuthorizedKeysError.invalidSymlinkTarget(
+                path: file.path,
+                reason: "does not point to a regular file"
+            )
+        }
+        if forWriting {
+            let notWritable = access(resolved.path, W_OK) != 0
+                || access(resolved.deletingLastPathComponent().path, W_OK) != 0
+            if notWritable {
+                throw AuthorizedKeysError.readOnlySymlink(path: file.path, target: resolved.path)
+            }
+            if targetSt.st_uid != expectedUID {
+                throw AuthorizedKeysError.invalidSymlinkTarget(
+                    path: file.path,
+                    reason: "points to a file not owned by the current user"
+                )
+            }
+        }
+        return resolved
+    }
+
     /// Whether `file` currently holds a different Thurm device key under `device`.
     static func willReplaceDifferentKey(key: String, device: String, in file: URL = authorizedKeys) throws -> Bool {
-        let existingLines = try lines(of: file)
+        let target = try resolveAuthorizedKeysTarget(file, forWriting: false)
+        let existingLines = try lines(of: target)
         return existingLines.contains { line in
             guard let existing = parseDeviceLine(line[...]) else { return false }
             return existing.device == device && existing.key != key
@@ -574,7 +641,8 @@ enum PhonePairing {
     }
 
     static func devices(in file: URL = authorizedKeys) -> [Device] {
-        guard let data = try? readRegularFileData(file),
+        guard let target = try? resolveAuthorizedKeysTarget(file, forWriting: false),
+              let data = try? readRegularFileData(target),
               let text = String(data: data, encoding: .utf8)
         else { return [] }
         return text.split(separator: "\n").compactMap { line in
@@ -598,19 +666,39 @@ enum PhonePairing {
         parseDeviceLine(line)?.device
     }
 
+    /// Resolves `file` for writing, optionally ensures its target directory exists, acquires the
+    /// lock beside the resolved target, and re-verifies the target has not changed under the lock.
+    private static func withLockedWriteTarget<T>(
+        for file: URL,
+        createDirectory: Bool,
+        _ body: (URL) throws -> T
+    ) throws -> T {
+        let target = try resolveAuthorizedKeysTarget(file, forWriting: true)
+        if createDirectory {
+            try FileManager.default.createDirectory(
+                at: target.deletingLastPathComponent(),
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        }
+        return try withFileLock(beside: target) {
+            let confirmed = try resolveAuthorizedKeysTarget(file, forWriting: true)
+            guard confirmed.path == target.path else {
+                throw AuthorizedKeysError.invalidSymlinkTarget(path: file.path, reason: "changed concurrently")
+            }
+            try ensureNotSymlink(target)
+            return try body(target)
+        }
+    }
+
     /// Adds a device key, deduplicating by public key blob (so renaming a phone never leaves an
     /// unrevoked duplicate line) and by device name (so key rotation replaces old keys and each
     /// device name maps 1:1 to `RevokePhone`). Returns `true` when an existing *different* public
     /// key under the same device name was replaced. Creates ~/.ssh (0700) and the file (0600).
     @discardableResult
     static func add(key: String, device: String, to file: URL = authorizedKeys) throws -> Bool {
-        try ensureNotSymlink(file)
-        let fm = FileManager.default
-        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
-                               attributes: [.posixPermissions: 0o700])
-        return try withFileLock(beside: file) {
-            try ensureNotSymlink(file)
-            var lines = try lines(of: file)
+        try withLockedWriteTarget(for: file, createDirectory: true) { target in
+            var lines = try lines(of: target)
             var replacedDifferentKey = false
             lines.removeAll { line in
                 guard let existing = parseDeviceLine(line[...]) else { return false }
@@ -621,22 +709,20 @@ enum PhonePairing {
                 return existing.key == key || existing.device == device
             }
             lines.append("\(keyOptions) \(key) \(commentPrefix)\(device)")
-            try write(lines, to: file)
+            try write(lines, to: target)
             return replacedDifferentKey
         }
     }
 
     static func revoke(_ device: Device, in file: URL = authorizedKeys) throws {
-        try ensureNotSymlink(file)
         var dirSt = stat()
         if lstat(file.deletingLastPathComponent().path, &dirSt) != 0 && errno == ENOENT {
             return
         }
-        try withFileLock(beside: file) {
-            try ensureNotSymlink(file)
-            let lines = try lines(of: file)
+        try withLockedWriteTarget(for: file, createDirectory: false) { target in
+            let lines = try lines(of: target)
             guard lines.contains(device.line) else { return }
-            try write(lines.filter { $0 != device.line }, to: file)
+            try write(lines.filter { $0 != device.line }, to: target)
         }
     }
 
