@@ -119,5 +119,88 @@ final class IntegrationsTests: XCTestCase {
         Integrations.shared.menuDidClose(menu)
         XCTAssertLessThan(elapsed, 0.2)
         XCTAssertFalse(menu.items.isEmpty)
+        let setupItem = menu.items.first { $0.title == "Setup Assistant…" }
+        XCTAssertNotNil(setupItem)
+        XCTAssertNotNil(setupItem?.action)
+        XCTAssertTrue(setupItem?.isEnabled == true)
+    }
+
+    func testDecodeHookAgentsAndSkillTargets() throws {
+        let hooksJSON = """
+        [
+          {"agent":"claude","name":"Claude Code","installed":6,"total":6,"present":true,"path":"/Users/u/.claude/settings.json"},
+          {"agent":"opencode","name":"OpenCode","installed":0,"total":6,"present":true,"path":"/Users/u/.config/opencode/plugins/thurm.js"},
+          {"agent":"codex","name":"Codex","installed":0,"total":3,"present":false,"path":"/Users/u/.codex/hooks.json"}
+        ]
+        """
+        let hooks = Integrations.decodeHookAgents(from: Data(hooksJSON.utf8))
+        XCTAssertEqual(hooks.count, 3)
+        XCTAssertEqual(hooks[0].kind, "claude")
+        XCTAssertEqual(hooks[0].installed, 6)
+        XCTAssertEqual(hooks[1].kind, "opencode")
+        XCTAssertTrue(hooks[1].present)
+        XCTAssertEqual(hooks[2].present, false)
+
+        let skillsJSON = """
+        [
+          {"name":"Claude Code","present":true,"state":"current"},
+          {"name":"Codex, OpenCode, Pi","present":true,"state":"missing"},
+          {"name":"Antigravity","present":false,"state":"missing"}
+        ]
+        """
+        let skills = Integrations.decodeSkillTargets(from: Data(skillsJSON.utf8))
+        XCTAssertEqual(skills.count, 3)
+        XCTAssertEqual(skills[0].state, "current")
+        XCTAssertEqual(skills[1].name, "Codex, OpenCode, Pi")
+        XCTAssertEqual(skills[1].state, "missing")
+        XCTAssertFalse(skills[2].present)
+
+        XCTAssertTrue(Integrations.decodeHookAgents(from: Data("not-json".utf8)).isEmpty)
+        XCTAssertTrue(Integrations.decodeSkillTargets(from: Data("{}".utf8)).isEmpty)
+    }
+
+    func testShouldPresentOnboardingLogic() {
+        let completeHook = Integrations.HookAgent(
+            kind: "claude", name: "Claude Code", installed: 6, total: 6, present: true, path: "/a"
+        )
+        let missingHook = Integrations.HookAgent(
+            kind: "opencode", name: "OpenCode", installed: 0, total: 6, present: true, path: "/b"
+        )
+        let absentHook = Integrations.HookAgent(
+            kind: "codex", name: "Codex", installed: 0, total: 3, present: false, path: "/c"
+        )
+        let currentSkill = Integrations.SkillTarget(name: "Claude Code", present: true, state: "current")
+        let otherSkill = Integrations.SkillTarget(name: "Custom", present: true, state: "other")
+        let missingSkill = Integrations.SkillTarget(name: "OpenCode", present: true, state: "missing")
+        let absentSkill = Integrations.SkillTarget(name: "Antigravity", present: false, state: "missing")
+
+        XCTAssertFalse(Integrations.shouldPresentOnboarding(
+            cliInstalled: true,
+            hooks: [completeHook, absentHook],
+            skills: [currentSkill, otherSkill, absentSkill]
+        ))
+        XCTAssertTrue(Integrations.shouldPresentOnboarding(
+            cliInstalled: false,
+            hooks: [completeHook],
+            skills: [currentSkill]
+        ))
+        XCTAssertTrue(Integrations.shouldPresentOnboarding(
+            cliInstalled: true,
+            hooks: [completeHook, missingHook],
+            skills: [currentSkill]
+        ))
+        XCTAssertTrue(Integrations.shouldPresentOnboarding(
+            cliInstalled: true,
+            hooks: [completeHook],
+            skills: [currentSkill, missingSkill]
+        ))
+    }
+
+    func testReadAgentSessionTitles() {
+        XCTAssertTrue(Integrations.readAgentSessionTitles(from: "{}"))
+        XCTAssertTrue(Integrations.readAgentSessionTitles(from: "invalid"))
+        XCTAssertTrue(Integrations.readAgentSessionTitles(from: #"{"config":{"agents":{"session_titles":true}}}"#))
+        XCTAssertFalse(Integrations.readAgentSessionTitles(from: #"{"config":{"agents":{"session_titles":false}}}"#))
+        XCTAssertFalse(Integrations.readAgentSessionTitles(from: #"{"agents":{"session_titles":false}}"#))
     }
 }

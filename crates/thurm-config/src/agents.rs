@@ -155,8 +155,8 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             attention: s(&["Permission required", "Allow once"]),
             launch: Some(s(&["opencode"])),
             resume: Some(s(&["opencode", "--continue"])),
-            resume_session: None,
-            fork_session: None,
+            resume_session: Some(s(&["opencode", "--session", "{session}"])),
+            fork_session: Some(s(&["opencode", "--session", "{session}", "--fork"])),
         },
         AgentDef {
             kind: "goose".into(),

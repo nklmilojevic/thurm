@@ -1,9 +1,10 @@
 //! `thurm hooks`: install the agent hooks that report status to Thurm (`thurm agent-hook`).
 //!
 //! Claude Code (`settings.json`) and Codex (`~/.codex/hooks.json`) share one hook-map format;
-//! Pi loads a standalone extension (`~/.pi/agent/extensions/thurm.js`); Antigravity CLI uses
-//! named hooks in `~/.gemini/config/hooks.json`. Each runs `thurm agent-hook <agent> <event>`
-//! and is a no-op outside Thurm panes, so the same config works in any terminal.
+//! Pi loads a standalone extension (`~/.pi/agent/extensions/thurm.js`); OpenCode loads a
+//! standalone plugin (`~/.config/opencode/plugins/thurm.js`); Antigravity CLI uses named hooks
+//! in `~/.gemini/config/hooks.json`. Each runs `thurm agent-hook <agent> <event>` and is a
+//! no-op outside Thurm panes, so the same config works in any terminal.
 
 use std::path::{Path, PathBuf};
 
@@ -16,6 +17,8 @@ pub enum HookFormat {
     JsonMap,
     /// Standalone Pi extension (`~/.pi/agent/extensions/thurm.js`).
     PiExtension,
+    /// Standalone OpenCode plugin (`~/.config/opencode/plugins/thurm.js`).
+    OpenCodePlugin,
     /// Named hooks map (`~/.gemini/config/hooks.json`, with flat entries for non-tool events).
     AntigravityHooks,
 }
@@ -23,6 +26,10 @@ pub enum HookFormat {
 /// The Pi extension file installed into `~/.pi/agent/extensions/thurm.js`.
 pub const PI_EXTENSION: &str = include_str!("pi_extension.js");
 const PI_MARKER: &str = "// thurm-pi-extension:";
+
+/// The OpenCode plugin file installed into `~/.config/opencode/plugins/thurm.js`.
+pub const OPENCODE_PLUGIN: &str = include_str!("opencode_plugin.js");
+const OPENCODE_MARKER: &str = "// thurm-opencode-plugin:";
 
 /// An agent whose hooks we manage.
 pub struct HookAgent {
@@ -86,6 +93,26 @@ pub const AGENTS: &[HookAgent] = &[
         context_json: false,
         native_titles: true,
     },
+    HookAgent {
+        kind: "opencode",
+        name: "OpenCode",
+        format: HookFormat::OpenCodePlugin,
+        events: OPENCODE_EVENTS,
+        settings: opencode_settings,
+        permission: no_permission,
+        context_json: false,
+        native_titles: true,
+    },
+];
+
+/// OpenCode plugin event → our event name.
+pub const OPENCODE_EVENTS: &[(&str, &str)] = &[
+    ("session.created", "session-start"),
+    ("chat.message", "prompt-submit"),
+    ("permission.asked", "permission-prompt"),
+    ("permission.replied", "tool-complete"),
+    ("session.idle", "stop"),
+    ("session.error", "notification"),
 ];
 
 /// Antigravity CLI hook event → our event name (all non-tool events, flat entry shape).
@@ -160,6 +187,7 @@ impl HookAgent {
                         .is_none()
                         && dirs_home().join(".pi").is_dir())
             }
+            HookFormat::OpenCodePlugin => opencode_config_dir().is_dir(),
             HookFormat::AntigravityHooks => {
                 dirs_home().join(".gemini/antigravity-cli").is_dir()
                     || dirs_home().join(".gemini/antigravity").is_dir()
@@ -225,6 +253,33 @@ fn agy_settings() -> PathBuf {
     dirs_home().join(".gemini/config/hooks.json")
 }
 
+fn opencode_config_dir_from(
+    opencode_env: Option<&std::ffi::OsStr>,
+    xdg_config: Option<&std::ffi::OsStr>,
+    home: &Path,
+) -> PathBuf {
+    if let Some(dir) = opencode_env.filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    xdg_config
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("opencode")
+}
+
+fn opencode_config_dir() -> PathBuf {
+    opencode_config_dir_from(
+        std::env::var_os("OPENCODE_CONFIG_DIR").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        &dirs_home(),
+    )
+}
+
+fn opencode_settings() -> PathBuf {
+    opencode_config_dir().join("plugins").join("thurm.js")
+}
+
 /// Claude Code signals a permission prompt as a notification with this type.
 fn claude_permission(payload: &Value) -> bool {
     payload.get("notification_type").and_then(Value::as_str) == Some("permission_prompt")
@@ -255,8 +310,12 @@ fn is_ours(hook: &Value, kind: &str) -> bool {
         .is_some_and(|c| c.contains("thurm") && c.contains(&format!("agent-hook {kind}")))
 }
 
-fn is_ours_pi_extension(content: &str) -> bool {
-    content.contains(PI_MARKER)
+fn script_spec(format: HookFormat) -> Option<(&'static str, &'static str)> {
+    match format {
+        HookFormat::PiExtension => Some((PI_MARKER, PI_EXTENSION)),
+        HookFormat::OpenCodePlugin => Some((OPENCODE_MARKER, OPENCODE_PLUGIN)),
+        HookFormat::JsonMap | HookFormat::AntigravityHooks => None,
+    }
 }
 
 fn apply_antigravity(agent: &HookAgent, settings: &str, install: bool) -> Result<String, String> {
@@ -306,13 +365,13 @@ fn apply_antigravity(agent: &HookAgent, settings: &str, install: bool) -> Result
 /// `settings` (the file's text, empty if missing) with our hooks added (`install`) or
 /// removed. Other settings and other hooks are left alone.
 pub fn apply(agent: &HookAgent, settings: &str, install: bool) -> Result<String, String> {
-    if agent.format == HookFormat::PiExtension {
-        if !settings.is_empty() && !is_ours_pi_extension(settings) {
+    if let Some((marker, payload)) = script_spec(agent.format) {
+        if !settings.is_empty() && !settings.contains(marker) {
             let verb = if install { "replacing" } else { "removing" };
             return Err(format!("thurm.js exists and isn't Thurm's; not {verb} it"));
         }
         return Ok(if install {
-            PI_EXTENSION.to_owned()
+            payload.to_owned()
         } else {
             String::new()
         });
@@ -368,8 +427,8 @@ pub fn apply(agent: &HookAgent, settings: &str, install: bool) -> Result<String,
 
 /// How many of our hook events `settings` has.
 pub fn installed(agent: &HookAgent, settings: &str) -> usize {
-    if agent.format == HookFormat::PiExtension {
-        return if settings == PI_EXTENSION {
+    if let Some((_, payload)) = script_spec(agent.format) {
+        return if settings == payload {
             agent.events.len()
         } else {
             0
@@ -414,7 +473,12 @@ pub enum Written {
     Changed,
 }
 
-fn write_pi_extension(agent: &HookAgent, path: &Path, install: bool) -> Result<Written, String> {
+fn write_script_extension(
+    agent: &HookAgent,
+    path: &Path,
+    install: bool,
+    marker: &str,
+) -> Result<Written, String> {
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
     let existed = path.exists() || std::fs::symlink_metadata(path).is_ok();
     let current = match std::fs::read_to_string(path) {
@@ -422,7 +486,7 @@ fn write_pi_extension(agent: &HookAgent, path: &Path, install: bool) -> Result<W
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(io(e)),
     };
-    if existed && !is_ours_pi_extension(&current) {
+    if existed && !current.contains(marker) {
         let verb = if install { "replacing" } else { "removing" };
         return Err(format!(
             "{} exists and isn't Thurm's; not {verb} it",
@@ -450,8 +514,8 @@ fn write_pi_extension(agent: &HookAgent, path: &Path, install: bool) -> Result<W
 /// Adds (`install`) or removes our hooks in `agent`'s file at `path`, keeping a one-time backup
 /// of what was there (`*.json.thurm-backup`) and replacing the file atomically.
 pub fn write_at(agent: &HookAgent, path: &Path, install: bool) -> Result<Written, String> {
-    if agent.format == HookFormat::PiExtension {
-        return write_pi_extension(agent, path, install);
+    if let Some((marker, _)) = script_spec(agent.format) {
+        return write_script_extension(agent, path, install, marker);
     }
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
     let current = match std::fs::read_to_string(path) {
@@ -632,6 +696,10 @@ mod tests {
             agent_for_command(&cmd(&["agy", "--continue"])).map(|a| a.kind),
             Some("agy")
         );
+        assert_eq!(
+            agent_for_command(&cmd(&["opencode", "--continue"])).map(|a| a.kind),
+            Some("opencode")
+        );
         assert!(agent_for_command(&cmd(&["bash"])).is_none());
         assert!(agent_for_command(&[]).is_none());
     }
@@ -717,6 +785,7 @@ mod tests {
         assert!(reports_turns("codex"));
         assert!(reports_turns("pi"));
         assert!(reports_turns("agy"));
+        assert!(reports_turns("opencode"));
     }
 
     #[test]
@@ -812,5 +881,718 @@ mod tests {
         assert!(path.exists());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opencode_plugin_install_upgrade_remove_and_protect_other() {
+        let opencode = AGENTS.iter().find(|a| a.kind == "opencode").unwrap();
+        assert!(opencode.native_titles);
+        assert!(opencode.reports_turns());
+
+        let dir = std::env::temp_dir().join(format!("thurm-opencode-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("plugins/thurm.js");
+
+        // XDG config path resolution.
+        assert_eq!(
+            opencode_config_dir_from(None, None, Path::new("/home/u")),
+            PathBuf::from("/home/u/.config/opencode")
+        );
+        assert_eq!(
+            opencode_config_dir_from(
+                None,
+                Some(std::ffi::OsStr::new("/xdg")),
+                Path::new("/home/u")
+            ),
+            PathBuf::from("/xdg/opencode")
+        );
+        assert_eq!(
+            opencode_config_dir_from(
+                Some(std::ffi::OsStr::new("/custom/oc")),
+                Some(std::ffi::OsStr::new("/xdg")),
+                Path::new("/home/u")
+            ),
+            PathBuf::from("/custom/oc")
+        );
+
+        // Fresh install creates directories and writes the plugin.
+        assert_eq!(installed(opencode, ""), 0);
+        assert!(ensure_at(opencode, &path).unwrap());
+        assert!(!ensure_at(opencode, &path).unwrap());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(installed(opencode, &text), OPENCODE_EVENTS.len());
+        assert!(text.contains(OPENCODE_MARKER));
+        assert!(text.contains("export const ThurmPlugin"));
+        assert!(text.contains("export default ThurmPlugin"));
+
+        // Outdated version of our plugin is replaced.
+        std::fs::write(
+            &path,
+            "// thurm-opencode-plugin: 0\nexport default async () => ({});\n",
+        )
+        .unwrap();
+        assert_eq!(
+            installed(opencode, &std::fs::read_to_string(&path).unwrap()),
+            0
+        );
+        assert!(ensure_at(opencode, &path).unwrap());
+        assert_eq!(
+            installed(opencode, &std::fs::read_to_string(&path).unwrap()),
+            OPENCODE_EVENTS.len()
+        );
+
+        // Uninstall removes the file completely and is idempotent.
+        assert_eq!(write_at(opencode, &path, false).unwrap(), Written::Changed);
+        assert!(!path.exists());
+        assert_eq!(
+            write_at(opencode, &path, false).unwrap(),
+            Written::Unchanged
+        );
+
+        // A user's own thurm.js without our marker is left untouched (including zero-byte files).
+        std::fs::write(&path, "export default async () => ({});\n").unwrap();
+        assert!(write_at(opencode, &path, true).is_err());
+        assert!(write_at(opencode, &path, false).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "export default async () => ({});\n"
+        );
+        std::fs::write(&path, "").unwrap();
+        assert!(write_at(opencode, &path, true).is_err());
+        assert!(write_at(opencode, &path, false).is_err());
+        assert!(path.exists());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_plugin_js_behavior_and_regressions() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let runtimes: Vec<&str> = ["node", "bun"]
+            .into_iter()
+            .filter(|rt| {
+                Command::new(rt)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            })
+            .collect();
+        if runtimes.is_empty() {
+            eprintln!("no node or bun runtime here; skipped");
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("thurm-opencode-js-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let _cleanup = Cleanup(dir.clone());
+
+        let plugin_path = dir.join("thurm.mjs");
+        std::fs::write(&plugin_path, OPENCODE_PLUGIN).unwrap();
+
+        let mock_cli_path = dir.join("mock-cli.mjs");
+        std::fs::write(
+            &mock_cli_path,
+            r##"import fs from "node:fs";
+const args = process.argv.slice(2);
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const raw = Buffer.concat(chunks).toString("utf8").trim();
+const payload = raw ? JSON.parse(raw) : {};
+const delay = Number(process.env.MOCK_DELAY_MS || "0");
+if (delay > 0) {
+  await new Promise((r) => setTimeout(r, delay));
+}
+fs.appendFileSync(process.env.MOCK_LOG, JSON.stringify({ args, payload }) + "\n");
+if (args[0] === "agent-hook" && args[1] === "opencode" && args[2] === "session-start") {
+  process.stdout.write("# thurm session context\n");
+}
+"##,
+        )
+        .unwrap();
+
+        let mock_bin = dir.join("bin/thurm");
+        std::fs::write(
+            &mock_bin,
+            "#!/bin/sh\nexec \"$MOCK_RUNTIME\" \"$MOCK_CLI\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let test_path = dir.join("test.mjs");
+        std::fs::write(
+            &test_path,
+            r##"import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const baseDir = process.argv[2];
+const pluginUrl = pathToFileURL(path.join(baseDir, "thurm.mjs")).href;
+const { ThurmPlugin, default: DefaultPlugin } = await import(pluginUrl);
+assert.equal(ThurmPlugin, DefaultPlugin);
+
+function resetCase(name) {
+  const caseDir = path.join(baseDir, name);
+  fs.rmSync(caseDir, { recursive: true, force: true });
+  fs.mkdirSync(caseDir, { recursive: true });
+  const stateDir = path.join(caseDir, "state");
+  const logFile = path.join(caseDir, "calls.log");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(logFile, "");
+  process.env.XDG_STATE_HOME = stateDir;
+  process.env.MOCK_LOG = logFile;
+  process.env.MOCK_DELAY_MS = "0";
+  return { caseDir, stateDir, logFile };
+}
+
+function readCalls(logFile) {
+  const raw = fs.readFileSync(logFile, "utf8").trim();
+  if (!raw) return [];
+  return raw.split("\n").map((line) => JSON.parse(line));
+}
+
+function readJsonl(stateDir, sid) {
+  const p = path.join(stateDir, "thurm", "opencode", `${sid}.jsonl`);
+  if (!fs.existsSync(p)) return [];
+  return fs
+    .readFileSync(p, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+// 1. No-op outside Thurm panes
+delete process.env.THURM_PANE_ID;
+assert.deepEqual(await ThurmPlugin({}), {});
+
+process.env.THURM_PANE_ID = "42";
+process.env.THURM_BIN_DIR = path.join(baseDir, "bin");
+
+// 2. Bug 1: AssistantMessage.parentID and chat.message parentID must NOT blackhole root session
+{
+  const { stateDir, logFile } = resetCase("bug1_assistant_parent_id");
+  const plugin = await ThurmPlugin({});
+  await plugin.event({
+    event: { type: "session.created", properties: { info: { id: "ses_real" } } },
+  });
+  await plugin["chat.message"](
+    { sessionID: "ses_real" },
+    {
+      message: { id: "msg_user_1", sessionID: "ses_real", role: "user", parentID: "msg_prev" },
+      parts: [{ type: "text", text: "Fix the bug" }],
+    },
+  );
+  await plugin.event({
+    event: {
+      type: "message.updated",
+      properties: {
+        info: {
+          id: "msg_asst_1",
+          sessionID: "ses_real",
+          role: "assistant",
+          parentID: "msg_user_1",
+        },
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_1",
+          sessionID: "ses_real",
+          messageID: "msg_asst_1",
+          type: "text",
+          text: "Root reply intact",
+          time: { start: 10, end: 20 },
+        },
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_tool_1",
+          sessionID: "ses_real",
+          messageID: "msg_asst_1",
+          type: "tool",
+          callID: "call_1",
+          tool: "bash",
+          state: { status: "running", input: { command: "echo hi" }, time: { start: 30 } },
+        },
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_tool_1",
+          sessionID: "ses_real",
+          messageID: "msg_asst_1",
+          type: "tool",
+          callID: "call_1",
+          tool: "bash",
+          state: { status: "completed", title: "Ran echo", output: "hi\n", time: { start: 30, end: 40 } },
+        },
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "session.updated",
+      properties: { info: { id: "ses_real", title: "Fix auth bug" } },
+    },
+  });
+  // Duplicate title should be suppressed
+  await plugin.event({
+    event: {
+      type: "session.updated",
+      properties: { info: { id: "ses_real", title: "Fix auth bug" } },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "session.status",
+      properties: { sessionID: "ses_real", status: { type: "idle" } },
+    },
+  });
+  await plugin.event({
+    event: { type: "session.idle", properties: { sessionID: "ses_real" } },
+  });
+  // Wait for queued fire-and-forget hooks (prompt-submit, session-title, stop) to finish
+  const deadline = Date.now() + 2000;
+  while (readCalls(logFile).length < 4 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+
+  const recs = readJsonl(stateDir, "ses_real");
+  assert.deepEqual(
+    recs.map((r) => r.type),
+    ["opencode.part", "opencode.tool_call", "opencode.tool_result", "ai-title"],
+  );
+  assert.equal(recs[0].role, "assistant");
+  assert.equal(recs[0].text, "Root reply intact");
+  assert.equal(recs[3].aiTitle, "Fix auth bug");
+
+  const events = readCalls(logFile).map((c) => c.args[2]);
+  assert.deepEqual(events, ["session-start", "prompt-submit", "session-title", "stop"]);
+}
+
+// 3. Bug 2: empty part.text === "" with props.delta AND message.part.delta
+{
+  const { stateDir } = resetCase("bug2_empty_part_text_and_part_delta");
+  const plugin = await ThurmPlugin({});
+  await plugin.event({
+    event: { type: "session.created", properties: { info: { id: "ses_delta" } } },
+  });
+  await plugin.event({
+    event: {
+      type: "message.updated",
+      properties: {
+        info: { id: "msg_a1", sessionID: "ses_delta", role: "assistant", parentID: "msg_u1" },
+      },
+    },
+  });
+  // Empty part.text with props.delta
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: { id: "prt_d1", sessionID: "ses_delta", messageID: "msg_a1", type: "text", text: "" },
+        delta: "Hello ",
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_d1",
+          sessionID: "ses_delta",
+          messageID: "msg_a1",
+          type: "text",
+          text: "",
+          time: { end: 100 },
+        },
+        delta: "world",
+      },
+    },
+  });
+  // OpenCode v1.2+ message.part.delta on a reasoning part initialized with empty text
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_d2",
+          sessionID: "ses_delta",
+          messageID: "msg_a1",
+          type: "reasoning",
+          text: "",
+        },
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.delta",
+      properties: {
+        sessionID: "ses_delta",
+        messageID: "msg_a1",
+        partID: "prt_d2",
+        field: "text",
+        delta: "Think ",
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.delta",
+      properties: {
+        sessionID: "ses_delta",
+        messageID: "msg_a1",
+        partID: "prt_d2",
+        field: "other",
+        delta: "IGNORED",
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.delta",
+      properties: {
+        sessionID: "ses_delta",
+        messageID: "msg_a1",
+        partID: "prt_d2",
+        field: "text",
+        delta: "deep",
+      },
+    },
+  });
+  // Final empty part.text without delta must preserve accumulated delta text
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_d2",
+          sessionID: "ses_delta",
+          messageID: "msg_a1",
+          type: "reasoning",
+          text: "",
+          time: { end: 200 },
+        },
+      },
+    },
+  });
+  // Standalone message.part.delta flushed on session.idle
+  await plugin.event({
+    event: {
+      type: "message.part.delta",
+      properties: {
+        sessionID: "ses_delta",
+        messageID: "msg_a1",
+        partID: "prt_d3",
+        field: "text",
+        delta: "Standalone delta",
+      },
+    },
+  });
+  await plugin.event({
+    event: { type: "session.idle", properties: { sessionID: "ses_delta" } },
+  });
+
+  const recs = readJsonl(stateDir, "ses_delta");
+  assert.equal(recs.length, 3);
+  assert.deepEqual(
+    recs.map((r) => [r.partID, r.partType, r.text]),
+    [
+      ["prt_d1", "text", "Hello world"],
+      ["prt_d2", "reasoning", "Think deep"],
+      ["prt_d3", "text", "Standalone delta"],
+    ],
+  );
+}
+
+// 4. Bug 3: concurrent session.created + system.transform race and reverse ordering
+{
+  const { logFile } = resetCase("bug3_concurrent_race");
+  process.env.MOCK_DELAY_MS = "80";
+  const plugin = await ThurmPlugin({});
+  const sysOut = { system: ["base"] };
+  await Promise.all([
+    plugin.event({
+      event: { type: "session.created", properties: { info: { id: "ses_race" } } },
+    }),
+    plugin["experimental.chat.system.transform"]({ sessionID: "ses_race" }, sysOut),
+  ]);
+  assert.deepEqual(sysOut.system, ["base", "# thurm session context"]);
+  assert.deepEqual(
+    readCalls(logFile).map((c) => c.args[2]),
+    ["session-start"],
+  );
+}
+{
+  const { logFile } = resetCase("bug3_reverse_order");
+  const plugin = await ThurmPlugin({});
+  const sysOut = { system: ["base"] };
+  await plugin["experimental.chat.system.transform"]({}, sysOut);
+  await plugin.event({
+    event: { type: "session.created", properties: { info: { id: "ses_rev" } } },
+  });
+  assert.deepEqual(sysOut.system, ["base", "# thurm session context"]);
+  assert.deepEqual(
+    readCalls(logFile).map((c) => c.args[2]),
+    ["session-start"],
+  );
+  // Switching to a second root session DOES start a new session
+  await plugin.event({
+    event: { type: "session.created", properties: { info: { id: "ses_rev_2" } } },
+  });
+  assert.deepEqual(
+    readCalls(logFile).map((c) => [c.args[2], c.payload.session_id]),
+    [
+      ["session-start", null ?? undefined],
+      ["session-start", "ses_rev_2"],
+    ].map(([ev, sid]) => (sid === undefined ? [ev, undefined] : [ev, sid])),
+  );
+}
+
+// 5. Child sessions & defensive event(null) & symlink protection
+{
+  const { stateDir, logFile, caseDir } = resetCase("child_and_defensive");
+  const victim = path.join(caseDir, "victim.txt");
+  fs.writeFileSync(victim, "UNTOUCHED\n");
+  const openCodeState = path.join(stateDir, "thurm", "opencode");
+  fs.mkdirSync(openCodeState, { recursive: true });
+  fs.symlinkSync(victim, path.join(openCodeState, "ses_sym.jsonl"));
+
+  const plugin = await ThurmPlugin({});
+  await plugin.event(null);
+  await plugin.event(undefined);
+  await plugin.event({});
+  await plugin.event({ event: null });
+  await plugin.event({ event: { type: "message.updated", properties: null } });
+
+  await plugin.event({
+    event: { type: "session.created", properties: { info: { id: "ses_root" } } },
+  });
+  await plugin.event({
+    event: {
+      type: "session.created",
+      properties: { info: { id: "ses_child", parentID: "ses_root" } },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_c1",
+          sessionID: "ses_child",
+          messageID: "msg_c1",
+          type: "text",
+          text: "Child secret",
+          time: { end: 10 },
+        },
+      },
+    },
+  });
+  await plugin.event({
+    event: { type: "session.idle", properties: { sessionID: "ses_child" } },
+  });
+  await plugin.event({
+    event: {
+      type: "session.updated",
+      properties: { info: { id: "ses_child_2", parentID: "ses_root", title: "Subagent" } },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "permission.asked",
+      properties: { sessionID: "ses_child_2", title: "bash" },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.delta",
+      properties: {
+        sessionID: "ses_child_2",
+        messageID: "msg_c2",
+        partID: "prt_c2",
+        field: "text",
+        delta: "Child delta",
+      },
+    },
+  });
+
+  // Fresh plugin whose root session is "ses_sym": appendRecord must refuse symlink via O_NOFOLLOW
+  const symPlugin = await ThurmPlugin({});
+  await symPlugin.event({
+    event: { type: "session.created", properties: { info: { id: "ses_sym" } } },
+  });
+  await symPlugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_sym",
+          sessionID: "ses_sym",
+          messageID: "msg_s1",
+          type: "text",
+          text: "Should not overwrite",
+          time: { end: 10 },
+        },
+      },
+    },
+  });
+
+  assert.equal(fs.readFileSync(victim, "utf8"), "UNTOUCHED\n");
+  assert.deepEqual(readJsonl(stateDir, "ses_root"), []);
+  assert.deepEqual(
+    readCalls(logFile).map((c) => c.args[2]),
+    ["session-start", "session-start"],
+  );
+}
+
+// 6. Bound oversized tool input/output/error and prune stale *.jsonl transcripts on session.created
+{
+  const { stateDir, caseDir } = resetCase("clip_and_prune");
+  const openCodeState = path.join(stateDir, "thurm", "opencode");
+  fs.mkdirSync(openCodeState, { recursive: true });
+
+  // Stale (>7 days old) file should be pruned on session.created
+  const stalePath = path.join(openCodeState, "ses_stale_age.jsonl");
+  fs.writeFileSync(stalePath, "{}\n");
+  const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(stalePath, eightDaysAgo, eightDaysAgo);
+
+  // Active session's existing file must NOT be pruned even if older than 7 days
+  const activePath = path.join(openCodeState, "ses_clipped.jsonl");
+  fs.writeFileSync(activePath, "");
+  fs.utimesSync(activePath, eightDaysAgo, eightDaysAgo);
+
+  // Create 70 recent files; only 63 newest other files + active should remain (64 total)
+  const nowSec = Date.now() / 1000;
+  for (let i = 0; i < 70; i++) {
+    const p = path.join(openCodeState, `ses_recent_${String(i).padStart(2, "0")}.jsonl`);
+    fs.writeFileSync(p, "{}\n");
+    const ts = nowSec - (70 - i) * 10;
+    fs.utimesSync(p, ts, ts);
+  }
+
+  // Symlink inside state dir must never be unlinked or followed by pruning
+  const target = path.join(caseDir, "symlink_target.txt");
+  fs.writeFileSync(target, "KEEP\n");
+  const symPath = path.join(openCodeState, "ses_link.jsonl");
+  fs.symlinkSync(target, symPath);
+  // Non-jsonl file should also be left untouched
+  const notePath = path.join(openCodeState, "notes.txt");
+  fs.writeFileSync(notePath, "keep\n");
+
+  const plugin = await ThurmPlugin({});
+  await plugin.event({
+    event: { type: "session.created", properties: { info: { id: "ses_clipped" } } },
+  });
+
+  assert.equal(fs.existsSync(stalePath), false, "age-expired transcript should be pruned");
+  assert.equal(fs.existsSync(activePath), true, "active session transcript must stay");
+  assert.equal(fs.existsSync(notePath), true, "non-jsonl file must stay");
+  assert.equal(fs.lstatSync(symPath).isSymbolicLink(), true, "symlink must not be unlinked");
+  assert.equal(fs.readFileSync(target, "utf8"), "KEEP\n");
+  for (let i = 0; i < 7; i++) {
+    const p = path.join(openCodeState, `ses_recent_${String(i).padStart(2, "0")}.jsonl`);
+    assert.equal(fs.existsSync(p), false, `oldest excess transcript ${i} should be pruned`);
+  }
+  for (let i = 7; i < 70; i++) {
+    const p = path.join(openCodeState, `ses_recent_${String(i).padStart(2, "0")}.jsonl`);
+    assert.equal(fs.existsSync(p), true, `newest transcript ${i} should stay`);
+  }
+
+  const bigInput = { content: "A".repeat(20000) };
+  const bigOutput = "B".repeat(25000);
+  const bigError = "E".repeat(18000);
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_big_1",
+          sessionID: "ses_clipped",
+          messageID: "msg_big_1",
+          type: "tool",
+          callID: "call_big_1",
+          tool: "read",
+          state: { status: "running", input: bigInput, time: { start: 100 } },
+        },
+      },
+    },
+  });
+  await plugin.event({
+    event: {
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: "prt_big_1",
+          sessionID: "ses_clipped",
+          messageID: "msg_big_1",
+          type: "tool",
+          callID: "call_big_1",
+          tool: "read",
+          state: { status: "error", output: bigOutput, error: bigError, time: { start: 100, end: 200 } },
+        },
+      },
+    },
+  });
+
+  const recs = readJsonl(stateDir, "ses_clipped");
+  assert.equal(recs.length, 2);
+  assert.equal(typeof recs[0].input, "string");
+  assert.ok(recs[0].input.endsWith("\n...[truncated]"));
+  assert.ok(recs[0].input.length <= 16384 + "\n...[truncated]".length);
+  assert.equal(typeof recs[1].output, "string");
+  assert.ok(recs[1].output.endsWith("\n...[truncated]"));
+  assert.ok(recs[1].output.length <= 16384 + "\n...[truncated]".length);
+  assert.equal(typeof recs[1].error, "string");
+  assert.ok(recs[1].error.endsWith("\n...[truncated]"));
+  assert.ok(recs[1].error.length <= 16384 + "\n...[truncated]".length);
+}
+"##,
+        )
+        .unwrap();
+
+        for rt in runtimes {
+            let output = Command::new(rt)
+                .arg(&test_path)
+                .arg(&dir)
+                .env("MOCK_RUNTIME", rt)
+                .env("MOCK_CLI", &mock_cli_path)
+                .output()
+                .unwrap_or_else(|e| panic!("failed to run {rt}: {e}"));
+            assert!(
+                output.status.success(),
+                "{rt} probe failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

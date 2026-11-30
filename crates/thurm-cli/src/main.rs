@@ -352,8 +352,9 @@ enum Cmd {
         #[arg(long)]
         history: bool,
     },
-    /// Fork the agent session of a pane (Claude Code / Codex, needs hooks) into a new split or
-    /// tab: `claude --resume <id> --fork-session`, `codex fork <id>`.
+    /// Fork the agent session of a pane (Claude Code, Codex, Pi, OpenCode; needs hooks) into a
+    /// new split or tab: `claude --resume <id> --fork-session`, `codex fork <id>`,
+    /// `pi --fork <id>`, `opencode --session <id> --fork`.
     Fork {
         /// Pane running the agent (default: current pane).
         #[arg(short, long)]
@@ -609,16 +610,17 @@ enum Cmd {
         force: bool,
     },
     /// Install, remove or check the agent hooks that report status to Thurm
-    /// (Claude Code: ~/.claude/settings.json).
+    /// (Claude Code, Codex, Pi, Antigravity, OpenCode).
     Hooks {
         #[arg(value_parser = ["install", "uninstall", "status"])]
         action: String,
-        /// Only this agent (claude, codex). Default: every agent whose config directory exists.
+        /// Only this agent (claude, codex, pi, agy, opencode). Default: every agent whose config
+        /// directory exists.
         #[arg(long)]
         agent: Option<String>,
     },
-    /// The skill that teaches coding agents (Claude Code, Codex, ...) to drive Thurm: print its
-    /// guide, or install it.
+    /// The skill that teaches coding agents (Claude Code, Codex, OpenCode, Pi, Antigravity) to
+    /// drive Thurm: print its guide, or install it.
     Skill {
         #[command(subcommand)]
         action: skill::SkillCmd,
@@ -721,7 +723,9 @@ fn agent_hook(agent: Option<String>, event: Option<String>) {
         pane,
         agent,
         event,
-        session_id: field("session_id").or_else(|| field("conversationId")),
+        session_id: field("session_id")
+            .or_else(|| field("conversationId"))
+            .or_else(|| field("sessionID")),
         // The prompt, on prompt-submit: it names the session when the agent doesn't.
         message: field("message")
             .or_else(|| field("prompt"))
@@ -793,7 +797,7 @@ fn hooks_cmd(action: &str, only: Option<&str>, json: bool) -> R {
     if seen == 0 {
         // Nothing was said otherwise: an agent that never ran has no config directory yet.
         eprintln!(
-            "thurm: no agent found (no ~/.claude, ~/.codex, ~/.pi or ~/.gemini/antigravity-cli); run the agent once, or pass --agent claude"
+            "thurm: no agent found (no ~/.claude, ~/.codex, ~/.pi, ~/.gemini/antigravity-cli or ~/.config/opencode); run the agent once, or pass --agent claude"
         );
         return Ok(ExitCode::FAILURE);
     }
