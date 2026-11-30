@@ -159,7 +159,8 @@ export const ThurmPlugin = async (_ctx) => {
     : "thurm";
 
   let sessionContext = "";
-  let sessionStarted = false;
+  let startPromise = null;
+  let startGeneration = 0;
   let rootSessionId = null;
   let lastTitle = null;
   let working = false;
@@ -290,19 +291,34 @@ export const ThurmPlugin = async (_ctx) => {
   }
 
   async function ensureSessionStarted(sid) {
-    if (sessionStarted && (!sid || sid === rootSessionId)) return;
-    sessionStarted = true;
-    const out = await enqueue("session-start", sessionPayload(sid));
-    const trimmed = out.trim();
-    if (trimmed) sessionContext = trimmed;
+    if (sid && !rootSessionId && !childSessions.has(sid)) {
+      rootSessionId = sid;
+    }
+    if (startPromise) return startPromise;
+    const gen = ++startGeneration;
+    startPromise = (async () => {
+      const out = await enqueue(
+        "session-start",
+        sessionPayload(sid ?? rootSessionId),
+      );
+      const trimmed = out.trim();
+      if (trimmed && gen === startGeneration) {
+        sessionContext = trimmed;
+      }
+    })();
+    return startPromise;
   }
 
   return {
     "experimental.chat.system.transform": async (input, output) => {
-      if (input?.sessionID && childSessions.has(input.sessionID)) return;
-      if (!sessionContext && !sessionStarted) {
-        await ensureSessionStarted(null);
+      const sid = input?.sessionID || null;
+      if (
+        sid &&
+        (childSessions.has(sid) || (rootSessionId && sid !== rootSessionId))
+      ) {
+        return;
       }
+      await ensureSessionStarted(sid);
       if (sessionContext && Array.isArray(output?.system)) {
         output.system.push(sessionContext);
       }
@@ -310,16 +326,7 @@ export const ThurmPlugin = async (_ctx) => {
 
     "chat.message": async (input, output) => {
       const sid = input?.sessionID || output?.message?.sessionID || rootSessionId;
-      if (!sid || childSessions.has(sid)) return;
-      if (output?.message?.parentID) {
-        rememberChild(sid);
-        return;
-      }
-      if (!rootSessionId) {
-        rootSessionId = sid;
-      } else if (sid !== rootSessionId) {
-        return;
-      }
+      if (!isAcceptedSession(sid)) return;
 
       if (output?.message?.id) {
         setBounded(messageRoles, output.message.id, {
@@ -347,32 +354,38 @@ export const ThurmPlugin = async (_ctx) => {
       );
     },
 
-    event: async ({ event }) => {
+    event: async (input) => {
+      const event = input?.event;
       if (!event || typeof event !== "object") return;
-      const props = event.properties || {};
+      const props =
+        event.properties && typeof event.properties === "object"
+          ? event.properties
+          : {};
 
       switch (event.type) {
         case "session.created": {
           const info = props.info;
-          if (!info?.id) return;
+          if (!info || typeof info !== "object" || !info.id) return;
           if (info.parentID) {
             rememberChild(info.id);
             return;
           }
           if (rootSessionId && rootSessionId !== info.id) {
             flushSessionParts(rootSessionId);
+            startGeneration += 1;
+            startPromise = null;
+            sessionContext = "";
+            lastTitle = null;
+            working = false;
           }
           rootSessionId = info.id;
-          lastTitle = null;
-          working = false;
-          sessionStarted = false;
           await ensureSessionStarted(info.id);
           break;
         }
 
         case "session.updated": {
           const info = props.info;
-          if (!info?.id) return;
+          if (!info || typeof info !== "object" || !info.id) return;
           if (info.parentID) {
             rememberChild(info.id);
             return;
@@ -472,11 +485,7 @@ export const ThurmPlugin = async (_ctx) => {
 
         case "message.updated": {
           const info = props.info;
-          if (!info?.id) return;
-          if (info.parentID) {
-            rememberChild(info.sessionID || info.id);
-            return;
-          }
+          if (!info || typeof info !== "object" || !info.id) return;
           const sid = info.sessionID || rootSessionId;
           if (!isAcceptedSession(sid)) return;
           setBounded(messageRoles, info.id, {
@@ -503,9 +512,40 @@ export const ThurmPlugin = async (_ctx) => {
           break;
         }
 
+        case "message.part.delta": {
+          const partId = props.partID;
+          if (
+            !partId ||
+            props.field !== "text" ||
+            typeof props.delta !== "string"
+          ) {
+            return;
+          }
+          const sid = props.sessionID || rootSessionId;
+          if (!isAcceptedSession(sid) || flushedParts.has(partId)) return;
+          const messageID = props.messageID || "";
+          if (messageID) {
+            for (const [pid, entry] of [...pendingParts.entries()]) {
+              if (entry.messageID === messageID && pid !== partId) {
+                flushPart(pid);
+              }
+            }
+          }
+          const prev = pendingParts.get(partId);
+          setBounded(pendingParts, partId, {
+            id: partId,
+            sid,
+            messageID: prev?.messageID || messageID,
+            partType: prev?.partType || "text",
+            text: (prev?.text || "") + props.delta,
+            timestamp: Date.now(),
+          });
+          break;
+        }
+
         case "message.part.updated": {
           const part = props.part;
-          if (!part?.id) return;
+          if (!part || typeof part !== "object" || !part.id) return;
           const sid = part.sessionID || rootSessionId;
           if (!isAcceptedSession(sid)) return;
           if (part.type === "tool") {
@@ -563,7 +603,9 @@ export const ThurmPlugin = async (_ctx) => {
             }
             const prev = pendingParts.get(part.id);
             const text =
-              typeof part.text === "string"
+              typeof part.text === "string" &&
+              (part.text.length > 0 ||
+                (typeof props.delta !== "string" && !prev?.text))
                 ? part.text
                 : typeof props.delta === "string"
                   ? (prev?.text || "") + props.delta
