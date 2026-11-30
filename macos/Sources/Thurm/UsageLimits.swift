@@ -238,24 +238,46 @@ final class UsageLimits {
         }.resume()
     }
 
+    static func runProcessOutput(executable: String, arguments: [String], timeout: TimeInterval = 5) -> Data? {
+        switch BoundedProcess.run(executable: executable, arguments: arguments, timeout: timeout) {
+        case .exited(let status, let data) where status == 0:
+            return data
+        default:
+            return nil
+        }
+    }
+
+    static func claudeConfigDir(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let dir = environment["CLAUDE_CONFIG_DIR"], !dir.isEmpty {
+            return URL(fileURLWithPath: dir)
+        }
+        return home.appendingPathComponent(".claude")
+    }
+
+    static func codexHomeDir(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let dir = environment["CODEX_HOME"], !dir.isEmpty {
+            return URL(fileURLWithPath: dir)
+        }
+        return home.appendingPathComponent(".codex")
+    }
+
     /// Claude Code's stored sign-in: the keychain item it writes on macOS (read with `security`,
     /// which Claude Code itself uses, so no keychain prompt), else `~/.claude/.credentials.json`.
     private static func claudeCredentials() -> Data? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        process.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-        let out = Pipe()
-        process.standardOutput = out
-        process.standardError = FileHandle.nullDevice
-        if (try? process.run()) != nil {
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            if process.terminationStatus == 0, !data.isEmpty { return data }
+        if let data = runProcessOutput(
+            executable: "/usr/bin/security",
+            arguments: ["find-generic-password", "-s", "Claude Code-credentials", "-w"],
+            timeout: 5
+        ), !data.isEmpty {
+            return data
         }
-        let dir = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"]
-            .map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
-        return try? Data(contentsOf: dir.appendingPathComponent(".credentials.json"))
+        return try? Data(contentsOf: claudeConfigDir().appendingPathComponent(".credentials.json"))
     }
 
     static func parseClaudeCredentials(_ data: Data) -> (token: String, expiresAt: Date?)? {
@@ -297,8 +319,7 @@ final class UsageLimits {
     /// Session logs written in the last days, newest first, for their latest `rate_limits`.
     private static func latestCodexSnapshot(unchangedSince seen: (path: String, modified: Date)?) -> CodexFound? {
         let fm = FileManager.default
-        let home = ProcessInfo.processInfo.environment["CODEX_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent(".codex")
+        let home = codexHomeDir()
         let sessions = home.appendingPathComponent("sessions")
         // sessions/YYYY/MM/DD/rollout-*.jsonl: the newest days, then the newest files in them.
         var days: [URL] = []

@@ -67,4 +67,28 @@ final class TailscaleStatusTests: XCTestCase {
         XCTAssertNil(notices.notified)
         XCTAssertTrue(notices.shouldPost(try status("error", error: "bang"), enabled: true))
     }
+
+    func testAuthURLAcceptsOnlyHTTPSAndHTTPWithHost() throws {
+        for allowed in [
+            "https://login.tailscale.com/a/123",
+            "http://headscale.local:8080/auth",
+            "HTTPS://login.tailscale.com/a/UPPER",
+        ] {
+            let s = try status("needs_login", authURL: allowed)
+            XCTAssertEqual(s.authURL?.absoluteString, allowed, allowed)
+        }
+        for rejected in [
+            "file:///etc/passwd",
+            "ssh://host",
+            "smb://server/share",
+            "javascript:alert(1)",
+            "thurm://pair?d=x",
+            "data:text/html,hi",
+            "https:///no-host",
+            "http://",
+        ] {
+            let s = try status("needs_login", authURL: rejected)
+            XCTAssertNil(s.authURL, "expected authURL nil for \(rejected)")
+        }
+    }
 }

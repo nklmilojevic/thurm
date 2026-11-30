@@ -150,6 +150,7 @@ func (h *Host) listen(st *ipnstate.Status, listen string) error {
 		hp := net.JoinHostPort(ip.String(), port)
 		ln, err := net.Listen("tcp", hp)
 		if err != nil {
+			gw.Close("listener startup failed")
 			for _, l := range lns {
 				l.Close()
 			}
@@ -207,20 +208,20 @@ func (h *Host) Stop() {
 func (h *Host) stop() {
 	h.mu.Lock()
 	lns, serveLn, gw, gwServe := h.lns, h.serveLn, h.gw, h.gwServe
-	h.lns, h.serveLn, h.gw, h.gwServe, h.urls = nil, nil, nil, nil, nil
+	h.lns, h.serveLn, h.gw, h.gwServe, h.urls, h.self = nil, nil, nil, nil, nil, nil
 	h.mu.Unlock()
+	if gw != nil {
+		gw.Close("tailscale listener turned off")
+	}
 	for _, ln := range lns {
 		ln.Close()
 	}
-	if gw != nil {
-		gw.CloseAll("tailscale listener turned off")
+	if gwServe != nil {
+		gwServe.Close("tailscale listener turned off")
 	}
 	if serveLn != nil {
 		serveLn.Close()
 		os.Remove(h.ServePath)
-	}
-	if gwServe != nil {
-		gwServe.CloseAll("tailscale listener turned off")
 	}
 }
 

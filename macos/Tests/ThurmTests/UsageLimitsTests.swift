@@ -119,4 +119,30 @@ final class UsageLimitsTests: XCTestCase {
         XCTAssertTrue(m.tooltip.contains("Weekly: 82% left"))
         XCTAssertTrue(m.tooltip.contains("Anthropic answered 500"))
     }
+
+    func testEmptyConfigDirAndCodexHomeFallBackToHomeDefaults() {
+        let home = URL(fileURLWithPath: "/Users/testuser")
+        XCTAssertEqual(UsageLimits.claudeConfigDir(environment: [:], home: home).path, "/Users/testuser/.claude")
+        XCTAssertEqual(UsageLimits.claudeConfigDir(environment: ["CLAUDE_CONFIG_DIR": ""], home: home).path,
+                       "/Users/testuser/.claude")
+        XCTAssertEqual(UsageLimits.claudeConfigDir(environment: ["CLAUDE_CONFIG_DIR": "/custom/claude"], home: home).path,
+                       "/custom/claude")
+
+        XCTAssertEqual(UsageLimits.codexHomeDir(environment: [:], home: home).path, "/Users/testuser/.codex")
+        XCTAssertEqual(UsageLimits.codexHomeDir(environment: ["CODEX_HOME": ""], home: home).path,
+                       "/Users/testuser/.codex")
+        XCTAssertEqual(UsageLimits.codexHomeDir(environment: ["CODEX_HOME": "/custom/codex"], home: home).path,
+                       "/custom/codex")
+    }
+
+    func testRunProcessOutputTimesOutPromptlyOnHungProcess() {
+        let start = Date()
+        let result = UsageLimits.runProcessOutput(executable: "/bin/sleep", arguments: ["10"], timeout: 0.2)
+        let elapsed = Date().timeIntervalSince(start)
+        XCTAssertNil(result)
+        XCTAssertLessThan(elapsed, 1.0)
+
+        let ok = UsageLimits.runProcessOutput(executable: "/bin/echo", arguments: ["hello"], timeout: 2)
+        XCTAssertEqual(ok, Data("hello\n".utf8))
+    }
 }

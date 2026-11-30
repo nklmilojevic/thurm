@@ -1013,4 +1013,25 @@ final class FilePreviewTests: XCTestCase {
         try "stale".write(to: entry.appendingPathComponent(".version"), atomically: true, encoding: .utf8)
         XCTAssertEqual(cache.cached(entry)?.version, "v2")
     }
+
+    func testFitNameNeverEmitsLeadingDotOrExceedsByteLimit() {
+        let longExt253 = String(repeating: "a", count: 253)
+        let samples: [(name: String, limit: Int)] = [
+            ("😀.12345678", 10),
+            ("😀.abcdefgh", 10),
+            ("🎉." + longExt253, 255),
+            ("😀.123", 3),
+            ("..ext", 5),
+            (".hidden.12345", 10),
+        ]
+        for (name, limit) in samples {
+            let fitted = RemoteFileCache.fitName(name, limit: limit)
+            XCTAssertFalse(fitted.isEmpty, "\(name) (\(limit))")
+            XCTAssertFalse(fitted.hasPrefix("."), "\(name) (\(limit)) produced \(fitted)")
+            XCTAssertLessThanOrEqual(fitted.utf8.count, limit, "\(name) (\(limit)) produced \(fitted)")
+        }
+        XCTAssertEqual(RemoteFileCache.fitName("😀.12345678", limit: 10), "f.12345678")
+        XCTAssertEqual(RemoteFileCache.fitName("😀.abcdefgh", limit: 10), "f.abcdefgh")
+        XCTAssertEqual(RemoteFileCache.fitName("🎉." + longExt253, limit: 255), "f." + longExt253)
+    }
 }

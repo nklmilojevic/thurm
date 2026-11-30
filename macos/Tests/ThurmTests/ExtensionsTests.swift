@@ -552,6 +552,71 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(Extensions.forwardList([] as [Any])?.count, 0)
         XCTAssertEqual(Extensions.forwardList([["id": 1]] as [Any])?.count, 1)
     }
+
+    func testUICancelSuppressesRepliesAndDoesNotAbortUnrelatedModal() {
+        _ = NSApplication.shared
+        let ext = Extensions()
+        var replies: [[String: Any]] = []
+        var aborted = 0
+        var activeModal: NSWindow?
+        var alertDone: ((NSApplication.ModalResponse) -> Void)?
+        var lastAlertWindow: NSWindow?
+
+        ext.uiReplies = { replies.append($0) }
+        ext.isAppActive = { true }
+        ext.modalWindow = { activeModal }
+        ext.abortModal = { aborted += 1 }
+        ext.presentAlert = { alert, _, done in
+            lastAlertWindow = alert.window
+            alertDone = done
+        }
+
+        // 1. Confirm dismissed by ui.cancel when another modal is front:
+        //    must NOT call abortModal() and must emit NO ui.reply when completion fires.
+        let otherModal = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 100),
+                                  styleMask: [.titled], backing: .buffered, defer: true)
+        activeModal = otherModal
+        ext.handle(["name": "ui.request", "payload": JSON.encode([
+            "id": 101, "kind": "confirm", "title": "Delete?", "body": "Gone",
+        ])])
+        XCTAssertNotNil(lastAlertWindow)
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 101])])
+        XCTAssertEqual(aborted, 0, "must not abort an unrelated front modal")
+        alertDone?(.alertSecondButtonReturn)
+        XCTAssertTrue(replies.isEmpty, "ui.cancel on confirm must suppress ui.reply: \(replies)")
+
+        // 2. Input dismissed by ui.cancel when its own alert IS front:
+        //    DOES call abortModal(), and still emits NO ui.reply when completion fires.
+        alertDone = nil
+        ext.handle(["name": "ui.request", "payload": JSON.encode([
+            "id": 102, "kind": "input", "title": "Name?",
+        ])])
+        activeModal = lastAlertWindow
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 102])])
+        XCTAssertEqual(aborted, 1)
+        alertDone?(.abort)
+        XCTAssertTrue(replies.isEmpty, "ui.cancel on input must suppress ui.reply: \(replies)")
+
+        // 3. Pick dismissed by ui.cancel: emits NO ui.reply even if CommandPalette later shows something else.
+        ext.handle(["name": "ui.request", "payload": JSON.encode([
+            "id": 103, "kind": "pick", "title": "Pick",
+            "items": [["title": "A", "detail": "", "id": 1]],
+        ])])
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 103])])
+        CommandPalette.shared.show(items: [], over: nil)
+        CommandPalette.shared.close()
+        XCTAssertTrue(replies.isEmpty, "ui.cancel on pick must suppress ui.reply: \(replies)")
+
+        // 4. Normal confirm answer still sends ui.reply.
+        alertDone = nil
+        ext.handle(["name": "ui.request", "payload": JSON.encode([
+            "id": 104, "kind": "confirm", "title": "Continue?",
+        ])])
+        alertDone?(.alertFirstButtonReturn)
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(jsonUInt64(replies[0]["id"]), 104)
+        XCTAssertEqual(jsonBool(replies[0]["result"]), true)
+    }
 }
 
 private final class PaneActionView: NSView {

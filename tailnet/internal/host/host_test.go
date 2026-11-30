@@ -1,16 +1,23 @@
 package host
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"tailscale.com/ipn"
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tailcfg"
+
+	"github.com/nklmilojevic/thurm/tailnet/internal/admit"
+	"github.com/nklmilojevic/thurm/tailnet/internal/gateway"
 )
 
 func TestServeVersion(t *testing.T) {
@@ -109,5 +116,88 @@ func TestFromHeaders(t *testing.T) {
 	cfg = nil
 	if c, err := h.fromHeaders(req(owner)); err == nil {
 		t.Errorf("no serve config: admitted %+v", c)
+	}
+}
+
+func TestStopClosesGatewaysKeepAliveAndClearsSelf(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw := &gateway.Gateway{
+		Via:      "host",
+		Identify: func(*http.Request) (admit.Caller, error) { return admit.Caller{UserID: 7}, nil },
+		Policy:   func() admit.Policy { return admit.Policy{OwnerID: 7, AllowFlag: AllowFlag} },
+		Dial: func(context.Context) (net.Conn, error) {
+			return nil, context.Canceled
+		},
+		Logf: t.Logf,
+	}
+	gwServe := &gateway.Gateway{
+		Via:      "serve",
+		Identify: func(*http.Request) (admit.Caller, error) { return admit.Caller{LoginName: "me@example.com"}, nil },
+		Policy:   func() admit.Policy { return admit.Policy{OwnerLogin: "me@example.com"} },
+		Dial: func(context.Context) (net.Conn, error) {
+			return nil, context.Canceled
+		},
+		Logf: t.Logf,
+	}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- gw.Serve(ln) }()
+
+	conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(conn)
+	req, _ := http.NewRequest(http.MethodGet, "/", nil)
+	resp, err := http.ReadResponse(br, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+
+	h := &Host{
+		ServePath: filepath.Join(t.TempDir(), "serve.sock"),
+		self:      &ipnstate.Status{Self: &ipnstate.PeerStatus{UserID: 7}},
+		lns:       []net.Listener{ln},
+		gw:        gw,
+		gwServe:   gwServe,
+	}
+	h.Stop()
+
+	h.mu.Lock()
+	selfCleared := h.self == nil
+	gwCleared := h.gw == nil && h.gwServe == nil && len(h.lns) == 0
+	h.mu.Unlock()
+	if !selfCleared || !gwCleared {
+		t.Fatalf("Stop did not clear state: selfCleared=%v gwCleared=%v", selfCleared, gwCleared)
+	}
+
+	select {
+	case err := <-serveDone:
+		if err != nil {
+			t.Fatalf("Serve returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("gw.Serve did not exit on Host.Stop()")
+	}
+
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.WriteString(conn, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+	if resp2, err := http.ReadResponse(br, req); err == nil {
+		resp2.Body.Close()
+		t.Fatalf("Keep-Alive socket survived Host.Stop() (status %d)", resp2.StatusCode)
+	}
+
+	rec := httptest.NewRecorder()
+	gwServe.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, gateway.ConnectPath, nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("gwServe after Stop status = %d, want 503", rec.Code)
 	}
 }

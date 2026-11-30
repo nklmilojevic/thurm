@@ -1138,7 +1138,7 @@ final class TerminalView: NSView, NSTextInputClient {
     /// Types the completion into the shell: only the missing part when `text` extends `word`,
     /// else backspaces over the word first. Special characters are escaped.
     private func insertCompletion(_ text: String, replacing word: String, final: Bool) {
-        guard let escaped = shellEscape(text), let typed = shellEscape(word) else { return }
+        guard let escaped = Self.shellEscape(text), let typed = Self.shellEscape(word) else { return }
         var out = ""
         if escaped.hasPrefix(typed) {
             out = String(escaped.dropFirst(typed.count))
@@ -1150,14 +1150,35 @@ final class TerminalView: NSView, NSTextInputClient {
         Core.shared.input(pane, text: out)
     }
 
-    /// nil for text with control characters: no escape is safe in every shell (a backslash
-    /// before a line break continues the line), so such a path is not typed at all.
-    private func shellEscape(_ s: String) -> String? {
-        if s.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) { return nil }
+    private static let rejectedShellCategories: Set<Unicode.GeneralCategory> = [
+        .control, .format, .lineSeparator, .paragraphSeparator,
+    ]
+
+    private static func isSafeShellASCII(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x30...0x39, 0x41...0x5A, 0x61...0x7A, 0x2F, 0x2E, 0x5F, 0x2D:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// nil for text with control, format, or line/paragraph-separator scalars: no escape is safe
+    /// in every shell (a backslash before a line break continues the line, and format scalars can
+    /// merge with metacharacters into grapheme clusters), so such text is not typed at all.
+    static func shellEscape(_ s: String) -> String? {
         var out = ""
-        for c in s {
-            if " \t'\"\\$`!&;|()<>*?[]{}#~".contains(c) && !(c == "~" && out.isEmpty) { out.append("\\") }
-            out.append(c)
+        out.reserveCapacity(s.count)
+        for scalar in s.unicodeScalars {
+            if rejectedShellCategories.contains(scalar.properties.generalCategory) {
+                return nil
+            }
+            if isSafeShellASCII(scalar) {
+                out.unicodeScalars.append(scalar)
+            } else {
+                out.append("\\")
+                out.unicodeScalars.append(scalar)
+            }
         }
         return out
     }
@@ -1590,7 +1611,7 @@ final class TerminalView: NSView, NSTextInputClient {
         }
         if pb.string(forType: .string) == nil, pb.availableType(from: [.png, .tiff]) != nil {
             // An image: its file's path (on the pane's host).
-            if let path = imagePath(pb), let escaped = shellEscape(path) {
+            if let path = imagePath(pb), let escaped = Self.shellEscape(path) {
                 type(escaped + " ")
             }
             return
@@ -1664,12 +1685,12 @@ final class TerminalView: NSView, NSTextInputClient {
         // when they are images (copied over), else as their paths as text.
         if let urls = pb.readObjects(forClasses: [NSURL.self], options: fileOpts) as? [URL], !urls.isEmpty,
            !pane.isRemote || pb.availableType(from: [.png, .tiff]) == nil {
-            let paths = urls.compactMap { shellEscape($0.path) }
+            let paths = urls.compactMap { Self.shellEscape($0.path) }
             return paths.isEmpty ? "" : paths.joined(separator: " ") + " "
         }
         if pb.availableType(from: [.png, .tiff]) != nil {
             guard materialize else { return "" }
-            if let path = imagePath(pb), let escaped = shellEscape(path) { return escaped + " " }
+            if let path = imagePath(pb), let escaped = Self.shellEscape(path) { return escaped + " " }
         }
         if let url = pb.readObjects(forClasses: [NSURL.self], options: nil)?.first as? URL {
             return url.absoluteString
@@ -1934,10 +1955,10 @@ final class TerminalView: NSView, NSTextInputClient {
     }
 
     /// The pasteboard's image as PNG.
-    private static func pngData(_ pb: NSPasteboard) -> Data? {
+    static func pngData(_ pb: NSPasteboard) -> Data? {
         var data = pb.data(forType: .png)
-        if data == nil, let tiff = pb.data(forType: .tiff), let rep = NSBitmapImageRep(data: tiff) {
-            data = rep.representation(using: .png, properties: [:])
+        if data == nil, let tiff = pb.data(forType: .tiff) {
+            data = autoreleasepool { Remotes.pngFromTIFF(tiff) }
         }
         return data
     }

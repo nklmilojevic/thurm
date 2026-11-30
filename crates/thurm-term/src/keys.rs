@@ -210,6 +210,8 @@ impl Encoders {
         if lines == 0 {
             return None;
         }
+        const MAX_WHEEL_LINES: u32 = 128;
+        let count = lines.unsigned_abs().min(MAX_WHEEL_LINES);
         let tracking = [9, 1000, 1002, 1003]
             .iter()
             .any(|&n| vt.mode(crate::vt::mode(n, false)));
@@ -224,7 +226,7 @@ impl Encoders {
                 col as u32 * grid.cell_width.max(1),
                 row as u32 * grid.cell_height.max(1),
             );
-            for _ in 0..lines.unsigned_abs() {
+            for _ in 0..count {
                 out.extend(self.encode_mouse(
                     vt,
                     ffi::MouseAction::PRESS,
@@ -253,7 +255,7 @@ impl Encoders {
             shifted: None,
             base_layout: None,
         };
-        for _ in 0..lines.unsigned_abs() {
+        for _ in 0..count {
             out.extend(self.key(vt, &arrow, kitty));
         }
         Some(out)
@@ -553,5 +555,57 @@ fn named_key(k: NamedKey) -> ffi::Key::Type {
         N::RightControl => K::CONTROL_RIGHT,
         N::RightAlt => K::ALT_RIGHT,
         N::RightSuper => K::META_RIGHT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_grid() -> Grid {
+        Grid {
+            cols: 80,
+            rows: 24,
+            cell_width: 10,
+            cell_height: 20,
+        }
+    }
+
+    #[test]
+    fn wheel_clamps_extreme_lines_in_mouse_and_alt_scroll_modes() {
+        let mut enc = Encoders::new();
+        let grid = test_grid();
+
+        // Mouse tracking mode (1000 + 1006 SGR).
+        let mut vt = Vt::new(80, 24, 0);
+        vt.write(b"\x1b[?1000;1006h");
+        let up_128 = enc.wheel(&vt, 128, 0, 0, 0, grid, false).unwrap();
+        let down_128 = enc.wheel(&vt, -128, 0, 0, 0, grid, false).unwrap();
+        assert_eq!(
+            enc.wheel(&vt, i32::MAX, 0, 0, 0, grid, false).unwrap(),
+            up_128
+        );
+        assert_eq!(
+            enc.wheel(&vt, i32::MIN, 0, 0, 0, grid, false).unwrap(),
+            down_128
+        );
+        assert_eq!(up_128, b"\x1b[<64;1;1M".repeat(128));
+        assert_eq!(down_128, b"\x1b[<65;1;1M".repeat(128));
+
+        // Alternate screen + alternate scroll mode (1007).
+        let mut vt = Vt::new(80, 24, 0);
+        vt.write(b"\x1b[?1049h\x1b[?1007h");
+        let up_128 = enc.wheel(&vt, 128, 0, 0, 0, grid, false).unwrap();
+        let down_128 = enc.wheel(&vt, -128, 0, 0, 0, grid, false).unwrap();
+        assert_eq!(
+            enc.wheel(&vt, i32::MAX, 0, 0, 0, grid, false).unwrap(),
+            up_128
+        );
+        assert_eq!(
+            enc.wheel(&vt, i32::MIN, 0, 0, 0, grid, false).unwrap(),
+            down_128
+        );
+        assert_eq!(up_128, b"\x1b[A".repeat(128));
+        assert_eq!(down_128, b"\x1b[B".repeat(128));
     }
 }

@@ -1386,13 +1386,23 @@ pub fn peer_is_our_app(stream: &std::os::unix::net::UnixStream) -> bool {
             return false;
         }
         let peer = std::path::PathBuf::from(String::from_utf8_lossy(&buf[..n as usize]).as_ref());
-        peer.canonicalize().ok() == app.canonicalize().ok()
+        canonical_paths_match(&peer, &app)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = stream;
         unverified_ui_allowed()
     }
+}
+
+/// Whether `peer` and `app` canonicalize to the same existing filesystem entry (never
+/// treating two missing paths as matching).
+#[cfg(any(target_os = "macos", test))]
+fn canonical_paths_match(peer: &std::path::Path, app: &std::path::Path) -> bool {
+    matches!(
+        (peer.canonicalize(), app.canonicalize()),
+        (Ok(a), Ok(b)) if a == b
+    )
 }
 
 /// The app executable of the bundle this daemon runs from
@@ -1539,5 +1549,29 @@ mod tests {
         assert!(float_place(&open(None, Some(cells)), Some(7), gone).is_err());
         assert!(float_place(&open(Some([0.0, 0.0, 0.5, 0.5]), None), Some(7), gone).is_err());
         assert_eq!(float_place(&open(None, None), Some(7), gone), Ok(None));
+    }
+
+    #[test]
+    fn canonical_paths_match_never_treats_missing_paths_as_equal() {
+        let base = std::env::temp_dir().join(format!("thurm-ext-canon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let missing_a = base.join("missing-a");
+        let missing_b = base.join("missing-b");
+        assert!(!canonical_paths_match(&missing_a, &missing_a));
+        assert!(!canonical_paths_match(&missing_a, &missing_b));
+
+        let real_a = base.join("app");
+        let real_b = base.join("other");
+        std::fs::write(&real_a, b"a").unwrap();
+        std::fs::write(&real_b, b"b").unwrap();
+        assert!(!canonical_paths_match(&missing_a, &real_a));
+        assert!(!canonical_paths_match(&real_a, &real_b));
+        assert!(canonical_paths_match(&real_a, &real_a));
+
+        let link_a = base.join("app-link");
+        std::os::unix::fs::symlink(&real_a, &link_a).unwrap();
+        assert!(canonical_paths_match(&link_a, &real_a));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

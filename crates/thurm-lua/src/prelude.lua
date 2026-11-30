@@ -372,14 +372,21 @@ function io.open(path, mode)
   if type(path) ~= "string" then
     error("bad argument #1 to 'open' (string expected)", 2)
   end
+  if mode ~= nil and type(mode) ~= "string" then
+    error("bad argument #2 to 'open' (string expected)", 2)
+  end
   mode = mode or "r"
-  local at, fd, why = P.open_regular(path, mode)
-  if not at then
+  local handle, why = P.open_regular(path, mode)
+  if not handle then
     return nil, why
   end
+  local guard <close> = handle
   -- The open descriptor's own path: a name swapped meanwhile changes nothing.
-  local f, err = io_open(at, mode)
-  P.close_fd(fd)
+  local ok, f, err = pcall(io_open, guard:path(), mode)
+  guard:close()
+  if not ok then
+    error(f, 2)
+  end
   return f, err
 end
 function io.lines(path, ...)

@@ -38,6 +38,9 @@ pub struct Effects {
 /// A libghostty-vt terminal.
 pub struct Vt {
     raw: ffi::Terminal,
+    /// Configured scrollback line count and peak column width since the last `set_scrollback`.
+    scrollback: usize,
+    scrollback_cols: u16,
     /// Heap-allocated so the userdata pointer libghostty-vt keeps stays valid when `Vt` moves.
     effects: Box<Effects>,
     /// Reused to list kitty graphics placements.
@@ -362,24 +365,15 @@ fn version_number(v: &str) -> u16 {
 impl Vt {
     /// A terminal keeping at least `scrollback` lines of history.
     pub fn new(cols: u16, rows: u16, scrollback: usize) -> Self {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
         let mut raw: ffi::Terminal = ptr::null_mut();
-        let r =
-            unsafe { ffi::ghostty_terminal_new(ptr::null(), &mut raw, cols.max(1), rows.max(1)) };
+        let r = unsafe { ffi::ghostty_terminal_new(ptr::null(), &mut raw, cols, rows) };
         assert!(
             r == ffi::Result::SUCCESS && !raw.is_null(),
             "ghostty_terminal_new failed ({r})"
         );
-        set_scrollback(raw, scrollback);
-        unsafe {
-            // No byte limit on top: the line limit alone decides. (NULL would restore the
-            // default limit of 10,000 bytes.)
-            let unlimited = usize::MAX;
-            ffi::ghostty_terminal_set(
-                raw,
-                ffi::TerminalOption::SCROLLBACK_MAX_BYTES,
-                (&unlimited as *const usize).cast(),
-            );
-        }
+        set_scrollback(raw, scrollback, cols);
         install_png_decoder();
         let mut placements: ffi::KittyGraphicsPlacementIterator = ptr::null_mut();
         unsafe {
@@ -399,6 +393,8 @@ impl Vt {
         unsafe { ffi::ghostty_selection_gesture_new(ptr::null(), &mut gesture) };
         let mut vt = Self {
             raw,
+            scrollback,
+            scrollback_cols: cols,
             effects: Box::default(),
             placements,
             gesture,
@@ -474,14 +470,15 @@ impl Vt {
             cell_width,
             cell_height,
         };
+        let cols = cols.max(1);
+        // Raise the byte budget before resizing when widening so reflow does not prune
+        // existing pages against the old narrower cap; never lower on narrow splits.
+        if cols > self.scrollback_cols {
+            self.scrollback_cols = cols;
+            set_scrollback(self.raw, self.scrollback, cols);
+        }
         unsafe {
-            ffi::ghostty_terminal_resize(
-                self.raw,
-                cols.max(1),
-                rows.max(1),
-                cell_width,
-                cell_height,
-            );
+            ffi::ghostty_terminal_resize(self.raw, cols, rows.max(1), cell_width, cell_height);
         }
     }
 
@@ -761,7 +758,10 @@ impl Vt {
 impl Vt {
     /// Keep at least `lines` of scrollback (0: none).
     pub fn set_scrollback(&mut self, lines: usize) {
-        set_scrollback(self.raw, lines);
+        self.scrollback = lines;
+        let cols = self.cols().max(1);
+        self.scrollback_cols = cols;
+        set_scrollback(self.raw, lines, cols);
     }
 
     /// The cursor a program gets by default, and back with DECSCUSR 0.
@@ -990,6 +990,9 @@ unsafe extern "C" fn decode_png(
     data_len: usize,
     out: *mut ffi::SysImage,
 ) -> bool {
+    if data.is_null() || data_len == 0 || out.is_null() || allocator.is_null() {
+        return false;
+    }
     let bytes = unsafe { std::slice::from_raw_parts(data, data_len) };
     let Some((width, height, rgba)) = crate::kitty::decode_png(bytes) else {
         return false;
@@ -1094,9 +1097,55 @@ impl Vt {
         if r != ffi::Result::SUCCESS {
             return String::new();
         }
+        self.plain_text_of(&sel, true)
+    }
+
+    /// The active screen (or `range`) as plain text, with concealed cells (SGR 8) blanked.
+    pub fn format_plain(&self, unwrap: bool, range: Option<Sel>) -> String {
+        let sel = match range {
+            Some(s) => {
+                let (Some(start), Some(end)) = (
+                    self.screen_ref(s.start.0, s.start.1),
+                    self.screen_ref(s.end.0, s.end.1),
+                ) else {
+                    return String::new();
+                };
+                Some(ffi::Selection {
+                    start,
+                    end,
+                    rectangle: s.rectangle,
+                })
+            }
+            None => {
+                let history = u32::try_from(self.history()).unwrap_or(u32::MAX);
+                let rows = u32::from(self.rows());
+                let (Some(start), Some(end)) = (
+                    self.screen_ref(0, history),
+                    self.screen_ref(
+                        self.cols().saturating_sub(1),
+                        history.saturating_add(rows.saturating_sub(1)),
+                    ),
+                ) else {
+                    return String::new();
+                };
+                Some(ffi::Selection {
+                    start,
+                    end,
+                    rectangle: false,
+                })
+            }
+        };
+        let Some(sel) = sel else {
+            return String::new();
+        };
+        self.plain_text_of(&sel, unwrap)
+    }
+
+    /// Plain text of `sel` with concealed cells (SGR 8) blanked as wide as their grid cells.
+    fn plain_text_of(&self, sel: &ffi::Selection, unwrap: bool) -> String {
         let format = |emit| {
             let bytes =
-                self.try_format(emit, true, true, ffi::FORMATTER_EXTRAS_NONE, Some(&sel))?;
+                self.try_format(emit, unwrap, true, ffi::FORMATTER_EXTRAS_NONE, Some(sel))?;
             // Valid UTF-8 (always, from the formatter) becomes the string without a copy.
             Some(
                 String::from_utf8(bytes)
@@ -1104,17 +1153,17 @@ impl Vt {
             )
         };
         // Concealed cells (SGR 8, e.g. a password echoed hidden) are not shown, so they are not
-        // copied either. The plain formatter has no notion of them; the styled one marks them,
-        // over exactly the cells the copy has, in one pass along the pages. Without it, nothing
-        // says the plain text is safe to copy: nothing is copied. The styled text is read in the
-        // formatter's buffer and freed before the plain one is made, so a large copy holds one
-        // of the two at a time.
+        // copied or captured either. The plain formatter has no notion of them; the styled one
+        // marks them, over exactly the cells the copy has, in one pass along the pages. Without
+        // it, nothing says the plain text is safe: nothing is returned. The styled text is read
+        // in the formatter's buffer and freed before the plain one is made, so a large copy holds
+        // one of the two at a time.
         let concealed = self.try_format_with(
             ffi::FormatterFormat::VT,
-            true,
+            unwrap,
             true,
             ffi::FORMATTER_EXTRAS_NONE,
-            Some(&sel),
+            Some(sel),
             |b| conceals(&String::from_utf8_lossy(b)),
         );
         let Some(concealed) = concealed else {
@@ -1135,7 +1184,7 @@ impl Vt {
         } else {
             plain
         };
-        if let Some(out) = self.blank_concealed(&sel, &plain) {
+        if let Some(out) = self.blank_concealed(sel, &plain) {
             return out;
         }
         // The fallback (rare: the two did not line up) formats the styled text again, and
@@ -1145,7 +1194,7 @@ impl Vt {
             return String::new();
         };
         let mut hidden: Vec<(Vec<char>, usize)> = Vec::new();
-        self.for_each_selected_cell(&sel, |text, concealed, width| {
+        self.for_each_selected_cell(sel, |text, concealed, width| {
             if concealed {
                 hidden.push((text.to_vec(), width));
             }
@@ -1225,7 +1274,7 @@ impl Vt {
         let rect = ordered.rectangle;
         // A linear selection ending on the spacer a wide character left at a row's end (it
         // moved to the next row) copies that character, as the formatter does.
-        if !rect && cell(&ordered.end).wide == SPACER_HEAD {
+        if !rect && cell(&ordered.end).wide == SPACER_HEAD && self.screen_ref(0, ey + 1).is_some() {
             (ex, ey) = (0, ey + 1);
         }
         // The cell's characters (one buffer for them all).
@@ -1503,6 +1552,9 @@ impl Vt {
         extras: FormatExtras,
         range: Option<Sel>,
     ) -> Vec<u8> {
+        if !vt {
+            return self.format_plain(unwrap, range).into_bytes();
+        }
         let sel = range.and_then(|s| {
             Some(ffi::Selection {
                 start: self.screen_ref(s.start.0, s.start.1)?,
@@ -1513,12 +1565,13 @@ impl Vt {
         if range.is_some() && sel.is_none() {
             return Vec::new();
         }
-        let emit = if vt {
-            ffi::FormatterFormat::VT
-        } else {
-            ffi::FormatterFormat::PLAIN
-        };
-        self.format_raw(emit, unwrap, trim, extras.bits(), sel.as_ref())
+        self.format_raw(
+            ffi::FormatterFormat::VT,
+            unwrap,
+            trim,
+            extras.bits(),
+            sel.as_ref(),
+        )
     }
 
     /// Format the active screen (or `sel`) with a formatter set to these options; empty
@@ -1922,15 +1975,37 @@ pub struct RenderCursor {
 pub use ffi::CursorStyle;
 pub use ffi::CursorStyle as CursorVisual;
 
-fn set_scrollback(raw: ffi::Terminal, lines: usize) {
+/// Byte budget for `lines` of scrollback at `cols` columns, clamped to `[16 MiB, 512 MiB]`.
+fn scrollback_max_bytes(lines: usize, cols: u16) -> usize {
+    if lines == 0 {
+        return 0;
+    }
+    let max_lines = lines.saturating_add(512);
+    let per_row = usize::from(cols.max(1)).saturating_mul(64).max(4096);
+    max_lines
+        .saturating_mul(per_row)
+        .clamp(16 * 1024 * 1024, 512 * 1024 * 1024)
+}
+
+fn set_scrollback(raw: ffi::Terminal, lines: usize, cols: u16) {
     // libghostty-vt prunes whole pages (a few hundred rows), so the limit gets a page of
     // margin to keep at least `lines` lines.
-    let max_lines = if lines == 0 { 0 } else { lines + 512 };
+    let max_lines = if lines == 0 {
+        0
+    } else {
+        lines.saturating_add(512)
+    };
+    let max_bytes = scrollback_max_bytes(lines, cols);
     unsafe {
         ffi::ghostty_terminal_set(
             raw,
             ffi::TerminalOption::SCROLLBACK_MAX_LINES,
             (&max_lines as *const usize).cast(),
+        );
+        ffi::ghostty_terminal_set(
+            raw,
+            ffi::TerminalOption::SCROLLBACK_MAX_BYTES,
+            (&max_bytes as *const usize).cast(),
         );
     }
 }
@@ -2356,4 +2431,154 @@ fn sgr_conceals(params: &str, mut concealed: bool) -> bool {
         }
     }
     concealed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_png_rejects_null_and_empty_inputs() {
+        let valid_bytes = [0x89u8, b'P', b'N', b'G'];
+        let mut out = ffi::SysImage {
+            width: 0,
+            height: 0,
+            data: ptr::null_mut(),
+            data_len: 0,
+        };
+        let dummy_alloc: usize = 0;
+        let fake_alloc = (&dummy_alloc as *const usize).cast::<ffi::Allocator>();
+
+        unsafe {
+            assert!(!decode_png(
+                ptr::null_mut(),
+                ptr::null(),
+                valid_bytes.as_ptr(),
+                valid_bytes.len(),
+                &mut out,
+            ));
+            assert!(!decode_png(
+                ptr::null_mut(),
+                fake_alloc,
+                ptr::null(),
+                valid_bytes.len(),
+                &mut out,
+            ));
+            assert!(!decode_png(
+                ptr::null_mut(),
+                fake_alloc,
+                valid_bytes.as_ptr(),
+                0,
+                &mut out,
+            ));
+            assert!(!decode_png(
+                ptr::null_mut(),
+                fake_alloc,
+                valid_bytes.as_ptr(),
+                valid_bytes.len(),
+                ptr::null_mut(),
+            ));
+        }
+    }
+
+    #[test]
+    fn format_plain_always_blanks_concealed_text() {
+        let mut vt = Vt::new(30, 4, 0);
+        vt.write(b"ok \x1b[8msecret\x1b[m end");
+        for trim in [false, true] {
+            let out =
+                String::from_utf8(vt.format(false, true, trim, FormatExtras::default(), None))
+                    .unwrap();
+            assert!(!out.contains("secret"), "trim={trim}: {out:?}");
+            assert_eq!(out, "ok        end");
+        }
+    }
+
+    #[test]
+    fn scrollback_max_bytes_scales_with_lines_and_width() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(scrollback_max_bytes(0, 0), 0);
+        assert_eq!(scrollback_max_bytes(0, 80), 0);
+        assert_eq!(scrollback_max_bytes(0, 600), 0);
+
+        // Small configs clamp up to the 16 MiB floor.
+        assert_eq!(scrollback_max_bytes(1_000, 80), 16 * MIB);
+
+        // Wide panes scale proportionally above 16 MiB.
+        assert_eq!(scrollback_max_bytes(1_000, 600), 1_512 * 600 * 64);
+        assert!(scrollback_max_bytes(1_000, 600) > 16 * MIB);
+
+        // Large configs scale well past the old 64 MiB cap up to 512 MiB.
+        let large_80 = scrollback_max_bytes(100_000, 80);
+        assert_eq!(large_80, 100_512 * 80 * 64);
+        assert!(large_80 > 64 * MIB && large_80 < 512 * MIB);
+        assert_eq!(scrollback_max_bytes(100_000, 200), 512 * MIB);
+
+        // Extreme values saturate cleanly at 512 MiB without overflow.
+        assert_eq!(scrollback_max_bytes(usize::MAX, u16::MAX), 512 * MIB);
+        assert_eq!(scrollback_max_bytes(usize::MAX, 0), 512 * MIB);
+    }
+
+    #[test]
+    fn vt_resize_updates_scrollback_cols_only_when_widening() {
+        assert_eq!(Vt::new(0, 0, 10_000).scrollback_cols, 1);
+
+        let mut vt = Vt::new(80, 24, 10_000);
+        assert_eq!(vt.scrollback_cols, 80);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(10_000, 80))
+        );
+
+        vt.resize(40, 24, 10, 20);
+        assert_eq!(vt.cols(), 40);
+        assert_eq!(vt.scrollback_cols, 80);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(10_000, 80))
+        );
+
+        vt.resize(300, 24, 10, 20);
+        assert_eq!(vt.cols(), 300);
+        assert_eq!(vt.scrollback_cols, 300);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(10_000, 300))
+        );
+
+        vt.resize(120, 24, 10, 20);
+        assert_eq!(vt.scrollback_cols, 300);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(10_000, 300))
+        );
+
+        vt.set_scrollback(20_000);
+        assert_eq!(vt.scrollback, 20_000);
+        assert_eq!(vt.scrollback_cols, 120);
+        assert_eq!(
+            vt.get::<usize>(ffi::TerminalData::SCROLLBACK_MAX_BYTES),
+            Some(scrollback_max_bytes(20_000, 120))
+        );
+
+        // Verify a widened wide pane with > 64 MiB of resident scrollback is not pruned.
+        let mut wide = Vt::new(80, 24, 10_000);
+        wide.resize(1_000, 24, 10, 20);
+        let out: String = (0..10_200).map(|i| format!("row {i}\r\n")).collect();
+        wide.write(out.as_bytes());
+        let mut mem = ffi::TerminalMemoryUsage {
+            size: std::mem::size_of::<ffi::TerminalMemoryUsage>(),
+            ..Default::default()
+        };
+        let r = unsafe {
+            ffi::ghostty_terminal_get(
+                wide.raw(),
+                ffi::TerminalData::MEMORY_USAGE,
+                (&mut mem as *mut ffi::TerminalMemoryUsage).cast(),
+            )
+        };
+        assert_eq!(r, ffi::Result::SUCCESS);
+        assert!(mem.primary_resident_bytes > 64 * 1024 * 1024);
+        assert!(wide.history() >= 10_000);
+    }
 }

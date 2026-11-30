@@ -742,6 +742,19 @@ extension SessionManager {
         scheduleLayoutSave()
     }
 
+    /// Hidden workspaces eligible to receive a closing window's focus, skipping empty workspaces
+    /// on disconnected remote hosts (which cannot create a pane).
+    func fallbackWorkspaceCandidates(excluding excludedID: UInt64?) -> [Workspace] {
+        workspacesByRecency.filter { ws in
+            guard !isShown(ws), ws.id != excludedID else { return false }
+            let isEmpty = ws.hiddenTabs.isEmpty && (ws.cachedTabs?.isEmpty ?? true)
+            if isEmpty && ws.isRemote && !TabSidebarViewController.isConnected(ws.host) {
+                return false
+            }
+            return true
+        }
+    }
+
     /// Ends the workspace's shells and forgets it. Its window moves on to the most recent
     /// hidden workspace, or closes when there is none.
     func closeWorkspace(_ ws: Workspace) {
@@ -754,7 +767,11 @@ extension SessionManager {
         alert.addButton(withTitle: "Close Workspace")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        closeWorkspaceAfterConfirmation(ws)
+    }
 
+    func closeWorkspaceAfterConfirmation(_ ws: Workspace) {
+        let shownIn = controllerShowing(ws)
         let ids = shownIn.map { windowTabs(of: $0).flatMap { $0.content.paneIds } }
             ?? ws.hiddenTabs.flatMap { $0.panes }
         for id in ids { sendClosePane(id) }
@@ -763,10 +780,16 @@ extension SessionManager {
         if let c = shownIn {
             let old = group(of: c)
             for o in old { o.workspaceID = 0 }
-            if let next = workspacesByRecency.first(where: { !isShown($0) }) {
+            var switched = false
+            for next in fallbackWorkspaceCandidates(excluding: nil) {
                 switchWorkspace(in: c, to: next)
-            } else {
-                for o in old {
+                if c.isClosed || c.workspaceID == next.id || controllerShowing(next) != nil {
+                    switched = true
+                    break
+                }
+            }
+            if !switched {
+                for o in old where !o.isClosed {
                     o.closingWithoutConfirmation = true
                     o.window?.close()
                 }
@@ -780,13 +803,26 @@ extension SessionManager {
     /// hidden workspace instead of closing (which would quit the app), and the emptied workspace
     /// goes. False when there is no other workspace to show.
     func showNextWorkspace(closing c: TerminalWindowController) -> Bool {
-        guard !isTerminating, !c.isQuick, !c.isClosed, windowTabs(of: c).count == 1,
-              let next = workspacesByRecency.first(where: { $0.id != c.workspaceID && !isShown($0) })
-        else { return false }
-        workspaces.removeAll { $0.id == c.workspaceID }
+        let oldID = c.workspaceID
+        guard !isTerminating, !c.isQuick, !c.isClosed, windowTabs(of: c).count == 1 else {
+            return false
+        }
+        let candidates = fallbackWorkspaceCandidates(excluding: oldID)
+        guard !candidates.isEmpty else { return false }
+        let removed = workspaces.filter { $0.id == oldID }
+        workspaces.removeAll { $0.id == oldID }
         c.workspaceID = 0
-        switchWorkspace(in: c, to: next)
-        return c.isClosed || c.workspaceID == next.id
+        for next in candidates {
+            switchWorkspace(in: c, to: next)
+            if c.isClosed || c.workspaceID == next.id || controllerShowing(next) != nil {
+                return true
+            }
+        }
+        for ws in removed where !workspaces.contains(where: { $0.id == ws.id }) {
+            workspaces.append(ws)
+        }
+        c.workspaceID = oldID
+        return false
     }
 
     /// ⌘⇧O: pick a workspace by name.

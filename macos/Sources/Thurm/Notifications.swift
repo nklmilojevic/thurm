@@ -201,8 +201,11 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
                                },
                                focusPane: (PaneKey) -> Void = { SessionManager.shared.focusPane($0, activate: true) }) {
         guard action != UNNotificationDismissActionIdentifier else { return }
-        if let url = (info[Notifications.urlKey] as? String).flatMap(URL.init(string:)) {
-            openURL(url)
+        if info[Notifications.urlKey] != nil {
+            if let raw = info[Notifications.urlKey] as? String,
+               let url = TailscaleStatus.validWebURL(raw) {
+                openURL(url)
+            }
             return
         }
         guard let pane = Notifications.pane(of: info) else { return }

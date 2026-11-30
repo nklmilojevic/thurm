@@ -171,17 +171,7 @@ fn read(ctl: &[u8], payload: &[u8], max: usize) -> Result<Vec<u8>, Err> {
     let (offset, size) = (num(ctl, b'O').unwrap_or(0), num(ctl, b'S'));
     match key(ctl, b't').and_then(|m| m.first()) {
         Some(b'f') => read_file(&name, offset, size, max, false),
-        Some(b't') => {
-            if !is_temp_graphics_file(&name) {
-                return Err(err("EPERM", "not a temporary graphics file"));
-            }
-            let bytes = read_file(&name, offset, size, max, true);
-            // Only a regular file (not a link to one) is deleted.
-            if std::fs::symlink_metadata(&name).is_ok_and(|m| m.file_type().is_file()) {
-                let _ = std::fs::remove_file(&name);
-            }
-            bytes
-        }
+        Some(b't') => read_temp_file(&name, offset, size, max),
         Some(b's') => read_shm(&name, offset, size, max),
         _ => Err(err("EINVAL", "unknown transmission medium")),
     }
@@ -262,52 +252,148 @@ fn span(total: usize, offset: usize, size: Option<usize>, max: usize) -> Result<
     Ok(len)
 }
 
+#[cfg(unix)]
+fn set_cloexec(fd: std::os::fd::RawFd) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn pread_bounded(
+    fd: std::os::fd::RawFd,
+    offset: usize,
+    len: usize,
+    eof_err: Err,
+    io_err: Err,
+) -> Result<Vec<u8>, Err> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    const CHUNK_READ: usize = 64 * 1024;
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; len.min(CHUNK_READ)];
+    while out.len() < len {
+        let to_read = (len - out.len()).min(buf.len());
+        let off = offset
+            .checked_add(out.len())
+            .and_then(|o| libc::off_t::try_from(o).ok())
+            .ok_or_else(|| err("EINVAL", "offset past the end"))?;
+        let n = loop {
+            let r = unsafe { libc::pread(fd, buf.as_mut_ptr().cast(), to_read, off) };
+            if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break r;
+        };
+        if n < 0 {
+            return Err(io_err);
+        }
+        if n == 0 {
+            return Err(eof_err);
+        }
+        out.extend_from_slice(&buf[..n as usize]);
+    }
+    Ok(out)
+}
+
 /// Reads and unlinks a POSIX shared memory object (`t=s`), as the protocol requires.
 #[cfg(unix)]
 fn read_shm(name: &str, offset: usize, size: Option<usize>, max: usize) -> Result<Vec<u8>, Err> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     let rest = name.strip_prefix('/').unwrap_or(name);
     if rest.is_empty() || name.len() > 255 || rest.contains('/') {
         return Err(err("EINVAL", "bad shared memory name"));
     }
     let cname =
         std::ffi::CString::new(name).map_err(|_| err("EINVAL", "bad shared memory name"))?;
-    let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) };
-    if fd < 0 {
+    let raw_fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) };
+    if raw_fd < 0 {
         return Err(err("EBADF", "cannot open the shared memory"));
     }
-    let result = (|| {
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(fd, &mut st) } != 0 {
-            return Err(err("EBADF", "fstat failed"));
+    struct ShmUnlink<'a>(&'a std::ffi::CStr);
+    impl Drop for ShmUnlink<'_> {
+        fn drop(&mut self) {
+            unsafe {
+                libc::shm_unlink(self.0.as_ptr());
+            }
         }
-        let total = st.st_size.max(0) as usize;
-        let len = span(total, offset, size, max)?;
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let map = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                total,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                fd,
-                0,
-            )
-        };
-        if map == libc::MAP_FAILED {
-            return Err(err("EBADF", "mmap failed"));
-        }
-        let bytes =
-            unsafe { std::slice::from_raw_parts((map as *const u8).add(offset), len) }.to_vec();
-        unsafe { libc::munmap(map, total) };
-        Ok(bytes)
-    })();
-    unsafe {
-        libc::close(fd);
-        libc::shm_unlink(cname.as_ptr());
     }
-    result
+    let _unlink = ShmUnlink(&cname);
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    set_cloexec(fd.as_raw_fd());
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(err("EBADF", "fstat failed"));
+    }
+    let total = usize::try_from(st.st_size).unwrap_or(0);
+    let len = span(total, offset, size, max)?;
+    libc::off_t::try_from(offset).map_err(|_| err("EINVAL", "offset past the end"))?;
+    read_shm_fd(fd.as_raw_fd(), offset, len)
+}
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+fn read_shm_fd(fd: std::os::fd::RawFd, offset: usize, len: usize) -> Result<Vec<u8>, Err> {
+    pread_bounded(
+        fd,
+        offset,
+        len,
+        err("EBADF", "shared memory truncated"),
+        err("EBADF", "cannot read shared memory"),
+    )
+}
+
+// XNU POSIX shared memory objects (`DTYPE_PSXSHM`) return `ESPIPE` on `pread` (and `ENXIO` on
+// `read`), `EINVAL` on `MAP_PRIVATE`, and `EINVAL` on any second `ftruncate` (so concurrent shrink
+// `SIGBUS` cannot happen on Apple). Map only the requested page-aligned window with `MAP_SHARED`
+// and copy via `read_volatile` without creating a `&[u8]` alias over shared memory.
+#[cfg(all(unix, target_vendor = "apple"))]
+fn read_shm_fd(fd: std::os::fd::RawFd, offset: usize, len: usize) -> Result<Vec<u8>, Err> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let Some(page_size) = usize::try_from(page_size).ok().filter(|&p| p > 0) else {
+        return Err(err("EBADF", "cannot read shared memory"));
+    };
+    let delta = offset % page_size;
+    let map_offset = offset - delta;
+    let map_off_t =
+        libc::off_t::try_from(map_offset).map_err(|_| err("EINVAL", "offset past the end"))?;
+    let map_len = delta
+        .checked_add(len)
+        .ok_or_else(|| err("EFBIG", "image data too large"))?;
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            map_off_t,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        return Err(err("EBADF", "cannot read shared memory"));
+    }
+    struct MapGuard(*mut libc::c_void, usize);
+    impl Drop for MapGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::munmap(self.0, self.1);
+            }
+        }
+    }
+    let _guard = MapGuard(map, map_len);
+    let src = unsafe { (map as *const u8).add(delta) };
+    let mut out = Vec::with_capacity(len.min(64 * 1024));
+    for i in 0..len {
+        out.push(unsafe { std::ptr::read_volatile(src.add(i)) });
+    }
+    Ok(out)
 }
 
 /// No shared memory or files to read (the browser client's wasm build, which reads no media).
@@ -316,21 +402,145 @@ fn read_shm(_: &str, _: usize, _: Option<usize>, _: usize) -> Result<Vec<u8>, Er
     Err(err("EBADF", "cannot open the shared memory"))
 }
 
-fn is_temp_graphics_file(path: &str) -> bool {
-    if !path.contains("tty-graphics-protocol") {
-        return false;
-    }
-    let mut dirs = vec![
-        "/tmp/".to_owned(),
-        "/dev/shm/".to_owned(),
-        "/private/tmp/".to_owned(),
-        "/var/folders/".to_owned(),
-        "/private/var/folders/".to_owned(),
+#[cfg(unix)]
+fn clean_abs_path(s: &str) -> bool {
+    s.starts_with('/')
+        && !s.ends_with('/')
+        && !s.contains('\0')
+        && !s[1..]
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+}
+
+#[cfg(unix)]
+fn allowed_temp_roots() -> Vec<(String, std::path::PathBuf)> {
+    let mut candidates: Vec<String> = vec![
+        "/tmp".into(),
+        "/dev/shm".into(),
+        "/private/tmp".into(),
+        "/var/folders".into(),
+        "/private/var/folders".into(),
     ];
     if let Ok(t) = std::env::var("TMPDIR") {
-        dirs.push(if t.ends_with('/') { t } else { format!("{t}/") });
+        let trimmed = t.trim_end_matches('/');
+        if !trimmed.is_empty() && clean_abs_path(trimmed) {
+            candidates.push(trimmed.to_owned());
+        }
     }
-    !path.contains("..") && dirs.iter().any(|d| path.starts_with(d.as_str()))
+    let mut roots = Vec::new();
+    for raw in candidates {
+        let Ok(canon) = std::fs::canonicalize(&raw) else {
+            continue;
+        };
+        if canon == std::path::Path::new("/") {
+            continue;
+        }
+        roots.push((raw, canon));
+    }
+    roots
+}
+
+#[cfg(unix)]
+fn strip_root<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    path.strip_prefix(root)?.strip_prefix('/')
+}
+
+/// Reads and unlinks a temporary graphics file (`t=t`) without traversing intermediate symlinks.
+#[cfg(unix)]
+fn read_temp_file(
+    name: &str,
+    offset: usize,
+    size: Option<usize>,
+    max: usize,
+) -> Result<Vec<u8>, Err> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let not_temp = || err("EPERM", "not a temporary graphics file");
+    if !clean_abs_path(name) {
+        return Err(not_temp());
+    }
+    let matched = allowed_temp_roots().into_iter().find_map(|(raw, canon)| {
+        let rel =
+            strip_root(name, &raw).or_else(|| canon.to_str().and_then(|c| strip_root(name, c)))?;
+        Some((canon, rel.to_owned()))
+    });
+    let Some((canon_root, rel)) = matched else {
+        return Err(not_temp());
+    };
+    let mut comps: Vec<&str> = rel.split('/').collect();
+    let Some(basename) = comps.pop() else {
+        return Err(not_temp());
+    };
+    if !basename.contains("tty-graphics-protocol") {
+        return Err(not_temp());
+    }
+
+    let c_root = std::ffi::CString::new(canon_root.as_os_str().as_encoded_bytes())
+        .map_err(|_| not_temp())?;
+    let root_fd = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(err("EBADF", "cannot open the file"));
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    for comp in comps {
+        let c_comp = std::ffi::CString::new(comp).map_err(|_| not_temp())?;
+        let next = unsafe {
+            libc::openat(
+                dir_fd.as_raw_fd(),
+                c_comp.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if next < 0 {
+            return Err(err("EBADF", "cannot open the file"));
+        }
+        dir_fd = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+
+    let c_base = std::ffi::CString::new(basename).map_err(|_| not_temp())?;
+    let file_fd = unsafe {
+        libc::openat(
+            dir_fd.as_raw_fd(),
+            c_base.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if file_fd < 0 {
+        return Err(err("EBADF", "cannot open the file"));
+    }
+    let file_fd = unsafe { OwnedFd::from_raw_fd(file_fd) };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file_fd.as_raw_fd(), &mut st) } != 0 {
+        return Err(err("EBADF", "cannot stat the file"));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(err("EBADF", "not a regular file"));
+    }
+    let total = if st.st_size < 0 {
+        0
+    } else {
+        usize::try_from(st.st_size).unwrap_or(usize::MAX)
+    };
+    let len = span(total, offset, size, max)?;
+    let bytes = pread_bounded(
+        file_fd.as_raw_fd(),
+        offset,
+        len,
+        err("EBADF", "cannot read the file"),
+        err("EBADF", "cannot read the file"),
+    )?;
+    let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_base.as_ptr(), 0) };
+    Ok(bytes)
+}
+
+#[cfg(not(unix))]
+fn read_temp_file(_: &str, _: usize, _: Option<usize>, _: usize) -> Result<Vec<u8>, Err> {
+    Err(err("EBADF", "cannot open the file"))
 }
 
 /// Whether `path` (absolute, without `.` or `..`) is on or under a forbidden root.
@@ -430,7 +640,7 @@ fn read_file(
     let len = span(total, offset, size, max)?;
     f.seek(std::io::SeekFrom::Start(offset as u64))
         .map_err(|_| err("EBADF", "cannot read the file"))?;
-    let mut buf = Vec::with_capacity(len);
+    let mut buf = Vec::with_capacity(len.min(64 * 1024));
     f.take(len as u64)
         .read_to_end(&mut buf)
         .map_err(|_| err("EBADF", "cannot read the file"))?;
@@ -742,5 +952,264 @@ mod tests {
             r.handle(format!("Ga=t,t=f,i=9,q=2;{name}").as_bytes()),
             Media::Drop
         );
+    }
+
+    #[cfg(unix)]
+    fn create_shm(name: &str, data: &[u8]) {
+        let cname = std::ffi::CString::new(name).unwrap();
+        unsafe {
+            libc::shm_unlink(cname.as_ptr());
+            let fd = libc::shm_open(
+                cname.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            );
+            assert!(fd >= 0, "shm_open {name} failed");
+            if !data.is_empty() {
+                assert_eq!(libc::ftruncate(fd, data.len() as libc::off_t), 0);
+                let map = libc::mmap(
+                    std::ptr::null_mut(),
+                    data.len(),
+                    libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd,
+                    0,
+                );
+                assert_ne!(map, libc::MAP_FAILED);
+                std::ptr::copy_nonoverlapping(data.as_ptr(), map.cast::<u8>(), data.len());
+                libc::munmap(map, data.len());
+            }
+            libc::close(fd);
+        }
+    }
+
+    #[cfg(unix)]
+    fn shm_exists(name: &str) -> bool {
+        let cname = std::ffi::CString::new(name).unwrap();
+        let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) };
+        if fd >= 0 {
+            unsafe { libc::close(fd) };
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_shm_reads_slices_and_unlinks() {
+        let pid = std::process::id();
+        // Keep names short (< 31 chars for macOS PSHMNAMLEN).
+        let n1 = format!("/thurm-shm-{pid}-1");
+        let data: Vec<u8> = (0..100).map(|i| (i * 3) as u8).collect();
+        create_shm(&n1, &data);
+        let got = read_shm(&n1, 0, Some(data.len()), 1024).unwrap();
+        assert_eq!(got, data);
+        assert!(!shm_exists(&n1), "shm object must be unlinked after read");
+
+        // Full read without explicit size (`S` omitted; macOS rounds `st_size` to page size).
+        let n1b = format!("/thurm-shm-{pid}-1b");
+        create_shm(&n1b, &data);
+        let got = read_shm(&n1b, 0, None, 128 * 1024).unwrap();
+        assert!(got.len() >= data.len());
+        assert_eq!(&got[..data.len()], &data[..]);
+        assert!(!shm_exists(&n1b));
+
+        // Offset + size slicing.
+        let n2 = format!("/thurm-shm-{pid}-2");
+        create_shm(&n2, &data);
+        let got = read_shm(&n2, 17, Some(25), 1024).unwrap();
+        assert_eq!(got, &data[17..42]);
+        assert!(!shm_exists(&n2));
+
+        // Empty shm object.
+        let n3 = format!("/thurm-shm-{pid}-3");
+        create_shm(&n3, &[]);
+        assert_eq!(read_shm(&n3, 0, None, 1024).unwrap(), Vec::<u8>::new());
+        assert!(!shm_exists(&n3));
+
+        // Errors (offset past end, max_bytes exceeded) still unlink after opening.
+        let n4 = format!("/thurm-shm-{pid}-4");
+        create_shm(&n4, &data);
+        assert_eq!(
+            read_shm(&n4, 128 * 1024, None, 1024).unwrap_err().0,
+            "EINVAL"
+        );
+        assert!(!shm_exists(&n4));
+
+        let n5 = format!("/thurm-shm-{pid}-5");
+        create_shm(&n5, &data);
+        assert_eq!(read_shm(&n5, 0, None, 10).unwrap_err().0, "EFBIG");
+        assert!(!shm_exists(&n5));
+
+        // Invalid names.
+        assert_eq!(read_shm("/", 0, None, 1024).unwrap_err().0, "EINVAL");
+        assert_eq!(read_shm("/a/b", 0, None, 1024).unwrap_err().0, "EINVAL");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn temp_graphics_file_blocks_symlinks_and_unlinks_only_valid_files() {
+        let pid = std::process::id();
+        let tmp_base = format!("/tmp/thurm-tt-{pid}");
+        let victim_dir = std::env::temp_dir().join(format!("thurm-victim-{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        let _ = std::fs::remove_dir_all(&victim_dir);
+        std::fs::create_dir_all(&tmp_base).unwrap();
+        std::fs::create_dir_all(&victim_dir).unwrap();
+
+        let victim_plain = victim_dir.join("secret.txt");
+        let victim_named = victim_dir.join("tty-graphics-protocol-secret");
+        std::fs::write(&victim_plain, b"TOP_SECRET_1").unwrap();
+        std::fs::write(&victim_named, b"TOP_SECRET_2").unwrap();
+
+        // Symlinked intermediate directory named tty-graphics-protocol -> victim_dir.
+        let sym_dir = format!("{tmp_base}/tty-graphics-protocol");
+        std::os::unix::fs::symlink(&victim_dir, &sym_dir).unwrap();
+
+        let mut r = MediaReader::default();
+
+        // 1. Directory named tty-graphics-protocol containing victim (basename lacks marker): EPERM, untouched.
+        let p1 = format!("{sym_dir}/secret.txt");
+        let res = reply_text(r.handle(format!("Ga=t,t=t,i=1;{}", b64(p1.as_bytes())).as_bytes()));
+        assert!(res.contains("EPERM"), "{res}");
+        assert_eq!(std::fs::read(&victim_plain).unwrap(), b"TOP_SECRET_1");
+
+        // 2. Symlinked intermediate directory with matching basename: EBADF (O_NOFOLLOW), victim untouched.
+        let p2 = format!("{sym_dir}/tty-graphics-protocol-secret");
+        let res = reply_text(r.handle(format!("Ga=t,t=t,i=2;{}", b64(p2.as_bytes())).as_bytes()));
+        assert!(res.contains("EBADF"), "{res}");
+        assert_eq!(std::fs::read(&victim_named).unwrap(), b"TOP_SECRET_2");
+
+        // 3. Symlinked final file inside temp dir: EBADF, neither read nor deleted.
+        let sym_file = format!("{tmp_base}/tty-graphics-protocol-link");
+        std::os::unix::fs::symlink(&victim_named, &sym_file).unwrap();
+        let res =
+            reply_text(r.handle(format!("Ga=t,t=t,i=3;{}", b64(sym_file.as_bytes())).as_bytes()));
+        assert!(res.contains("EBADF"), "{res}");
+        assert!(std::fs::symlink_metadata(&sym_file).is_ok());
+        assert_eq!(std::fs::read(&victim_named).unwrap(), b"TOP_SECRET_2");
+
+        // 4. Real directory named tty-graphics-protocol containing plain file: EPERM, not deleted.
+        let real_marker_dir = format!("{tmp_base}/real-marker");
+        std::fs::create_dir_all(format!("{real_marker_dir}/tty-graphics-protocol")).unwrap();
+        let non_marker_file = format!("{real_marker_dir}/tty-graphics-protocol/victim.txt");
+        std::fs::write(&non_marker_file, b"KEEP_ME").unwrap();
+        let res = reply_text(
+            r.handle(format!("Ga=t,t=t,i=4;{}", b64(non_marker_file.as_bytes())).as_bytes()),
+        );
+        assert!(res.contains("EPERM"), "{res}");
+        assert_eq!(std::fs::read(&non_marker_file).unwrap(), b"KEEP_ME");
+
+        // 5. Path traversal, dots, empty segments, trailing slash, non-temp dir: EPERM.
+        for bad in [
+            format!("{tmp_base}/../thurm-tt-{pid}/tty-graphics-protocol-x"),
+            format!("{tmp_base}/./tty-graphics-protocol-x"),
+            format!("{tmp_base}//tty-graphics-protocol-x"),
+            format!("{tmp_base}/tty-graphics-protocol-x/"),
+            "tty-graphics-protocol-rel".to_owned(),
+            "/var/tmp/tty-graphics-protocol-x".to_owned(),
+        ] {
+            let res =
+                reply_text(r.handle(format!("Ga=t,t=t,i=5;{}", b64(bad.as_bytes())).as_bytes()));
+            assert!(res.contains("EPERM"), "{bad}: {res}");
+        }
+
+        // 6. Failures (EFBIG, EINVAL offset past end, FIFO) must NOT delete the temp file.
+        let fifo = format!("{tmp_base}/tty-graphics-protocol-fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_str()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        let res =
+            reply_text(r.handle(format!("Ga=t,t=t,i=10;{}", b64(fifo.as_bytes())).as_bytes()));
+        assert!(res.contains("EBADF"), "{res}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert!(std::path::Path::new(&fifo).exists());
+
+        let valid_fail = format!("{tmp_base}/tty-graphics-protocol-keep");
+        std::fs::write(&valid_fail, b"0123456789").unwrap();
+        r.set_max_bytes(4);
+        let res =
+            reply_text(r.handle(format!("Ga=t,t=t,i=6;{}", b64(valid_fail.as_bytes())).as_bytes()));
+        assert!(res.contains("EFBIG"), "{res}");
+        assert!(std::path::Path::new(&valid_fail).exists());
+        r.set_max_bytes(1024);
+        let res = reply_text(
+            r.handle(format!("Ga=t,t=t,i=7,O=99;{}", b64(valid_fail.as_bytes())).as_bytes()),
+        );
+        assert!(res.contains("EINVAL"), "{res}");
+        assert!(std::path::Path::new(&valid_fail).exists());
+
+        // 7. Valid regular file directly under /tmp (via /tmp alias) and inside real subdir IS read and deleted.
+        let valid_real = format!("{real_marker_dir}/tty-graphics-protocol-ok");
+        std::fs::write(&valid_real, b"hello-img").unwrap();
+        assert!(matches!(
+            r.handle(format!("Ga=t,t=t,i=8;{}", b64(valid_real.as_bytes())).as_bytes()),
+            Media::Direct(_)
+        ));
+        assert!(!std::path::Path::new(&valid_real).exists());
+
+        // Also via std::env::temp_dir() ($TMPDIR / /var/folders on macOS).
+        let valid_env_dir = std::env::temp_dir().join(format!("thurm-env-tt-{pid}"));
+        std::fs::create_dir_all(&valid_env_dir).unwrap();
+        let valid_env_file = valid_env_dir.join("tty-graphics-protocol-env");
+        std::fs::write(&valid_env_file, b"env-img").unwrap();
+        assert!(matches!(
+            r.handle(
+                format!(
+                    "Ga=t,t=t,i=9;{}",
+                    b64(valid_env_file.to_str().unwrap().as_bytes())
+                )
+                .as_bytes()
+            ),
+            Media::Direct(_)
+        ));
+        assert!(!valid_env_file.exists());
+
+        let _ = std::fs::remove_dir_all(&valid_env_dir);
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        let _ = std::fs::remove_dir_all(&victim_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pread_bounded_reads_multi_chunk_and_handles_truncation() {
+        use std::os::fd::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("thurm-kitty-pread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.bin");
+
+        let data: Vec<u8> = (0..(150 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let eof_err = err("EBADF", "truncated");
+        let io_err = err("EIO", "io");
+
+        assert!(
+            pread_bounded(file.as_raw_fd(), 123, 0, eof_err, io_err)
+                .unwrap()
+                .is_empty()
+        );
+
+        let got = pread_bounded(file.as_raw_fd(), 7_777, 130_000, eof_err, io_err).unwrap();
+        assert_eq!(got, &data[7_777..137_777]);
+
+        // Simulate concurrent truncation before reading past the new end.
+        file.set_len(20_000).unwrap();
+        let res = pread_bounded(file.as_raw_fd(), 10_000, 30_000, eof_err, io_err);
+        assert_eq!(res.unwrap_err(), eof_err);
+
+        let res = pread_bounded(file.as_raw_fd(), 25_000, 16, eof_err, io_err);
+        assert_eq!(res.unwrap_err(), eof_err);
+
+        drop(file);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
