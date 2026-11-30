@@ -1,4 +1,5 @@
 import AppKit
+import Metal
 import QuartzCore
 import QuickLookUI
 import CThurm
@@ -34,6 +35,49 @@ private final class TerminalViewTeardown: @unchecked Sendable {
     }
 }
 
+private struct HoverSpanStamp: Equatable {
+    let row: Int
+    let start: Int
+    let end: Int
+
+    init?(_ span: (row: Int, start: Int, end: Int)?) {
+        guard let span else { return nil }
+        self.row = span.row
+        self.start = span.start
+        self.end = span.end
+    }
+}
+
+private struct RenderStateStamp: Equatable {
+    let snapshotValid: Bool
+    let generation: UInt64
+    let snapshotRevision: UInt64
+    let cols: Int
+    let rows: Int
+    let cursorOn: Bool
+    let focused: Bool
+    let dim: Float
+    let dimFill: Float
+    let flash: Float
+    let hoverLink: UInt16
+    let hoverSpan: HoverSpanStamp?
+    let scrollY: Float
+    let opacity: Float
+    let drawableSize: CGSize
+    let padX: Int
+    let padY: Int
+    let cursorThickness: Int
+    let shaperID: ObjectIdentifier
+    let layerID: ObjectIdentifier
+    let themeVersion: UInt64
+    let themeBackground: UInt32
+    let themeForeground: UInt32
+    let colors: ColorAdjustments
+    let displayP3: Bool
+    let cursorShapeOverride: UInt8?
+    let backgroundInLayer: Bool
+}
+
 /// One terminal pane: a CAMetalLayer backed view that renders the daemon's grid and forwards
 /// keyboard (NSTextInputClient, IME), mouse and scroll input.
 @MainActor
@@ -46,8 +90,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var shaper: FontShaper?
     // DisplayLink / Timer / DispatchWorkItem teardown handles invalidated synchronously in `deinit`.
     private nonisolated(unsafe) var frameLink: CADisplayLink?
-    /// Wakes the paused display link for the next cursor blink phase.
+    /// Wakes the paused display link for the next cursor blink phase or retry backoff.
     private nonisolated(unsafe) var blinkTimer: Timer?
+    private var wakeTimerFireAt: CFTimeInterval = .infinity
+    var linkWakeAtForTesting: CFTimeInterval? {
+        blinkTimer?.isValid == true ? wakeTimerFireAt : nil
+    }
     /// Force a redraw on the next display refresh.
     var needsRender = true {
         didSet { if needsRender { wakeLink() } }
@@ -61,8 +109,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     private(set) var hasDrawn = false
     /// The daemon didn't answer a resize in time: draw the frame we have at the new size.
     private(set) var resizeTimedOut = false
-    // DispatchWorkItem teardown handle cancelled synchronously in `deinit`.
+    // DispatchWorkItem teardown handles cancelled synchronously in `deinit`.
     private nonisolated(unsafe) var resizeFrameTimeout: DispatchWorkItem?
+    private nonisolated(unsafe) var resizeDebounceWork: DispatchWorkItem?
+    private var lastResizeSentAt: CFTimeInterval = 0
+    private(set) var pendingResizeSize: TerminalGridSize?
+    var liveResizeOverrideForTesting: Bool?
+    private var resizeEndedNeedsTransaction = false
+    private var lastDrawnStamp: RenderStateStamp?
     /// Counts delivered window notifications (used by tests to guard against duplicate observers).
     private(set) var windowNotificationCount = 0
     private(set) var cols = 0
@@ -179,6 +233,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         frameLink?.invalidate()
         blinkTimer?.invalidate()
         resizeFrameTimeout?.cancel()
+        resizeDebounceWork?.cancel()
         NotificationCenter.default.removeObserver(self)
         let state = teardown.take()
         for url in state.ownedURLs { try? FileManager.default.removeItem(at: url) }
@@ -206,15 +261,15 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         layer.device = MetalContext.shared?.device
         layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true
-        // Present as soon as a frame is drawn instead of on the next vsync (Alacritty's
-        // `SwapInterval::DontWait`); pacing comes from `scheduleRender`.
-        layer.displaySyncEnabled = !Perf.tickRendering
-        // The image, its base fill and the pane header must change together.
-        layer.presentsWithTransaction = true
-        // Transparent Metal contents sit over the layer's background. Even an opaque window
-        // must composite these two: marking the drawable opaque would discard its alpha.
-        layer.isOpaque = false
+        // Present as soon as a frame is drawn instead of on the next vsync; pacing comes from
+        // `frameArrived`. `THURM_RENDER=tick` enables display-link sync for A/B comparison.
+        layer.displaySyncEnabled = Perf.tickRendering
+        // Steady-state frames present asynchronously; transitions enable transaction presentation.
+        layer.presentsWithTransaction = false
         let cfg = SessionManager.shared.config
+        // Opaque panes skip alpha blending via direct scanout (`backgroundInLayer: false`);
+        // translucent panes clear transparent over `layer.backgroundColor`.
+        layer.isOpaque = cfg.opacity >= 1.0
         layer.backgroundColor = colorFromRGB(cfg.theme.background, alpha: cfg.opacity).cgColor
         layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         layer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
@@ -336,8 +391,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         frameLink = nil
         guard let window = window else {
             removeWindowObservers()
-            blinkTimer?.invalidate()
-            blinkTimer = nil
+            invalidateWakeTimer()
+            lastDrawnStamp = nil
             updateSubscription()
             return
         }
@@ -376,6 +431,16 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         metalLayer?.contentsAreFlipped() == true ? .bottomLeft : .topLeft
     }
 
+    private var isLiveResizing: Bool {
+        liveResizeOverrideForTesting ?? (inLiveResize || (container?.isInteractivelyResizing ?? false))
+    }
+
+    private func cancelResizeDebounce() {
+        resizeDebounceWork?.cancel()
+        resizeDebounceWork = nil
+        pendingResizeSize = nil
+    }
+
     override func setFrameSize(_ newSize: NSSize) {
         let changed = newSize != frame.size
         if !holdGridSize && !waitingForResizeFrame {
@@ -387,12 +452,37 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             layoutOverlays()
             return
         }
-        updateGridSize()
+        let live = isLiveResizing
+        updateGridSize(immediate: !live || !hasDrawn)
+        if live && hasDrawn && pendingResizeSize != nil {
+            layoutOverlays()
+            needsRender = true
+            return
+        }
         updateDrawableSize()
         layoutOverlays()
         needsRender = true
         // Draw only when the grid matches the new size. Keep the last image while waiting.
         if changed, window != nil, subscribed, !isHiddenOrHasHiddenAncestor { renderNow() }
+    }
+
+    override func viewDidEndLiveResize() {
+        super.viewDidEndLiveResize()
+        endInteractiveResize()
+    }
+
+    func endInteractiveResize() {
+        let hadPending = pendingResizeSize != nil || resizeDebounceWork != nil
+        updateGridSize(immediate: true)
+        updateDrawableSize()
+        layoutOverlays()
+        needsRender = true
+        if hadPending || waitingForResizeFrame || lastDrawnStamp?.drawableSize != metalLayer?.drawableSize {
+            resizeEndedNeedsTransaction = true
+            if window != nil, subscribed, !isHiddenOrHasHiddenAncestor {
+                renderNow()
+            }
+        }
     }
 
     /// Stops rendering and unsubscribes (pane closed or tab closing).
@@ -403,6 +493,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         }
         resizeFrameTimeout?.cancel()
         resizeFrameTimeout = nil
+        cancelResizeDebounce()
+        lastDrawnStamp = nil
+        resizeEndedNeedsTransaction = false
         if !holdGridSize {
             waitingForResizeFrame = false
             resizeTimedOut = false
@@ -410,8 +503,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         removeWindowObservers()
         frameLink?.invalidate()
         frameLink = nil
-        blinkTimer?.invalidate()
-        blinkTimer = nil
+        invalidateWakeTimer()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
     }
 
@@ -432,6 +524,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         subscribed = false
         reportedSize = nil
         reportedFocus = nil
+        lastDrawnStamp = nil
         renderer.resetImages()
         updateSubscription()
         updateLinkState()
@@ -441,6 +534,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     /// Font or config change: new metrics, new grid size.
     func metricsChanged() {
         shaper = nil
+        lastDrawnStamp = nil
         updateScale()
         updateMarkedTextOverlay()
     }
@@ -484,7 +578,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         }
     }
 
-    private func updateGridSize() {
+    private func updateGridSize(immediate: Bool = true) {
         guard !holdGridSize else { return }
         guard let s = shaper, bounds.width > 1, bounds.height > 1, window != nil, !isHiddenOrHasHiddenAncestor else { return }
         let size = TerminalGridSize.compute(boundsSize: bounds.size, scale: backingScale,
@@ -492,22 +586,57 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
                                             cellWidth: s.cellWidth, cellHeight: s.cellHeight)
         cols = size.cols
         rows = size.rows
-        if size != reportedSize && subscribed {
-            reportedSize = size
-            let alreadySized = renderer.snapshot.valid
-                && renderer.snapshot.cols == size.cols && renderer.snapshot.rows == size.rows
-            if alreadySized {
-                waitingForResizeFrame = false
-                resizeTimedOut = false
-                resizeFrameTimeout?.cancel()
-                resizeFrameTimeout = nil
-            } else {
-                waitingForResizeFrame = true
-                scheduleResizeFrameTimeout()
-            }
-            Core.shared.resize(pane, cols: size.cols, rows: size.rows,
-                               cellWidth: size.cellWidth, cellHeight: size.cellHeight)
+        guard subscribed else { return }
+        if size == reportedSize {
+            cancelResizeDebounce()
+            return
         }
+        if immediate || !hasDrawn || reportedSize == nil {
+            cancelResizeDebounce()
+            applyGridSize(size)
+            return
+        }
+        pendingResizeSize = size
+        if resizeDebounceWork == nil {
+            let delay = max(0, (lastResizeSentAt + 0.060) - CACurrentMediaTime())
+            if delay <= 0.001 {
+                pendingResizeSize = nil
+                applyGridSize(size)
+            } else {
+                let work = DispatchWorkItem { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self else { return }
+                        self.resizeDebounceWork = nil
+                        guard self.subscribed, !self.holdGridSize, let pending = self.pendingResizeSize else { return }
+                        self.pendingResizeSize = nil
+                        if pending != self.reportedSize {
+                            self.applyGridSize(pending)
+                        }
+                    }
+                }
+                resizeDebounceWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int((delay * 1000).rounded(.up))),
+                                              execute: work)
+            }
+        }
+    }
+
+    private func applyGridSize(_ size: TerminalGridSize) {
+        reportedSize = size
+        lastResizeSentAt = CACurrentMediaTime()
+        let alreadySized = renderer.snapshot.valid
+            && renderer.snapshot.cols == size.cols && renderer.snapshot.rows == size.rows
+        if alreadySized {
+            waitingForResizeFrame = false
+            resizeTimedOut = false
+            resizeFrameTimeout?.cancel()
+            resizeFrameTimeout = nil
+        } else {
+            waitingForResizeFrame = true
+            scheduleResizeFrameTimeout()
+        }
+        Core.shared.resize(pane, cols: size.cols, rows: size.rows,
+                           cellWidth: size.cellWidth, cellHeight: size.cellHeight)
     }
 
     /// A resize the daemon never answers (busy, or gone) must not leave the old frame on
@@ -545,7 +674,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             let alreadySized = cols > 0 && rows > 0 && renderer.snapshot.valid
                 && renderer.snapshot.cols == cols && renderer.snapshot.rows == rows
             if alreadySized, !holdGridSize, bounds.width > 1, bounds.height > 1, !inLiveResize, !Perf.tickRendering {
-                _ = Core.shared.takeDirty(pane)
                 renderNow()
             } else {
                 wakeLink()
@@ -555,6 +683,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             Core.shared.unsubscribe(pane)
             resizeFrameTimeout?.cancel()
             resizeFrameTimeout = nil
+            cancelResizeDebounce()
             if !holdGridSize {
                 waitingForResizeFrame = false
                 resizeTimedOut = false
@@ -636,54 +765,65 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         link.isPaused = false
     }
 
-    /// True while the next refresh has work: a pending draw, scroll or animation, or a renderer
-    /// retry waiting to come due (ticks without drawing until then).
+    private func invalidateWakeTimer() {
+        blinkTimer?.invalidate()
+        blinkTimer = nil
+        wakeTimerFireAt = .infinity
+    }
+
+    /// True while the next refresh has work: a pending draw, scroll, animation, or due retry.
     private var wantsTick: Bool {
-        needsRender || wheelState.pending != nil || smoothScroll.active || flashStart > 0 || renderer.wantsAnotherFrame
-            || renderer.retryAt != nil || !dimTween.isFinished(at: CACurrentMediaTime())
+        needsRender || wheelState.pending != nil || smoothScroll.active || flashStart > 0
+            || renderer.wantsAnotherFrame || !dimTween.isFinished(at: CACurrentMediaTime())
     }
 
     /// Pauses the display link when nothing animates, so an idle pane costs no wakeups. New
     /// output is drawn by `frameArrived`; input, focus and visibility changes wake the link;
-    /// a one-shot timer wakes it for the next cursor blink.
+    /// a one-shot timer wakes it for the next cursor blink or allocation retry.
     private func updateLinkState() {
         guard let link = frameLink else { return }
         guard window != nil, subscribed, !isHiddenOrHasHiddenAncestor else {
             link.isPaused = true
-            blinkTimer?.invalidate()
-            blinkTimer = nil
+            invalidateWakeTimer()
             return
         }
         if Perf.tickRendering || wantsTick {
             link.isPaused = false
-            blinkTimer?.invalidate()
-            blinkTimer = nil
+            invalidateWakeTimer()
             return
         }
         link.isPaused = true
+        let now = CACurrentMediaTime()
+        var wakeAt = renderer.retryAt
         let blinking = config.cursorBlink || renderer.snapshot.info.cursor_blinking
-        guard blinking, isKeyFocused else {
-            blinkTimer?.invalidate()
-            blinkTimer = nil
+        if blinking && isKeyFocused {
+            let blinkAt = now + TerminalRenderPolicy.nextBlinkDelay(elapsed: now - blinkEpoch)
+            wakeAt = min(wakeAt ?? blinkAt, blinkAt)
+        }
+        guard let wakeAt else {
+            invalidateWakeTimer()
             return
         }
-        // An early wake is harmless: the tick finds no phase change and schedules again.
-        if blinkTimer?.isValid == true { return }
-        let elapsed = CACurrentMediaTime() - blinkEpoch
-        let next = TerminalRenderPolicy.nextBlinkDelay(elapsed: elapsed)
-        let timer = Timer(timeInterval: next + 0.001, repeats: false) { [weak self] _ in
-            MainActor.assumeIsolated { self?.wakeLink() }
+        let fireAt = wakeAt + 0.002
+        // An early wake is harmless: keep an existing timer if it fires no later than needed.
+        if blinkTimer?.isValid == true, wakeTimerFireAt <= fireAt { return }
+        invalidateWakeTimer()
+        let timer = Timer(timeInterval: max(0, fireAt - now), repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.wakeTimerFireAt = .infinity
+                self?.wakeLink()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         blinkTimer = timer
+        wakeTimerFireAt = fireAt
     }
 
     @objc private func displayTick(_ link: CADisplayLink) {
         guard window != nil, subscribed, !isHiddenOrHasHiddenAncestor else {
             // Nothing to draw until the pane is shown again, which wakes the link.
             link.isPaused = true
-            blinkTimer?.invalidate()
-            blinkTimer = nil
+            invalidateWakeTimer()
             return
         }
         defer { updateLinkState() }
@@ -700,7 +840,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             }
             render = true
         }
-        if Core.shared.takeDirty(pane) { render = true }
+        if Core.shared.isDirty(pane) { render = true }
 
         let now = CACurrentMediaTime()
         let blinking = config.cursorBlink || renderer.snapshot.info.cursor_blinking
@@ -732,9 +872,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     private var renderScheduled = false
 
     /// A new frame arrived from the daemon. Draw it now if the last draw was at least one
-    /// refresh interval ago, else at the end of that interval (Alacritty's `FrameTimer`), so
-    /// output shows up without waiting for the next display-link tick.
+    /// refresh interval ago, else at the end of that interval, so output shows up without
+    /// waiting for the next display-link tick.
     func frameArrived() {
+        Core.shared.clearScheduledDirty(pane)
         guard !Perf.tickRendering else {
             wakeLink()
             return
@@ -743,7 +884,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         let fps = Double(window?.screen?.maximumFramesPerSecond ?? 60)
         let wait = lastRenderTime + 1 / max(30, fps) - CACurrentMediaTime()
         if wait <= 0.0005 {
-            if Core.shared.takeDirty(pane) { renderNow() }
+            if Core.shared.isDirty(pane) || needsRender { renderNow() }
             return
         }
         renderScheduled = true
@@ -752,15 +893,16 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
                 guard let self else { return }
                 self.renderScheduled = false
                 guard self.window != nil, self.subscribed, !self.isHiddenOrHasHiddenAncestor else { return }
-                if Core.shared.takeDirty(self.pane) { self.renderNow() }
+                if Core.shared.isDirty(self.pane) || self.needsRender { self.renderNow() }
             }
         }
     }
 
     func renderNow() {
-        lastRenderTime = CACurrentMediaTime()
-        let perfStart = Perf.enabled ? CACurrentMediaTime() : 0
-        defer { if Perf.enabled { Perf.shared.rendered(pane: pane, start: perfStart, generation: renderer.snapshot.info.generation) } }
+        let now = CACurrentMediaTime()
+        lastRenderTime = now
+        let perfEnabled = Perf.enabled
+        let perfStart = perfEnabled ? now : 0
         needsRender = false
         guard let layer = metalLayer else { return }
         // A blinking cursor or an animation may have started with this frame.
@@ -768,7 +910,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         if shaper == nil { updateScale() }
         guard let s = shaper else { return }
         let oldCursor = (renderer.snapshot.info.cursor_col, renderer.snapshot.info.cursor_row)
-        let perfGrid = Perf.enabled ? CACurrentMediaTime() : 0
+        let perfGrid = perfEnabled ? CACurrentMediaTime() : 0
+        _ = Core.shared.consumeDirty(pane)
         if renderer.snapshot.update(pane: pane) { accessibilityGridChanged() }
         // A previous resize can still be in flight when another layout change occurs. A held
         // grid draws whatever snapshot it has: its drawable keeps the size that snapshot had.
@@ -785,11 +928,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             needsRender = true
             return
         }
+        let wasWaitingForResize = waitingForResizeFrame
+        var resizeSettled = false
         // A held grid keeps its drawable too: frames still draw (new output, the dim easing
         // in or out during a layout move) at the held size, pinned to the top left.
         if waitingForResizeFrame && !holdGridSize {
             if sized || resizeTimedOut {
                 waitingForResizeFrame = false
+                resizeSettled = true
                 resizeFrameTimeout?.cancel()
                 resizeFrameTimeout = nil
                 updateDrawableSize()
@@ -802,22 +948,77 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
                 updateDrawableSize()
             }
         }
-        let perfDraw = Perf.enabled ? CACurrentMediaTime() : 0
+        let perfDraw = perfEnabled ? CACurrentMediaTime() : 0
 
+        let frameNow = CACurrentMediaTime()
         var flash: Float = 0
         if flashStart > 0 {
-            let t = (CACurrentMediaTime() - flashStart) / 0.25
+            let t = (frameNow - flashStart) / 0.25
             if t >= 1 {
                 flashStart = 0
             } else {
                 flash = Float(max(0, 1 - Motion.curve.value(at: t)))
             }
         }
-        let dim = dimValue(at: CACurrentMediaTime())
+        let dim = dimValue(at: frameNow)
         let opacity = Float((window?.windowController as? TerminalWindowController)?.opacity ?? config.opacity)
+        let opaqueLayer = opacity >= 1.0
+        let backgroundInLayer = !opaqueLayer
+        let cursorThickness = max(1, Int((config.cursorThickness * backingScale).rounded()))
+        let dimFill = ChromePalette.dimFill(dim: config.unfocusedSplitDim, isDark: config.theme.isDark)
+        let scrollY = smoothScrollY
+        let colors = config.colorAdjustments
+        let stamp = RenderStateStamp(
+            snapshotValid: renderer.snapshot.valid,
+            generation: renderer.snapshot.info.generation,
+            snapshotRevision: renderer.snapshot.revision,
+            cols: renderer.snapshot.cols,
+            rows: renderer.snapshot.rows,
+            cursorOn: lastBlinkOn,
+            focused: isKeyFocused,
+            dim: dim,
+            dimFill: dimFill,
+            flash: flash,
+            hoverLink: hoverLink,
+            hoverSpan: HoverSpanStamp(hoverSpan),
+            scrollY: scrollY,
+            opacity: opacity,
+            drawableSize: layer.drawableSize,
+            padX: padXPixels,
+            padY: padYPixels,
+            cursorThickness: cursorThickness,
+            shaperID: ObjectIdentifier(s),
+            layerID: ObjectIdentifier(layer),
+            themeVersion: SessionManager.shared.configGeneration,
+            themeBackground: config.theme.background,
+            themeForeground: config.theme.foreground,
+            colors: colors,
+            displayP3: config.displayP3,
+            cursorShapeOverride: nil,
+            backgroundInLayer: backgroundInLayer
+        )
+        if hasDrawn, !renderer.wantsAnotherFrame, !resizeSettled, !resizeEndedNeedsTransaction, stamp == lastDrawnStamp {
+            if perfEnabled {
+                Perf.shared.skippedClean(pane: pane)
+            }
+            return
+        }
+
         let space = config.displayP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB
-        if layer.colorspace?.name != space { layer.colorspace = CGColorSpace(name: space) }
-        let params = RenderParams(pane: pane,
+        let opaqueChanged = layer.isOpaque != opaqueLayer
+        let colorspaceChanged = layer.colorspace?.name != space
+        let generation = renderer.snapshot.info.generation
+        let paneKey = pane
+        let submitHandler: (@MainActor (MTLCommandBuffer, any CAMetalDrawable) -> Void)?
+        if perfEnabled {
+            submitHandler = { commands, drawable in
+                Perf.shared.attachHandlers(pane: paneKey, generation: generation,
+                                           renderStart: perfStart, commands: commands, drawable: drawable)
+            }
+        } else {
+            submitHandler = nil
+        }
+        let params = RenderParams(pane: paneKey,
                                   shaper: s,
                                   padX: padXPixels,
                                   padY: padYPixels,
@@ -825,41 +1026,66 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
                                   viewportHeight: Int(layer.drawableSize.height),
                                   focused: isKeyFocused,
                                   cursorOn: lastBlinkOn,
-                                  cursorThickness: max(1, Int((config.cursorThickness * backingScale).rounded())),
+                                  cursorThickness: cursorThickness,
                                   dim: dim,
-                                  dimFill: ChromePalette.dimFill(dim: config.unfocusedSplitDim,
-                                                                 isDark: config.theme.isDark),
+                                  dimFill: dimFill,
                                   flash: flash,
                                   opacity: opacity,
                                   themeBackground: config.theme.background,
                                   themeForeground: config.theme.foreground,
                                   hoverLink: hoverLink,
                                   hoverSpan: hoverSpan,
-                                  scrollY: smoothScrollY,
-                                  colors: config.colorAdjustments,
-                                  backgroundInLayer: true)
+                                  scrollY: scrollY,
+                                  colors: colors,
+                                  backgroundInLayer: backgroundInLayer,
+                                  onSubmit: submitHandler)
+        let surfaceVec = renderer.surfaceColor(params: params)
+        let components = [CGFloat(surfaceVec.x), CGFloat(surfaceVec.y), CGFloat(surfaceVec.z), CGFloat(surfaceVec.w)]
+        let background = NSColor(colorSpace: config.displayP3 ? .displayP3 : .sRGB,
+                                 components: components, count: 4)
+        let surfaceColorChanged = surfaceColorDrawn != background
+        let drawableSizeChanged = lastDrawnStamp?.drawableSize != layer.drawableSize
+        let needsTransaction = !hasDrawn
+            || isLiveResizing
+            || holdGridSize
+            || wasWaitingForResize
+            || resizeSettled
+            || resizeEndedNeedsTransaction
+            || surfaceColorChanged
+            || drawableSizeChanged
+            || opaqueChanged
+            || colorspaceChanged
+        if layer.presentsWithTransaction != needsTransaction {
+            layer.presentsWithTransaction = needsTransaction
+        }
         if renderer.draw(layer: layer, params: params) {
-            let color = renderer.surfaceColor(params: params)
-            let components = [CGFloat(color.x), CGFloat(color.y), CGFloat(color.z), CGFloat(color.w)]
-            let background = NSColor(colorSpace: config.displayP3 ? .displayP3 : .sRGB,
-                                     components: components, count: 4)
-            let changed = surfaceColorDrawn != background
-            // A submitted image can reach the compositor after its new bounds. This fill
-            // always covers those bounds, so an expanding pane never exposes the window's
-            // different background. The transparent Metal clear avoids double opacity.
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer.backgroundColor = background.cgColor
-            CATransaction.commit()
+            if opaqueChanged {
+                layer.isOpaque = opaqueLayer
+            }
+            if colorspaceChanged {
+                layer.colorspace = CGColorSpace(name: space)
+            }
+            if surfaceColorChanged {
+                // A submitted image can reach the compositor after its new bounds. This fill
+                // always covers those bounds, so an expanding pane never exposes the window's
+                // different background. When opacity < 1, transparent Metal clear avoids double opacity.
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.backgroundColor = background.cgColor
+                CATransaction.commit()
+                surfaceColorDrawn = background
+                onSurfaceDrawn?()
+            }
             hasDrawn = true
             dimDrawn = dim
-            surfaceColorDrawn = background
-            if changed { onSurfaceDrawn?() }
+            lastDrawnStamp = stamp
+            resizeEndedNeedsTransaction = false
+            if perfEnabled {
+                Perf.shared.split(pane: pane, update: perfDraw - perfGrid, draw: CACurrentMediaTime() - perfDraw)
+                Perf.shared.rendered(pane: pane, start: perfStart, generation: generation)
+            }
         } else {
             needsRender = true
-        }
-        if Perf.enabled {
-            Perf.shared.split(pane: pane, update: perfDraw - perfGrid, draw: CACurrentMediaTime() - perfDraw)
         }
 
         let newCursor = (renderer.snapshot.info.cursor_col, renderer.snapshot.info.cursor_row)

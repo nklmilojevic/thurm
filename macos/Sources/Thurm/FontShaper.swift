@@ -44,12 +44,6 @@ struct ShapedGlyph: Sendable {
     var span: UInt8 = 0
 }
 
-/// Cache key for shaped rows: per cell scalar + style bits, plus grapheme clusters.
-struct ShapeKey: Hashable, Sendable {
-    var cells: [UInt32]
-    var clusters: [Int: String]
-}
-
 /// Fonts, cell metrics, shaping (CoreText, with ligatures and fallback) and the glyph atlas for
 /// one backing scale factor. All metrics are in device pixels.
 final class FontShaper: MacOSMainActor {
@@ -93,7 +87,13 @@ final class FontShaper: MacOSMainActor {
     func purgeCaches() {
         rowCache.removeAll(keepingCapacity: false)
         oldRowCache.removeAll(keepingCapacity: false)
+        rowCacheEntryCount = 0
+        oldRowCacheEntryCount = 0
         rowCacheBytes = 0
+        scratchKey.removeAll(keepingCapacity: false)
+        scratchUnits.removeAll(keepingCapacity: false)
+        scratchMap.removeAll(keepingCapacity: false)
+        scratchBlankAfter.removeAll(keepingCapacity: false)
         boxCache.removeAll(keepingCapacity: false)
     }
 
@@ -133,14 +133,42 @@ final class FontShaper: MacOSMainActor {
     private var fontIndex: [String: Int] = [:]
     /// Font ids of the Nerd Font symbols fallback (their glyphs are fitted to the cell).
     private var symbolFonts: Set<Int> = []
+    private struct CachedRow {
+        let cells: [UInt32]
+        let clusters: [Int: String]
+        let glyphs: [ShapedGlyph]
+        let bytes: Int
+    }
+
+    private struct RowBucket {
+        var first: CachedRow
+        var overflow: [CachedRow] = []
+    }
+
     /// Shaped rows, two generations: when the current one fills up (by rows or by bytes) it
     /// becomes the old one, and rows still in use move back on their next hit (an LRU without
     /// the bookkeeping).
-    private var rowCache: [ShapeKey: [ShapedGlyph]] = [:]
-    private var oldRowCache: [ShapeKey: [ShapedGlyph]] = [:]
+    private var rowCache: [Int: RowBucket] = [:]
+    private var oldRowCache: [Int: RowBucket] = [:]
+    private var rowCacheEntryCount = 0
+    private var oldRowCacheEntryCount = 0
     private var rowCacheBytes = 0
+    private var scratchKey: [UInt32] = []
+    private var scratchUnits: [UniChar] = []
+    private var scratchMap: [Int] = []
+    private var scratchBlankAfter: [Bool] = []
     nonisolated private static let rowCacheGeneration = 4096
     nonisolated private static let rowCacheGenerationBytes = 6 << 20
+
+    internal var rowCacheCountForTesting: Int { rowCacheEntryCount }
+    internal var oldRowCacheCountForTesting: Int { oldRowCacheEntryCount }
+    internal func rotateRowCacheForTesting() {
+        oldRowCache = rowCache
+        oldRowCacheEntryCount = rowCacheEntryCount
+        rowCache = [:]
+        rowCacheEntryCount = 0
+        rowCacheBytes = 0
+    }
     private var boxCache: [UInt32: [BoxRect]] = [:]
     private let fontAttributeKey = NSAttributedString.Key(rawValue: kCTFontAttributeName as String)
 
@@ -434,44 +462,94 @@ final class FontShaper: MacOSMainActor {
         return ch
     }
 
+    private func matches(_ entry: CachedRow, cells: [UInt32], clusters: [Int: String]) -> Bool {
+        guard entry.cells.count == cells.count else { return false }
+        let sameCells = cells.withUnsafeBytes { a in
+            entry.cells.withUnsafeBytes { b in
+                guard a.count == b.count else { return false }
+                if a.count == 0 { return true }
+                return memcmp(a.baseAddress!, b.baseAddress!, a.count) == 0
+            }
+        }
+        guard sameCells else { return false }
+        if clusters.isEmpty && entry.clusters.isEmpty { return true }
+        return entry.clusters == clusters
+    }
+
     /// Shapes one grid row. Cached by content, so unchanged rows are not reshaped.
     func shapeRow(_ cells: UnsafeBufferPointer<thurm_cell>, clusters: [Int: String]) -> [ShapedGlyph] {
         let cols = cells.count
-        var key: [UInt32] = []
-        key.reserveCapacity(cols)
+        scratchKey.removeAll(keepingCapacity: true)
+        if scratchKey.capacity < cols { scratchKey.reserveCapacity(cols) }
         var anyText = !clusters.isEmpty
         for c in 0..<cols {
             let cell = cells[c]
             if cell.flags & CellFlag.wideSpacer != 0 {
-                key.append(0xFFFF_FFFF)
+                scratchKey.append(0xFFFF_FFFF)
                 continue
             }
             let scalar = FontShaper.shapedScalar(cell)
             if scalar != 32 { anyText = true }
             let style = UInt32(cell.flags & 3)
             let wide: UInt32 = (cell.flags & CellFlag.wide) != 0 ? (1 << 23) : 0
-            key.append(scalar | (style << 21) | wide)
+            scratchKey.append(scalar | (style << 21) | wide)
         }
         if !anyText { return [] }
-        let shapeKey = ShapeKey(cells: key, clusters: clusters)
-        if let hit = rowCache[shapeKey] { return hit }
-        if let hit = oldRowCache.removeValue(forKey: shapeKey) {
-            storeRow(shapeKey, hit)
-            return hit
+
+        var hasher = Hasher()
+        hasher.combine(cols)
+        scratchKey.withUnsafeBytes { hasher.combine(bytes: $0) }
+        if !clusters.isEmpty { hasher.combine(clusters) }
+        let hash = hasher.finalize()
+
+        if let bucket = rowCache[hash] {
+            if matches(bucket.first, cells: scratchKey, clusters: clusters) {
+                return bucket.first.glyphs
+            }
+            for entry in bucket.overflow where matches(entry, cells: scratchKey, clusters: clusters) {
+                return entry.glyphs
+            }
+        }
+        if var bucket = oldRowCache[hash] {
+            if matches(bucket.first, cells: scratchKey, clusters: clusters) {
+                let hit = bucket.first
+                if bucket.overflow.isEmpty {
+                    oldRowCache.removeValue(forKey: hash)
+                } else {
+                    bucket.first = bucket.overflow.removeFirst()
+                    oldRowCache[hash] = bucket
+                }
+                oldRowCacheEntryCount = max(0, oldRowCacheEntryCount - 1)
+                storeRow(hash, hit)
+                return hit.glyphs
+            }
+            if let idx = bucket.overflow.firstIndex(where: { matches($0, cells: scratchKey, clusters: clusters) }) {
+                let hit = bucket.overflow.remove(at: idx)
+                oldRowCache[hash] = bucket
+                oldRowCacheEntryCount = max(0, oldRowCacheEntryCount - 1)
+                storeRow(hash, hit)
+                return hit.glyphs
+            }
         }
 
         var out: [ShapedGlyph] = []
-        var units: [UniChar] = []
-        var map: [Int] = []
         var runStyle = -1
-        var blankAfter = [Bool](repeating: false, count: cols)
-        for c in 0..<max(0, cols - 1) {
-            let next = cells[c + 1]
-            blankAfter[c] = next.flags & CellFlag.wideSpacer == 0 && FontShaper.shapedScalar(next) == 32
-                && clusters[c + 1] == nil
+        scratchBlankAfter.removeAll(keepingCapacity: true)
+        if scratchBlankAfter.capacity < cols { scratchBlankAfter.reserveCapacity(cols) }
+        for c in 0..<cols {
+            if c + 1 < cols {
+                let next = cells[c + 1]
+                scratchBlankAfter.append(next.flags & CellFlag.wideSpacer == 0
+                    && FontShaper.shapedScalar(next) == 32
+                    && clusters[c + 1] == nil)
+            } else {
+                scratchBlankAfter.append(false)
+            }
         }
-        units.reserveCapacity(cols + 8)
-        map.reserveCapacity(cols + 8)
+        scratchUnits.removeAll(keepingCapacity: true)
+        scratchMap.removeAll(keepingCapacity: true)
+        if scratchUnits.capacity < cols + 8 { scratchUnits.reserveCapacity(cols + 8) }
+        if scratchMap.capacity < cols + 8 { scratchMap.reserveCapacity(cols + 8) }
 
         for c in 0..<cols {
             let cell = cells[c]
@@ -481,47 +559,65 @@ final class FontShaper: MacOSMainActor {
             let blank = scalar == 32 && cluster == nil
             if blank {
                 // Spaces never break a style run.
-                units.append(32)
-                map.append(c)
+                scratchUnits.append(32)
+                scratchMap.append(c)
                 continue
             }
             let style = Int(cell.flags & 3)
             if style != runStyle {
-                if runStyle >= 0 { shapeRun(units, map, style: runStyle, blankAfter: blankAfter, into: &out) }
-                units.removeAll(keepingCapacity: true)
-                map.removeAll(keepingCapacity: true)
+                if runStyle >= 0 {
+                    shapeRun(scratchUnits, scratchMap, style: runStyle, blankAfter: scratchBlankAfter, into: &out)
+                }
+                scratchUnits.removeAll(keepingCapacity: true)
+                scratchMap.removeAll(keepingCapacity: true)
                 runStyle = style
             }
             if let cluster = cluster {
                 for u in cluster.utf16 {
-                    units.append(u)
-                    map.append(c)
+                    scratchUnits.append(u)
+                    scratchMap.append(c)
                 }
             } else if let us = Unicode.Scalar(scalar) {
-                for u in String(Character(us)).utf16 {
-                    units.append(u)
-                    map.append(c)
+                for u in us.utf16 {
+                    scratchUnits.append(u)
+                    scratchMap.append(c)
                 }
             }
         }
-        if runStyle >= 0 { shapeRun(units, map, style: runStyle, blankAfter: blankAfter, into: &out) }
+        if runStyle >= 0 {
+            shapeRun(scratchUnits, scratchMap, style: runStyle, blankAfter: scratchBlankAfter, into: &out)
+        }
 
-        storeRow(shapeKey, out)
+        let keyCopy = Array(scratchKey)
+        let bytes = keyCopy.count * 4 + clusters.count * 32
+            + out.count * MemoryLayout<ShapedGlyph>.stride + 96
+        storeRow(hash, CachedRow(cells: keyCopy, clusters: clusters, glyphs: out, bytes: bytes))
         return out
     }
 
-    private func storeRow(_ key: ShapeKey, _ glyphs: [ShapedGlyph]) {
-        // Rough size: key cells, cluster strings, shaped glyphs and per-entry overhead.
-        let bytes = key.cells.count * 4 + key.clusters.count * 32
-            + glyphs.count * MemoryLayout<ShapedGlyph>.stride + 96
-        if rowCache.count >= FontShaper.rowCacheGeneration
-            || rowCacheBytes + bytes > FontShaper.rowCacheGenerationBytes {
+    private func storeRow(_ hash: Int, _ entry: CachedRow) {
+        if rowCacheEntryCount >= FontShaper.rowCacheGeneration
+            || rowCacheBytes + entry.bytes > FontShaper.rowCacheGenerationBytes {
             oldRowCache = rowCache
+            oldRowCacheEntryCount = rowCacheEntryCount
             rowCache = [:]
+            rowCacheEntryCount = 0
             rowCacheBytes = 0
         }
-        rowCache[key] = glyphs
-        rowCacheBytes += bytes
+        if var bucket = rowCache[hash] {
+            if matches(bucket.first, cells: entry.cells, clusters: entry.clusters) {
+                return
+            }
+            if bucket.overflow.contains(where: { matches($0, cells: entry.cells, clusters: entry.clusters) }) {
+                return
+            }
+            bucket.overflow.append(entry)
+            rowCache[hash] = bucket
+        } else {
+            rowCache[hash] = RowBucket(first: entry)
+        }
+        rowCacheEntryCount += 1
+        rowCacheBytes += entry.bytes
     }
 
     /// Shapes one run of identically styled text. `map[i]` is the column of UTF-16 unit `i`.

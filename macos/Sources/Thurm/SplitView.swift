@@ -52,6 +52,7 @@ final class TabContentView: NSView {
     private(set) var findBar: FindBar?
     private var noticeBadges: [NoticeBadge] = []
     var dragging: SplitDivider?
+    var isInteractivelyResizing: Bool { dragging != nil || resizing != nil }
     /// Pane rectangles where a layout move (zoom, a pane opening or closing) started;
     /// `layoutProgress` eases them to the layout.
     private var motionFrom: [PaneKey: CGRect] = [:]

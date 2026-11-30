@@ -67,12 +67,14 @@ extension TabContentView {
     override func mouseUp(with event: NSEvent) {
         if resizing != nil {
             resizing = nil
+            views.values.forEach { $0.endInteractiveResize() }
             window?.invalidateCursorRects(for: self)
             SessionManager.shared.scheduleLayoutSave()
             return
         }
         if dragging != nil {
             dragging = nil
+            views.values.forEach { $0.endInteractiveResize() }
             setDividerHighlight(dividerAt(convert(event.locationInWindow, from: nil))?.path)
             SessionManager.shared.scheduleLayoutSave()
         } else {

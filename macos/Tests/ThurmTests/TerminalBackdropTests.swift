@@ -12,6 +12,8 @@ private final class BackdropDrawable: NSObject, CAMetalDrawable {
     let drawableID: Int = 0
     var presentedOnMain = false
     var transactionValue: String?
+    private var presentScheduledHandlers: [(any MTLDrawable) -> Void] = []
+    private var presentedHandlers: [MTLDrawablePresentedHandler] = []
 
     init(texture: MTLTexture, layer: CAMetalLayer) {
         self.texture = texture
@@ -22,10 +24,22 @@ private final class BackdropDrawable: NSObject, CAMetalDrawable {
         presentedOnMain = Thread.isMainThread
         transactionValue = CATransaction.value(forKey: "thurm.test.transaction") as? String
         presentedTime = CACurrentMediaTime()
+        let scheduled = presentScheduledHandlers
+        presentScheduledHandlers.removeAll()
+        for handler in scheduled { handler(self) }
+        let presented = presentedHandlers
+        presentedHandlers.removeAll()
+        for handler in presented { handler(self) }
     }
     func present(at presentationTime: CFTimeInterval) { present() }
     func present(afterMinimumDuration duration: CFTimeInterval) { present() }
-    func addPresentedHandler(_ block: @escaping MTLDrawablePresentedHandler) {}
+    func addPresentedHandler(_ block: @escaping MTLDrawablePresentedHandler) {
+        presentedHandlers.append(block)
+    }
+    @objc(addPresentScheduledHandler:)
+    func addPresentScheduledHandler(_ block: @escaping (any MTLDrawable) -> Void) {
+        presentScheduledHandlers.append(block)
+    }
 }
 
 private final class BackdropMetalLayer: CAMetalLayer {
@@ -178,15 +192,43 @@ final class TerminalBackdropTests: XCTestCase {
         let content = TabContentView(root: .leaf(key), focused: key, zoomed: nil)
         defer { content.detachAll() }
         let view = try XCTUnwrap(content.focusedView)
-        XCTAssertTrue(try XCTUnwrap(view.layer as? CAMetalLayer).presentsWithTransaction)
+        let defaultLayer = try XCTUnwrap(view.layer as? CAMetalLayer)
+        XCTAssertFalse(defaultLayer.presentsWithTransaction, "steady-state default avoids main-thread transaction wait")
+        XCTAssertFalse(defaultLayer.isOpaque, "translucent config keeps layer non-opaque")
+
         let (_, layer) = try pane(in: content)
+
+        // Seed a valid snapshot once (show() sets info.background = 0, changing surfaceColor once).
+        view.accessibilitySnapshot.show(lines: ["initial frame"], cols: 20)
+        view.renderNow()
+
+        // Steady-state grid change with unchanged geometry/surface color presents asynchronously.
+        view.accessibilitySnapshot.show(lines: ["steady frame"], cols: 20)
+        view.renderNow()
+        XCTAssertFalse(layer.presentsWithTransaction)
+        let steadyDrawable = try XCTUnwrap(layer.lastDrawable)
+        XCTAssertFalse(steadyDrawable.presentedOnMain)
+
+        // Transition (resize) presents synchronously inside the calling CATransaction.
         CATransaction.begin()
         CATransaction.setValue("resized", forKey: "thurm.test.transaction")
-        defer { CATransaction.commit() }
+        view.setFrameSize(NSSize(width: 450, height: 320))
         view.renderNow()
-        let drawable = try XCTUnwrap(layer.lastDrawable)
-        XCTAssertTrue(drawable.presentedOnMain)
-        XCTAssertEqual(drawable.transactionValue, "resized")
+        CATransaction.commit()
+        XCTAssertTrue(layer.presentsWithTransaction)
+        let transitionDrawable = try XCTUnwrap(layer.lastDrawable)
+        XCTAssertTrue(transitionDrawable.presentedOnMain)
+        XCTAssertEqual(transitionDrawable.transactionValue, "resized")
+
+        // Opaque pane (opacity == 1.0) sets layer.isOpaque = true AND backgroundInLayer = false
+        // so Metal clears to opaque surface color rather than transparent black.
+        SessionManager.shared.config.opacity = 1.0
+        view.accessibilitySnapshot.show(lines: ["opaque frame"], cols: 20)
+        view.renderNow()
+        XCTAssertTrue(layer.isOpaque)
+        XCTAssertTrue(view.isOpaque)
+        let opaquePixel = try rawPixel(in: layer, x: 10)
+        XCTAssertEqual(opaquePixel[3], 255)
     }
 
     /// The layer-backed path must match the existing Metal composition, including the
