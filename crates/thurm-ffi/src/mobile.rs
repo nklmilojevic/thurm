@@ -25,8 +25,22 @@ const APP_CAPABILITIES: &[&str] = &[
 ];
 
 /// [`APP_CAPABILITIES`] for a daemon across the network (the tailnet), which deflates its events
-/// for the app. The in-app daemon of `thurm_direct_connect` is no such connection.
+/// for the app and carries port forwarding events when secondary streams are available. The
+/// in-app daemon of `thurm_direct_connect` is no such connection.
 const REMOTE_CAPABILITIES: &[&str] = &[
+    thurm_proto::CAP_MOBILE,
+    thurm_proto::CAP_PANE_PAGER,
+    thurm_proto::CAP_AGENT_ACTIVITY,
+    thurm_proto::CAP_PENDING_PROMPT,
+    thurm_proto::CAP_MOBILE_CLIPBOARD,
+    thurm_proto::CAP_PORT_EVENTS,
+    thurm_proto::CAP_DEFLATE,
+    thurm_proto::CAP_DEFLATE_V2,
+];
+
+/// [`REMOTE_CAPABILITIES`] without [`thurm_proto::CAP_PORT_EVENTS`], used for dialer-less FD
+/// connections that have no secondary-stream opener.
+const REMOTE_CAPABILITIES_NO_PORTS: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
@@ -842,10 +856,7 @@ impl FdDialer {
 enum TailnetMode {
     Wss,
     Plain,
-    Fd {
-        plain: bool,
-        dialer: Arc<FdDialer>,
-    },
+    Fd { plain: bool, dialer: Arc<FdDialer> },
 }
 
 struct TailnetStreamOpener {
@@ -1184,18 +1195,16 @@ unsafe fn tailnet_connect_fd(
         .to_owned();
     let host_key = tailnet_host_key(&url);
     let mut opener_slot: Option<Arc<dyn ::thurm_client::stream::StreamOpener>> = None;
+    let caps = if dialer.is_some() {
+        REMOTE_CAPABILITIES
+    } else {
+        REMOTE_CAPABILITIES_NO_PORTS
+    };
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
         let remote = if plain {
-            thurm_tailnet_client::connect_tailnet_fd(
-                fd,
-                &url,
-                &name,
-                REMOTE_CAPABILITIES,
-                on_ev,
-                on_disc,
-            )
+            thurm_tailnet_client::connect_tailnet_fd(fd, &url, &name, caps, on_ev, on_disc)
         } else {
-            thurm_tailnet_client::connect_fd(fd, &url, &name, REMOTE_CAPABILITIES, on_ev, on_disc)
+            thurm_tailnet_client::connect_fd(fd, &url, &name, caps, on_ev, on_disc)
         }
         .map_err(|e| e.to_string())?;
         enable_mobile_keepalive(&remote.client);
@@ -1807,11 +1816,18 @@ mod tests {
     }
 
     #[test]
-    fn mobile_capability_lists_opt_into_mobile_clipboard() {
-        for caps in [APP_CAPABILITIES, REMOTE_CAPABILITIES] {
+    fn mobile_capability_lists_opt_into_mobile_clipboard_and_port_events() {
+        for caps in [
+            APP_CAPABILITIES,
+            REMOTE_CAPABILITIES,
+            REMOTE_CAPABILITIES_NO_PORTS,
+        ] {
             assert!(caps.contains(&thurm_proto::CAP_MOBILE));
             assert!(caps.contains(&thurm_proto::CAP_MOBILE_CLIPBOARD));
         }
+        assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_PORT_EVENTS));
+        assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_PORT_EVENTS));
+        assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_PORT_EVENTS));
     }
 
     #[test]
@@ -3106,8 +3122,7 @@ mod tests {
             let st = unsafe { &*(ctx as *const DialState) };
             st.dials.fetch_add(1, Ordering::SeqCst);
             let (ours, theirs) = UnixStream::pair().unwrap();
-            let jh =
-                spawn_ws_daemon_bridge(theirs, st.uploaded.clone(), st.download_bytes.clone());
+            let jh = spawn_ws_daemon_bridge(theirs, st.uploaded.clone(), st.download_bytes.clone());
             st.bridges.lock().unwrap().push(jh);
             ours.into_raw_fd()
         }
@@ -3317,7 +3332,9 @@ mod tests {
         };
         assert!(c.is_null());
         assert!(!err.is_null());
-        let err_str = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        let err_str = unsafe { CStr::from_ptr(err) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { crate::thurm_string_free(err) };
         assert!(
             err_str.contains("invalid socket"),
@@ -3448,7 +3465,9 @@ mod tests {
         };
         assert!(c.is_null());
         assert!(!err.is_null());
-        let err_str = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        let err_str = unsafe { CStr::from_ptr(err) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { crate::thurm_string_free(err) };
         assert!(
             err_str.contains("invalid socket"),
@@ -3481,7 +3500,9 @@ mod tests {
         };
         assert!(c.is_null());
         assert!(!err.is_null());
-        let err_str = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        let err_str = unsafe { CStr::from_ptr(err) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { crate::thurm_string_free(err) };
         assert!(
             err_str.contains("invalid socket"),
@@ -3519,7 +3540,9 @@ mod tests {
         };
         assert!(c.is_null());
         assert!(!err.is_null());
-        let err_str = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        let err_str = unsafe { CStr::from_ptr(err) }
+            .to_string_lossy()
+            .into_owned();
         unsafe { crate::thurm_string_free(err) };
         assert!(
             err_str.contains("invalid socket"),

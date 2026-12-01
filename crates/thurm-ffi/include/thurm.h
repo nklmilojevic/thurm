@@ -892,6 +892,56 @@ thurm_client *thurm_direct_connect_fd_with_auth(int fd, const char *target_json,
  * clients. */
 void thurm_direct_wake(thurm_client *client);
 
+/* Port forwarding for mobile connections. Network and listener lifecycle calls are non-blocking:
+ * open/close dispatch on background workers, and status/connection updates are emitted through
+ * `cb` set by `thurm_forwards_set_cb`. */
+void thurm_forwards_set_cb(thurm_remote_status_cb cb, void *ctx);
+
+/* Register `client` as the active transport endpoint for `host` (no-op when `client` carries
+ * no secondary stream opener, such as direct connections or dialer-less FD connections). */
+void thurm_forwards_attach_client(thurm_client *client, const char *host);
+
+/* Notify port forwards that connection `connection_id` to `host` disconnected. Clears the
+ * endpoint only if its epoch matches `connection_id` so stale disconnects never clear a newer
+ * reconnected client; closes active sockets while keeping loopback listeners open. */
+void thurm_forwards_host_disconnected(const char *host, uint64_t connection_id);
+
+/* Notify port forwards that `host` moved or was removed/re-paired: closes all open forwards
+ * and active connections for `host` and clears its endpoint registration. */
+void thurm_forwards_host_moved(const char *host);
+
+/* Relay a daemon `PortsChanged` event (`ports_json` is a JSON array of `PortEntry` objects). */
+void thurm_forwards_ports_changed(const char *host, uint64_t pane, const char *ports_json,
+                                  bool complete);
+
+/* Relay the daemon's current pane list (`ListPanes`) for `host`. */
+void thurm_forwards_host_panes(const char *host, const uint64_t *panes, size_t count);
+
+/* Asynchronously open (or reuse) a loopback forward to `port` (or `url`'s loopback port) on
+ * `host`, listening on `local_port` (0 for automatic). Invokes `cb(ctx, json)` with
+ * `{"id","host","remote_port","local_port","url","new"}` or `{"error":"..."}` (free `json`
+ * with `thurm_string_free()`). */
+void thurm_forward_open_async(thurm_client *client, const char *host, uint16_t port,
+                              const char *url, uint16_t local_port, thurm_response_cb cb,
+                              void *ctx);
+
+/* Asynchronously close forward `id`. Invokes `cb(ctx, json)` with the closed forward JSON or
+ * `{"error":"..."}` (free `json` with `thurm_string_free()`). */
+void thurm_forward_close_async(uint64_t id, thurm_response_cb cb, void *ctx);
+
+/* Current open forwards as a JSON array (free with `thurm_string_free()`). */
+char *thurm_forward_list(void);
+
+/* Forward `id` as JSON, or `{"error":"..."}` once closed (free with `thurm_string_free()`). */
+char *thurm_forward_get(uint64_t id);
+
+/* Known listening ports for `host`'s panes as a JSON array (free with `thurm_string_free()`). */
+char *thurm_forward_known_ports(const char *host);
+
+/* Returns the port (> 0) if `url` is an http/https link to loopback (`localhost`, `127.0.0.1`,
+ * `[::1]`, `0.0.0.0`, or `*.localhost`), or 0 otherwise. */
+int32_t thurm_local_url_port(const char *url);
+
 #ifdef __cplusplus
 }
 #endif

@@ -19,10 +19,7 @@ use thurm_remote::install::{self, Method};
 use thurm_remote::tunnel::Supervisor;
 use thurm_remote::{RemoteExec, Ssh, SshError, pairing, policy};
 
-use crate::{Ctx, into_c, opt_str};
-
-pub type thurm_remote_status_cb =
-    Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
+use crate::{Ctx, into_c, opt_str, thurm_remote_status_cb};
 
 struct ManagedSupervisor {
     supervisor: Supervisor,

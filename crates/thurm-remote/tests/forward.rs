@@ -494,3 +494,91 @@ fn a_connection_made_while_the_host_moved_is_not_kept() {
     );
     let _ = std::fs::remove_dir_all(&d);
 }
+
+#[test]
+fn client_registry_provider_carries_reuses_and_honors_disconnect_and_move() {
+    use std::sync::Arc;
+    use thurm_client::stream::UnixSocketOpener;
+    use thurm_client::{Client, ConnectOptions};
+    use thurm_remote::forward::{ClientRegistryProvider, Endpoint};
+
+    let d = dir("registry-e2e");
+    let socket = d.join("d.sock");
+    fakes::daemon(&socket);
+
+    let registry = Arc::new(ClientRegistryProvider::new());
+    let f = Forwards::with_provider(d.join("forwards.json"), registry.clone());
+
+    let connect = || {
+        Client::connect(
+            ConnectOptions {
+                socket: socket.clone(),
+                spawn_daemon: None,
+                client_name: "mobile-forward-test",
+                ui: false,
+            },
+            |_| {},
+            || {},
+        )
+        .unwrap()
+    };
+
+    let c1 = connect();
+    let opener = Arc::new(UnixSocketOpener(socket.clone()));
+    registry.attach(
+        "devbox",
+        Endpoint {
+            client: c1,
+            opener: opener.clone(),
+            epoch: 1,
+        },
+    );
+    f.check("devbox").unwrap();
+
+    let (fw, new) = f
+        .open_for("devbox", 4123, Some(0), Some("http://[::1]:4123/"))
+        .unwrap();
+    assert!(new);
+    let (reused, new) = f
+        .open_for("devbox", 4123, None, Some("http://[::1]:4123/sub"))
+        .unwrap();
+    assert!(!new);
+    assert_eq!(reused.id, fw.id);
+
+    let mut conn = TcpStream::connect(("127.0.0.1", fw.local)).unwrap();
+    conn.write_all(b"ping").unwrap();
+    let mut got = [0u8; 4];
+    conn.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"ping");
+
+    // Epoch mismatch does not detach; matching disconnect + close_active_connections cuts active
+    // sockets while keeping the loopback listener alive.
+    assert!(!registry.detach_if_epoch("devbox", 999));
+    assert!(registry.detach_if_epoch("devbox", 1));
+    f.host_disconnected("devbox");
+    f.close_active_connections("devbox");
+    assert!(ended(&mut conn));
+    assert_eq!(f.list().len(), 1);
+
+    // Reattach a new endpoint, open a new connection through the existing listener, then verify
+    // host_moved closes both the listener and its active connection.
+    let c2 = connect();
+    registry.attach(
+        "devbox",
+        Endpoint {
+            client: c2,
+            opener,
+            epoch: 2,
+        },
+    );
+    let mut conn2 = TcpStream::connect(("127.0.0.1", fw.local)).unwrap();
+    conn2.write_all(b"pong").unwrap();
+    conn2.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"pong");
+
+    f.host_moved("devbox");
+    assert!(!f.connected("devbox"));
+    assert!(f.list().is_empty());
+    assert!(ended(&mut conn2));
+    let _ = std::fs::remove_dir_all(&d);
+}
