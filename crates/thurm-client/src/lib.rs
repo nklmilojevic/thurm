@@ -1958,10 +1958,19 @@ impl Client {
     /// Reserves a stream to TCP `port` on the daemon's host (loopback); open it with
     /// [`stream::open`] before the ticket expires.
     pub fn dial_begin(&self, port: u16) -> Result<stream::Ticket, ClientError> {
+        self.dial_begin_timeout(port, None)
+    }
+
+    /// [`Client::dial_begin`], giving up after `timeout` when set.
+    pub fn dial_begin_timeout(
+        &self,
+        port: u16,
+        timeout: Option<Duration>,
+    ) -> Result<stream::Ticket, ClientError> {
         if !self.has_capability(thurm_proto::CAP_STREAMS) {
             return Err(ClientError::Daemon(stream::NO_STREAMS.into()));
         }
-        match self.request(Request::DialBegin { port })? {
+        match self.request_timeout(Request::DialBegin { port }, timeout)? {
             Response::Ticket { ticket, expires_ms } => Ok(stream::Ticket { ticket, expires_ms }),
             _ => Err(ClientError::Daemon(UNREADABLE_ANSWER.into())),
         }
@@ -1974,10 +1983,20 @@ impl Client {
         port: u16,
         at: thurm_proto::stream::Loopback,
     ) -> Result<stream::Ticket, ClientError> {
+        self.dial_at_timeout(port, at, None)
+    }
+
+    /// [`Client::dial_at`], giving up after `timeout` when set.
+    pub fn dial_at_timeout(
+        &self,
+        port: u16,
+        at: thurm_proto::stream::Loopback,
+        timeout: Option<Duration>,
+    ) -> Result<stream::Ticket, ClientError> {
         if at.is_any() || !self.has_capability(thurm_proto::CAP_DIAL_AT) {
-            return self.dial_begin(port);
+            return self.dial_begin_timeout(port, timeout);
         }
-        match self.request(Request::DialAt { port, at })? {
+        match self.request_timeout(Request::DialAt { port, at }, timeout)? {
             Response::Ticket { ticket, expires_ms } => Ok(stream::Ticket { ticket, expires_ms }),
             _ => Err(ClientError::Daemon(UNREADABLE_ANSWER.into())),
         }

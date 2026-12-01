@@ -1015,3 +1015,96 @@ fn open_plain_via_enables_tcp_nodelay() {
         IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
     );
 }
+
+#[test]
+fn secondary_streams_share_session_relay_and_shut_down_cleanly() {
+    let server = server_rt();
+    let ws_url = echo_server(&server);
+    let ws_addr: std::net::SocketAddr = ws_url
+        .trim_start_matches("ws://")
+        .trim_end_matches("/v1/connect")
+        .parse()
+        .unwrap();
+
+    let pki = test_pki();
+    let tls_addr = tls_echo_server(&server, &pki);
+
+    let (mut primary, session) = open_tailnet_fd(dialed(ws_addr), &ws_url, CONNECT_TIMEOUT).unwrap();
+    primary
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+
+    // Secondary streams must reject disallowed schemes.
+    assert!(matches!(
+        session.open_secondary(&ws_url, CONNECT_TIMEOUT),
+        Err(ConnectError::BadUrl(_))
+    ));
+    assert!(matches!(
+        session.open_fd_secondary(dialed(ws_addr), &ws_url, CONNECT_TIMEOUT),
+        Err(ConnectError::BadUrl(_))
+    ));
+
+    // Open multiple secondary streams (plain fd, wss fd with test CA, and plain session helper).
+    let mut s1 = session
+        .open_tailnet_fd_secondary(dialed(ws_addr), &ws_url, CONNECT_TIMEOUT)
+        .unwrap();
+    let mut s2 = open_on_session(&session, &ws_url, LIMITS).unwrap();
+    let mut s_tls = open_fd_tls_on(
+        &session,
+        dialed(tls_addr),
+        "wss://thurm.test/v1/connect",
+        LIMITS,
+        trusting(&pki.ca),
+        false,
+    )
+    .unwrap();
+    for s in [&mut s1, &mut s2, &mut s_tls] {
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    }
+
+    s1.write_all(b"one").unwrap();
+    s2.write_all(b"two").unwrap();
+    s_tls.write_all(b"tls").unwrap();
+    primary.write_all(b"pri").unwrap();
+
+    let mut b3 = [0u8; 3];
+    s1.read_exact(&mut b3).unwrap();
+    assert_eq!(&b3, b"ONE");
+    s2.read_exact(&mut b3).unwrap();
+    assert_eq!(&b3, b"TWO");
+    s_tls.read_exact(&mut b3).unwrap();
+    assert_eq!(&b3, b"TLS");
+    primary.read_exact(&mut b3).unwrap();
+    assert_eq!(&b3, b"PRI");
+
+    // Shutting down one secondary stream ends its relay without harming the session or siblings.
+    s1.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(s1);
+
+    let mut s3 = session
+        .open_tailnet_fd_secondary(dialed(ws_addr), &ws_url, CONNECT_TIMEOUT)
+        .unwrap();
+    s3.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s3.write_all(b"tri").unwrap();
+    s3.read_exact(&mut b3).unwrap();
+    assert_eq!(&b3, b"TRI");
+
+    primary.write_all(b"ok!").unwrap();
+    primary.read_exact(&mut b3).unwrap();
+    assert_eq!(&b3, b"OK!");
+
+    // Cloned Session keeps the relay alive when the original Session drops; dropping the last
+    // clone closes every relayed stream.
+    let session_clone = session.clone();
+    drop(session);
+    s2.write_all(b"st2").unwrap();
+    s2.read_exact(&mut b3).unwrap();
+    assert_eq!(&b3, b"ST2");
+
+    drop(session_clone);
+    let mut eof = [0u8; 1];
+    assert_eq!(primary.read(&mut eof).unwrap(), 0);
+    assert_eq!(s2.read(&mut eof).unwrap(), 0);
+    assert_eq!(s3.read(&mut eof).unwrap(), 0);
+    assert_eq!(s_tls.read(&mut eof).unwrap(), 0);
+}

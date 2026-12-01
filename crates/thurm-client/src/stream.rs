@@ -4,7 +4,7 @@
 
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use thurm_proto::stream::{self, MAX_DATA, StreamClose, StreamFrame};
@@ -15,6 +15,26 @@ use crate::{ClientError, UNREADABLE_ANSWER};
 
 /// The most the Hello and the `StreamOpen` take together.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Opens fresh raw transport sockets to a daemon (ready for `Hello` + `StreamOpen`).
+pub trait StreamOpener: Send + Sync + 'static {
+    /// Opens a fresh raw transport socket to the daemon, bounded by `timeout`.
+    fn open_raw(&self, timeout: Duration) -> Result<UnixStream, ClientError>;
+}
+
+/// [`StreamOpener`] backed by a local Unix domain socket path.
+#[derive(Clone, Debug)]
+pub struct UnixSocketOpener(pub PathBuf);
+
+impl StreamOpener for UnixSocketOpener {
+    fn open_raw(&self, timeout: Duration) -> Result<UnixStream, ClientError> {
+        let stream =
+            crate::connect_daemon(&self.0).map_err(|e| ClientError::Connect(e.to_string()))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        Ok(stream)
+    }
+}
 
 /// A reserved stream ([`Response::Ticket`]).
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -72,17 +72,103 @@ impl std::fmt::Display for ConnectError {
 
 impl std::error::Error for ConnectError {}
 
-/// The relay's runtime: dropping it ends the relay, and with it the connection.
-pub struct Session {
-    rt: Option<Runtime>,
-}
+struct RelayRuntime(Option<Runtime>);
 
-impl Drop for Session {
+impl Drop for RelayRuntime {
     fn drop(&mut self) {
         // Not waiting: the relay tasks end as their sockets close.
-        if let Some(rt) = self.rt.take() {
+        if let Some(rt) = self.0.take() {
             rt.shutdown_background();
         }
+    }
+}
+
+/// The relay's runtime: dropping the last [`Session`] ends the relay, and with it the
+/// connection.
+#[derive(Clone)]
+pub struct Session {
+    rt: Arc<RelayRuntime>,
+}
+
+impl Session {
+    fn rt(&self) -> &Runtime {
+        self.rt.0.as_ref().expect("runtime lives until Drop")
+    }
+
+    /// Opens an additional `wss://` WebSocket relay stream on this session's runtime.
+    pub fn open_secondary(&self, url: &str, timeout: Duration) -> Result<UnixStream, ConnectError> {
+        check_wss_url(url)?;
+        open_on_session(
+            self,
+            url,
+            Limits {
+                connect: timeout,
+                ..LIMITS
+            },
+        )
+    }
+
+    /// Opens an additional plain `ws://` WebSocket relay stream bound to the Tailscale tunnel
+    /// interface, on this session's runtime.
+    pub fn open_plain_secondary(
+        &self,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<UnixStream, ConnectError> {
+        open_plain_via_on(
+            self,
+            url,
+            Limits {
+                connect: timeout,
+                ..LIMITS
+            },
+            None,
+            bind_to_tailnet_interface,
+            |socket, addr| async move { socket.connect(addr).await },
+        )
+    }
+
+    /// Opens an additional TLS-authenticated WebSocket relay stream over `fd`, on this session's
+    /// runtime.
+    pub fn open_fd_secondary(
+        &self,
+        fd: OwnedFd,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<UnixStream, ConnectError> {
+        open_fd_tls_on(
+            self,
+            fd,
+            url,
+            Limits {
+                connect: timeout,
+                ..LIMITS
+            },
+            tls_config()?,
+            false,
+        )
+    }
+
+    /// Opens an additional WebSocket relay stream over `fd` (admitting `ws://` or `wss://`), on
+    /// this session's runtime.
+    pub fn open_tailnet_fd_secondary(
+        &self,
+        fd: OwnedFd,
+        url: &str,
+        timeout: Duration,
+    ) -> Result<UnixStream, ConnectError> {
+        check_url(url)?;
+        open_fd_tls_on(
+            self,
+            fd,
+            url,
+            Limits {
+                connect: timeout,
+                ..LIMITS
+            },
+            tls_config()?,
+            true,
+        )
     }
 }
 
@@ -701,6 +787,24 @@ where
     Dial: FnOnce(tokio::net::TcpSocket, std::net::SocketAddr) -> DialFut,
     DialFut: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
 {
+    let session = runtime()?;
+    let stream = open_plain_via_on(&session, url, limits, override_ifaces, bind, dial)?;
+    Ok((stream, session))
+}
+
+fn open_plain_via_on<Bind, Dial, DialFut>(
+    session: &Session,
+    url: &str,
+    limits: Limits,
+    override_ifaces: Option<&[InterfaceAddr]>,
+    bind: Bind,
+    dial: Dial,
+) -> Result<UnixStream, ConnectError>
+where
+    Bind: FnOnce(&tokio::net::TcpSocket, &SelectedTailnetIface) -> std::io::Result<()>,
+    Dial: FnOnce(tokio::net::TcpSocket, std::net::SocketAddr) -> DialFut,
+    DialFut: std::future::Future<Output = std::io::Result<tokio::net::TcpStream>>,
+{
     let target_addr = check_plain_tailnet_url(url)?;
     let owned_ifaces;
     let ifaces = match override_ifaces {
@@ -712,8 +816,7 @@ where
         }
     };
     let selected = select_tailnet_interface(target_addr.ip(), ifaces)?;
-    let session = runtime()?;
-    let rt = session.rt.as_ref().expect("just made");
+    let rt = session.rt();
     let deadline = std::time::Instant::now() + limits.connect;
     let ws = rt.block_on(async {
         let socket = match target_addr {
@@ -742,7 +845,7 @@ where
         let left = deadline.saturating_duration_since(std::time::Instant::now());
         handshake_within(left, tokio_tungstenite::client_async(url, tcp)).await
     })?;
-    start(ws, session, limits)
+    start_on(ws, session, limits)
 }
 
 fn runtime() -> Result<Session, ConnectError> {
@@ -752,7 +855,9 @@ fn runtime() -> Result<Session, ConnectError> {
         .enable_all()
         .build()
         .map_err(|e| ConnectError::Protocol(format!("starting the relay: {e}")))?;
-    Ok(Session { rt: Some(rt) })
+    Ok(Session {
+        rt: Arc::new(RelayRuntime(Some(rt))),
+    })
 }
 
 /// The handshake's result, with `timeout` as the limit.
@@ -779,9 +884,18 @@ async fn handshake_within<S>(
 }
 
 fn open_with(url: &str, limits: Limits) -> Result<(UnixStream, Session), ConnectError> {
-    check_url(url)?;
     let session = runtime()?;
-    let rt = session.rt.as_ref().expect("just made");
+    let stream = open_on_session(&session, url, limits)?;
+    Ok((stream, session))
+}
+
+fn open_on_session(
+    session: &Session,
+    url: &str,
+    limits: Limits,
+) -> Result<UnixStream, ConnectError> {
+    check_url(url)?;
+    let rt = session.rt();
     let ws = rt.block_on(async {
         let connector = tokio_tungstenite::Connector::Rustls(tls_config()?);
         handshake_within(
@@ -790,7 +904,7 @@ fn open_with(url: &str, limits: Limits) -> Result<(UnixStream, Session), Connect
         )
         .await
     })?;
-    start(ws, session, limits)
+    start_on(ws, session, limits)
 }
 
 /// Like [`open_fd`], but `ws://` is accepted too: the caller vouches that `fd` reaches `url`'s
@@ -831,6 +945,19 @@ fn open_fd_tls(
     tls: Arc<rustls::ClientConfig>,
     plain_ok: bool,
 ) -> Result<(UnixStream, Session), ConnectError> {
+    let session = runtime()?;
+    let stream = open_fd_tls_on(&session, fd, url, limits, tls, plain_ok)?;
+    Ok((stream, session))
+}
+
+fn open_fd_tls_on(
+    session: &Session,
+    fd: OwnedFd,
+    url: &str,
+    limits: Limits,
+    tls: Arc<rustls::ClientConfig>,
+    plain_ok: bool,
+) -> Result<UnixStream, ConnectError> {
     if !url.starts_with("wss://") && !plain_ok {
         return Err(ConnectError::BadUrl(format!(
             "{url}: a dialed socket needs a wss:// address"
@@ -840,8 +967,7 @@ fn open_fd_tls(
     socket
         .set_nonblocking(true)
         .map_err(|e| ConnectError::Protocol(format!("the dialed socket: {e}")))?;
-    let session = runtime()?;
-    let rt = session.rt.as_ref().expect("just made");
+    let rt = session.rt();
     let ws = rt.block_on(async {
         let socket = tokio::net::UnixStream::from_std(socket)
             .map_err(|e| ConnectError::Protocol(format!("the dialed socket: {e}")))?;
@@ -852,19 +978,19 @@ fn open_fd_tls(
         )
         .await
     })?;
-    start(ws, session, limits)
+    start_on(ws, session, limits)
 }
 
 /// Relays `ws` to one end of a new socket pair, returned.
-fn start<S>(
+fn start_on<S>(
     ws: tokio_tungstenite::WebSocketStream<S>,
-    session: Session,
+    session: &Session,
     limits: Limits,
-) -> Result<(UnixStream, Session), ConnectError>
+) -> Result<UnixStream, ConnectError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let rt = session.rt.as_ref().expect("made with it");
+    let rt = session.rt();
     let (ours, theirs) =
         UnixStream::pair().map_err(|e| ConnectError::Protocol(format!("socket pair: {e}")))?;
     theirs
@@ -876,7 +1002,7 @@ where
             .map_err(|e| ConnectError::Protocol(format!("socket pair: {e}")))?
     };
     rt.spawn(relay(ws, theirs, limits));
-    Ok((ours, session))
+    Ok(ours)
 }
 
 /// Publicly trusted roots: ts.net certificates are Let's Encrypt's.

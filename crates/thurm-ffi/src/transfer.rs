@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
 use thurm_remote::transfer::{
-    self, Cancel, Downloaded, Host, Progress, TransferError, TransferErrorKind, Upload,
+    self, Cancel, Downloaded, Progress, TransferError, TransferErrorKind, Upload,
 };
 
 use crate::{Ctx, client_ref, opt_str, thurm_client};
@@ -103,13 +103,21 @@ struct FileSpec {
     name: Option<String>,
 }
 
-/// The connection and its socket, for a thread to use after the call returns.
-fn host_of(c: &thurm_client) -> Result<(std::sync::Arc<::thurm_client::Client>, PathBuf), String> {
-    let socket = c
-        .socket
+/// The connection and its stream opener, for a thread to use after the call returns.
+fn host_of(
+    c: &thurm_client,
+) -> Result<
+    (
+        std::sync::Arc<::thurm_client::Client>,
+        std::sync::Arc<dyn ::thurm_client::stream::StreamOpener>,
+    ),
+    String,
+> {
+    let opener = c
+        .opener
         .clone()
         .ok_or("this connection carries no file transfers")?;
-    Ok((c.client.clone(), socket))
+    Ok((c.client.clone(), opener))
 }
 
 /// Sends files to `pane`'s host as one batch: `files_json` is an array of `{"path": ...}`,
@@ -144,16 +152,13 @@ pub unsafe extern "C" fn thurm_upload(
             None => Upload::Path(s.path),
         })
         .collect();
-    let (client, socket) = match host_of(c) {
+    let (client, opener) = match host_of(c) {
         Ok(h) => h,
         Err(e) => return fail(e),
     };
     start(cb, ctx, move |cancel| {
-        let host = Host {
-            client: &client,
-            socket: &socket,
-        };
-        let sent = transfer::upload(host, pane, &files, cancel, progress(cb, ctx));
+        let sent =
+            transfer::upload_on(&client, opener.as_ref(), pane, &files, cancel, progress(cb, ctx));
         finished(sent.as_ref().err())
     })
 }
@@ -198,17 +203,14 @@ pub unsafe extern "C" fn thurm_download(
     let (path, dest) = (path.to_owned(), PathBuf::from(dest));
     let if_version = unsafe { opt_str(if_version) }.map(str::to_owned);
     let max = (max_bytes > 0).then_some(max_bytes);
-    let (client, socket) = match host_of(c) {
+    let (client, opener) = match host_of(c) {
         Ok(h) => h,
         Err(e) => return fail(e),
     };
     start(cb, ctx, move |cancel| {
-        let host = Host {
-            client: &client,
-            socket: &socket,
-        };
-        let got = transfer::download(
-            host,
+        let got = transfer::download_on(
+            &client,
+            opener.as_ref(),
             pane,
             &path,
             &dest,
@@ -267,17 +269,14 @@ pub unsafe extern "C" fn thurm_download_to_folder(
     };
     let name = unsafe { opt_str(name) }.unwrap_or_default().to_owned();
     let (path, dir) = (path.to_owned(), PathBuf::from(dir));
-    let (client, socket) = match host_of(c) {
+    let (client, opener) = match host_of(c) {
         Ok(h) => h,
         Err(e) => return fail(e),
     };
     start(cb, ctx, move |cancel| {
-        let host = Host {
-            client: &client,
-            socket: &socket,
-        };
-        match transfer::download_to_folder(
-            host,
+        match transfer::download_to_folder_on(
+            &client,
+            opener.as_ref(),
             pane,
             &path,
             &dir,
@@ -338,5 +337,105 @@ mod tests {
 
         let generic = finished(Some(&TransferError::Remote("permission denied".into())));
         assert_eq!(generic["error_kind"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn transfers_fail_cleanly_when_client_has_no_stream_opener() {
+        use std::ffi::CStr;
+        use std::io::Write as _;
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, Response, ServerMessage, codec};
+
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            let msg = ServerMessage::Response {
+                id: hello.id,
+                result: Ok(Response::Hello {
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    daemon_pid: 1,
+                    restored: false,
+                    build: "test".into(),
+                    capabilities: thurm_proto::CAPABILITIES
+                        .iter()
+                        .map(|c| (*c).to_owned())
+                        .collect(),
+                }),
+            };
+            peer.write_all(&codec::encode(&msg).unwrap()).unwrap();
+            let _ = codec::read_frame(&mut peer);
+        });
+        let client = crate::new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let c = ::thurm_client::Client::from_stream(ours, "test", false, &[], on_ev, on_disc)
+                .map_err(|e| e.to_string())?;
+            Ok((c, None))
+        })
+        .unwrap();
+
+        struct Capture {
+            events: std::sync::Mutex<Vec<serde_json::Value>>,
+        }
+        unsafe extern "C" fn on_cb(ctx: *mut c_void, json: *const c_char) {
+            let cap = unsafe { &*(ctx as *const Capture) };
+            let s = unsafe { CStr::from_ptr(json) }.to_str().unwrap();
+            cap.events
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(s).unwrap());
+        }
+
+        let cap = Capture {
+            events: std::sync::Mutex::new(Vec::new()),
+        };
+        let ctx = (&cap as *const Capture).cast_mut().cast::<c_void>();
+
+        let up_id = unsafe {
+            thurm_upload(
+                client,
+                1,
+                c"[{\"path\":\"/tmp/nonexistent\"}]".as_ptr(),
+                Some(on_cb),
+                ctx,
+            )
+        };
+        assert_eq!(up_id, 0);
+
+        let dl_id = unsafe {
+            thurm_download(
+                client,
+                1,
+                c"a.txt".as_ptr(),
+                c"/tmp/out.txt".as_ptr(),
+                std::ptr::null(),
+                0,
+                Some(on_cb),
+                ctx,
+            )
+        };
+        assert_eq!(dl_id, 0);
+
+        let df_id = unsafe {
+            thurm_download_to_folder(
+                client,
+                1,
+                c"a.txt".as_ptr(),
+                c"/tmp".as_ptr(),
+                c"out.txt".as_ptr(),
+                Some(on_cb),
+                ctx,
+            )
+        };
+        assert_eq!(df_id, 0);
+
+        let events = cap.events.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        for ev in events.iter() {
+            assert_eq!(ev["finished"], json!(true));
+            assert_eq!(ev["error"], json!("this connection carries no file transfers"));
+        }
+        drop(events);
+
+        unsafe { crate::thurm_disconnect(client) };
+        srv.join().unwrap();
     }
 }

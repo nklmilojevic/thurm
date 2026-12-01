@@ -6,7 +6,6 @@
 mod mobile;
 #[cfg(feature = "desktop")]
 mod remote;
-#[cfg(feature = "desktop")]
 mod transfer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -710,8 +709,8 @@ pub struct thurm_client {
     on_event: thurm_event_cb,
     on_frame: thurm_frame_cb,
     ctx: Arc<CallbackCtx>,
-    /// The daemon's socket when the connection is a plain one: where its streams open.
-    socket: Option<std::path::PathBuf>,
+    /// Transport-agnostic opener for secondary streams (`StreamOpen` / transfers / forwards).
+    opener: Option<Arc<dyn ::thurm_client::stream::StreamOpener>>,
     /// What carries the connection when it is not a plain socket (the iOS app's ssh session);
     /// dropped after `client`.
     _transport: Option<Box<dyn std::any::Any + Send>>,
@@ -928,7 +927,9 @@ unsafe fn connect_to(
                     "socket:{}",
                     streams_on.display()
                 )));
-                (*client).socket = Some(streams_on);
+                (*client).opener = Some(Arc::new(::thurm_client::stream::UnixSocketOpener(
+                    streams_on,
+                )));
             }
             client
         }
@@ -1004,7 +1005,7 @@ fn new_connection(
         on_event,
         on_frame,
         ctx,
-        socket: None,
+        opener: None,
         _transport: transport,
     })))
 }

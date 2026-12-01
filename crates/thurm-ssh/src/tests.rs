@@ -1537,3 +1537,335 @@ fn url_only_callback_preserves_static_kbi_passphrase_required_and_key_rejected()
     }
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+#[test]
+fn resolve_socket_uses_target_socket_or_probed_daemon_socket() {
+    let mut probed = thurm_remote::ThurmInfo::current();
+    probed.socket = "/tmp/probed-thurmd.sock".into();
+    let info = HostInfo {
+        os: "darwin".into(),
+        arch: "arm64".into(),
+        info: Some(probed),
+        ..Default::default()
+    };
+    assert_eq!(
+        resolve_socket(Some("/tmp/explicit.sock"), &info).unwrap(),
+        "/tmp/explicit.sock"
+    );
+    assert_eq!(
+        resolve_socket(None, &info).unwrap(),
+        "/tmp/probed-thurmd.sock"
+    );
+    let missing = HostInfo {
+        info: None,
+        ..info
+    };
+    assert!(matches!(
+        resolve_socket(None, &missing),
+        Err(ConnectError::NotInstalled)
+    ));
+}
+
+#[test]
+fn open_socket_timeout_bounds_stalled_streamlocal_channels() {
+    use russh::keys::{HashAlg, PublicKey};
+    use russh::server::{self, Auth, Msg, Session as ServerSession};
+    use russh::{Channel, ChannelId};
+
+    #[derive(Clone)]
+    struct StalledStreamLocal {
+        allowed: PublicKey,
+    }
+
+    impl server::Handler for StalledStreamLocal {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            key: server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            Ok(if key.public_key.key_data() == self.allowed.key_data() {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            })
+        }
+
+        async fn channel_open_direct_streamlocal(
+            &mut self,
+            _: Channel<Msg>,
+            _: &str,
+            reply: server::ChannelOpenHandle,
+            _: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            // Never accept or reject until dropped, simulating a stalled SSH channel open.
+            std::mem::forget(reply);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            _: ChannelId,
+            _: &[u8],
+            _: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    let key = TestKey::new(3);
+    let allowed = public_key(key.as_ref()).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let config = Arc::new(server::Config {
+        keys: vec![crate::testing::host_key()],
+        auth_rejection_time: Duration::from_millis(10),
+        nodelay: true,
+        ..Default::default()
+    });
+    rt.spawn(async move {
+        while let Ok((tcp, _)) = listener.accept().await {
+            let handler = StalledStreamLocal {
+                allowed: allowed.clone(),
+            };
+            let config = config.clone();
+            tokio::spawn(async move {
+                if let Ok(running) = server::run_stream(config, tcp, handler).await {
+                    let _ = running.await;
+                }
+            });
+        }
+    });
+
+    let target = Target {
+        host: "127.0.0.1".into(),
+        port,
+        user: "me".into(),
+        host_keys: vec![
+            crate::testing::host_key()
+                .public_key()
+                .fingerprint(HashAlg::Sha256)
+                .to_string(),
+        ],
+        socket: Some("/tmp/stalled.sock".into()),
+        allow_tailscale_ssh: false,
+        ssh_compression: None,
+    };
+    let session = Session::connect(&target, key, Duration::from_secs(5)).unwrap();
+    let started = std::time::Instant::now();
+    let err = session
+        .open_socket_timeout("/tmp/stalled.sock", Duration::from_millis(150))
+        .unwrap_err();
+    assert!(
+        matches!(err, SshError::Transient(ref msg) if msg.contains("timed out")),
+        "{err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "open_socket_timeout waited too long: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn ssh_stream_opener_carries_upload_and_download_end_to_end() {
+    use std::io::Read as _;
+    use thurm_client::stream::StreamOpener as _;
+    use thurm_proto::stream::{StreamClose, StreamFrame};
+    use thurm_remote::transfer::{self, Cancel, Downloaded, Upload};
+
+    let dir = temp_dir("transfer");
+    let socket = dir.join("d.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let uploaded = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let uploaded_s = uploaded.clone();
+    let download_payload = b"downloaded-over-ssh".to_vec();
+    let download_s = download_payload.clone();
+
+    let server_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_s = server_stop.clone();
+    listener.set_nonblocking(true).unwrap();
+    let daemon_thread = std::thread::spawn(move || {
+        let mut conns = Vec::new();
+        while !stop_s.load(std::sync::atomic::Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let uploaded_s = uploaded_s.clone();
+                    let download_s = download_s.clone();
+                    conns.push(std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let mut r = std::io::BufReader::new(stream.try_clone().unwrap());
+                        let mut w = stream;
+                        while let Ok(Some(frame)) = codec::read_frame(&mut r) {
+                            let env: Envelope = codec::decode(&frame).unwrap();
+                            match env.request {
+                                Request::Hello { .. } => {
+                                    let msg = ServerMessage::Response {
+                                        id: env.id,
+                                        result: Ok(Response::Hello {
+                                            version: thurm_proto::PROTOCOL_VERSION,
+                                            daemon_pid: 1,
+                                            restored: false,
+                                            build: "test".into(),
+                                            capabilities: thurm_proto::CAPABILITIES
+                                                .iter()
+                                                .map(|c| (*c).to_owned())
+                                                .collect(),
+                                        }),
+                                    };
+                                    w.write_all(&codec::encode(&msg).unwrap()).unwrap();
+                                }
+                                Request::UploadBegin { .. } => {
+                                    let msg = ServerMessage::Response {
+                                        id: env.id,
+                                        result: Ok(Response::Ticket {
+                                            ticket: "up-1".into(),
+                                            expires_ms: 10_000,
+                                        }),
+                                    };
+                                    w.write_all(&codec::encode(&msg).unwrap()).unwrap();
+                                }
+                                Request::DownloadBegin { path, .. } => {
+                                    let msg = ServerMessage::Response {
+                                        id: env.id,
+                                        result: Ok(Response::Download(thurm_proto::DownloadInfo {
+                                            ticket: Some("down-1".into()),
+                                            expires_ms: 10_000,
+                                            name: "note.txt".into(),
+                                            path,
+                                            size: download_s.len() as u64,
+                                            modified: 0,
+                                            version: None,
+                                            not_modified: false,
+                                        })),
+                                    };
+                                    w.write_all(&codec::encode(&msg).unwrap()).unwrap();
+                                }
+                                Request::StreamOpen { ticket } => {
+                                    let msg = ServerMessage::Response {
+                                        id: env.id,
+                                        result: Ok(Response::Ok),
+                                    };
+                                    w.write_all(&codec::encode(&msg).unwrap()).unwrap();
+                                    if ticket == "up-1" {
+                                        while let Ok(Some(sf)) = thurm_proto::stream::read_frame(&mut r)
+                                        {
+                                            match sf {
+                                                StreamFrame::Data(d) => {
+                                                    uploaded_s.lock().unwrap().extend_from_slice(&d)
+                                                }
+                                                StreamFrame::End => {
+                                                    let _ = thurm_proto::stream::write_frame(
+                                                        &mut w,
+                                                        &StreamFrame::Close(StreamClose::Ok),
+                                                    );
+                                                    break;
+                                                }
+                                                StreamFrame::Close(_) => break,
+                                            }
+                                        }
+                                    } else if ticket == "down-1" {
+                                        thurm_proto::stream::write_frame(
+                                            &mut w,
+                                            &StreamFrame::Data(download_s.clone()),
+                                        )
+                                        .unwrap();
+                                        thurm_proto::stream::write_frame(
+                                            &mut w,
+                                            &StreamFrame::End,
+                                        )
+                                        .unwrap();
+                                        let _ = thurm_proto::stream::read_frame(&mut r);
+                                        let _ = thurm_proto::stream::write_frame(
+                                            &mut w,
+                                            &StreamFrame::Close(StreamClose::Ok),
+                                        );
+                                    }
+                                    break;
+                                }
+                                _ => {
+                                    let msg = ServerMessage::Response {
+                                        id: env.id,
+                                        result: Ok(Response::Ok),
+                                    };
+                                    w.write_all(&codec::encode(&msg).unwrap()).unwrap();
+                                }
+                            }
+                        }
+                    }));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+        for c in conns {
+            let _ = c.join();
+        }
+    });
+
+    let key = TestKey::new(4);
+    let server = serve(&key);
+    let mut t = target(&server);
+    t.socket = Some(socket.to_str().unwrap().to_owned());
+    let session = Arc::new(Session::connect(&t, key, Duration::from_secs(5)).unwrap());
+    let primary = session.open_socket(t.socket.as_deref().unwrap()).unwrap();
+    let client = Client::from_stream(
+        primary,
+        "ios-test",
+        false,
+        crate::MOBILE_CAPABILITIES,
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    let opener = SshStreamOpener {
+        session: session.clone(),
+        socket: t.socket.clone().unwrap(),
+    };
+
+    // Sanity check direct open_raw + transfer::upload_on & download_on.
+    let raw = opener.open_raw(Duration::from_secs(2)).unwrap();
+    drop(raw);
+
+    let files = [Upload::Data {
+        name: "hello.txt".into(),
+        data: b"uploaded-over-ssh".to_vec(),
+    }];
+    transfer::upload_on(client.as_ref(), &opener, 1, &files, &Cancel::default(), |_| {}).unwrap();
+    assert_eq!(*uploaded.lock().unwrap(), b"uploaded-over-ssh");
+
+    let dest = dir.join("downloaded.txt");
+    let got = transfer::download_on(
+        client.as_ref(),
+        &opener,
+        1,
+        "note.txt",
+        &dest,
+        None,
+        None,
+        &Cancel::default(),
+        |_| {},
+    )
+    .unwrap();
+    assert!(matches!(got, Downloaded::Saved(_)));
+    let mut read_back = Vec::new();
+    std::fs::File::open(&dest)
+        .unwrap()
+        .read_to_end(&mut read_back)
+        .unwrap();
+    assert_eq!(read_back, download_payload);
+
+    drop(client);
+    drop(opener);
+    drop(session);
+    server_stop.store(true, std::sync::atomic::Ordering::Release);
+    daemon_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
