@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.33.0 - 2026-12-01
+
+This release adds OpenCode support and faster remote reconnects. It also removes the upload approval window and lowers input and rendering delay.
+
+### New features
+
+- OpenCode is now a supported agent. Run `thurm hooks install` to add the managed plugin.
+- Agent panes now show whether the agent waits for permission, a question, or authentication. Notifications and the Dock badge use this wait kind.
+- Reconnects to remote panes now receive only the output that was missed. Thurm no longer downloads a full screen snapshot.
+- Large clipboard data now moves in chunks. Multi-file uploads to remote panes now use four parallel streams.
+- Drag and drop and `Cmd+V` start remote uploads without an approval window. The menu and Command Palette have Insert Files and Insert Photos actions.
+
+### Fixes
+
+- Nested `agy` subagents no longer change the title or state of the parent pane.
+- Large clipboard transfers no longer delay other clipboard requests. Clipboard read requests from remote programs now reach only the verified Thurm app.
+
+### Other changes
+
+- Terminal rendering has less delay and uses less CPU. Idle windows wake up less often.
+- Typed keys reach the shell with less delay. Idle scrollback is compressed to save memory.
+- Remote connections open faster. Thurm now closes dead remote connections after the Mac sleeps.
+- Remote traffic now uses three priority lanes. Slow clients are disconnected when their queues fill.
+
 ## v0.32.1 - 2026-11-30
 
 This release fixes the macOS app build with Swift 6.3. Release builds for macOS complete again.
