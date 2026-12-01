@@ -324,6 +324,124 @@ final class LayoutSyncAndUiRoutingTests: XCTestCase {
         XCTAssertEqual(manager.workspaces.first?.hiddenTabs.first?.panes, [pane(1), pane(2)])
     }
 
+    func testReconcileExternalLayoutWhenWindowlessCreatesAndRetainsSpecifiedWorkspaceID() {
+        registerPane(1)
+        XCTAssertTrue(manager.regularControllers.isEmpty)
+        XCTAssertTrue(manager.workspaces.isEmpty)
+
+        let incoming = Layout(
+            windows: [
+                WindowLayout(
+                    frame: nil,
+                    tabs: [leafTab(1)],
+                    selectedTab: 0,
+                    fullscreen: false,
+                    workspace: 10
+                ),
+            ],
+            workspaces: [],
+            quick: nil
+        )
+        manager.reconcileExternalLayout(incoming, revision: 10)
+
+        XCTAssertTrue(manager.regularControllers.isEmpty)
+        XCTAssertEqual(manager.workspaces.map(\.id), [10])
+        XCTAssertEqual(manager.workspace(10)?.hiddenTabs.first?.panes, [pane(1)])
+        XCTAssertEqual(manager.makeWorkspace().id, 11)
+    }
+
+    func testReconcileExternalLayoutWhenWindowlessPreservesExistingWorkspaceAndCreatesNewWorkspaceSeparately() {
+        registerPane(1)
+        registerPane(2)
+        let ws1 = Workspace(id: 1, name: "Existing")
+        ws1.hiddenTabs = [leafTab(1)]
+        manager.workspaces = [ws1]
+        XCTAssertTrue(manager.regularControllers.isEmpty)
+
+        let incoming = Layout(
+            windows: [
+                WindowLayout(
+                    frame: nil,
+                    tabs: [leafTab(2)],
+                    selectedTab: 0,
+                    fullscreen: false,
+                    workspace: 20
+                ),
+            ],
+            workspaces: [
+                WorkspaceLayout(
+                    id: 1,
+                    name: "Existing",
+                    lastActive: 0,
+                    tabs: [leafTab(1)],
+                    selectedTab: 0
+                ),
+            ],
+            quick: nil
+        )
+        manager.reconcileExternalLayout(incoming, revision: 11)
+
+        XCTAssertEqual(Set(manager.workspaces.map(\.id)), [1, 20])
+        XCTAssertEqual(manager.workspace(1)?.hiddenTabs.first?.panes, [pane(1)])
+        XCTAssertEqual(manager.workspace(20)?.hiddenTabs.first?.panes, [pane(2)])
+    }
+
+    func testReconcileExternalLayoutWhenWindowlessRetainsZeroWorkspaceWindowAcrossCleanup() {
+        registerPane(1)
+        registerPane(2)
+        XCTAssertTrue(manager.regularControllers.isEmpty)
+        XCTAssertTrue(manager.workspaces.isEmpty)
+
+        // Probe 3: workspace == 0 with empty incoming.workspaces creates and retains a workspace.
+        let incoming = Layout(
+            windows: [
+                WindowLayout(
+                    frame: nil,
+                    tabs: [leafTab(1)],
+                    selectedTab: 0,
+                    fullscreen: false,
+                    workspace: 0
+                ),
+            ],
+            workspaces: [],
+            quick: nil
+        )
+        manager.reconcileExternalLayout(incoming, revision: 12)
+
+        XCTAssertEqual(manager.workspaces.count, 1)
+        XCTAssertNotEqual(manager.workspaces.first?.id, 0)
+        XCTAssertEqual(manager.workspaces.first?.hiddenTabs.first?.panes, [pane(1)])
+
+        // Also ensure workspace == 0 does not clobber a workspace listed in incoming.workspaces.
+        let mixed = Layout(
+            windows: [
+                WindowLayout(
+                    frame: nil,
+                    tabs: [leafTab(2)],
+                    selectedTab: 0,
+                    fullscreen: false,
+                    workspace: 0
+                ),
+            ],
+            workspaces: [
+                WorkspaceLayout(
+                    id: 1,
+                    name: "Existing",
+                    lastActive: 0,
+                    tabs: [leafTab(1)],
+                    selectedTab: 0
+                ),
+            ],
+            quick: nil
+        )
+        manager.reconcileExternalLayout(mixed, revision: 13)
+
+        XCTAssertEqual(manager.workspaces.count, 2)
+        XCTAssertEqual(manager.workspace(1)?.hiddenTabs.first?.panes, [pane(1)])
+        let extra = manager.workspaces.first { $0.id != 1 }
+        XCTAssertEqual(extra?.hiddenTabs.first?.panes, [pane(2)])
+    }
+
     func testFailedVersionedLayoutSaveClearsCacheAndRetriesPendingSave() {
         registerPane(1)
         let ws1 = Workspace(id: 1, name: "Main")

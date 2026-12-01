@@ -391,16 +391,21 @@ extension SessionManager {
 
         // 2. Reconcile `incoming.windows` against shown controllers (or park in hidden workspaces
         //    when Mac currently has 0 open windows).
-        let incomingWsIDs = Set(incoming.workspaces.map(\.id))
+        var retainedWsIDs = Set(incoming.workspaces.map(\.id))
             .union(incoming.windows.map(\.workspace).filter { $0 != 0 })
         if regularControllers.isEmpty {
             for w in incoming.windows where !w.tabs.isEmpty {
                 let host = w.tabs.first?.focusedKey.host ?? localHost
-                let ws = (w.workspace != 0 ? workspace(w.workspace) : nil)
-                    ?? workspaces.first(where: { $0.host == host })
-                    ?? makeWorkspace(host: host)
+                let ws: Workspace
+                if w.workspace != 0 {
+                    ws = ensureWorkspace(id: w.workspace, host: host)
+                } else {
+                    ws = workspaces.first(where: { $0.host == host && !retainedWsIDs.contains($0.id) })
+                        ?? makeWorkspace(host: host)
+                }
                 ws.hiddenTabs = w.tabs
                 ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
+                retainedWsIDs.insert(ws.id)
             }
         } else {
             let liveRegular = regularControllers
@@ -419,13 +424,10 @@ extension SessionManager {
                 guard let firstController = matchedControllers.first else {
                     if w.workspace != 0 {
                         let host = w.tabs.first?.focusedKey.host ?? localHost
-                        let ws = workspace(w.workspace) ?? {
-                            let created = Workspace(id: w.workspace, name: host == localHost ? Codename.make(avoiding: Set(workspaces.map(\.name))) : host, host: host)
-                            workspaces.append(created)
-                            return created
-                        }()
+                        let ws = ensureWorkspace(id: w.workspace, host: host)
                         ws.hiddenTabs = w.tabs
                         ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
+                        retainedWsIDs.insert(ws.id)
                     }
                     continue
                 }
@@ -455,13 +457,24 @@ extension SessionManager {
 
         // 3. Remove unshown workspaces that were removed externally.
         workspaces.removeAll { ws in
-            !isShown(ws) && !incomingWsIDs.contains(ws.id)
+            !isShown(ws) && !retainedWsIDs.contains(ws.id)
         }
 
         invalidateLiveTabIndex()
         refreshSidebars()
         for c in liveControllers { c.updateTitle() }
         lastLayoutJSON = buildLayout().jsonString()
+    }
+
+    private func ensureWorkspace(id: UInt64, host: HostId) -> Workspace {
+        if let existing = workspace(id) { return existing }
+        let taken = Set(workspaces.map(\.name))
+        let name = host == localHost
+            ? Codename.make(avoiding: taken)
+            : (taken.contains(host) ? "\(host)-\(Codename.make(avoiding: taken))" : host)
+        let created = Workspace(id: id, name: name, host: host)
+        workspaces.append(created)
+        return created
     }
 
     private func reconcileSidebarController(_ c: TerminalWindowController, with windowLayout: WindowLayout) {
