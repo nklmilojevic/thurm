@@ -99,6 +99,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_UI_WINDOW,
     CAP_LAYOUT_SYNC,
     CAP_GIT_DIFF_SCOPES,
+    CAP_PERMISSION_ACTIONS,
+    CAP_AGENT_INTERRUPT,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -144,6 +146,14 @@ pub const CAP_GIT_DIFF: &str = "git-diff";
 /// The daemon answers [`Request::GitDiffScoped`] with [`Response::GitDiff`] and
 /// [`Request::GitCommits`] with [`Response::GitCommits`].
 pub const CAP_GIT_DIFF_SCOPES: &str = "git-diff-scopes";
+
+/// The daemon answers [`Request::AnswerPermissionWith`] for extended permission prompt actions
+/// (allow once, allow for session, deny, deny with reason).
+pub const CAP_PERMISSION_ACTIONS: &str = "permission-actions";
+
+/// The daemon answers [`Request::InterruptAgent`] to interrupt a currently working agent with
+/// its native interrupt key sequence.
+pub const CAP_AGENT_INTERRUPT: &str = "agent-interrupt";
 
 /// The daemon answers [`Request::SubscribeAgent`], [`Request::UnsubscribeAgent`] and
 /// [`Request::AgentStreamPage`], and pushes [`Event::AgentStream`] deltas for subscribed panes.
@@ -857,6 +867,30 @@ pub enum Request {
         #[serde(default)]
         limit: Option<u32>,
     },
+    /// Answer an agent's active permission prompt with an extended action (such as session
+    /// approval or denial with a reason). Answers Ok, or returns an error if the prompt is
+    /// gone, attached, or does not support the requested action.
+    /// Requires [`CAP_PERMISSION_ACTIONS`].
+    AnswerPermissionWith {
+        pane: PaneId,
+        prompt: u64,
+        action: PermissionAction,
+    },
+    /// Interrupt a currently working agent in `pane` using that agent's native interrupt key
+    /// sequence (e.g. Escape or Ctrl-C). Answers Ok, or returns an error if the pane is
+    /// attached or no working agent is active. Requires [`CAP_AGENT_INTERRUPT`].
+    InterruptAgent {
+        pane: PaneId,
+    },
+}
+
+/// Extended action for [`Request::AnswerPermissionWith`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum PermissionAction {
+    AllowOnce,
+    AllowForSession,
+    Deny,
+    DenyWithReason { reason: String },
 }
 
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
@@ -3067,5 +3101,66 @@ mod tests {
         let b2 = postcard::to_allocvec(&r2).expect("encodes");
         let d2: ServerMessage = postcard::from_bytes(&b2).expect("decodes");
         assert_eq!(to_json(&d2), to_json(&r2));
+    }
+
+    #[test]
+    fn permission_actions_and_interrupt_postcard_and_json() {
+        assert_eq!(CAP_PERMISSION_ACTIONS, "permission-actions");
+        assert_eq!(CAP_AGENT_INTERRUPT, "agent-interrupt");
+        assert!(CAPABILITIES.contains(&CAP_PERMISSION_ACTIONS));
+        assert!(CAPABILITIES.contains(&CAP_AGENT_INTERRUPT));
+
+        let reqs = [
+            (
+                Request::AnswerPermissionWith {
+                    pane: 7,
+                    prompt: 42,
+                    action: PermissionAction::AllowOnce,
+                },
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"AllowOnce"}}"#,
+            ),
+            (
+                Request::AnswerPermissionWith {
+                    pane: 7,
+                    prompt: 42,
+                    action: PermissionAction::AllowForSession,
+                },
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"AllowForSession"}}"#,
+            ),
+            (
+                Request::AnswerPermissionWith {
+                    pane: 7,
+                    prompt: 42,
+                    action: PermissionAction::Deny,
+                },
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"Deny"}}"#,
+            ),
+            (
+                Request::AnswerPermissionWith {
+                    pane: 7,
+                    prompt: 42,
+                    action: PermissionAction::DenyWithReason {
+                        reason: "use rg".into(),
+                    },
+                },
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":{"DenyWithReason":{"reason":"use rg"}}}}"#,
+            ),
+            (
+                Request::InterruptAgent { pane: 7 },
+                r#"{"InterruptAgent":{"pane":7}}"#,
+            ),
+        ];
+
+        for (i, (req, expected_json)) in reqs.iter().enumerate() {
+            assert_eq!(to_json(req), *expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).expect("decodes json");
+            let bytes = postcard::to_allocvec(&Envelope {
+                id: i as u64 + 1,
+                request: parsed,
+            })
+            .expect("encodes");
+            let back: Envelope = postcard::from_bytes(&bytes).expect("decodes");
+            assert_eq!(to_json(&back.request), *expected_json);
+        }
     }
 }

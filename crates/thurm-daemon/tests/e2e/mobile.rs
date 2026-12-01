@@ -2386,3 +2386,143 @@ fn pane_titles_preserves_shell_title_alongside_agent_topic() {
         }
     }
 }
+
+#[test]
+fn answer_permission_with_and_interrupt_agent_e2e() {
+    let env = Env::new("perm-actions-e2e");
+    let _daemon = env.start();
+    let (mac, _) = env.connect();
+    let (phone, rx_phone) = mobile(&env);
+    assert!(phone.capabilities().iter().any(|c| c == CAP_PERMISSION_ACTIONS));
+    assert!(phone.capabilities().iter().any(|c| c == CAP_AGENT_INTERRUPT));
+
+    let pane = create(&mac, &env.dir);
+    run_cat(&mac, pane);
+
+    // Put a 2-option prompt on screen first: AllowForSession must fail closed and keep prompt.
+    mac.request(Request::Input {
+        pane,
+        data: b"1. Yes\r2. No\r".to_vec(),
+    })
+    .unwrap();
+    wait_match(&mac, pane, "2\\. No");
+
+    hook(&mac, pane, "prompt-submit", None);
+    hook(&mac, pane, "permission-prompt", None);
+    let Response::PendingPrompt(Some(pp)) =
+        phone.request(Request::GetPendingPrompt { pane }).unwrap()
+    else {
+        panic!("expected PendingPrompt");
+    };
+
+    let err_2opt = phone
+        .request(Request::AnswerPermissionWith {
+            pane,
+            prompt: pp.prompt,
+            action: thurm_proto::PermissionAction::AllowForSession,
+        })
+        .unwrap_err();
+    assert!(
+        err_2opt.to_string().contains("session approval"),
+        "{err_2opt}"
+    );
+    // Prompt remains untouched.
+    assert!(matches!(
+        phone.request(Request::GetPendingPrompt { pane }).unwrap(),
+        Response::PendingPrompt(Some(p)) if p.prompt == pp.prompt
+    ));
+
+    // Attached terminal blocks AnswerPermissionWith and InterruptAgent.
+    mac.request(Request::AttachTerminal {
+        pane,
+        size: size(80, 24),
+    })
+    .unwrap();
+    let err_attached = phone
+        .request(Request::AnswerPermissionWith {
+            pane,
+            prompt: pp.prompt,
+            action: thurm_proto::PermissionAction::AllowOnce,
+        })
+        .unwrap_err();
+    assert!(err_attached.to_string().contains("attached terminal"), "{err_attached}");
+    mac.request(Request::DetachTerminal { pane }).unwrap();
+
+    // Put a 3-option Claude-style prompt on screen and trigger a fresh permission-prompt hook.
+    mac.request(Request::Input {
+        pane,
+        data: b"1. Yes\r2. Yes, allow during this session\r3. No, and tell Claude what to do\r".to_vec(),
+    })
+    .unwrap();
+    wait_match(&mac, pane, "tell Claude what to do");
+    hook(&mac, pane, "permission-prompt", None);
+    let Response::PendingPrompt(Some(pp2)) =
+        phone.request(Request::GetPendingPrompt { pane }).unwrap()
+    else {
+        panic!("expected second PendingPrompt");
+    };
+
+    while rx_phone.try_recv().is_ok() {}
+    assert!(matches!(
+        phone
+            .request(Request::AnswerPermissionWith {
+                pane,
+                prompt: pp2.prompt,
+                action: thurm_proto::PermissionAction::DenyWithReason {
+                    reason: "use ripgrep instead".into(),
+                },
+            })
+            .unwrap(),
+        Response::Ok
+    ));
+    wait_match(&mac, pane, "3use ripgrep instead");
+    assert!(
+        heard_read(&rx_phone, pane, Duration::from_secs(5)),
+        "AnswerPermissionWith must trigger pane_read"
+    );
+
+    // Also verify AllowForSession succeeds on the 3-option prompt and triggers pane_read.
+    hook(&mac, pane, "permission-prompt", None);
+    let Response::PendingPrompt(Some(pp3)) =
+        phone.request(Request::GetPendingPrompt { pane }).unwrap()
+    else {
+        panic!("expected third PendingPrompt");
+    };
+    while rx_phone.try_recv().is_ok() {}
+    assert!(matches!(
+        phone
+            .request(Request::AnswerPermissionWith {
+                pane,
+                prompt: pp3.prompt,
+                action: thurm_proto::PermissionAction::AllowForSession,
+            })
+            .unwrap(),
+        Response::Ok
+    ));
+    assert!(
+        heard_read(&rx_phone, pane, Duration::from_secs(5)),
+        "AllowForSession must trigger pane_read"
+    );
+
+    // Agent is now Working; InterruptAgent succeeds while attached rejects, and fails when Idle.
+    mac.request(Request::AttachTerminal {
+        pane,
+        size: size(80, 24),
+    })
+    .unwrap();
+    let err_int_att = phone.request(Request::InterruptAgent { pane }).unwrap_err();
+    assert!(err_int_att.to_string().contains("attached terminal"), "{err_int_att}");
+    mac.request(Request::DetachTerminal { pane }).unwrap();
+
+    assert!(matches!(
+        phone.request(Request::InterruptAgent { pane }).unwrap(),
+        Response::Ok
+    ));
+
+    hook(&mac, pane, "stop", None);
+    let err_idle = phone.request(Request::InterruptAgent { pane }).unwrap_err();
+    assert!(
+        err_idle.to_string().contains("no working agent"),
+        "{err_idle}"
+    );
+}

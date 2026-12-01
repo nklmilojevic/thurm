@@ -249,6 +249,76 @@ impl AgentTracker {
         Some(keys)
     }
 
+    /// Explicitly mark the active permission prompt answered (transitioning `NeedsInput -> Working`)
+    /// even when the TUI selector uses a single letter or multi-byte paste rather than `user_answer`.
+    pub(crate) fn mark_permission_answered(&mut self) {
+        self.prompt.interrupted();
+        self.apply_input_meta(true, true);
+    }
+
+    /// Answer permission prompt `prompt` with an extended action, verifying `screen` offers the
+    /// requested option before clearing `permission_prompt()` or emitting bytes.
+    pub fn answer_permission_with(
+        &mut self,
+        prompt: u64,
+        action: &thurm_proto::PermissionAction,
+        screen: &str,
+        encode_paste: impl FnOnce(&str) -> Vec<u8>,
+    ) -> Result<Vec<u8>, &'static str> {
+        if self.permission_prompt() != Some(prompt) {
+            return Err("that permission prompt is no longer showing");
+        }
+        match action {
+            thurm_proto::PermissionAction::AllowOnce => {
+                self.mark_permission_answered();
+                Ok(b"\r".to_vec())
+            }
+            thurm_proto::PermissionAction::Deny => {
+                self.mark_permission_answered();
+                Ok(b"\x1b".to_vec())
+            }
+            thurm_proto::PermissionAction::AllowForSession => {
+                let kind = self
+                    .current
+                    .as_ref()
+                    .map(|s| s.kind.as_str())
+                    .unwrap_or("");
+                let keys = match_allow_for_session(kind, screen)
+                    .ok_or("this permission prompt does not offer session approval")?;
+                self.mark_permission_answered();
+                Ok(keys)
+            }
+            thurm_proto::PermissionAction::DenyWithReason { reason } => {
+                let clean = sanitize_denial_reason(reason)?;
+                let digit = match_deny_with_reason(screen)
+                    .ok_or("this permission prompt does not accept a denial reason")?;
+                let mut bytes = vec![digit];
+                bytes.extend_from_slice(&encode_paste(&clean));
+                bytes.push(b'\r');
+                self.mark_permission_answered();
+                Ok(bytes)
+            }
+        }
+    }
+
+    /// Interrupt a currently working agent with its native interrupt key sequence, clearing any
+    /// active `PromptTracker` wait state.
+    pub fn interrupt_working(&mut self, defs: &[AgentDef]) -> Option<&'static [u8]> {
+        let kind = self
+            .current
+            .as_ref()
+            .filter(|s| s.status == AgentStatus::Working)?
+            .kind
+            .as_str();
+        self.prompt.interrupted();
+        let keys = defs
+            .iter()
+            .find(|d| d.kind == kind)
+            .map(AgentDef::interrupt_bytes)
+            .unwrap_or_else(|| if kind == "cursor" { b"\x03" } else { b"\x1b" });
+        Some(keys)
+    }
+
     /// Current episode (see `episode`), to tag a question to the model with.
     pub fn episode(&self) -> u64 {
         self.episode
@@ -1082,6 +1152,128 @@ pub fn verbatim_permission_request(message: Option<&str>) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
     (tool_ok && !detail.trim().is_empty()).then(|| trimmed.to_owned())
+}
+
+const MAX_DENIAL_REASON_BYTES: usize = 4096;
+
+pub(crate) fn sanitize_denial_reason(reason: &str) -> Result<String, &'static str> {
+    let normalized = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    if normalized.chars().any(|c| c.is_control()) {
+        return Err("invalid denial reason");
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err("invalid denial reason");
+    }
+    if trimmed.len() > MAX_DENIAL_REASON_BYTES {
+        return Err("denial reason is too long");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_numbered_option(line: &str) -> Option<(u8, &str)> {
+    let stripped = line.trim_start_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '❯' | '›' | '>' | '●' | '*')
+    });
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 3 || !(b'1'..=b'9').contains(&bytes[0]) || bytes[1] != b'.' {
+        return None;
+    }
+    let rest = stripped[2..].trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some((bytes[0], rest))
+}
+
+fn has_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let wbytes = word.as_bytes();
+    if wbytes.is_empty() || bytes.len() < wbytes.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(word) {
+        let idx = start + pos;
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right = idx + wbytes.len();
+        let right_ok = right == bytes.len() || !bytes[right].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn match_allow_for_session(kind: &str, screen: &str) -> Option<Vec<u8>> {
+    let lines: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = &lines[lines.len().saturating_sub(30)..];
+
+    for line in tail {
+        let Some((digit, text)) = parse_numbered_option(line) else {
+            continue;
+        };
+        let lower = text.to_ascii_lowercase();
+        let negative = has_word(&lower, "no")
+            || has_word(&lower, "deny")
+            || has_word(&lower, "reject")
+            || has_word(&lower, "cancel")
+            || lower.contains("don't allow")
+            || lower.contains("do not allow");
+        if negative {
+            continue;
+        }
+        let session_allow = lower.contains("during this session")
+            || lower.contains("in this session")
+            || lower.contains("for this session")
+            || lower.contains("for session")
+            || lower.contains("this session")
+            || lower.contains("don't ask again")
+            || lower.contains("do not ask again")
+            || lower.contains("always allow")
+            || lower.contains("allow always");
+        if session_allow {
+            return Some(vec![digit]);
+        }
+    }
+
+    if kind == "opencode" {
+        let joined = tail.join("\n").to_ascii_lowercase();
+        if joined.contains("allow always")
+            && (joined.contains("allow once") || joined.contains("permission required"))
+        {
+            return Some(b"a".to_vec());
+        }
+    }
+
+    None
+}
+
+fn match_deny_with_reason(screen: &str) -> Option<u8> {
+    let lines: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = &lines[lines.len().saturating_sub(30)..];
+    for line in tail {
+        let Some((digit, text)) = parse_numbered_option(line) else {
+            continue;
+        };
+        let lower = text.to_ascii_lowercase();
+        if (lower.contains("tell ")
+            && (lower.contains("what to do") || lower.contains("instead")))
+            || lower.contains("type here to tell")
+        {
+            return Some(digit);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -2611,5 +2803,182 @@ mod tests {
                 .as_deref(),
             Some(std::path::Path::new("/tmp/rollout-new.jsonl"))
         );
+    }
+
+    #[test]
+    fn answer_permission_with_verifies_screen_and_transitions_state() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(1));
+        t.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("s1".into()),
+            Some("Claude needs your permission to use Bash: ls".into()),
+        );
+        t.refresh();
+        let prompt = t.permission_prompt().expect("active prompt");
+
+        // 2-option prompt fails closed for AllowForSession and DenyWithReason without clearing prompt.
+        let two_option = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n";
+        assert_eq!(
+            t.answer_permission_with(prompt, &thurm_proto::PermissionAction::AllowForSession, two_option, |s| s.as_bytes().to_vec()),
+            Err("this permission prompt does not offer session approval")
+        );
+        assert_eq!(t.permission_prompt(), Some(prompt));
+        assert_eq!(
+            t.answer_permission_with(
+                prompt,
+                &thurm_proto::PermissionAction::DenyWithReason {
+                    reason: "use rg instead".into(),
+                },
+                two_option,
+                |s| s.as_bytes().to_vec(),
+            ),
+            Err("this permission prompt does not accept a denial reason")
+        );
+        assert_eq!(t.permission_prompt(), Some(prompt));
+
+        // Adversarial command text above 2-option menu must not spoof numbered menu matching.
+        let spoofed = "Bash: echo \"allow during this session and tell claude what to do\"\n❯ 1. Yes\n  2. No\n";
+        assert!(t.answer_permission_with(
+            prompt,
+            &thurm_proto::PermissionAction::AllowForSession,
+            spoofed,
+            |s| s.as_bytes().to_vec(),
+        ).is_err());
+        assert!(t.answer_permission_with(
+            prompt,
+            &thurm_proto::PermissionAction::DenyWithReason {
+                reason: "nope".into(),
+            },
+            spoofed,
+            |s| s.as_bytes().to_vec(),
+        ).is_err());
+        assert_eq!(t.permission_prompt(), Some(prompt));
+
+        // 3-option Claude prompt succeeds for AllowForSession and clears prompt -> Working.
+        let three_option = "Do you want to proceed?\n❯ 1. Yes\n  2. Yes, allow all edits during this session (shift+tab)\n  3. No, and tell Claude what to do\n";
+        let keys = t
+            .answer_permission_with(
+                prompt,
+                &thurm_proto::PermissionAction::AllowForSession,
+                three_option,
+                |s| s.as_bytes().to_vec(),
+            )
+            .expect("allow for session");
+        assert_eq!(keys, b"2");
+        assert_eq!(t.permission_prompt(), None);
+        assert_eq!(t.refresh().unwrap().unwrap().status, AgentStatus::Working);
+
+        // Fresh prompt: DenyWithReason sanitizes newlines, rejects control chars, and submits reason.
+        t.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "permission-prompt",
+            Some("s1".into()),
+            Some("Claude needs your permission to use Bash: rm".into()),
+        );
+        t.refresh();
+        let prompt2 = t.permission_prompt().expect("second prompt");
+        assert_eq!(
+            t.answer_permission_with(
+                prompt2,
+                &thurm_proto::PermissionAction::DenyWithReason {
+                    reason: "bad\x1b[31m".into(),
+                },
+                three_option,
+                |s| s.as_bytes().to_vec(),
+            ),
+            Err("invalid denial reason")
+        );
+        assert_eq!(
+            t.answer_permission_with(
+                prompt2,
+                &thurm_proto::PermissionAction::DenyWithReason {
+                    reason: "   \r\n  ".into(),
+                },
+                three_option,
+                |s| s.as_bytes().to_vec(),
+            ),
+            Err("invalid denial reason")
+        );
+        assert_eq!(t.permission_prompt(), Some(prompt2));
+
+        let deny_keys = t
+            .answer_permission_with(
+                prompt2,
+                &thurm_proto::PermissionAction::DenyWithReason {
+                    reason: "use\r\nsafe command\nplease".into(),
+                },
+                three_option,
+                |s| format!("<PASTE:{s}>").into_bytes(),
+            )
+            .expect("deny with reason");
+        assert_eq!(deny_keys, b"3<PASTE:use safe command please>\r");
+        assert_eq!(t.permission_prompt(), None);
+        assert_eq!(t.refresh().unwrap().unwrap().status, AgentStatus::Working);
+
+        // OpenCode hotkey 'a' transitions NeedsInput -> Working via mark_permission_answered.
+        let mut oc = AgentTracker::default();
+        oc.saw_foreground(Some(2));
+        oc.apply_hook(
+            Some(2),
+            "opencode",
+            "OpenCode",
+            "permission-prompt",
+            Some("oc1".into()),
+            Some("Bash: ls".into()),
+        );
+        oc.refresh();
+        let oc_prompt = oc.permission_prompt().expect("oc prompt");
+        let oc_screen = "Permission required\nAllow once   Allow always   Reject\n";
+        let oc_keys = oc
+            .answer_permission_with(
+                oc_prompt,
+                &thurm_proto::PermissionAction::AllowForSession,
+                oc_screen,
+                |s| s.as_bytes().to_vec(),
+            )
+            .expect("opencode allow always");
+        assert_eq!(oc_keys, b"a");
+        assert_eq!(oc.permission_prompt(), None);
+        assert_eq!(oc.refresh().unwrap().unwrap().status, AgentStatus::Working);
+    }
+
+    #[test]
+    fn interrupt_working_uses_agent_interrupt_key_and_requires_working_status() {
+        let defs = thurm_config::builtin_agents();
+        let mut t = AgentTracker::default();
+        assert_eq!(t.interrupt_working(&defs), None);
+
+        let cursor_proc = proc("cursor-agent");
+        let s = t.update(
+            &defs,
+            Some(&cursor_proc),
+            "ctrl+c to stop",
+            Duration::ZERO,
+            Duration::from_secs(2),
+        );
+        assert_eq!(s.unwrap().unwrap().status, AgentStatus::Working);
+        assert_eq!(t.interrupt_working(&defs), Some(&b"\x03"[..]));
+
+        let mut claude = AgentTracker::default();
+        claude.saw_foreground(Some(1));
+        claude.apply_hook(
+            Some(1),
+            "claude",
+            "Claude Code",
+            "prompt-submit",
+            None,
+            None,
+        );
+        claude.refresh();
+        assert_eq!(claude.interrupt_working(&defs), Some(&b"\x1b"[..]));
+        claude.apply_hook(Some(1), "claude", "Claude Code", "stop", None, None);
+        claude.refresh();
+        assert_eq!(claude.interrupt_working(&defs), None);
     }
 }

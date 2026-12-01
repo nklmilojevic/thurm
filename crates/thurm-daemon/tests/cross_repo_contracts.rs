@@ -9,12 +9,13 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thurm_proto::{
     AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
-    CAP_AGENT_ACTIVITY, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF, CAP_GIT_DIFF_SCOPES,
-    CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PANE_TITLES, CAP_PENDING_PROMPT,
-    CAP_PUSH_RULES, CAP_PUSH_START, CAPABILITIES, Envelope, Event, GitCommitInfo, GitDiff,
-    GitDiffFile, GitDiffScope, GitFileStatus, GitInfo, PaneActivity, PaneInfo, PaneSize,
-    PaneTitles, ProcessInfo, ProgramMatch, ProgramRecord, ProgramState, Progress, ProgressState,
-    PushRules, Request, Response, ServerMessage, codec, ext,
+    CAP_AGENT_ACTIVITY, CAP_AGENT_INTERRUPT, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF,
+    CAP_GIT_DIFF_SCOPES, CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PANE_TITLES,
+    CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS, CAP_PUSH_RULES, CAP_PUSH_START, CAPABILITIES,
+    Envelope, Event, GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, GitInfo,
+    PaneActivity, PaneInfo, PaneSize, PaneTitles, PermissionAction, ProcessInfo, ProgramMatch,
+    ProgramRecord, ProgramState, Progress, ProgressState, PushRules, Request, Response,
+    ServerMessage, codec, ext,
 };
 
 fn assert_keys(value: &Value, expected: &[&str], context: &str) {
@@ -1527,5 +1528,54 @@ fn pane_titles_wire_and_json_contract() {
     assert_eq!(
         codec::encode(&Event::PaneTitles(pt)).unwrap()[4],
         27
+    );
+}
+
+#[test]
+fn permission_actions_and_interrupt_wire_and_json_contract() {
+    assert_eq!(CAP_PERMISSION_ACTIONS, "permission-actions");
+    assert_eq!(CAP_AGENT_INTERRUPT, "agent-interrupt");
+    assert!(CAPABILITIES.contains(&CAP_PERMISSION_ACTIONS));
+    assert!(CAPABILITIES.contains(&CAP_AGENT_INTERRUPT));
+
+    let reqs = [
+        r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"AllowOnce"}}"#,
+        r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"AllowForSession"}}"#,
+        r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"Deny"}}"#,
+        r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":{"DenyWithReason":{"reason":"use ripgrep"}}}}"#,
+        r#"{"InterruptAgent":{"pane":7}}"#,
+    ];
+    for (i, raw) in reqs.iter().enumerate() {
+        let req: Request = serde_json::from_str(raw).unwrap();
+        let env = Envelope {
+            id: 300 + i as u64,
+            request: req,
+        };
+        let back = postcard_roundtrip(&env);
+        assert_eq!(back.id, 300 + i as u64);
+        assert_eq!(serde_json::to_string(&back.request).unwrap(), *raw);
+    }
+
+    // Frozen v18 indices stay intact; new variants append at Request 98..=99.
+    assert_eq!(
+        codec::encode(&Request::GitCommits {
+            pane: 1,
+            limit: None,
+        })
+        .unwrap()[4],
+        97
+    );
+    assert_eq!(
+        codec::encode(&Request::AnswerPermissionWith {
+            pane: 1,
+            prompt: 1,
+            action: PermissionAction::AllowForSession,
+        })
+        .unwrap()[4],
+        98
+    );
+    assert_eq!(
+        codec::encode(&Request::InterruptAgent { pane: 1 }).unwrap()[4],
+        99
     );
 }
