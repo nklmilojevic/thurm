@@ -251,41 +251,53 @@ extension SessionManager {
             self.layoutSaveInFlight = false
             guard self.sessionReady, Core.shared.isConnected(localHost),
                   Core.shared.connectionEpoch(for: localHost) == epoch else {
+                self.lastLayoutJSON = nil
                 self.pendingLayoutSave = false
                 self.pendingExternalLayoutSync = false
                 return
             }
-            if let v = JSON.variant(resp), v.name == "LayoutUpdate",
-               let d = v.payload as? [String: Any] {
-                let applied = jsonBool(d["applied"]) ?? false
-                let rev = jsonUInt64(d["rev"]) ?? expectedRev
-                if applied {
-                    self.layoutRevision = max(self.layoutRevision, rev)
-                    if self.pendingLayoutSave {
-                        self.pendingLayoutSave = false
-                        self.saveLayoutNow(force: true)
-                    } else if self.pendingExternalLayoutSync {
-                        self.pendingExternalLayoutSync = false
-                        self.syncExternalLayout()
-                    }
-                } else {
-                    self.pendingLayoutSave = false
-                    self.pendingExternalLayoutSync = false
-                    if let currentJSON = jsonString(d["json"]),
-                       let layout = Layout.from(json: currentJSON) {
-                        self.reconcileExternalLayout(layout, revision: rev)
-                    } else {
-                        if rev > self.layoutRevision { self.layoutRevision = rev }
-                        self.syncExternalLayout()
-                    }
+            self.handleVersionedLayoutSaveResult(resp: resp, expectedRev: expectedRev)
+        }
+    }
+
+    func handleVersionedLayoutSaveResult(resp: Any?, expectedRev: UInt64) {
+        if let v = JSON.variant(resp), v.name == "LayoutUpdate",
+           let d = v.payload as? [String: Any] {
+            let applied = jsonBool(d["applied"]) ?? false
+            let rev = jsonUInt64(d["rev"]) ?? expectedRev
+            if applied {
+                layoutRevision = max(layoutRevision, rev)
+                if pendingLayoutSave {
+                    pendingLayoutSave = false
+                    saveLayoutNow(force: true)
+                } else if pendingExternalLayoutSync {
+                    pendingExternalLayoutSync = false
+                    syncExternalLayout()
                 }
-                return
+            } else {
+                pendingLayoutSave = false
+                pendingExternalLayoutSync = false
+                if let currentJSON = jsonString(d["json"]),
+                   let layout = Layout.from(json: currentJSON) {
+                    reconcileExternalLayout(layout, revision: rev)
+                } else {
+                    if rev > layoutRevision { layoutRevision = rev }
+                    lastLayoutJSON = nil
+                    syncExternalLayout()
+                }
             }
-            self.pendingLayoutSave = false
-            if self.pendingExternalLayoutSync {
-                self.pendingExternalLayoutSync = false
-                self.syncExternalLayout()
-            }
+            return
+        }
+        // Failed, timed-out, or unrecognized SetLayoutIfMatch: clear lastLayoutJSON so later
+        // non-forced saves retry, and immediately replay any coalesced pending save.
+        lastLayoutJSON = nil
+        let retry = pendingLayoutSave
+        pendingLayoutSave = false
+        if retry {
+            saveLayoutNow(force: true)
+        } else if pendingExternalLayoutSync {
+            pendingExternalLayoutSync = false
+            syncExternalLayout()
         }
     }
 

@@ -54,6 +54,9 @@ pub struct Handoff {
     /// The old image logged to the state dir's log file (it was daemonized), not stderr.
     pub log_to_file: bool,
     pub layout: Option<String>,
+    /// Monotonic layout revision carried across in-place upgrades so stale CAS writes fail.
+    #[serde(default)]
+    pub layout_rev: u64,
     pub next_pane_id: PaneId,
     pub restored: bool,
     pub panes: Vec<PaneHandoff>,
@@ -580,6 +583,7 @@ mod tests {
             lock_fd: None,
             log_to_file: true,
             layout: Some("{}".into()),
+            layout_rev: 1,
             next_pane_id: 2,
             restored: false,
             panes: Vec::new(),

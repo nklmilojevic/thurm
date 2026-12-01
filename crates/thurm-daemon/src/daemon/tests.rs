@@ -6032,3 +6032,138 @@ fn versioned_layout_cas_and_self_echo_suppression() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn handoff_and_restore_advance_layout_revision_past_stale_cas() {
+    let dir = std::env::temp_dir().join(format!("thurm-layout-rev-handoff-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let d1 = Daemon::new(
+        Config::default(),
+        dir.join("s1.sock"),
+        dir.join("state1"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (c1, _rx1) = d1.add_client();
+    d1.dispatch(
+        &c1,
+        Request::Hello {
+            client: "mac".into(),
+            version: PROTOCOL_VERSION,
+            ui: true,
+            capabilities: vec![thurm_proto::CAP_LAYOUT_SYNC.into()],
+        },
+    )
+    .unwrap();
+    let Response::LayoutUpdate { applied, rev, .. } = d1
+        .dispatch(
+            &c1,
+            Request::SetLayoutIfMatch {
+                json: r#"{"windows":[]}"#.into(),
+                expected_rev: 0,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected LayoutUpdate");
+    };
+    assert!(applied);
+    assert_eq!(rev, 1);
+
+    // Handoff into d2: adopted layout revision must advance strictly past rev 1 so a stale
+    // client holding rev 1 from before the upgrade cannot overwrite via CAS.
+    let handoff = d1.handoff(0, false);
+    assert_eq!(handoff.layout_rev, 1);
+
+    let d2 = Daemon::new(
+        Config::default(),
+        dir.join("s2.sock"),
+        dir.join("state2"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    d2.adopt(handoff);
+    let (c2, _rx2) = d2.add_client();
+    let Response::LayoutVersioned {
+        rev: adopted_rev, ..
+    } = d2.dispatch(&c2, Request::GetLayoutVersioned).unwrap()
+    else {
+        panic!("expected LayoutVersioned");
+    };
+    assert!(
+        adopted_rev > 1,
+        "adopted revision must exceed pre-upgrade rev 1 (got {adopted_rev})"
+    );
+    let Response::LayoutUpdate {
+        applied: stale_applied,
+        rev: current_rev,
+        ..
+    } = d2
+        .dispatch(
+            &c2,
+            Request::SetLayoutIfMatch {
+                json: r#"{"windows":[],"workspaces":[]}"#.into(),
+                expected_rev: 1,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected LayoutUpdate");
+    };
+    assert!(!stale_applied, "stale expected_rev=1 must fail after upgrade");
+    assert_eq!(current_rev, adopted_rev);
+
+    // Session snapshot restore into d3 must also start strictly above rev 1.
+    let snap_dir = dir.join("state3");
+    let d3 = Daemon::new(
+        Config::default(),
+        dir.join("s3.sock"),
+        snap_dir,
+        Arc::new(AtomicBool::new(false)),
+    );
+    *d3.layout.lock() = LayoutStore {
+        json: Some(r#"{"windows":[]}"#.into()),
+        rev: 1,
+    };
+    d3.save_session_now().unwrap();
+    drop(d3);
+
+    let d4 = Daemon::new(
+        Config::default(),
+        dir.join("s3.sock"),
+        dir.join("state3"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    d4.restore_session();
+    let (c4, _rx4) = d4.add_client();
+    let Response::LayoutVersioned {
+        rev: restored_rev, ..
+    } = d4.dispatch(&c4, Request::GetLayoutVersioned).unwrap()
+    else {
+        panic!("expected LayoutVersioned");
+    };
+    assert!(
+        restored_rev > 1,
+        "restored revision must exceed stale rev 1 (got {restored_rev})"
+    );
+    let Response::LayoutUpdate {
+        applied: stale_restore_applied,
+        ..
+    } = d4
+        .dispatch(
+            &c4,
+            Request::SetLayoutIfMatch {
+                json: r#"{"windows":[],"workspaces":[]}"#.into(),
+                expected_rev: 1,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected LayoutUpdate");
+    };
+    assert!(
+        !stale_restore_applied,
+        "stale expected_rev=1 must fail after session restore"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

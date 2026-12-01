@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// Generates a monotonic non-zero epoch-based layout revision on restore or handoff adoption so
+/// a restarted/upgraded daemon never reuses low revisions (e.g. `1`) a stale client might hold.
+pub(super) fn next_layout_epoch_rev() -> u64 {
+    static LAST_EPOCH_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        .min(u64::MAX as u128) as u64;
+    let floor = now.max(2);
+    let mut prev = LAST_EPOCH_REV.load(Ordering::Relaxed);
+    loop {
+        let next = floor.max(prev.saturating_add(1));
+        match LAST_EPOCH_REV.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 /// Whether `exe` is the `thurm` CLI (by name: see [`Client::is_local_cli`]).
 pub(super) fn is_cli_executable(exe: &std::path::Path) -> bool {
     exe.file_name().is_some_and(|n| n == "thurm")
@@ -277,12 +302,17 @@ impl Daemon {
                 osc_7577_discard: st.term.osc_7577_discard(),
             });
         }
+        let (layout, layout_rev) = {
+            let g = self.layout.lock();
+            (g.json.clone(), g.rev)
+        };
         upgrade::Handoff {
             version: upgrade::HANDOFF_VERSION,
             listener_fd,
             lock_fd: None,
             log_to_file,
-            layout: self.layout.lock().json.clone(),
+            layout,
+            layout_rev,
             next_pane_id: self.next_pane.load(Ordering::Relaxed),
             restored: self.restored.load(Ordering::Relaxed),
             panes,
@@ -409,7 +439,13 @@ impl Daemon {
             }
         }
         self.next_pane.fetch_max(h.next_pane_id, Ordering::Relaxed);
-        let rev = if h.layout.is_some() { 1 } else { 0 };
+        let rev = if h.layout.is_some() || h.layout_rev > 0 {
+            h.layout_rev
+                .saturating_add(1)
+                .max(next_layout_epoch_rev())
+        } else {
+            0
+        };
         *self.layout.lock() = LayoutStore { json: h.layout, rev };
         self.restored.store(h.restored, Ordering::Relaxed);
         self.loading.store(false, Ordering::Relaxed);
@@ -867,7 +903,11 @@ impl Daemon {
         }
         self.next_pane
             .fetch_max(snap.next_pane_id, Ordering::Relaxed);
-        let rev = if snap.layout.is_some() { 1 } else { 0 };
+        let rev = if snap.layout.is_some() {
+            next_layout_epoch_rev()
+        } else {
+            0
+        };
         *self.layout.lock() = LayoutStore {
             json: snap.layout,
             rev,

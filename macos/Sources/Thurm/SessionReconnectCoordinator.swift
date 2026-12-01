@@ -190,6 +190,8 @@ extension SessionManager {
         }
         Extensions.shared.disconnected()
         lastReportedUiWindow = nil
+        lastLayoutJSON = nil
+        layoutRevision = 0
         layoutSaveInFlight = false
         pendingLayoutSave = false
         layoutFetchInFlight = false
@@ -256,7 +258,7 @@ extension SessionManager {
         currentController?.content.focusedView?.showToast("Reconnected")
         TailscaleService.shared.refresh()
         if let current = fetchLayoutVersioned() {
-            layoutRevision = max(layoutRevision, current.rev)
+            layoutRevision = current.rev
         }
         syncUiWindowState(force: true)
         saveLayoutNow(force: true)

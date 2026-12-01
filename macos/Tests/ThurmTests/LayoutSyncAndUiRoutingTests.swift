@@ -323,4 +323,42 @@ final class LayoutSyncAndUiRoutingTests: XCTestCase {
         XCTAssertTrue(manager.regularControllers.isEmpty)
         XCTAssertEqual(manager.workspaces.first?.hiddenTabs.first?.panes, [pane(1), pane(2)])
     }
+
+    func testFailedVersionedLayoutSaveClearsCacheAndRetriesPendingSave() {
+        registerPane(1)
+        let ws1 = Workspace(id: 1, name: "Main")
+        ws1.hiddenTabs = [leafTab(1)]
+        manager.workspaces = [ws1]
+
+        // Simulate a failed/timed-out SetLayoutIfMatch (resp == nil) when no pending save exists:
+        // lastLayoutJSON must be cleared so subsequent non-forced saves do not skip sending.
+        manager.lastLayoutJSON = manager.buildLayout().jsonString()
+        XCTAssertNotNil(manager.lastLayoutJSON)
+        manager.pendingLayoutSave = false
+
+        var saves: [(json: String, force: Bool, blocking: Bool)] = []
+        manager.onLayoutSaveForTesting = { json, force, blocking in
+            saves.append((json, force, blocking))
+        }
+
+        manager.handleVersionedLayoutSaveResult(resp: nil, expectedRev: 1)
+        XCTAssertNil(manager.lastLayoutJSON, "failed versioned save must clear lastLayoutJSON")
+        XCTAssertTrue(saves.isEmpty, "without pendingLayoutSave, no immediate retry is needed")
+
+        // Next non-forced save now sees lastLayoutJSON == nil and sends the layout.
+        manager.saveLayoutNow(force: false)
+        XCTAssertEqual(saves.count, 1)
+        XCTAssertEqual(saves.last?.force, false)
+
+        // When pendingLayoutSave was coalesced while in-flight, a failed/timed-out reply
+        // clears lastLayoutJSON and replays saveLayoutNow(force: true) immediately.
+        saves.removeAll()
+        manager.lastLayoutJSON = manager.buildLayout().jsonString()
+        manager.pendingLayoutSave = true
+
+        manager.handleVersionedLayoutSaveResult(resp: ["Error": "timeout"], expectedRev: 2)
+        XCTAssertFalse(manager.pendingLayoutSave)
+        XCTAssertEqual(saves.count, 1)
+        XCTAssertEqual(saves.last?.force, true)
+    }
 }
