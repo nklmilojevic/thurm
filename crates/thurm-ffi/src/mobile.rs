@@ -770,10 +770,26 @@ struct FdDialer {
 
 fn validate_open_fd(fd: c_int) -> Result<(), std::io::Error> {
     if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
-        Err(std::io::Error::last_os_error())
-    } else {
-        Ok(())
+        return Err(std::io::Error::last_os_error());
     }
+    let mut sock_type: c_int = 0;
+    let mut len = std::mem::size_of::<c_int>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut c_int).cast::<c_void>(),
+            &mut len,
+        )
+    } == -1
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if sock_type != libc::SOCK_STREAM {
+        return Err(std::io::Error::from_raw_os_error(libc::EPROTOTYPE));
+    }
+    Ok(())
 }
 
 impl FdDialer {
@@ -3205,6 +3221,28 @@ mod tests {
 
     #[test]
     fn tailnet_connect_fd_and_dialer_reject_closed_fd_without_aborting() {
+        const SENTINEL: &str = "THURM_FFI_CLOSED_FD_CHILD";
+        if std::env::var_os(SENTINEL).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::tailnet_connect_fd_and_dialer_reject_closed_fd_without_aborting",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run closed-fd subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "closed-fd subprocess test failed or did not run ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
         use std::ffi::CStr;
         use std::io::Write as _;
         use std::os::fd::IntoRawFd as _;
@@ -3338,5 +3376,111 @@ mod tests {
         assert_eq!(st.drops.load(Ordering::SeqCst), 2);
         primary_bridge.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailnet_connect_fd_and_dialer_reject_unallocated_and_nonsocket_fds() {
+        use std::ffi::CStr;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::os::unix::net::UnixDatagram;
+
+        // 1. Unallocatable fd (`c_int::MAX`) is rejected without racing on the fd table.
+        let drops_max = Arc::new(AtomicUsize::new(0));
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_tailnet_connect_fd_with_dialer(
+                c_int::MAX,
+                c"wss://node.ts.net/v1/connect".as_ptr(),
+                Some(failing_dial_fd),
+                Arc::as_ptr(&drops_max) as *mut c_void,
+                Some(count_dial_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        let err_str = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { crate::thurm_string_free(err) };
+        assert!(
+            err_str.contains("invalid socket"),
+            "unexpected error for c_int::MAX fd: {err_str}"
+        );
+        assert_eq!(drops_max.load(Ordering::SeqCst), 1);
+
+        // 2. Live non-socket pipe fd is rejected and NOT assumed/closed by `OwnedFd`.
+        let mut pipe_fds = [-1 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let pipe_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        let _pipe_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+        let pipe_fd = pipe_read.as_raw_fd();
+
+        let drops_pipe = Arc::new(AtomicUsize::new(0));
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_tailnet_connect_fd_with_dialer(
+                pipe_fd,
+                c"wss://node.ts.net/v1/connect".as_ptr(),
+                Some(failing_dial_fd),
+                Arc::as_ptr(&drops_pipe) as *mut c_void,
+                Some(count_dial_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        let err_str = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { crate::thurm_string_free(err) };
+        assert!(
+            err_str.contains("invalid socket"),
+            "unexpected error for pipe fd: {err_str}"
+        );
+        assert_eq!(drops_pipe.load(Ordering::SeqCst), 1);
+        assert_ne!(
+            unsafe { libc::fcntl(pipe_fd, libc::F_GETFD) },
+            -1,
+            "non-socket pipe fd was closed instead of rejected"
+        );
+
+        // 3. Live datagram socket (`SOCK_DGRAM`) is rejected with EPROTOTYPE and NOT closed.
+        let (dgram_a, _dgram_b) = UnixDatagram::pair().unwrap();
+        let dgram_fd = dgram_a.as_raw_fd();
+        let drops_dgram = Arc::new(AtomicUsize::new(0));
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_tailnet_connect_fd_with_dialer(
+                dgram_fd,
+                c"wss://node.ts.net/v1/connect".as_ptr(),
+                Some(failing_dial_fd),
+                Arc::as_ptr(&drops_dgram) as *mut c_void,
+                Some(count_dial_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        let err_str = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { crate::thurm_string_free(err) };
+        assert!(
+            err_str.contains("invalid socket"),
+            "unexpected error for datagram fd: {err_str}"
+        );
+        assert_eq!(drops_dgram.load(Ordering::SeqCst), 1);
+        assert_ne!(
+            unsafe { libc::fcntl(dgram_fd, libc::F_GETFD) },
+            -1,
+            "datagram socket fd was closed instead of rejected"
+        );
     }
 }

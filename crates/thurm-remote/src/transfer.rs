@@ -526,7 +526,7 @@ pub fn upload_on(
                                 if e.open_raw_failed {
                                     open_failed.store(true, Ordering::Release);
                                 }
-                                if e.abort_ticket {
+                                if e.abort_ticket && !open_failed.load(Ordering::Acquire) {
                                     abort_ticket(opener, &ticket.ticket);
                                 }
                                 Err(e.err)
@@ -654,7 +654,7 @@ fn open_watched_pair_outcome(
         return Err(OpenError {
             err: TransferError::Cancelled,
             open_raw_failed: false,
-            abort_ticket: false,
+            abort_ticket: true,
         });
     }
     let conn = match opener.open_raw(stream::OPEN_TIMEOUT) {
@@ -679,14 +679,14 @@ fn open_watched_pair_outcome(
         return Err(OpenError {
             err: TransferError::Cancelled,
             open_raw_failed: false,
-            abort_ticket: false,
+            abort_ticket: !cancel.external.is_cancelled(),
         });
     }
     let clone = || {
         conn.try_clone().map_err(|e| OpenError {
             err: TransferError::Local(format!("cannot watch the transfer: {e}")),
             open_raw_failed: false,
-            abort_ticket: !cancel.is_cancelled(),
+            abort_ticket: !cancel.external.is_cancelled(),
         })
     };
     let (shutdown, handle) = (clone()?, clone()?);
@@ -723,14 +723,14 @@ fn open_watched_on_pair(
     let watch = CancelWatch::start_pair(cancel.clone(), shutdown).map_err(|e| OpenError {
         err: TransferError::Local(format!("cannot watch the transfer for Cancel: {e}")),
         open_raw_failed: false,
-        abort_ticket: !cancel.is_cancelled(),
+        abort_ticket: !cancel.external.is_cancelled(),
     })?;
     match stream::open_on(conn, ticket) {
         Ok((reader, writer)) => Ok((reader, writer, watch, handle)),
         Err(_) if cancel.is_cancelled() => Err(OpenError {
             err: TransferError::Cancelled,
             open_raw_failed: false,
-            abort_ticket: false,
+            abort_ticket: !cancel.external.is_cancelled(),
         }),
         Err(e) => Err(OpenError {
             err: e.into(),
@@ -3457,5 +3457,362 @@ mod tests {
         stop.store(true, Ordering::Release);
         srv.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upload_on_sibling_upload_begin_error_aborts_tickets_in_open_raw_and_open_on() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct BarrierOpener {
+            sock: PathBuf,
+            calls: AtomicUsize,
+            entered_open_on_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            entered_open_raw_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_open_raw_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_open_raw_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            srv_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+        }
+        impl StreamOpener for BarrierOpener {
+            fn open_raw(&self, timeout: Duration) -> Result<UnixStream, ClientError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Worker A: enters `stream::open_on`, signals `entered_open_on_tx`, and waits
+                    // until `CancelWatch` cuts its socket on `batch_abort`, then releases Worker B.
+                    let (ours, theirs) = UnixStream::pair().unwrap();
+                    let entered_tx = self.entered_open_on_tx.lock().unwrap().take().unwrap();
+                    let release_tx = self.release_open_raw_tx.lock().unwrap().take().unwrap();
+                    let jh = std::thread::spawn(move || {
+                        let mut r = std::io::BufReader::new(theirs.try_clone().unwrap());
+                        let mut w = theirs;
+                        let Ok(Some(hello_frame)) = codec::read_frame(&mut r) else {
+                            return;
+                        };
+                        let hello: Envelope = codec::decode(&hello_frame).unwrap();
+                        let _ = codec::write_message(
+                            &mut w,
+                            &ServerMessage::Response {
+                                id: hello.id,
+                                result: Ok(Response::Hello {
+                                    version: PROTOCOL_VERSION,
+                                    daemon_pid: 1,
+                                    restored: false,
+                                    build: "fixture".into(),
+                                    capabilities: vec![
+                                        CAP_ACTIVE_SIZE.into(),
+                                        CAP_STREAMS.into(),
+                                        CAP_TRANSFER.into(),
+                                    ],
+                                }),
+                            },
+                        );
+                        let _ = codec::read_frame(&mut r);
+                        let _ = entered_tx.send(());
+                        let mut buf = [0u8; 1];
+                        loop {
+                            match r.read(&mut buf) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        let _ = release_tx.send(());
+                    });
+                    self.srv_threads.lock().unwrap().push(jh);
+                    Ok(ours)
+                } else if n == 1 {
+                    // Worker B: signals `entered_open_raw_tx`, waits until `batch_abort` has
+                    // already fired (proven by `CancelWatch` cutting Worker A), then returns `Ok`
+                    // so Worker B hits post-`open_raw` cancel check.
+                    let entered_tx = self.entered_open_raw_tx.lock().unwrap().take().unwrap();
+                    let release_rx = self.release_open_raw_rx.lock().unwrap().take().unwrap();
+                    let _ = entered_tx.send(());
+                    release_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("batch_abort did not wake worker A");
+                    UnixSocketOpener(self.sock.clone()).open_raw(timeout)
+                } else {
+                    UnixSocketOpener(self.sock.clone()).open_raw(timeout)
+                }
+            }
+        }
+
+        let dir = temp_dir("sibling-begin-abort");
+        let expected_aborted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let expected_s = Arc::clone(&expected_aborted);
+        let aborted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let aborted_s = Arc::clone(&aborted);
+        let (aborted_tx, aborted_rx) = std::sync::mpsc::channel();
+        let aborted_tx = std::sync::Mutex::new(aborted_tx);
+
+        let (entered_open_on_tx, entered_open_on_rx) = std::sync::mpsc::channel();
+        let (entered_open_raw_tx, entered_open_raw_rx) = std::sync::mpsc::channel();
+        let (release_open_raw_tx, release_open_raw_rx) = std::sync::mpsc::channel();
+        let entered_open_on_rx = std::sync::Mutex::new(entered_open_on_rx);
+        let entered_open_raw_rx = std::sync::Mutex::new(entered_open_raw_rx);
+        let begin_calls = AtomicUsize::new(0);
+
+        let (sock, stop, srv) = start_mock_transfer_server(
+            &dir,
+            move |name, _, _| {
+                let n = begin_calls.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    let ticket = format!("ticket-{name}");
+                    expected_s.lock().unwrap().push(ticket.clone());
+                    Ok(ticket)
+                } else {
+                    entered_open_on_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("worker A did not enter stream::open_on");
+                    entered_open_raw_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("worker B did not enter open_raw");
+                    Err("rejected by daemon".into())
+                }
+            },
+            move |ticket, r, w| {
+                while let Ok(Some(frame)) = thurm_proto::stream::read_frame(r) {
+                    if matches!(frame, StreamFrame::Close(StreamClose::Aborted)) {
+                        aborted_s.lock().unwrap().push(ticket.clone());
+                        let _ = aborted_tx.lock().unwrap().send(ticket);
+                        let _ = thurm_proto::stream::write_frame(
+                            w,
+                            &StreamFrame::Close(StreamClose::Internal("aborted".into())),
+                        );
+                        break;
+                    }
+                }
+            },
+        );
+
+        let stream = thurm_client::connect_daemon(&sock).unwrap();
+        let client = Client::from_stream(stream, "test", true, &[], |_| {}, || {}).unwrap();
+        let opener = BarrierOpener {
+            sock: sock.clone(),
+            calls: AtomicUsize::new(0),
+            entered_open_on_tx: std::sync::Mutex::new(Some(entered_open_on_tx)),
+            entered_open_raw_tx: std::sync::Mutex::new(Some(entered_open_raw_tx)),
+            release_open_raw_tx: std::sync::Mutex::new(Some(release_open_raw_tx)),
+            release_open_raw_rx: std::sync::Mutex::new(Some(release_open_raw_rx)),
+            srv_threads: std::sync::Mutex::new(Vec::new()),
+        };
+        let files = [
+            Upload::Data {
+                name: "a.bin".into(),
+                data: vec![1u8; 32],
+            },
+            Upload::Data {
+                name: "b.bin".into(),
+                data: vec![2u8; 32],
+            },
+            Upload::Data {
+                name: "c.bin".into(),
+                data: vec![3u8; 32],
+            },
+        ];
+
+        let res = upload_on(&client, &opener, 1, &files, &Cancel::default(), |_| {});
+        assert!(
+            matches!(res, Err(TransferError::Remote(ref m)) if m.contains("rejected by daemon")),
+            "expected rejected by daemon error, got {res:?}"
+        );
+
+        let mut expected = expected_aborted.lock().unwrap().clone();
+        assert_eq!(expected.len(), 2, "expected 2 reserved sibling tickets");
+        for _ in 0..expected.len() {
+            aborted_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("timed out waiting for sibling Close(Aborted)");
+        }
+        let mut got_aborted = aborted.lock().unwrap().clone();
+        expected.sort();
+        got_aborted.sort();
+        assert_eq!(
+            got_aborted, expected,
+            "both sibling tickets (open_raw and stream::open_on) must be aborted"
+        );
+
+        for jh in opener.srv_threads.lock().unwrap().drain(..) {
+            jh.join().unwrap();
+        }
+        drop(client);
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn open_watched_pair_outcome_distinguishes_external_and_internal_cancel() {
+        use std::sync::atomic::AtomicUsize;
+
+        enum OpenBehavior {
+            Fail,
+            CancelThenOk(Cancel),
+            CancelDuringStreamOpen(Cancel),
+            DropPeerImmediately,
+        }
+        struct OutcomeOpener {
+            behavior: OpenBehavior,
+            calls: AtomicUsize,
+            threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+        }
+        impl StreamOpener for OutcomeOpener {
+            fn open_raw(&self, _timeout: Duration) -> Result<UnixStream, ClientError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match &self.behavior {
+                    OpenBehavior::Fail => Err(ClientError::Connect("dial failed".into())),
+                    OpenBehavior::CancelThenOk(c) => {
+                        c.cancel();
+                        let (ours, _theirs) = UnixStream::pair().unwrap();
+                        Ok(ours)
+                    }
+                    OpenBehavior::CancelDuringStreamOpen(c) => {
+                        let (ours, theirs) = UnixStream::pair().unwrap();
+                        let cancel_trigger = c.clone();
+                        let jh = std::thread::spawn(move || {
+                            let mut r = std::io::BufReader::new(theirs.try_clone().unwrap());
+                            let mut w = theirs;
+                            let Ok(Some(hello_frame)) = codec::read_frame(&mut r) else {
+                                return;
+                            };
+                            let hello: Envelope = codec::decode(&hello_frame).unwrap();
+                            let _ = codec::write_message(
+                                &mut w,
+                                &ServerMessage::Response {
+                                    id: hello.id,
+                                    result: Ok(Response::Hello {
+                                        version: PROTOCOL_VERSION,
+                                        daemon_pid: 1,
+                                        restored: false,
+                                        build: "fixture".into(),
+                                        capabilities: vec![
+                                            CAP_ACTIVE_SIZE.into(),
+                                            CAP_STREAMS.into(),
+                                            CAP_TRANSFER.into(),
+                                        ],
+                                    }),
+                                },
+                            );
+                            let _ = codec::read_frame(&mut r);
+                            cancel_trigger.cancel();
+                            let mut buf = [0u8; 1];
+                            loop {
+                                match r.read(&mut buf) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(_) => {}
+                                }
+                            }
+                        });
+                        self.threads.lock().unwrap().push(jh);
+                        Ok(ours)
+                    }
+                    OpenBehavior::DropPeerImmediately => {
+                        let (ours, theirs) = UnixStream::pair().unwrap();
+                        drop(theirs);
+                        Ok(ours)
+                    }
+                }
+            }
+        }
+
+        let outcome = |opener: &OutcomeOpener, pair: &CancelPair| -> (bool, bool) {
+            let err = open_watched_pair_outcome(opener, "t", pair)
+                .err()
+                .expect("expected OpenError");
+            (err.open_raw_failed, err.abort_ticket)
+        };
+
+        // 1. Pre-cancelled external & internal -> (false, true) without dialing.
+        for is_external in [true, false] {
+            let pair = CancelPair::from_external(&Cancel::default());
+            if is_external {
+                pair.external.cancel();
+            } else {
+                pair.internal.cancel();
+            }
+            let opener = OutcomeOpener {
+                behavior: OpenBehavior::Fail,
+                calls: AtomicUsize::new(0),
+                threads: std::sync::Mutex::new(Vec::new()),
+            };
+            assert_eq!(outcome(&opener, &pair), (false, true));
+            assert_eq!(opener.calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. open_raw Err (uncancelled, external, internal) -> (true, false).
+        {
+            let pair = CancelPair::from_external(&Cancel::default());
+            let opener = OutcomeOpener {
+                behavior: OpenBehavior::Fail,
+                calls: AtomicUsize::new(0),
+                threads: std::sync::Mutex::new(Vec::new()),
+            };
+            assert_eq!(outcome(&opener, &pair), (true, false));
+        }
+        for is_external in [true, false] {
+            struct CancelAndFail(Cancel);
+            impl StreamOpener for CancelAndFail {
+                fn open_raw(&self, _timeout: Duration) -> Result<UnixStream, ClientError> {
+                    self.0.cancel();
+                    Err(ClientError::Connect("dial failed".into()))
+                }
+            }
+            let pair = CancelPair::from_external(&Cancel::default());
+            let trigger = if is_external {
+                pair.external.clone()
+            } else {
+                pair.internal.clone()
+            };
+            let err = open_watched_pair_outcome(&CancelAndFail(trigger), "t", &pair)
+                .err()
+                .expect("expected OpenError");
+            assert_eq!((err.open_raw_failed, err.abort_ticket), (true, false));
+        }
+
+        // 3. Cancelled during open_raw: external -> (false, false), internal -> (false, true).
+        for is_external in [true, false] {
+            let pair = CancelPair::from_external(&Cancel::default());
+            let trigger = if is_external {
+                pair.external.clone()
+            } else {
+                pair.internal.clone()
+            };
+            let opener = OutcomeOpener {
+                behavior: OpenBehavior::CancelThenOk(trigger),
+                calls: AtomicUsize::new(0),
+                threads: std::sync::Mutex::new(Vec::new()),
+            };
+            assert_eq!(outcome(&opener, &pair), (false, !is_external));
+        }
+
+        // 4. Cancelled during stream::open_on: external -> (false, false), internal -> (false, true).
+        for is_external in [true, false] {
+            let pair = CancelPair::from_external(&Cancel::default());
+            let trigger = if is_external {
+                pair.external.clone()
+            } else {
+                pair.internal.clone()
+            };
+            let opener = OutcomeOpener {
+                behavior: OpenBehavior::CancelDuringStreamOpen(trigger),
+                calls: AtomicUsize::new(0),
+                threads: std::sync::Mutex::new(Vec::new()),
+            };
+            assert_eq!(outcome(&opener, &pair), (false, !is_external));
+            for jh in opener.threads.lock().unwrap().drain(..) {
+                jh.join().unwrap();
+            }
+        }
+
+        // 5. stream::open_on Err uncancelled -> (false, true).
+        let pair = CancelPair::from_external(&Cancel::default());
+        let opener = OutcomeOpener {
+            behavior: OpenBehavior::DropPeerImmediately,
+            calls: AtomicUsize::new(0),
+            threads: std::sync::Mutex::new(Vec::new()),
+        };
+        assert_eq!(outcome(&opener, &pair), (false, true));
     }
 }
