@@ -3,6 +3,7 @@ package node
 import (
 	"bufio"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -215,5 +216,58 @@ func TestBindingTLSClosesPlainListenerAndBlocksLaterPlainServe(t *testing.T) {
 	}
 	if _, err := net.DialTimeout("tcp", latePlainLn.Addr().String(), 500*time.Millisecond); err == nil {
 		t.Fatal("late plain listener was not closed immediately")
+	}
+}
+
+func TestTSNetDiagLogFilterAndRateLimit(t *testing.T) {
+	wantLogged := []string{
+		"magicsock: home is now derp-4 (fra)",
+		"magicsock: derp-10 connected; connGen=2",
+		"netcheck: report: udp=true preferredDERP=4",
+		"derphttp.Client.Recv: connecting to derp-12",
+		"magicsock: endpoints changed: 10.0.0.1:41641",
+		"health(warnable=dns-os-config): getting OS base config",
+	}
+	for _, msg := range wantLogged {
+		if !shouldLogTSNetDiag(msg) {
+			t.Errorf("expected diagnostic line to be logged: %q", msg)
+		}
+	}
+
+	wantDropped := []string{
+		"controlclient: map response tick",
+		"wgengine: idle keepalive",
+		"dns: resolved example.com",
+	}
+	for _, msg := range wantDropped {
+		if shouldLogTSNetDiag(msg) {
+			t.Errorf("expected routine line to be filtered out: %q", msg)
+		}
+	}
+
+	var lim tsnetDiagLimiter
+	base := time.Unix(1_700_000_000, 0)
+	for i := 0; i < 10; i++ {
+		if !lim.allow(base) {
+			t.Fatalf("burst entry %d should be allowed", i)
+		}
+	}
+	if lim.allow(base) {
+		t.Fatal("11th entry in same instant should be rate-limited")
+	}
+	if !lim.allow(base.Add(time.Second)) {
+		t.Fatal("entry after 1s refill should be allowed")
+	}
+
+	var got []string
+	n := &Node{
+		Logf: func(format string, args ...any) {
+			got = append(got, fmt.Sprintf(format, args...))
+		},
+	}
+	n.diagLogf("routine chatter %d", 1)
+	n.diagLogf("magicsock: home is now derp-%d\n", 4)
+	if len(got) != 1 || got[0] != "tsnet: magicsock: home is now derp-4" {
+		t.Fatalf("unexpected logged lines: %v", got)
 	}
 }
