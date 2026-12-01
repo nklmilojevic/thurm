@@ -304,26 +304,33 @@ impl Daemon {
 
     /// Records whose size the pane has, telling the subscribers it changed for that care
     /// ([`thurm_proto::CAP_PANE_OWNER`]): the old owner and the new one.
-    fn set_owner(&self, st: &mut PaneState, owner: Option<u64>) {
+    pub(super) fn set_owner(&self, st: &mut PaneState, owner: Option<u64>) {
         let old = std::mem::replace(&mut st.size_owner, owner);
         if old == owner {
             return;
         }
         st.size_owner_atomic
             .store(owner.unwrap_or(0), Ordering::Release);
-        let clients = self.clients.lock();
-        for cid in [old, owner].into_iter().flatten() {
-            if !st.subscribers.contains_key(&cid) {
-                continue;
+        let targets: Vec<(Arc<Client>, bool)> = {
+            let clients = self.clients.lock();
+            let mut out = Vec::with_capacity(2);
+            for cid in [old, owner].into_iter().flatten() {
+                if !st.subscribers.contains_key(&cid) {
+                    continue;
+                }
+                if let Some(c) = clients.get(&cid)
+                    && c.pane_owner.load(Ordering::Relaxed)
+                {
+                    out.push((c.clone(), owner == Some(cid)));
+                }
             }
-            if let Some(c) = clients.get(&cid)
-                && c.pane_owner.load(Ordering::Relaxed)
-            {
-                c.send(ServerMessage::Event(Event::SizeOwner {
-                    pane: st.info.id,
-                    yours: owner == Some(cid),
-                }));
-            }
+            out
+        };
+        for (c, yours) in targets {
+            c.send(ServerMessage::Event(Event::SizeOwner {
+                pane: st.info.id,
+                yours,
+            }));
         }
     }
 }

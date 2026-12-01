@@ -6649,6 +6649,9 @@ fn background_subscribed_panes_route_to_bulk_when_foreground_pane_exists() {
         "Active pane1 Normal frames must preempt background Bulk burst: {tags:?}"
     );
 
+    // Drain remaining Case A Bulk batches before testing Case B.
+    while rx.try_recv().is_ok() {}
+
     // Case B: Owned multi-pane split (pane1, pane2) + background subscribed pane3.
     client.add_owned(&[pane1, pane2]);
     assert_eq!(client.active_flags(pane1), (true, false));
@@ -6983,5 +6986,245 @@ fn ui_client_routes_deterministically_across_focus_and_pane_toast() {
                 && payload.contains("fallback toast")
     ));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pop_batch_caps_bulk_bytes_per_batch_and_allows_preemption() {
+    let dir = test_dir("pop-batch-bulk-cap");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let make_pane = |label: &str| {
+        daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect(label)
+    };
+    let pane1 = make_pane("pane1");
+    let pane2 = make_pane("pane2");
+
+    for p in [pane1, pane2] {
+        daemon
+            .prepare_subscribe(&client, p, None)
+            .expect("prepare_subscribe")
+            .expect("pending attach")
+            .commit();
+    }
+    while rx.try_recv().is_ok() {}
+    client.set_focus(pane1, true);
+
+    // 1) 64 x 256 KiB Bulk frames: pop_batch(64) must yield at most 1 frame (~CLIENT_BULK_BURST_BYTES)
+    //    and let newly queued High/Normal frames preempt on the very next batch.
+    for _ in 0..64 {
+        client.send(ServerMessage::Event(Event::Output {
+            pane: pane2,
+            data: vec![b'x'; 256 * 1024],
+        }));
+    }
+    let mut batch = Vec::new();
+    assert!(rx.pop_batch(&mut batch, 64));
+    assert_eq!(batch.len(), 1);
+
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane1,
+        data: b"echo".to_vec(),
+    }));
+    client.send(ServerMessage::Response {
+        id: 77,
+        result: Ok(Response::Ok),
+    });
+    assert!(rx.pop_batch(&mut batch, 64));
+    assert_eq!(batch.len(), 3);
+    assert!(matches!(batch[0], ServerMessage::Response { id: 77, .. }));
+    assert!(matches!(
+        batch[1],
+        ServerMessage::Event(Event::Output { pane, .. }) if pane == pane1
+    ));
+    assert!(matches!(
+        batch[2],
+        ServerMessage::Event(Event::Output { pane, .. }) if pane == pane2
+    ));
+
+    let mut remaining_bulk = 0usize;
+    for _ in 0..62 {
+        assert!(rx.pop_batch(&mut batch, 64));
+        assert_eq!(batch.len(), 1);
+        remaining_bulk += batch.len();
+    }
+    assert_eq!(remaining_bulk, 62);
+    assert!(rx.try_recv().is_err());
+
+    // 2) 64 x 64 KiB Bulk frames: pop_batch(64) drains 4 frames (256 KiB) per batch.
+    for _ in 0..64 {
+        client.send(ServerMessage::Event(Event::Output {
+            pane: pane2,
+            data: vec![b'y'; 64 * 1024],
+        }));
+    }
+    for _ in 0..16 {
+        assert!(rx.pop_batch(&mut batch, 64));
+        assert_eq!(batch.len(), 4);
+    }
+    assert!(rx.try_recv().is_err());
+
+    // 3) Oversized single Bulk frame (> CLIENT_BULK_BURST_BYTES) still makes progress as first item.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane2,
+        data: vec![b'z'; 512 * 1024],
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane2,
+        data: vec![b'w'; 64 * 1024],
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane2,
+        data: vec![b'w'; 64 * 1024],
+    }));
+    assert!(rx.pop_batch(&mut batch, 64));
+    assert_eq!(batch.len(), 1);
+    assert!(rx.pop_batch(&mut batch, 64));
+    assert_eq!(batch.len(), 2);
+
+    daemon.close_pane(pane1);
+    daemon.close_pane(pane2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn send_subscribers_and_set_owner_drop_clients_lock_before_send() {
+    let dir = test_dir("drop-clients-lock-send");
+    let daemon = Arc::new(Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p = daemon.pane(pane).unwrap();
+
+    let (healthy, healthy_rx) = daemon.add_client();
+    let (slow1, _slow1_rx) = daemon.add_client();
+    let (slow2, _slow2_rx) = daemon.add_client();
+    for c in [&healthy, &slow1, &slow2] {
+        c.pane_owner.store(true, Ordering::Relaxed);
+        daemon
+            .prepare_subscribe(c, pane, None)
+            .expect("prepare_subscribe")
+            .expect("pending attach")
+            .commit();
+    }
+    while healthy_rx.try_recv().is_ok() {}
+
+    // 1) send_subscribers drops self.clients.lock() before c.send(...) / evict_slow_reader.
+    slow1.max_total_bytes.store(1, Ordering::Relaxed);
+    let sock1 = slow1.socket.lock();
+    let t1 = {
+        let daemon = daemon.clone();
+        let p = p.clone();
+        std::thread::spawn(move || {
+            let mut st = p.state.lock();
+            daemon.send_subscribers(
+                &mut st,
+                Event::Resized {
+                    pane,
+                    size: PaneSize {
+                        cols: 90,
+                        rows: 30,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            );
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !slow1.evicted.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for slow1 eviction inside send_subscribers"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        daemon.clients.try_lock().is_some(),
+        "self.clients lock must not be held during send_subscribers c.send/eviction"
+    );
+    drop(sock1);
+    t1.join().unwrap();
+
+    let mut saw_resized = false;
+    while let Ok(msg) = healthy_rx.try_recv() {
+        if matches!(msg, ServerMessage::Event(Event::Resized { pane: got, .. }) if got == pane) {
+            saw_resized = true;
+        }
+    }
+    assert!(saw_resized);
+
+    // 2) set_owner drops self.clients.lock() before c.send(...) / evict_slow_reader.
+    {
+        let mut st = p.state.lock();
+        daemon.set_owner(&mut st, Some(healthy.id));
+    }
+    while healthy_rx.try_recv().is_ok() {}
+
+    slow2.max_total_bytes.store(1, Ordering::Relaxed);
+    let sock2 = slow2.socket.lock();
+    let t2 = {
+        let daemon = daemon.clone();
+        let p = p.clone();
+        let target_id = slow2.id;
+        std::thread::spawn(move || {
+            let mut st = p.state.lock();
+            daemon.set_owner(&mut st, Some(target_id));
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !slow2.evicted.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for slow2 eviction inside set_owner"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        daemon.clients.try_lock().is_some(),
+        "self.clients lock must not be held during set_owner c.send/eviction"
+    );
+    drop(sock2);
+    t2.join().unwrap();
+
+    let mut saw_owner_lost = false;
+    while let Ok(msg) = healthy_rx.try_recv() {
+        if matches!(
+            msg,
+            ServerMessage::Event(Event::SizeOwner {
+                pane: got,
+                yours: false
+            }) if got == pane
+        ) {
+            saw_owner_lost = true;
+        }
+    }
+    assert!(saw_owner_lost);
+
+    daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
 }
