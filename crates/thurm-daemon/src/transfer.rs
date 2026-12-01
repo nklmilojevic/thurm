@@ -825,6 +825,14 @@ impl Transfers {
         }
     }
 
+    /// Fails a claimed upload batch if its stream disconnected before entering [`serve`].
+    pub(crate) fn fail_claimed(&self, kind: &crate::streams::Kind, why: &str) {
+        if let crate::streams::Kind::Upload { batch, .. } = kind {
+            let mut st = self.state.lock();
+            self.fail(&mut st, *batch, why.to_owned());
+        }
+    }
+
     /// Ends batch `serial` with `why`, deleting what landed; no-op once it is decided or its
     /// paths are being typed.
     fn fail(&self, st: &mut State, serial: u64, why: String) {
