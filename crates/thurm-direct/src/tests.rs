@@ -23,6 +23,7 @@ fn direct_target(server: &TestServer, mode: Mode) -> DirectTarget {
         mode,
         mosh_server: None,
         mosh_ports: None,
+        allow_tailscale_ssh: false,
     }
 }
 
@@ -706,6 +707,7 @@ fn race_candidates_waits_for_sibling_after_auth_error() {
                     user: "u".into(),
                     host_keys: vec![],
                     socket: None,
+                    allow_tailscale_ssh: false,
                 };
                 match Session::connect_checked(&t, key.clone(), Duration::from_secs(1)) {
                     Ok(_) => unreachable!(),
@@ -786,21 +788,18 @@ fn racing_key_blocks_sibling_sign_until_auth_completes() {
         won,
         gate,
         move |addr| {
-            let racing = Arc::new(RacingKey::new(
-                counting.clone(),
-                gate_for_dial.clone(),
-                won_for_dial.clone(),
-            ));
+            let lease = DialAuthLease::new(gate_for_dial.clone(), won_for_dial.clone());
+            let racing = Arc::new(RacingKey::new(counting.clone(), lease.clone()));
             if addr == first {
                 racing.sign(b"auth-1").unwrap();
                 // Simulate waiting for server USERAUTH_SUCCESS after sign() returns.
                 std::thread::sleep(Duration::from_millis(60));
-                racing.finish(true);
+                lease.finish(true);
                 Ok("first-won")
             } else {
                 // Reaches sign() while `first` is still awaiting USERAUTH_SUCCESS.
                 let signed = racing.sign(b"auth-2");
-                racing.finish(false);
+                lease.finish(false);
                 assert!(signed.is_err(), "sibling should cancel after winner completes");
                 Err(SessionError::KeyRejected)
             }
@@ -827,20 +826,17 @@ fn racing_key_blocks_sibling_sign_until_auth_completes() {
         won,
         gate,
         move |addr| {
-            let racing = Arc::new(RacingKey::new(
-                counting.clone(),
-                gate_for_dial.clone(),
-                won_for_dial.clone(),
-            ));
+            let lease = DialAuthLease::new(gate_for_dial.clone(), won_for_dial.clone());
+            let racing = Arc::new(RacingKey::new(counting.clone(), lease.clone()));
             if addr == first {
                 racing.sign(b"auth-1").unwrap();
                 std::thread::sleep(Duration::from_millis(40));
-                racing.finish(false);
+                lease.finish(false);
                 // The connection broke: another address may still work.
                 Err(SessionError::Ssh(thurm_remote::SshError::Transient("reset".into())))
             } else {
                 racing.sign(b"auth-2").unwrap();
-                racing.finish(true);
+                lease.finish(true);
                 Ok("second-won")
             }
         },
@@ -869,14 +865,15 @@ fn a_rejected_key_ends_the_attempt_without_another_prompt() {
         won,
         gate,
         move |addr| {
-            let racing = RacingKey::new(key.clone(), gate_d.clone(), won_d.clone());
+            let lease = DialAuthLease::new(gate_d.clone(), won_d.clone());
+            let racing = RacingKey::new(key.clone(), lease.clone());
             if addr == first {
                 racing.sign(b"auth-1").unwrap();
                 signs_d.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(40));
                 // As `connect_addrs_with_stagger` does: closed before the gate is released.
                 gate_d.close();
-                racing.finish(false);
+                lease.finish(false);
                 Err(SessionError::KeyRejected)
             } else {
                 // Waits for its turn, then must not get one.
@@ -885,7 +882,7 @@ fn a_rejected_key_ends_the_attempt_without_another_prompt() {
                     signs_d.fetch_add(1, Ordering::SeqCst);
                 }
                 std::thread::sleep(Duration::from_secs(2));
-                racing.finish(false);
+                lease.finish(false);
                 Err(SessionError::KeyRejected)
             }
         },
@@ -930,15 +927,17 @@ fn an_abandoned_dial_does_not_sign_when_its_turn_comes() {
     let key: Arc<dyn DeviceKey> = TestKey::new(1);
     let gate = Arc::new(AuthGate::new());
     let won = Arc::new(AtomicBool::new(false));
-    let holder = RacingKey::new(key.clone(), gate.clone(), won.clone());
+    let holder_lease = DialAuthLease::new(gate.clone(), won.clone());
+    let holder = RacingKey::new(key.clone(), holder_lease.clone());
     holder.sign(b"auth-1").unwrap();
-    let waiter = Arc::new(RacingKey::new(key, gate.clone(), won));
+    let waiter_lease = DialAuthLease::new(gate.clone(), won);
+    let waiter = Arc::new(RacingKey::new(key, waiter_lease.clone()));
     let w = waiter.clone();
     let waiting = std::thread::spawn(move || w.sign(b"auth-2"));
     std::thread::sleep(Duration::from_millis(50));
     // Its connection timed out while it waited.
-    waiter.finish(false);
-    holder.finish(false);
+    waiter_lease.finish(false);
+    holder_lease.finish(false);
     assert!(waiting.join().unwrap().is_err());
 }
 
@@ -1025,13 +1024,10 @@ fn racing_key_sign_refusal_cancels_siblings_and_preserves_error() {
         won,
         gate,
         move |addr| {
-            let racing = Arc::new(RacingKey::new(
-                refusing.clone(),
-                gate_for_dial.clone(),
-                won_for_dial.clone(),
-            ));
+            let lease = DialAuthLease::new(gate_for_dial.clone(), won_for_dial.clone());
+            let racing = Arc::new(RacingKey::new(refusing.clone(), lease.clone()));
             let res = racing.sign(b"auth");
-            racing.finish(false);
+            lease.finish(false);
             if addr == second {
                 let _ = sibling_done_tx.send(res.clone());
             }
@@ -1081,7 +1077,10 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let inner = Arc::new(Inner {
         target: t,
-        key: TestKey::new(1),
+        auth: AuthOptions {
+            device_key: Some(TestKey::new(1)),
+            ..Default::default()
+        },
         fd_backed: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
@@ -1233,7 +1232,10 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let inner = Arc::new(Inner {
         target: t,
-        key: TestKey::new(1),
+        auth: AuthOptions {
+            device_key: Some(TestKey::new(1)),
+            ..Default::default()
+        },
         fd_backed: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
@@ -1473,7 +1475,10 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let inner = Arc::new(Inner {
         target: t,
-        key: TestKey::new(1),
+        auth: AuthOptions {
+            device_key: Some(TestKey::new(1)),
+            ..Default::default()
+        },
         fd_backed: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
@@ -1814,4 +1819,130 @@ fn serve_fd_serves_ssh_fails_closed_on_disconnect_and_skips_mosh_udp() {
         .unwrap_err();
     assert!(err.to_string().contains("mosh is not available"), "{err}");
     drop(direct);
+}
+
+#[test]
+fn serve_with_auth_supports_tailscale_ssh_none_and_check_url_over_fd() {
+    use thurm_ssh::testing::CheckUrlKbi;
+
+    let key = TestKey::new(1);
+    let server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            check_url_kbi: Some(CheckUrlKbi {
+                name: "Tailscale SSH".into(),
+                instructions: "https://auth.example.com/check/direct1".into(),
+                prompts: vec![],
+                approve: true,
+                delay: Duration::ZERO,
+            }),
+            ..Default::default()
+        },
+    );
+    let mut t = direct_target(&server, Mode::Ssh);
+    t.allow_tailscale_ssh = true;
+
+    let (url_tx, url_rx) = mpsc::channel();
+    struct UrlCapture(mpsc::Sender<String>);
+    impl AuthCallback for UrlCapture {
+        fn on_check_url(&self, url: &str) {
+            let _ = self.0.send(url.to_owned());
+        }
+    }
+
+    let fd = server.connect_socketpair();
+    let (stream, direct) = super::serve_fd_with_auth(
+        fd,
+        t,
+        AuthOptions {
+            allow_tailscale_ssh: true,
+            callback: Some(Arc::new(UrlCapture(url_tx))),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        url_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "https://auth.example.com/check/direct1"
+    );
+    let client = Client::from_stream(stream, "ios-ts", false, &[thurm_proto::CAP_MOBILE], |_| {}, || {})
+        .unwrap();
+    let pane = match client.request(Request::CreatePane(CreatePane {
+        command: None,
+        cwd: None,
+        env: vec![],
+        size: size(80, 24),
+        agent_preset: None,
+        inherit_cwd_from: None,
+        hold: false,
+        fork_from: None,
+    })) {
+        Ok(Response::PaneCreated { pane }) => pane,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(
+        client.request(Request::ListPanes).ok().and_then(|r| match r {
+            Response::Panes(p) => Some(p.into_iter().map(|i| i.id).collect::<Vec<_>>()),
+            _ => None,
+        }),
+        Some(vec![pane])
+    );
+    drop(client);
+    drop(direct);
+}
+
+#[test]
+fn dual_address_device_key_rejection_falls_back_to_check_url_without_deadlock() {
+    use thurm_ssh::testing::CheckUrlKbi;
+
+    let key = TestKey::new(1);
+    let opts = Options {
+        reject_publickey: true,
+        check_url_kbi: Some(CheckUrlKbi {
+            name: "Tailscale SSH".into(),
+            instructions: "https://auth.example.com/check/dual1".into(),
+            prompts: vec![],
+            approve: true,
+            delay: Duration::ZERO,
+        }),
+        ..Default::default()
+    };
+    let s1 = serve_with(&key, opts.clone());
+    let s2 = serve_with(&key, opts);
+    let t1 = target(&s1);
+    let t2 = target(&s2);
+    let mut dt = direct_target(&s1, Mode::Ssh);
+    dt.host = "dual.example".into();
+    dt.allow_tailscale_ssh = true;
+    dt.host_keys = vec![t1.host_keys[0].clone(), t2.host_keys[0].clone()];
+    let addrs = [
+        SocketAddr::new(t1.host.parse().unwrap(), t1.port),
+        SocketAddr::new(t2.host.parse().unwrap(), t2.port),
+    ];
+
+    let (url_tx, url_rx) = mpsc::channel();
+    struct UrlCapture(mpsc::Sender<String>);
+    impl AuthCallback for UrlCapture {
+        fn on_check_url(&self, url: &str) {
+            let _ = self.0.send(url.to_owned());
+        }
+    }
+
+    let auth = AuthOptions {
+        device_key: Some(key),
+        allow_tailscale_ssh: true,
+        callback: Some(Arc::new(UrlCapture(url_tx))),
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let (session, _ip) =
+        connect_addrs_with_auth(&dt, &addrs, &auth, Duration::from_millis(5), None, None)
+            .expect("dual-address fallback to check-URL after publickey rejection must not deadlock");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(
+        url_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "https://auth.example.com/check/dual1"
+    );
+    session.disconnect();
 }
