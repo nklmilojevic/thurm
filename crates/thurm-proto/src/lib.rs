@@ -249,6 +249,10 @@ pub const CAP_STATE_EVENTS: &str = "state-events";
 /// Older daemons ignore this capability and send the original messages.
 pub const CAP_AGENT_ACTIVITY: &str = "agent-activity";
 
+/// The client accepts `PaneTitles` events and responses in place of `PaneInfo` / `PaneActivity`,
+/// preserving `shell_title` alongside generated agent topics.
+pub const CAP_PANE_TITLES: &str = "pane-titles";
+
 /// The daemon answers [`Request::GetPendingPrompt`] with [`Response::PendingPrompt`], and sends
 /// [`Event::NotifyPrompt`] (carrying the optional verbatim permission request) in place of
 /// [`Event::Notify`] to clients that advertise this capability. Older clients receive
@@ -1093,6 +1097,10 @@ pub enum Response {
     },
     /// Recent commits in a pane's git repository ([`Request::GitCommits`]).
     GitCommits(Vec<GitCommitInfo>),
+    /// Pane snapshot with activity timestamp and preserved shell title ([`CAP_PANE_TITLES`]).
+    PaneTitles(PaneTitles),
+    /// Pane list with activity timestamps and preserved shell titles ([`CAP_PANE_TITLES`]).
+    PanesWithTitles(Vec<PaneTitles>),
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1359,6 +1367,30 @@ pub enum Event {
         bytes: u64,
         inline: Option<String>,
     },
+    /// Pane state, activity time, and preserved shell title, for clients with [`CAP_PANE_TITLES`].
+    PaneTitles(PaneTitles),
+}
+
+/// An extended pane snapshot carrying the raw terminal/shell title separately from
+/// `info.title` (which may hold a generated agent session topic).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct PaneTitles {
+    pub info: PaneInfo,
+    pub updated_at_ms: Option<u64>,
+    /// Raw terminal/shell title (OSC 0/2) when non-empty, preserved even when
+    /// `info.title` carries an agent's generated or renamed `topic`.
+    pub shell_title: Option<String>,
+}
+
+impl PaneTitles {
+    pub fn from_info(info: PaneInfo, shell_title: Option<String>) -> Self {
+        let updated_at_ms = info.agent.as_ref().and_then(|a| a.updated_at_ms);
+        Self {
+            info,
+            updated_at_ms,
+            shell_title,
+        }
+    }
 }
 
 /// An extended pane snapshot. The original `PaneInfo` binary format stays unchanged.
@@ -2983,5 +3015,57 @@ mod tests {
         let bytes = postcard::to_allocvec(&resp).expect("encodes");
         let back: ServerMessage = postcard::from_bytes(&bytes).expect("decodes");
         assert_eq!(to_json(&back), to_json(&resp));
+    }
+
+    #[test]
+    fn pane_titles_postcard_and_json() {
+        assert_eq!(CAP_PANE_TITLES, "pane-titles");
+        assert!(!CAPABILITIES.contains(&CAP_PANE_TITLES));
+
+        let info = PaneInfo {
+            id: 12,
+            title: "Fix login bug".into(),
+            cwd: Some("/src/app".into()),
+            alive: true,
+            agent: Some(AgentState {
+                updated_at_ms: Some(1_700_000_000_500),
+                status_since_ms: None,
+                name: "Claude Code".into(),
+                kind: "claude".into(),
+                status: AgentStatus::Working,
+                session_id: None,
+                message: None,
+                turn_ms: None,
+                turns: 1,
+                hooked: true,
+                permission: None,
+                topic: Some("Fix login bug".into()),
+            }),
+            ..Default::default()
+        };
+        let pt = PaneTitles::from_info(info, Some("◐ Claude Code".into()));
+        assert_eq!(pt.updated_at_ms, Some(1_700_000_000_500));
+        assert_eq!(pt.shell_title.as_deref(), Some("◐ Claude Code"));
+
+        let ev = ServerMessage::Event(Event::PaneTitles(pt.clone()));
+        let bytes = postcard::to_allocvec(&ev).expect("encodes");
+        let back: ServerMessage = postcard::from_bytes(&bytes).expect("decodes");
+        assert_eq!(to_json(&back), to_json(&ev));
+
+        let r1 = ServerMessage::Response {
+            id: 1,
+            result: Ok(Response::PaneTitles(pt.clone())),
+        };
+        let b1 = postcard::to_allocvec(&r1).expect("encodes");
+        let d1: ServerMessage = postcard::from_bytes(&b1).expect("decodes");
+        assert_eq!(to_json(&d1), to_json(&r1));
+
+        let r2 = ServerMessage::Response {
+            id: 2,
+            result: Ok(Response::PanesWithTitles(vec![pt])),
+        };
+        let b2 = postcard::to_allocvec(&r2).expect("encodes");
+        let d2: ServerMessage = postcard::from_bytes(&b2).expect("decodes");
+        assert_eq!(to_json(&d2), to_json(&r2));
     }
 }

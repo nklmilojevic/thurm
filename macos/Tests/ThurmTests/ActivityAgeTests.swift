@@ -47,6 +47,26 @@ final class ActivityAgeTests: XCTestCase {
         }
     }
 
+    func testPaneTitlesShellTitleDecodesWrapperAndRemainsBackwardsCompatible() {
+        XCTAssertNil(PaneInfo(json: oldInfo)?.shellTitle)
+        let wrapped: [String: Any] = [
+            "info": ["id": 7, "title": "Fix login bug"],
+            "updated_at_ms": UInt64(1_800_000_000_123),
+            "shell_title": "zsh ~/src/app",
+        ]
+        let decoded = PaneInfo(json: wrapped, host: "remote")
+        XCTAssertEqual(decoded?.id, 7)
+        XCTAssertEqual(decoded?.title, "Fix login bug")
+        XCTAssertEqual(decoded?.shellTitle, "zsh ~/src/app")
+
+        let flat: [String: Any] = ["id": 8, "title": "claude", "shell_title": "nvim main.rs"]
+        XCTAssertEqual(PaneInfo(json: flat)?.shellTitle, "nvim main.rs")
+
+        for invalid in [NSNull(), 123, true] as [Any] {
+            XCTAssertNil(PaneInfo(json: ["info": oldInfo, "shell_title": invalid])?.shellTitle)
+        }
+    }
+
     func testRowReuseClearsAgeAndKeepsShortcutBehavior() {
         _ = NSApplication.shared
         let row = TabRowView()

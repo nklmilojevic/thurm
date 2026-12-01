@@ -1,5 +1,6 @@
 //! Periodic monitor loop, pending resume typing, and event-driven pane waits.
 
+use super::panes::raw_shell_title;
 use super::*;
 
 impl Daemon {
@@ -220,6 +221,7 @@ impl Daemon {
                             }
                             _ => None,
                         };
+                    st.shell_title = raw_shell_title(&st);
                     st.info.title = pane_title(&st, fg.as_ref());
                     st.info.foreground = fg;
                     self.type_pending_input(&pane, &mut st);
@@ -229,7 +231,15 @@ impl Daemon {
                     cmp.idle_ms = before.idle_ms;
                     let info_changed = cmp != before;
                     if info_changed || programs_changed || tick.is_multiple_of(4) {
-                        events.push(Outgoing::from(Event::PaneInfo(st.info.clone())));
+                        events.push(Outgoing::pane_info(&mut st));
+                    } else if st.shell_title != st.last_broadcast_shell_title {
+                        st.last_broadcast_shell_title = st.shell_title.clone();
+                        events.push(Outgoing::from(Event::PaneTitles(
+                            thurm_proto::PaneTitles::from_info(
+                                st.info.clone(),
+                                st.shell_title.clone(),
+                            ),
+                        )));
                     }
                     // Under the pane's lock, as everywhere: a state taken before a hook's must
                     // not reach clients after it.

@@ -84,7 +84,7 @@ impl Daemon {
             if invalidated || changed {
                 st.info.agent = st.agent.state().cloned();
                 st.info.title = pane_title(st, Some(&process));
-                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                self.broadcast_pane_info(st, false);
             }
             let agent = st.agent.state().ok_or("no agent is running in this pane")?;
             let status = agent.status;
@@ -135,7 +135,7 @@ impl Daemon {
                 }
                 if st.agent.invalidate_dead_report_owner() {
                     st.info.agent = st.agent.state().cloned();
-                    self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    self.broadcast_pane_info(&mut st, false);
                 }
                 if !st.info.alive {
                     return Ok(AgentPromptOutcome::Exited);

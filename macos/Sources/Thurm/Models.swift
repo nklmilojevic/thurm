@@ -537,6 +537,9 @@ struct PaneInfo: Sendable {
     /// The daemon it came from.
     var host: HostId
     var title: String
+    /// Raw terminal/shell title (OSC 0/2) preserved alongside generated agent topics when the
+    /// daemon supports `pane-titles`.
+    var shellTitle: String? = nil
     var cwd: String?
     /// The pane's process (its shell).
     var pid: UInt32?
@@ -559,6 +562,7 @@ struct PaneInfo: Sendable {
         self.id = id
         self.host = host
         title = jsonString(d["title"]) ?? ""
+        shellTitle = jsonString(payload["shell_title"]) ?? jsonString(d["shell_title"])
         cwd = jsonString(d["cwd"])
         pid = (d["pid"] as? NSNumber)?.uint32Value
         if let fg = d["foreground"] as? [String: Any] {

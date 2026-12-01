@@ -10,11 +10,11 @@ use serde_json::Value;
 use thurm_proto::{
     AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
     CAP_AGENT_ACTIVITY, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF, CAP_GIT_DIFF_SCOPES,
-    CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PENDING_PROMPT, CAP_PUSH_RULES,
-    CAP_PUSH_START, CAPABILITIES, Envelope, Event, GitCommitInfo, GitDiff, GitDiffFile,
-    GitDiffScope, GitFileStatus, GitInfo, PaneActivity, PaneInfo, PaneSize, ProcessInfo,
-    ProgramMatch, ProgramRecord, ProgramState, Progress, ProgressState, PushRules, Request,
-    Response, ServerMessage, codec, ext,
+    CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PANE_TITLES, CAP_PENDING_PROMPT,
+    CAP_PUSH_RULES, CAP_PUSH_START, CAPABILITIES, Envelope, Event, GitCommitInfo, GitDiff,
+    GitDiffFile, GitDiffScope, GitFileStatus, GitInfo, PaneActivity, PaneInfo, PaneSize,
+    PaneTitles, ProcessInfo, ProgramMatch, ProgramRecord, ProgramState, Progress, ProgressState,
+    PushRules, Request, Response, ServerMessage, codec, ext,
 };
 
 fn assert_keys(value: &Value, expected: &[&str], context: &str) {
@@ -1436,5 +1436,96 @@ fn git_diff_scopes_wire_and_json_contract() {
     assert_eq!(
         codec::encode(&Response::GitCommits(Vec::new())).unwrap()[4],
         35
+    );
+}
+
+#[test]
+fn pane_titles_wire_and_json_contract() {
+    assert_eq!(CAP_PANE_TITLES, "pane-titles");
+    assert!(!CAPABILITIES.contains(&CAP_PANE_TITLES));
+
+    let info = PaneInfo {
+        id: 7,
+        title: "Fix login bug".into(),
+        cwd: Some("/Users/dev/app".into()),
+        alive: true,
+        agent: Some(AgentState {
+            updated_at_ms: Some(1_700_000_000_123),
+            status_since_ms: None,
+            name: "Claude Code".into(),
+            kind: "claude".into(),
+            status: AgentStatus::Working,
+            session_id: None,
+            message: None,
+            turn_ms: None,
+            turns: 1,
+            hooked: true,
+            permission: None,
+            topic: Some("Fix login bug".into()),
+        }),
+        ..Default::default()
+    };
+    let pt = PaneTitles::from_info(info, Some("zsh ~/src/app".into()));
+
+    let ev_val = serde_json::to_value(Event::PaneTitles(pt.clone())).unwrap();
+    let ev_inner = assert_variant(&ev_val, "PaneTitles", "Event::PaneTitles");
+    assert_keys(
+        ev_inner,
+        &["info", "updated_at_ms", "shell_title"],
+        "PaneTitles",
+    );
+
+    let resp_val = serde_json::to_value(Response::PaneTitles(pt.clone())).unwrap();
+    let resp_inner = assert_variant(&resp_val, "PaneTitles", "Response::PaneTitles");
+    assert_keys(
+        resp_inner,
+        &["info", "updated_at_ms", "shell_title"],
+        "Response::PaneTitles",
+    );
+
+    let list_val = serde_json::to_value(Response::PanesWithTitles(vec![pt.clone()])).unwrap();
+    let list_arr = assert_variant(&list_val, "PanesWithTitles", "Response::PanesWithTitles")
+        .as_array()
+        .expect("array");
+    assert_eq!(list_arr.len(), 1);
+    assert_keys(
+        &list_arr[0],
+        &["info", "updated_at_ms", "shell_title"],
+        "Response::PanesWithTitles[0]",
+    );
+
+    let msg = ServerMessage::Event(Event::PaneTitles(pt.clone()));
+    let back: ServerMessage = postcard_roundtrip(&msg);
+    assert_eq!(
+        serde_json::to_string(&back).unwrap(),
+        serde_json::to_string(&msg).unwrap()
+    );
+
+    // Frozen v18 indices stay intact; new variants append at Response 36..=37 / Event 27.
+    assert_eq!(
+        codec::encode(&Response::GitCommits(Vec::new())).unwrap()[4],
+        35
+    );
+    assert_eq!(
+        codec::encode(&Response::PaneTitles(pt.clone())).unwrap()[4],
+        36
+    );
+    assert_eq!(
+        codec::encode(&Response::PanesWithTitles(vec![pt.clone()])).unwrap()[4],
+        37
+    );
+    assert_eq!(
+        codec::encode(&Event::ClipboardSpoolReady {
+            pane: 1,
+            id: 0,
+            bytes: 1,
+            inline: Some("a".into()),
+        })
+        .unwrap()[4],
+        26
+    );
+    assert_eq!(
+        codec::encode(&Event::PaneTitles(pt)).unwrap()[4],
+        27
     );
 }

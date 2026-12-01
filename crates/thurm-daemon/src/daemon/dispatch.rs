@@ -476,6 +476,9 @@ impl Daemon {
                 if has(thurm_proto::CAP_AGENT_ACTIVITY) {
                     client.agent_activity.store(true, Ordering::Relaxed);
                 }
+                if has(thurm_proto::CAP_PANE_TITLES) {
+                    client.pane_titles.store(true, Ordering::Relaxed);
+                }
                 if has(thurm_proto::CAP_PENDING_PROMPT) {
                     client.pending_prompt.store(true, Ordering::Relaxed);
                 }
@@ -618,6 +621,7 @@ impl Daemon {
                             thurm_proto::CAP_MOBILE_CLIPBOARD,
                             thurm_proto::CAP_MOBILE_EXT_UI,
                             thurm_proto::CAP_MOBILE_EXT_FORWARDS,
+                            thurm_proto::CAP_PANE_TITLES,
                         ])
                         .map(str::to_owned)
                         .collect(),
@@ -720,16 +724,38 @@ impl Daemon {
                 ))
             }
             Request::ListPanes => {
-                let panes = self
-                    .all_panes()
-                    .iter()
-                    .map(|p| p.state.lock().info.clone())
-                    .collect();
-                Ok(Response::Panes(panes))
+                if client.pane_titles.load(Ordering::Relaxed) {
+                    let panes = self
+                        .all_panes()
+                        .iter()
+                        .map(|p| {
+                            let st = p.state.lock();
+                            thurm_proto::PaneTitles::from_info(
+                                st.info.clone(),
+                                st.shell_title.clone(),
+                            )
+                        })
+                        .collect();
+                    Ok(Response::PanesWithTitles(panes))
+                } else {
+                    let panes = self
+                        .all_panes()
+                        .iter()
+                        .map(|p| p.state.lock().info.clone())
+                        .collect();
+                    Ok(Response::Panes(panes))
+                }
             }
-            Request::PaneInfo { pane } => {
-                self.with_pane(pane, |_, st| Response::PaneInfo(st.info.clone()))
-            }
+            Request::PaneInfo { pane } => self.with_pane(pane, |_, st| {
+                if client.pane_titles.load(Ordering::Relaxed) {
+                    Response::PaneTitles(thurm_proto::PaneTitles::from_info(
+                        st.info.clone(),
+                        st.shell_title.clone(),
+                    ))
+                } else {
+                    Response::PaneInfo(st.info.clone())
+                }
+            }),
             Request::Resize { pane, size } => {
                 self.resize_for(client, pane, size)?;
                 Ok(Response::Ok)
@@ -931,7 +957,7 @@ impl Daemon {
                         self.acknowledge_programs(pane, st);
                         if let Some(new) = st.agent.refresh() {
                             st.info.agent = new;
-                            self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                            self.broadcast_pane_info(st, false);
                         }
                     }
                 })?;
@@ -1376,7 +1402,7 @@ impl Daemon {
                     let invalidated = st.agent.invalidate_dead_report_owner();
                     if invalidated {
                         st.info.agent = st.agent.state().cloned();
-                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        self.broadcast_pane_info(st, false);
                     }
                     st.agent.saw_foreground(st.pty.foreground_pgrp());
                     if st.agent.public_report_active() && event != "session-title" {
@@ -1402,7 +1428,7 @@ impl Daemon {
                             self.agent_notifications(pane, st, before.as_ref(), new.as_ref());
                         st.info.agent = new;
                         st.info.title = pane_title(st, st.info.foreground.as_ref());
-                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        self.broadcast_pane_info(st, false);
                         for ev in events {
                             self.broadcast_outgoing(ev, true);
                         }
@@ -1435,7 +1461,7 @@ impl Daemon {
                                 );
                                 st.info.agent = new;
                                 st.info.title = pane_title(st, st.info.foreground.as_ref());
-                                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                                self.broadcast_pane_info(st, false);
                                 for ev in events {
                                     self.broadcast_outgoing(ev, true);
                                 }
@@ -1472,7 +1498,7 @@ impl Daemon {
                     self.flush_pending_meta(p, st);
                     if st.agent.invalidate_dead_report_owner() {
                         st.info.agent = st.agent.state().cloned();
-                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        self.broadcast_pane_info(st, false);
                     }
                     if let Some((generation, reader)) = polled_transcript {
                         st.agent.apply_polled_transcript(generation, reader, false);
@@ -1492,12 +1518,12 @@ impl Daemon {
                     {
                         st.info.agent = new;
                         st.info.title = pane_title(st, fg.as_ref());
-                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        self.broadcast_pane_info(st, false);
                     }
                     if !detect && let Some(new) = st.agent.update_report_foreground(fg.as_ref()) {
                         st.info.agent = new;
                         st.info.title = pane_title(st, fg.as_ref());
-                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        self.broadcast_pane_info(st, false);
                     }
                     let mut result = st.agent.explain(pane, &defs, fg, &screen, idle, idle_after);
                     if !detect {
@@ -1521,7 +1547,7 @@ impl Daemon {
                     }
                     if st.agent.invalidate_dead_report_owner() {
                         st.info.agent = st.agent.state().cloned();
-                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        self.broadcast_pane_info(st, false);
                     }
                     let fg = st.pty.foreground_pgrp();
                     let (birth, pgrp) = procinfo::report_owner(report.owner_pid, fg)?;
@@ -1533,7 +1559,7 @@ impl Daemon {
                             self.agent_notifications(pane, st, before.as_ref(), new.as_ref());
                         st.info.agent = new;
                         st.info.title = pane_title(st, st.info.foreground.as_ref());
-                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        self.broadcast_pane_info(st, false);
                         for ev in events {
                             self.broadcast_outgoing(ev, true);
                         }
@@ -1554,7 +1580,7 @@ impl Daemon {
                     self.flush_pending_meta(p, st);
                     if st.agent.invalidate_dead_report_owner() {
                         st.info.agent = st.agent.state().cloned();
-                        self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                        self.broadcast_pane_info(st, false);
                     }
                     let fg = st.pty.foreground_pgrp();
                     let (birth, _) = procinfo::report_owner(owner_pid, fg)?;
@@ -1563,7 +1589,7 @@ impl Daemon {
                         .release_report(owner_pid, birth, &instance, sequence)?;
                     st.info.agent = st.agent.state().cloned();
                     st.info.title = pane_title(st, st.info.foreground.as_ref());
-                    self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    self.broadcast_pane_info(st, false);
                     self.state_notify.notify();
                     Ok(())
                 })??;

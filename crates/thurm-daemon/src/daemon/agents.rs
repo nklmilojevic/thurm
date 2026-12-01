@@ -22,7 +22,7 @@ impl Daemon {
             st.git_pending = false;
             if st.info.git != info {
                 st.info.git = info;
-                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                self.broadcast_pane_info(&mut st, false);
             }
         }
     }
@@ -108,6 +108,7 @@ impl Daemon {
                                 request,
                             },
                             push_kind,
+                            shell_title: None,
                         }]
                     });
                 }
@@ -178,7 +179,7 @@ impl Daemon {
         if st.term.acknowledge_program_status() {
             let records = st.term.program_status();
             let events = self.sync_programs(pane, st, records);
-            self.broadcast(Event::PaneInfo(st.info.clone()), false);
+            self.broadcast_pane_info(st, false);
             for ev in events {
                 self.broadcast_outgoing(ev, true);
             }
@@ -199,7 +200,7 @@ impl Daemon {
         if let Some(new) = st.agent.refresh() {
             st.info.agent = new;
             st.info.title = pane_title(&st, st.info.foreground.as_ref());
-            self.broadcast(Event::PaneInfo(st.info.clone()), false);
+            self.broadcast_pane_info(&mut st, false);
         }
         for ev in events {
             self.broadcast_outgoing(ev, true);
@@ -312,7 +313,7 @@ impl Daemon {
                         d.agent_notifications(pane_ref.id, &st, before.as_ref(), new.as_ref());
                     st.info.agent = new;
                     st.info.title = pane_title(&st, st.info.foreground.as_ref());
-                    d.broadcast(Event::PaneInfo(st.info.clone()), false);
+                    d.broadcast_pane_info(&mut st, false);
                     for ev in events {
                         d.broadcast_outgoing(ev, true);
                     }
@@ -486,6 +487,7 @@ impl Daemon {
                 request,
             },
             push_kind,
+            shell_title: None,
         }]
     }
 
@@ -539,7 +541,7 @@ impl Daemon {
             self.acknowledge_programs(pane, st);
             if let Some(new) = st.agent.refresh() {
                 st.info.agent = new;
-                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                self.broadcast_pane_info(st, false);
             }
             p.clone()
         })?;
