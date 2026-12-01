@@ -293,6 +293,8 @@ impl Daemon {
             pipe: Arc::new(ReadAhead::default()),
             clip_spool: Mutex::new(clip::ClipboardSpool::new(Arc::clone(&self.spool_bytes))),
             state: Mutex::new(PaneState {
+                shell_title: raw_term_title(&p.term),
+                last_broadcast_shell_title: None,
                 term: p.term,
                 pty: p.pty,
                 info: p.info,
@@ -766,6 +768,7 @@ impl Daemon {
             ClipboardCopy(String),
         }
         let mut info_changed = false;
+        let mut shell_title_changed = false;
         let mut resume_changed = false;
         let mut outgoing: Vec<TermBroadcast> = Vec::new();
         let mut direct_events: Vec<(Arc<Client>, Event)> = Vec::new();
@@ -775,6 +778,11 @@ impl Daemon {
                 match ev {
                     TermEvent::PtyWrite(b) => pane.write(b),
                     TermEvent::Title(_) => {
+                        let next_shell = raw_shell_title(&st);
+                        if next_shell != st.shell_title {
+                            st.shell_title = next_shell;
+                            shell_title_changed = true;
+                        }
                         // Through `pane_title`: an agent's session topic stays put while the
                         // agent repaints its own title ("◑ Fix login bug") with every frame.
                         let title = pane_title(&st, st.info.foreground.as_ref());
@@ -946,8 +954,17 @@ impl Daemon {
                 }
             }
             if info_changed {
+                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_info(&mut st))));
+            } else if shell_title_changed
+                && st.info.agent.is_none()
+                && st.shell_title != st.last_broadcast_shell_title
+            {
+                st.last_broadcast_shell_title = st.shell_title.clone();
                 outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
-                    Event::PaneInfo(st.info.clone()),
+                    Event::PaneTitles(thurm_proto::PaneTitles::from_info(
+                        st.info.clone(),
+                        st.shell_title.clone(),
+                    )),
                 ))));
             }
             for item in outgoing {
@@ -995,7 +1012,7 @@ impl Daemon {
             if st.term.program_exited() && !st.closed {
                 let records = st.term.program_status();
                 let events = self.sync_programs(pane.id, &mut st, records);
-                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                self.broadcast_pane_info(&mut st, false);
                 for ev in events {
                     self.broadcast_outgoing(ev, true);
                 }
@@ -1016,7 +1033,7 @@ impl Daemon {
             if st.hold && !st.closed && st.info.agent.is_some() {
                 st.agent = AgentTracker::default();
                 st.info.agent = None;
-                self.broadcast(Event::PaneInfo(st.info.clone()), false);
+                self.broadcast_pane_info(&mut st, false);
             }
             (st.hold, info, st.closed)
         };
@@ -1193,6 +1210,17 @@ pub(crate) fn interactive_qos() {
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
     }
+}
+
+pub(super) fn raw_term_title(term: &Terminal) -> Option<String> {
+    term.title()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+}
+
+pub(super) fn raw_shell_title(st: &PaneState) -> Option<String> {
+    raw_term_title(&st.term)
 }
 
 pub(super) fn pane_title(st: &PaneState, fg: Option<&thurm_proto::ProcessInfo>) -> String {

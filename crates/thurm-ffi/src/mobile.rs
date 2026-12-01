@@ -20,6 +20,7 @@ const APP_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
+    thurm_proto::CAP_PANE_TITLES,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
 ];
@@ -31,6 +32,7 @@ const REMOTE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
+    thurm_proto::CAP_PANE_TITLES,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_MOBILE_EXT_UI,

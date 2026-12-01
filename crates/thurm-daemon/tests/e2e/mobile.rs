@@ -2279,3 +2279,110 @@ fn git_diff_scoped_and_commits_roundtrip_over_daemon() {
     assert_eq!(commit_diff.files[0].path, "tracked.txt");
     assert_eq!(commit_diff.files[0].status, thurm_proto::GitFileStatus::Added);
 }
+
+#[test]
+fn pane_titles_preserves_shell_title_alongside_agent_topic() {
+    let env = Env::new("pane-titles-e2e");
+    let _daemon = env.start();
+    let (mac, _) = env.connect();
+    let (legacy, rx_legacy) = mobile_with(&env, &[CAP_MOBILE, CAP_PANE_PAGER, CAP_AGENT_ACTIVITY]);
+    let (titles, rx_titles) = mobile_with(
+        &env,
+        &[
+            CAP_MOBILE,
+            CAP_PANE_PAGER,
+            CAP_AGENT_ACTIVITY,
+            CAP_PANE_TITLES,
+        ],
+    );
+    assert!(titles.capabilities().iter().any(|c| c == CAP_PANE_TITLES));
+
+    let pane = create(&mac, &env.dir);
+    run_cat(&mac, pane);
+
+    // Set an OSC 2 shell title while an agent with a generated topic is active.
+    mac.request(Request::Input {
+        pane,
+        data: b"\x1b]2;zsh ~/src/project\x07title-one\r".to_vec(),
+    })
+    .unwrap();
+    let mut got_initial = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Response::PaneTitles(pt)) = titles.request(Request::PaneInfo { pane })
+            && pt.shell_title.as_deref() == Some("zsh ~/src/project")
+        {
+            got_initial = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(got_initial, "expected shell_title from OSC 2 title");
+
+    // Set agent topic via hook: info.title becomes topic while shell_title stays preserved.
+    hook(&mac, pane, "prompt-submit", None);
+    mac.request(Request::AgentHook {
+        pane,
+        agent: "claude".into(),
+        event: "session-title".into(),
+        session_id: None,
+        message: Some("Fix login bug".into()),
+        transcript_path: None,
+        pgrp: fg_pgrp(&mac, pane),
+    })
+    .unwrap();
+
+    let Response::PaneTitles(pt) = titles.request(Request::PaneInfo { pane }).unwrap() else {
+        panic!("expected Response::PaneTitles");
+    };
+    assert_eq!(pt.info.title, "Fix login bug");
+    assert_eq!(pt.shell_title.as_deref(), Some("zsh ~/src/project"));
+
+    let Response::PanesWithTitles(list) = titles.request(Request::ListPanes).unwrap() else {
+        panic!("expected Response::PanesWithTitles");
+    };
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].info.title, "Fix login bug");
+    assert_eq!(list[0].shell_title.as_deref(), Some("zsh ~/src/project"));
+
+    // Older CAP_AGENT_ACTIVITY-only client continues receiving Response::PaneActivity.
+    let Response::PaneActivity(act) = legacy.request(Request::PaneInfo { pane }).unwrap() else {
+        panic!("expected Response::PaneActivity for legacy client");
+    };
+    assert_eq!(act.info.title, "Fix login bug");
+
+    // Drain prior events and emit a shell-title-only spinner update while agent topic stays fixed.
+    while rx_legacy.try_recv().is_ok() {}
+    while rx_titles.try_recv().is_ok() {}
+
+    titles
+        .request(Request::Input {
+            pane,
+            data: b"\x1b]2;\xE2\x97\x90 Claude Code\x07title-two\r".to_vec(),
+        })
+        .unwrap();
+
+    // Monitor coalesces the shell_title update onto Event::PaneTitles without sending PaneActivity
+    // title churn to the legacy client.
+    let mut saw_titles_event = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Event::PaneTitles(pt)) = rx_titles.recv_timeout(Duration::from_millis(200))
+            && pt.info.id == pane
+            && pt.shell_title.as_deref() == Some("◐ Claude Code")
+        {
+            assert_eq!(pt.info.title, "Fix login bug");
+            saw_titles_event = true;
+            break;
+        }
+    }
+    assert!(saw_titles_event, "expected coalesced Event::PaneTitles with updated shell_title");
+
+    // Legacy client should still see zero PaneActivity title-change events from that spinner update
+    // (only the periodic 2s idle_ms tick, if any, with unchanged title "Fix login bug").
+    while let Ok(ev) = rx_legacy.try_recv() {
+        if let Event::PaneActivity(a) = ev {
+            assert_eq!(a.info.title, "Fix login bug");
+        }
+    }
+}

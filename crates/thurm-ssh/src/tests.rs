@@ -323,6 +323,7 @@ fn reaches_the_daemon_socket_as_a_mobile_client() {
         thurm_proto::CAP_MOBILE,
         thurm_proto::CAP_PANE_PAGER,
         thurm_proto::CAP_AGENT_ACTIVITY,
+        thurm_proto::CAP_PANE_TITLES,
         thurm_proto::CAP_MOBILE_CLIPBOARD,
         thurm_proto::CAP_MOBILE_EXT_UI,
         thurm_proto::CAP_MOBILE_EXT_FORWARDS,

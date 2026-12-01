@@ -233,6 +233,7 @@ pub(super) enum AiJob {
 pub(super) struct Outgoing {
     event: Event,
     push_kind: Option<crate::push::NoticeKind>,
+    shell_title: Option<String>,
 }
 
 impl From<Event> for Outgoing {
@@ -240,6 +241,18 @@ impl From<Event> for Outgoing {
         Self {
             event,
             push_kind: None,
+            shell_title: None,
+        }
+    }
+}
+
+impl Outgoing {
+    pub(super) fn pane_info(st: &mut PaneState) -> Self {
+        st.last_broadcast_shell_title = st.shell_title.clone();
+        Self {
+            event: Event::PaneInfo(st.info.clone()),
+            push_kind: None,
+            shell_title: st.shell_title.clone(),
         }
     }
 }
@@ -994,6 +1007,9 @@ pub struct Client {
     pub state_events: AtomicBool,
     /// Accepts pane snapshots with activity times.
     pub agent_activity: AtomicBool,
+    /// Accepts `PaneTitles` snapshots with preserved `shell_title` alongside `agent.topic`
+    /// ([`thurm_proto::CAP_PANE_TITLES`]).
+    pub pane_titles: AtomicBool,
     /// Accepts `Event::NotifyPrompt` (carrying optional verbatim permission request) in place of
     /// `Event::Notify` ([`thurm_proto::CAP_PENDING_PROMPT`]).
     pub pending_prompt: AtomicBool,
@@ -1096,6 +1112,7 @@ impl Client {
             pane_owner: AtomicBool::new(false),
             state_events: AtomicBool::new(false),
             agent_activity: AtomicBool::new(false),
+            pane_titles: AtomicBool::new(false),
             pending_prompt: AtomicBool::new(false),
             agent_stream: AtomicBool::new(false),
             delta_attach: AtomicBool::new(false),
@@ -1551,6 +1568,7 @@ fn classify_outbound(
                         | Response::ClipboardData { .. }
                         | Response::Panes(_)
                         | Response::PanesWithActivity(_)
+                        | Response::PanesWithTitles(_)
                         | Response::Text(_)
                 )
             {
@@ -1600,7 +1618,9 @@ fn classify_outbound(
                     Lane::Bulk
                 }
             }
-            Event::PaneInfo(info) | Event::PaneActivity(thurm_proto::PaneActivity { info, .. }) => {
+            Event::PaneInfo(info)
+            | Event::PaneActivity(thurm_proto::PaneActivity { info, .. })
+            | Event::PaneTitles(thurm_proto::PaneTitles { info, .. }) => {
                 let (active, empty) = client.active_flags(info.id);
                 if active || empty {
                     Lane::Normal
@@ -1632,6 +1652,12 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
             Event::AgentStream(d) => (false, agent_items_weight(&d.items)),
             Event::PaneInfo(info) => (false, pane_info_weight(info)),
             Event::PaneActivity(pa) => (false, pane_info_weight(&pa.info).saturating_add(16)),
+            Event::PaneTitles(pt) => (
+                false,
+                pane_info_weight(&pt.info)
+                    .saturating_add(16)
+                    .saturating_add(pt.shell_title.as_ref().map_or(0, String::len)),
+            ),
             Event::Ext { name, payload } => {
                 (false, name.len().saturating_add(payload.len()).max(256))
             }
@@ -1712,6 +1738,18 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .sum::<usize>()
                     .max(256),
                 Response::PaneActivity(pa) => pane_info_weight(&pa.info).saturating_add(16),
+                Response::PanesWithTitles(list) => list
+                    .iter()
+                    .map(|p| {
+                        pane_info_weight(&p.info)
+                            .saturating_add(16)
+                            .saturating_add(p.shell_title.as_ref().map_or(0, String::len))
+                    })
+                    .sum::<usize>()
+                    .max(256),
+                Response::PaneTitles(pt) => pane_info_weight(&pt.info)
+                    .saturating_add(16)
+                    .saturating_add(pt.shell_title.as_ref().map_or(0, String::len)),
                 Response::Text(s) => s.len().max(256),
                 Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
                 Response::LayoutVersioned { json, .. } | Response::LayoutUpdate { json, .. } => {
@@ -2355,6 +2393,11 @@ pub struct PaneState {
     pub term: Terminal,
     pub pty: Pty,
     pub info: PaneInfo,
+    /// Raw non-empty terminal/shell title (OSC 0/2), preserved even while `info.title`
+    /// carries a generated or renamed agent session topic.
+    pub(super) shell_title: Option<String>,
+    /// Last `shell_title` broadcast to `CAP_PANE_TITLES` clients (for spinner coalescing).
+    pub(super) last_broadcast_shell_title: Option<String>,
     pub command: Option<Vec<String>>,
     pub(super) shell: Option<String>,
     pub(super) pending_osc52_read: Option<u64>,
@@ -2883,13 +2926,21 @@ impl Daemon {
         self.broadcast_outgoing_filtered(out, ui_only, None);
     }
 
+    pub(super) fn broadcast_pane_info(&self, st: &mut PaneState, ui_only: bool) {
+        self.broadcast_outgoing(Outgoing::pane_info(st), ui_only);
+    }
+
     fn broadcast_outgoing_filtered(
         &self,
         out: Outgoing,
         ui_only: bool,
         exclude_client: Option<u64>,
     ) {
-        let Outgoing { event, push_kind } = out;
+        let Outgoing {
+            event,
+            push_kind,
+            shell_title,
+        } = out;
         let clients: Vec<_> = self.clients.lock().values().cloned().collect();
         let push_active = self.push.has_active_devices();
         let push_registered = self.push.has_registered_devices();
@@ -3019,6 +3070,7 @@ impl Daemon {
             Event::PaneClosed { pane } => Some(*pane),
             _ => None,
         };
+        let pane_titles_only = matches!(event, Event::PaneTitles(_));
         let verifies = is_clipboard && ext::verifies_its_app();
         for c in clients {
             if exclude_client == Some(c.id) {
@@ -3036,8 +3088,22 @@ impl Daemon {
             } else {
                 c.ui.load(Ordering::Relaxed) || mobile
             };
-            if !ui_only || app || (pane_info && c.state_events.load(Ordering::Relaxed)) {
-                c.send(ServerMessage::Event(event.clone()));
+            if pane_titles_only {
+                if c.pane_titles.load(Ordering::Relaxed)
+                    && (!ui_only || app || c.state_events.load(Ordering::Relaxed))
+                {
+                    c.send(ServerMessage::Event(event.clone()));
+                }
+            } else if !ui_only || app || (pane_info && c.state_events.load(Ordering::Relaxed)) {
+                if pane_info && c.pane_titles.load(Ordering::Relaxed) {
+                    if let Event::PaneInfo(ref info) = event {
+                        c.send(ServerMessage::Event(Event::PaneTitles(
+                            thurm_proto::PaneTitles::from_info(info.clone(), shell_title.clone()),
+                        )));
+                    }
+                } else {
+                    c.send(ServerMessage::Event(event.clone()));
+                }
             }
             if let Some(pane) = closed_pane {
                 c.remove_pane(pane);

@@ -3565,6 +3565,8 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 term: Terminal::new(PaneSize::default(), EngineConfig::default()),
                 pty,
                 info: PaneInfo::default(),
+                shell_title: None,
+                last_broadcast_shell_title: None,
                 command: None,
                 shell: None,
                 pending_osc52_read: None,
@@ -4041,6 +4043,8 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             term: Terminal::new(initial_size, EngineConfig::default()),
             pty,
             info,
+            shell_title: None,
+            last_broadcast_shell_title: None,
             command: None,
             shell: None,
             pending_osc52_read: None,
@@ -6297,6 +6301,133 @@ fn subscribe_offloads_pending_attach_commit_without_blocking_subsequent_requests
     }
     assert!(saw_attach, "expected Event::Attach for pane {pane}");
     assert!(saw_sub_ok, "expected Response::Ok for Subscribe");
+}
+
+#[test]
+fn pane_titles_opt_in_preserves_shell_title_without_spamming_legacy_clients() {
+    let dir = std::env::temp_dir().join(format!("thurm-pane-titles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("d.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (legacy, rx_legacy) = daemon.add_client();
+    legacy.ui.store(true, Ordering::Relaxed);
+    let (activity, rx_activity) = daemon.add_client();
+    activity.mobile.store(true, Ordering::Relaxed);
+    activity.agent_activity.store(true, Ordering::Relaxed);
+    let (titles, rx_titles) = daemon.add_client();
+    titles.mobile.store(true, Ordering::Relaxed);
+    titles.agent_activity.store(true, Ordering::Relaxed);
+    titles.pane_titles.store(true, Ordering::Relaxed);
+
+    let Response::PaneCreated { pane } = daemon
+        .dispatch(
+            &legacy,
+            Request::CreatePane(CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    let p = daemon.pane(pane).unwrap();
+    {
+        let mut st = p.state.lock();
+        st.info.title = "Fix login bug".into();
+        st.info.agent = Some(AgentState {
+            updated_at_ms: Some(1_700_000_000_123),
+            status_since_ms: None,
+            name: "Claude Code".into(),
+            kind: "claude".into(),
+            status: AgentStatus::Working,
+            session_id: None,
+            message: None,
+            turn_ms: None,
+            turns: 1,
+            hooked: true,
+            permission: None,
+            topic: Some("Fix login bug".into()),
+        });
+        st.shell_title = Some("◑ Fix login bug".into());
+    }
+
+    assert!(matches!(
+        daemon.dispatch(&legacy, Request::ListPanes).unwrap(),
+        Response::Panes(v) if v.len() == 1 && v[0].title == "Fix login bug"
+    ));
+    assert!(matches!(
+        daemon.dispatch(&activity, Request::ListPanes).unwrap(),
+        Response::Panes(v) if v.len() == 1
+    ));
+    match daemon.dispatch(&titles, Request::ListPanes).unwrap() {
+        Response::PanesWithTitles(v) => {
+            assert_eq!(v.len(), 1);
+            assert_eq!(v[0].info.title, "Fix login bug");
+            assert_eq!(v[0].shell_title.as_deref(), Some("◑ Fix login bug"));
+            assert_eq!(v[0].updated_at_ms, Some(1_700_000_000_123));
+        }
+        other => panic!("expected PanesWithTitles, got {other:?}"),
+    }
+
+    while rx_legacy.try_recv().is_ok() {}
+    while rx_activity.try_recv().is_ok() {}
+    while rx_titles.try_recv().is_ok() {}
+
+    // 1. Full PaneInfo broadcast routes PaneTitles -> titles, PaneActivity -> activity, PaneInfo -> legacy.
+    {
+        let mut st = p.state.lock();
+        daemon.broadcast_pane_info(&mut st, true);
+    }
+    assert!(matches!(
+        rx_legacy.try_recv().unwrap(),
+        ServerMessage::Event(Event::PaneInfo(ref i)) if i.id == pane
+    ));
+    assert!(matches!(
+        rx_activity.try_recv().unwrap(),
+        ServerMessage::Event(Event::PaneActivity(ref a)) if a.info.id == pane
+    ));
+    match rx_titles.try_recv().unwrap() {
+        ServerMessage::Event(Event::PaneTitles(pt)) => {
+            assert_eq!(pt.info.title, "Fix login bug");
+            assert_eq!(pt.shell_title.as_deref(), Some("◑ Fix login bug"));
+        }
+        other => panic!("expected Event::PaneTitles, got {other:?}"),
+    }
+
+    // 2. Shell-title-only Event::PaneTitles must NOT notify legacy/activity clients or bump state_notify.
+    let notify_before = daemon.state_notify.snapshot();
+    let only_shell = Event::PaneTitles(thurm_proto::PaneTitles::from_info(
+        p.state.lock().info.clone(),
+        Some("◓ Fix login bug".into()),
+    ));
+    daemon.broadcast(only_shell, true);
+    assert_eq!(
+        daemon.state_notify.snapshot(),
+        notify_before,
+        "shell_title-only broadcast must not wake state_notify"
+    );
+    assert!(
+        rx_legacy.try_recv().is_err(),
+        "legacy client must not receive shell-title-only event"
+    );
+    assert!(
+        rx_activity.try_recv().is_err(),
+        "activity client must not receive shell-title-only event"
+    );
+    match rx_titles.try_recv().unwrap() {
+        ServerMessage::Event(Event::PaneTitles(pt)) => {
+            assert_eq!(pt.shell_title.as_deref(), Some("◓ Fix login bug"));
+        }
+        other => panic!("expected Event::PaneTitles, got {other:?}"),
+    }
 
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
