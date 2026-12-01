@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -265,6 +266,9 @@ impl Direct {
         resolve: Arc<WakeResolver>,
         timeout: Duration,
     ) -> Option<tokio::task::JoinHandle<()>> {
+        if self.inner.fd_backed {
+            return None;
+        }
         let hostname = self.inner.target.host.parse::<IpAddr>().is_err()
             && !self.inner.closed.load(Ordering::SeqCst);
         // Register this wake's generation before the immediate wakes go out, so an older
@@ -308,20 +312,58 @@ pub fn serve(
     key: Arc<dyn DeviceKey>,
 ) -> Result<(UnixStream, Direct), DirectError> {
     let (session, ip) = connect(&target, &key)?;
+    serve_with_session(target, key, session, Some(ip), false)
+}
+
+/// Connects to `target` over an already-connected stream socket `fd` and serves it.
+///
+/// Fails closed if the stream closes rather than dialing OS TCP/DNS, rejects `Mode::MoshOnly`,
+/// and routes `Mode::Mosh` directly to SSH without starting UDP mosh.
+pub fn serve_fd(
+    fd: OwnedFd,
+    target: DirectTarget,
+    key: Arc<dyn DeviceKey>,
+) -> Result<(UnixStream, Direct), DirectError> {
+    let ssh_target = Target {
+        host: target.host.clone(),
+        port: target.port,
+        user: target.user.clone(),
+        host_keys: target.host_keys.clone(),
+        socket: None,
+    };
+    let session =
+        Session::connect_fd_checked_with(fd, &ssh_target, key.clone(), CONNECT_TIMEOUT, true)?;
+    serve_with_session(target, key, session, None, true)
+}
+
+fn serve_with_session(
+    target: DirectTarget,
+    key: Arc<dyn DeviceKey>,
+    session: Session,
+    ip: Option<IpAddr>,
+    fd_backed: bool,
+) -> Result<(UnixStream, Direct), DirectError> {
     let (ours, theirs) =
         UnixStream::pair().map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;
     let reader = theirs
         .try_clone()
         .map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;
-    let mosh_rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .thread_name("thurm-mosh")
-        .enable_all()
-        .build()
-        .map_err(|e| DirectError::Failed(format!("mosh runtime: {e}")))?;
+    let mosh_rt = if fd_backed {
+        None
+    } else {
+        Some(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("thurm-mosh")
+                .enable_all()
+                .build()
+                .map_err(|e| DirectError::Failed(format!("mosh runtime: {e}")))?,
+        )
+    };
     let inner = Arc::new(Inner {
         target,
         key,
+        fd_backed,
         session: Mutex::new(SessionSlot {
             current: Some(Arc::new(session)),
             session_id: 1,
@@ -337,7 +379,7 @@ pub fn serve(
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
-        mosh_rt: Some(mosh_rt),
+        mosh_rt,
     });
     let server = inner.clone();
     std::thread::Builder::new()
@@ -1090,7 +1132,7 @@ fn new_terminal(size: PaneSize) -> Terminal {
 struct SessionSlot {
     current: Option<Arc<Session>>,
     session_id: u64,
-    ip: IpAddr,
+    ip: Option<IpAddr>,
     connecting: bool,
 }
 
@@ -1121,6 +1163,7 @@ impl WakeDnsState {
 struct Inner {
     target: DirectTarget,
     key: Arc<dyn DeviceKey>,
+    fd_backed: bool,
     session: Mutex<SessionSlot>,
     next_session_id: AtomicU64,
     session_ready: Condvar,
@@ -1197,7 +1240,9 @@ impl Inner {
     /// The ssh session, its monotonic session ID, and its current IP, reconnecting (with fresh DNS
     /// resolution and Happy Eyeballs) when it has gone away. Never holds `self.session` across the
     /// network dial, so `close()` and `shutdown()` never stall on a 20s reconnect.
-    fn session(&self) -> Result<(Arc<Session>, u64, IpAddr), String> {
+    ///
+    /// Stream-backed sessions (`self.fd_backed`) fail closed instead of dialing raw OS TCP/DNS.
+    fn session(&self) -> Result<(Arc<Session>, u64, Option<IpAddr>), String> {
         let mut slot = self.session.lock();
         loop {
             if let Some(session) = slot.current.as_ref().filter(|s| !s.is_closed()) {
@@ -1205,6 +1250,9 @@ impl Inner {
             }
             if self.closed.load(Ordering::SeqCst) {
                 return Err("the connection is closing".into());
+            }
+            if self.fd_backed {
+                return Err("stream connection closed; reconnect required".into());
             }
             if slot.connecting {
                 self.session_ready.wait(&mut slot);
@@ -1270,9 +1318,9 @@ impl Inner {
                     let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
                     slot.current = Some(s.clone());
                     slot.session_id = id;
-                    slot.ip = ip;
+                    slot.ip = Some(ip);
                     self.session_ready.notify_all();
-                    return Ok((s, id, ip));
+                    return Ok((s, id, Some(ip)));
                 }
                 Err(e) => {
                     self.session_ready.notify_all();
@@ -1554,12 +1602,21 @@ impl Inner {
             held_replies: Vec::new(),
         }));
         self.panes.lock().insert(id, pane.clone());
-        let started = match self.target.mode {
-            Mode::Ssh => self.start_ssh(&session, &pane, size),
-            Mode::MoshOnly => self
+        let started = match (self.target.mode, ip) {
+            (Mode::Ssh, _) => self.start_ssh(&session, &pane, size),
+            (Mode::MoshOnly, None) => {
+                Err("mosh is not available over a stream connection".into())
+            }
+            (Mode::MoshOnly, Some(ip)) => self
                 .start_mosh(&session, session_id, ip, &pane, size)
                 .map_err(|e| e.to_string()),
-            Mode::Mosh => match self.start_mosh(&session, session_id, ip, &pane, size) {
+            (Mode::Mosh, None) => {
+                let note = "\x1b[2m[mosh: unavailable over stream connection; using ssh]\x1b[0m\r\n";
+                pane.lock().term.advance(note.as_bytes());
+                self.start_ssh(&session, &pane, size)
+                    .map_err(|s| format!("ssh: {s}"))
+            }
+            (Mode::Mosh, Some(ip)) => match self.start_mosh(&session, session_id, ip, &pane, size) {
                 Ok(()) => Ok(()),
                 Err(e) => {
                     let note = format!("\x1b[2m[mosh: {e}; using ssh]\x1b[0m\r\n");
@@ -1911,10 +1968,11 @@ mod unit_tests {
         let inner = Arc::new(Inner {
             target: target.clone(),
             key: key.clone(),
+            fd_backed: false,
             session: Mutex::new(SessionSlot {
                 current: None,
                 session_id: 1,
-                ip: "127.0.0.1".parse().unwrap(),
+                ip: Some("127.0.0.1".parse().unwrap()),
                 connecting: false,
             }),
             next_session_id: AtomicU64::new(2),

@@ -1082,10 +1082,11 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
     let inner = Arc::new(Inner {
         target: t,
         key: TestKey::new(1),
+        fd_backed: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
             session_id: 1,
-            ip: server_addr.ip(),
+            ip: Some(server_addr.ip()),
             connecting: false,
         }),
         next_session_id: AtomicU64::new(2),
@@ -1233,10 +1234,11 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
     let inner = Arc::new(Inner {
         target: t,
         key: TestKey::new(1),
+        fd_backed: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
             session_id: 1,
-            ip: server_addr.ip(),
+            ip: Some(server_addr.ip()),
             connecting: false,
         }),
         next_session_id: AtomicU64::new(2),
@@ -1472,10 +1474,11 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
     let inner = Arc::new(Inner {
         target: t,
         key: TestKey::new(1),
+        fd_backed: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
             session_id: 1,
-            ip: server_addr.ip(),
+            ip: Some(server_addr.ip()),
             connecting: false,
         }),
         next_session_id: AtomicU64::new(2),
@@ -1678,4 +1681,137 @@ fn close_and_shutdown_skip_old_mosh_pids_after_ssh_reconnect() {
         old_shutdown_child.is_alive(),
         "shutdown() must not kill an old-session PID on a reconnected SSH session"
     );
+}
+
+#[test]
+fn serve_fd_serves_ssh_fails_closed_on_disconnect_and_skips_mosh_udp() {
+    let key = TestKey::new(1);
+    let server = ssh_server(&key);
+
+    // 1. Mode::Ssh over socketpair fd: serves panes and fails closed when SSH session disconnects.
+    let mut t = direct_target(&server, Mode::Ssh);
+    // Deliberately point host at a non-routable hostname so any accidental OS DNS/TCP fallback
+    // cannot hit the local test server.
+    t.host = "unroutable.invalid".into();
+    let fd = server.connect_socketpair();
+    let (stream, direct) = super::serve_fd(fd, t.clone(), key.clone()).unwrap();
+    let (tx, events) = mpsc::channel();
+    let client = Client::from_stream(
+        stream,
+        "ios-fd-test",
+        false,
+        &[thurm_proto::CAP_MOBILE],
+        move |ev| {
+            let _ = tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+    let app = App {
+        client,
+        events,
+        _direct: direct,
+    };
+    let pane = app.create();
+    app.client.send(Request::Subscribe { pane }).unwrap();
+    app.wait("attach", |ev| {
+        matches!(ev, Event::Attach { pane: p, .. } if p == pane).then_some(())
+    });
+    app.client
+        .send(Request::Input {
+            pane,
+            data: b"echo fd-direct-ok\n".to_vec(),
+        })
+        .unwrap();
+    app.wait_output(pane, "fd-direct-ok");
+
+    // wake() must be a no-op on fd-backed sessions (no DNS/mosh panic).
+    app._direct.wake();
+
+    // Disconnect the underlying SSH session: subsequent CreatePane must fail closed rather than
+    // dialing OS TCP/DNS.
+    if let Some(old) = app._direct.inner.session.lock().current.take() {
+        old.disconnect();
+    }
+    let err = app
+        .client
+        .request(Request::CreatePane(CreatePane {
+            command: None,
+            cwd: None,
+            env: vec![],
+            size: size(80, 24),
+            agent_preset: None,
+            inherit_cwd_from: None,
+            hold: false,
+            fork_from: None,
+        }))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("reconnect required"),
+        "expected fail-closed reconnect error, got: {err}"
+    );
+    drop(app);
+
+    // 2. Mode::Mosh over fd: falls straight back to SSH without 10s UDP stall and notes why.
+    let mut t_mosh = direct_target(&server, Mode::Mosh);
+    t_mosh.host = "unroutable.invalid".into();
+    let start = Instant::now();
+    let fd = server.connect_socketpair();
+    let (stream, direct) = super::serve_fd(fd, t_mosh, key.clone()).unwrap();
+    let (tx, events) = mpsc::channel();
+    let client = Client::from_stream(
+        stream,
+        "ios-fd-mosh-fallback",
+        false,
+        &[thurm_proto::CAP_MOBILE],
+        move |ev| {
+            let _ = tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+    let app = App {
+        client,
+        events,
+        _direct: direct,
+    };
+    let pane = app.create();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "Mode::Mosh over fd stalled instead of falling back immediately"
+    );
+    let info = app.panes().into_iter().find(|p| p.id == pane).unwrap();
+    assert_eq!(info.program.unwrap().id, "ssh");
+    app.client.send(Request::Subscribe { pane }).unwrap();
+    app.wait_output(pane, "unavailable over stream connection; using ssh");
+    drop(app);
+
+    // 3. Mode::MoshOnly over fd: CreatePane fails cleanly without spawning mosh-server.
+    let mut t_mosh_only = direct_target(&server, Mode::MoshOnly);
+    t_mosh_only.host = "unroutable.invalid".into();
+    let fd = server.connect_socketpair();
+    let (stream, direct) = super::serve_fd(fd, t_mosh_only, key).unwrap();
+    let client = Client::from_stream(
+        stream,
+        "ios-fd-mosh-only",
+        false,
+        &[thurm_proto::CAP_MOBILE],
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    let err = client
+        .request(Request::CreatePane(CreatePane {
+            command: None,
+            cwd: None,
+            env: vec![],
+            size: size(80, 24),
+            agent_preset: None,
+            inherit_cwd_from: None,
+            hold: false,
+            fork_from: None,
+        }))
+        .unwrap_err();
+    assert!(err.to_string().contains("mosh is not available"), "{err}");
+    drop(direct);
 }

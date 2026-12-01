@@ -12,6 +12,7 @@
 //! A host without Thurm gets interactive shells on session channels ([`Session::open_shell`]).
 
 use std::borrow::Cow;
+use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
@@ -198,6 +199,11 @@ fn client_config(ssh_compression: bool) -> client::Config {
 /// Hard cap on buffered remote command output in [`Session::exec`] and [`Session::run`].
 const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
+enum ConnectTransport {
+    Tcp((String, u16)),
+    Fd(OwnedFd),
+}
+
 /// A connected, authenticated ssh session. Blocking API; the session runs on its own runtime.
 pub struct Session {
     rt: tokio::runtime::Runtime,
@@ -232,6 +238,76 @@ impl Session {
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
+        Self::connect_transport(
+            ConnectTransport::Tcp((target.host.clone(), target.port)),
+            target,
+            key,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Like [`Session::connect_checked`], over an already-connected stream socket `fd`.
+    pub fn connect_fd_checked(
+        fd: OwnedFd,
+        target: &Target,
+        key: Arc<dyn DeviceKey>,
+        timeout: Duration,
+    ) -> Result<Session, SessionError> {
+        Self::connect_fd_checked_with(fd, target, key, timeout, true)
+    }
+
+    /// Like [`Session::connect_checked_with`], over an already-connected stream socket `fd`.
+    pub fn connect_fd_checked_with(
+        fd: OwnedFd,
+        target: &Target,
+        key: Arc<dyn DeviceKey>,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
+        Self::connect_transport(
+            ConnectTransport::Fd(fd),
+            target,
+            key,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    async fn await_handshake(
+        fut: impl Future<Output = Result<Handle<Handler>, russh::Error>>,
+        timeout: Duration,
+        rejection: &std::sync::Mutex<Option<HostKeyRejection>>,
+        pinned_any: bool,
+    ) -> Result<Handle<Handler>, SessionError> {
+        match tokio::time::timeout(timeout, fut).await {
+            Err(_) => Err(SshError::Transient("ssh: connection timed out".into()).into()),
+            Ok(Err(e)) => {
+                if let Some(reason) = rejection.lock().unwrap().take() {
+                    return Err(match reason {
+                        HostKeyRejection::UnsupportedCertificate => {
+                            SessionError::UnsupportedHostCertificate
+                        }
+                        HostKeyRejection::Mismatch(seen) if pinned_any => {
+                            SessionError::HostKeyChanged(seen)
+                        }
+                        HostKeyRejection::Mismatch(seen) => SessionError::UnknownHostKey(seen),
+                    });
+                }
+                Err(SshError::Transient(format!("ssh: {e}")).into())
+            }
+            Ok(Ok(h)) => Ok(h),
+        }
+    }
+
+    fn connect_transport(
+        transport: ConnectTransport,
+        target: &Target,
+        key: Arc<dyn DeviceKey>,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
+        let public = public_key(key.as_ref())?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("thurm-ssh")
@@ -245,30 +321,33 @@ impl Session {
             rejection: rejection.clone(),
         };
         let config = Arc::new(client_config(ssh_compression));
-        let public = public_key(key.as_ref())?;
-        let addr = (target.host.clone(), target.port);
         let user = target.user.clone();
         let result = rt.block_on(async move {
-            let connect = client::connect(config, addr, handler);
-            let mut handle = match tokio::time::timeout(timeout, connect).await {
-                Err(_) => {
-                    return Err(SshError::Transient("ssh: connection timed out".into()).into());
+            let mut handle = match transport {
+                ConnectTransport::Tcp(addr) => {
+                    Self::await_handshake(
+                        client::connect(config, addr, handler),
+                        timeout,
+                        &rejection,
+                        pinned_any,
+                    )
+                    .await?
                 }
-                Ok(Err(e)) => {
-                    if let Some(reason) = rejection.lock().unwrap().take() {
-                        return Err(match reason {
-                            HostKeyRejection::UnsupportedCertificate => {
-                                SessionError::UnsupportedHostCertificate
-                            }
-                            HostKeyRejection::Mismatch(seen) if pinned_any => {
-                                SessionError::HostKeyChanged(seen)
-                            }
-                            HostKeyRejection::Mismatch(seen) => SessionError::UnknownHostKey(seen),
-                        });
-                    }
-                    return Err(SshError::Transient(format!("ssh: {e}")).into());
+                ConnectTransport::Fd(fd) => {
+                    let socket = UnixStream::from(fd);
+                    socket
+                        .set_nonblocking(true)
+                        .map_err(|e| SshError::Transient(format!("ssh: socket: {e}")))?;
+                    let stream = tokio::net::UnixStream::from_std(socket)
+                        .map_err(|e| SshError::Transient(format!("ssh: socket: {e}")))?;
+                    Self::await_handshake(
+                        client::connect_stream(config, stream, handler),
+                        timeout,
+                        &rejection,
+                        pinned_any,
+                    )
+                    .await?
                 }
-                Ok(Ok(h)) => h,
             };
             let mut signer = Signer(key);
             let auth = handle.authenticate_publickey_with(user, public, None, &mut signer);
@@ -725,13 +804,44 @@ pub fn connect(
 ) -> Result<Remote, ConnectError> {
     // `MOBILE_CAPABILITIES` already includes `CAP_DEFLATE`; disable SSH transport compression
     // to avoid double-compressing daemon frames.
-    let session = Session::connect_checked_with(target, key, CONNECT_TIMEOUT, false).map_err(|e| match e {
+    let session = Session::connect_checked_with(target, key, CONNECT_TIMEOUT, false)
+        .map_err(map_session_error)?;
+    connect_remote(session, target, client_name, on_event, on_disconnect)
+}
+
+/// Like [`connect`], over an already-connected stream socket `fd`.
+pub fn connect_fd(
+    fd: OwnedFd,
+    target: &Target,
+    key: Arc<dyn DeviceKey>,
+    client_name: &str,
+    on_event: impl Fn(Event) + Send + 'static,
+    on_disconnect: impl FnOnce() + Send + 'static,
+) -> Result<Remote, ConnectError> {
+    // `MOBILE_CAPABILITIES` already includes `CAP_DEFLATE`; disable SSH transport compression
+    // to avoid double-compressing daemon frames.
+    let session = Session::connect_fd_checked_with(fd, target, key, CONNECT_TIMEOUT, false)
+        .map_err(map_session_error)?;
+    connect_remote(session, target, client_name, on_event, on_disconnect)
+}
+
+fn map_session_error(e: SessionError) -> ConnectError {
+    match e {
         SessionError::KeyRejected => ConnectError::KeyRejected,
         SessionError::UnknownHostKey(seen) => ConnectError::UnknownHostKey(seen),
         SessionError::HostKeyChanged(seen) => ConnectError::HostKeyChanged(seen),
         SessionError::UnsupportedHostCertificate => ConnectError::UnsupportedHostCertificate,
         e => ConnectError::Ssh(e.into_ssh()),
-    })?;
+    }
+}
+
+fn connect_remote(
+    session: Session,
+    target: &Target,
+    client_name: &str,
+    on_event: impl Fn(Event) + Send + 'static,
+    on_disconnect: impl FnOnce() + Send + 'static,
+) -> Result<Remote, ConnectError> {
     let host = thurm_remote::probe(&session).map_err(ConnectError::Ssh)?;
     let socket = match (&target.socket, &host.info) {
         (Some(s), _) => s.clone(),

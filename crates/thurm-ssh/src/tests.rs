@@ -360,3 +360,83 @@ fn connect_reports_a_host_without_thurm() {
         Ok(_) => panic!("connected without a daemon"),
     }
 }
+
+#[test]
+fn connect_fd_works_over_unix_socketpair_and_validates_keys() {
+    let key = TestKey::new(1);
+    let server = serve(&key);
+    let t = target(&server);
+
+    // End-to-end session over socketpair fd.
+    let fd = server.connect_socketpair();
+    let s = Session::connect_fd_checked(fd, &t, key.clone(), Duration::from_secs(5)).unwrap();
+    let out = s
+        .run("echo via-fd", &[], None, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(out, "via-fd\n");
+
+    // End-to-end mobile client streamlocal forwarding over `Session::connect_fd_checked`.
+    let dir = temp_dir("socket-fd");
+    let socket = dir.join("d.sock");
+    let caps = fake_daemon(&socket);
+    let fd = server.connect_socketpair();
+    let s = Session::connect_fd_checked_with(fd, &t, key.clone(), Duration::from_secs(5), false)
+        .unwrap();
+    let stream = s.open_socket(socket.to_str().unwrap()).unwrap();
+    let client = Client::from_stream(
+        stream,
+        "ios-fd",
+        false,
+        crate::MOBILE_CAPABILITIES,
+        |_| {},
+        || {},
+    )
+    .unwrap();
+    assert!(matches!(
+        client.request(Request::ListPanes),
+        Ok(Response::Ok)
+    ));
+    assert!(
+        caps.lock()
+            .unwrap()
+            .iter()
+            .any(|c| c == thurm_proto::CAP_MOBILE)
+    );
+    drop(client);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Host key mismatch & unknown host key via `connect_fd` and `Session::connect_fd_checked`.
+    let mut unpinned = t.clone();
+    unpinned.host_keys.clear();
+    let fd = server.connect_socketpair();
+    match connect_fd(fd, &unpinned, key.clone(), "ios-fd", |_| {}, || {}) {
+        Err(ConnectError::UnknownHostKey(seen)) => assert_eq!(seen, t.host_keys[0]),
+        Err(e) => panic!("expected UnknownHostKey, got {e}"),
+        Ok(_) => panic!("connected without trusted host key"),
+    }
+
+    let mut changed = t.clone();
+    changed.host_keys = vec!["SHA256:somethingElseEntirely".into()];
+    let fd = server.connect_socketpair();
+    match connect_fd(fd, &changed, key.clone(), "ios-fd", |_| {}, || {}) {
+        Err(ConnectError::HostKeyChanged(seen)) => assert_eq!(seen, t.host_keys[0]),
+        Err(e) => panic!("expected HostKeyChanged, got {e}"),
+        Ok(_) => panic!("connected with changed host key"),
+    }
+
+    // Wrong device key rejected over fd via `connect_fd`.
+    let fd = server.connect_socketpair();
+    match connect_fd(fd, &t, TestKey::new(2), "ios-fd", |_| {}, || {}) {
+        Err(ConnectError::KeyRejected) => {}
+        Err(e) => panic!("expected KeyRejected, got {e}"),
+        Ok(_) => panic!("wrong key was accepted"),
+    }
+
+    // Stuck signer times out promptly without blocking runtime shutdown.
+    let fd = server.connect_socketpair();
+    let start = std::time::Instant::now();
+    let r = Session::connect_fd_checked(fd, &t, Arc::new(StuckKey(key)), Duration::from_secs(1));
+    assert!(matches!(r, Err(SessionError::Ssh(SshError::Transient(_)))));
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
