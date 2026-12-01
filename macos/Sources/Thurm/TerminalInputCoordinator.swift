@@ -572,6 +572,7 @@ extension TerminalView {
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
+        reportFocus()
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let point = convert(event.locationInWindow, from: nil)
         if modifiers == [.command, .option], let container {
@@ -619,6 +620,7 @@ extension TerminalView {
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }
+        reportFocus()
         let point = convert(event.locationInWindow, from: nil)
         let p = cellPosition(point)
         let link = p.inGrid ? linkURL(col: p.col, row: p.row) : nil

@@ -371,98 +371,100 @@ extension SessionManager {
         isReconcilingExternalLayout = true
         defer { isReconcilingExternalLayout = false }
 
-        // 1. Update workspace metadata and hidden workspaces from `incoming.workspaces`.
-        for wsLayout in incoming.workspaces {
-            if let existing = workspace(wsLayout.id) {
-                existing.name = wsLayout.name
-                let incomingDate = Date(timeIntervalSince1970: TimeInterval(wsLayout.lastActive))
-                if incomingDate > existing.lastActive { existing.lastActive = incomingDate }
-                if !isShown(existing) {
-                    let clampedSel = wsLayout.tabs.isEmpty ? 0 : min(max(0, wsLayout.selectedTab), wsLayout.tabs.count - 1)
-                    if existing.hiddenTabs != wsLayout.tabs || existing.hiddenSelectedTab != clampedSel {
-                        existing.hiddenTabs = wsLayout.tabs
-                        existing.hiddenSelectedTab = clampedSel
+        TerminalView.withoutDaemonFocusReporting {
+            // 1. Update workspace metadata and hidden workspaces from `incoming.workspaces`.
+            for wsLayout in incoming.workspaces {
+                if let existing = workspace(wsLayout.id) {
+                    existing.name = wsLayout.name
+                    let incomingDate = Date(timeIntervalSince1970: TimeInterval(wsLayout.lastActive))
+                    if incomingDate > existing.lastActive { existing.lastActive = incomingDate }
+                    if !isShown(existing) {
+                        let clampedSel = wsLayout.tabs.isEmpty ? 0 : min(max(0, wsLayout.selectedTab), wsLayout.tabs.count - 1)
+                        if existing.hiddenTabs != wsLayout.tabs || existing.hiddenSelectedTab != clampedSel {
+                            existing.hiddenTabs = wsLayout.tabs
+                            existing.hiddenSelectedTab = clampedSel
+                        }
                     }
+                } else {
+                    workspaces.append(Workspace(layout: wsLayout))
+                }
+            }
+
+            // 2. Reconcile `incoming.windows` against shown controllers (or park in hidden workspaces
+            //    when Mac currently has 0 open windows).
+            var retainedWsIDs = Set(incoming.workspaces.map(\.id))
+                .union(incoming.windows.map(\.workspace).filter { $0 != 0 })
+            if regularControllers.isEmpty {
+                for w in incoming.windows where !w.tabs.isEmpty {
+                    let host = w.tabs.first?.focusedKey.host ?? localHost
+                    let ws: Workspace
+                    if w.workspace != 0 {
+                        ws = ensureWorkspace(id: w.workspace, host: host)
+                    } else {
+                        ws = workspaces.first(where: { $0.host == host && !retainedWsIDs.contains($0.id) })
+                            ?? makeWorkspace(host: host)
+                    }
+                    ws.hiddenTabs = w.tabs
+                    ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
+                    retainedWsIDs.insert(ws.id)
                 }
             } else {
-                workspaces.append(Workspace(layout: wsLayout))
-            }
-        }
-
-        // 2. Reconcile `incoming.windows` against shown controllers (or park in hidden workspaces
-        //    when Mac currently has 0 open windows).
-        var retainedWsIDs = Set(incoming.workspaces.map(\.id))
-            .union(incoming.windows.map(\.workspace).filter { $0 != 0 })
-        if regularControllers.isEmpty {
-            for w in incoming.windows where !w.tabs.isEmpty {
-                let host = w.tabs.first?.focusedKey.host ?? localHost
-                let ws: Workspace
-                if w.workspace != 0 {
-                    ws = ensureWorkspace(id: w.workspace, host: host)
-                } else {
-                    ws = workspaces.first(where: { $0.host == host && !retainedWsIDs.contains($0.id) })
-                        ?? makeWorkspace(host: host)
-                }
-                ws.hiddenTabs = w.tabs
-                ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
-                retainedWsIDs.insert(ws.id)
-            }
-        } else {
-            let liveRegular = regularControllers
-            var handledWindows = Set<Int>()
-            for (wi, w) in incoming.windows.enumerated() where !w.tabs.isEmpty {
-                let matchedControllers: [TerminalWindowController]
-                if w.workspace != 0 {
-                    matchedControllers = liveRegular.filter { $0.workspaceID == w.workspace }
-                } else if incoming.windows.count == 1,
-                          let soleWs = liveRegular.first?.workspaceID,
-                          liveRegular.allSatisfy({ $0.workspaceID == soleWs }) {
-                    matchedControllers = liveRegular
-                } else {
-                    matchedControllers = []
-                }
-                guard let firstController = matchedControllers.first else {
+                let liveRegular = regularControllers
+                var handledWindows = Set<Int>()
+                for (wi, w) in incoming.windows.enumerated() where !w.tabs.isEmpty {
+                    let matchedControllers: [TerminalWindowController]
                     if w.workspace != 0 {
-                        let host = w.tabs.first?.focusedKey.host ?? localHost
-                        let ws = ensureWorkspace(id: w.workspace, host: host)
-                        ws.hiddenTabs = w.tabs
-                        ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
-                        retainedWsIDs.insert(ws.id)
-                    }
-                    continue
-                }
-                handledWindows.insert(wi)
-                if firstController.usesSingleWindowTabs && group(of: firstController).count == 1 {
-                    reconcileSidebarController(firstController, with: w)
-                } else {
-                    reconcileNativeControllers(matchedControllers, with: w)
-                }
-            }
-            // Also check if a shown workspace had its tabs updated under `incoming.workspaces`.
-            for wsLayout in incoming.workspaces where !wsLayout.tabs.isEmpty {
-                if let c = liveRegular.first(where: { $0.workspaceID == wsLayout.id }),
-                   !incoming.windows.contains(where: { $0.workspace == wsLayout.id }) {
-                    let synth = WindowLayout(frame: nil, tabs: wsLayout.tabs,
-                                             selectedTab: wsLayout.selectedTab,
-                                             fullscreen: false, workspace: wsLayout.id)
-                    if c.usesSingleWindowTabs && group(of: c).count == 1 {
-                        reconcileSidebarController(c, with: synth)
+                        matchedControllers = liveRegular.filter { $0.workspaceID == w.workspace }
+                    } else if incoming.windows.count == 1,
+                              let soleWs = liveRegular.first?.workspaceID,
+                              liveRegular.allSatisfy({ $0.workspaceID == soleWs }) {
+                        matchedControllers = liveRegular
                     } else {
-                        reconcileNativeControllers(liveRegular.filter { $0.workspaceID == wsLayout.id }, with: synth)
+                        matchedControllers = []
+                    }
+                    guard let firstController = matchedControllers.first else {
+                        if w.workspace != 0 {
+                            let host = w.tabs.first?.focusedKey.host ?? localHost
+                            let ws = ensureWorkspace(id: w.workspace, host: host)
+                            ws.hiddenTabs = w.tabs
+                            ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
+                            retainedWsIDs.insert(ws.id)
+                        }
+                        continue
+                    }
+                    handledWindows.insert(wi)
+                    if firstController.usesSingleWindowTabs && group(of: firstController).count == 1 {
+                        reconcileSidebarController(firstController, with: w)
+                    } else {
+                        reconcileNativeControllers(matchedControllers, with: w)
                     }
                 }
+                // Also check if a shown workspace had its tabs updated under `incoming.workspaces`.
+                for wsLayout in incoming.workspaces where !wsLayout.tabs.isEmpty {
+                    if let c = liveRegular.first(where: { $0.workspaceID == wsLayout.id }),
+                       !incoming.windows.contains(where: { $0.workspace == wsLayout.id }) {
+                        let synth = WindowLayout(frame: nil, tabs: wsLayout.tabs,
+                                                 selectedTab: wsLayout.selectedTab,
+                                                 fullscreen: false, workspace: wsLayout.id)
+                        if c.usesSingleWindowTabs && group(of: c).count == 1 {
+                            reconcileSidebarController(c, with: synth)
+                        } else {
+                            reconcileNativeControllers(liveRegular.filter { $0.workspaceID == wsLayout.id }, with: synth)
+                        }
+                    }
+                }
+                _ = handledWindows
             }
-            _ = handledWindows
-        }
 
-        // 3. Remove unshown workspaces that were removed externally.
-        workspaces.removeAll { ws in
-            !isShown(ws) && !retainedWsIDs.contains(ws.id)
-        }
+            // 3. Remove unshown workspaces that were removed externally.
+            workspaces.removeAll { ws in
+                !isShown(ws) && !retainedWsIDs.contains(ws.id)
+            }
 
-        invalidateLiveTabIndex()
-        refreshSidebars()
-        for c in liveControllers { c.updateTitle() }
+            invalidateLiveTabIndex()
+            refreshSidebars()
+            for c in liveControllers { c.updateTitle() }
+        }
         lastLayoutJSON = buildLayout().jsonString()
     }
 

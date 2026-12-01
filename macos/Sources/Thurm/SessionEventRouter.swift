@@ -23,7 +23,9 @@ extension SessionManager {
                 evictWarmPane(id)
                 Notifications.shared.withdraw(pane: id)
                 panes.removeValue(forKey: id)
-                removePaneFromUI(id)
+                TerminalView.withoutDaemonFocusReporting {
+                    removePaneFromUI(id)
+                }
                 updateDockBadge()
             }
         case "TailscaleStatusChanged":

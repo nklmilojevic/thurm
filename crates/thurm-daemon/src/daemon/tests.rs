@@ -7228,3 +7228,203 @@ fn send_subscribers_and_set_owner_drop_clients_lock_before_send() {
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sibling_split_close_with_background_resize_keeps_held_size_owner_and_input_fast_path() {
+    let dir = test_dir("sibling-split-close-size-owner");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (desktop, desktop_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &desktop,
+            Request::Hello {
+                client: "desktop".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_ACTIVE_SIZE.into(),
+                    thurm_proto::CAP_PANE_OWNER.into(),
+                ],
+            },
+        )
+        .unwrap();
+
+    let (tablet, tablet_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &tablet,
+            Request::Hello {
+                client: "tablet".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    thurm_proto::CAP_MOBILE.into(),
+                    thurm_proto::CAP_ACTIVE_SIZE.into(),
+                    thurm_proto::CAP_PANE_OWNER.into(),
+                    thurm_proto::CAP_PANE_PAGER.into(),
+                ],
+            },
+        )
+        .unwrap();
+
+    let make_pane = || {
+        daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+    };
+    let pane1 = make_pane();
+    let pane2 = make_pane();
+    let sz = |cols, rows| PaneSize {
+        cols,
+        rows,
+        cell_width: 8,
+        cell_height: 16,
+    };
+
+    daemon
+        .dispatch(&desktop, Request::Subscribe { pane: pane1 })
+        .unwrap();
+    daemon
+        .dispatch(&tablet, Request::Subscribe { pane: pane1 })
+        .unwrap();
+
+    daemon
+        .dispatch(
+            &desktop,
+            Request::Resize {
+                pane: pane1,
+                size: sz(93, 49),
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &tablet,
+            Request::OwnPanes {
+                panes: vec![pane1, pane2],
+                mode: thurm_proto::OwnMode::Take,
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &tablet,
+            Request::Resize {
+                pane: pane1,
+                size: sz(106, 33),
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &tablet,
+            Request::Resize {
+                pane: pane2,
+                size: sz(106, 33),
+            },
+        )
+        .unwrap();
+
+    while desktop_rx.try_recv().is_ok() {}
+    while tablet_rx.try_recv().is_ok() {}
+
+    let p1 = daemon.pane(pane1).unwrap();
+    assert_eq!(p1.size_owner.load(Ordering::Acquire), tablet.id);
+
+    // Sibling split closes and desktop lays out the expanded surviving pane without a spurious
+    // `Request::Focus { focused: true }`.
+    daemon
+        .dispatch(&desktop, Request::ClosePane { pane: pane2 })
+        .unwrap();
+    daemon
+        .dispatch(&tablet, Request::DisownPanes { panes: vec![pane2] })
+        .unwrap();
+    daemon
+        .dispatch(
+            &desktop,
+            Request::Resize {
+                pane: pane1,
+                size: sz(187, 49),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(p1.size_owner.load(Ordering::Acquire), tablet.id);
+    {
+        let st = p1.state.lock();
+        assert_eq!(st.size_held_by, Some(tablet.id));
+        assert_eq!(st.size_claimed_by, Some(tablet.id));
+        assert_eq!(st.info.size, sz(106, 33));
+        assert_eq!(
+            st.wanted.get(&desktop.id).map(|w| w.size),
+            Some(sz(187, 49))
+        );
+
+        // Tablet typing stays on the lock-free fast path even while `p1.state` is locked.
+        assert!(matches!(
+            daemon.dispatch(
+                &tablet,
+                Request::Input {
+                    pane: pane1,
+                    data: b"a".to_vec(),
+                },
+            ),
+            Ok(Response::Ok)
+        ));
+    }
+    assert_eq!(p1.size_owner.load(Ordering::Acquire), tablet.id);
+
+    while let Ok(msg) = tablet_rx.try_recv() {
+        assert!(
+            !matches!(
+                msg,
+                ServerMessage::Event(Event::Resized { pane, .. }) if pane == pane1
+            ),
+            "unexpected Event::Resized on held pane: {msg:?}"
+        );
+        assert!(
+            !matches!(
+                msg,
+                ServerMessage::Event(Event::SizeOwner { pane, yours: false }) if pane == pane1
+            ),
+            "unexpected Event::SizeOwner(false) on held pane: {msg:?}"
+        );
+    }
+    while let Ok(msg) = desktop_rx.try_recv() {
+        assert!(
+            !matches!(
+                msg,
+                ServerMessage::Event(Event::Resized { pane, .. }) if pane == pane1
+            ),
+            "unexpected Event::Resized on desktop after background resize: {msg:?}"
+        );
+    }
+
+    // Explicit user interaction on desktop (Focus(true)) still restores desktop's size.
+    daemon
+        .dispatch(
+            &desktop,
+            Request::Focus {
+                pane: pane1,
+                focused: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(p1.size_owner.load(Ordering::Acquire), desktop.id);
+    assert_eq!(p1.state.lock().info.size, sz(187, 49));
+
+    daemon.close_pane(pane1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
