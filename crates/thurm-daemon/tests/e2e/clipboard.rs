@@ -2252,9 +2252,9 @@ fn tailnet_ingress_fixture() {
 fn non_verifying_daemon_with_trust_env_off_routes_by_focus_and_rejects_spoofed_ingress() {
     use std::os::unix::fs::PermissionsExt;
 
-    let env = clip_env("clip-nonverifying-trust0", "copy-paste");
+    let env = clip_env("clip-nt0", "copy-paste");
     let helper = env.dir.join("thurm-tailnet");
-    let bridge_sock = env.dir.join("tailnet-bridge.sock");
+    let bridge_sock = env.dir.join("b.sock");
     let exe = std::env::current_exe().unwrap();
     let escaped_exe = exe.display().to_string().replace('\'', "'\\''");
     std::fs::write(

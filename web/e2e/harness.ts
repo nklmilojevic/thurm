@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { join, resolve } from "node:path";
 
 const repo = resolve(import.meta.dirname, "../..");
+const target = resolve(repo, process.env.CARGO_TARGET_DIR || "target");
 const dist = join(repo, "tailnet/internal/web/dist");
 
 export type Harness = {
@@ -37,7 +38,10 @@ export async function start(): Promise<Harness> {
     THURM_CONFIG_DIR: join(dir, "c"),
     THURM_STATE_DIR: join(dir, "s"),
     THURM_REMOTE_DIR: join(dir, "r"),
-    THURM_DAEMON: join(repo, "target/debug/thurmd"),
+    THURM_DAEMON: join(target, "debug/thurmd"),
+    // The tests' daemon runs outside an app bundle and receives ingress from thurm-webtest
+    // rather than thurm-tailnet: trust local harness ingress and UI clients.
+    THURM_TRUST_UI_CLIENTS: "1",
     // The daemon drops a quiet mobile client after 45 s; shorter here, so the keepalive test
     // need not wait that long. Still above the page's 15 s pings plus its 5 s clock.
     THURM_MOBILE_SILENCE_MS: "25000",
@@ -45,7 +49,7 @@ export async function start(): Promise<Harness> {
   const procs: ChildProcess[] = [];
   let daemon: ChildProcess;
   const startDaemon = async () => {
-    daemon = spawn(join(repo, "target/debug/thurmd"), ["--foreground", "--no-restore", "--socket", socket], {
+    daemon = spawn(join(target, "debug/thurmd"), ["--foreground", "--no-restore", "--socket", socket], {
       env,
       stdio: "ignore",
     });
@@ -72,7 +76,7 @@ export async function start(): Promise<Harness> {
   });
 
   const thurm = (...args: string[]) =>
-    execFileSync(join(repo, "target/debug/thurm"), args, { env, encoding: "utf8" }).trim();
+    execFileSync(join(target, "debug/thurm"), args, { env, encoding: "utf8" }).trim();
   return {
     url,
     env,
