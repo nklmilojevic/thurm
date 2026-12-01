@@ -1689,14 +1689,16 @@ impl Session {
     /// Opens a channel to the Unix socket `path` on the host and relays it to one end of a
     /// socket pair, returned. The relay ends when either side closes.
     pub fn open_socket(&self, path: &str) -> Result<UnixStream, SshError> {
+        self.open_socket_timeout(path, CONNECT_TIMEOUT)
+    }
+
+    /// Like [`Session::open_socket`], bounding opening the channel by `timeout`.
+    pub fn open_socket_timeout(&self, path: &str, timeout: Duration) -> Result<UnixStream, SshError> {
         let rt = self.runtime();
         let channel = rt
             .block_on(async {
-                tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    self.handle.channel_open_direct_streamlocal(path),
-                )
-                .await
+                tokio::time::timeout(timeout, self.handle.channel_open_direct_streamlocal(path))
+                    .await
             })
             .map_err(|_| {
                 SshError::Transient(format!("ssh: timed out opening daemon socket {path}"))
@@ -2165,7 +2167,27 @@ impl std::error::Error for ConnectError {}
 pub struct Remote {
     pub client: Arc<Client>,
     pub host: HostInfo,
-    pub session: Session,
+    pub session: Arc<Session>,
+    pub socket: String,
+}
+
+/// [`thurm_client::stream::StreamOpener`] backed by an authenticated SSH [`Session`].
+#[derive(Clone)]
+pub struct SshStreamOpener {
+    pub session: Arc<Session>,
+    pub socket: String,
+}
+
+impl thurm_client::stream::StreamOpener for SshStreamOpener {
+    fn open_raw(&self, timeout: Duration) -> Result<UnixStream, ClientError> {
+        let stream = self
+            .session
+            .open_socket_timeout(&self.socket, timeout)
+            .map_err(|e| ClientError::Connect(e.to_string()))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        Ok(stream)
+    }
 }
 
 /// What the app says in `Hello` over ssh besides the build's capabilities: a phone that pages
@@ -2275,13 +2297,10 @@ fn connect_remote(
     on_event: impl Fn(Event) + Send + 'static,
     on_disconnect: impl FnOnce() + Send + 'static,
 ) -> Result<Remote, ConnectError> {
-    let host = thurm_remote::probe(&session).map_err(ConnectError::Ssh)?;
-    let socket = match (&target.socket, &host.info) {
-        (Some(s), _) => s.clone(),
-        (None, Some(info)) => info.socket.clone(),
-        (None, None) => return Err(ConnectError::NotInstalled),
-    };
-    thurm_remote::start_daemon(&session, &socket).map_err(ConnectError::Ssh)?;
+    let session = Arc::new(session);
+    let host = thurm_remote::probe(session.as_ref()).map_err(ConnectError::Ssh)?;
+    let socket = resolve_socket(target.socket.as_deref(), &host)?;
+    thurm_remote::start_daemon(session.as_ref(), &socket).map_err(ConnectError::Ssh)?;
     let stream = session.open_socket(&socket).map_err(ConnectError::Ssh)?;
     let capabilities = if target.ssh_compression.unwrap_or(false) {
         MOBILE_CAPABILITIES_NO_DEFLATE
@@ -2302,7 +2321,16 @@ fn connect_remote(
         client,
         host,
         session,
+        socket,
     })
+}
+
+fn resolve_socket(target_socket: Option<&str>, host: &HostInfo) -> Result<String, ConnectError> {
+    match (target_socket, &host.info) {
+        (Some(s), _) => Ok(s.to_owned()),
+        (None, Some(info)) => Ok(info.socket.clone()),
+        (None, None) => Err(ConnectError::NotInstalled),
+    }
 }
 
 #[cfg(any(test, feature = "testing"))]

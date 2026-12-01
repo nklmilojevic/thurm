@@ -97,7 +97,7 @@ void thurm_write_temp_file_async(thurm_client *client, const char *name, const u
 bool thurm_has_capability(thurm_client *client, const char *cap);
 
 /* Files to and from the connection's host, on streams through its daemon ("transfer"
- * capability; macOS only). Each runs on a thread of its own; `cb` gets JSON on that thread:
+ * capability). Each runs on a thread of its own; `cb` gets JSON on that thread:
  * {"done":n,"total":n} as bytes go, then once {"finished":true,"error":null|"...",
  * "cancelled":bool,"unsupported":bool,"folder":bool,"not_found":bool (nothing at a
  * download's path),...}. Both return an id for the cancel calls, or 0 when nothing started:
@@ -820,6 +820,28 @@ thurm_client *thurm_tailnet_connect_fd(int fd, const char *url, const char *clie
 thurm_client *thurm_tailnet_connect_plain_fd(int fd, const char *url, const char *client_name,
                                              thurm_event_cb on_event, thurm_frame_cb on_frame,
                                              void *ctx, char **err);
+
+/* Callback used by `thurm_tailnet_connect_fd_with_dialer` and
+ * `thurm_tailnet_connect_plain_fd_with_dialer` to open additional stream sockets to the host
+ * for secondary streams (transfers and port forwarding). Returns a newly owned fd (>= 0) on
+ * success, or -1 on failure with an optional UTF-8 error message written to `err_buf`. */
+typedef int (*thurm_tailnet_dial_fd_cb)(void *ctx, char *err_buf, size_t err_cap);
+typedef void (*thurm_tailnet_dial_drop_cb)(void *ctx);
+
+/* Like `thurm_tailnet_connect_fd`, plus a secondary-stream dialer (`dial_fd`, `dial_ctx`,
+ * `dial_drop`). When `dial_drop` is non-NULL, Rust invokes `dial_drop(dial_ctx)` exactly once
+ * when releasing its last reference to the dialer (including early errors and disconnect). */
+thurm_client *thurm_tailnet_connect_fd_with_dialer(
+    int fd, const char *url, thurm_tailnet_dial_fd_cb dial_fd, void *dial_ctx,
+    thurm_tailnet_dial_drop_cb dial_drop, const char *client_name, thurm_event_cb on_event,
+    thurm_frame_cb on_frame, void *ctx, char **err);
+
+/* Like `thurm_tailnet_connect_plain_fd`, plus a secondary-stream dialer (`dial_fd`,
+ * `dial_ctx`, `dial_drop`). */
+thurm_client *thurm_tailnet_connect_plain_fd_with_dialer(
+    int fd, const char *url, thurm_tailnet_dial_fd_cb dial_fd, void *dial_ctx,
+    thurm_tailnet_dial_drop_cb dial_drop, const char *client_name, thurm_event_cb on_event,
+    thurm_frame_cb on_frame, void *ctx, char **err);
 
 /* Connect to a host without Thurm: a daemon in the app serves it, whose panes are shells on
  * the host (CreatePane opens one), over mosh or ssh. `target_json`:

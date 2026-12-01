@@ -558,6 +558,9 @@ fn handle_client_with_timeouts_and_trust(
         result: Ok(Response::Ok),
     };
     if codec::write_message(&mut &stream, &ok).is_err() {
+        daemon
+            .transfers
+            .fail_claimed(&reservation.kind, "the connection was lost");
         return;
     }
     match reservation.kind {
@@ -1156,6 +1159,117 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("client reader thread should observe disconnect");
         assert!(!client.is_alive());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claimed_upload_stream_drop_before_ok_fails_batch_promptly() {
+        let dir =
+            std::env::temp_dir().join(format!("thurm-server-claimdrop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = Daemon::new(
+            thurm_config::Config::default(),
+            sock.clone(),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let drops_dir = dir.join("state/drops/1");
+
+        // Repeat > MAX_WAITING_BATCHES_PER_CLIENT (8) times to prove abandoned post-claim
+        // batches are cleaned up immediately rather than lingering for ticket_ttl (60s).
+        for i in 0..10usize {
+            let mut stream_client = UnixStream::connect(&sock).unwrap();
+            let (server_end, _) = listener.accept().unwrap();
+            let server_ref = server_end.try_clone().unwrap();
+            let d = daemon.clone();
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            let join = std::thread::spawn(move || {
+                handle_client_with_timeouts(
+                    d,
+                    server_end,
+                    ClientTimeouts {
+                        handshake: Duration::from_secs(5),
+                        write_stall: Duration::from_secs(30),
+                        desktop_silence: Duration::from_secs(60),
+                    },
+                );
+                let _ = done_tx.send(());
+            });
+
+            codec::write_message(
+                &mut stream_client,
+                &Envelope {
+                    id: 1,
+                    request: Request::Hello {
+                        client: "stream".into(),
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        ui: false,
+                        capabilities: vec![thurm_proto::CAP_STREAMS.into()],
+                    },
+                },
+            )
+            .unwrap();
+            let _hello: ServerMessage = codec::read_message(&mut stream_client).unwrap().unwrap();
+
+            let principal = thurm_proto::Principal {
+                display: "local".into(),
+                uid: thurm_config::peer_uid(&server_ref),
+                ..Default::default()
+            };
+            let (ticket, _) = daemon
+                .transfers
+                .upload_begin(
+                    &daemon,
+                    42,
+                    principal.clone(),
+                    1,
+                    &format!("drop-{i}.bin"),
+                    128,
+                    None,
+                )
+                .expect("upload_begin");
+            assert_eq!(
+                std::fs::read_dir(&drops_dir).unwrap().count(),
+                1,
+                "round {i}: upload_begin should create batch directory"
+            );
+
+            // Shut down our read half before sending StreamOpen so `write_message(&mut &stream, &ok)`
+            // at the StreamOpen -> Response::Ok handoff fails with BrokenPipe after `streams.claim`.
+            stream_client
+                .shutdown(std::net::Shutdown::Read)
+                .expect("shutdown read half");
+            codec::write_message(
+                &mut stream_client,
+                &Envelope {
+                    id: 2,
+                    request: Request::StreamOpen {
+                        ticket: ticket.clone(),
+                    },
+                },
+            )
+            .unwrap();
+            drop(stream_client);
+
+            done_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("handler should exit promptly on dropped stream");
+            join.join().unwrap();
+
+            assert!(
+                daemon.streams.claim(&ticket, &principal).is_err(),
+                "round {i}: ticket should have been claimed before Response::Ok failed"
+            );
+            assert_eq!(
+                std::fs::read_dir(&drops_dir).unwrap().count(),
+                0,
+                "round {i}: failed post-claim batch must be cleaned up immediately"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

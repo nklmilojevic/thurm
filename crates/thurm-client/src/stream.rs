@@ -4,7 +4,7 @@
 
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use thurm_proto::stream::{self, MAX_DATA, StreamClose, StreamFrame};
@@ -15,6 +15,26 @@ use crate::{ClientError, UNREADABLE_ANSWER};
 
 /// The most the Hello and the `StreamOpen` take together.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Opens fresh raw transport sockets to a daemon (ready for `Hello` + `StreamOpen`).
+pub trait StreamOpener: Send + Sync + 'static {
+    /// Opens a fresh raw transport socket to the daemon, bounded by `timeout`.
+    fn open_raw(&self, timeout: Duration) -> Result<UnixStream, ClientError>;
+}
+
+/// [`StreamOpener`] backed by a local Unix domain socket path.
+#[derive(Clone, Debug)]
+pub struct UnixSocketOpener(pub PathBuf);
+
+impl StreamOpener for UnixSocketOpener {
+    fn open_raw(&self, timeout: Duration) -> Result<UnixStream, ClientError> {
+        let stream =
+            crate::connect_daemon(&self.0).map_err(|e| ClientError::Connect(e.to_string()))?;
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        Ok(stream)
+    }
+}
 
 /// A reserved stream ([`Response::Ticket`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,13 +60,32 @@ pub fn open_on(
     open_on_timeout(stream, ticket, OPEN_TIMEOUT)
 }
 
+/// Stage reached during [`open_on_timeout_with_phase`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenPhase {
+    /// Sending `Request::Hello` and awaiting `Response::Hello`.
+    Hello,
+    /// `Request::StreamOpen` has been written to the socket; awaiting `Response::Ok`.
+    StreamOpenSent,
+}
+
 /// Like [`open_on`], with `timeout` as the limit for the Hello and `StreamOpen` together.
 pub fn open_on_timeout(
     stream: UnixStream,
     ticket: &str,
     timeout: Duration,
 ) -> Result<(StreamReader, StreamWriter), ClientError> {
-    let opened = handshake(&stream, ticket, timeout);
+    open_on_timeout_with_phase(stream, ticket, timeout, |_| {})
+}
+
+/// Like [`open_on_timeout`], reporting handshake progress synchronously via `on_phase`.
+pub fn open_on_timeout_with_phase(
+    stream: UnixStream,
+    ticket: &str,
+    timeout: Duration,
+    mut on_phase: impl FnMut(OpenPhase),
+) -> Result<(StreamReader, StreamWriter), ClientError> {
+    let opened = handshake(&stream, ticket, timeout, &mut on_phase);
     if opened.is_err() {
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
@@ -63,10 +102,12 @@ fn handshake(
     stream: &UnixStream,
     ticket: &str,
     timeout: Duration,
+    on_phase: &mut impl FnMut(OpenPhase),
 ) -> Result<StreamReader, ClientError> {
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let mut r = BufReader::new(stream.try_clone()?);
+    on_phase(OpenPhase::Hello);
     let hello = ask(
         stream,
         &mut r,
@@ -94,14 +135,18 @@ fn handshake(
     if !capabilities.iter().any(|c| c == CAP_STREAMS) {
         return Err(ClientError::Daemon(NO_STREAMS.into()));
     }
-    let opened = ask(
-        stream,
-        &mut r,
-        2,
-        Request::StreamOpen {
-            ticket: ticket.to_owned(),
+    let mut w = stream;
+    codec::write_message(
+        &mut w,
+        &Envelope {
+            id: 2,
+            request: Request::StreamOpen {
+                ticket: ticket.to_owned(),
+            },
         },
     )?;
+    on_phase(OpenPhase::StreamOpenSent);
+    let opened = read_response(&mut r, 2)?;
     // Only Ok says the daemon switched the connection to frames.
     if !matches!(opened, Response::Ok) {
         return Err(ClientError::Daemon(UNREADABLE_ANSWER.into()));
@@ -130,6 +175,10 @@ fn ask(
     request: Request,
 ) -> Result<Response, ClientError> {
     codec::write_message(&mut w, &Envelope { id, request })?;
+    read_response(r, id)
+}
+
+fn read_response(r: &mut BufReader<UnixStream>, id: u64) -> Result<Response, ClientError> {
     loop {
         let frame = match codec::read_frame(r) {
             Ok(Some(frame)) => frame,
@@ -503,5 +552,41 @@ mod tests {
             "timed out too slowly: {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn open_on_timeout_with_phase_reports_hello_then_stream_open_sent() {
+        // 1. Peer closes during Hello -> only OpenPhase::Hello is emitted.
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            let _hello: Option<Envelope> = codec::read_message(&mut peer).unwrap();
+            drop(peer);
+        });
+        let mut phases = Vec::new();
+        let err =
+            open_on_timeout_with_phase(ours, "t-hello-drop", OPEN_TIMEOUT, |p| phases.push(p))
+                .err()
+                .expect("drop during Hello must fail");
+        assert!(matches!(err, ClientError::Disconnected), "{err:?}");
+        assert_eq!(phases, vec![OpenPhase::Hello]);
+        srv.join().unwrap();
+
+        // 2. Peer answers Hello and reads StreamOpen, then closes -> both Hello and StreamOpenSent
+        // are emitted synchronously before Response::Ok fails.
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let srv = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            let caps = [CAP_ACTIVE_SIZE, CAP_STREAMS];
+            codec::write_message(&mut peer, &hello_answer(hello.id, &caps)).unwrap();
+            let _open: Option<Envelope> = codec::read_message(&mut peer).unwrap();
+            drop(peer);
+        });
+        let mut phases = Vec::new();
+        let err = open_on_timeout_with_phase(ours, "t-open-drop", OPEN_TIMEOUT, |p| phases.push(p))
+            .err()
+            .expect("drop during StreamOpen must fail");
+        assert!(matches!(err, ClientError::Disconnected), "{err:?}");
+        assert_eq!(phases, vec![OpenPhase::Hello, OpenPhase::StreamOpenSent]);
+        srv.join().unwrap();
     }
 }

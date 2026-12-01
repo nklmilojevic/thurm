@@ -99,7 +99,19 @@ fn same_principal(a: &Principal, b: &Principal) -> bool {
     a.kind == b.kind
         && match a.kind {
             PrincipalKind::Peer => a.uid == b.uid,
-            PrincipalKind::Tailscale => a.user_id.is_some() && a.user_id == b.user_id,
+            PrincipalKind::Tailscale => {
+                (a.user_id.is_some_and(|id| id != 0) && a.user_id == b.user_id)
+                    || (a.user_id.is_none()
+                        && b.user_id.is_none()
+                        && a.via.as_deref() == Some("serve")
+                        && b.via.as_deref() == Some("serve")
+                        && a.login_name.as_deref().is_some_and(|l| {
+                            !l.trim().is_empty()
+                                && b.login_name
+                                    .as_deref()
+                                    .is_some_and(|r| l.eq_ignore_ascii_case(r))
+                        }))
+            }
         }
 }
 
@@ -497,6 +509,89 @@ mod tests {
             ..Default::default()
         };
         assert!(!same_principal(&none, &none));
+    }
+
+    fn tailnet_serve(login_name: Option<&str>) -> Principal {
+        Principal {
+            kind: PrincipalKind::Tailscale,
+            via: Some("serve".into()),
+            login_name: login_name.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tailnet_serve_callers_match_by_case_insensitive_login_name() {
+        let s = Streams::with_ttl(Duration::from_secs(60));
+        let owner = tailnet_serve(Some("Alice@Example.com"));
+        let same_case = tailnet_serve(Some("Alice@Example.com"));
+        let diff_case = tailnet_serve(Some("alice@example.com"));
+        assert!(same_principal(&owner, &same_case));
+        assert!(same_principal(&owner, &diff_case));
+
+        let (t, _) = s.reserve(Kind::Tcp { port: 1 }, 1, owner).unwrap();
+        let (r, _open) = s.claim(&t, &diff_case).unwrap();
+        assert_eq!(r.kind, Kind::Tcp { port: 1 });
+    }
+
+    #[test]
+    fn tailnet_serve_callers_fail_closed_on_missing_empty_mismatched_or_cross_mode_principals() {
+        let alice = tailnet_serve(Some("alice@example.com"));
+        let bob = tailnet_serve(Some("bob@example.com"));
+        let empty = tailnet_serve(Some(""));
+        let whitespace = tailnet_serve(Some("   "));
+        let tabs_newlines = tailnet_serve(Some("\t\n"));
+        let missing = tailnet_serve(None);
+        let non_serve_same_login = Principal {
+            kind: PrincipalKind::Tailscale,
+            via: Some("node".into()),
+            login_name: Some("alice@example.com".into()),
+            ..Default::default()
+        };
+        let user_id_caller = Principal {
+            kind: PrincipalKind::Tailscale,
+            user_id: Some(7),
+            via: Some("node".into()),
+            login_name: Some("alice@example.com".into()),
+            ..Default::default()
+        };
+        let serve_with_user_id = Principal {
+            kind: PrincipalKind::Tailscale,
+            user_id: Some(7),
+            via: Some("serve".into()),
+            login_name: Some("alice@example.com".into()),
+            ..Default::default()
+        };
+        let zero_user_id_a = Principal {
+            kind: PrincipalKind::Tailscale,
+            user_id: Some(0),
+            via: Some("serve".into()),
+            login_name: Some("alice@example.com".into()),
+            ..Default::default()
+        };
+        let zero_user_id_b = Principal {
+            kind: PrincipalKind::Tailscale,
+            user_id: Some(0),
+            via: Some("serve".into()),
+            login_name: Some("bob@example.com".into()),
+            ..Default::default()
+        };
+
+        assert!(!same_principal(&alice, &bob));
+        assert!(!same_principal(&alice, &empty));
+        assert!(!same_principal(&empty, &empty));
+        assert!(!same_principal(&alice, &whitespace));
+        assert!(!same_principal(&whitespace, &whitespace));
+        assert!(!same_principal(&tabs_newlines, &tabs_newlines));
+        assert!(!same_principal(&alice, &missing));
+        assert!(!same_principal(&missing, &missing));
+        assert!(!same_principal(&alice, &non_serve_same_login));
+        assert!(!same_principal(&non_serve_same_login, &non_serve_same_login));
+        assert!(!same_principal(&alice, &user_id_caller));
+        assert!(!same_principal(&alice, &serve_with_user_id));
+        assert!(!same_principal(&tailnet(0), &tailnet(0)));
+        assert!(!same_principal(&zero_user_id_a, &zero_user_id_a));
+        assert!(!same_principal(&zero_user_id_a, &zero_user_id_b));
     }
 
     #[test]
