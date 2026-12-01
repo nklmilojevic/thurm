@@ -350,7 +350,8 @@ impl LocalEntry {
     }
 
     fn sync_key_state(&self, term: &mut Terminal) {
-        self.key_state.store(term.key_state_bits(), Ordering::Release);
+        self.key_state
+            .store(term.key_state_bits(), Ordering::Release);
     }
 }
 
@@ -465,6 +466,17 @@ impl Subscriptions {
         *g = g.wrapping_add(1);
     }
 
+    fn next_gen(&self, pane: PaneId) -> (u64, u64) {
+        (
+            self.clear_gen,
+            self.sub_gen
+                .get(&pane)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(1),
+        )
+    }
+
     fn gen_of(&self, pane: PaneId) -> (u64, u64) {
         (
             self.clear_gen,
@@ -514,6 +526,8 @@ impl Subscriptions {
                 break;
             };
             let was_subscribed = self.subscribed.remove(&old);
+            shared.pending_replays.lock().remove(&old);
+            shared.pending_replays_cv.notify_all();
             shared.locals.lock().remove(&old);
             shared.retained_pending.lock().remove(&old);
             shared.pending_attach_chunks.lock().remove(&old);
@@ -549,6 +563,22 @@ struct AttachChunks {
     before_gen: (u64, u64),
 }
 
+const MAX_PENDING_REPLAY_BYTES: usize = 16 * 1024 * 1024;
+
+enum TrailingEvent {
+    Output(Vec<u8>),
+    Resized(PaneSize),
+    AttachDelta { seq: u64, data: Vec<u8> },
+}
+
+struct PendingReplay {
+    token: u64,
+    before_gen: (u64, u64),
+    trailing: VecDeque<TrailingEvent>,
+    trailing_bytes: usize,
+    overflowed: bool,
+}
+
 struct Shared {
     id: u64,
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
@@ -558,8 +588,12 @@ struct Shared {
     locals: Mutex<HashMap<PaneId, Arc<LocalEntry>>>,
     retained_pending: Mutex<HashMap<PaneId, Arc<LocalEntry>>>,
     subs: Mutex<Subscriptions>,
+    pending_replays: Mutex<HashMap<PaneId, PendingReplay>>,
+    pending_replays_cv: Condvar,
+    next_replay_token: AtomicU64,
     pending_attach_chunks: Mutex<HashMap<PaneId, AttachChunks>>,
     engine: Mutex<Engine>,
+    engine_gen: AtomicU64,
     retention_key: Mutex<Option<String>>,
     daemon_pid: AtomicU32,
     delta_attach: AtomicBool,
@@ -577,12 +611,16 @@ impl Default for Shared {
             locals: Default::default(),
             retained_pending: Default::default(),
             subs: Default::default(),
+            pending_replays: Default::default(),
+            pending_replays_cv: Condvar::new(),
+            next_replay_token: AtomicU64::new(1),
             pending_attach_chunks: Default::default(),
             engine: Mutex::new(Engine {
                 cfg: thurm_config::Config::load().unwrap_or_default(),
                 dark: true,
                 preview: None,
             }),
+            engine_gen: AtomicU64::new(0),
             retention_key: Mutex::new(None),
             daemon_pid: AtomicU32::new(0),
             delta_attach: AtomicBool::new(false),
@@ -600,6 +638,14 @@ impl Drop for Shared {
 impl Shared {
     fn local_entry(&self, pane: PaneId) -> Option<Arc<LocalEntry>> {
         self.locals.lock().get(&pane).cloned()
+    }
+
+    #[cfg(test)]
+    fn wait_pending_replays(&self) {
+        let mut replays = self.pending_replays.lock();
+        while !replays.is_empty() {
+            self.pending_replays_cv.wait(&mut replays);
+        }
     }
 
     fn set_retention_key(&self, key: Option<String>) {
@@ -687,6 +733,7 @@ impl Shared {
                 // Choosing a theme saves it and reloads: the preview has served its purpose.
                 e.preview = None;
             }
+            self.engine_gen.fetch_add(1, Ordering::Release);
             e.engine_config()
         };
         let entries: Vec<Arc<LocalEntry>> = self.locals.lock().values().cloned().collect();
@@ -972,6 +1019,8 @@ fn new_connection(
     let disc_ctx = ctx.clone();
     let on_disc = move || {
         disc_shared.subs.lock().clear();
+        disc_shared.pending_replays.lock().clear();
+        disc_shared.pending_replays_cv.notify_all();
         disc_shared.pending_attach_chunks.lock().clear();
         disc_shared.stash_retained();
         sync_timer_worker().cancel_client(disc_shared.id);
@@ -1626,9 +1675,7 @@ fn run_sync_timer_worker(inner: Arc<TimerWorkerInner>) {
                         },
                     };
                     if let Some(deadline) = reschedule {
-                        sync_timer_worker().schedule_idle_compress(
-                            &shared, pane, deadline, &local,
-                        );
+                        sync_timer_worker().schedule_idle_compress(&shared, pane, deadline, &local);
                     }
                 }
             }
@@ -1659,7 +1706,137 @@ fn schedule_idle_compress(shared: &Arc<Shared>, pane: PaneId, local: &LocalEntry
     }
 }
 
-fn apply_attach(
+const INLINE_ATTACH_MAX: usize = 4 * 1024;
+const ATTACH_REPLAY_WORKERS: usize = 4;
+const MAX_REPLAY_JOBS: usize = 256;
+
+struct ReplayJob {
+    shared: Weak<Shared>,
+    pane: PaneId,
+    size: PaneSize,
+    state: Vec<u8>,
+    token: u64,
+    before_gen: (u64, u64),
+    on_frame: thurm_frame_cb,
+    ctx: Arc<CallbackCtx>,
+}
+
+struct ReplayWorkerInner {
+    queue: VecDeque<ReplayJob>,
+    workers: usize,
+    idle: usize,
+}
+
+struct AttachReplayWorker {
+    mu: Mutex<ReplayWorkerInner>,
+    cv: Condvar,
+}
+
+impl AttachReplayWorker {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(ReplayWorkerInner {
+                queue: VecDeque::new(),
+                workers: 0,
+                idle: 0,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn submit(&self, job: ReplayJob) -> Result<(), ReplayJob> {
+        let mut inner = self.mu.lock();
+        if inner.queue.len() >= MAX_REPLAY_JOBS {
+            return Err(job);
+        }
+        if inner.workers < ATTACH_REPLAY_WORKERS && inner.queue.len() + 1 > inner.idle {
+            let worker_id = inner.workers;
+            if std::thread::Builder::new()
+                .name(format!("thurm-attach-replay-{worker_id}"))
+                .spawn(run_attach_replay_worker)
+                .is_ok()
+            {
+                inner.workers += 1;
+            } else if inner.workers == 0 {
+                return Err(job);
+            }
+        }
+        inner.queue.push_back(job);
+        self.cv.notify_one();
+        Ok(())
+    }
+}
+
+fn attach_replay_worker() -> &'static AttachReplayWorker {
+    static WORKER: OnceLock<AttachReplayWorker> = OnceLock::new();
+    WORKER.get_or_init(AttachReplayWorker::new)
+}
+
+fn run_attach_replay_worker() {
+    let worker = attach_replay_worker();
+    loop {
+        let job = {
+            let mut inner = worker.mu.lock();
+            loop {
+                if let Some(job) = inner.queue.pop_front() {
+                    break job;
+                }
+                inner.idle += 1;
+                worker.cv.wait(&mut inner);
+                inner.idle = inner.idle.saturating_sub(1);
+            }
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_attach_replay(job);
+        }));
+    }
+}
+
+fn enqueue_attach_replay(
+    shared: &Arc<Shared>,
+    pane: PaneId,
+    size: PaneSize,
+    state: Vec<u8>,
+    before_gen: (u64, u64),
+    on_frame: thurm_frame_cb,
+    ctx: &Arc<CallbackCtx>,
+) {
+    let use_inline =
+        state.len() <= INLINE_ATTACH_MAX && !shared.pending_replays.lock().contains_key(&pane);
+    if use_inline {
+        apply_attach_inline(shared, pane, size, state, before_gen, on_frame, ctx);
+        return;
+    }
+    let token = shared.next_replay_token.fetch_add(1, Ordering::AcqRel);
+    {
+        let mut replays = shared.pending_replays.lock();
+        replays.insert(
+            pane,
+            PendingReplay {
+                token,
+                before_gen,
+                trailing: VecDeque::new(),
+                trailing_bytes: 0,
+                overflowed: false,
+            },
+        );
+    }
+    let job = ReplayJob {
+        shared: Arc::downgrade(shared),
+        pane,
+        size,
+        state,
+        token,
+        before_gen,
+        on_frame,
+        ctx: ctx.clone(),
+    };
+    if let Err(job) = attach_replay_worker().submit(job) {
+        run_attach_replay(job);
+    }
+}
+
+fn apply_attach_inline(
     shared: &Arc<Shared>,
     pane: PaneId,
     size: PaneSize,
@@ -1681,7 +1858,7 @@ fn apply_attach(
     });
     let should_fire = {
         let mut subs = shared.subs.lock();
-        if subs.discard_attach.remove(&pane) || subs.gen_of(pane) != before_gen {
+        if subs.gen_of(pane) != before_gen || subs.discard_attach.remove(&pane) {
             shared.retained_pending.lock().remove(&pane);
             return;
         }
@@ -1701,29 +1878,263 @@ fn apply_attach(
     }
 }
 
+fn run_attach_replay(job: ReplayJob) {
+    let Some(shared) = job.shared.upgrade() else {
+        return;
+    };
+    let pane = job.pane;
+    let token = job.token;
+    let before_gen = job.before_gen;
+    {
+        let subs = shared.subs.lock();
+        let mut replays = shared.pending_replays.lock();
+        let valid_token = replays
+            .get(&pane)
+            .is_some_and(|pr| pr.token == token && pr.before_gen == before_gen);
+        if !valid_token || subs.gen_of(pane) != before_gen {
+            if replays.get(&pane).is_some_and(|pr| pr.token == token) {
+                replays.remove(&pane);
+                shared.pending_replays_cv.notify_all();
+            }
+            return;
+        }
+    }
+    let (mut used_engine_gen, engine_cfg) = {
+        let egen = shared.engine_gen.load(Ordering::Acquire);
+        let cfg = shared.engine.lock().engine_config();
+        (egen, cfg)
+    };
+    let mut term = Terminal::new(job.size, engine_cfg);
+    // The daemon has read (and replaced) the pane's own transmissions; any left in the
+    // stream (an older or hostile remote daemon) must not read this Mac's files.
+    term.set_reads_media(false);
+    term.replay(&job.state);
+    let _ = term.drain_events();
+    drop(job.state);
+
+    let mut seq: Option<u64> = None;
+    let mut delta_mismatch = false;
+    let delta_attach = shared.delta_attach.load(Ordering::Acquire);
+
+    loop {
+        let cur_engine_gen = shared.engine_gen.load(Ordering::Acquire);
+        if cur_engine_gen != used_engine_gen {
+            let cfg = shared.engine.lock().engine_config();
+            term.set_config(cfg);
+            used_engine_gen = cur_engine_gen;
+        }
+        let batch = {
+            let mut replays = shared.pending_replays.lock();
+            let Some(pr) = replays.get_mut(&pane) else {
+                return;
+            };
+            if pr.token != token {
+                return;
+            }
+            if pr.overflowed {
+                replays.remove(&pane);
+                shared.pending_replays_cv.notify_all();
+                drop(replays);
+                trigger_subscribe_fallback(&shared, pane);
+                return;
+            }
+            pr.trailing_bytes = 0;
+            std::mem::take(&mut pr.trailing)
+        };
+        if !batch.is_empty() {
+            for ev in batch {
+                match ev {
+                    TrailingEvent::Output(data) => {
+                        term.advance(&data);
+                        let _ = term.drain_events();
+                        if let Some(s) = seq {
+                            seq = s.checked_add(data.len() as u64);
+                            if seq.is_none() && delta_attach {
+                                delta_mismatch = true;
+                            }
+                        }
+                    }
+                    TrailingEvent::Resized(new_size) => {
+                        term.resize(new_size);
+                        if delta_attach {
+                            seq = seq.and_then(|s| s.checked_add(1));
+                            if seq.is_none() {
+                                delta_mismatch = true;
+                            }
+                        }
+                    }
+                    TrailingEvent::AttachDelta { seq: dseq, data } => {
+                        if (seq.is_none() || seq == Some(dseq)) && data.is_empty() {
+                            seq = Some(dseq);
+                        } else if seq
+                            .is_some_and(|s| s.checked_add(data.len() as u64) == Some(dseq))
+                        {
+                            term.advance(&data);
+                            let _ = term.drain_events();
+                            seq = Some(dseq);
+                        } else {
+                            seq = None;
+                            delta_mismatch = true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        let mut subs = shared.subs.lock();
+        let mut replays = shared.pending_replays.lock();
+        let Some(pr) = replays.get(&pane) else {
+            return;
+        };
+        if pr.token != token {
+            return;
+        }
+        if !pr.trailing.is_empty() || pr.overflowed {
+            continue;
+        }
+        replays.remove(&pane);
+        shared.pending_replays_cv.notify_all();
+        if subs.gen_of(pane) != before_gen || subs.discard_attach.remove(&pane) {
+            shared.retained_pending.lock().remove(&pane);
+            return;
+        }
+        if delta_mismatch {
+            drop(replays);
+            drop(subs);
+            trigger_subscribe_fallback(&shared, pane);
+            return;
+        }
+        subs.pending_attach.remove(&pane);
+        subs.fallback_sent.remove(&pane);
+        shared.retained_pending.lock().remove(&pane);
+        shared.images.lock().retain(|(p, _), _| *p != pane);
+        let sync = term.sync_deadline();
+        let local = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+            seq,
+        });
+        shared.locals.lock().insert(pane, local.clone());
+        let should_fire = !subs.is_warm(pane);
+        drop(replays);
+        drop(subs);
+        schedule_idle_compress(&shared, pane, &local);
+        match sync {
+            Some(deadline) => {
+                schedule_sync_flush(&shared, pane, deadline, job.on_frame, job.ctx.clone());
+            }
+            None => {
+                if should_fire {
+                    fire_frame(job.on_frame, &job.ctx, pane);
+                }
+            }
+        }
+        return;
+    }
+}
+
+fn push_trailing_output(shared: &Shared, pane: PaneId, data: Vec<u8>) -> Result<(), Vec<u8>> {
+    let mut replays = shared.pending_replays.lock();
+    let Some(pr) = replays.get_mut(&pane) else {
+        return Err(data);
+    };
+    if !pr.overflowed {
+        if pr.trailing_bytes.saturating_add(data.len()) <= MAX_PENDING_REPLAY_BYTES {
+            pr.trailing_bytes += data.len();
+            pr.trailing.push_back(TrailingEvent::Output(data));
+        } else {
+            pr.overflowed = true;
+            pr.trailing.clear();
+            pr.trailing_bytes = 0;
+        }
+    }
+    Ok(())
+}
+
+fn push_trailing_resized(shared: &Shared, pane: PaneId, size: PaneSize) -> bool {
+    let mut replays = shared.pending_replays.lock();
+    let Some(pr) = replays.get_mut(&pane) else {
+        return false;
+    };
+    if !pr.overflowed {
+        pr.trailing.push_back(TrailingEvent::Resized(size));
+    }
+    true
+}
+
+fn push_trailing_delta(
+    shared: &Shared,
+    pane: PaneId,
+    seq: u64,
+    data: Vec<u8>,
+) -> Result<(), (u64, Vec<u8>)> {
+    let mut replays = shared.pending_replays.lock();
+    let Some(pr) = replays.get_mut(&pane) else {
+        return Err((seq, data));
+    };
+    if !pr.overflowed {
+        if pr.trailing_bytes.saturating_add(data.len()) <= MAX_PENDING_REPLAY_BYTES {
+            pr.trailing_bytes += data.len();
+            pr.trailing
+                .push_back(TrailingEvent::AttachDelta { seq, data });
+        } else {
+            pr.overflowed = true;
+            pr.trailing.clear();
+            pr.trailing_bytes = 0;
+        }
+    }
+    Ok(())
+}
+
 fn trigger_subscribe_fallback(shared: &Arc<Shared>, pane: PaneId) {
     let Some(client) = shared.client.get().and_then(Weak::upgrade) else {
         return;
     };
-    let send = {
-        let mut subs = shared.subs.lock();
-        if subs.subscribed.contains(&pane) && subs.fallback_sent.insert(pane) {
+    let mut subs = shared.subs.lock();
+    if subs.subscribed.contains(&pane) && subs.fallback_sent.insert(pane) {
+        let next_gen = subs.next_gen(pane);
+        if send_subscribe_checked(shared, &client, pane, Request::Subscribe { pane }, next_gen) {
             subs.discard_attach.remove(&pane);
             subs.pending_attach.insert(pane);
             subs.bump_gen(pane);
+            shared.pending_attach_chunks.lock().remove(&pane);
+        } else {
+            subs.fallback_sent.remove(&pane);
+        }
+    }
+}
+
+fn cleanup_failed_chunk(shared: &Arc<Shared>, pane: PaneId, expected_gen: Option<(u64, u64)>) {
+    let should_fallback = {
+        let mut subs = shared.subs.lock();
+        if let Some(g) = expected_gen
+            && subs.gen_of(pane) != g
+        {
+            return;
+        }
+        subs.pending_attach.remove(&pane);
+        let active = subs.active.contains_key(&pane);
+        let fallback_unused = !subs.fallback_sent.contains(&pane);
+        if active && fallback_unused && subs.subscribed.contains(&pane) {
             true
         } else {
+            if !shared.locals.lock().contains_key(&pane)
+                && !shared.pending_replays.lock().contains_key(&pane)
+                && !shared.retained_pending.lock().contains_key(&pane)
+            {
+                subs.subscribed.remove(&pane);
+                subs.remove_warm(pane);
+            }
             false
         }
     };
-    if send {
-        shared.pending_attach_chunks.lock().remove(&pane);
-        send_checked(&client, Request::Subscribe { pane });
+    if should_fallback {
+        trigger_subscribe_fallback(shared, pane);
     }
 }
 
 fn push_attach_chunk(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     pane: PaneId,
     size: PaneSize,
     seq: u32,
@@ -1731,7 +2142,12 @@ fn push_attach_chunk(
     chunk: Vec<u8>,
 ) -> Option<(Vec<u8>, (u64, u64))> {
     if total == 0 || seq >= total || chunk.len() > thurm_proto::codec::MAX_ATTACH_BYTES {
-        shared.pending_attach_chunks.lock().remove(&pane);
+        let removed_gen = shared
+            .pending_attach_chunks
+            .lock()
+            .remove(&pane)
+            .map(|c| c.before_gen);
+        cleanup_failed_chunk(shared, pane, removed_gen);
         return None;
     }
     if seq == 0 {
@@ -1758,24 +2174,31 @@ fn push_attach_chunk(
         );
         return None;
     }
-    let mut map = shared.pending_attach_chunks.lock();
-    let entry = map.get_mut(&pane)?;
-    if entry.next_seq != seq
-        || entry.total != total
-        || entry.size != size
-        || entry.data.len().saturating_add(chunk.len()) > thurm_proto::codec::MAX_ATTACH_BYTES
-    {
-        map.remove(&pane);
-        return None;
+    let (res, err_gen) = {
+        let mut map = shared.pending_attach_chunks.lock();
+        let entry = map.get_mut(&pane)?;
+        if entry.next_seq != seq
+            || entry.total != total
+            || entry.size != size
+            || entry.data.len().saturating_add(chunk.len()) > thurm_proto::codec::MAX_ATTACH_BYTES
+        {
+            let removed = map.remove(&pane);
+            (None, removed.map(|e| e.before_gen))
+        } else {
+            entry.data.extend_from_slice(&chunk);
+            entry.next_seq += 1;
+            if entry.next_seq == entry.total {
+                let finished = map.remove(&pane);
+                (finished.map(|f| (f.data, f.before_gen)), None)
+            } else {
+                (None, None)
+            }
+        }
+    };
+    if let Some(g) = err_gen {
+        cleanup_failed_chunk(shared, pane, Some(g));
     }
-    entry.data.extend_from_slice(&chunk);
-    entry.next_seq += 1;
-    if entry.next_seq == entry.total {
-        let finished = map.remove(&pane)?;
-        Some((finished.data, finished.before_gen))
-    } else {
-        None
-    }
+    res
 }
 
 fn promote_retained_pending(
@@ -1811,9 +2234,9 @@ fn promote_retained_pending(
         Ok(sync) => {
             let should_fire = {
                 let mut subs = shared.subs.lock();
-                if subs.discard_attach.remove(&pane)
+                if subs.gen_of(pane) != before_gen
                     || !subs.subscribed.contains(&pane)
-                    || subs.gen_of(pane) != before_gen
+                    || subs.discard_attach.remove(&pane)
                 {
                     return true;
                 }
@@ -1858,7 +2281,7 @@ fn handle_event(
                 }
                 subs.gen_of(pane)
             };
-            apply_attach(shared, pane, size, state, before_gen, on_frame, ctx);
+            enqueue_attach_replay(shared, pane, size, state, before_gen, on_frame, ctx);
         }
         Event::AttachChunk {
             pane,
@@ -1870,10 +2293,14 @@ fn handle_event(
             if let Some((state, before_gen)) =
                 push_attach_chunk(shared, pane, size, seq, total, data)
             {
-                apply_attach(shared, pane, size, state, before_gen, on_frame, ctx);
+                enqueue_attach_replay(shared, pane, size, state, before_gen, on_frame, ctx);
             }
         }
         Event::AttachDelta { pane, seq, data } => {
+            let (seq, data) = match push_trailing_delta(shared, pane, seq, data) {
+                Ok(()) => return,
+                Err(pair) => pair,
+            };
             if promote_retained_pending(shared, pane, on_frame, ctx, |entry, l| {
                 if l.seq
                     .is_some_and(|s| s.checked_add(data.len() as u64) == Some(seq))
@@ -1944,6 +2371,10 @@ fn handle_event(
             }
         }
         Event::Output { pane, data } => {
+            let data = match push_trailing_output(shared, pane, data) {
+                Ok(()) => return,
+                Err(data) => data,
+            };
             let Some(local) = shared.local_entry(pane) else {
                 return;
             };
@@ -1973,6 +2404,9 @@ fn handle_event(
             }
         }
         Event::Resized { pane, size } => {
+            if push_trailing_resized(shared, pane, size) {
+                return;
+            }
             if let Some(local) = shared.local_entry(pane) {
                 let held = {
                     let mut guard = local.pane.lock();
@@ -2037,6 +2471,8 @@ fn handle_event(
         other => {
             if let Event::PaneClosed { pane } = &other {
                 shared.subs.lock().remove_pane(*pane);
+                shared.pending_replays.lock().remove(pane);
+                shared.pending_replays_cv.notify_all();
                 shared.pending_attach_chunks.lock().remove(pane);
                 shared.retained_pending.lock().remove(pane);
                 shared.grids.lock().remove(pane);
@@ -2312,6 +2748,49 @@ fn send_checked(client: &Client, req: Request) -> bool {
     }
 }
 
+fn send_subscribe_checked(
+    shared: &Arc<Shared>,
+    client: &Client,
+    pane: PaneId,
+    req: Request,
+    sent_gen: (u64, u64),
+) -> bool {
+    let weak = Arc::downgrade(shared);
+    let res = client.send_with_reply(req, move |reply| {
+        let Err(err) = reply else {
+            return;
+        };
+        if err == "disconnected" {
+            return;
+        }
+        let Some(shared) = weak.upgrade() else {
+            return;
+        };
+        let mut subs = shared.subs.lock();
+        if subs.gen_of(pane) == sent_gen {
+            subs.pending_attach.remove(&pane);
+            subs.subscribed.remove(&pane);
+            subs.remove_warm(pane);
+            shared.pending_replays.lock().remove(&pane);
+            shared.pending_replays_cv.notify_all();
+            if let Some(entry) = shared.retained_pending.lock().remove(&pane) {
+                restash_retained(&shared, pane, entry);
+            }
+        }
+    });
+    match res {
+        Ok(()) => true,
+        Err(ClientError::QueueFull) => {
+            log::warn!(
+                "thurm-ffi: outgoing queue full; closing stalled connection to resynchronize"
+            );
+            client.force_close();
+            false
+        }
+        Err(_) => false,
+    }
+}
+
 fn send(client: *mut thurm_client, req: Request) {
     if let Some(c) = unsafe { client_ref(client) } {
         send_checked(&c.client, req);
@@ -2397,35 +2876,64 @@ pub unsafe extern "C" fn thurm_subscribe(client: *mut thurm_client, pane: u64) {
     };
     let fire = {
         let mut subs = c.shared.subs.lock();
-        if subs.subscribed.contains(&pane) {
-            *subs.active.entry(pane).or_insert(0) += 1;
-            subs.remove_warm(pane);
-            // Warm hit or overlapping active view: stay subscribed without re-attaching.
-            c.shared.locals.lock().contains_key(&pane)
-        } else if let Some((retained, since_seq)) = try_pop_retained(&c.shared, pane) {
-            c.shared.retained_pending.lock().insert(pane, retained);
-            if send_checked(&c.client, Request::SubscribeSince { pane, since_seq }) {
+        let already_subscribed = if subs.subscribed.contains(&pane) {
+            if c.shared.locals.lock().contains_key(&pane) {
+                *subs.active.entry(pane).or_insert(0) += 1;
+                subs.remove_warm(pane);
+                return {
+                    drop(subs);
+                    fire_frame(c.on_frame, &c.ctx, pane);
+                };
+            }
+            let in_flight = subs.pending_attach.contains(&pane)
+                || c.shared.pending_replays.lock().contains_key(&pane)
+                || c.shared.retained_pending.lock().contains_key(&pane);
+            if in_flight {
+                *subs.active.entry(pane).or_insert(0) += 1;
+                subs.remove_warm(pane);
+                true
+            } else {
+                subs.subscribed.remove(&pane);
+                subs.remove_warm(pane);
+                false
+            }
+        } else {
+            false
+        };
+        if !already_subscribed {
+            let next_gen = subs.next_gen(pane);
+            if let Some((retained, since_seq)) = try_pop_retained(&c.shared, pane) {
+                c.shared.retained_pending.lock().insert(pane, retained);
+                if send_subscribe_checked(
+                    &c.shared,
+                    &c.client,
+                    pane,
+                    Request::SubscribeSince { pane, since_seq },
+                    next_gen,
+                ) {
+                    *subs.active.entry(pane).or_insert(0) += 1;
+                    subs.remove_warm(pane);
+                    subs.subscribed.insert(pane);
+                    subs.note_subscribe_sent(pane);
+                    c.shared.pending_attach_chunks.lock().remove(&pane);
+                } else if let Some(entry) = c.shared.retained_pending.lock().remove(&pane) {
+                    restash_retained(&c.shared, pane, entry);
+                }
+            } else if send_subscribe_checked(
+                &c.shared,
+                &c.client,
+                pane,
+                Request::Subscribe { pane },
+                next_gen,
+            ) {
                 *subs.active.entry(pane).or_insert(0) += 1;
                 subs.remove_warm(pane);
                 subs.subscribed.insert(pane);
                 subs.note_subscribe_sent(pane);
                 c.shared.pending_attach_chunks.lock().remove(&pane);
-            } else if let Some(entry) = c.shared.retained_pending.lock().remove(&pane) {
-                restash_retained(&c.shared, pane, entry);
             }
-            false
-        } else if send_checked(&c.client, Request::Subscribe { pane }) {
-            *subs.active.entry(pane).or_insert(0) += 1;
-            subs.remove_warm(pane);
-            subs.subscribed.insert(pane);
-            subs.note_subscribe_sent(pane);
-            c.shared.pending_attach_chunks.lock().remove(&pane);
-            false
-        } else {
-            // Subscribe frame was not accepted (queue full -> disconnected, or already dead):
-            // do not leave local bookkeeping claiming the pane is subscribed.
-            false
         }
+        false
     };
     if fire {
         fire_frame(c.on_frame, &c.ctx, pane);
@@ -2453,6 +2961,8 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
     } else if subs.warm_limit == 0 {
         // Legacy behavior: drop copy immediately and unsubscribe on the daemon.
         let was_subscribed = subs.subscribed.remove(&pane);
+        c.shared.pending_replays.lock().remove(&pane);
+        c.shared.pending_replays_cv.notify_all();
         c.shared.locals.lock().remove(&pane);
         c.shared.retained_pending.lock().remove(&pane);
         c.shared.pending_attach_chunks.lock().remove(&pane);
@@ -2462,6 +2972,8 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
         }
         send_checked(&c.client, Request::Unsubscribe { pane });
     } else {
+        c.shared.pending_replays.lock().remove(&pane);
+        c.shared.pending_replays_cv.notify_all();
         c.shared.locals.lock().remove(&pane);
         c.shared.retained_pending.lock().remove(&pane);
         sync_timer_worker().cancel_pane(c.shared.id, pane);
@@ -2487,6 +2999,8 @@ pub unsafe extern "C" fn thurm_evict_pane(client: *mut thurm_client, pane: u64) 
     subs.active.remove(&pane);
     subs.remove_warm(pane);
     let was_subscribed = subs.subscribed.remove(&pane);
+    c.shared.pending_replays.lock().remove(&pane);
+    c.shared.pending_replays_cv.notify_all();
     c.shared.locals.lock().remove(&pane);
     c.shared.retained_pending.lock().remove(&pane);
     c.shared.pending_attach_chunks.lock().remove(&pane);
@@ -2506,12 +3020,30 @@ pub unsafe extern "C" fn thurm_prewarm_pane(client: *mut thurm_client, pane: u64
         return;
     };
     let mut subs = c.shared.subs.lock();
-    if subs.warm_limit == 0 || subs.subscribed.contains(&pane) || subs.active.contains_key(&pane) {
+    if subs.warm_limit == 0 || subs.active.contains_key(&pane) {
         return;
     }
+    if subs.subscribed.contains(&pane) {
+        let has_local = c.shared.locals.lock().contains_key(&pane);
+        let in_flight = subs.pending_attach.contains(&pane)
+            || c.shared.pending_replays.lock().contains_key(&pane)
+            || c.shared.retained_pending.lock().contains_key(&pane);
+        if has_local || in_flight {
+            return;
+        }
+        subs.subscribed.remove(&pane);
+        subs.remove_warm(pane);
+    }
+    let next_gen = subs.next_gen(pane);
     if let Some((retained, since_seq)) = try_pop_retained(&c.shared, pane) {
         c.shared.retained_pending.lock().insert(pane, retained);
-        if send_checked(&c.client, Request::SubscribeSince { pane, since_seq }) {
+        if send_subscribe_checked(
+            &c.shared,
+            &c.client,
+            pane,
+            Request::SubscribeSince { pane, since_seq },
+            next_gen,
+        ) {
             subs.subscribed.insert(pane);
             subs.note_subscribe_sent(pane);
             c.shared.pending_attach_chunks.lock().remove(&pane);
@@ -2520,7 +3052,13 @@ pub unsafe extern "C" fn thurm_prewarm_pane(client: *mut thurm_client, pane: u64
         } else if let Some(entry) = c.shared.retained_pending.lock().remove(&pane) {
             restash_retained(&c.shared, pane, entry);
         }
-    } else if send_checked(&c.client, Request::Subscribe { pane }) {
+    } else if send_subscribe_checked(
+        &c.shared,
+        &c.client,
+        pane,
+        Request::Subscribe { pane },
+        next_gen,
+    ) {
         subs.subscribed.insert(pane);
         subs.note_subscribe_sent(pane);
         c.shared.pending_attach_chunks.lock().remove(&pane);
@@ -3975,6 +4513,9 @@ mod tests {
             let out = unsafe { thurm_request(self.client, c"\"ListPanes\"".as_ptr()) };
             assert!(!out.is_null());
             unsafe { thurm_string_free(out) };
+            if let Some(c) = unsafe { client_ref(self.client) } {
+                c.shared.wait_pending_replays();
+            }
         }
 
         fn push(&self, ev: Event) {
@@ -5423,7 +5964,10 @@ mod tests {
             base_layout: 0,
         };
         unsafe { thurm_key(client, 1, &ev_rel) };
-        assert!(rx.recv_timeout(std::time::Duration::from_millis(50)).is_err());
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
 
         drop(_held);
         unsafe { thurm_disconnect(client) };
@@ -5602,7 +6146,10 @@ mod tests {
 
         let raw_json = unsafe { thurm_hello_json(client) };
         assert!(!raw_json.is_null());
-        let json_str = unsafe { CStr::from_ptr(raw_json) }.to_str().unwrap().to_owned();
+        let json_str = unsafe { CStr::from_ptr(raw_json) }
+            .to_str()
+            .unwrap()
+            .to_owned();
         unsafe { thurm_string_free(raw_json) };
         let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(v["Hello"]["build"], "hello-build-1");
@@ -5676,7 +6223,9 @@ mod tests {
             )
         };
         assert!(!client.is_null());
-        let seen = caps_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let seen = caps_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
         let _ = &seen;
         assert!(
             seen.iter().any(|c| c == thurm_proto::CAP_PASSIVE_UI),
@@ -5684,7 +6233,10 @@ mod tests {
         );
         #[cfg(feature = "desktop")]
         {
-            assert!(seen.iter().any(|c| c == thurm_proto::CAP_DEFLATE), "{seen:?}");
+            assert!(
+                seen.iter().any(|c| c == thurm_proto::CAP_DEFLATE),
+                "{seen:?}"
+            );
             assert!(
                 seen.iter().any(|c| c == thurm_proto::CAP_DEFLATE_V2),
                 "{seen:?}"
@@ -6002,6 +6554,9 @@ mod tests {
             let out = unsafe { thurm_request(self.ptr(), c"\"ListPanes\"".as_ptr()) };
             assert!(!out.is_null());
             unsafe { thurm_string_free(out) };
+            if let Some(c) = unsafe { client_ref(self.ptr()) } {
+                c.shared.wait_pending_replays();
+            }
         }
 
         fn push(&self, ev: Event) {
@@ -6045,7 +6600,10 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            panic!("timed out waiting for op {expected:?}; got {:?}", *self.ops.lock());
+            panic!(
+                "timed out waiting for op {expected:?}; got {:?}",
+                *self.ops.lock()
+            );
         }
 
         fn read_row0(&self, pane: PaneId) -> Option<String> {
@@ -6537,7 +7095,10 @@ mod tests {
             data: Vec::new(),
         });
         d1.sync();
-        assert_eq!(d1.read_grid_size_and_row0(10), Some((40, 10, "seed".into())));
+        assert_eq!(
+            d1.read_grid_size_and_row0(10),
+            Some((40, 10, "seed".into()))
+        );
         d1.disconnect();
 
         // Reconnect and send Event::Resized ALONE (no trailing Event::AttachDelta).
@@ -6936,10 +7497,7 @@ mod tests {
                 right_half: true,
                 ..press
             };
-            let release = thurm_mouse_event {
-                kind: 1,
-                ..drag
-            };
+            let release = thurm_mouse_event { kind: 1, ..drag };
             thurm_mouse(client, 1, &press);
             thurm_mouse(client, 1, &drag);
             thurm_mouse(client, 1, &release);
@@ -7153,7 +7711,9 @@ mod tests {
             let out = if !err.is_null() {
                 assert!(data.is_null());
                 assert_eq!(len, 0);
-                let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+                let msg = unsafe { CStr::from_ptr(err) }
+                    .to_string_lossy()
+                    .into_owned();
                 ChunkOutcome::Err(msg)
             } else {
                 let non_null_ptr = !data.is_null();
@@ -7171,22 +7731,23 @@ mod tests {
             let _ = tx.send(out);
         }
 
-        let call_chunk = |client: *mut thurm_client, pane: u64, id: u64, offset: u64, max_bytes: u32| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
-            unsafe {
-                thurm_clipboard_read_chunk_async(
-                    client,
-                    pane,
-                    id,
-                    offset,
-                    max_bytes,
-                    Some(on_chunk),
-                    ctx,
-                );
-            }
-            rx.recv_timeout(Duration::from_secs(5)).unwrap()
-        };
+        let call_chunk =
+            |client: *mut thurm_client, pane: u64, id: u64, offset: u64, max_bytes: u32| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+                unsafe {
+                    thurm_clipboard_read_chunk_async(
+                        client,
+                        pane,
+                        id,
+                        offset,
+                        max_bytes,
+                        Some(on_chunk),
+                        ctx,
+                    );
+                }
+                rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            };
 
         // 1. Disconnected client returns synchronous error.
         let err = call_chunk(std::ptr::null_mut(), 1, 1, 0, 0);
@@ -7231,7 +7792,7 @@ mod tests {
             while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
                 let result = match env.request {
                     Request::Hello { .. } => Ok(Response::Hello {
-                        version: PROTOCOL_VERSION,
+                        version: thurm_proto::PROTOCOL_VERSION,
                         daemon_pid: 1,
                         restored: false,
                         build: "test".into(),
@@ -7250,7 +7811,9 @@ mod tests {
                         if start > payload_srv.len() {
                             Err("clipboard offset out of range".into())
                         } else {
-                            let end = start.saturating_add(max_bytes as usize).min(payload_srv.len());
+                            let end = start
+                                .saturating_add(max_bytes as usize)
+                                .min(payload_srv.len());
                             Ok(Response::ClipboardChunk {
                                 data: payload_srv[start..end].to_vec(),
                                 eof: end == payload_srv.len(),
@@ -7324,5 +7887,261 @@ mod tests {
 
         unsafe { thurm_disconnect(client) };
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn subscribe_error_clears_subscribed_and_allows_recovery() {
+        use std::io::BufReader;
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        let (client_stream, server_stream) = UnixStream::pair().unwrap();
+        let allow_panes = Arc::new(AtomicBool::new(false));
+        let allow_srv = allow_panes.clone();
+        let writer = Arc::new(Mutex::new(server_stream.try_clone().unwrap()));
+        let writer_srv = writer.clone();
+        let server = std::thread::spawn(move || {
+            let mut r = BufReader::new(server_stream);
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut r) {
+                let mut w = writer_srv.lock();
+                let resp = match env.request {
+                    Request::Hello { .. } => Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                    Request::Subscribe { pane } => {
+                        if allow_srv.load(Ordering::Acquire) {
+                            let attach = Event::Attach {
+                                pane,
+                                size: PaneSize {
+                                    cols: 40,
+                                    rows: 10,
+                                    cell_width: 8,
+                                    cell_height: 16,
+                                },
+                                state: format!("recovered-{pane}").into_bytes(),
+                            };
+                            let _ = codec::write_message(&mut *w, &ServerMessage::Event(attach));
+                            Ok(Response::Ok)
+                        } else {
+                            Err(format!("no such pane: {pane}"))
+                        }
+                    }
+                    _ => Ok(Response::Ok),
+                };
+                if env.id != 0 {
+                    let _ = codec::write_message(
+                        &mut *w,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: resp,
+                        },
+                    );
+                }
+            }
+        });
+
+        let callbacks = Arc::new(MockCallbacks {
+            frames: Mutex::new(Vec::new()),
+            disconnected: std::sync::atomic::AtomicBool::new(false),
+        });
+        let ctx_ptr = Arc::into_raw(callbacks.clone()) as *mut MockCallbacks;
+        unsafe extern "C" fn on_event(ctx: *mut c_void, json: *const c_char) {
+            let cbs = unsafe { &*(ctx as *const MockCallbacks) };
+            if let Ok(s) = unsafe { CStr::from_ptr(json) }.to_str()
+                && s == "\"Disconnected\""
+            {
+                cbs.disconnected.store(true, Ordering::Release);
+            }
+        }
+        unsafe extern "C" fn on_frame(ctx: *mut c_void, pane: u64) {
+            let cbs = unsafe { &*(ctx as *const MockCallbacks) };
+            cbs.frames.lock().push(pane);
+        }
+        let client = new_connection(
+            Some(on_event),
+            Some(on_frame),
+            ctx_ptr.cast(),
+            |on_ev, on_disc| {
+                Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                    .map(|c| (c, None))
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+
+        unsafe { thurm_set_warm_limit(client, 4) };
+        unsafe { thurm_subscribe(client, 77) };
+        unsafe { thurm_prewarm_pane(client, 78) };
+
+        let out = unsafe { thurm_request(client, c"\"ListPanes\"".as_ptr()) };
+        assert!(!out.is_null());
+        unsafe { thurm_string_free(out) };
+
+        let shared = &unsafe { client_ref(client) }.unwrap().shared;
+        {
+            let subs = shared.subs.lock();
+            assert!(!subs.subscribed.contains(&77));
+            assert!(!subs.subscribed.contains(&78));
+            assert!(!subs.pending_attach.contains(&77));
+            assert!(!subs.pending_attach.contains(&78));
+        }
+
+        // Unsubscribe the failed active view (77), enable pane creation, and re-subscribe both.
+        unsafe { thurm_unsubscribe(client, 77) };
+        allow_panes.store(true, Ordering::Release);
+        unsafe { thurm_subscribe(client, 77) };
+        unsafe { thurm_prewarm_pane(client, 78) };
+
+        let out = unsafe { thurm_request(client, c"\"ListPanes\"".as_ptr()) };
+        assert!(!out.is_null());
+        unsafe { thurm_string_free(out) };
+        shared.wait_pending_replays();
+
+        assert!(shared.local_entry(77).is_some());
+        assert!(shared.local_entry(78).is_some());
+
+        unsafe { thurm_disconnect(client) };
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !callbacks.disconnected.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        unsafe { drop(Arc::from_raw(ctx_ptr)) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn bad_attach_chunk_does_not_leave_subscribed_stuck() {
+        let d = MockDaemon::start(false);
+        unsafe { thurm_set_warm_limit(d.client, 4) };
+        unsafe { thurm_prewarm_pane(d.client, 55) };
+        assert_eq!(d.take_ops(), vec![SubOp::Sub(55)]);
+
+        // Invalid chunk (total == 0) must clear pending_attach and subscribed for inactive pane.
+        d.push(Event::AttachChunk {
+            pane: 55,
+            size: PaneSize::default(),
+            seq: 0,
+            total: 0,
+            data: b"corrupt".to_vec(),
+        });
+        d.sync();
+        {
+            let subs = unsafe { client_ref(d.client) }.unwrap().shared.subs.lock();
+            assert!(!subs.subscribed.contains(&55));
+            assert!(!subs.pending_attach.contains(&55));
+        }
+
+        // Subsequent subscribe recovers cleanly and sends Subscribe again.
+        unsafe { thurm_subscribe(d.client, 55) };
+        assert_eq!(d.take_ops(), vec![SubOp::Sub(55)]);
+    }
+
+    #[test]
+    fn large_attach_replay_runs_off_reader_thread_and_preserves_trailing_output_and_delta_order() {
+        let key = "test-worker-replay-order";
+        let ck = CString::new(key).unwrap();
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let d = DeltaClient::connect(9100, all_caps(), Some(key));
+        unsafe { thurm_subscribe(d.ptr(), 3) };
+        assert_eq!(d.take_ops(), vec![DeltaOp::Sub(3)]);
+
+        // Exceeds INLINE_ATTACH_MAX (4 KiB) so replay executes on AttachReplayWorker.
+        let mut large_state = vec![b' '; 8 * 1024];
+        large_state[..5].copy_from_slice(b"seed-");
+        d.push(Event::Attach {
+            pane: 3,
+            size,
+            state: large_state,
+        });
+        // Trailing AttachDelta anchor, Resized, and Output arrive immediately on reader thread
+        // while worker replays the large state.
+        d.push(Event::AttachDelta {
+            pane: 3,
+            seq: 100,
+            data: Vec::new(),
+        });
+        d.push(Event::Resized {
+            pane: 3,
+            size: PaneSize { cols: 60, ..size },
+        });
+        let trailing = b"\x1b[H\x1b[2Ktrailing-live";
+        d.push(Event::Output {
+            pane: 3,
+            data: trailing.to_vec(),
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < deadline {
+            d.sync();
+            let in_sync = unsafe { client_ref(d.ptr()) }
+                .unwrap()
+                .shared
+                .local_entry(3)
+                .and_then(|e| e.pane.lock().as_ref().map(|l| l.term.in_sync()))
+                .unwrap_or(true);
+            if !in_sync {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Must NOT trigger spurious subscribe fallback during worker replay.
+        assert_eq!(d.take_ops(), Vec::<DeltaOp>::new());
+        assert_eq!(d.read_row0(3).as_deref(), Some("trailing-live"));
+        let entry = unsafe { client_ref(d.ptr()) }
+            .unwrap()
+            .shared
+            .local_entry(3)
+            .unwrap();
+        let guard = entry.pane.lock();
+        let local = guard.as_ref().unwrap();
+        assert_eq!(local.term.size().cols, 60);
+        // 100 (anchor) + 1 (Resized) + trailing.len().
+        assert_eq!(local.seq, Some(100 + 1 + trailing.len() as u64));
+        drop(guard);
+
+        d.disconnect();
+        unsafe { thurm_clear_retained(ck.as_ptr()) };
+    }
+
+    #[test]
+    fn newer_attach_supersedes_in_flight_worker_replay() {
+        let d = MockDaemon::start(false);
+        unsafe { thurm_subscribe(d.client, 14) };
+        let _ = d.take_ops();
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut big_old = vec![b' '; 16 * 1024];
+        big_old[..3].copy_from_slice(b"old");
+        d.push(Event::Attach {
+            pane: 14,
+            size,
+            state: big_old,
+        });
+        d.push(Event::Attach {
+            pane: 14,
+            size,
+            state: b"new-winner".to_vec(),
+        });
+        d.sync();
+        assert_eq!(d.read_row0(14), Some((40, 10, "new-winner".into())));
     }
 }

@@ -29,6 +29,65 @@ impl Daemon {
         }
     }
 
+    pub(super) fn prepare_subscribe(
+        &self,
+        client: &Arc<Client>,
+        pane: PaneId,
+        since_seq: Option<u64>,
+    ) -> Result<Option<PendingAttach>, String> {
+        self.with_pane(pane, |p, st| {
+            client.add_subscribed(pane);
+            match since_seq {
+                None => st.prepare_attach(p, vec![(client.clone(), true)]),
+                Some(since_seq) => {
+                    if client.delta_attach.load(Ordering::Relaxed)
+                        && !client.backlogged()
+                        && let Some(steps) = st.ring.delta_since(since_seq)
+                    {
+                        let needs_anchor = !matches!(steps.last(), Some(DeltaStep::Output { .. }));
+                        for step in steps {
+                            match step {
+                                DeltaStep::Output { end_seq, data } => {
+                                    client.send(ServerMessage::Event(Event::AttachDelta {
+                                        pane,
+                                        seq: end_seq,
+                                        data,
+                                    }));
+                                }
+                                DeltaStep::Resize(size) => {
+                                    client
+                                        .send(ServerMessage::Event(Event::Resized { pane, size }));
+                                }
+                            }
+                        }
+                        if needs_anchor {
+                            client.send(ServerMessage::Event(Event::AttachDelta {
+                                pane,
+                                seq: st.ring.head_seq(),
+                                data: Vec::new(),
+                            }));
+                        }
+                        let emit_size_owner = st
+                            .subscribers
+                            .get(&client.id)
+                            .is_some_and(|s| s.pending_size_owner)
+                            || client.pane_owner.load(Ordering::Relaxed);
+                        st.subscribers.insert(client.id, Subscriber::default());
+                        if emit_size_owner && client.pane_owner.load(Ordering::Relaxed) {
+                            client.send(ServerMessage::Event(Event::SizeOwner {
+                                pane,
+                                yours: st.size_owner == Some(client.id),
+                            }));
+                        }
+                        None
+                    } else {
+                        st.prepare_attach(p, vec![(client.clone(), true)])
+                    }
+                }
+            }
+        })
+    }
+
     fn require_local_peer(&self, client: &Client, req: &Request) -> Result<(), String> {
         let privileged = matches!(
             req,
@@ -251,6 +310,49 @@ impl Daemon {
                 match self.spawn_wait(client, id, move || daemon.dispatch(&c, req)) {
                     Ok(()) => return,
                     Err(e) => Err(e),
+                }
+            }
+            req @ (Request::Subscribe { .. } | Request::SubscribeSince { .. }) => {
+                let (pane, since_seq) = match req {
+                    Request::Subscribe { pane } => (pane, None),
+                    Request::SubscribeSince { pane, since_seq } => (pane, Some(since_seq)),
+                    _ => unreachable!(),
+                };
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.prepare_subscribe(client, pane, since_seq)
+                }))
+                .unwrap_or_else(|_| Err("the daemon hit an internal error".into()))
+                {
+                    Err(e) => Err(e),
+                    Ok(None) => Ok(Response::Ok),
+                    Ok(Some(pending)) => match self.request_pool.try_reserve() {
+                        Ok(permit) => {
+                            let c = client.clone();
+                            match self.request_pool.submit_with_permit(permit, move || {
+                                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    move || {
+                                        pending.commit();
+                                        Ok(Response::Ok)
+                                    },
+                                ))
+                                .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
+                                if id != 0 {
+                                    c.send(ServerMessage::Response { id, result });
+                                }
+                            }) {
+                                Ok(()) => return,
+                                Err(e) => Err(e.to_string()),
+                            }
+                        }
+                        Err(crate::worker_pool::PoolError::Full { .. }) => {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                                pending.commit();
+                                Ok(Response::Ok)
+                            }))
+                            .unwrap_or_else(|_| Err("the daemon hit an internal error".into()))
+                        }
+                        Err(e) => Err(e.to_string()),
+                    },
                 }
             }
             Request::SubscribeAgent { pane, limit } => {
@@ -629,7 +731,9 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::Input { pane, data } => {
-                let p = self.pane(pane).ok_or_else(|| format!("no such pane: {pane}"))?;
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
                 let att = p.attachment_owner.load(Ordering::Acquire);
                 if att != 0 && att != client.id {
                     return Err("pane input belongs to an attached terminal".into());
@@ -818,64 +922,13 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::Subscribe { pane } => {
-                let pending = self.with_pane(pane, |p, st| {
-                    st.prepare_attach(p, vec![(client.clone(), true)])
-                })?;
-                if let Some(pending) = pending {
+                if let Some(pending) = self.prepare_subscribe(client, pane, None)? {
                     pending.commit();
                 }
                 Ok(Response::Ok)
             }
             Request::SubscribeSince { pane, since_seq } => {
-                let pending = self.with_pane(pane, |p, st| {
-                    if client.delta_attach.load(Ordering::Relaxed)
-                        && !client.backlogged()
-                        && let Some(steps) = st.ring.delta_since(since_seq)
-                    {
-                        let needs_anchor =
-                            !matches!(steps.last(), Some(DeltaStep::Output { .. }));
-                        for step in steps {
-                            match step {
-                                DeltaStep::Output { end_seq, data } => {
-                                    client.send(ServerMessage::Event(Event::AttachDelta {
-                                        pane,
-                                        seq: end_seq,
-                                        data,
-                                    }));
-                                }
-                                DeltaStep::Resize(size) => {
-                                    client.send(ServerMessage::Event(Event::Resized {
-                                        pane,
-                                        size,
-                                    }));
-                                }
-                            }
-                        }
-                        if needs_anchor {
-                            client.send(ServerMessage::Event(Event::AttachDelta {
-                                pane,
-                                seq: st.ring.head_seq(),
-                                data: Vec::new(),
-                            }));
-                        }
-                        let emit_size_owner = st
-                            .subscribers
-                            .get(&client.id)
-                            .is_some_and(|s| s.pending_size_owner)
-                            || client.pane_owner.load(Ordering::Relaxed);
-                        st.subscribers.insert(client.id, Subscriber::default());
-                        if emit_size_owner && client.pane_owner.load(Ordering::Relaxed) {
-                            client.send(ServerMessage::Event(Event::SizeOwner {
-                                pane,
-                                yours: st.size_owner == Some(client.id),
-                            }));
-                        }
-                        None
-                    } else {
-                        st.prepare_attach(p, vec![(client.clone(), true)])
-                    }
-                })?;
-                if let Some(pending) = pending {
+                if let Some(pending) = self.prepare_subscribe(client, pane, Some(since_seq))? {
                     pending.commit();
                 }
                 Ok(Response::Ok)

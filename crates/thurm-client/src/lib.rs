@@ -24,6 +24,7 @@ use thurm_proto::{Envelope, Event, PROTOCOL_VERSION, Request, Response, ServerMe
 enum PendingReply {
     Channel(Sender<Result<Response, String>>),
     Keepalive(Arc<(Mutex<KeepaliveState>, Condvar)>),
+    Callback(Box<dyn FnOnce(Result<Response, String>) + Send>),
 }
 
 impl PendingReply {
@@ -38,6 +39,7 @@ impl PendingReply {
                 st.ping_reply = Some((id, res));
                 cv.notify_all();
             }
+            PendingReply::Callback(cb) => cb(res),
         }
     }
 }
@@ -462,7 +464,11 @@ fn interactive_qos() {
     }
 }
 
-fn poll_fd(fd: std::os::fd::RawFd, events: libc::c_short, timeout_ms: libc::c_int) -> std::io::Result<()> {
+fn poll_fd(
+    fd: std::os::fd::RawFd,
+    events: libc::c_short,
+    timeout_ms: libc::c_int,
+) -> std::io::Result<()> {
     let mut pfd = libc::pollfd {
         fd,
         events,
@@ -1941,6 +1947,31 @@ impl Client {
             .map(|_| ())
     }
 
+    /// Sends `request` with a real request id and delivers the daemon's reply (or `"disconnected"`)
+    /// to `on_reply` without blocking the caller.
+    pub fn send_with_reply(
+        &self,
+        request: Request,
+        on_reply: impl FnOnce(Result<Response, String>) + Send + 'static,
+    ) -> Result<(), ClientError> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let env = Envelope { id, request };
+        let buf = self.encode_checked(&env)?;
+        let priority = request_priority(&env.request, buf.len());
+        let budget = write_budget(&env.request, buf.len());
+        let guard = self.reserve_write_bytes(budget, buf.len())?;
+        self.pending
+            .lock()
+            .insert(id, PendingReply::Callback(Box::new(on_reply)));
+        match self.submit_write(priority, buf, None, None, None, guard) {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                self.pending.lock().remove(&id);
+                Err(e)
+            }
+        }
+    }
+
     /// The daemon's capabilities, from its answer to the Hello.
     pub fn capabilities(&self) -> Vec<String> {
         match &*self.hello.lock() {
@@ -2130,10 +2161,7 @@ fn run_writer(stream: UnixStream, outbox: Arc<OutboxState>, writer_alive: Arc<At
                 writer_alive.store(false, Ordering::Relaxed);
                 let _ = writer.get_ref().0.shutdown(std::net::Shutdown::Both);
                 for tx in pending_dones.drain(..) {
-                    let _ = tx.send(Err(ClientError::Io(std::io::Error::new(
-                        kind,
-                        msg.clone(),
-                    ))));
+                    let _ = tx.send(Err(ClientError::Io(std::io::Error::new(kind, msg.clone()))));
                 }
                 pending_guards.clear();
                 false
@@ -3643,7 +3671,8 @@ mod tests {
             let _ = send_ev_rx.recv();
             // Send an event while keeping `peer` open so `thurm-client-reader` enters `on_event`
             // and blocks there (meaning `Finish::drop` cannot run until `on_event` returns).
-            codec::write_message(&mut peer, &ServerMessage::Event(Event::Bell { pane: 7 })).unwrap();
+            codec::write_message(&mut peer, &ServerMessage::Event(Event::Bell { pane: 7 }))
+                .unwrap();
 
             let _ = drop_peer_rx.recv();
             // Closing `peer` causes `run_writer`'s stalled `POLLOUT`/`write` to fail with EPIPE /
@@ -3654,8 +3683,11 @@ mod tests {
         let client_ref: Arc<OnceLock<Arc<Client>>> = Arc::new(OnceLock::new());
         let client_in_ev = client_ref.clone();
         let (in_ev_tx, in_ev_rx) = crossbeam_channel::bounded::<()>(1);
-        let (ev_res_tx, ev_res_rx) =
-            crossbeam_channel::bounded::<(Result<(), ClientError>, Result<Response, ClientError>, Result<(), ClientError>)>(1);
+        let (ev_res_tx, ev_res_rx) = crossbeam_channel::bounded::<(
+            Result<(), ClientError>,
+            Result<Response, ClientError>,
+            Result<(), ClientError>,
+        )>(1);
 
         let client = Client::from_stream(
             stream,
@@ -3837,10 +3869,7 @@ mod tests {
             client.request(Request::ListPanes),
             Err(ClientError::Disconnected)
         ));
-        assert!(matches!(
-            client.flush(None),
-            Err(ClientError::Disconnected)
-        ));
+        assert!(matches!(client.flush(None), Err(ClientError::Disconnected)));
 
         let drop_started = Instant::now();
         drop(client);
@@ -4103,7 +4132,8 @@ mod tests {
             }
         });
 
-        let client = Client::from_stream(stream, "partial-test", false, &[], |_| {}, || {}).unwrap();
+        let client =
+            Client::from_stream(stream, "partial-test", false, &[], |_| {}, || {}).unwrap();
         // Send a multi-MB `Normal` frame (`Subscribe` or `OwnPanes`? Use `RunCommand` which is
         // `Normal` and can hold a huge command string to force direct-write `WouldBlock`).
         let big_cmd = "x".repeat(4 * 1024 * 1024);
@@ -4452,14 +4482,50 @@ mod tests {
         let order: Vec<Request> = received_rx.try_iter().collect();
         assert_eq!(order.len(), 10, "{order:?}");
         assert!(matches!(order[0], Request::OwnPanes { .. }), "{order:?}");
-        assert!(matches!(order[1], Request::Resize { pane: 1, .. }), "{order:?}");
-        assert!(matches!(order[2], Request::Subscribe { pane: 1 }), "{order:?}");
-        assert!(matches!(order[3], Request::Focus { pane: 1, focused: true }), "{order:?}");
-        assert!(matches!(order[4], Request::AttachTerminal { pane: 1, .. }), "{order:?}");
-        assert!(matches!(order[5], Request::Input { pane: 1, .. }), "{order:?}");
-        assert!(matches!(order[6], Request::DetachTerminal { pane: 1 }), "{order:?}");
-        assert!(matches!(order[7], Request::Focus { pane: 1, focused: false }), "{order:?}");
-        assert!(matches!(order[8], Request::Unsubscribe { pane: 1 }), "{order:?}");
+        assert!(
+            matches!(order[1], Request::Resize { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[2], Request::Subscribe { pane: 1 }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(
+                order[3],
+                Request::Focus {
+                    pane: 1,
+                    focused: true
+                }
+            ),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[4], Request::AttachTerminal { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[5], Request::Input { pane: 1, .. }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[6], Request::DetachTerminal { pane: 1 }),
+            "{order:?}"
+        );
+        assert!(
+            matches!(
+                order[7],
+                Request::Focus {
+                    pane: 1,
+                    focused: false
+                }
+            ),
+            "{order:?}"
+        );
+        assert!(
+            matches!(order[8], Request::Unsubscribe { pane: 1 }),
+            "{order:?}"
+        );
         assert!(matches!(order[9], Request::DisownPanes { .. }), "{order:?}");
     }
 
@@ -5262,8 +5328,8 @@ mod tests {
             }
         });
 
-        let client = Client::from_stream(stream, "paste-order-test", false, &[], |_| {}, || {})
-            .unwrap();
+        let client =
+            Client::from_stream(stream, "paste-order-test", false, &[], |_| {}, || {}).unwrap();
         {
             let mut ob = client.outbox.mu.lock();
             ob.writer_busy = true;

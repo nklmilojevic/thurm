@@ -260,6 +260,7 @@ impl Daemon {
         {
             let info = p.state.lock().info.clone();
             self.emit("pane_created", Some(&info), serde_json::json!({}));
+            self.broadcast(Event::PaneInfo(info), true);
         }
         Ok(id)
     }
@@ -782,9 +783,9 @@ impl Daemon {
                             info_changed = true;
                         }
                     }
-                    TermEvent::Bell => outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
-                        Event::Bell { pane: pane.id },
-                    )))),
+                    TermEvent::Bell => outgoing.push(TermBroadcast::Event(Box::new(
+                        Outgoing::from(Event::Bell { pane: pane.id }),
+                    ))),
                     TermEvent::ClipboardStore(text) => {
                         outgoing.push(TermBroadcast::ClipboardCopy(text));
                     }
@@ -809,13 +810,15 @@ impl Daemon {
                             } else {
                                 title
                             };
-                            outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(Event::Notify {
-                                pane: pane.id,
-                                title,
-                                body,
-                                permission: None,
-                                sound: None,
-                            }))));
+                            outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
+                                Event::Notify {
+                                    pane: pane.id,
+                                    title,
+                                    body,
+                                    permission: None,
+                                    sound: None,
+                                },
+                            ))));
                         }
                     }
                     TermEvent::Cwd(d) => {
@@ -879,13 +882,15 @@ impl Daemon {
                                     Some(0) | None => "finished".to_owned(),
                                     Some(c) => format!("failed (exit {c})"),
                                 };
-                                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(Event::Notify {
-                                    pane: pane.id,
-                                    title: format!("{what} {status}"),
-                                    body: format!("after {}s", start.elapsed().as_secs()),
-                                    permission: None,
-                                    sound: None,
-                                }))));
+                                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
+                                    Event::Notify {
+                                        pane: pane.id,
+                                        title: format!("{what} {status}"),
+                                        body: format!("after {}s", start.elapsed().as_secs()),
+                                        permission: None,
+                                        sound: None,
+                                    },
+                                ))));
                             }
                         }
                         let secs = started.map_or(0, |s| s.elapsed().as_secs());
@@ -941,9 +946,9 @@ impl Daemon {
                 }
             }
             if info_changed {
-                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(Event::PaneInfo(
-                    st.info.clone(),
-                )))));
+                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
+                    Event::PaneInfo(st.info.clone()),
+                ))));
             }
             for item in outgoing {
                 match item {
