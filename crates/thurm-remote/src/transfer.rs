@@ -767,10 +767,12 @@ fn abort(writer: StreamWriter, handle: &UnixStream) {
     }
 }
 
-/// Opens a reserved upload ticket on a short-timeout socket and immediately aborts it so a
-/// batch whose sibling failed does not linger on the daemon waiting for `ticket_ttl`.
+/// Opens a reserved upload ticket on a fresh stream and immediately aborts it so a batch whose
+/// sibling failed does not linger on the daemon waiting for `ticket_ttl`.
+/// Uses `stream::OPEN_TIMEOUT` for dialing (SSH/tailnet openers may take >1s) while bounding
+/// post-connect stream I/O with `ABORT_WRITE`.
 fn abort_ticket(opener: &dyn StreamOpener, ticket: &str) {
-    if let Ok(conn) = opener.open_raw(ABORT_WRITE) {
+    if let Ok(conn) = opener.open_raw(stream::OPEN_TIMEOUT) {
         let _ = conn.set_read_timeout(Some(ABORT_WRITE));
         let _ = conn.set_write_timeout(Some(ABORT_WRITE));
         if let Ok(handle) = conn.try_clone()
@@ -4072,5 +4074,90 @@ mod tests {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+    }
+
+    #[test]
+    fn abort_ticket_uses_open_timeout_for_dial_and_writes_aborted() {
+        use std::os::unix::net::UnixListener;
+
+        struct TimeoutCapturingOpener {
+            sock: std::path::PathBuf,
+            seen_timeout: std::sync::Mutex<Option<Duration>>,
+        }
+        impl StreamOpener for TimeoutCapturingOpener {
+            fn open_raw(
+                &self,
+                timeout: Duration,
+            ) -> Result<UnixStream, thurm_client::ClientError> {
+                *self.seen_timeout.lock().unwrap() = Some(timeout);
+                UnixStream::connect(&self.sock).map_err(thurm_client::ClientError::Io)
+            }
+        }
+
+        let dir = temp_dir("abort-open-to");
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let srv = std::thread::spawn(move || {
+            let (conn, _) = listener.accept().unwrap();
+            let mut r = std::io::BufReader::new(conn.try_clone().unwrap());
+            let mut w = conn;
+            let hello_frame = codec::read_frame(&mut r).unwrap().unwrap();
+            let hello: Envelope = codec::decode(&hello_frame).unwrap();
+            codec::write_message(
+                &mut w,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "fixture".into(),
+                        capabilities: vec![
+                            CAP_ACTIVE_SIZE.into(),
+                            CAP_STREAMS.into(),
+                            CAP_TRANSFER.into(),
+                        ],
+                    }),
+                },
+            )
+            .unwrap();
+            let open_frame = codec::read_frame(&mut r).unwrap().unwrap();
+            let open_env: Envelope = codec::decode(&open_frame).unwrap();
+            let ticket = match open_env.request {
+                Request::StreamOpen { ticket } => ticket,
+                other => panic!("expected StreamOpen, got {other:?}"),
+            };
+            codec::write_message(
+                &mut w,
+                &ServerMessage::Response {
+                    id: open_env.id,
+                    result: Ok(Response::Ok),
+                },
+            )
+            .unwrap();
+            let close_frame = thurm_proto::stream::read_frame(&mut r).unwrap().unwrap();
+            let _ = closed_tx.send((ticket, close_frame));
+        });
+
+        let opener = TimeoutCapturingOpener {
+            sock,
+            seen_timeout: std::sync::Mutex::new(None),
+        };
+        abort_ticket(&opener, "t-slow-dial");
+        assert_eq!(
+            *opener.seen_timeout.lock().unwrap(),
+            Some(stream::OPEN_TIMEOUT)
+        );
+        let (ticket, close_frame) = closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected Close(Aborted)");
+        assert_eq!(ticket, "t-slow-dial");
+        assert!(matches!(
+            close_frame,
+            thurm_proto::stream::StreamFrame::Close(StreamClose::Aborted)
+        ));
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

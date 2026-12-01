@@ -1155,6 +1155,11 @@ unsafe fn tailnet_connect_fd(
         return std::ptr::null_mut();
     }
     if let Err(e) = validate_open_fd(fd) {
+        if e.raw_os_error() != Some(libc::EBADF) {
+            // SAFETY: `tailnet_connect_fd` takes ownership of the caller's open `fd` and closes
+            // it on failure per `thurm.h`, so non-stream fds do not leak.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
         set_err(err, format!("invalid socket: {e}"));
         return std::ptr::null_mut();
     }
@@ -3385,8 +3390,31 @@ mod tests {
 
     #[test]
     fn tailnet_connect_fd_and_dialer_reject_unallocated_and_nonsocket_fds() {
+        const SENTINEL: &str = "THURM_FFI_PRIMARY_NONSOCKET_CHILD";
+        if std::env::var_os(SENTINEL).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::tailnet_connect_fd_and_dialer_reject_unallocated_and_nonsocket_fds",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run primary non-socket fd subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "primary non-socket fd subprocess test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
         use std::ffi::CStr;
-        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+        use std::io::Read as _;
+        use std::os::fd::{FromRawFd as _, IntoRawFd as _, OwnedFd};
         use std::os::unix::net::UnixDatagram;
 
         // 1. Unallocatable fd (`c_int::MAX`) is rejected without racing on the fd table.
@@ -3416,12 +3444,12 @@ mod tests {
         );
         assert_eq!(drops_max.load(Ordering::SeqCst), 1);
 
-        // 2. Live non-socket pipe fd is rejected and NOT assumed/closed by `OwnedFd`.
+        // 2. Live non-socket pipe fd is rejected AND closed by ownership takeover.
         let mut pipe_fds = [-1 as c_int; 2];
         assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
-        let pipe_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        let _pipe_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
-        let pipe_fd = pipe_read.as_raw_fd();
+        let mut pipe_read = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) });
+        let pipe_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+        let pipe_fd = pipe_write.into_raw_fd();
 
         let drops_pipe = Arc::new(AtomicUsize::new(0));
         let mut err = std::ptr::null_mut();
@@ -3448,15 +3476,19 @@ mod tests {
             "unexpected error for pipe fd: {err_str}"
         );
         assert_eq!(drops_pipe.load(Ordering::SeqCst), 1);
-        assert_ne!(
-            unsafe { libc::fcntl(pipe_fd, libc::F_GETFD) },
-            -1,
-            "non-socket pipe fd was closed instead of rejected"
+        assert_eq!(unsafe { libc::fcntl(pipe_fd, libc::F_GETFD) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF),
+            "non-socket pipe fd leaked instead of being closed"
         );
+        let mut eof_buf = [0u8; 1];
+        assert_eq!(pipe_read.read(&mut eof_buf).unwrap(), 0);
+        drop(pipe_read);
 
-        // 3. Live datagram socket (`SOCK_DGRAM`) is rejected with EPROTOTYPE and NOT closed.
+        // 3. Live datagram socket (`SOCK_DGRAM`) is rejected with EPROTOTYPE AND closed.
         let (dgram_a, _dgram_b) = UnixDatagram::pair().unwrap();
-        let dgram_fd = dgram_a.as_raw_fd();
+        let dgram_fd = dgram_a.into_raw_fd();
         let drops_dgram = Arc::new(AtomicUsize::new(0));
         let mut err = std::ptr::null_mut();
         let c = unsafe {
@@ -3482,10 +3514,11 @@ mod tests {
             "unexpected error for datagram fd: {err_str}"
         );
         assert_eq!(drops_dgram.load(Ordering::SeqCst), 1);
-        assert_ne!(
-            unsafe { libc::fcntl(dgram_fd, libc::F_GETFD) },
-            -1,
-            "datagram socket fd was closed instead of rejected"
+        assert_eq!(unsafe { libc::fcntl(dgram_fd, libc::F_GETFD) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF),
+            "datagram socket fd leaked instead of being closed"
         );
     }
 
