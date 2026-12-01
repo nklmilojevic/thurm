@@ -96,9 +96,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender};
 #[cfg(test)]
 use crossbeam_channel::unbounded;
+use crossbeam_channel::{Receiver, Sender};
 use parking_lot::{Condvar, Mutex, RwLock};
 
 use thurm_config::{AgentDef, Config, EventHook, HookEvent, NoticeState, ProgramDef};
@@ -386,7 +386,11 @@ impl ReadAhead {
 
     /// Unparks `reader_loop` under `self.state` once buffered plus remaining in-flight bytes
     /// fall to `<= READ_AHEAD_LOW`.
-    pub(super) fn maybe_unpark_locked(&self, st: &mut ReadAheadState, in_flight_rem: usize) -> bool {
+    pub(super) fn maybe_unpark_locked(
+        &self,
+        st: &mut ReadAheadState,
+        in_flight_rem: usize,
+    ) -> bool {
         if st.parked && st.data.len().saturating_add(in_flight_rem) <= READ_AHEAD_LOW {
             st.parked = false;
             self.parked.store(false, Ordering::Release);
@@ -626,6 +630,7 @@ pub(super) struct ActivePanes {
     focused: Option<PaneId>,
     owned: HashSet<PaneId>,
     attached: HashSet<PaneId>,
+    subscribed: HashSet<PaneId>,
 }
 
 struct QueuedMsg {
@@ -896,9 +901,7 @@ impl ClientReceiver {
             if lanes.closed {
                 return Err(RecvTimeoutError::Disconnected);
             }
-            if self.queue.cv.wait_until(&mut lanes, deadline).timed_out()
-                && lanes.is_empty()
-            {
+            if self.queue.cv.wait_until(&mut lanes, deadline).timed_out() && lanes.is_empty() {
                 return if lanes.closed {
                     Err(RecvTimeoutError::Disconnected)
                 } else {
@@ -1179,6 +1182,10 @@ impl Client {
         self.active_panes.lock().attached.remove(&pane);
     }
 
+    pub(super) fn add_subscribed(&self, pane: PaneId) {
+        self.active_panes.lock().subscribed.insert(pane);
+    }
+
     pub(super) fn remove_pane(&self, pane: PaneId) {
         let mut ap = self.active_panes.lock();
         if ap.focused == Some(pane) {
@@ -1186,14 +1193,19 @@ impl Client {
         }
         ap.owned.remove(&pane);
         ap.attached.remove(&pane);
+        ap.subscribed.remove(&pane);
     }
 
     pub(super) fn active_flags(&self, pane: PaneId) -> (bool, bool) {
         let ap = self.active_panes.lock();
         let active = ap.focused == Some(pane)
             || ap.owned.contains(&pane)
-            || ap.attached.contains(&pane);
-        let empty = ap.focused.is_none() && ap.owned.is_empty() && ap.attached.is_empty();
+            || ap.attached.contains(&pane)
+            || ap.subscribed.contains(&pane);
+        let empty = ap.focused.is_none()
+            && ap.owned.is_empty()
+            && ap.attached.is_empty()
+            && ap.subscribed.is_empty();
         (active, empty)
     }
 
@@ -1504,7 +1516,12 @@ fn stream_pane_id(msg: &ServerMessage) -> Option<PaneId> {
     }
 }
 
-fn classify_outbound(client: &Client, msg: &ServerMessage, _is_output: bool, weight: usize) -> Lane {
+fn classify_outbound(
+    client: &Client,
+    msg: &ServerMessage,
+    _is_output: bool,
+    weight: usize,
+) -> Lane {
     match msg {
         ServerMessage::Response { result: Err(_), .. } => Lane::High,
         ServerMessage::Response {
@@ -1550,7 +1567,10 @@ fn classify_outbound(client: &Client, msg: &ServerMessage, _is_output: bool, wei
             Event::AgentStream(_) | Event::ClipboardStore { .. } | Event::ClipboardWrite { .. } => {
                 Lane::Bulk
             }
-            Event::Attach { pane, state, .. } | Event::AttachChunk { pane, data: state, .. } => {
+            Event::Attach { pane, state, .. }
+            | Event::AttachChunk {
+                pane, data: state, ..
+            } => {
                 let (active, empty) = client.active_flags(*pane);
                 if active || (empty && state.len() <= 64 * 1024) {
                     Lane::Normal
@@ -1571,8 +1591,7 @@ fn classify_outbound(client: &Client, msg: &ServerMessage, _is_output: bool, wei
                     Lane::Bulk
                 }
             }
-            Event::PaneInfo(info)
-            | Event::PaneActivity(thurm_proto::PaneActivity { info, .. }) => {
+            Event::PaneInfo(info) | Event::PaneActivity(thurm_proto::PaneActivity { info, .. }) => {
                 let (active, empty) = client.active_flags(info.id);
                 if active || empty {
                     Lane::Normal
@@ -1608,8 +1627,12 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 (false, name.len().saturating_add(payload.len()).max(256))
             }
             Event::PortsChanged { ports, .. } => (false, port_entries_weight(ports)),
-            Event::ClipboardQuery { mime, .. } => (false, 64usize.saturating_add(mime.len()).max(256)),
-            Event::Notify { title, body, sound, .. } => (
+            Event::ClipboardQuery { mime, .. } => {
+                (false, 64usize.saturating_add(mime.len()).max(256))
+            }
+            Event::Notify {
+                title, body, sound, ..
+            } => (
                 false,
                 128usize
                     .saturating_add(title.len())
@@ -1687,7 +1710,9 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 }
                 Response::AgentPresets(presets) => presets
                     .iter()
-                    .map(|p| 64 + p.name.len() + p.command.iter().map(|s| s.len() + 8).sum::<usize>())
+                    .map(|p| {
+                        64 + p.name.len() + p.command.iter().map(|s| s.len() + 8).sum::<usize>()
+                    })
                     .sum::<usize>()
                     .max(256),
                 Response::Processes(list) => list
@@ -1706,7 +1731,9 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(
                         c.items
                             .iter()
-                            .map(|i| 32 + i.text.len() + i.description.as_ref().map_or(0, String::len))
+                            .map(|i| {
+                                32 + i.text.len() + i.description.as_ref().map_or(0, String::len)
+                            })
                             .sum::<usize>(),
                     )
                     .max(256),
@@ -1715,7 +1742,9 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(
                         m.items
                             .iter()
-                            .map(|i| 32 + i.text.len() + i.description.as_ref().map_or(0, String::len))
+                            .map(|i| {
+                                32 + i.text.len() + i.description.as_ref().map_or(0, String::len)
+                            })
                             .sum::<usize>(),
                     )
                     .max(256),
@@ -1739,18 +1768,17 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .max(256),
                 Response::ClipboardData { data } => data.len().max(256),
                 Response::ClipboardChunk { data, .. } => data.len().max(256),
-                Response::CopyTicket { ticket, path, .. } => {
-                    64usize.saturating_add(ticket.len()).saturating_add(path.len()).max(256)
-                }
-                Response::PendingPrompt(p) => p
-                    .as_ref()
-                    .map_or(256, |p| {
-                        128usize
-                            .saturating_add(p.title.len())
-                            .saturating_add(p.body.len())
-                            .saturating_add(p.request.as_ref().map_or(0, String::len))
-                            .max(256)
-                    }),
+                Response::CopyTicket { ticket, path, .. } => 64usize
+                    .saturating_add(ticket.len())
+                    .saturating_add(path.len())
+                    .max(256),
+                Response::PendingPrompt(p) => p.as_ref().map_or(256, |p| {
+                    128usize
+                        .saturating_add(p.title.len())
+                        .saturating_add(p.body.len())
+                        .saturating_add(p.request.as_ref().map_or(0, String::len))
+                        .max(256)
+                }),
                 Response::ResumeRecords(list) => resume_records_weight(list),
                 Response::GitDiff(d) => 128usize
                     .saturating_add(d.root.len())
@@ -2967,6 +2995,10 @@ impl Daemon {
         );
         let is_ui_cmd = matches!(event, Event::Ui(_));
         let pane_info = matches!(event, Event::PaneInfo(_));
+        let closed_pane = match &event {
+            Event::PaneClosed { pane } => Some(*pane),
+            _ => None,
+        };
         let verifies = is_clipboard && ext::verifies_its_app();
         for c in clients {
             if exclude_client == Some(c.id) {
@@ -2986,6 +3018,9 @@ impl Daemon {
             };
             if !ui_only || app || (pane_info && c.state_events.load(Ordering::Relaxed)) {
                 c.send(ServerMessage::Event(event.clone()));
+            }
+            if let Some(pane) = closed_pane {
+                c.remove_pane(pane);
             }
         }
     }

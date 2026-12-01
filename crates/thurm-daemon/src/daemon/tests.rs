@@ -3238,7 +3238,10 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
         )
     };
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].push_kind, Some(crate::push::NoticeKind::NeedsInput));
+    assert_eq!(
+        events[0].push_kind,
+        Some(crate::push::NoticeKind::NeedsInput)
+    );
     assert!(matches!(
         &events[0].event,
         Event::NotifyPrompt {
@@ -3251,7 +3254,9 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
     for ev in events {
         daemon.broadcast_outgoing(ev, true);
     }
-    let raw = rx.recv_timeout(Duration::from_secs(10)).expect("waiting push");
+    let raw = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("waiting push");
     let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(json["body"], "is waiting for input");
     assert!(json["permission"].is_null(), "PUSH-1 violated: {raw}");
@@ -3268,7 +3273,10 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
         )
     };
     assert_eq!(events.len(), 1);
-    assert_eq!(events[0].push_kind, Some(crate::push::NoticeKind::Permission));
+    assert_eq!(
+        events[0].push_kind,
+        Some(crate::push::NoticeKind::Permission)
+    );
     assert!(matches!(
         &events[0].event,
         Event::NotifyPrompt {
@@ -3307,7 +3315,9 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
     for ev in events2 {
         daemon.broadcast_outgoing(ev, true);
     }
-    let raw = rx.recv_timeout(Duration::from_secs(10)).expect("permission push");
+    let raw = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("permission push");
     let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(json["body"], "asks for permission");
     assert!(json["permission"].is_null(), "PUSH-1 violated: {raw}");
@@ -3735,22 +3745,10 @@ fn pending_meta_ordering_against_active_size_slow_path() {
         cell_height: 16,
     };
     daemon
-        .dispatch(
-            &client_a,
-            Request::Resize {
-                pane,
-                size: size_a,
-            },
-        )
+        .dispatch(&client_a, Request::Resize { pane, size: size_a })
         .unwrap();
     daemon
-        .dispatch(
-            &client_b,
-            Request::Resize {
-                pane,
-                size: size_b,
-            },
-        )
+        .dispatch(&client_b, Request::Resize { pane, size: size_b })
         .unwrap();
 
     let p = daemon.pane(pane).unwrap();
@@ -3779,13 +3777,7 @@ fn pending_meta_ordering_against_active_size_slow_path() {
     p.merge_pending_meta(PendingInputMeta::from_bytes(client_a.id, true, b"a1"));
     p.merge_pending_meta(PendingInputMeta::from_bytes(client_cli.id, false, b"cli"));
     daemon
-        .dispatch(
-            &client_b,
-            Request::Resize {
-                pane,
-                size: size_b,
-            },
-        )
+        .dispatch(&client_b, Request::Resize { pane, size: size_b })
         .unwrap();
     {
         let st = p.state.lock();
@@ -4436,10 +4428,7 @@ fn non_output_queue_ceiling_evicts_slow_reader_and_reclaims_memory() {
     assert_eq!(client.non_output_msgs.load(Ordering::Relaxed), 0);
     assert_eq!(client.queued.load(Ordering::Relaxed), 0);
     assert_eq!(client.unflushed.load(Ordering::Relaxed), 0);
-    assert!(matches!(
-        rx.try_recv(),
-        Err(TryRecvError::Disconnected)
-    ));
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Disconnected)));
     let mut byte = [0u8; 1];
     assert_eq!(std::io::Read::read(&mut peer_b, &mut byte).unwrap(), 0);
     let _ = std::fs::remove_dir_all(&dir);
@@ -4639,10 +4628,7 @@ fn send_lanes_do_not_starve_high_after_solo_pops_and_alternate_16_to_8() {
     }
     let mut is_high = Vec::with_capacity(80);
     for _ in 0..80 {
-        is_high.push(matches!(
-            rx.recv().unwrap(),
-            ServerMessage::Response { .. }
-        ));
+        is_high.push(matches!(rx.recv().unwrap(), ServerMessage::Response { .. }));
     }
     assert!(is_high[0..16].iter().all(|&h| h));
     assert!(is_high[16..24].iter().all(|&h| !h));
@@ -4713,7 +4699,10 @@ fn pty_outbox_preserves_partial_write_on_concurrent_fill() {
             let (back_data, back_off) = ob.queue.back().unwrap();
             assert_eq!(back_data[0], b'b');
             assert_eq!(*back_off, 0);
-            assert_eq!(ob.queued_bytes, MAX_PTY_OUTBOX_BYTES + (512 * 1024 - offset));
+            assert_eq!(
+                ob.queued_bytes,
+                MAX_PTY_OUTBOX_BYTES + (512 * 1024 - offset)
+            );
             verified_front = true;
         },
     );
@@ -4848,10 +4837,7 @@ fn output_ring_eviction_and_oversized_push() {
     assert_eq!(entry_ring.entry_count(), MAX_RING_ENTRIES);
     assert_eq!(entry_ring.min_seq(), 100 + 25);
     assert!(entry_ring.delta_since(124).is_none());
-    assert_eq!(
-        entry_ring.delta_since(125).unwrap().len(),
-        MAX_RING_ENTRIES
-    );
+    assert_eq!(entry_ring.delta_since(125).unwrap().len(), MAX_RING_ENTRIES);
 
     // Single push exceeding OUTPUT_RING_BYTES retains exact tail.
     let mut big_ring = OutputRing::with_base_seq(2000);
@@ -4861,10 +4847,7 @@ fn output_ring_eviction_and_oversized_push() {
     }
     big_ring.push_output(&huge);
     assert_eq!(big_ring.total_bytes(), OUTPUT_RING_BYTES);
-    assert_eq!(
-        big_ring.head_seq(),
-        2000 + (OUTPUT_RING_BYTES + 123) as u64
-    );
+    assert_eq!(big_ring.head_seq(), 2000 + (OUTPUT_RING_BYTES + 123) as u64);
     assert_eq!(big_ring.min_seq(), 2000 + 123);
     let replay = big_ring.delta_since(big_ring.min_seq()).unwrap();
     let joined: Vec<u8> = replay
@@ -4937,7 +4920,10 @@ fn output_ring_invalidate_gap_and_overflow_bounds() {
     // overlap [min_seq, head_seq].
     let post = vec![b'p'; OUTPUT_RING_BYTES];
     ring.push_output(&post);
-    assert!(ring.delta_since(old_head + OUTPUT_RING_BYTES as u64).is_none());
+    assert!(
+        ring.delta_since(old_head + OUTPUT_RING_BYTES as u64)
+            .is_none()
+    );
 
     // Adversarial queries.
     assert!(ring.delta_since(0).is_none());
@@ -5082,7 +5068,11 @@ fn send_lanes_preserves_fifo_order_for_attach_chunk_attach_delta_and_output() {
     ));
     assert!(matches!(
         ev2,
-        ServerMessage::Event(Event::AttachDelta { pane: 9, seq: 555, .. })
+        ServerMessage::Event(Event::AttachDelta {
+            pane: 9,
+            seq: 555,
+            ..
+        })
     ));
     assert!(matches!(
         ev3,
@@ -5096,8 +5086,7 @@ fn send_lanes_preserves_fifo_order_for_attach_chunk_attach_delta_and_output() {
 
 #[test]
 fn pane_shell_skips_explicit_command_login_wrapper() {
-    let dir =
-        std::env::temp_dir().join(format!("thurm-pane-shell-wrapper-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("thurm-pane-shell-wrapper-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let daemon = Daemon::new(
         Config::default(),
@@ -5113,11 +5102,7 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
     };
     let pty = crate::pty::Pty::spawn(crate::pty::SpawnOptions {
         program: "/bin/sh".into(),
-        args: vec![
-            "-l".into(),
-            "-c".into(),
-            "exec >/dev/null; sleep 30".into(),
-        ],
+        args: vec!["-l".into(), "-c".into(), "exec >/dev/null; sleep 30".into()],
         argv0: None,
         cwd: None,
         env: Vec::new(),
@@ -5160,13 +5145,7 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let info = loop {
-        let fg = daemon
-            .pane(id)
-            .unwrap()
-            .state
-            .lock()
-            .pty
-            .foreground_pgrp();
+        let fg = daemon.pane(id).unwrap().state.lock().pty.foreground_pgrp();
         if fg == Some(pid)
             && let Some(info) = procinfo::process_info(pid)
             && !info.argv.is_empty()
@@ -5294,8 +5273,16 @@ fn hello_advertises_push_caps_and_tailnet_client_can_set_push_rules() {
         .unwrap();
     match hello {
         Response::Hello { capabilities, .. } => {
-            assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_PUSH_RULES));
-            assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_PUSH_START));
+            assert!(
+                capabilities
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_PUSH_RULES)
+            );
+            assert!(
+                capabilities
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_PUSH_START)
+            );
         }
         other => panic!("unexpected hello response: {other:?}"),
     }
@@ -5493,7 +5480,11 @@ fn mobile_clipboard_allowed_for_tailscale_principal() {
     let Response::Hello { capabilities, .. } = resp else {
         panic!("expected Response::Hello, got {resp:?}");
     };
-    assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_MOBILE_CLIPBOARD));
+    assert!(
+        capabilities
+            .iter()
+            .any(|c| c == thurm_proto::CAP_MOBILE_CLIPBOARD)
+    );
     assert!(!opt_in.ui.load(Ordering::Relaxed));
     assert!(opt_in.mobile.load(Ordering::Relaxed));
     assert!(opt_in.mobile_clipboard.load(Ordering::Relaxed));
@@ -5537,10 +5528,8 @@ fn mobile_clipboard_allowed_for_tailscale_principal() {
 
 #[test]
 fn clipboard_ui_routes_by_focus_without_evicting_unverified_desktop() {
-    let dir = std::env::temp_dir().join(format!(
-        "thurm-clip-ui-nonverifying-{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("thurm-clip-ui-nonverifying-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let daemon = Daemon::new(
         Config::default(),
@@ -6109,7 +6098,10 @@ fn handoff_and_restore_advance_layout_revision_past_stale_cas() {
     else {
         panic!("expected LayoutUpdate");
     };
-    assert!(!stale_applied, "stale expected_rev=1 must fail after upgrade");
+    assert!(
+        !stale_applied,
+        "stale expected_rev=1 must fail after upgrade"
+    );
     assert_eq!(current_rev, adopted_rev);
 
     // Session snapshot restore into d3 must also start strictly above rev 1.
@@ -6165,5 +6157,245 @@ fn handoff_and_restore_advance_layout_revision_past_stale_cas() {
         "stale expected_rev=1 must fail after session restore"
     );
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn create_pane_broadcasts_pane_info_to_ui_and_mobile() {
+    let dir = test_dir("create-pane-info-broadcast");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (ui_client, ui_rx) = daemon.add_client();
+    ui_client.ui.store(true, Ordering::Relaxed);
+    let (mobile_client, mobile_rx) = daemon.add_client();
+    mobile_client.mobile.store(true, Ordering::Relaxed);
+    mobile_client.agent_activity.store(true, Ordering::Relaxed);
+    let (_plain_client, plain_rx) = daemon.add_client();
+
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("create_pane");
+
+    let ui_ev = ui_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("ui event");
+    assert!(
+        matches!(ui_ev, ServerMessage::Event(Event::PaneInfo(ref info)) if info.id == pane),
+        "expected Event::PaneInfo({pane}), got {ui_ev:?}"
+    );
+    let mobile_ev = mobile_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mobile event");
+    assert!(
+        matches!(
+            mobile_ev,
+            ServerMessage::Event(Event::PaneActivity(ref act)) if act.info.id == pane
+        ),
+        "expected Event::PaneActivity({pane}), got {mobile_ev:?}"
+    );
+    assert!(
+        plain_rx.try_recv().is_err(),
+        "plain client without ui/mobile/state_events must not receive ui_only PaneInfo"
+    );
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscribe_offloads_pending_attach_commit_without_blocking_subsequent_requests() {
+    let dir = test_dir("subscribe-offload");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("create_pane");
+    while rx.try_recv().is_ok() {}
+
+    // Occupy every worker slot in `request_pool` (capacity 32) behind a barrier so any
+    // task submitted for `PendingAttach::commit()` stays queued until released.
+    let (entered_tx, entered_rx) = crossbeam_channel::unbounded();
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    for _ in 0..32 {
+        let entered_tx = entered_tx.clone();
+        let gate = gate.clone();
+        daemon
+            .request_pool
+            .try_submit(move || {
+                let _ = entered_tx.send(());
+                let (mu, cv) = &*gate;
+                let mut open = mu.lock();
+                while !*open {
+                    cv.wait(&mut open);
+                }
+            })
+            .expect("occupy request_pool");
+    }
+    for _ in 0..32 {
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    // `Daemon::handle` must return immediately without blocking on `PendingAttach::commit()`,
+    // allowing a subsequent `Request::Ping` on the same client reader to reply immediately.
+    daemon.handle(&client, 10, Request::Subscribe { pane });
+    daemon.handle(&client, 11, Request::Ping);
+
+    let ping_reply = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("Ping must reply while Subscribe commit is queued off-reader");
+    assert!(matches!(
+        ping_reply,
+        ServerMessage::Response {
+            id: 11,
+            result: Ok(Response::Ok)
+        }
+    ));
+
+    // Release the barrier and verify Subscribe finishes committing Attach + Response::Ok.
+    {
+        let (mu, cv) = &*gate;
+        *mu.lock() = true;
+        cv.notify_all();
+    }
+    let mut saw_attach = false;
+    let mut saw_sub_ok = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !(saw_attach && saw_sub_ok) && Instant::now() < deadline {
+        if let Ok(msg) = rx.recv_timeout(Duration::from_millis(200)) {
+            match msg {
+                ServerMessage::Event(Event::Attach { pane: p, .. }) if p == pane => {
+                    saw_attach = true;
+                }
+                ServerMessage::Response {
+                    id: 10,
+                    result: Ok(Response::Ok),
+                } => saw_sub_ok = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_attach, "expected Event::Attach for pane {pane}");
+    assert!(saw_sub_ok, "expected Response::Ok for Subscribe");
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscribed_pane_large_attach_and_followup_output_stay_in_normal_lane() {
+    let dir = test_dir("subscribed-normal-lane");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let pane1 = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("pane1");
+    let pane2 = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("pane2");
+
+    // Client already owns pane1 (`empty == false`), and queues unrelated Bulk traffic.
+    client.add_owned(&[pane1]);
+    client.send(ServerMessage::Event(Event::ClipboardStore {
+        pane: pane1,
+        text: "b".repeat(80 * 1024),
+    }));
+
+    // Subscribing to pane2 marks pane2 active in `active_panes` so even a > 64 KiB Attach
+    // and follow-up Output go to Lane::Normal (ahead of ClipboardStore in Lane::Bulk).
+    daemon
+        .prepare_subscribe(&client, pane2, None)
+        .expect("prepare_subscribe")
+        .expect("pending attach")
+        .commit();
+    client.send(ServerMessage::Event(Event::Attach {
+        pane: pane2,
+        size: PaneSize::default(),
+        state: vec![b'x'; 80 * 1024],
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane2,
+        data: b"live-after-attach".to_vec(),
+    }));
+    client.send(ServerMessage::Response {
+        id: 99,
+        result: Ok(Response::Ok),
+    });
+
+    let mut order = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            ServerMessage::Response { id: 99, .. } => order.push("resp99"),
+            ServerMessage::Event(Event::Attach { pane, state, .. })
+                if pane == pane2 && state.len() >= 80 * 1024 =>
+            {
+                order.push("attach_large")
+            }
+            ServerMessage::Event(Event::Output { pane, .. }) if pane == pane2 => {
+                order.push("output2")
+            }
+            ServerMessage::Event(Event::ClipboardStore { .. }) => order.push("bulk_clip"),
+            _ => {}
+        }
+    }
+    let idx_resp = order.iter().position(|&x| x == "resp99").unwrap();
+    let idx_attach = order.iter().position(|&x| x == "attach_large").unwrap();
+    let idx_output = order.iter().position(|&x| x == "output2").unwrap();
+    let idx_bulk = order.iter().position(|&x| x == "bulk_clip").unwrap();
+    assert!(idx_resp < idx_attach, "High must preempt Normal: {order:?}");
+    assert!(
+        idx_attach < idx_output,
+        "Attach must precede Output: {order:?}"
+    );
+    assert!(
+        idx_output < idx_bulk,
+        "Subscribed pane Normal traffic must precede Bulk clipboard: {order:?}"
+    );
+
+    // Unsubscribe removes pane2 from active_panes.
+    daemon
+        .dispatch(&client, Request::Unsubscribe { pane: pane2 })
+        .unwrap();
+    assert!(!client.active_flags(pane2).0);
+
+    daemon.close_pane(pane1);
+    daemon.close_pane(pane2);
     let _ = std::fs::remove_dir_all(&dir);
 }

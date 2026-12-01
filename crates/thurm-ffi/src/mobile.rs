@@ -409,6 +409,13 @@ fn take_open_fd(fd: c_int) -> Option<OwnedFd> {
     Some(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+const MOBILE_KEEPALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+const MOBILE_KEEPALIVE_SILENT_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+
+fn enable_mobile_keepalive(client: &Arc<::thurm_client::Client>) {
+    client.enable_keepalive(MOBILE_KEEPALIVE_EVERY, MOBILE_KEEPALIVE_SILENT_LIMIT);
+}
+
 /// `thurm_ssh_connect`'s failure, as the JSON `thurm_direct_connect` uses.
 fn ssh_failure(kind: &str, message: impl std::fmt::Display, fingerprint: Option<&str>) -> String {
     match fingerprint {
@@ -713,6 +720,7 @@ unsafe fn ssh_connect_inner(
             session: remote.session.clone(),
             socket: remote.socket,
         }));
+        enable_mobile_keepalive(&remote.client);
         let transport: Box<dyn std::any::Any + Send> = Box::new(remote.session);
         Ok((remote.client, Some(transport)))
     });
@@ -916,6 +924,7 @@ pub unsafe extern "C" fn thurm_tailnet_connect(
         let remote =
             thurm_tailnet_client::connect(&url, &name, REMOTE_CAPABILITIES, on_ev, on_disc)
                 .map_err(|e| e.to_string())?;
+        enable_mobile_keepalive(&remote.client);
         let session = Arc::new(remote.session);
         opener_slot = Some(Arc::new(TailnetStreamOpener {
             session: session.clone(),
@@ -967,6 +976,7 @@ pub unsafe extern "C" fn thurm_tailnet_connect_plain(
         let remote =
             thurm_tailnet_client::connect_plain(&url, &name, REMOTE_CAPABILITIES, on_ev, on_disc)
                 .map_err(|e| e.to_string())?;
+        enable_mobile_keepalive(&remote.client);
         let session = Arc::new(remote.session);
         opener_slot = Some(Arc::new(TailnetStreamOpener {
             session: session.clone(),
@@ -1188,6 +1198,7 @@ unsafe fn tailnet_connect_fd(
             thurm_tailnet_client::connect_fd(fd, &url, &name, REMOTE_CAPABILITIES, on_ev, on_disc)
         }
         .map_err(|e| e.to_string())?;
+        enable_mobile_keepalive(&remote.client);
         let session = Arc::new(remote.session);
         if let Some(dialer) = dialer {
             opener_slot = Some(Arc::new(TailnetStreamOpener {
@@ -1526,6 +1537,7 @@ unsafe fn direct_connect_inner(
             on_disc,
         )
         .map_err(|e| failed(e.to_string()))?;
+        enable_mobile_keepalive(&client);
         let transport: Box<dyn std::any::Any + Send> = Box::new(direct);
         Ok((client, Some(transport)))
     });
@@ -3598,5 +3610,61 @@ mod tests {
             std::io::Error::last_os_error().raw_os_error(),
             Some(libc::EBADF)
         );
+    }
+
+    #[test]
+    fn mobile_keepalive_constants_and_sends_initial_ping() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, Response, ServerMessage, codec};
+
+        assert_eq!(MOBILE_KEEPALIVE_EVERY, std::time::Duration::from_secs(15));
+        assert_eq!(
+            MOBILE_KEEPALIVE_SILENT_LIMIT,
+            std::time::Duration::from_secs(45)
+        );
+
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let (ping_tx, ping_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+            codec::write_message(
+                &mut s_stream,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.into()],
+                    }),
+                },
+            )
+            .unwrap();
+            // Wait for keepalive's immediate initial Ping without responding.
+            if let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                let _ = ping_tx.send(env.request);
+            }
+            let mut buf = [0u8; 1];
+            let _ = std::io::Read::read(&mut s_stream, &mut buf);
+        });
+
+        let client = ::thurm_client::Client::from_stream(
+            c_stream,
+            "mobile-test",
+            false,
+            APP_CAPABILITIES,
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        enable_mobile_keepalive(&client);
+        let ping = ping_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("enable_mobile_keepalive must send initial Ping");
+        assert!(matches!(ping, thurm_proto::Request::Ping));
+        assert!(client.is_alive());
+        drop(client);
+        server.join().unwrap();
     }
 }
