@@ -1266,6 +1266,41 @@ impl BoundedPool {
         })
     }
 
+    /// Submits `job` without queueing behind busy workers: succeeds immediately when an idle
+    /// worker is waiting or the pool has room to spawn another worker, otherwise returns
+    /// `Err(job)` so callers can fall back without starving behind hung peers.
+    pub(crate) fn try_submit_if_available<J>(&'static self, job: J) -> Result<(), J>
+    where
+        J: FnOnce() + Send + 'static,
+    {
+        self.try_submit_if_available_with(job, || {
+            std::thread::Builder::new()
+                .name(self.name.into())
+                .spawn(move || self.worker_loop())
+                .map(|_| ())
+        })
+    }
+
+    fn try_submit_if_available_with<J, F>(&self, job: J, spawn_worker: F) -> Result<(), J>
+    where
+        J: FnOnce() + Send + 'static,
+        F: FnOnce() -> std::io::Result<()>,
+    {
+        let mut st = self.state.lock();
+        if st.idle <= st.queue.len() {
+            if st.workers >= self.max_workers {
+                return Err(job);
+            }
+            if spawn_worker().is_err() {
+                return Err(job);
+            }
+            st.workers += 1;
+        }
+        st.queue.push_back(Box::new(job));
+        self.cv.notify_one();
+        Ok(())
+    }
+
     fn try_submit_with<F>(
         &self,
         job: impl FnOnce() + Send + 'static,
@@ -3145,13 +3180,27 @@ pub unsafe extern "C" fn thurm_request_async(
     // The Arc keeps the connection alive for the request, whatever the caller does.
     let conn = c.client.clone();
     let direct = direct_host(c);
-    let submitted = request_async_pool()
-        .try_submit(move || reply(ctx, daemon_request(&conn, req, timeout_ms, direct)));
-    if let Err(e) = submitted {
-        reply(
-            ctx,
-            error_json(format!("cannot start a request thread: {e}")),
-        );
+    let task = move || reply(ctx, daemon_request(&conn, req, timeout_ms, direct));
+    // Unbounded requests (`timeout_ms == 0`) never pin a shared pool slot, and bounded requests
+    // only take an immediately available pool worker (overflowing to a dedicated thread if all
+    // pool workers are busy on a hung host) so slow peers can never starve healthy RPCs.
+    let overflow = if timeout_ms > 0 {
+        request_async_pool().try_submit_if_available(task)
+    } else {
+        Err(task)
+    };
+    if let Err(task) = overflow {
+        let name = if timeout_ms > 0 {
+            "thurm-request-overflow"
+        } else {
+            "thurm-request"
+        };
+        if let Err(e) = std::thread::Builder::new().name(name.into()).spawn(task) {
+            reply(
+                ctx,
+                error_json(format!("cannot dispatch async request: {e}")),
+            );
+        }
     }
 }
 
@@ -4587,19 +4636,58 @@ mod tests {
     }
 
     #[test]
-    fn async_request_pool_reuses_workers_across_requests() {
-        let pool = request_async_pool();
-        let (tx, rx) = std::sync::mpsc::channel::<std::thread::ThreadId>();
+    fn async_request_pool_reuses_workers_and_never_starves() {
+        let pool: &'static BoundedPool = Box::leak(Box::new(BoundedPool::new("test-req-reuse", 2, 8)));
+
+        // Sequential bounded submissions reuse the exact same warm worker thread.
+        let mut seen = std::collections::HashSet::new();
         for _ in 0..8 {
-            let tx = tx.clone();
-            pool.try_submit(move || {
-                let _ = tx.send(std::thread::current().id());
-            })
-            .expect("submit to request_async_pool");
+            let (tx, rx) = std::sync::mpsc::channel();
+            assert!(pool
+                .try_submit_if_available(move || {
+                    let _ = tx.send(std::thread::current().id());
+                })
+                .is_ok());
+            seen.insert(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
+            // Wait until the worker returns to idle before submitting the next sequential job.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while pool.state.lock().idle == 0 && std::time::Instant::now() < deadline {
+                std::thread::yield_now();
+            }
         }
-        drop(tx);
-        let ids: Vec<_> = rx.iter().collect();
-        assert_eq!(ids.len(), 8);
+        assert_eq!(seen.len(), 1, "expected sequential jobs to reuse one worker");
+
+        // When all pool workers are blocked on hung peers, `try_submit_if_available` returns
+        // `Err(job)` immediately instead of queueing behind them so callers can overflow.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        for _ in 0..2 {
+            let started_tx = started_tx.clone();
+            let release_rx = Arc::clone(&release_rx);
+            assert!(pool
+                .try_submit_if_available(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.lock().recv();
+                })
+                .is_ok());
+        }
+        for _ in 0..2 {
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+        }
+        let ran_overflow = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&ran_overflow);
+        let overflow = pool.try_submit_if_available(move || {
+            flag.store(true, Ordering::SeqCst);
+        });
+        let job = overflow
+            .err()
+            .expect("saturated pool must return job for overflow");
+        job();
+        assert!(ran_overflow.load(Ordering::SeqCst));
+        drop(release_tx);
     }
 
     #[test]

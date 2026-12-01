@@ -740,9 +740,10 @@ func (n *Node) diagLogf(format string, args ...any) {
 	if n.Logf == nil {
 		return
 	}
-	// Fast pre-check on the format string avoids fmt.Sprintf for routine chatter when the
-	// literal prefix alone cannot match; otherwise format and check the full message.
-	msg := fmt.Sprintf(format, args...)
+	msg := format
+	if len(args) > 0 {
+		msg = fmt.Sprintf(format, args...)
+	}
 	if !shouldLogTSNetDiag(msg) {
 		return
 	}
