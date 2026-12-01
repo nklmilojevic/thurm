@@ -804,6 +804,11 @@ impl FdDialer {
         };
         if fd >= 0 {
             if let Err(e) = validate_open_fd(fd) {
+                if e.raw_os_error() != Some(libc::EBADF) {
+                    // SAFETY: `dial_fd` handed over ownership of a newly opened fd and
+                    // `validate_open_fd` confirmed it is still open in the fd table.
+                    drop(unsafe { OwnedFd::from_raw_fd(fd) });
+                }
                 return Err(::thurm_client::ClientError::Connect(format!(
                     "tailnet dial returned invalid socket: {e}"
                 )));
@@ -3481,6 +3486,84 @@ mod tests {
             unsafe { libc::fcntl(dgram_fd, libc::F_GETFD) },
             -1,
             "datagram socket fd was closed instead of rejected"
+        );
+    }
+
+    #[test]
+    fn fd_dialer_closes_open_non_stream_fds_without_leaking() {
+        const SENTINEL: &str = "THURM_FFI_DIALER_CLOSE_CHILD";
+        if std::env::var_os(SENTINEL).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::fd_dialer_closes_open_non_stream_fds_without_leaking",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run dialer non-stream fd subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "dialer non-stream fd subprocess test failed ({:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        use std::io::Read as _;
+        use std::os::fd::{FromRawFd as _, IntoRawFd as _, OwnedFd};
+        use std::os::unix::net::UnixDatagram;
+        use std::sync::atomic::AtomicI32;
+
+        unsafe extern "C" fn return_fixed_fd(
+            ctx: *mut c_void,
+            _err_buf: *mut c_char,
+            _err_cap: usize,
+        ) -> c_int {
+            let slot = unsafe { &*(ctx as *const AtomicI32) };
+            slot.swap(-1, Ordering::SeqCst)
+        }
+
+        // 1. Live pipe fd (`ENOTSOCK`) is rejected AND closed by `FdDialer::dial`.
+        let mut pipe_fds = [-1 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let mut pipe_read = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) });
+        let pipe_write_fd = pipe_fds[1];
+        let fd_slot = AtomicI32::new(pipe_write_fd);
+        let dialer = FdDialer {
+            guard: DialCtxGuard::new((&fd_slot as *const AtomicI32).cast_mut().cast(), None),
+            dial_fd: return_fixed_fd,
+        };
+        let err = dialer.dial().unwrap_err().to_string();
+        assert!(
+            err.contains("tailnet dial returned invalid socket"),
+            "unexpected pipe dial error: {err}"
+        );
+        assert_eq!(unsafe { libc::fcntl(pipe_write_fd, libc::F_GETFD) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
+        );
+        let mut eof_buf = [0u8; 1];
+        assert_eq!(pipe_read.read(&mut eof_buf).unwrap(), 0);
+        drop(pipe_read);
+
+        // 2. Live datagram socket (`EPROTOTYPE`) is rejected AND closed by `FdDialer::dial`.
+        let (dgram_a, _dgram_b) = UnixDatagram::pair().unwrap();
+        let dgram_fd = dgram_a.into_raw_fd();
+        fd_slot.store(dgram_fd, Ordering::SeqCst);
+        let err = dialer.dial().unwrap_err().to_string();
+        assert!(
+            err.contains("tailnet dial returned invalid socket"),
+            "unexpected dgram dial error: {err}"
+        );
+        assert_eq!(unsafe { libc::fcntl(dgram_fd, libc::F_GETFD) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF)
         );
     }
 }
