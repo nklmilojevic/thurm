@@ -2165,8 +2165,15 @@ fn apply_warm_op(
 fn evict_warm_overflow(shared: &Arc<Shared>, pane: PaneId, entry: &Arc<LocalEntry>) {
     let mut subs = shared.subs.lock();
     if !subs.is_warm(pane) {
+        let same_entry = shared
+            .locals
+            .lock()
+            .get(&pane)
+            .is_some_and(|cur| Arc::ptr_eq(cur, entry));
         drop(subs);
-        trigger_subscribe_fallback(shared, pane);
+        if same_entry {
+            trigger_subscribe_fallback(shared, pane);
+        }
         return;
     }
     let removed = {
@@ -9145,5 +9152,52 @@ mod tests {
             .map(|r| r.cells.into_iter().map(|c| c.ch).collect())
             .unwrap_or_default();
         assert_eq!(row0.trim_end_matches([' ', '\0']), "");
+    }
+
+    #[test]
+    fn warm_pane_overflow_does_not_fallback_on_displaced_entry() {
+        let d = MockDaemon::start(true);
+        unsafe { thurm_set_warm_limit(d.client, 4) };
+
+        // Subscribe and demote pane 2 so it holds an initial warm `LocalEntry`.
+        unsafe { thurm_subscribe(d.client, 2) };
+        d.sync();
+        let _ = d.take_ops();
+        unsafe { thurm_unsubscribe(d.client, 2) };
+
+        let shared = unsafe { client_ref(d.client) }.unwrap().shared.clone();
+        let entry_old = shared.local_entry(2).unwrap();
+
+        // Evict and re-subscribe: simulates `thurm_evict_pane` + `thurm_subscribe`
+        // racing with `evict_warm_overflow` for the displaced `entry_old`.
+        unsafe { thurm_evict_pane(d.client, 2) };
+        unsafe { thurm_subscribe(d.client, 2) };
+        d.sync();
+        assert_eq!(d.take_ops(), vec![SubOp::Unsub(2), SubOp::Sub(2)]);
+
+        // Case 1: New `LocalEntry` is installed; stale `entry_old` must not trigger fallback.
+        evict_warm_overflow(&shared, 2, &entry_old);
+        assert!(d.take_ops().is_empty());
+        assert!(!shared.subs.lock().fallback_sent.contains(&2));
+
+        // Case 2: New subscription is still pending attach (`locals` has no entry); stale `entry_old`
+        // must still not consume `fallback_sent` or emit a duplicate Subscribe.
+        let entry_new = shared.locals.lock().remove(&2).unwrap();
+        evict_warm_overflow(&shared, 2, &entry_old);
+        assert!(d.take_ops().is_empty());
+        assert!(!shared.subs.lock().fallback_sent.contains(&2));
+        shared.locals.lock().insert(2, entry_new);
+
+        // Case 3: Demote and promote the live entry (`warm_hit`); overflow for the matching
+        // promoted entry MUST still trigger `trigger_subscribe_fallback`.
+        unsafe { thurm_unsubscribe(d.client, 2) };
+        let entry_cur = shared.local_entry(2).unwrap();
+        unsafe { thurm_subscribe(d.client, 2) };
+        let _ = d.take_ops();
+
+        evict_warm_overflow(&shared, 2, &entry_cur);
+        assert!(shared.subs.lock().fallback_sent.contains(&2));
+        d.sync();
+        assert_eq!(d.take_ops(), vec![SubOp::Sub(2)]);
     }
 }
