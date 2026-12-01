@@ -54,4 +54,45 @@ final class PaneIconTests: XCTestCase {
         XCTAssertEqual(tile.size, NSSize(width: 20, height: 20))
         XCTAssertNotNil(tile.tiffRepresentation)
     }
+
+    /// Tiles stay strictly clipped to their rounded silhouette (no outer stroke halo) and light
+    /// their top rim brighter than their bottom edge.
+    @MainActor
+    func testTileClipsInsideSilhouetteAndLightsTopRim() throws {
+        func rasterize(_ image: NSImage) throws -> NSBitmapImageRep {
+            let w = Int(image.size.width * 2)
+            let h = Int(image.size.height * 2)
+            let rep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+                bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+            ))
+            rep.size = image.size
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+            image.draw(in: NSRect(origin: .zero, size: image.size))
+            NSGraphicsContext.restoreGraphicsState()
+            return rep
+        }
+        func luma(_ rep: NSBitmapImageRep, x: Int, y: Int) throws -> CGFloat {
+            let c = try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+            return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+        }
+
+        for icon in [PaneIcon.agy, .shell, .claude, .codex] {
+            let rep = try rasterize(icon.tile(size: 18))
+            let corner = try XCTUnwrap(rep.colorAt(x: 0, y: 0))
+            XCTAssertEqual(corner.alphaComponent, 0, accuracy: 0.01,
+                           "\(icon) corner should stay transparent with no outside stroke bleed")
+
+            let midX = rep.pixelsWide / 2
+            let topEdge = try XCTUnwrap(rep.colorAt(x: midX, y: 0)?.usingColorSpace(.sRGB))
+            let botEdge = try XCTUnwrap(rep.colorAt(x: midX, y: rep.pixelsHigh - 1)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(topEdge.alphaComponent, 1, accuracy: 0.02)
+            XCTAssertEqual(botEdge.alphaComponent, 1, accuracy: 0.02)
+            XCTAssertGreaterThan(try luma(rep, x: midX, y: 0),
+                                 try luma(rep, x: midX, y: rep.pixelsHigh - 1),
+                                 "\(icon) top rim should be brighter than bottom edge")
+        }
+    }
 }

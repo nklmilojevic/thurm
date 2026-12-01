@@ -59,7 +59,7 @@ enum PaneIcon: Equatable, Sendable {
         if let cached = Self.cache[key] { return cached }
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             let radius = size * 0.26
-            let shape = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
+            let shape = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
             let (fill, ink): (NSColor, NSColor)
             switch self {
             case .claude: (fill, ink) = (NSColor(srgbRed: 0.85, green: 0.47, blue: 0.34, alpha: 1), .white)
@@ -69,15 +69,20 @@ enum PaneIcon: Equatable, Sendable {
             case .opencode: (fill, ink) = (NSColor(srgbRed: 0.13, green: 0.15, blue: 0.19, alpha: 1), .white)
             case .agent: (fill, ink) = (NSColor(srgbRed: 0.35, green: 0.38, blue: 0.9, alpha: 1), .white)
             case .program(let p?):
-                (fill, ink) = (p.color.map { colorFromRGB($0) } ?? NSColor(white: 0.1, alpha: 1),
+                (fill, ink) = (p.color.map { colorFromRGB($0) } ?? NSColor(white: 0.11, alpha: 1),
                                p.ink.map { colorFromRGB($0) } ?? NSColor(white: 0.88, alpha: 1))
-            case .shell, .program: (fill, ink) = (NSColor(white: 0.1, alpha: 1), NSColor(srgbRed: 0.35, green: 0.85, blue: 0.4, alpha: 1))
+            case .shell, .program: (fill, ink) = (NSColor(white: 0.11, alpha: 1), NSColor(srgbRed: 0.35, green: 0.85, blue: 0.4, alpha: 1))
             }
+            NSGraphicsContext.saveGraphicsState()
+            // Clip fill, sheen, and inner bevel to the tile silhouette so nothing bleeds outside
+            // the edge onto the selection pill behind it.
+            shape.addClip()
             fill.setFill()
             shape.fill()
-            NSColor(white: 1, alpha: self == .codex ? 0 : 0.14).setStroke()
-            shape.lineWidth = 1
-            shape.stroke()
+            if let cg = NSGraphicsContext.current?.cgContext {
+                Self.drawTileDepth(in: rect, radius: radius, luminance: Self.luminance(of: fill), cg: cg)
+            }
+            NSGraphicsContext.restoreGraphicsState()
             let inner = rect.insetBy(dx: size * 0.22, dy: size * 0.22)
             ink.set()
             switch self {
@@ -95,6 +100,53 @@ enum PaneIcon: Equatable, Sendable {
         }
         Self.cache[key] = image
         return image
+    }
+
+    private static func luminance(of color: NSColor) -> CGFloat {
+        guard let c = color.usingColorSpace(.sRGB) else { return 0.5 }
+        return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+    }
+
+    /// Subtle top-to-bottom sheen and a top-lit inner bevel, drawn inside the already-clipped tile.
+    private static func drawTileDepth(in rect: NSRect, radius: CGFloat, luminance luma: CGFloat, cg: CGContext) {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+        let top = CGPoint(x: rect.midX, y: rect.minY)
+        let bottom = CGPoint(x: rect.midX, y: rect.maxY)
+        func rgba(_ white: CGFloat, _ alpha: CGFloat) -> CGColor {
+            CGColor(colorSpace: space, components: [white, white, white, alpha])!
+        }
+
+        let sheenStops: [(CGFloat, CGColor)]
+        let rimStops: [(CGFloat, CGColor)]
+        if luma > 0.78 {
+            sheenStops = [(0, rgba(0, 0)), (1, rgba(0, 0.06))]
+            rimStops = [(0, rgba(0, 0.06)), (1, rgba(0, 0.14))]
+        } else if luma < 0.22 {
+            sheenStops = [(0, rgba(1, 0.18)), (0.55, rgba(1, 0)), (1, rgba(0, 0.22))]
+            rimStops = [(0, rgba(1, 0.36)), (0.45, rgba(1, 0.14)), (1, rgba(1, 0.05))]
+        } else {
+            sheenStops = [(0, rgba(1, 0.14)), (0.52, rgba(1, 0)), (1, rgba(0, 0.14))]
+            rimStops = [(0, rgba(1, 0.30)), (0.5, rgba(1, 0.08)), (1, rgba(0, 0.16))]
+        }
+
+        if let sheen = CGGradient(colorsSpace: space,
+                                  colors: sheenStops.map(\.1) as CFArray,
+                                  locations: sheenStops.map(\.0)) {
+            cg.drawLinearGradient(sheen, start: top, end: bottom, options: [])
+        }
+
+        // Stroke on the tile boundary while clipped to it so only the inner 0.75 pt rim renders.
+        cg.saveGState()
+        cg.addPath(CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        cg.setLineWidth(1.5)
+        cg.replacePathWithStrokedPath()
+        cg.clip()
+        if let rim = CGGradient(colorsSpace: space,
+                                colors: rimStops.map(\.1) as CFArray,
+                                locations: rimStops.map(\.0)) {
+            cg.drawLinearGradient(rim, start: top, end: bottom, options: [])
+        }
+        cg.restoreGState()
     }
 
     /// How many of a split tab's other panes show behind its tile.

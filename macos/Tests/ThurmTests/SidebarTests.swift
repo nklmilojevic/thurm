@@ -630,4 +630,37 @@ final class CompactTabSidebarTests: XCTestCase {
         manager.config.sidebarTabs = false
         XCTAssertFalse(delegate.validateMenuItem(item))
     }
+
+    /// Selected rows keep regular font weight (avoiding horizontal width shift on selection), and
+    /// compact rows use the taller 32 pt row height with tighter icon leading and icon-to-title spacing.
+    func testCompactRowMetricsAndSteadyFontWeight() throws {
+        XCTAssertEqual(TabRowView.compactHeight, 32)
+        let row = TabRowView()
+        row.frame = NSRect(x: 0, y: 0, width: 220, height: TabRowView.compactHeight)
+
+        let regular = NSFont.systemFont(ofSize: 13, weight: .regular)
+        let selectedTab = SidebarTab(controller: nil, title: "Fixing Non-Native Live Activity",
+                                     selected: true, icon: .agy)
+        row.configure(selectedTab, compact: true)
+        row.layoutSubtreeIfNeeded()
+        XCTAssertEqual(row.titleBox.label.font, regular)
+        let compactIcon = try XCTUnwrap(row.subviews.compactMap { $0 as? NSImageView }.first)
+        XCTAssertEqual(compactIcon.frame.minX, TabRowView.compactIconLeading, accuracy: 0.5)
+        XCTAssertEqual(row.titleBox.frame.minX - compactIcon.frame.maxX,
+                       TabRowView.compactTitleSpacing, accuracy: 0.5)
+
+        var unselectedTab = selectedTab
+        unselectedTab.selected = false
+        row.configure(unselectedTab, compact: true)
+        XCTAssertEqual(row.titleBox.label.font, regular)
+
+        // Switching back to normal mode restores normal leading and icon-to-title spacing.
+        row.frame = NSRect(x: 0, y: 0, width: 220, height: TabRowView.normalHeight)
+        row.configure(selectedTab, compact: false)
+        row.layoutSubtreeIfNeeded()
+        XCTAssertEqual(row.titleBox.label.font, regular)
+        XCTAssertEqual(compactIcon.frame.minX, TabRowView.normalIconLeading, accuracy: 0.5)
+        XCTAssertEqual(row.titleBox.frame.minX - compactIcon.frame.maxX,
+                       TabRowView.normalTitleSpacing, accuracy: 0.5)
+    }
 }
