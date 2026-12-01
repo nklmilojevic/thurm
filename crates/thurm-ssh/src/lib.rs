@@ -15,13 +15,14 @@ use std::borrow::Cow;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use russh::client::{self, AuthResult, Handle};
+use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::compression;
 use russh::keys::ssh_key::public::{EcdsaPublicKey, KeyData};
 use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
-use russh::{ChannelMsg, Disconnect, Preferred};
+use russh::{ChannelMsg, Disconnect, MethodKind, MethodSet, Preferred};
 use thurm_client::{Client, ClientError};
 use thurm_proto::Event;
 use thurm_remote::{HostInfo, RemoteExec, SshError};
@@ -48,6 +49,10 @@ pub struct Target {
     /// The daemon's socket there; the host's default when unset.
     #[serde(default)]
     pub socket: Option<String>,
+    /// Allow Tailscale SSH keyless (`none`) and interactive `https://` check-URL approval.
+    /// Defaults to `false` so managed hosts keep the device key mandatory unless opted in.
+    #[serde(default)]
+    pub allow_tailscale_ssh: bool,
 }
 
 /// The device's public key in `authorized_keys` form, for pairing.
@@ -75,10 +80,21 @@ struct Handler {
     pinned: Vec<String>,
     /// Why the host key was rejected when `check_server_key` returned `Ok(false)`.
     rejection: Arc<std::sync::Mutex<Option<HostKeyRejection>>>,
+    /// Authentication banners received from the server before/during userauth.
+    auth_banners: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl client::Handler for Handler {
     type Error = russh::Error;
+
+    async fn auth_banner(
+        &mut self,
+        banner: &str,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.auth_banners.lock().unwrap().push(banner.to_owned());
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -198,6 +214,153 @@ fn client_config(ssh_compression: bool) -> client::Config {
 
 /// Hard cap on buffered remote command output in [`Session::exec`] and [`Session::run`].
 const MAX_EXEC_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum rounds for `keyboard-interactive` authentication.
+const MAX_KBI_ROUNDS: usize = 8;
+/// Default timeout while waiting for an interactive Tailscale SSH check-URL browser approval.
+const CHECK_APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Thread-safe, non-blocking cancellation signal for SSH connection and authentication.
+#[derive(Default)]
+pub struct CancelToken {
+    cancelled: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl CancelToken {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Interactive authentication callbacks for [`AuthOptions`].
+pub trait AuthCallback: Send + Sync + 'static {
+    /// Non-blocking notification invoked when Tailscale SSH supplies a validated `https://`
+    /// check/approval URL while the SSH session stays open awaiting approval.
+    fn on_check_url(&self, _url: &str) {}
+}
+
+/// Authentication configuration for [`Session::connect_checked_with_auth`] and
+/// [`connect_with_auth`].
+#[derive(Clone, Default)]
+pub struct AuthOptions {
+    pub device_key: Option<Arc<dyn DeviceKey>>,
+    pub allow_tailscale_ssh: bool,
+    pub skip_device_key: bool,
+    pub callback: Option<Arc<dyn AuthCallback>>,
+    pub cancel: Option<Arc<CancelToken>>,
+    pub check_timeout: Option<Duration>,
+}
+
+fn trim_trailing_url_wrappers(mut s: &str) -> &str {
+    loop {
+        let before = s;
+        s = s.trim_end_matches(['.', ',', ';', '!', '>', '"', '\'', ')']);
+        while s.ends_with(']')
+            && s.bytes().filter(|&b| b == b']').count()
+                > s.bytes().filter(|&b| b == b'[').count()
+        {
+            s = &s[..s.len() - 1];
+        }
+        if s.len() == before.len() {
+            return s;
+        }
+    }
+}
+
+/// Extracts and validates the first `https://` URL in `text`.
+///
+/// Strictly requires `https://`, a non-empty host without userinfo, and no whitespace or
+/// ASCII control characters (rejecting `http://`, `javascript:`, `file://`, `thurm://`, etc.).
+pub fn extract_https_check_url(text: &str) -> Option<String> {
+    for raw in text.split_whitespace() {
+        let trimmed_start = raw.trim_start_matches(['(', '[', '<', '"', '\'']);
+        if !trimmed_start.starts_with("https://") {
+            continue;
+        }
+        let candidate = trim_trailing_url_wrappers(trimmed_start);
+        if let Some(valid) = validate_https_url(candidate) {
+            return Some(valid);
+        }
+    }
+    None
+}
+
+fn validate_https_url(candidate: &str) -> Option<String> {
+    if candidate.is_empty() || candidate.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let rest = candidate.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let (inside, tail) = after_open.split_once(']')?;
+        if inside.is_empty() {
+            return None;
+        }
+        if let Some(port) = tail.strip_prefix(':') {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        } else if !tail.is_empty() {
+            return None;
+        }
+        inside
+    } else if let Some((h, port)) = authority.split_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return None;
+    }
+    Some(candidate.to_owned())
+}
+
+async fn await_cancellable<T>(
+    fut: impl Future<Output = T>,
+    cancel: Option<&CancelToken>,
+) -> Result<T, SessionError> {
+    if let Some(token) = cancel {
+        if token.is_cancelled() {
+            return Err(SessionError::AuthCancelled);
+        }
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => Err(SessionError::AuthCancelled),
+            res = fut => Ok(res),
+        }
+    } else {
+        Ok(fut.await)
+    }
+}
 
 enum ConnectTransport {
     Tcp((String, u16)),
@@ -238,10 +401,26 @@ impl Session {
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
+        let auth = AuthOptions {
+            device_key: Some(key),
+            allow_tailscale_ssh: target.allow_tailscale_ssh,
+            ..Default::default()
+        };
+        Self::connect_checked_with_auth(target, auth, timeout, ssh_compression)
+    }
+
+    /// Like [`Session::connect_checked_with`], with explicit authentication options (Tailscale SSH
+    /// `none`/check-URL approval and cancellation).
+    pub fn connect_checked_with_auth(
+        target: &Target,
+        auth: AuthOptions,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
         Self::connect_transport(
             ConnectTransport::Tcp((target.host.clone(), target.port)),
             target,
-            key,
+            auth,
             timeout,
             ssh_compression,
         )
@@ -265,10 +444,26 @@ impl Session {
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
+        let auth = AuthOptions {
+            device_key: Some(key),
+            allow_tailscale_ssh: target.allow_tailscale_ssh,
+            ..Default::default()
+        };
+        Self::connect_fd_checked_with_auth(fd, target, auth, timeout, ssh_compression)
+    }
+
+    /// Like [`Session::connect_fd_checked_with`], with explicit authentication options.
+    pub fn connect_fd_checked_with_auth(
+        fd: OwnedFd,
+        target: &Target,
+        auth: AuthOptions,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
         Self::connect_transport(
             ConnectTransport::Fd(fd),
             target,
-            key,
+            auth,
             timeout,
             ssh_compression,
         )
@@ -277,10 +472,11 @@ impl Session {
     async fn await_handshake(
         fut: impl Future<Output = Result<Handle<Handler>, russh::Error>>,
         timeout: Duration,
+        cancel: Option<&CancelToken>,
         rejection: &std::sync::Mutex<Option<HostKeyRejection>>,
         pinned_any: bool,
     ) -> Result<Handle<Handler>, SessionError> {
-        match tokio::time::timeout(timeout, fut).await {
+        match await_cancellable(tokio::time::timeout(timeout, fut), cancel).await? {
             Err(_) => Err(SshError::Transient("ssh: connection timed out".into()).into()),
             Ok(Err(e)) => {
                 if let Some(reason) = rejection.lock().unwrap().take() {
@@ -303,11 +499,26 @@ impl Session {
     fn connect_transport(
         transport: ConnectTransport,
         target: &Target,
-        key: Arc<dyn DeviceKey>,
+        auth: AuthOptions,
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
-        let public = public_key(key.as_ref())?;
+        let allow_tailscale_ssh = target.allow_tailscale_ssh || auth.allow_tailscale_ssh;
+        if auth.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(SessionError::AuthCancelled);
+        }
+        let device_key = if auth.skip_device_key {
+            None
+        } else {
+            auth.device_key
+        };
+        let public = match &device_key {
+            Some(k) => Some(public_key(k.as_ref())?),
+            None => None,
+        };
+        if !allow_tailscale_ssh && device_key.is_none() {
+            return Err(SshError::Attention("no device key".into()).into());
+        }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("thurm-ssh")
@@ -316,18 +527,25 @@ impl Session {
             .map_err(|e| SshError::Attention(format!("ssh runtime: {e}")))?;
         let pinned_any = !target.host_keys.is_empty();
         let rejection = Arc::new(std::sync::Mutex::new(None));
+        let auth_banners = Arc::new(std::sync::Mutex::new(Vec::new()));
         let handler = Handler {
             pinned: target.host_keys.clone(),
             rejection: rejection.clone(),
+            auth_banners: auth_banners.clone(),
         };
         let config = Arc::new(client_config(ssh_compression));
         let user = target.user.clone();
+        let callback = auth.callback;
+        let cancel = auth.cancel;
+        let check_timeout = auth.check_timeout.unwrap_or(CHECK_APPROVAL_TIMEOUT);
         let result = rt.block_on(async move {
+            let cancel_ref = cancel.as_deref();
             let mut handle = match transport {
                 ConnectTransport::Tcp(addr) => {
                     Self::await_handshake(
                         client::connect(config, addr, handler),
                         timeout,
+                        cancel_ref,
                         &rejection,
                         pinned_any,
                     )
@@ -343,29 +561,27 @@ impl Session {
                     Self::await_handshake(
                         client::connect_stream(config, stream, handler),
                         timeout,
+                        cancel_ref,
                         &rejection,
                         pinned_any,
                     )
                     .await?
                 }
             };
-            let mut signer = Signer(key);
-            let auth = handle.authenticate_publickey_with(user, public, None, &mut signer);
-            let auth = match tokio::time::timeout(timeout, auth).await {
-                Err(_) => {
-                    return Err(SshError::Transient(
-                        "ssh: the host or this device's key did not finish signing in".into(),
-                    )
-                    .into());
-                }
-                Ok(r) => {
-                    r.map_err(|SignError(e)| SshError::Attention(format!("ssh: signing: {e}")))?
-                }
-            };
-            match auth {
-                AuthResult::Success => Ok(handle),
-                AuthResult::Failure { .. } => Err(SessionError::KeyRejected),
-            }
+            Self::authenticate_session(
+                &mut handle,
+                &user,
+                device_key,
+                public,
+                allow_tailscale_ssh,
+                callback,
+                cancel_ref,
+                &auth_banners,
+                timeout,
+                check_timeout,
+            )
+            .await?;
+            Ok(handle)
         });
         match result {
             Ok(handle) => Ok(Session { rt, handle }),
@@ -375,6 +591,280 @@ impl Session {
                 Err(e)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authenticate_session(
+        handle: &mut Handle<Handler>,
+        user: &str,
+        device_key: Option<Arc<dyn DeviceKey>>,
+        public: Option<PublicKey>,
+        allow_tailscale_ssh: bool,
+        callback: Option<Arc<dyn AuthCallback>>,
+        cancel: Option<&CancelToken>,
+        auth_banners: &std::sync::Mutex<Vec<String>>,
+        timeout: Duration,
+        check_timeout: Duration,
+    ) -> Result<(), SessionError> {
+        let mut seen_check_url: Option<String> = None;
+        let scan_banners = |seen: &mut Option<String>| -> Result<(), SessionError> {
+            let banners = std::mem::take(&mut *auth_banners.lock().unwrap());
+            if !allow_tailscale_ssh {
+                return Ok(());
+            }
+            for banner in banners {
+                if let Some(url) = extract_https_check_url(&banner)
+                    && seen.as_deref() != Some(url.as_str())
+                {
+                    *seen = Some(url.clone());
+                    if let Some(cb) = &callback {
+                        cb.on_check_url(&url);
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let mut remaining_methods: Option<MethodSet> = None;
+        if allow_tailscale_ssh {
+            let none_res = await_cancellable(
+                tokio::time::timeout(timeout, handle.authenticate_none(user)),
+                cancel,
+            )
+            .await?;
+            scan_banners(&mut seen_check_url)?;
+            match none_res {
+                Err(_) => {
+                    return Err(
+                        SshError::Transient("ssh: authentication timed out".into()).into(),
+                    );
+                }
+                Ok(Err(russh::Error::NoAuthMethod)) => {
+                    if let Some(url) = seen_check_url {
+                        return Err(SessionError::TailscaleCheckRequired(url));
+                    }
+                    return Err(if device_key.is_some() {
+                        SessionError::KeyRejected
+                    } else {
+                        SessionError::AuthFailed("no supported authentication methods".into())
+                    });
+                }
+                Ok(Err(e)) => {
+                    if let Some(url) = seen_check_url {
+                        return Err(SessionError::TailscaleCheckRequired(url));
+                    }
+                    return Err(SshError::Transient(format!("ssh: {e}")).into());
+                }
+                Ok(Ok(AuthResult::Success)) => return Ok(()),
+                Ok(Ok(AuthResult::Failure {
+                    remaining_methods: rem,
+                    ..
+                })) => {
+                    if rem.is_empty() || handle.is_closed() {
+                        if let Some(url) = seen_check_url {
+                            return Err(SessionError::TailscaleCheckRequired(url));
+                        }
+                        return Err(if device_key.is_some() {
+                            SessionError::KeyRejected
+                        } else {
+                            SessionError::AuthFailed("no supported authentication methods".into())
+                        });
+                    }
+                    remaining_methods = Some(rem);
+                }
+            }
+        }
+
+        // Try DeviceKey before keyboard-interactive unless a Tailscale check URL was already
+        // advertised in the banner or the server explicitly excluded publickey.
+        let try_publickey = seen_check_url.is_none()
+            && remaining_methods
+                .as_ref()
+                .is_none_or(|rem| rem.contains(&MethodKind::PublicKey));
+        if try_publickey && let (Some(dk), Some(pub_key)) = (device_key.clone(), public) {
+            let mut signer = Signer(dk);
+            let auth = handle.authenticate_publickey_with(user, pub_key, None, &mut signer);
+            let auth =
+                await_cancellable(tokio::time::timeout(timeout, auth), cancel).await?;
+            scan_banners(&mut seen_check_url)?;
+            match auth {
+                Err(_) => {
+                    return Err(SshError::Transient(
+                        "ssh: the host or this device's key did not finish signing in".into(),
+                    )
+                    .into());
+                }
+                Ok(Err(SignError(e))) => {
+                    if let Some(url) = seen_check_url {
+                        return Err(SessionError::TailscaleCheckRequired(url));
+                    }
+                    return Err(SshError::Attention(format!("ssh: signing: {e}")).into());
+                }
+                Ok(Ok(AuthResult::Success)) => return Ok(()),
+                Ok(Ok(AuthResult::Failure {
+                    remaining_methods: rem,
+                    ..
+                })) => {
+                    if !allow_tailscale_ssh || rem.is_empty() || handle.is_closed() {
+                        if let Some(url) = seen_check_url {
+                            return Err(SessionError::TailscaleCheckRequired(url));
+                        }
+                        return Err(SessionError::KeyRejected);
+                    }
+                    remaining_methods = Some(rem);
+                }
+            }
+        }
+
+        if allow_tailscale_ssh
+            && (seen_check_url.is_some()
+                || remaining_methods
+                    .as_ref()
+                    .is_some_and(|rem| rem.contains(&MethodKind::KeyboardInteractive)))
+        {
+            if let Some(url) = &seen_check_url
+                && callback.is_none()
+            {
+                return Err(SessionError::TailscaleCheckRequired(url.clone()));
+            }
+            let kbi = await_cancellable(
+                tokio::time::timeout(
+                    timeout,
+                    handle.authenticate_keyboard_interactive_start(user, None),
+                ),
+                cancel,
+            )
+            .await?;
+            scan_banners(&mut seen_check_url)?;
+            let mut resp = match kbi {
+                Err(_) => {
+                    if let Some(url) = seen_check_url {
+                        return Err(SessionError::TailscaleCheckRequired(url));
+                    }
+                    return Err(
+                        SshError::Transient("ssh: authentication timed out".into()).into(),
+                    );
+                }
+                Ok(Err(russh::Error::NoAuthMethod | russh::Error::RecvError)) => {
+                    if let Some(url) = seen_check_url {
+                        return Err(SessionError::TailscaleCheckRequired(url));
+                    }
+                    return Err(SessionError::KeyRejected);
+                }
+                Ok(Err(e)) => {
+                    if let Some(url) = seen_check_url {
+                        return Err(SessionError::TailscaleCheckRequired(url));
+                    }
+                    return Err(SshError::Transient(format!("ssh: {e}")).into());
+                }
+                Ok(Ok(r)) => r,
+            };
+
+            for _ in 0..MAX_KBI_ROUNDS {
+                match resp {
+                    KeyboardInteractiveAuthResponse::Success => return Ok(()),
+                    KeyboardInteractiveAuthResponse::Failure { .. } => {
+                        if let Some(url) = seen_check_url {
+                            return Err(SessionError::TailscaleCheckRequired(url));
+                        }
+                        return Err(if device_key.is_some() {
+                            SessionError::KeyRejected
+                        } else {
+                            SessionError::AuthFailed("authentication failed".into())
+                        });
+                    }
+                    KeyboardInteractiveAuthResponse::InfoRequest {
+                        name,
+                        instructions,
+                        prompts,
+                    } => {
+                        // Tailscale SSH check mode sends a promptless InfoRequest (`prompts: []`)
+                        // carrying the approval URL in `instructions` / `name` (or an earlier
+                        // auth banner). Never auto-answer non-empty prompts with empty strings,
+                        // and never treat URLs inside interactive prompts as check URLs.
+                        if !prompts.is_empty() {
+                            // Never prompt for passwords or arbitrary secrets on managed `.ssh` hosts.
+                            return Err(if device_key.is_some() {
+                                SessionError::KeyRejected
+                            } else {
+                                SessionError::AuthFailed(
+                                    "host requires interactive authentication without a check URL"
+                                        .into(),
+                                )
+                            });
+                        }
+                        let found_url = extract_https_check_url(&instructions)
+                            .or_else(|| extract_https_check_url(&name));
+                        if let Some(url) = found_url
+                            && seen_check_url.as_deref() != Some(url.as_str())
+                        {
+                            seen_check_url = Some(url.clone());
+                            if let Some(cb) = &callback {
+                                cb.on_check_url(&url);
+                            }
+                        }
+                        if let Some(url) = &seen_check_url
+                            && callback.is_none()
+                        {
+                            return Err(SessionError::TailscaleCheckRequired(url.clone()));
+                        }
+                        let wait_timeout = if seen_check_url.is_some() {
+                            check_timeout
+                        } else {
+                            timeout
+                        };
+                        let next = await_cancellable(
+                            tokio::time::timeout(
+                                wait_timeout,
+                                handle.authenticate_keyboard_interactive_respond(Vec::new()),
+                            ),
+                            cancel,
+                        )
+                        .await?;
+                        scan_banners(&mut seen_check_url)?;
+                        resp = match next {
+                            Err(_) => {
+                                if let Some(url) = seen_check_url {
+                                    return Err(SessionError::TailscaleCheckRequired(url));
+                                }
+                                return Err(SshError::Transient(
+                                    "ssh: authentication timed out".into(),
+                                )
+                                .into());
+                            }
+                            Ok(Err(russh::Error::NoAuthMethod | russh::Error::RecvError)) => {
+                                if let Some(url) = seen_check_url {
+                                    return Err(SessionError::TailscaleCheckRequired(url));
+                                }
+                                return Err(SessionError::KeyRejected);
+                            }
+                            Ok(Err(e)) => {
+                                if let Some(url) = seen_check_url {
+                                    return Err(SessionError::TailscaleCheckRequired(url));
+                                }
+                                return Err(SshError::Transient(format!("ssh: {e}")).into());
+                            }
+                            Ok(Ok(r)) => r,
+                        };
+                    }
+                }
+            }
+            if let Some(url) = seen_check_url {
+                return Err(SessionError::TailscaleCheckRequired(url));
+            }
+            return Err(SessionError::AuthFailed(
+                "keyboard-interactive authentication exceeded maximum rounds".into(),
+            ));
+        }
+
+        if let Some(url) = seen_check_url {
+            return Err(SessionError::TailscaleCheckRequired(url));
+        }
+        Err(if device_key.is_some() {
+            SessionError::KeyRejected
+        } else {
+            SessionError::AuthFailed("authentication failed".into())
+        })
     }
 
     pub fn is_closed(&self) -> bool {
@@ -645,6 +1135,12 @@ pub enum SessionError {
     UnsupportedHostCertificate,
     /// The host did not accept the device's key.
     KeyRejected,
+    /// Tailscale SSH check mode requires interactive browser approval at this `https://` URL.
+    TailscaleCheckRequired(String),
+    /// Authentication was cancelled via [`CancelToken`].
+    AuthCancelled,
+    /// Authentication failed without a more specific device-key rejection.
+    AuthFailed(String),
 }
 
 impl SessionError {
@@ -661,6 +1157,11 @@ impl SessionError {
                 "the host presented an OpenSSH host certificate, which is not supported".into(),
             ),
             SessionError::KeyRejected => SshError::Attention(KEY_REJECTED.into()),
+            SessionError::TailscaleCheckRequired(url) => {
+                SshError::Attention(format!("tailscale ssh approval required at {url}"))
+            }
+            SessionError::AuthCancelled => SshError::Transient("ssh: authentication cancelled".into()),
+            SessionError::AuthFailed(msg) => SshError::Attention(msg),
         }
     }
 }
@@ -688,6 +1189,11 @@ impl std::fmt::Display for SessionError {
             SessionError::KeyRejected => f.write_str(
                 "the host did not accept this device's key; add it to ~/.ssh/authorized_keys there",
             ),
+            SessionError::TailscaleCheckRequired(url) => {
+                write!(f, "tailscale ssh approval required: {url}")
+            }
+            SessionError::AuthCancelled => f.write_str("authentication cancelled"),
+            SessionError::AuthFailed(msg) => f.write_str(msg),
         }
     }
 }
@@ -741,6 +1247,12 @@ pub enum ConnectError {
     UnsupportedHostCertificate,
     /// The host does not accept the device's key yet: add it on the Mac, then try again.
     KeyRejected,
+    /// Tailscale SSH check mode requires interactive browser approval at this `https://` URL.
+    TailscaleCheckRequired(String),
+    /// Authentication was cancelled before completing.
+    AuthCancelled,
+    /// Authentication failed.
+    AuthFailed(String),
     /// No `thurm` on the host: install it from the Mac.
     NotInstalled,
     Daemon(ClientError),
@@ -762,6 +1274,11 @@ impl std::fmt::Display for ConnectError {
                 "the host presented an OpenSSH host certificate, which is not supported",
             ),
             ConnectError::KeyRejected => f.write_str(KEY_REJECTED),
+            ConnectError::TailscaleCheckRequired(url) => {
+                write!(f, "tailscale ssh approval required: {url}")
+            }
+            ConnectError::AuthCancelled => f.write_str("authentication cancelled"),
+            ConnectError::AuthFailed(msg) => f.write_str(msg),
             ConnectError::NotInstalled => f.write_str(
                 "Thurm's command-line tool is not installed on this host; on a Mac, use Thurm › \
                  Install Command-Line Tool, elsewhere `thurm remote add`",
@@ -802,9 +1319,25 @@ pub fn connect(
     on_event: impl Fn(Event) + Send + 'static,
     on_disconnect: impl FnOnce() + Send + 'static,
 ) -> Result<Remote, ConnectError> {
+    let auth = AuthOptions {
+        device_key: Some(key),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    connect_with_auth(target, auth, client_name, on_event, on_disconnect)
+}
+
+/// Like [`connect`], with explicit [`AuthOptions`].
+pub fn connect_with_auth(
+    target: &Target,
+    auth: AuthOptions,
+    client_name: &str,
+    on_event: impl Fn(Event) + Send + 'static,
+    on_disconnect: impl FnOnce() + Send + 'static,
+) -> Result<Remote, ConnectError> {
     // `MOBILE_CAPABILITIES` already includes `CAP_DEFLATE`; disable SSH transport compression
     // to avoid double-compressing daemon frames.
-    let session = Session::connect_checked_with(target, key, CONNECT_TIMEOUT, false)
+    let session = Session::connect_checked_with_auth(target, auth, CONNECT_TIMEOUT, false)
         .map_err(map_session_error)?;
     connect_remote(session, target, client_name, on_event, on_disconnect)
 }
@@ -818,9 +1351,26 @@ pub fn connect_fd(
     on_event: impl Fn(Event) + Send + 'static,
     on_disconnect: impl FnOnce() + Send + 'static,
 ) -> Result<Remote, ConnectError> {
+    let auth = AuthOptions {
+        device_key: Some(key),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    connect_fd_with_auth(fd, target, auth, client_name, on_event, on_disconnect)
+}
+
+/// Like [`connect_fd`], with explicit [`AuthOptions`].
+pub fn connect_fd_with_auth(
+    fd: OwnedFd,
+    target: &Target,
+    auth: AuthOptions,
+    client_name: &str,
+    on_event: impl Fn(Event) + Send + 'static,
+    on_disconnect: impl FnOnce() + Send + 'static,
+) -> Result<Remote, ConnectError> {
     // `MOBILE_CAPABILITIES` already includes `CAP_DEFLATE`; disable SSH transport compression
     // to avoid double-compressing daemon frames.
-    let session = Session::connect_fd_checked_with(fd, target, key, CONNECT_TIMEOUT, false)
+    let session = Session::connect_fd_checked_with_auth(fd, target, auth, CONNECT_TIMEOUT, false)
         .map_err(map_session_error)?;
     connect_remote(session, target, client_name, on_event, on_disconnect)
 }
@@ -831,6 +1381,9 @@ fn map_session_error(e: SessionError) -> ConnectError {
         SessionError::UnknownHostKey(seen) => ConnectError::UnknownHostKey(seen),
         SessionError::HostKeyChanged(seen) => ConnectError::HostKeyChanged(seen),
         SessionError::UnsupportedHostCertificate => ConnectError::UnsupportedHostCertificate,
+        SessionError::TailscaleCheckRequired(url) => ConnectError::TailscaleCheckRequired(url),
+        SessionError::AuthCancelled => ConnectError::AuthCancelled,
+        SessionError::AuthFailed(msg) => ConnectError::AuthFailed(msg),
         e => ConnectError::Ssh(e.into_ssh()),
     }
 }
@@ -907,6 +1460,7 @@ mod unit_tests {
         let mut handler = Handler {
             pinned: vec![],
             rejection: rejection.clone(),
+            auth_banners: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let rt = tokio::runtime::Runtime::new().unwrap();
         let accepted = rt

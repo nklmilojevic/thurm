@@ -1,6 +1,7 @@
 //! An in-process ssh server for tests: it runs exec requests with the local `sh`, runs shells
 //! as a local `sh` (without a terminal), and forwards streamlocal channels to local sockets.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex};
@@ -11,7 +12,7 @@ use p256::ecdsa::{Signature, SigningKey};
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
 use russh::keys::{HashAlg, PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Session as ServerSession};
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, MethodKind, MethodSet};
 
 use crate::{DeviceKey, Target, public_key};
 
@@ -57,12 +58,17 @@ struct Server {
     sizes: Arc<Mutex<Vec<(String, u32, u32)>>>,
     /// Each ended shell's exit code.
     exits: Arc<Mutex<Vec<i32>>>,
-    /// Refuse terminals (`PermitTTY no`).
-    no_pty: bool,
-    /// A script each shell runs first, before reading commands.
-    shell_init: Option<String>,
-    /// Close ended shells' channels without their exit status.
-    no_exit_status: bool,
+    opts: Options,
+}
+
+/// Interactive `keyboard-interactive` check-URL simulation for [`Options::check_url_kbi`].
+#[derive(Clone, Default)]
+pub struct CheckUrlKbi {
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<(String, bool)>,
+    pub approve: bool,
+    pub delay: Duration,
 }
 
 /// How a [`serve_with`] server differs from [`serve`]'s.
@@ -76,17 +82,81 @@ pub struct Options {
     /// Close an ended shell's channel without its exit status (a dropped connection, to the
     /// client).
     pub no_exit_status: bool,
+    /// Accept SSH `"none"` authentication.
+    pub accept_none: bool,
+    /// Reject all `publickey` authentication attempts.
+    pub reject_publickey: bool,
+    /// Optional SSH `USERAUTH_BANNER` sent on first auth attempt.
+    pub auth_banner: Option<String>,
+    /// Optional `keyboard-interactive` flow simulating Tailscale SSH check mode.
+    pub check_url_kbi: Option<CheckUrlKbi>,
 }
 
 impl server::Handler for Server {
     type Error = russh::Error;
+
+    async fn authentication_banner(&mut self) -> Result<Option<String>, Self::Error> {
+        Ok(self.opts.auth_banner.clone())
+    }
+
+    async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+        if self.opts.accept_none {
+            return Ok(Auth::Accept);
+        }
+        if self.opts.check_url_kbi.is_some() {
+            let methods = if self.opts.reject_publickey {
+                MethodSet::from(&[MethodKind::KeyboardInteractive][..])
+            } else {
+                MethodSet::from(&[MethodKind::PublicKey, MethodKind::KeyboardInteractive][..])
+            };
+            return Ok(Auth::Reject {
+                proceed_with_methods: Some(methods),
+                partial_success: false,
+            });
+        }
+        Ok(Auth::reject())
+    }
 
     async fn auth_publickey(
         &mut self,
         _: &str,
         key: server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
+        if self.opts.reject_publickey {
+            return Ok(Auth::reject());
+        }
         Ok(if key.public_key.key_data() == self.allowed.key_data() {
+            Auth::Accept
+        } else {
+            Auth::reject()
+        })
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        _: &str,
+        _: &str,
+        response: Option<server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        let Some(kbi) = self.opts.check_url_kbi.clone() else {
+            return Ok(Auth::reject());
+        };
+        if response.is_none() {
+            let prompts: Vec<(Cow<'static, str>, bool)> = kbi
+                .prompts
+                .into_iter()
+                .map(|(p, echo)| (Cow::Owned(p), echo))
+                .collect();
+            return Ok(Auth::Partial {
+                name: Cow::Owned(kbi.name),
+                instructions: Cow::Owned(kbi.instructions),
+                prompts: Cow::Owned(prompts),
+            });
+        }
+        if !kbi.delay.is_zero() {
+            tokio::time::sleep(kbi.delay).await;
+        }
+        Ok(if kbi.approve {
             Auth::Accept
         } else {
             Auth::reject()
@@ -135,7 +205,7 @@ impl server::Handler for Server {
         _: &[(russh::Pty, u32)],
         session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
-        if self.no_pty {
+        if self.opts.no_pty {
             session.channel_failure(channel)?;
             return Ok(());
         }
@@ -166,7 +236,7 @@ impl server::Handler for Server {
         use std::process::{Command, Stdio};
         session.channel_success(channel)?;
         let mut sh = Command::new("/bin/sh");
-        if let Some(init) = &self.shell_init {
+        if let Some(init) = &self.opts.shell_init {
             sh.args(["-c", &format!("{init}\nexec /bin/sh")]);
         }
         let mut child = sh
@@ -181,7 +251,7 @@ impl server::Handler for Server {
             .insert(channel, child.stdin.take().unwrap());
         let handle = session.handle();
         let exits = self.exits.clone();
-        let send_status = !self.no_exit_status;
+        let send_status = !self.opts.no_exit_status;
         let mut stdout = child.stdout.take().unwrap();
         tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; 4096];
@@ -281,9 +351,7 @@ impl TestServer {
             shells: Default::default(),
             sizes: self.sizes.clone(),
             exits: self.exits.clone(),
-            no_pty: self.opts.no_pty,
-            shell_init: self.opts.shell_init.clone(),
-            no_exit_status: self.opts.no_exit_status,
+            opts: self.opts.clone(),
         };
         let config = self.config.clone();
         self._rt.spawn(async move {
@@ -330,9 +398,7 @@ pub fn serve_with(device: &TestKey, opts: Options) -> TestServer {
                 shells: Default::default(),
                 sizes: seen.clone(),
                 exits: ended.clone(),
-                no_pty: server_opts.no_pty,
-                shell_init: server_opts.shell_init.clone(),
-                no_exit_status: server_opts.no_exit_status,
+                opts: server_opts.clone(),
             };
             let config = server_config.clone();
             tokio::spawn(async move {
@@ -366,5 +432,6 @@ pub fn target(server: &TestServer) -> Target {
                 .to_string(),
         ],
         socket: None,
+        allow_tailscale_ssh: false,
     }
 }

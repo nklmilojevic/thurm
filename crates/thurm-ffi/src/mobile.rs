@@ -104,6 +104,119 @@ impl thurm_ssh::DeviceKey for AppKey {
     }
 }
 
+/// Cancellation handle for in-flight connects and interactive SSH authentication.
+pub struct thurm_cancel_token(Arc<thurm_ssh::CancelToken>);
+
+/// Allocates a new cancellation token. Free with [`thurm_cancel_token_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn thurm_cancel_token_new() -> *mut thurm_cancel_token {
+    Box::into_raw(Box::new(thurm_cancel_token(thurm_ssh::CancelToken::new())))
+}
+
+/// Signals cancellation on `token`. Thread-safe and non-blocking.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_cancel_token_cancel(token: *mut thurm_cancel_token) {
+    if !token.is_null() {
+        unsafe { (*token).0.cancel() };
+    }
+}
+
+/// Frees a cancellation token allocated by [`thurm_cancel_token_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_cancel_token_free(token: *mut thurm_cancel_token) {
+    if !token.is_null() {
+        drop(unsafe { Box::from_raw(token) });
+    }
+}
+
+/// Non-blocking notification invoked on a background connect thread when Tailscale SSH supplies a
+/// validated `https://` check/approval URL. Return promptly after dispatching UI presentation.
+pub type thurm_auth_url_cb = Option<unsafe extern "C" fn(auth_ctx: *mut c_void, url: *const c_char)>;
+
+/// Teardown callback for [`thurm_ssh_auth::auth_ctx`], invoked once when Rust releases its last
+/// reference (including early validation errors and detached auth threads).
+pub type thurm_auth_drop_cb = Option<unsafe extern "C" fn(auth_ctx: *mut c_void)>;
+
+/// Authentication options for `thurm_ssh_connect_*_with_auth` and `thurm_direct_connect_*_with_auth`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct thurm_ssh_auth {
+    pub auth_ctx: *mut c_void,
+    pub auth_drop: thurm_auth_drop_cb,
+    pub on_check_url: thurm_auth_url_cb,
+    pub cancel: *const thurm_cancel_token,
+    pub allow_tailscale_ssh: bool,
+    pub skip_device_key: bool,
+}
+
+struct AuthCtxGuard {
+    ctx: Ctx,
+    on_drop: thurm_auth_drop_cb,
+}
+
+impl AuthCtxGuard {
+    fn new(ctx: *mut c_void, on_drop: thurm_auth_drop_cb) -> Self {
+        Self {
+            ctx: Ctx(ctx),
+            on_drop,
+        }
+    }
+}
+
+impl Drop for AuthCtxGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.on_drop.take() {
+            unsafe { cb(self.ctx.0) };
+        }
+    }
+}
+
+struct FfiAuthCallback {
+    _guard: Arc<AuthCtxGuard>,
+    on_check_url: thurm_auth_url_cb,
+}
+
+impl thurm_ssh::AuthCallback for FfiAuthCallback {
+    fn on_check_url(&self, url: &str) {
+        if let (Some(cb), Ok(c_url)) = (self.on_check_url, std::ffi::CString::new(url)) {
+            unsafe { cb(self._guard.ctx.0, c_url.as_ptr()) };
+        }
+    }
+}
+
+fn build_auth_options(
+    auth: *const thurm_ssh_auth,
+    target_allow_tailscale: bool,
+) -> (Option<Arc<AuthCtxGuard>>, thurm_ssh::AuthOptions) {
+    if auth.is_null() {
+        return (
+            None,
+            thurm_ssh::AuthOptions {
+                allow_tailscale_ssh: target_allow_tailscale,
+                ..Default::default()
+            },
+        );
+    }
+    let a = unsafe { *auth };
+    let guard = Arc::new(AuthCtxGuard::new(a.auth_ctx, a.auth_drop));
+    let cancel = (!a.cancel.is_null()).then(|| unsafe { (*a.cancel).0.clone() });
+    let callback: Option<Arc<dyn thurm_ssh::AuthCallback>> = a.on_check_url.map(|_| {
+        Arc::new(FfiAuthCallback {
+            _guard: guard.clone(),
+            on_check_url: a.on_check_url,
+        }) as Arc<dyn thurm_ssh::AuthCallback>
+    });
+    let opts = thurm_ssh::AuthOptions {
+        device_key: None,
+        allow_tailscale_ssh: target_allow_tailscale || a.allow_tailscale_ssh,
+        skip_device_key: a.skip_device_key,
+        callback,
+        cancel,
+        check_timeout: None,
+    };
+    (Some(guard), opts)
+}
+
 unsafe fn app_key(key: &thurm_device_key, key_guard: KeyCtxGuard) -> Result<Arc<AppKey>, String> {
     let sign = key.sign.ok_or("no signing function")?;
     if key.public_sec1.is_null() || key.public_len == 0 {
@@ -162,6 +275,14 @@ fn map_ssh_connect_error(e: &thurm_ssh::ConnectError) -> String {
         thurm_ssh::ConnectError::UnsupportedHostCertificate => {
             ssh_failure("unsupported_host_key", e, None)
         }
+        thurm_ssh::ConnectError::TailscaleCheckRequired(url) => serde_json::json!({
+            "kind": "tailscale_check_required",
+            "message": e.to_string(),
+            "url": url,
+        })
+        .to_string(),
+        thurm_ssh::ConnectError::AuthCancelled => ssh_failure("auth_cancelled", e, None),
+        thurm_ssh::ConnectError::AuthFailed(_) => ssh_failure("auth_failed", e, None),
         thurm_ssh::ConnectError::Daemon(::thurm_client::ClientError::Daemon(msg))
             if msg.contains("protocol mismatch:") =>
         {
@@ -225,6 +346,38 @@ pub unsafe extern "C" fn thurm_ssh_connect_with_key_drop(
             target_json,
             key,
             key_drop,
+            std::ptr::null(),
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_ssh_connect_with_key_drop`], taking `auth` (for example `allow_tailscale_ssh`,
+/// `on_check_url`, and `cancel`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_ssh_connect_with_auth(
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    auth: *const thurm_ssh_auth,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    unsafe {
+        ssh_connect_inner(
+            None,
+            target_json,
+            key,
+            key_drop,
+            auth,
             client_name,
             on_event,
             on_frame,
@@ -279,8 +432,41 @@ pub unsafe extern "C" fn thurm_ssh_connect_fd_with_key_drop(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        thurm_ssh_connect_fd_with_auth(
+            fd,
+            target_json,
+            key,
+            key_drop,
+            std::ptr::null(),
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_ssh_connect_fd_with_key_drop`], taking `auth` (for example `allow_tailscale_ssh`,
+/// `on_check_url`, and `cancel`).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_ssh_connect_fd_with_auth(
+    fd: c_int,
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    auth: *const thurm_ssh_auth,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
     let Some(fd) = take_open_fd(fd) else {
         let _key_guard = KeyCtxGuard::new(key.ctx, key_drop);
+        let (_auth_guard, _) = build_auth_options(auth, false);
         set_err(err, ssh_failure("failed", "no socket", None));
         return std::ptr::null_mut();
     };
@@ -290,6 +476,7 @@ pub unsafe extern "C" fn thurm_ssh_connect_fd_with_key_drop(
             target_json,
             key,
             key_drop,
+            auth,
             client_name,
             on_event,
             on_frame,
@@ -305,6 +492,7 @@ unsafe fn ssh_connect_inner(
     target_json: *const c_char,
     key: thurm_device_key,
     key_drop: thurm_key_drop_cb,
+    auth: *const thurm_ssh_auth,
     client_name: *const c_char,
     on_event: thurm_event_cb,
     on_frame: thurm_frame_cb,
@@ -312,6 +500,7 @@ unsafe fn ssh_connect_inner(
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
     let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
+    let (_auth_guard, mut auth_opts) = build_auth_options(auth, false);
     let target = match unsafe { opt_str(target_json) }
         .ok_or_else(|| "no target".to_owned())
         .and_then(|j| serde_json::from_str::<thurm_ssh::Target>(j).map_err(|e| e.to_string()))
@@ -322,21 +511,30 @@ unsafe fn ssh_connect_inner(
             return std::ptr::null_mut();
         }
     };
-    let key = match unsafe { app_key(&key, key_guard) } {
-        Ok(k) => k,
-        Err(e) => {
-            set_err(err, ssh_failure("failed", e, None));
-            return std::ptr::null_mut();
+    auth_opts.allow_tailscale_ssh |= target.allow_tailscale_ssh;
+    if !auth_opts.skip_device_key {
+        if key.sign.is_some() || !auth_opts.allow_tailscale_ssh {
+            match unsafe { app_key(&key, key_guard) } {
+                Ok(k) => auth_opts.device_key = Some(k),
+                Err(e) => {
+                    set_err(err, ssh_failure("failed", e, None));
+                    return std::ptr::null_mut();
+                }
+            }
+        } else {
+            drop(key_guard);
         }
-    };
+    } else {
+        drop(key_guard);
+    }
     let name = unsafe { opt_str(client_name) }
         .unwrap_or("Thurm iOS")
         .to_owned();
     let ssh_key_host = format!("ssh:{}:{}", target.host, target.port);
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
         let remote = match fd {
-            Some(fd) => thurm_ssh::connect_fd(fd, &target, key, &name, on_ev, on_disc),
-            None => thurm_ssh::connect(&target, key, &name, on_ev, on_disc),
+            Some(fd) => thurm_ssh::connect_fd_with_auth(fd, &target, auth_opts, &name, on_ev, on_disc),
+            None => thurm_ssh::connect_with_auth(&target, auth_opts, &name, on_ev, on_disc),
         }
         .map_err(|e| map_ssh_connect_error(&e))?;
         let transport: Box<dyn std::any::Any + Send> = Box::new(remote.session);
@@ -541,15 +739,29 @@ unsafe fn tailnet_connect_fd(
 }
 
 fn map_direct_connect_error(e: &thurm_direct::DirectError) -> String {
-    let (kind, fingerprint) = match e {
-        thurm_direct::DirectError::UnknownHostKey(k) => ("unknown_host_key", Some(k)),
-        thurm_direct::DirectError::HostKeyChanged(k) => ("host_key_changed", Some(k)),
-        thurm_direct::DirectError::UnsupportedHostCertificate => ("unsupported_host_key", None),
-        thurm_direct::DirectError::KeyRejected => ("key_rejected", None),
-        thurm_direct::DirectError::Failed(_) => ("failed", None),
+    let (kind, fingerprint, url) = match e {
+        thurm_direct::DirectError::UnknownHostKey(k) => ("unknown_host_key", Some(k), None),
+        thurm_direct::DirectError::HostKeyChanged(k) => ("host_key_changed", Some(k), None),
+        thurm_direct::DirectError::UnsupportedHostCertificate => {
+            ("unsupported_host_key", None, None)
+        }
+        thurm_direct::DirectError::KeyRejected => ("key_rejected", None, None),
+        thurm_direct::DirectError::AuthCancelled => ("auth_cancelled", None, None),
+        thurm_direct::DirectError::AuthFailed(_) => ("auth_failed", None, None),
+        thurm_direct::DirectError::Failed(_) => ("failed", None, None),
+        thurm_direct::DirectError::TailscaleCheckRequired(u) => {
+            ("tailscale_check_required", None, Some(u))
+        }
     };
-    serde_json::json!({"kind": kind, "message": e.to_string(), "fingerprint": fingerprint})
-        .to_string()
+    let mut obj = serde_json::json!({
+        "kind": kind,
+        "message": e.to_string(),
+        "fingerprint": fingerprint,
+    });
+    if let Some(u) = url {
+        obj["url"] = serde_json::Value::String(u.clone());
+    }
+    obj.to_string()
 }
 
 /// Connects to a host without Thurm, whose shells become this client's panes (`CreatePane`
@@ -604,6 +816,38 @@ pub unsafe extern "C" fn thurm_direct_connect_with_key_drop(
             target_json,
             key,
             key_drop,
+            std::ptr::null(),
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_direct_connect_with_key_drop`], taking `auth` (`allow_tailscale_ssh`,
+/// `on_check_url`, `cancel`). `auth` may be NULL.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_direct_connect_with_auth(
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    auth: *const thurm_ssh_auth,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    unsafe {
+        direct_connect_inner(
+            None,
+            target_json,
+            key,
+            key_drop,
+            auth,
             client_name,
             on_event,
             on_frame,
@@ -658,8 +902,41 @@ pub unsafe extern "C" fn thurm_direct_connect_fd_with_key_drop(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        thurm_direct_connect_fd_with_auth(
+            fd,
+            target_json,
+            key,
+            key_drop,
+            std::ptr::null(),
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_direct_connect_fd_with_key_drop`], taking `auth` (`allow_tailscale_ssh`,
+/// `on_check_url`, `cancel`). `auth` may be NULL.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_direct_connect_fd_with_auth(
+    fd: c_int,
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    auth: *const thurm_ssh_auth,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
     let Some(fd) = take_open_fd(fd) else {
         let _key_guard = KeyCtxGuard::new(key.ctx, key_drop);
+        let (_auth_guard, _) = build_auth_options(auth, false);
         set_err(
             err,
             serde_json::json!({"kind": "failed", "message": "no socket"}).to_string(),
@@ -672,6 +949,7 @@ pub unsafe extern "C" fn thurm_direct_connect_fd_with_key_drop(
             target_json,
             key,
             key_drop,
+            auth,
             client_name,
             on_event,
             on_frame,
@@ -687,6 +965,7 @@ unsafe fn direct_connect_inner(
     target_json: *const c_char,
     key: thurm_device_key,
     key_drop: thurm_key_drop_cb,
+    auth: *const thurm_ssh_auth,
     client_name: *const c_char,
     on_event: thurm_event_cb,
     on_frame: thurm_frame_cb,
@@ -694,6 +973,7 @@ unsafe fn direct_connect_inner(
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
     let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
+    let (_auth_guard, mut auth_opts) = build_auth_options(auth, false);
     let failed =
         |message: String| serde_json::json!({"kind": "failed", "message": message}).to_string();
     let target = match unsafe { opt_str(target_json) }
@@ -707,20 +987,29 @@ unsafe fn direct_connect_inner(
             return std::ptr::null_mut();
         }
     };
-    let key = match unsafe { app_key(&key, key_guard) } {
-        Ok(k) => k,
-        Err(e) => {
-            set_err(err, failed(e));
-            return std::ptr::null_mut();
+    auth_opts.allow_tailscale_ssh |= target.allow_tailscale_ssh;
+    if !auth_opts.skip_device_key {
+        if key.sign.is_some() || !auth_opts.allow_tailscale_ssh {
+            match unsafe { app_key(&key, key_guard) } {
+                Ok(k) => auth_opts.device_key = Some(k),
+                Err(e) => {
+                    set_err(err, failed(e));
+                    return std::ptr::null_mut();
+                }
+            }
+        } else {
+            drop(key_guard);
         }
-    };
+    } else {
+        drop(key_guard);
+    }
     let name = unsafe { opt_str(client_name) }
         .unwrap_or("Thurm iOS")
         .to_owned();
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
         let (stream, direct) = match fd {
-            Some(fd) => thurm_direct::serve_fd(fd, target, key),
-            None => thurm_direct::serve(target, key),
+            Some(fd) => thurm_direct::serve_fd_with_auth(fd, target, auth_opts),
+            None => thurm_direct::serve_with_auth(target, auth_opts),
         }
         .map_err(|e| map_direct_connect_error(&e))?;
         let client = ::thurm_client::Client::from_stream(
@@ -1148,5 +1437,135 @@ mod tests {
             assert_eq!(err_val["kind"], "failed");
         }
         assert_eq!(drops.load(Ordering::SeqCst), 8);
+    }
+
+    #[test]
+    fn auth_drop_cancel_token_and_tailscale_error_mapping() {
+        let token = thurm_cancel_token_new();
+        assert!(!token.is_null());
+        assert!(!unsafe { &*token }.0.is_cancelled());
+        unsafe { thurm_cancel_token_cancel(token) };
+        assert!(unsafe { &*token }.0.is_cancelled());
+        unsafe {
+            thurm_cancel_token_cancel(std::ptr::null_mut());
+            thurm_cancel_token_free(std::ptr::null_mut());
+            thurm_cancel_token_free(token);
+        }
+
+        // AuthCtxGuard drops once on early error paths (`fd < 0` and bad `target_json`).
+        let auth_drops = Arc::new(AtomicUsize::new(0));
+        let auth = thurm_ssh_auth {
+            auth_ctx: Arc::as_ptr(&auth_drops) as *mut c_void,
+            auth_drop: Some(count_drop),
+            on_check_url: None,
+            cancel: std::ptr::null(),
+            allow_tailscale_ssh: true,
+            skip_device_key: true,
+        };
+        let no_key = thurm_device_key {
+            ctx: std::ptr::null_mut(),
+            public_sec1: std::ptr::null(),
+            public_len: 0,
+            sign: None,
+        };
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_ssh_connect_fd_with_auth(
+                -1,
+                c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}".as_ptr(),
+                no_key,
+                None,
+                &auth,
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(auth_drops.load(Ordering::SeqCst), 1);
+
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_direct_connect_with_auth(
+                c"not-json".as_ptr(),
+                no_key,
+                None,
+                &auth,
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(auth_drops.load(Ordering::SeqCst), 2);
+
+        // Invalid/closed positive fd fails cleanly and runs auth_drop once on both *_fd_with_auth.
+        let closed_fd: c_int = 999_999;
+        assert_eq!(unsafe { libc::fcntl(closed_fd, libc::F_GETFD) }, -1);
+        for use_direct in [false, true] {
+            let mut err = std::ptr::null_mut();
+            let c = unsafe {
+                if use_direct {
+                    thurm_direct_connect_fd_with_auth(
+                        closed_fd,
+                        c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}"
+                            .as_ptr(),
+                        no_key,
+                        None,
+                        &auth,
+                        c"ios".as_ptr(),
+                        None,
+                        None,
+                        std::ptr::null_mut(),
+                        &mut err,
+                    )
+                } else {
+                    thurm_ssh_connect_fd_with_auth(
+                        closed_fd,
+                        c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}"
+                            .as_ptr(),
+                        no_key,
+                        None,
+                        &auth,
+                        c"ios".as_ptr(),
+                        None,
+                        None,
+                        std::ptr::null_mut(),
+                        &mut err,
+                    )
+                }
+            };
+            assert!(c.is_null());
+            assert!(!err.is_null());
+            unsafe { crate::thurm_string_free(err) };
+        }
+        assert_eq!(auth_drops.load(Ordering::SeqCst), 4);
+
+        // Structured JSON for tailscale_check_required and auth_cancelled.
+        let ssh_json = map_ssh_connect_error(&thurm_ssh::ConnectError::TailscaleCheckRequired(
+            "https://auth.example.com/check/42".into(),
+        ));
+        let ssh_val: serde_json::Value = serde_json::from_str(&ssh_json).unwrap();
+        assert_eq!(ssh_val["kind"], "tailscale_check_required");
+        assert_eq!(ssh_val["url"], "https://auth.example.com/check/42");
+
+        let direct_json = map_direct_connect_error(
+            &thurm_direct::DirectError::TailscaleCheckRequired(
+                "https://auth.example.com/check/99".into(),
+            ),
+        );
+        let direct_val: serde_json::Value = serde_json::from_str(&direct_json).unwrap();
+        assert_eq!(direct_val["kind"], "tailscale_check_required");
+        assert_eq!(direct_val["url"], "https://auth.example.com/check/99");
+
+        let cancelled = map_ssh_connect_error(&thurm_ssh::ConnectError::AuthCancelled);
+        let cancelled_val: serde_json::Value = serde_json::from_str(&cancelled).unwrap();
+        assert_eq!(cancelled_val["kind"], "auth_cancelled");
     }
 }

@@ -24,6 +24,7 @@ use thurm_proto::{
     CAP_ACTIVE_SIZE, CreatePane, Envelope, Event, LAYOUT_NO_WINDOW, PaneId, PaneInfo, PaneSize,
     ProgramMatch, Request, Response, ServerMessage, codec,
 };
+pub use thurm_ssh::{AuthCallback, AuthOptions, CancelToken};
 use thurm_ssh::{DeviceKey, Session, SessionError, Shell, ShellEvent, Target};
 use thurm_term::{EngineConfig, TermEvent, Terminal};
 
@@ -44,6 +45,9 @@ pub struct DirectTarget {
     /// The UDP port or range (`60000:61000`) for mosh, when a firewall needs it.
     #[serde(default)]
     pub mosh_ports: Option<String>,
+    /// Allow Tailscale SSH keyless (`none`) and interactive `https://` check-URL approval.
+    #[serde(default)]
+    pub allow_tailscale_ssh: bool,
 }
 
 /// How new shells reach the host.
@@ -68,6 +72,12 @@ pub enum DirectError {
     UnsupportedHostCertificate,
     /// The host does not accept the device's key.
     KeyRejected,
+    /// Tailscale SSH check mode requires interactive browser approval at this `https://` URL.
+    TailscaleCheckRequired(String),
+    /// Authentication was cancelled before completing.
+    AuthCancelled,
+    /// Authentication failed (password / interactive / non-key auth).
+    AuthFailed(String),
     Failed(String),
 }
 
@@ -87,7 +97,11 @@ impl std::fmt::Display for DirectError {
             DirectError::KeyRejected => f.write_str(
                 "the host did not accept this device's key; add it to ~/.ssh/authorized_keys there",
             ),
-            DirectError::Failed(m) => f.write_str(m),
+            DirectError::TailscaleCheckRequired(url) => {
+                write!(f, "tailscale ssh approval required: {url}")
+            }
+            DirectError::AuthCancelled => f.write_str("authentication cancelled"),
+            DirectError::AuthFailed(m) | DirectError::Failed(m) => f.write_str(m),
         }
     }
 }
@@ -101,6 +115,9 @@ impl From<SessionError> for DirectError {
             SessionError::HostKeyChanged(k) => DirectError::HostKeyChanged(k),
             SessionError::UnsupportedHostCertificate => DirectError::UnsupportedHostCertificate,
             SessionError::KeyRejected => DirectError::KeyRejected,
+            SessionError::TailscaleCheckRequired(url) => DirectError::TailscaleCheckRequired(url),
+            SessionError::AuthCancelled => DirectError::AuthCancelled,
+            SessionError::AuthFailed(m) => DirectError::AuthFailed(m),
             SessionError::Ssh(e) => DirectError::Failed(e.to_string()),
         }
     }
@@ -311,8 +328,22 @@ pub fn serve(
     target: DirectTarget,
     key: Arc<dyn DeviceKey>,
 ) -> Result<(UnixStream, Direct), DirectError> {
-    let (session, ip) = connect(&target, &key)?;
-    serve_with_session(target, key, session, Some(ip), false)
+    let auth = AuthOptions {
+        device_key: Some(key),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    serve_with_auth(target, auth)
+}
+
+/// Like [`serve`], with explicit [`AuthOptions`] (Tailscale SSH check-URL callback,
+/// cancellation token, optional device key).
+pub fn serve_with_auth(
+    target: DirectTarget,
+    auth: AuthOptions,
+) -> Result<(UnixStream, Direct), DirectError> {
+    let (session, ip) = connect_with_auth(&target, &auth, None, None)?;
+    serve_with_session(target, auth, session, Some(ip), false)
 }
 
 /// Connects to `target` over an already-connected stream socket `fd` and serves it.
@@ -324,21 +355,36 @@ pub fn serve_fd(
     target: DirectTarget,
     key: Arc<dyn DeviceKey>,
 ) -> Result<(UnixStream, Direct), DirectError> {
+    let auth = AuthOptions {
+        device_key: Some(key),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    serve_fd_with_auth(fd, target, auth)
+}
+
+/// Like [`serve_fd`], with explicit [`AuthOptions`].
+pub fn serve_fd_with_auth(
+    fd: OwnedFd,
+    target: DirectTarget,
+    auth: AuthOptions,
+) -> Result<(UnixStream, Direct), DirectError> {
     let ssh_target = Target {
         host: target.host.clone(),
         port: target.port,
         user: target.user.clone(),
         host_keys: target.host_keys.clone(),
         socket: None,
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
     };
     let session =
-        Session::connect_fd_checked_with(fd, &ssh_target, key.clone(), CONNECT_TIMEOUT, true)?;
-    serve_with_session(target, key, session, None, true)
+        Session::connect_fd_checked_with_auth(fd, &ssh_target, auth.clone(), CONNECT_TIMEOUT, true)?;
+    serve_with_session(target, auth, session, None, true)
 }
 
 fn serve_with_session(
     target: DirectTarget,
-    key: Arc<dyn DeviceKey>,
+    auth: AuthOptions,
     session: Session,
     ip: Option<IpAddr>,
     fd_backed: bool,
@@ -362,7 +408,7 @@ fn serve_with_session(
     };
     let inner = Arc::new(Inner {
         target,
-        key,
+        auth,
         fd_backed,
         session: Mutex::new(SessionSlot {
             current: Some(Arc::new(session)),
@@ -585,25 +631,48 @@ impl AuthGate {
     }
 }
 
-/// Wraps `DeviceKey` across concurrent Happy Eyeballs dials so only one candidate authenticates
-/// at a time and losing or declined dials abort before invoking `sign()`.
-struct RacingKey {
-    inner: Arc<dyn DeviceKey>,
+/// Per-candidate dial lease over [`AuthGate`], shared by [`RacingKey`] and [`RacingCallback`]
+/// so a single dial that holds the gate (e.g. after `DeviceKey` signing) never deadlocks against
+/// itself when SSH authentication falls back to `on_check_url` or interactive prompts.
+struct DialAuthLease {
     gate: Arc<AuthGate>,
     won: Arc<AtomicBool>,
     holding: AtomicBool,
-    /// This dial's connection attempt is over: a `sign()` still waiting must not prompt.
+    /// This dial's connection attempt is over: any waiting auth step must not prompt.
     abandoned: AtomicBool,
 }
 
-impl RacingKey {
-    fn new(inner: Arc<dyn DeviceKey>, gate: Arc<AuthGate>, won: Arc<AtomicBool>) -> Self {
-        Self {
-            inner,
+impl DialAuthLease {
+    fn new(gate: Arc<AuthGate>, won: Arc<AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
             gate,
             won,
             holding: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
+        })
+    }
+
+    fn acquire(&self) -> Result<(), String> {
+        if self.gate.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        if !self.holding.load(Ordering::Acquire) {
+            self.gate.acquire_for_sign(&self.won, &self.abandoned)?;
+            self.holding.store(true, Ordering::Release);
+        }
+        if self.gate.is_cancelled() {
+            if self.holding.swap(false, Ordering::AcqRel) {
+                self.gate.release_failed();
+            }
+            return Err("cancelled".into());
+        }
+        Ok(())
+    }
+
+    fn release_sign_refused(&self, err: String) {
+        if !self.abandoned.load(Ordering::Acquire) {
+            self.holding.store(false, Ordering::Release);
+            self.gate.mark_sign_refused(err);
         }
     }
 
@@ -620,11 +689,24 @@ impl RacingKey {
     }
 }
 
-impl Drop for RacingKey {
+impl Drop for DialAuthLease {
     fn drop(&mut self) {
         if self.holding.swap(false, Ordering::AcqRel) {
             self.gate.release_failed();
         }
+    }
+}
+
+/// Wraps `DeviceKey` across concurrent Happy Eyeballs dials so only one candidate authenticates
+/// at a time and losing or declined dials abort before invoking `sign()`.
+struct RacingKey {
+    inner: Arc<dyn DeviceKey>,
+    lease: Arc<DialAuthLease>,
+}
+
+impl RacingKey {
+    fn new(inner: Arc<dyn DeviceKey>, lease: Arc<DialAuthLease>) -> Self {
+        Self { inner, lease }
     }
 }
 
@@ -653,28 +735,38 @@ impl DeviceKey for RacingKey {
     }
 
     fn sign(&self, data: &[u8]) -> Result<Vec<u8>, String> {
-        if self.gate.is_cancelled() {
-            return Err("cancelled".into());
-        }
-        if !self.holding.load(Ordering::Acquire) {
-            self.gate.acquire_for_sign(&self.won, &self.abandoned)?;
-            self.holding.store(true, Ordering::Release);
-        }
-        if self.gate.is_cancelled() {
-            self.holding.store(false, Ordering::Release);
-            self.gate.release_failed();
-            return Err("cancelled".into());
-        }
+        self.lease.acquire()?;
         match self.inner.sign(data) {
             Ok(sig) => Ok(sig),
             Err(e) => {
                 // Signing refusal comes from the local device key (e.g. cancelled biometric
                 // prompt), not the remote address: cancel sibling dials instead of re-prompting.
-                self.holding.store(false, Ordering::Release);
-                self.gate.mark_sign_refused(e.clone());
+                self.lease.release_sign_refused(e.clone());
                 Err(e)
             }
         }
+    }
+}
+
+/// Wraps `AuthCallback` across concurrent Happy Eyeballs dials so only one candidate emits an
+/// interactive check-URL notification at a time and cancelled/losing dials stay silent.
+struct RacingCallback {
+    inner: Arc<dyn AuthCallback>,
+    lease: Arc<DialAuthLease>,
+}
+
+impl RacingCallback {
+    fn new(inner: Arc<dyn AuthCallback>, lease: Arc<DialAuthLease>) -> Self {
+        Self { inner, lease }
+    }
+}
+
+impl AuthCallback for RacingCallback {
+    fn on_check_url(&self, url: &str) {
+        if self.lease.acquire().is_err() {
+            return;
+        }
+        self.inner.on_check_url(url);
     }
 }
 
@@ -760,6 +852,7 @@ where
             return Some(sign_refused_error(Some(e), &msg));
         }
         match e {
+            SessionError::AuthCancelled => return Some(DirectError::AuthCancelled),
             SessionError::Ssh(s) => *last = DirectError::Failed(s.to_string()),
             other => {
                 if fatal.is_none() {
@@ -881,24 +974,35 @@ where
 /// Connects over ssh by racing the host's resolved addresses (Happy Eyeballs). The winning
 /// address is kept: mosh-server listens on the address the ssh connection reached (`-s`), so
 /// mosh goes there.
-fn connect(
+fn connect_with_auth(
     target: &DirectTarget,
-    key: &Arc<dyn DeviceKey>,
+    auth: &AuthOptions,
+    cancel: Option<Arc<AtomicBool>>,
+    gate: Option<Arc<AuthGate>>,
 ) -> Result<(Session, IpAddr), DirectError> {
-    connect_with_cancel(target, key, None, None)
+    if auth.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
+    }
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(DirectError::Failed("the connection is closing".into()));
+    }
+    let addrs = resolve_addrs(&target.host, target.port)?;
+    connect_addrs_with_auth(target, &addrs, auth, HAPPY_EYEBALLS_DELAY, cancel, gate)
 }
 
+#[allow(dead_code)]
 fn connect_with_cancel(
     target: &DirectTarget,
     key: &Arc<dyn DeviceKey>,
     cancel: Option<Arc<AtomicBool>>,
     gate: Option<Arc<AuthGate>>,
 ) -> Result<(Session, IpAddr), DirectError> {
-    if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
-        return Err(DirectError::Failed("the connection is closing".into()));
-    }
-    let addrs = resolve_addrs(&target.host, target.port)?;
-    connect_addrs_with_cancel(target, &addrs, key, HAPPY_EYEBALLS_DELAY, cancel, gate)
+    let auth = AuthOptions {
+        device_key: Some(key.clone()),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    connect_with_auth(target, &auth, cancel, gate)
 }
 
 #[allow(dead_code)]
@@ -919,8 +1023,27 @@ fn connect_addrs_with_cancel(
     cancel: Option<Arc<AtomicBool>>,
     pre_gate: Option<Arc<AuthGate>>,
 ) -> Result<(Session, IpAddr), DirectError> {
+    let auth = AuthOptions {
+        device_key: Some(key.clone()),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    connect_addrs_with_auth(target, addrs, &auth, stagger, cancel, pre_gate)
+}
+
+fn connect_addrs_with_auth(
+    target: &DirectTarget,
+    addrs: &[SocketAddr],
+    auth: &AuthOptions,
+    stagger: Duration,
+    cancel: Option<Arc<AtomicBool>>,
+    pre_gate: Option<Arc<AuthGate>>,
+) -> Result<(Session, IpAddr), DirectError> {
     if addrs.is_empty() {
         return Err(DirectError::Failed(format!("{}: no address", target.host)));
+    }
+    if auth.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
     }
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Err(DirectError::Failed("the connection is closing".into()));
@@ -933,15 +1056,18 @@ fn connect_addrs_with_cancel(
             user: target.user.clone(),
             host_keys: target.host_keys.clone(),
             socket: None,
+            allow_tailscale_ssh: target.allow_tailscale_ssh,
         };
-        let auth_key: Arc<dyn DeviceKey> = match &cancel {
-            Some(c) => Arc::new(CancelKey {
-                inner: key.clone(),
+        let mut dial_auth = auth.clone();
+        if let Some(c) = &cancel
+            && let Some(k) = dial_auth.device_key.take()
+        {
+            dial_auth.device_key = Some(Arc::new(CancelKey {
+                inner: k,
                 cancel: c.clone(),
-            }),
-            None => key.clone(),
-        };
-        return match Session::connect_checked(&t, auth_key, CONNECT_TIMEOUT) {
+            }));
+        }
+        return match Session::connect_checked_with_auth(&t, dial_auth, CONNECT_TIMEOUT, true) {
             Ok(s) => Ok((s, addr.ip())),
             Err(e) => Err(e.into()),
         };
@@ -955,7 +1081,7 @@ fn connect_addrs_with_cancel(
         })
     });
     let target = target.clone();
-    let key = key.clone();
+    let auth = auth.clone();
     let won_for_dial = won.clone();
     let gate_for_dial = gate.clone();
     race_candidates_with_cancel(
@@ -972,19 +1098,36 @@ fn connect_addrs_with_cancel(
                 user: target.user.clone(),
                 host_keys: target.host_keys.clone(),
                 socket: None,
+                allow_tailscale_ssh: target.allow_tailscale_ssh,
             };
-            let racing = Arc::new(RacingKey::new(
-                key.clone(),
-                gate_for_dial.clone(),
-                won_for_dial.clone(),
-            ));
-            let res = Session::connect_checked(&t, racing.clone(), CONNECT_TIMEOUT);
-            // A rejected key stops further prompts before this dial lets another sign: the
-            // other addresses would reject the same key.
-            if matches!(res, Err(SessionError::KeyRejected)) {
+            let mut dial_auth = auth.clone();
+            let lease = DialAuthLease::new(gate_for_dial.clone(), won_for_dial.clone());
+            let racing_key = dial_auth
+                .device_key
+                .take()
+                .map(|k| Arc::new(RacingKey::new(k, lease.clone())));
+            if let Some(rk) = &racing_key {
+                dial_auth.device_key = Some(rk.clone());
+            }
+            let racing_cb = dial_auth
+                .callback
+                .take()
+                .map(|cb| Arc::new(RacingCallback::new(cb, lease.clone())));
+            if let Some(rcb) = &racing_cb {
+                dial_auth.callback = Some(rcb.clone());
+            }
+            let res = Session::connect_checked_with_auth(&t, dial_auth, CONNECT_TIMEOUT, true);
+            // A rejected key or terminal auth answer stops further prompts before releasing gate.
+            if matches!(
+                res,
+                Err(SessionError::KeyRejected
+                    | SessionError::TailscaleCheckRequired(_)
+                    | SessionError::AuthCancelled
+                    | SessionError::AuthFailed(_))
+            ) {
                 gate_for_dial.close();
             }
-            racing.finish(res.is_ok());
+            lease.finish(res.is_ok());
             res
         },
         |session| session.disconnect(),
@@ -1162,7 +1305,7 @@ impl WakeDnsState {
 
 struct Inner {
     target: DirectTarget,
-    key: Arc<dyn DeviceKey>,
+    auth: AuthOptions,
     fd_backed: bool,
     session: Mutex<SessionSlot>,
     next_session_id: AtomicU64,
@@ -1294,7 +1437,7 @@ impl Inner {
                 }
             }
             let _gate_guard = ActiveGateGuard(self);
-            let res = connect_with_cancel(&self.target, &self.key, Some(cancel_flag), Some(gate));
+            let res = connect_with_auth(&self.target, &self.auth, Some(cancel_flag), Some(gate));
             drop(_gate_guard);
             #[cfg(test)]
             {
@@ -1963,11 +2106,15 @@ mod unit_tests {
             mode: Mode::Ssh,
             mosh_server: None,
             mosh_ports: None,
+            allow_tailscale_ssh: false,
         };
         let (ours, theirs) = UnixStream::pair().unwrap();
         let inner = Arc::new(Inner {
             target: target.clone(),
-            key: key.clone(),
+            auth: AuthOptions {
+                device_key: Some(key.clone()),
+                ..Default::default()
+            },
             fd_backed: false,
             session: Mutex::new(SessionSlot {
                 current: None,
@@ -2013,11 +2160,8 @@ mod unit_tests {
                 gate,
                 Some(cancel_flag),
                 move |addr| {
-                    let racing = Arc::new(RacingKey::new(
-                        key_for_dial.clone(),
-                        gate_for_dial.clone(),
-                        won_for_dial.clone(),
-                    ));
+                    let lease = DialAuthLease::new(gate_for_dial.clone(), won_for_dial.clone());
+                    let racing = Arc::new(RacingKey::new(key_for_dial.clone(), lease));
                     if addr.port() == 1 {
                         let _ = started_tx.send(());
                         let _ = release_for_dial.lock().recv();

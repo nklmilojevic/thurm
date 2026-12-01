@@ -440,3 +440,348 @@ fn connect_fd_works_over_unix_socketpair_and_validates_keys() {
     assert!(matches!(r, Err(SessionError::Ssh(SshError::Transient(_)))));
     assert!(start.elapsed() < Duration::from_secs(10));
 }
+
+#[test]
+fn tailscale_check_url_validation_requires_https_and_host() {
+    assert_eq!(
+        extract_https_check_url("Visit https://auth.example.com/check/abc?x=1.\n"),
+        Some("https://auth.example.com/check/abc?x=1".to_owned())
+    );
+    assert_eq!(
+        extract_https_check_url("Approve at (https://auth.example.com:8443/ok)"),
+        Some("https://auth.example.com:8443/ok".to_owned())
+    );
+    assert_eq!(
+        extract_https_check_url("Approve at https://[fd7a:115c:a1e0::1]"),
+        Some("https://[fd7a:115c:a1e0::1]".to_owned())
+    );
+    assert_eq!(
+        extract_https_check_url("Approve at [https://[fd7a:115c:a1e0::1]]."),
+        Some("https://[fd7a:115c:a1e0::1]".to_owned())
+    );
+    assert_eq!(
+        extract_https_check_url("Approve at [https://auth.example.com/ok]"),
+        Some("https://auth.example.com/ok".to_owned())
+    );
+    for bad in [
+        "http://auth.example.com/check/1",
+        "http://evil.example/?next=https://auth.example.com/check/1",
+        "prefixhttps://auth.example.com/check/1",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "thurm://pair?d=123",
+        "https://",
+        "https:///nohost",
+        "https://user:pass@auth.example.com/ok",
+        "https://auth.example.com/\x07bell",
+    ] {
+        assert_eq!(extract_https_check_url(bad), None, "should reject {bad:?}");
+    }
+}
+
+#[test]
+fn allow_tailscale_ssh_gates_none_and_supports_check_url_and_cancel() {
+    use crate::testing::CheckUrlKbi;
+
+    struct RecordingAuth {
+        urls: Mutex<Vec<String>>,
+    }
+    impl AuthCallback for RecordingAuth {
+        fn on_check_url(&self, url: &str) {
+            self.urls.lock().unwrap().push(url.to_owned());
+        }
+    }
+
+    let key = TestKey::new(1);
+
+    // 1. Server accepts `none` only (rejects publickey).
+    // With default `allow_tailscale_ssh = false`, connection MUST fail with KeyRejected.
+    let none_server = serve_with(
+        &key,
+        Options {
+            accept_none: true,
+            reject_publickey: true,
+            ..Default::default()
+        },
+    );
+    let mut t = target(&none_server);
+    assert!(!t.allow_tailscale_ssh);
+    match Session::connect_checked(&t, key.clone(), Duration::from_secs(5)) {
+        Err(SessionError::KeyRejected) => {}
+        Err(e) => panic!("expected KeyRejected, got {e}"),
+        Ok(_) => panic!("none-only server must not succeed when allow_tailscale_ssh is false"),
+    }
+
+    // With `allow_tailscale_ssh = true` (and even keyless `device_key: None`), `none` succeeds.
+    t.allow_tailscale_ssh = true;
+    let session = Session::connect_checked_with_auth(
+        &t,
+        AuthOptions {
+            device_key: None,
+            allow_tailscale_ssh: true,
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        session
+            .run("echo keyless-ok", &[], None, Duration::from_secs(5))
+            .unwrap(),
+        "keyless-ok\n"
+    );
+
+    // 2. Tailscale check mode via InfoRequest.instructions:
+    //    - With callback: emits URL and succeeds in-band.
+    //    - Without callback: returns TailscaleCheckRequired(url).
+    let check_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            check_url_kbi: Some(CheckUrlKbi {
+                name: "Check".into(),
+                instructions: "Open https://auth.example.com/check/inst1 to approve.".into(),
+                prompts: vec![],
+                approve: true,
+                delay: Duration::ZERO,
+            }),
+            ..Default::default()
+        },
+    );
+    let mut t_check = target(&check_server);
+    t_check.allow_tailscale_ssh = true;
+    let rec = Arc::new(RecordingAuth {
+        urls: Mutex::new(Vec::new()),
+    });
+    let session = Session::connect_checked_with_auth(
+        &t_check,
+        AuthOptions {
+            allow_tailscale_ssh: true,
+            callback: Some(rec.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    )
+    .unwrap();
+    drop(session);
+    assert_eq!(
+        *rec.urls.lock().unwrap(),
+        vec!["https://auth.example.com/check/inst1".to_owned()]
+    );
+
+    match Session::connect_checked_with_auth(
+        &t_check,
+        AuthOptions {
+            allow_tailscale_ssh: true,
+            callback: None,
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    ) {
+        Err(SessionError::TailscaleCheckRequired(url)) => {
+            assert_eq!(url, "https://auth.example.com/check/inst1");
+        }
+        Err(e) => panic!("expected TailscaleCheckRequired, got {e}"),
+        Ok(_) => panic!("expected TailscaleCheckRequired without callback"),
+    }
+
+    // 3. Check URL extracted from `auth_banner` even when KBI instructions are empty.
+    let banner_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            auth_banner: Some("Approval needed: https://auth.example.com/check/banner1\n".into()),
+            check_url_kbi: Some(CheckUrlKbi {
+                name: String::new(),
+                instructions: String::new(),
+                prompts: vec![],
+                approve: true,
+                delay: Duration::ZERO,
+            }),
+            ..Default::default()
+        },
+    );
+    let mut t_banner = target(&banner_server);
+    t_banner.allow_tailscale_ssh = true;
+    let rec_banner = Arc::new(RecordingAuth {
+        urls: Mutex::new(Vec::new()),
+    });
+    Session::connect_checked_with_auth(
+        &t_banner,
+        AuthOptions {
+            allow_tailscale_ssh: true,
+            callback: Some(rec_banner.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        *rec_banner.urls.lock().unwrap(),
+        vec!["https://auth.example.com/check/banner1".to_owned()]
+    );
+
+    // 4. Non-HTTPS URL in banner/KBI is rejected and never triggers callback or password prompt.
+    let insecure_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            auth_banner: Some("Visit http://auth.example.com/insecure".into()),
+            check_url_kbi: Some(CheckUrlKbi {
+                name: String::new(),
+                instructions: "javascript:alert(1)".into(),
+                prompts: vec![("Password: ".into(), false)],
+                approve: true,
+                delay: Duration::ZERO,
+            }),
+            ..Default::default()
+        },
+    );
+    let mut t_insecure = target(&insecure_server);
+    t_insecure.allow_tailscale_ssh = true;
+    let rec_insecure = Arc::new(RecordingAuth {
+        urls: Mutex::new(Vec::new()),
+    });
+    let res = Session::connect_checked_with_auth(
+        &t_insecure,
+        AuthOptions {
+            device_key: Some(key.clone()),
+            allow_tailscale_ssh: true,
+            callback: Some(rec_insecure.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    );
+    assert!(matches!(res, Err(SessionError::KeyRejected)));
+    assert!(rec_insecure.urls.lock().unwrap().is_empty());
+
+    // 5. CancelToken aborts a blocked check-URL approval immediately without deadlock.
+    let slow_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            check_url_kbi: Some(CheckUrlKbi {
+                name: "Check".into(),
+                instructions: "https://auth.example.com/check/slow".into(),
+                prompts: vec![],
+                approve: true,
+                delay: Duration::from_secs(30),
+            }),
+            ..Default::default()
+        },
+    );
+    let mut t_slow = target(&slow_server);
+    t_slow.allow_tailscale_ssh = true;
+    let cancel = CancelToken::new();
+    let cancel_bg = cancel.clone();
+    let (saw_url_tx, saw_url_rx) = std::sync::mpsc::channel();
+    struct NotifyAuth(std::sync::mpsc::Sender<String>);
+    impl AuthCallback for NotifyAuth {
+        fn on_check_url(&self, url: &str) {
+            let _ = self.0.send(url.to_owned());
+        }
+    }
+    let starter = std::thread::spawn(move || {
+        saw_url_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel_bg.cancel();
+    });
+    let start = std::time::Instant::now();
+    let res = Session::connect_checked_with_auth(
+        &t_slow,
+        AuthOptions {
+            allow_tailscale_ssh: true,
+            callback: Some(Arc::new(NotifyAuth(saw_url_tx))),
+            cancel: Some(cancel),
+            check_timeout: Some(Duration::from_secs(30)),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    );
+    starter.join().unwrap();
+    assert!(matches!(res, Err(SessionError::AuthCancelled)));
+    assert!(start.elapsed() < Duration::from_secs(5));
+
+    // 6. When `allow_tailscale_ssh = false`, an `auth_banner` containing an `https://` URL must
+    //    NOT invoke `on_check_url` or return `TailscaleCheckRequired`.
+    let standard_banner_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            auth_banner: Some(
+                "Authorized users only. Notice: https://banner.example.com/notice".into(),
+            ),
+            ..Default::default()
+        },
+    );
+    let t_std = target(&standard_banner_server);
+    assert!(!t_std.allow_tailscale_ssh);
+    let rec_std = Arc::new(RecordingAuth {
+        urls: Mutex::new(Vec::new()),
+    });
+    match Session::connect_checked_with_auth(
+        &t_std,
+        AuthOptions {
+            device_key: Some(key.clone()),
+            allow_tailscale_ssh: false,
+            callback: Some(rec_std.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    ) {
+        Err(SessionError::KeyRejected) => {}
+        Err(e) => panic!("expected KeyRejected when allow_tailscale_ssh=false, got {e}"),
+        Ok(_) => panic!("expected KeyRejected when allow_tailscale_ssh=false, got Ok"),
+    }
+    assert!(
+        rec_std.urls.lock().unwrap().is_empty(),
+        "on_check_url must not be called when allow_tailscale_ssh=false"
+    );
+
+    // 7. Non-empty KBI prompts (even when containing an https:// URL or paired with an
+    //    instructions URL) must NEVER trigger `on_check_url` or receive empty-string answers.
+    let prompt_url_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            check_url_kbi: Some(CheckUrlKbi {
+                name: "Interactive".into(),
+                instructions: "https://auth.example.com/check/should-not-fire".into(),
+                prompts: vec![("Enter token (https://auth.example.com/trap): ".into(), false)],
+                approve: true,
+                delay: Duration::ZERO,
+            }),
+            ..Default::default()
+        },
+    );
+    let mut t_prompt_url = target(&prompt_url_server);
+    t_prompt_url.allow_tailscale_ssh = true;
+    let rec_prompt_url = Arc::new(RecordingAuth {
+        urls: Mutex::new(Vec::new()),
+    });
+    match Session::connect_checked_with_auth(
+        &t_prompt_url,
+        AuthOptions {
+            device_key: Some(TestKey::new(1)),
+            allow_tailscale_ssh: true,
+            callback: Some(rec_prompt_url.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    ) {
+        Err(SessionError::KeyRejected) => {}
+        Err(e) => panic!("expected KeyRejected for non-empty KBI prompt, got {e}"),
+        Ok(_) => panic!("non-empty KBI prompt must not auto-answer with empty strings"),
+    }
+    assert!(
+        rec_prompt_url.urls.lock().unwrap().is_empty(),
+        "on_check_url must not fire when KBI InfoRequest carries interactive prompts"
+    );
+}

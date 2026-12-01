@@ -672,16 +672,45 @@ typedef struct {
  * `thurm_disconnect`). */
 typedef void (*thurm_key_drop_cb)(void *ctx);
 
+/* Cancellation handle for in-flight connects and interactive SSH authentication.
+ * Thread-safe and non-blocking to cancel. `thurm_cancel_token_free` must only be called after
+ * any connect call borrowing `token` has returned. */
+typedef struct thurm_cancel_token thurm_cancel_token;
+thurm_cancel_token *thurm_cancel_token_new(void);
+void thurm_cancel_token_cancel(thurm_cancel_token *token);
+void thurm_cancel_token_free(thurm_cancel_token *token);
+
+/* Non-blocking notification invoked on a background connect thread when Tailscale SSH supplies
+ * a validated `https://` check/approval URL. Return promptly after dispatching UI presentation;
+ * the SSH session remains open while awaiting approval or `cancel`. */
+typedef void (*thurm_auth_url_cb)(void *auth_ctx, const char *url);
+
+/* Optional teardown hook for `thurm_ssh_auth.auth_ctx`, invoked once when Rust releases its
+ * last reference (including early validation errors and detached auth threads). */
+typedef void (*thurm_auth_drop_cb)(void *auth_ctx);
+
+/* Authentication options for `thurm_ssh_connect*_with_auth` and
+ * `thurm_direct_connect*_with_auth`. Zero-initialize before setting fields. */
+typedef struct {
+    void *auth_ctx;
+    thurm_auth_drop_cb auth_drop;
+    thurm_auth_url_cb on_check_url;
+    const thurm_cancel_token *cancel;
+    bool allow_tailscale_ssh;
+    bool skip_device_key;
+} thurm_ssh_auth;
+
 /* Connect to a paired host's daemon as a mobile client: ssh (host keys pinned), start the
  * daemon when none runs, Hello. `target_json`:
  *   {"host":"mac.tailnet.ts.net","port":22,"user":"me","host_keys":["SHA256:..."],
- *    "socket":null}
+ *    "socket":null,"allow_tailscale_ssh"?:false}
  * Blocks while connecting: call it off the main thread. Returns NULL on failure with `err`
- * set (free it): JSON {"kind","message","fingerprint"?}, `kind` being "key_rejected" (the host
- * does not have the device's key yet), "not_installed" (no thurm there), "unknown_host_key"
+ * set (free it): JSON {"kind","message","fingerprint"?,"url"?}, `kind` being "key_rejected" (the
+ * host does not have the device's key yet), "not_installed" (no thurm there), "unknown_host_key"
  * (unpinned target; with "fingerprint" set), "host_key_changed" (with "fingerprint" set to the
  * key the host presented), "unsupported_host_key" (host presented an OpenSSH certificate, no
- * fingerprint), "protocol_mismatch" or "failed".
+ * fingerprint), "tailscale_check_required" (with "url" set), "auth_cancelled", "auth_failed",
+ * "protocol_mismatch" or "failed".
  * Otherwise a client used like thurm_connect's. thurm_disconnect also closes the ssh session. */
 thurm_client *thurm_ssh_connect(const char *target_json, thurm_device_key key,
                                 const char *client_name, thurm_event_cb on_event,
@@ -690,6 +719,10 @@ thurm_client *thurm_ssh_connect_with_key_drop(const char *target_json, thurm_dev
                                               thurm_key_drop_cb key_drop,
                                               const char *client_name, thurm_event_cb on_event,
                                               thurm_frame_cb on_frame, void *ctx, char **err);
+thurm_client *thurm_ssh_connect_with_auth(const char *target_json, thurm_device_key key,
+                                          thurm_key_drop_cb key_drop, const thurm_ssh_auth *auth,
+                                          const char *client_name, thurm_event_cb on_event,
+                                          thurm_frame_cb on_frame, void *ctx, char **err);
 
 /* Like `thurm_ssh_connect` / `thurm_ssh_connect_with_key_drop`, over an already-connected
  * stream socket `fd` (for example from an embedded Tailscale dial). Takes ownership of `fd`
@@ -704,6 +737,11 @@ thurm_client *thurm_ssh_connect_fd_with_key_drop(int fd, const char *target_json
                                                  const char *client_name,
                                                  thurm_event_cb on_event,
                                                  thurm_frame_cb on_frame, void *ctx, char **err);
+thurm_client *thurm_ssh_connect_fd_with_auth(int fd, const char *target_json,
+                                             thurm_device_key key, thurm_key_drop_cb key_drop,
+                                             const thurm_ssh_auth *auth, const char *client_name,
+                                             thurm_event_cb on_event, thurm_frame_cb on_frame,
+                                             void *ctx, char **err);
 
 /* The device key as an authorized_keys line ending in `comment`, for pairing. Free the result;
  * NULL when the key is unusable. */
@@ -764,6 +802,11 @@ thurm_client *thurm_direct_connect_with_key_drop(const char *target_json, thurm_
                                                  thurm_key_drop_cb key_drop,
                                                  const char *client_name, thurm_event_cb on_event,
                                                  thurm_frame_cb on_frame, void *ctx, char **err);
+thurm_client *thurm_direct_connect_with_auth(const char *target_json, thurm_device_key key,
+                                             thurm_key_drop_cb key_drop,
+                                             const thurm_ssh_auth *auth, const char *client_name,
+                                             thurm_event_cb on_event, thurm_frame_cb on_frame,
+                                             void *ctx, char **err);
 
 /* Like `thurm_direct_connect` / `thurm_direct_connect_with_key_drop`, over an already-connected
  * stream socket `fd` (for example from an embedded Tailscale dial). Takes ownership of `fd`
@@ -777,6 +820,11 @@ thurm_client *thurm_direct_connect_fd_with_key_drop(int fd, const char *target_j
                                                     const char *client_name,
                                                     thurm_event_cb on_event,
                                                     thurm_frame_cb on_frame, void *ctx, char **err);
+thurm_client *thurm_direct_connect_fd_with_auth(int fd, const char *target_json,
+                                                thurm_device_key key, thurm_key_drop_cb key_drop,
+                                                const thurm_ssh_auth *auth,
+                                                const char *client_name, thurm_event_cb on_event,
+                                                thurm_frame_cb on_frame, void *ctx, char **err);
 
 /* The network changed or the app came back to the foreground: a client of
  * thurm_direct_connect moves its mosh sessions to new sockets at once. Does nothing for other
