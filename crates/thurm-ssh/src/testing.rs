@@ -49,6 +49,16 @@ pub fn host_key() -> PrivateKey {
     .unwrap()
 }
 
+/// An unencrypted Ed25519 `(PublicKey, OpenSSH PEM)` pair for tests.
+pub fn ed25519_keypair(seed: [u8; 32]) -> (PublicKey, String) {
+    let pk = PrivateKey::new(KeypairData::Ed25519(Ed25519Keypair::from_seed(&seed)), "test").unwrap();
+    let pem = pk
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .unwrap()
+        .to_string();
+    (pk.public_key().clone(), pem)
+}
+
 #[derive(Clone)]
 struct Server {
     allowed: PublicKey,
@@ -71,6 +81,15 @@ pub struct CheckUrlKbi {
     pub delay: Duration,
 }
 
+/// Interactive `keyboard-interactive` challenge simulation for [`Options::kbi_challenge`].
+#[derive(Clone, Default)]
+pub struct KbiChallenge {
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<(String, bool)>,
+    pub expected_answers: Vec<String>,
+}
+
 /// How a [`serve_with`] server differs from [`serve`]'s.
 #[derive(Clone, Default)]
 pub struct Options {
@@ -86,10 +105,21 @@ pub struct Options {
     pub accept_none: bool,
     /// Reject all `publickey` authentication attempts.
     pub reject_publickey: bool,
+    /// Additional accepted public keys (e.g. imported Ed25519/ECDSA keys).
+    pub allowed_public_keys: Vec<PublicKey>,
+    /// Optional accepted password for `password` authentication.
+    pub password: Option<String>,
     /// Optional SSH `USERAUTH_BANNER` sent on first auth attempt.
     pub auth_banner: Option<String>,
     /// Optional `keyboard-interactive` flow simulating Tailscale SSH check mode.
     pub check_url_kbi: Option<CheckUrlKbi>,
+    /// Optional `keyboard-interactive` prompt/answer challenge (e.g. PAM or 2FA).
+    pub kbi_challenge: Option<KbiChallenge>,
+    /// Stub `thurm remote-info` and `thurmd --daemonize --socket` exec probes so `connect` /
+    /// `connect_fd` can reach a test daemon socket without requiring an installed binary.
+    pub stub_remote_daemon: bool,
+    /// Optional server SSH compression preference list override.
+    pub compression: Option<Vec<russh::compression::Name>>,
 }
 
 impl server::Handler for Server {
@@ -103,14 +133,22 @@ impl server::Handler for Server {
         if self.opts.accept_none {
             return Ok(Auth::Accept);
         }
-        if self.opts.check_url_kbi.is_some() {
-            let methods = if self.opts.reject_publickey {
-                MethodSet::from(&[MethodKind::KeyboardInteractive][..])
-            } else {
-                MethodSet::from(&[MethodKind::PublicKey, MethodKind::KeyboardInteractive][..])
-            };
+        if self.opts.check_url_kbi.is_some()
+            || self.opts.password.is_some()
+            || self.opts.kbi_challenge.is_some()
+        {
+            let mut methods = Vec::new();
+            if !self.opts.reject_publickey {
+                methods.push(MethodKind::PublicKey);
+            }
+            if self.opts.password.is_some() {
+                methods.push(MethodKind::Password);
+            }
+            if self.opts.check_url_kbi.is_some() || self.opts.kbi_challenge.is_some() {
+                methods.push(MethodKind::KeyboardInteractive);
+            }
             return Ok(Auth::Reject {
-                proceed_with_methods: Some(methods),
+                proceed_with_methods: Some(MethodSet::from(methods.as_slice())),
                 partial_success: false,
             });
         }
@@ -125,10 +163,24 @@ impl server::Handler for Server {
         if self.opts.reject_publickey {
             return Ok(Auth::reject());
         }
-        Ok(if key.public_key.key_data() == self.allowed.key_data() {
+        let data = key.public_key.key_data();
+        let accepted = data == self.allowed.key_data()
+            || self
+                .opts
+                .allowed_public_keys
+                .iter()
+                .any(|k| k.key_data() == data);
+        Ok(if accepted {
             Auth::Accept
         } else {
             Auth::reject()
+        })
+    }
+
+    async fn auth_password(&mut self, _: &str, password: &str) -> Result<Auth, Self::Error> {
+        Ok(match &self.opts.password {
+            Some(expected) if expected == password => Auth::Accept,
+            _ => Auth::reject(),
         })
     }
 
@@ -138,29 +190,51 @@ impl server::Handler for Server {
         _: &str,
         response: Option<server::Response<'a>>,
     ) -> Result<Auth, Self::Error> {
-        let Some(kbi) = self.opts.check_url_kbi.clone() else {
-            return Ok(Auth::reject());
-        };
-        if response.is_none() {
-            let prompts: Vec<(Cow<'static, str>, bool)> = kbi
-                .prompts
-                .into_iter()
-                .map(|(p, echo)| (Cow::Owned(p), echo))
-                .collect();
-            return Ok(Auth::Partial {
-                name: Cow::Owned(kbi.name),
-                instructions: Cow::Owned(kbi.instructions),
-                prompts: Cow::Owned(prompts),
+        if let Some(kbi) = self.opts.check_url_kbi.clone() {
+            if response.is_none() {
+                let prompts: Vec<(Cow<'static, str>, bool)> = kbi
+                    .prompts
+                    .into_iter()
+                    .map(|(p, echo)| (Cow::Owned(p), echo))
+                    .collect();
+                return Ok(Auth::Partial {
+                    name: Cow::Owned(kbi.name),
+                    instructions: Cow::Owned(kbi.instructions),
+                    prompts: Cow::Owned(prompts),
+                });
+            }
+            if !kbi.delay.is_zero() {
+                tokio::time::sleep(kbi.delay).await;
+            }
+            return Ok(if kbi.approve {
+                Auth::Accept
+            } else {
+                Auth::reject()
             });
         }
-        if !kbi.delay.is_zero() {
-            tokio::time::sleep(kbi.delay).await;
+        if let Some(ch) = self.opts.kbi_challenge.clone() {
+            let Some(resp) = response else {
+                let prompts: Vec<(Cow<'static, str>, bool)> = ch
+                    .prompts
+                    .into_iter()
+                    .map(|(p, echo)| (Cow::Owned(p), echo))
+                    .collect();
+                return Ok(Auth::Partial {
+                    name: Cow::Owned(ch.name),
+                    instructions: Cow::Owned(ch.instructions),
+                    prompts: Cow::Owned(prompts),
+                });
+            };
+            let answers: Vec<String> = resp
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .collect();
+            return Ok(if answers == ch.expected_answers {
+                Auth::Accept
+            } else {
+                Auth::reject()
+            });
         }
-        Ok(if kbi.approve {
-            Auth::Accept
-        } else {
-            Auth::reject()
-        })
+        Ok(Auth::reject())
     }
 
     async fn channel_open_session(
@@ -179,10 +253,23 @@ impl server::Handler for Server {
         data: &[u8],
         session: &mut ServerSession,
     ) -> Result<(), Self::Error> {
+        let cmd = String::from_utf8_lossy(data).into_owned();
+        if self.opts.stub_remote_daemon
+            && (cmd.contains("thurm remote-info") || cmd.contains("--daemonize --socket"))
+        {
+            session.channel_success(channel)?;
+            if cmd.contains("thurm remote-info") {
+                session.data(channel, b"os=Linux\narch=x86_64\nhome=/tmp\n".to_vec())?;
+            }
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)?;
+            return Ok(());
+        }
         session.channel_success(channel)?;
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
-            .arg(String::from_utf8_lossy(data).into_owned())
+            .arg(cmd)
             .env("SHELL", "/bin/sh")
             .output()
             .unwrap();
@@ -379,10 +466,18 @@ pub fn serve_with(device: &TestKey, opts: Options) -> TestServer {
     let seen = sizes.clone();
     let exits = Arc::new(Mutex::new(Vec::new()));
     let ended = exits.clone();
+    let preferred = match &opts.compression {
+        Some(list) => russh::Preferred {
+            compression: Cow::Owned(list.clone()),
+            ..russh::Preferred::DEFAULT
+        },
+        None => russh::Preferred::DEFAULT,
+    };
     let config = Arc::new(server::Config {
         keys: vec![host_key()],
         auth_rejection_time: Duration::from_millis(10),
         nodelay: true,
+        preferred,
         ..Default::default()
     });
     let server_allowed = allowed.clone();
@@ -433,5 +528,6 @@ pub fn target(server: &TestServer) -> Target {
         ],
         socket: None,
         allow_tailscale_ssh: false,
+        ssh_compression: None,
     }
 }

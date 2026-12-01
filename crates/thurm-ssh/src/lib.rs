@@ -20,8 +20,9 @@ use std::time::Duration;
 
 use russh::client::{self, AuthResult, Handle, KeyboardInteractiveAuthResponse};
 use russh::compression;
+use russh::keys::ssh_key::Algorithm;
 use russh::keys::ssh_key::public::{EcdsaPublicKey, KeyData};
-use russh::keys::{HashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{ChannelMsg, Disconnect, MethodKind, MethodSet, Preferred};
 use thurm_client::{Client, ClientError};
 use thurm_proto::Event;
@@ -53,6 +54,10 @@ pub struct Target {
     /// Defaults to `false` so managed hosts keep the device key mandatory unless opted in.
     #[serde(default)]
     pub allow_tailscale_ssh: bool,
+    /// Optional SSH transport compression override (`Some(true)` enables delayed zlib and omits
+    /// `CAP_DEFLATE`/`CAP_DEFLATE_V2`; `None`/`Some(false)` keeps SSH transport uncompressed).
+    #[serde(default)]
+    pub ssh_compression: Option<bool>,
 }
 
 /// The device's public key in `authorized_keys` form, for pairing.
@@ -251,15 +256,145 @@ impl CancelToken {
     }
 }
 
-/// Interactive authentication callbacks for [`AuthOptions`].
+fn zeroize_slice(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `bytes` is exclusively borrowed; volatile zeroing prevents dead-store removal.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// UTF-8 secret string zeroized on drop and redacted in [`Debug`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    pub fn from_utf8(bytes: &[u8]) -> Result<Self, std::str::Utf8Error> {
+        let s = std::str::from_utf8(bytes)?;
+        Ok(Self(s.to_owned()))
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is exclusively owned in `drop`; overwriting its buffer before freeing
+        // preserves UTF-8 validity (all zeroes are valid ASCII).
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        zeroize_slice(bytes);
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Secret byte buffer zeroized on drop and redacted in [`Debug`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretBytes(Vec<u8>);
+
+impl SecretBytes {
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Drop for SecretBytes {
+    fn drop(&mut self) {
+        zeroize_slice(&mut self.0);
+    }
+}
+
+impl std::fmt::Debug for SecretBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Interactive prompt category passed to [`AuthCallback::on_prompt`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptKind {
+    Password,
+    KeyboardInteractive,
+    Passphrase,
+}
+
+impl PromptKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PromptKind::Password => "password",
+            PromptKind::KeyboardInteractive => "keyboard_interactive",
+            PromptKind::Passphrase => "passphrase",
+        }
+    }
+}
+
+/// Single prompt line inside [`PromptRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptItem {
+    pub prompt: String,
+    pub echo: bool,
+}
+
+/// Interactive authentication request passed to [`AuthCallback::on_prompt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptRequest {
+    pub kind: PromptKind,
+    pub name: String,
+    pub instructions: String,
+    pub prompts: Vec<PromptItem>,
+}
+
+/// Result of [`AuthCallback::on_prompt`].
+#[derive(Debug)]
+pub enum PromptOutcome {
+    /// The callback does not support interactive prompting (for example, an
+    /// `on_check_url`-only handler); proceed as if no prompt callback were present.
+    Unsupported,
+    /// Interactive prompting was presented to the user and cancelled.
+    Cancelled,
+    /// Interactive prompting succeeded with answers matching `request.prompts.len()`.
+    Answered(Vec<SecretString>),
+}
+
+/// Interactive authentication callbacks for [`AuthOptions`] and [`DirectAuth`].
 pub trait AuthCallback: Send + Sync + 'static {
+    /// Whether this callback handles Tailscale SSH `https://` check-URL notifications.
+    fn supports_check_url(&self) -> bool {
+        true
+    }
+
     /// Non-blocking notification invoked when Tailscale SSH supplies a validated `https://`
     /// check/approval URL while the SSH session stays open awaiting approval.
     fn on_check_url(&self, _url: &str) {}
+
+    /// Whether this callback handles synchronous interactive prompts via [`Self::on_prompt`].
+    fn supports_prompt(&self) -> bool {
+        false
+    }
+
+    /// Synchronous interactive prompt called on a background connect thread for password,
+    /// `keyboard-interactive`, or encrypted-key passphrase prompts.
+    fn on_prompt(&self, _request: PromptRequest) -> PromptOutcome {
+        PromptOutcome::Unsupported
+    }
 }
 
 /// Authentication configuration for [`Session::connect_checked_with_auth`] and
-/// [`connect_with_auth`].
+/// [`connect_with_auth`]. Managed `.ssh` hosts do not accept passwords or imported PEM keys.
 #[derive(Clone, Default)]
 pub struct AuthOptions {
     pub device_key: Option<Arc<dyn DeviceKey>>,
@@ -268,6 +403,348 @@ pub struct AuthOptions {
     pub callback: Option<Arc<dyn AuthCallback>>,
     pub cancel: Option<Arc<CancelToken>>,
     pub check_timeout: Option<Duration>,
+}
+
+impl std::fmt::Debug for AuthOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthOptions")
+            .field("has_device_key", &self.device_key.is_some())
+            .field("allow_tailscale_ssh", &self.allow_tailscale_ssh)
+            .field("skip_device_key", &self.skip_device_key)
+            .field("has_callback", &self.callback.is_some())
+            .field("has_cancel", &self.cancel.is_some())
+            .field("check_timeout", &self.check_timeout)
+            .finish()
+    }
+}
+
+/// Direct-host authentication credentials (never accepted on managed `.ssh` hosts).
+#[derive(Clone, Default)]
+pub struct DirectAuth {
+    pub base: AuthOptions,
+    pub password: Option<SecretString>,
+    pub private_key: Option<Arc<PrivateKey>>,
+    pub private_key_pem: Option<SecretBytes>,
+    pub key_passphrase: Option<SecretString>,
+}
+
+impl From<AuthOptions> for DirectAuth {
+    fn from(base: AuthOptions) -> Self {
+        Self {
+            base,
+            ..Default::default()
+        }
+    }
+}
+
+impl std::fmt::Debug for DirectAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectAuth")
+            .field("base", &self.base)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "private_key",
+                &self
+                    .private_key
+                    .as_ref()
+                    .map(|k| k.public_key().fingerprint(HashAlg::Sha256).to_string()),
+            )
+            .field(
+                "private_key_pem",
+                &self.private_key_pem.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "key_passphrase",
+                &self.key_passphrase.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Public metadata extracted from a validated Ed25519 or ECDSA private key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateKeyInfo {
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub public_key: String,
+}
+
+/// Why parsing or validating a user-supplied private key failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrivateKeyError {
+    PassphraseRequired,
+    BadPassphrase,
+    UnsupportedKey(String),
+    InvalidKey(String),
+}
+
+impl PrivateKeyError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PrivateKeyError::PassphraseRequired => "passphrase_required",
+            PrivateKeyError::BadPassphrase => "bad_passphrase",
+            PrivateKeyError::UnsupportedKey(_) => "unsupported_key",
+            PrivateKeyError::InvalidKey(_) => "invalid_key",
+        }
+    }
+}
+
+impl std::fmt::Display for PrivateKeyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrivateKeyError::PassphraseRequired => {
+                f.write_str("private key is encrypted and requires a passphrase")
+            }
+            PrivateKeyError::BadPassphrase => f.write_str("incorrect private key passphrase"),
+            PrivateKeyError::UnsupportedKey(m) | PrivateKeyError::InvalidKey(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for PrivateKeyError {}
+
+impl From<PrivateKeyError> for SessionError {
+    fn from(e: PrivateKeyError) -> Self {
+        match e {
+            PrivateKeyError::PassphraseRequired => SessionError::PassphraseRequired,
+            PrivateKeyError::BadPassphrase => SessionError::BadPassphrase,
+            PrivateKeyError::UnsupportedKey(m) => SessionError::UnsupportedKey(m),
+            PrivateKeyError::InvalidKey(m) => SessionError::InvalidKey(m),
+        }
+    }
+}
+
+fn pem_looks_encrypted(pem: &str) -> bool {
+    if pem.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") || pem.contains("Proc-Type: 4,ENCRYPTED")
+    {
+        return true;
+    }
+    if pem.trim_start().starts_with("PuTTY-User-Key-File-") {
+        return pem
+            .lines()
+            .find_map(|l| l.strip_prefix("Encryption:"))
+            .is_some_and(|enc| enc.trim() != "none");
+    }
+    if let Ok(pk) = PrivateKey::from_openssh(pem.as_bytes()) {
+        return pk.is_encrypted();
+    }
+    false
+}
+
+fn decode_supported_private_key(
+    pem: &[u8],
+    passphrase: Option<&[u8]>,
+) -> Result<PrivateKey, PrivateKeyError> {
+    let pem_str = std::str::from_utf8(pem)
+        .map_err(|_| PrivateKeyError::InvalidKey("private key must be UTF-8 PEM".into()))?;
+    if pem_str.trim().is_empty() {
+        return Err(PrivateKeyError::InvalidKey("empty private key".into()));
+    }
+    let pass_secret = match passphrase {
+        Some(p) => Some(
+            SecretString::from_utf8(p)
+                .map_err(|_| PrivateKeyError::BadPassphrase)?,
+        ),
+        None => None,
+    };
+    let pass_opt = pass_secret.as_ref().map(SecretString::expose);
+    let encrypted = pem_looks_encrypted(pem_str);
+
+    let decoded = match russh::keys::decode_secret_key(pem_str, pass_opt) {
+        Ok(pk) => Ok(pk),
+        Err(first_err) => {
+            if pass_opt.is_some() && !encrypted {
+                // Unencrypted PKCS#8 keys reject `Some(passphrase)` in russh::keys; retry with `None`.
+                russh::keys::decode_secret_key(pem_str, None).map_err(|_| first_err)
+            } else {
+                Err(first_err)
+            }
+        }
+    };
+
+    let pk = match decoded {
+        Ok(pk) => pk,
+        Err(russh::keys::Error::UnsupportedKeyType {
+            key_type_string, ..
+        }) => {
+            return Err(PrivateKeyError::UnsupportedKey(format!(
+                "unsupported SSH key type: {key_type_string}"
+            )));
+        }
+        Err(russh::keys::Error::UnknownAlgorithm(oid)) => {
+            return Err(PrivateKeyError::UnsupportedKey(format!(
+                "unsupported SSH key algorithm: {oid}"
+            )));
+        }
+        Err(russh::keys::Error::KeyIsEncrypted) => {
+            return Err(if pass_opt.is_none() {
+                PrivateKeyError::PassphraseRequired
+            } else {
+                PrivateKeyError::BadPassphrase
+            });
+        }
+        Err(e) => {
+            if encrypted {
+                return Err(if pass_opt.is_none() {
+                    PrivateKeyError::PassphraseRequired
+                } else {
+                    PrivateKeyError::BadPassphrase
+                });
+            }
+            return Err(PrivateKeyError::InvalidKey(format!(
+                "invalid private key: {e}"
+            )));
+        }
+    };
+
+    match pk.algorithm() {
+        Algorithm::Ed25519 | Algorithm::Ecdsa { .. } => Ok(pk),
+        other => Err(PrivateKeyError::UnsupportedKey(format!(
+            "unsupported SSH key algorithm: {other} (Ed25519 and ECDSA are supported)"
+        ))),
+    }
+}
+
+/// Validates and inspects a user-supplied Ed25519 or ECDSA private key (OpenSSH / PEM / PKCS#8).
+pub fn inspect_private_key(
+    pem: &[u8],
+    passphrase: Option<&[u8]>,
+) -> Result<PrivateKeyInfo, PrivateKeyError> {
+    let pk = decode_supported_private_key(pem, passphrase)?;
+    let pub_key = pk.public_key();
+    let public_key = pub_key
+        .to_openssh()
+        .map_err(|e| PrivateKeyError::InvalidKey(format!("public key encoding failed: {e}")))?;
+    Ok(PrivateKeyInfo {
+        algorithm: pk.algorithm().as_str().to_owned(),
+        fingerprint: pub_key.fingerprint(HashAlg::Sha256).to_string(),
+        public_key,
+    })
+}
+
+/// Parses and optionally prompts for a passphrase to unlock an imported Direct private key.
+pub fn resolve_direct_private_key(
+    pem: &[u8],
+    passphrase: Option<&[u8]>,
+    callback: Option<&dyn AuthCallback>,
+) -> Result<Arc<PrivateKey>, SessionError> {
+    match decode_supported_private_key(pem, passphrase) {
+        Ok(pk) => Ok(Arc::new(pk)),
+        Err(PrivateKeyError::PassphraseRequired) => {
+            let Some(cb) = callback.filter(|cb| cb.supports_prompt()) else {
+                return Err(SessionError::PassphraseRequired);
+            };
+            match cb.on_prompt(PromptRequest {
+                kind: PromptKind::Passphrase,
+                name: "SSH Private Key".into(),
+                instructions: "Enter the passphrase for your private key.".into(),
+                prompts: vec![PromptItem {
+                    prompt: "Passphrase".into(),
+                    echo: false,
+                }],
+            }) {
+                PromptOutcome::Unsupported => Err(SessionError::PassphraseRequired),
+                PromptOutcome::Cancelled => Err(SessionError::AuthCancelled),
+                PromptOutcome::Answered(mut answers) => {
+                    let Some(answer) = answers.pop() else {
+                        return Err(SessionError::AuthCancelled);
+                    };
+                    let pk = decode_supported_private_key(pem, Some(answer.expose().as_bytes()))?;
+                    Ok(Arc::new(pk))
+                }
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Like [`resolve_direct_private_key`], honoring `cancel` and `timeout` while prompting.
+pub fn resolve_direct_private_key_with_cancel(
+    pem: &[u8],
+    passphrase: Option<&[u8]>,
+    callback: Option<Arc<dyn AuthCallback>>,
+    cancel: Option<&CancelToken>,
+    timeout: Duration,
+) -> Result<Arc<PrivateKey>, SessionError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(SessionError::AuthCancelled);
+    }
+    match decode_supported_private_key(pem, passphrase) {
+        Ok(pk) => Ok(Arc::new(pk)),
+        Err(PrivateKeyError::PassphraseRequired) => {
+            if callback.as_ref().is_none_or(|cb| !cb.supports_prompt()) {
+                return Err(SessionError::PassphraseRequired);
+            }
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("thurm-ssh-key")
+                .enable_all()
+                .build()
+                .map_err(|e| SshError::Attention(format!("ssh runtime: {e}")))?;
+            let res = rt.block_on(resolve_direct_private_key_async(
+                pem, passphrase, callback, cancel, timeout,
+            ));
+            if res.is_err() {
+                rt.shutdown_background();
+            }
+            res
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn resolve_direct_private_key_async(
+    pem: &[u8],
+    passphrase: Option<&[u8]>,
+    callback: Option<Arc<dyn AuthCallback>>,
+    cancel: Option<&CancelToken>,
+    timeout: Duration,
+) -> Result<Arc<PrivateKey>, SessionError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(SessionError::AuthCancelled);
+    }
+    match decode_supported_private_key(pem, passphrase) {
+        Ok(pk) => Ok(Arc::new(pk)),
+        Err(PrivateKeyError::PassphraseRequired) => {
+            let Some(cb) = callback.filter(|cb| cb.supports_prompt()) else {
+                return Err(SessionError::PassphraseRequired);
+            };
+            let prompt_res = await_cancellable(
+                tokio::time::timeout(
+                    timeout,
+                    tokio::task::spawn_blocking(move || {
+                        cb.on_prompt(PromptRequest {
+                            kind: PromptKind::Passphrase,
+                            name: "SSH Private Key".into(),
+                            instructions: "Enter the passphrase for your private key.".into(),
+                            prompts: vec![PromptItem {
+                                prompt: "Passphrase".into(),
+                                echo: false,
+                            }],
+                        })
+                    }),
+                ),
+                cancel,
+            )
+            .await?
+            .map_err(|_| {
+                SshError::Transient("ssh: private key passphrase prompt timed out".into())
+            })?
+            .map_err(|e| SshError::Attention(format!("ssh: prompt: {e}")))?;
+            match prompt_res {
+                PromptOutcome::Unsupported => Err(SessionError::PassphraseRequired),
+                PromptOutcome::Cancelled => Err(SessionError::AuthCancelled),
+                PromptOutcome::Answered(mut answers) => {
+                    let Some(answer) = answers.pop() else {
+                        return Err(SessionError::AuthCancelled);
+                    };
+                    let pk = decode_supported_private_key(pem, Some(answer.expose().as_bytes()))?;
+                    Ok(Arc::new(pk))
+                }
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn trim_trailing_url_wrappers(mut s: &str) -> &str {
@@ -369,11 +846,24 @@ enum ConnectTransport {
 
 /// A connected, authenticated ssh session. Blocking API; the session runs on its own runtime.
 pub struct Session {
-    rt: tokio::runtime::Runtime,
+    rt: Option<tokio::runtime::Runtime>,
     handle: Handle<Handler>,
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(rt) = self.rt.take() {
+            // Never block teardown on stalled/half-open background tasks, and never panic if
+            // dropped from a Tokio worker thread.
+            rt.shutdown_background();
+        }
+    }
+}
+
 impl Session {
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.rt.as_ref().expect("session runtime active until drop")
+    }
     /// Connecting and authenticating (a Face ID prompt included) each get `timeout`.
     pub fn connect(
         target: &Target,
@@ -420,7 +910,28 @@ impl Session {
         Self::connect_transport(
             ConnectTransport::Tcp((target.host.clone(), target.port)),
             target,
+            DirectAuth {
+                base: auth,
+                ..Default::default()
+            },
+            false,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Direct-host connect supporting password, `keyboard-interactive`, and imported keys.
+    pub fn connect_direct_with(
+        target: &Target,
+        auth: DirectAuth,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
+        Self::connect_transport(
+            ConnectTransport::Tcp((target.host.clone(), target.port)),
+            target,
             auth,
+            true,
             timeout,
             ssh_compression,
         )
@@ -463,7 +974,29 @@ impl Session {
         Self::connect_transport(
             ConnectTransport::Fd(fd),
             target,
+            DirectAuth {
+                base: auth,
+                ..Default::default()
+            },
+            false,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Direct-host connect over an already-connected stream socket `fd`.
+    pub fn connect_direct_fd_with(
+        fd: OwnedFd,
+        target: &Target,
+        auth: DirectAuth,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
+        Self::connect_transport(
+            ConnectTransport::Fd(fd),
+            target,
             auth,
+            true,
             timeout,
             ssh_compression,
         )
@@ -499,24 +1032,62 @@ impl Session {
     fn connect_transport(
         transport: ConnectTransport,
         target: &Target,
-        auth: AuthOptions,
+        auth: DirectAuth,
+        direct_enabled: bool,
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
-        let allow_tailscale_ssh = target.allow_tailscale_ssh || auth.allow_tailscale_ssh;
-        if auth.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        let base = auth.base;
+        let allow_tailscale_ssh = target.allow_tailscale_ssh || base.allow_tailscale_ssh;
+        if base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(SessionError::AuthCancelled);
         }
-        let device_key = if auth.skip_device_key {
+        if !direct_enabled
+            && (auth.password.is_some()
+                || auth.private_key.is_some()
+                || auth.private_key_pem.is_some()
+                || auth.key_passphrase.is_some())
+        {
+            return Err(SessionError::AuthFailed(
+                "password and imported key authentication are only supported for direct hosts"
+                    .into(),
+            ));
+        }
+        let device_key = if base.skip_device_key {
             None
         } else {
-            auth.device_key
+            base.device_key
         };
         let public = match &device_key {
             Some(k) => Some(public_key(k.as_ref())?),
             None => None,
         };
-        if !allow_tailscale_ssh && device_key.is_none() {
+        let mut imported_key = if direct_enabled {
+            auth.private_key
+        } else {
+            None
+        };
+        let private_key_pem = if direct_enabled && imported_key.is_none() {
+            auth.private_key_pem
+        } else {
+            None
+        };
+        let key_passphrase = if private_key_pem.is_some() {
+            auth.key_passphrase
+        } else {
+            None
+        };
+        let password = auth.password;
+        let callback = base.callback;
+        let can_prompt =
+            direct_enabled && callback.as_ref().is_some_and(|cb| cb.supports_prompt());
+        if !allow_tailscale_ssh
+            && device_key.is_none()
+            && imported_key.is_none()
+            && private_key_pem.is_none()
+            && password.is_none()
+            && !can_prompt
+        {
             return Err(SshError::Attention("no device key".into()).into());
         }
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -535,11 +1106,24 @@ impl Session {
         };
         let config = Arc::new(client_config(ssh_compression));
         let user = target.user.clone();
-        let callback = auth.callback;
-        let cancel = auth.cancel;
-        let check_timeout = auth.check_timeout.unwrap_or(CHECK_APPROVAL_TIMEOUT);
+        let cancel = base.cancel;
+        let check_timeout = base.check_timeout.unwrap_or(CHECK_APPROVAL_TIMEOUT);
         let result = rt.block_on(async move {
             let cancel_ref = cancel.as_deref();
+            if imported_key.is_none()
+                && let Some(pem) = &private_key_pem
+            {
+                imported_key = Some(
+                    resolve_direct_private_key_async(
+                        pem.expose(),
+                        key_passphrase.as_ref().map(|p| p.expose().as_bytes()),
+                        callback.clone(),
+                        cancel_ref,
+                        timeout,
+                    )
+                    .await?,
+                );
+            }
             let mut handle = match transport {
                 ConnectTransport::Tcp(addr) => {
                     Self::await_handshake(
@@ -573,6 +1157,9 @@ impl Session {
                 &user,
                 device_key,
                 public,
+                imported_key,
+                password,
+                direct_enabled,
                 allow_tailscale_ssh,
                 callback,
                 cancel_ref,
@@ -584,7 +1171,10 @@ impl Session {
             Ok(handle)
         });
         match result {
-            Ok(handle) => Ok(Session { rt, handle }),
+            Ok(handle) => Ok(Session {
+                rt: Some(rt),
+                handle,
+            }),
             Err(e) => {
                 // Dropping the runtime would wait for a signing call that never returns.
                 rt.shutdown_background();
@@ -599,6 +1189,9 @@ impl Session {
         user: &str,
         device_key: Option<Arc<dyn DeviceKey>>,
         public: Option<PublicKey>,
+        imported_key: Option<Arc<PrivateKey>>,
+        password: Option<SecretString>,
+        direct_enabled: bool,
         allow_tailscale_ssh: bool,
         callback: Option<Arc<dyn AuthCallback>>,
         cancel: Option<&CancelToken>,
@@ -606,6 +1199,7 @@ impl Session {
         timeout: Duration,
         check_timeout: Duration,
     ) -> Result<(), SessionError> {
+        let handles_check_url = callback.as_ref().is_some_and(|cb| cb.supports_check_url());
         let mut seen_check_url: Option<String> = None;
         let scan_banners = |seen: &mut Option<String>| -> Result<(), SessionError> {
             let banners = std::mem::take(&mut *auth_banners.lock().unwrap());
@@ -617,7 +1211,9 @@ impl Session {
                     && seen.as_deref() != Some(url.as_str())
                 {
                     *seen = Some(url.clone());
-                    if let Some(cb) = &callback {
+                    if let Some(cb) = &callback
+                        && cb.supports_check_url()
+                    {
                         cb.on_check_url(&url);
                     }
                 }
@@ -626,6 +1222,10 @@ impl Session {
         };
 
         let mut remaining_methods: Option<MethodSet> = None;
+        let mut imported_key_rejected = false;
+        let mut device_key_rejected = false;
+        let mut password_rejected = false;
+
         if allow_tailscale_ssh {
             let none_res = await_cancellable(
                 tokio::time::timeout(timeout, handle.authenticate_none(user)),
@@ -645,6 +1245,8 @@ impl Session {
                     }
                     return Err(if device_key.is_some() {
                         SessionError::KeyRejected
+                    } else if imported_key.is_some() {
+                        SessionError::ImportedKeyRejected
                     } else {
                         SessionError::AuthFailed("no supported authentication methods".into())
                     });
@@ -666,6 +1268,8 @@ impl Session {
                         }
                         return Err(if device_key.is_some() {
                             SessionError::KeyRejected
+                        } else if imported_key.is_some() {
+                            SessionError::ImportedKeyRejected
                         } else {
                             SessionError::AuthFailed("no supported authentication methods".into())
                         });
@@ -675,9 +1279,46 @@ impl Session {
             }
         }
 
-        // Try DeviceKey before keyboard-interactive unless a Tailscale check URL was already
-        // advertised in the banner or the server explicitly excluded publickey.
+        // Try imported public key (Direct hosts only) before DeviceKey when permitted.
+        if direct_enabled
+            && seen_check_url.is_none()
+            && !handle.is_closed()
+            && remaining_methods
+                .as_ref()
+                .is_none_or(|rem| rem.contains(&MethodKind::PublicKey))
+            && let Some(pk) = imported_key
+        {
+            let auth = handle.authenticate_publickey(user, PrivateKeyWithHashAlg::new(pk, None));
+            let auth =
+                await_cancellable(tokio::time::timeout(timeout, auth), cancel).await?;
+            scan_banners(&mut seen_check_url)?;
+            match auth {
+                Err(_) => {
+                    return Err(SshError::Transient(
+                        "ssh: imported key authentication timed out".into(),
+                    )
+                    .into());
+                }
+                Ok(Err(russh::Error::NoAuthMethod | russh::Error::RecvError)) => {
+                    imported_key_rejected = true;
+                }
+                Ok(Err(e)) => return Err(SshError::Transient(format!("ssh: {e}")).into()),
+                Ok(Ok(AuthResult::Success)) => return Ok(()),
+                Ok(Ok(AuthResult::Failure {
+                    remaining_methods: rem,
+                    ..
+                })) => {
+                    imported_key_rejected = true;
+                    if !rem.is_empty() && !handle.is_closed() {
+                        remaining_methods = Some(rem);
+                    }
+                }
+            }
+        }
+
+        // Try DeviceKey unless a Tailscale check URL was already advertised or publickey excluded.
         let try_publickey = seen_check_url.is_none()
+            && !handle.is_closed()
             && remaining_methods
                 .as_ref()
                 .is_none_or(|rem| rem.contains(&MethodKind::PublicKey));
@@ -705,25 +1346,61 @@ impl Session {
                     remaining_methods: rem,
                     ..
                 })) => {
-                    if !allow_tailscale_ssh || rem.is_empty() || handle.is_closed() {
-                        if let Some(url) = seen_check_url {
-                            return Err(SessionError::TailscaleCheckRequired(url));
-                        }
-                        return Err(SessionError::KeyRejected);
+                    device_key_rejected = true;
+                    if !rem.is_empty() && !handle.is_closed() {
+                        remaining_methods = Some(rem);
                     }
-                    remaining_methods = Some(rem);
                 }
             }
         }
 
-        if allow_tailscale_ssh
+        // Password authentication (Direct hosts only) when a static password was provided, or when
+        // the server explicitly advertised `password` in `remaining_methods`.
+        let can_static_password = direct_enabled
+            && seen_check_url.is_none()
+            && !handle.is_closed()
+            && password.is_some()
+            && remaining_methods
+                .as_ref()
+                .is_none_or(|rem| rem.contains(&MethodKind::Password));
+        if can_static_password && let Some(pw) = &password {
+            let auth = handle.authenticate_password(user, pw.expose());
+            let auth =
+                await_cancellable(tokio::time::timeout(timeout, auth), cancel).await?;
+            scan_banners(&mut seen_check_url)?;
+            match auth {
+                Err(_) => {
+                    return Err(SshError::Transient(
+                        "ssh: password authentication timed out".into(),
+                    )
+                    .into());
+                }
+                Ok(Err(russh::Error::NoAuthMethod | russh::Error::RecvError)) => {
+                    password_rejected = true;
+                }
+                Ok(Err(e)) => return Err(SshError::Transient(format!("ssh: {e}")).into()),
+                Ok(Ok(AuthResult::Success)) => return Ok(()),
+                Ok(Ok(AuthResult::Failure {
+                    remaining_methods: rem,
+                    ..
+                })) => {
+                    password_rejected = true;
+                    if !rem.is_empty() && !handle.is_closed() {
+                        remaining_methods = Some(rem);
+                    }
+                }
+            }
+        }
+
+        let try_kbi = !handle.is_closed()
             && (seen_check_url.is_some()
-                || remaining_methods
-                    .as_ref()
-                    .is_some_and(|rem| rem.contains(&MethodKind::KeyboardInteractive)))
-        {
+                || ((allow_tailscale_ssh || direct_enabled)
+                    && remaining_methods
+                        .as_ref()
+                        .is_none_or(|rem| rem.contains(&MethodKind::KeyboardInteractive))));
+        if try_kbi {
             if let Some(url) = &seen_check_url
-                && callback.is_none()
+                && !handles_check_url
             {
                 return Err(SessionError::TailscaleCheckRequired(url.clone()));
             }
@@ -749,7 +1426,11 @@ impl Session {
                     if let Some(url) = seen_check_url {
                         return Err(SessionError::TailscaleCheckRequired(url));
                     }
-                    return Err(SessionError::KeyRejected);
+                    return Err(final_auth_error(
+                        password_rejected,
+                        imported_key_rejected,
+                        device_key_rejected,
+                    ));
                 }
                 Ok(Err(e)) => {
                     if let Some(url) = seen_check_url {
@@ -760,54 +1441,127 @@ impl Session {
                 Ok(Ok(r)) => r,
             };
 
+            let mut used_password_in_kbi = false;
             for _ in 0..MAX_KBI_ROUNDS {
                 match resp {
                     KeyboardInteractiveAuthResponse::Success => return Ok(()),
-                    KeyboardInteractiveAuthResponse::Failure { .. } => {
+                    KeyboardInteractiveAuthResponse::Failure {
+                        remaining_methods: rem,
+                        ..
+                    } => {
                         if let Some(url) = seen_check_url {
                             return Err(SessionError::TailscaleCheckRequired(url));
                         }
-                        return Err(if device_key.is_some() {
-                            SessionError::KeyRejected
-                        } else {
-                            SessionError::AuthFailed("authentication failed".into())
-                        });
+                        if used_password_in_kbi {
+                            password_rejected = true;
+                        }
+                        if !rem.is_empty() && !handle.is_closed() {
+                            remaining_methods = Some(rem);
+                        }
+                        break;
                     }
                     KeyboardInteractiveAuthResponse::InfoRequest {
                         name,
                         instructions,
                         prompts,
                     } => {
-                        // Tailscale SSH check mode sends a promptless InfoRequest (`prompts: []`)
-                        // carrying the approval URL in `instructions` / `name` (or an earlier
-                        // auth banner). Never auto-answer non-empty prompts with empty strings,
-                        // and never treat URLs inside interactive prompts as check URLs.
-                        if !prompts.is_empty() {
-                            // Never prompt for passwords or arbitrary secrets on managed `.ssh` hosts.
+                        let answers: Vec<String> = if prompts.is_empty() {
+                            if allow_tailscale_ssh {
+                                let found_url = extract_https_check_url(&instructions)
+                                    .or_else(|| extract_https_check_url(&name));
+                                if let Some(url) = found_url
+                                    && seen_check_url.as_deref() != Some(url.as_str())
+                                {
+                                    seen_check_url = Some(url.clone());
+                                    if let Some(cb) = &callback
+                                        && cb.supports_check_url()
+                                    {
+                                        cb.on_check_url(&url);
+                                    }
+                                }
+                                if let Some(url) = &seen_check_url
+                                    && !handles_check_url
+                                {
+                                    return Err(SessionError::TailscaleCheckRequired(url.clone()));
+                                }
+                            }
+                            Vec::new()
+                        } else if !direct_enabled {
+                            // Never prompt for passwords or arbitrary secrets on managed `.ssh` hosts,
+                            // and never auto-answer non-empty prompts with empty strings.
                             return Err(if device_key.is_some() {
                                 SessionError::KeyRejected
                             } else {
-                                SessionError::AuthFailed(
-                                    "host requires interactive authentication without a check URL"
-                                        .into(),
+                                final_auth_error(
+                                    password_rejected,
+                                    imported_key_rejected,
+                                    device_key_rejected,
                                 )
                             });
-                        }
-                        let found_url = extract_https_check_url(&instructions)
-                            .or_else(|| extract_https_check_url(&name));
-                        if let Some(url) = found_url
-                            && seen_check_url.as_deref() != Some(url.as_str())
+                        } else if let Some(cb) =
+                            callback.as_ref().filter(|cb| cb.supports_prompt())
                         {
-                            seen_check_url = Some(url.clone());
-                            if let Some(cb) = &callback {
-                                cb.on_check_url(&url);
+                            let cb_clone = cb.clone();
+                            let req = PromptRequest {
+                                kind: PromptKind::KeyboardInteractive,
+                                name,
+                                instructions,
+                                prompts: prompts
+                                    .iter()
+                                    .map(|p| PromptItem {
+                                        prompt: p.prompt.clone(),
+                                        echo: p.echo,
+                                    })
+                                    .collect(),
+                            };
+                            let prompt_res = await_cancellable(
+                                tokio::task::spawn_blocking(move || cb_clone.on_prompt(req)),
+                                cancel,
+                            )
+                            .await?
+                            .map_err(|e| SshError::Attention(format!("ssh: prompt: {e}")))?;
+                            match prompt_res {
+                                PromptOutcome::Answered(secrets) => {
+                                    if secrets.len() != prompts.len() {
+                                        return Err(SessionError::AuthFailed(
+                                            "interactive prompt response count mismatch".into(),
+                                        ));
+                                    }
+                                    secrets.iter().map(|s| s.expose().to_owned()).collect()
+                                }
+                                PromptOutcome::Cancelled => return Err(SessionError::AuthCancelled),
+                                PromptOutcome::Unsupported => {
+                                    if let Some(pw) = &password
+                                        && !used_password_in_kbi
+                                        && prompts.len() == 1
+                                        && !prompts[0].echo
+                                    {
+                                        used_password_in_kbi = true;
+                                        vec![pw.expose().to_owned()]
+                                    } else {
+                                        return Err(final_auth_error(
+                                            password_rejected,
+                                            imported_key_rejected,
+                                            device_key_rejected,
+                                        ));
+                                    }
+                                }
                             }
-                        }
-                        if let Some(url) = &seen_check_url
-                            && callback.is_none()
+                        } else if let Some(pw) = &password
+                            && !used_password_in_kbi
+                            && prompts.len() == 1
+                            && !prompts[0].echo
                         {
-                            return Err(SessionError::TailscaleCheckRequired(url.clone()));
-                        }
+                            used_password_in_kbi = true;
+                            vec![pw.expose().to_owned()]
+                        } else {
+                            return Err(final_auth_error(
+                                password_rejected,
+                                imported_key_rejected,
+                                device_key_rejected,
+                            ));
+                        };
+
                         let wait_timeout = if seen_check_url.is_some() {
                             check_timeout
                         } else {
@@ -816,7 +1570,7 @@ impl Session {
                         let next = await_cancellable(
                             tokio::time::timeout(
                                 wait_timeout,
-                                handle.authenticate_keyboard_interactive_respond(Vec::new()),
+                                handle.authenticate_keyboard_interactive_respond(answers),
                             ),
                             cancel,
                         )
@@ -836,7 +1590,14 @@ impl Session {
                                 if let Some(url) = seen_check_url {
                                     return Err(SessionError::TailscaleCheckRequired(url));
                                 }
-                                return Err(SessionError::KeyRejected);
+                                if used_password_in_kbi {
+                                    password_rejected = true;
+                                }
+                                return Err(final_auth_error(
+                                    password_rejected,
+                                    imported_key_rejected,
+                                    device_key_rejected,
+                                ));
                             }
                             Ok(Err(e)) => {
                                 if let Some(url) = seen_check_url {
@@ -852,19 +1613,73 @@ impl Session {
             if let Some(url) = seen_check_url {
                 return Err(SessionError::TailscaleCheckRequired(url));
             }
-            return Err(SessionError::AuthFailed(
-                "keyboard-interactive authentication exceeded maximum rounds".into(),
-            ));
+        }
+
+        // Interactive password prompt if the server explicitly advertises `password`, no static
+        // password was supplied, and earlier methods did not succeed.
+        if direct_enabled
+            && seen_check_url.is_none()
+            && !handle.is_closed()
+            && password.is_none()
+            && remaining_methods
+                .as_ref()
+                .is_some_and(|rem| rem.contains(&MethodKind::Password))
+            && let Some(cb) = callback.as_ref().filter(|cb| cb.supports_prompt())
+        {
+            let cb_clone = cb.clone();
+            let req = PromptRequest {
+                kind: PromptKind::Password,
+                name: "SSH Authentication".into(),
+                instructions: String::new(),
+                prompts: vec![PromptItem {
+                    prompt: "Password".into(),
+                    echo: false,
+                }],
+            };
+            let prompt_res = await_cancellable(
+                tokio::task::spawn_blocking(move || cb_clone.on_prompt(req)),
+                cancel,
+            )
+            .await?
+            .map_err(|e| SshError::Attention(format!("ssh: prompt: {e}")))?;
+            let mut answers = match prompt_res {
+                PromptOutcome::Answered(a) => a,
+                PromptOutcome::Cancelled => return Err(SessionError::AuthCancelled),
+                PromptOutcome::Unsupported => Vec::new(),
+            };
+            if let Some(pw) = answers.pop() {
+                let auth = handle.authenticate_password(user, pw.expose());
+                let auth =
+                    await_cancellable(tokio::time::timeout(timeout, auth), cancel).await?;
+                drop(pw);
+                scan_banners(&mut seen_check_url)?;
+                match auth {
+                    Err(_) => {
+                        return Err(SshError::Transient(
+                            "ssh: password authentication timed out".into(),
+                        )
+                        .into());
+                    }
+                    Ok(Err(russh::Error::NoAuthMethod | russh::Error::RecvError)) => {
+                        password_rejected = true;
+                    }
+                    Ok(Err(e)) => return Err(SshError::Transient(format!("ssh: {e}")).into()),
+                    Ok(Ok(AuthResult::Success)) => return Ok(()),
+                    Ok(Ok(AuthResult::Failure { .. })) => {
+                        password_rejected = true;
+                    }
+                }
+            }
         }
 
         if let Some(url) = seen_check_url {
             return Err(SessionError::TailscaleCheckRequired(url));
         }
-        Err(if device_key.is_some() {
-            SessionError::KeyRejected
-        } else {
-            SessionError::AuthFailed("authentication failed".into())
-        })
+        Err(final_auth_error(
+            password_rejected,
+            imported_key_rejected,
+            device_key_rejected,
+        ))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -874,8 +1689,8 @@ impl Session {
     /// Opens a channel to the Unix socket `path` on the host and relays it to one end of a
     /// socket pair, returned. The relay ends when either side closes.
     pub fn open_socket(&self, path: &str) -> Result<UnixStream, SshError> {
-        let channel = self
-            .rt
+        let rt = self.runtime();
+        let channel = rt
             .block_on(async {
                 tokio::time::timeout(
                     CONNECT_TIMEOUT,
@@ -897,10 +1712,10 @@ impl Session {
         theirs
             .set_nonblocking(true)
             .map_err(|e| SshError::Attention(format!("socket pair: {e}")))?;
-        let _guard = self.rt.enter();
+        let _guard = rt.enter();
         let mut theirs = tokio::net::UnixStream::from_std(theirs)
             .map_err(|e| SshError::Attention(format!("socket pair: {e}")))?;
-        self.rt.spawn(async move {
+        rt.spawn(async move {
             let mut channel = channel.into_stream();
             let _ = tokio::io::copy_bidirectional(&mut theirs, &mut channel).await;
         });
@@ -943,7 +1758,7 @@ impl Session {
             Ok::<_, russh::Error>(Ok((code, out)))
         };
         let (code, out) = self
-            .rt
+            .runtime()
             .block_on(async { tokio::time::timeout(timeout, run).await })
             .map_err(|_| SshError::Transient("ssh: the remote command timed out".into()))?
             .map_err(|e| SshError::Transient(format!("ssh: {e}")))??;
@@ -980,15 +1795,15 @@ impl Session {
             }
             Ok::<_, russh::Error>(Ok(ch))
         };
-        let ch = self
-            .rt
+        let rt = self.runtime();
+        let ch = rt
             .block_on(async { tokio::time::timeout(Duration::from_secs(20), open).await })
             .map_err(|_| SshError::Transient("ssh: the shell did not start".into()))?
             .map_err(|e| SshError::Transient(format!("ssh: shell: {e}")))?
             .map_err(|refused| SshError::Attention(format!("ssh: {refused}")))?;
         let (mut read, write) = ch.split();
         let (tx, mut rx) = mpsc::unbounded_channel();
-        self.rt.spawn(async move {
+        rt.spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 let sent = match cmd {
                     ShellCmd::Data(d) => write.data_bytes(d).await,
@@ -1003,7 +1818,7 @@ impl Session {
                 }
             }
         });
-        self.rt.spawn(async move {
+        rt.spawn(async move {
             let mut code = None;
             while let Some(msg) = read.wait().await {
                 match msg {
@@ -1021,9 +1836,13 @@ impl Session {
     }
 
     pub fn disconnect(&self) {
-        let _ = self
-            .rt
-            .block_on(self.handle.disconnect(Disconnect::ByApplication, "", "en"));
+        let _ = self.runtime().block_on(async {
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                self.handle.disconnect(Disconnect::ByApplication, "", "en"),
+            )
+            .await
+        });
     }
 }
 
@@ -1073,7 +1892,7 @@ impl Session {
             Ok::<_, russh::Error>(Ok((out, err, code)))
         };
         let (out, err, code) = self
-            .rt
+            .runtime()
             .block_on(async { tokio::time::timeout(timeout, run).await })
             .map_err(|_| SshError::Transient("ssh: the remote command timed out".into()))?
             .map_err(|e| SshError::Transient(format!("ssh: {e}")))??;
@@ -1123,6 +1942,22 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(15);
 const KEY_REJECTED: &str = "the host did not accept this device's key; add it from the Mac \
      (Settings › Remotes › Pair iPhone)";
 
+fn final_auth_error(
+    password_rejected: bool,
+    imported_key_rejected: bool,
+    device_key_rejected: bool,
+) -> SessionError {
+    if password_rejected {
+        SessionError::PasswordRejected
+    } else if imported_key_rejected && !device_key_rejected {
+        SessionError::ImportedKeyRejected
+    } else if device_key_rejected {
+        SessionError::KeyRejected
+    } else {
+        SessionError::AuthFailed("authentication failed".into())
+    }
+}
+
 /// Why [`Session::connect_checked`] failed.
 #[derive(Debug)]
 pub enum SessionError {
@@ -1135,6 +1970,18 @@ pub enum SessionError {
     UnsupportedHostCertificate,
     /// The host did not accept the device's key.
     KeyRejected,
+    /// The host rejected the supplied password.
+    PasswordRejected,
+    /// The host rejected the imported private key.
+    ImportedKeyRejected,
+    /// An encrypted imported private key requires a passphrase.
+    PassphraseRequired,
+    /// The supplied passphrase failed to decrypt the imported private key.
+    BadPassphrase,
+    /// The imported private key uses an unsupported algorithm (e.g. RSA).
+    UnsupportedKey(String),
+    /// The imported private key is malformed.
+    InvalidKey(String),
     /// Tailscale SSH check mode requires interactive browser approval at this `https://` URL.
     TailscaleCheckRequired(String),
     /// Authentication was cancelled via [`CancelToken`].
@@ -1157,6 +2004,21 @@ impl SessionError {
                 "the host presented an OpenSSH host certificate, which is not supported".into(),
             ),
             SessionError::KeyRejected => SshError::Attention(KEY_REJECTED.into()),
+            SessionError::PasswordRejected => {
+                SshError::Attention("the host rejected the password".into())
+            }
+            SessionError::ImportedKeyRejected => {
+                SshError::Attention("the host rejected the imported private key".into())
+            }
+            SessionError::PassphraseRequired => {
+                SshError::Attention("private key is encrypted and requires a passphrase".into())
+            }
+            SessionError::BadPassphrase => {
+                SshError::Attention("incorrect private key passphrase".into())
+            }
+            SessionError::UnsupportedKey(m) | SessionError::InvalidKey(m) => {
+                SshError::Attention(m)
+            }
             SessionError::TailscaleCheckRequired(url) => {
                 SshError::Attention(format!("tailscale ssh approval required at {url}"))
             }
@@ -1189,6 +2051,15 @@ impl std::fmt::Display for SessionError {
             SessionError::KeyRejected => f.write_str(
                 "the host did not accept this device's key; add it to ~/.ssh/authorized_keys there",
             ),
+            SessionError::PasswordRejected => f.write_str("the host rejected the password"),
+            SessionError::ImportedKeyRejected => {
+                f.write_str("the host rejected the imported private key")
+            }
+            SessionError::PassphraseRequired => {
+                f.write_str("private key is encrypted and requires a passphrase")
+            }
+            SessionError::BadPassphrase => f.write_str("incorrect private key passphrase"),
+            SessionError::UnsupportedKey(m) | SessionError::InvalidKey(m) => f.write_str(m),
             SessionError::TailscaleCheckRequired(url) => {
                 write!(f, "tailscale ssh approval required: {url}")
             }
@@ -1310,6 +2181,16 @@ pub const MOBILE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_DEFLATE_V2,
 ];
 
+/// [`MOBILE_CAPABILITIES`] with `CAP_DEFLATE` and `CAP_DEFLATE_V2` omitted for connections that
+/// enable SSH transport compression (`ssh_compression = Some(true)`), avoiding double compression.
+pub const MOBILE_CAPABILITIES_NO_DEFLATE: &[&str] = &[
+    thurm_proto::CAP_MOBILE,
+    thurm_proto::CAP_PANE_PAGER,
+    thurm_proto::CAP_AGENT_ACTIVITY,
+    thurm_proto::CAP_PENDING_PROMPT,
+    thurm_proto::CAP_MOBILE_CLIPBOARD,
+];
+
 /// Connects to `target`, starts its daemon when none runs, and says Hello as a mobile client.
 /// Mirrors the desktop tunnel (`thurm_remote::tunnel`): probe, socket, start, forward.
 pub fn connect(
@@ -1335,9 +2216,8 @@ pub fn connect_with_auth(
     on_event: impl Fn(Event) + Send + 'static,
     on_disconnect: impl FnOnce() + Send + 'static,
 ) -> Result<Remote, ConnectError> {
-    // `MOBILE_CAPABILITIES` already includes `CAP_DEFLATE`; disable SSH transport compression
-    // to avoid double-compressing daemon frames.
-    let session = Session::connect_checked_with_auth(target, auth, CONNECT_TIMEOUT, false)
+    let ssh_compression = target.ssh_compression.unwrap_or(false);
+    let session = Session::connect_checked_with_auth(target, auth, CONNECT_TIMEOUT, ssh_compression)
         .map_err(map_session_error)?;
     connect_remote(session, target, client_name, on_event, on_disconnect)
 }
@@ -1368,10 +2248,10 @@ pub fn connect_fd_with_auth(
     on_event: impl Fn(Event) + Send + 'static,
     on_disconnect: impl FnOnce() + Send + 'static,
 ) -> Result<Remote, ConnectError> {
-    // `MOBILE_CAPABILITIES` already includes `CAP_DEFLATE`; disable SSH transport compression
-    // to avoid double-compressing daemon frames.
-    let session = Session::connect_fd_checked_with_auth(fd, target, auth, CONNECT_TIMEOUT, false)
-        .map_err(map_session_error)?;
+    let ssh_compression = target.ssh_compression.unwrap_or(false);
+    let session =
+        Session::connect_fd_checked_with_auth(fd, target, auth, CONNECT_TIMEOUT, ssh_compression)
+            .map_err(map_session_error)?;
     connect_remote(session, target, client_name, on_event, on_disconnect)
 }
 
@@ -1403,11 +2283,16 @@ fn connect_remote(
     };
     thurm_remote::start_daemon(&session, &socket).map_err(ConnectError::Ssh)?;
     let stream = session.open_socket(&socket).map_err(ConnectError::Ssh)?;
+    let capabilities = if target.ssh_compression.unwrap_or(false) {
+        MOBILE_CAPABILITIES_NO_DEFLATE
+    } else {
+        MOBILE_CAPABILITIES
+    };
     let client = Client::from_stream_timeout(
         stream,
         client_name,
         false,
-        MOBILE_CAPABILITIES,
+        capabilities,
         Some(HELLO_TIMEOUT),
         on_event,
         on_disconnect,

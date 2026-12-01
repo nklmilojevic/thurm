@@ -129,6 +129,39 @@ pub unsafe extern "C" fn thurm_cancel_token_free(token: *mut thurm_cancel_token)
     }
 }
 
+/// Opaque builder for responses inside [`thurm_auth_prompt_cb`].
+pub struct thurm_prompt_reply {
+    answers: Vec<thurm_ssh::SecretString>,
+}
+
+/// Appends one UTF-8 response (`len` bytes, non-NULL even when `len == 0` for an empty answer).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_prompt_reply_push(
+    reply: *mut thurm_prompt_reply,
+    utf8: *const u8,
+    len: usize,
+) -> bool {
+    if reply.is_null() || utf8.is_null() {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(utf8, len) };
+    let Ok(secret) = thurm_ssh::SecretString::from_utf8(bytes) else {
+        return false;
+    };
+    unsafe { (*reply).answers.push(secret) };
+    true
+}
+
+/// Interactive auth callback invoked on a background connect thread for password,
+/// `keyboard-interactive`, or encrypted-key passphrase prompts.
+pub type thurm_auth_prompt_cb = Option<
+    unsafe extern "C" fn(
+        auth_ctx: *mut c_void,
+        request_json: *const c_char,
+        reply: *mut thurm_prompt_reply,
+    ) -> bool,
+>;
+
 /// Non-blocking notification invoked on a background connect thread when Tailscale SSH supplies a
 /// validated `https://` check/approval URL. Return promptly after dispatching UI presentation.
 pub type thurm_auth_url_cb = Option<unsafe extern "C" fn(auth_ctx: *mut c_void, url: *const c_char)>;
@@ -143,8 +176,15 @@ pub type thurm_auth_drop_cb = Option<unsafe extern "C" fn(auth_ctx: *mut c_void)
 pub struct thurm_ssh_auth {
     pub auth_ctx: *mut c_void,
     pub auth_drop: thurm_auth_drop_cb,
+    pub on_prompt: thurm_auth_prompt_cb,
     pub on_check_url: thurm_auth_url_cb,
     pub cancel: *const thurm_cancel_token,
+    pub password: *const u8,
+    pub password_len: usize,
+    pub private_key_pem: *const u8,
+    pub private_key_pem_len: usize,
+    pub key_passphrase: *const u8,
+    pub key_passphrase_len: usize,
     pub allow_tailscale_ssh: bool,
     pub skip_device_key: bool,
 }
@@ -173,15 +213,65 @@ impl Drop for AuthCtxGuard {
 
 struct FfiAuthCallback {
     _guard: Arc<AuthCtxGuard>,
+    on_prompt: thurm_auth_prompt_cb,
     on_check_url: thurm_auth_url_cb,
 }
 
 impl thurm_ssh::AuthCallback for FfiAuthCallback {
+    fn supports_check_url(&self) -> bool {
+        self.on_check_url.is_some()
+    }
+
     fn on_check_url(&self, url: &str) {
         if let (Some(cb), Ok(c_url)) = (self.on_check_url, std::ffi::CString::new(url)) {
             unsafe { cb(self._guard.ctx.0, c_url.as_ptr()) };
         }
     }
+
+    fn supports_prompt(&self) -> bool {
+        self.on_prompt.is_some()
+    }
+
+    fn on_prompt(&self, request: thurm_ssh::PromptRequest) -> thurm_ssh::PromptOutcome {
+        let Some(cb) = self.on_prompt else {
+            return thurm_ssh::PromptOutcome::Unsupported;
+        };
+        let prompts: Vec<serde_json::Value> = request
+            .prompts
+            .iter()
+            .map(|p| serde_json::json!({ "prompt": p.prompt, "echo": p.echo }))
+            .collect();
+        let json = serde_json::json!({
+            "kind": request.kind.as_str(),
+            "name": request.name,
+            "instructions": request.instructions,
+            "prompts": prompts,
+        })
+        .to_string();
+        let Ok(c_req) = std::ffi::CString::new(json) else {
+            return thurm_ssh::PromptOutcome::Cancelled;
+        };
+        let mut reply = thurm_prompt_reply {
+            answers: Vec::with_capacity(request.prompts.len()),
+        };
+        let ok = unsafe { cb(self._guard.ctx.0, c_req.as_ptr(), &mut reply) };
+        if ok {
+            thurm_ssh::PromptOutcome::Answered(std::mem::take(&mut reply.answers))
+        } else {
+            thurm_ssh::PromptOutcome::Cancelled
+        }
+    }
+}
+
+fn auth_has_direct_only_fields(auth: *const thurm_ssh_auth) -> bool {
+    if auth.is_null() {
+        return false;
+    }
+    let a = unsafe { *auth };
+    !a.password.is_null()
+        || !a.private_key_pem.is_null()
+        || !a.key_passphrase.is_null()
+        || a.on_prompt.is_some()
 }
 
 fn build_auth_options(
@@ -203,6 +293,7 @@ fn build_auth_options(
     let callback: Option<Arc<dyn thurm_ssh::AuthCallback>> = a.on_check_url.map(|_| {
         Arc::new(FfiAuthCallback {
             _guard: guard.clone(),
+            on_prompt: None,
             on_check_url: a.on_check_url,
         }) as Arc<dyn thurm_ssh::AuthCallback>
     });
@@ -215,6 +306,73 @@ fn build_auth_options(
         check_timeout: None,
     };
     (Some(guard), opts)
+}
+
+fn build_direct_auth(
+    auth: *const thurm_ssh_auth,
+    auth_guard: Option<&Arc<AuthCtxGuard>>,
+    target_allow_tailscale: bool,
+) -> Result<thurm_ssh::DirectAuth, (&'static str, String)> {
+    if auth.is_null() {
+        return Ok(thurm_ssh::DirectAuth {
+            base: thurm_ssh::AuthOptions {
+                allow_tailscale_ssh: target_allow_tailscale,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+    }
+    let a = unsafe { *auth };
+    let cancel = (!a.cancel.is_null()).then(|| unsafe { (*a.cancel).0.clone() });
+    let callback: Option<Arc<dyn thurm_ssh::AuthCallback>> =
+        if a.on_check_url.is_some() || a.on_prompt.is_some() {
+            let guard = auth_guard.expect("auth_guard present when auth is non-null");
+            Some(Arc::new(FfiAuthCallback {
+                _guard: guard.clone(),
+                on_prompt: a.on_prompt,
+                on_check_url: a.on_check_url,
+            }) as Arc<dyn thurm_ssh::AuthCallback>)
+        } else {
+            None
+        };
+    let password = if !a.password.is_null() {
+        let slice = unsafe { std::slice::from_raw_parts(a.password, a.password_len) };
+        Some(
+            thurm_ssh::SecretString::from_utf8(slice)
+                .map_err(|_| ("auth_failed", "password must be valid UTF-8".to_owned()))?,
+        )
+    } else {
+        None
+    };
+    let private_key_pem = if !a.private_key_pem.is_null() {
+        let slice = unsafe { std::slice::from_raw_parts(a.private_key_pem, a.private_key_pem_len) };
+        Some(thurm_ssh::SecretBytes::new(slice.to_vec()))
+    } else {
+        None
+    };
+    let key_passphrase = if !a.key_passphrase.is_null() {
+        let slice = unsafe { std::slice::from_raw_parts(a.key_passphrase, a.key_passphrase_len) };
+        Some(
+            thurm_ssh::SecretString::from_utf8(slice)
+                .map_err(|_| ("bad_passphrase", "passphrase must be valid UTF-8".to_owned()))?,
+        )
+    } else {
+        None
+    };
+    Ok(thurm_ssh::DirectAuth {
+        base: thurm_ssh::AuthOptions {
+            device_key: None,
+            allow_tailscale_ssh: target_allow_tailscale || a.allow_tailscale_ssh,
+            skip_device_key: a.skip_device_key,
+            callback,
+            cancel,
+            check_timeout: None,
+        },
+        password,
+        private_key: None,
+        private_key_pem,
+        key_passphrase,
+    })
 }
 
 unsafe fn app_key(key: &thurm_device_key, key_guard: KeyCtxGuard) -> Result<Arc<AppKey>, String> {
@@ -501,6 +659,17 @@ unsafe fn ssh_connect_inner(
 ) -> *mut thurm_client {
     let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
     let (_auth_guard, mut auth_opts) = build_auth_options(auth, false);
+    if auth_has_direct_only_fields(auth) {
+        set_err(
+            err,
+            ssh_failure(
+                "auth_failed",
+                "password and imported key authentication are only supported on direct hosts",
+                None,
+            ),
+        );
+        return std::ptr::null_mut();
+    }
     let target = match unsafe { opt_str(target_json) }
         .ok_or_else(|| "no target".to_owned())
         .and_then(|j| serde_json::from_str::<thurm_ssh::Target>(j).map_err(|e| e.to_string()))
@@ -746,6 +915,12 @@ fn map_direct_connect_error(e: &thurm_direct::DirectError) -> String {
             ("unsupported_host_key", None, None)
         }
         thurm_direct::DirectError::KeyRejected => ("key_rejected", None, None),
+        thurm_direct::DirectError::PasswordRejected => ("password_rejected", None, None),
+        thurm_direct::DirectError::ImportedKeyRejected => ("imported_key_rejected", None, None),
+        thurm_direct::DirectError::PassphraseRequired => ("passphrase_required", None, None),
+        thurm_direct::DirectError::BadPassphrase => ("bad_passphrase", None, None),
+        thurm_direct::DirectError::UnsupportedKey(_) => ("unsupported_key", None, None),
+        thurm_direct::DirectError::InvalidKey(_) => ("invalid_key", None, None),
         thurm_direct::DirectError::AuthCancelled => ("auth_cancelled", None, None),
         thurm_direct::DirectError::AuthFailed(_) => ("auth_failed", None, None),
         thurm_direct::DirectError::Failed(_) => ("failed", None, None),
@@ -973,9 +1148,25 @@ unsafe fn direct_connect_inner(
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
     let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
-    let (_auth_guard, mut auth_opts) = build_auth_options(auth, false);
+    let _auth_guard = if auth.is_null() {
+        None
+    } else {
+        let a = unsafe { *auth };
+        Some(Arc::new(AuthCtxGuard::new(a.auth_ctx, a.auth_drop)))
+    };
     let failed =
         |message: String| serde_json::json!({"kind": "failed", "message": message}).to_string();
+    let mut direct_auth = match build_direct_auth(auth, _auth_guard.as_ref(), false) {
+        Ok(da) => da,
+        Err((kind, message)) => {
+            set_err(
+                err,
+                serde_json::json!({"kind": kind, "message": message, "fingerprint": null})
+                    .to_string(),
+            );
+            return std::ptr::null_mut();
+        }
+    };
     let target = match unsafe { opt_str(target_json) }
         .ok_or_else(|| "no target".to_owned())
         .and_then(|j| {
@@ -987,11 +1178,15 @@ unsafe fn direct_connect_inner(
             return std::ptr::null_mut();
         }
     };
-    auth_opts.allow_tailscale_ssh |= target.allow_tailscale_ssh;
-    if !auth_opts.skip_device_key {
-        if key.sign.is_some() || !auth_opts.allow_tailscale_ssh {
+    direct_auth.base.allow_tailscale_ssh |= target.allow_tailscale_ssh;
+    let has_alt_auth = direct_auth.base.allow_tailscale_ssh
+        || direct_auth.password.is_some()
+        || direct_auth.private_key_pem.is_some()
+        || direct_auth.base.callback.is_some();
+    if !direct_auth.base.skip_device_key {
+        if key.sign.is_some() || !has_alt_auth {
             match unsafe { app_key(&key, key_guard) } {
-                Ok(k) => auth_opts.device_key = Some(k),
+                Ok(k) => direct_auth.base.device_key = Some(k),
                 Err(e) => {
                     set_err(err, failed(e));
                     return std::ptr::null_mut();
@@ -1008,14 +1203,17 @@ unsafe fn direct_connect_inner(
         .to_owned();
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
         let (stream, direct) = match fd {
-            Some(fd) => thurm_direct::serve_fd_with_auth(fd, target, auth_opts),
-            None => thurm_direct::serve_with_auth(target, auth_opts),
+            Some(fd) => thurm_direct::serve_fd_with_auth(fd, target, direct_auth),
+            None => thurm_direct::serve_with_auth(target, direct_auth),
         }
         .map_err(|e| map_direct_connect_error(&e))?;
         let client = ::thurm_client::Client::from_stream(
             stream,
             &name,
             false,
+            // Direct connections talk to the in-app `thurm-direct` daemon over a local socketpair,
+            // so `APP_CAPABILITIES` omits `CAP_DEFLATE` / `CAP_DEFLATE_V2` and avoids double
+            // compression when `DirectTarget.ssh_compression.unwrap_or(true)` enables SSH zlib.
             APP_CAPABILITIES,
             on_ev,
             on_disc,
@@ -1065,6 +1263,57 @@ pub unsafe extern "C" fn thurm_ssh_authorized_key(
     match thurm_ssh::authorized_key(key.as_ref(), comment) {
         Ok(line) => into_c(line),
         Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Validates an imported Ed25519 or ECDSA private key (OpenSSH / PEM / PKCS#8).
+/// Returns heap-allocated JSON `{"algorithm","fingerprint","public_key"}` (free with
+/// `thurm_string_free`), or NULL with `err` set to JSON
+/// `{"kind":"passphrase_required"|"bad_passphrase"|"unsupported_key"|"invalid_key","message"}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_ssh_inspect_private_key(
+    pem: *const u8,
+    pem_len: usize,
+    passphrase: *const u8,
+    passphrase_len: usize,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    if pem.is_null() {
+        set_err(
+            err,
+            serde_json::json!({"kind": "invalid_key", "message": "no private key"}).to_string(),
+        );
+        return std::ptr::null_mut();
+    }
+    let pem_buf = thurm_ssh::SecretBytes::new(
+        unsafe { std::slice::from_raw_parts(pem, pem_len) }.to_vec(),
+    );
+    let pass_buf = if !passphrase.is_null() {
+        Some(thurm_ssh::SecretBytes::new(
+            unsafe { std::slice::from_raw_parts(passphrase, passphrase_len) }.to_vec(),
+        ))
+    } else {
+        None
+    };
+    match thurm_ssh::inspect_private_key(
+        pem_buf.expose(),
+        pass_buf.as_ref().map(thurm_ssh::SecretBytes::expose),
+    ) {
+        Ok(info) => into_c(
+            serde_json::json!({
+                "algorithm": info.algorithm,
+                "fingerprint": info.fingerprint,
+                "public_key": info.public_key,
+            })
+            .to_string(),
+        ),
+        Err(e) => {
+            set_err(
+                err,
+                serde_json::json!({"kind": e.kind(), "message": e.to_string()}).to_string(),
+            );
+            std::ptr::null_mut()
+        }
     }
 }
 
@@ -1457,8 +1706,15 @@ mod tests {
         let auth = thurm_ssh_auth {
             auth_ctx: Arc::as_ptr(&auth_drops) as *mut c_void,
             auth_drop: Some(count_drop),
+            on_prompt: None,
             on_check_url: None,
             cancel: std::ptr::null(),
+            password: std::ptr::null(),
+            password_len: 0,
+            private_key_pem: std::ptr::null(),
+            private_key_pem_len: 0,
+            key_passphrase: std::ptr::null(),
+            key_passphrase_len: 0,
             allow_tailscale_ssh: true,
             skip_device_key: true,
         };
@@ -1567,5 +1823,531 @@ mod tests {
         let cancelled = map_ssh_connect_error(&thurm_ssh::ConnectError::AuthCancelled);
         let cancelled_val: serde_json::Value = serde_json::from_str(&cancelled).unwrap();
         assert_eq!(cancelled_val["kind"], "auth_cancelled");
+    }
+
+    #[test]
+    fn managed_ssh_rejects_direct_only_credentials_and_inspect_validates_keys() {
+        use std::io::Read as _;
+        use std::os::fd::IntoRawFd as _;
+        use std::os::unix::net::UnixStream;
+
+        // 1. Managed `.ssh` targets MUST reject non-null password / private_key_pem / on_prompt,
+        //    still running auth_drop, key_drop, and closing passed fd once.
+        let auth_drops = Arc::new(AtomicUsize::new(0));
+        let key_drops = Arc::new(AtomicUsize::new(0));
+        let pub_bytes = [0x04u8; 65];
+        let key = thurm_device_key {
+            ctx: Arc::as_ptr(&key_drops) as *mut c_void,
+            public_sec1: pub_bytes.as_ptr(),
+            public_len: pub_bytes.len(),
+            sign: Some(dummy_sign),
+        };
+        let pw = b"secret-pw";
+        let auth_with_pw = thurm_ssh_auth {
+            auth_ctx: Arc::as_ptr(&auth_drops) as *mut c_void,
+            auth_drop: Some(count_drop),
+            on_prompt: None,
+            on_check_url: None,
+            cancel: std::ptr::null(),
+            password: pw.as_ptr(),
+            password_len: pw.len(),
+            private_key_pem: std::ptr::null(),
+            private_key_pem_len: 0,
+            key_passphrase: std::ptr::null(),
+            key_passphrase_len: 0,
+            allow_tailscale_ssh: false,
+            skip_device_key: false,
+        };
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_ssh_connect_fd_with_auth(
+                ours.into_raw_fd(),
+                c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}".as_ptr(),
+                key,
+                Some(count_drop),
+                &auth_with_pw,
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        let err_str = unsafe { std::ffi::CStr::from_ptr(err) }.to_str().unwrap().to_owned();
+        unsafe { crate::thurm_string_free(err) };
+        let err_val: serde_json::Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(err_val["kind"], "auth_failed");
+        assert_eq!(auth_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(key_drops.load(Ordering::SeqCst), 1);
+        let mut buf = [0u8; 1];
+        assert_eq!(peer.read(&mut buf).unwrap(), 0);
+
+        // 2. thurm_prompt_reply_push handles empty non-NULL, UTF-8, NULL, and invalid UTF-8.
+        let mut reply = thurm_prompt_reply {
+            answers: Vec::new(),
+        };
+        let dummy = [0u8; 1];
+        assert!(unsafe { thurm_prompt_reply_push(&mut reply, dummy.as_ptr(), 0) });
+        assert!(unsafe { thurm_prompt_reply_push(&mut reply, b"otp".as_ptr(), 3) });
+        assert!(!unsafe { thurm_prompt_reply_push(&mut reply, std::ptr::null(), 0) });
+        assert!(!unsafe { thurm_prompt_reply_push(&mut reply, [0xffu8].as_ptr(), 1) });
+        assert_eq!(reply.answers.len(), 2);
+        assert_eq!(reply.answers[0].expose(), "");
+        assert_eq!(reply.answers[1].expose(), "otp");
+
+        // 3. thurm_ssh_inspect_private_key handles valid, unsupported RSA, and invalid PEM.
+        let mut err = std::ptr::null_mut();
+        // Throwaway test-only Ed25519 key literal generated strictly for unit test coverage.
+        let ed_pem = b"-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIH3vCZ6bi0LoqM4d4a4M4UHVKYXJ9PEJQBnGjIdTkZCg\n-----END PRIVATE KEY-----\n";
+        let out = unsafe {
+            thurm_ssh_inspect_private_key(
+                ed_pem.as_ptr(),
+                ed_pem.len(),
+                std::ptr::null(),
+                0,
+                &mut err,
+            )
+        };
+        assert!(err.is_null(), "unexpected error inspecting Ed25519 key");
+        assert!(!out.is_null());
+        let ok_str = unsafe { std::ffi::CStr::from_ptr(out) }.to_str().unwrap().to_owned();
+        unsafe { crate::thurm_string_free(out) };
+        let ok_val: serde_json::Value = serde_json::from_str(&ok_str).unwrap();
+        assert_eq!(ok_val["algorithm"], "ssh-ed25519");
+        assert!(ok_val["fingerprint"]
+            .as_str()
+            .unwrap()
+            .starts_with("SHA256:"));
+        assert!(ok_val["public_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("ssh-ed25519 "));
+
+        let mut err = std::ptr::null_mut();
+        let rsa_pem = b"-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n";
+        let out = unsafe {
+            thurm_ssh_inspect_private_key(
+                rsa_pem.as_ptr(),
+                rsa_pem.len(),
+                std::ptr::null(),
+                0,
+                &mut err,
+            )
+        };
+        assert!(out.is_null());
+        let err_str = unsafe { std::ffi::CStr::from_ptr(err) }.to_str().unwrap().to_owned();
+        unsafe { crate::thurm_string_free(err) };
+        let err_val: serde_json::Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(err_val["kind"], "unsupported_key");
+
+        let mut err = std::ptr::null_mut();
+        let out = unsafe {
+            thurm_ssh_inspect_private_key(std::ptr::null(), 0, std::ptr::null(), 0, &mut err)
+        };
+        assert!(out.is_null());
+        let err_str = unsafe { std::ffi::CStr::from_ptr(err) }.to_str().unwrap().to_owned();
+        unsafe { crate::thurm_string_free(err) };
+        let err_val: serde_json::Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(err_val["kind"], "invalid_key");
+
+        // 4. DirectError JSON mapping distinguishes every Layer 3 error kind from key_rejected.
+        for (err_variant, expected_kind) in [
+            (thurm_direct::DirectError::PasswordRejected, "password_rejected"),
+            (thurm_direct::DirectError::ImportedKeyRejected, "imported_key_rejected"),
+            (thurm_direct::DirectError::PassphraseRequired, "passphrase_required"),
+            (thurm_direct::DirectError::BadPassphrase, "bad_passphrase"),
+            (thurm_direct::DirectError::UnsupportedKey("rsa".into()), "unsupported_key"),
+            (thurm_direct::DirectError::InvalidKey("bad".into()), "invalid_key"),
+            (thurm_direct::DirectError::AuthCancelled, "auth_cancelled"),
+            (thurm_direct::DirectError::AuthFailed("nope".into()), "auth_failed"),
+        ] {
+            let json = map_direct_connect_error(&err_variant);
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(val["kind"], expected_kind);
+        }
+
+        // 5. Target & DirectTarget JSON deserialization for allow_tailscale_ssh & ssh_compression.
+        let ssh_default: thurm_ssh::Target = serde_json::from_str(
+            r#"{"host":"127.0.0.1","port":22,"user":"me","host_keys":[]}"#,
+        )
+        .unwrap();
+        assert!(!ssh_default.allow_tailscale_ssh);
+        assert_eq!(ssh_default.ssh_compression, None);
+
+        let ssh_custom: thurm_ssh::Target = serde_json::from_str(
+            r#"{"host":"127.0.0.1","port":22,"user":"me","host_keys":[],"allow_tailscale_ssh":true,"ssh_compression":true}"#,
+        )
+        .unwrap();
+        assert!(ssh_custom.allow_tailscale_ssh);
+        assert_eq!(ssh_custom.ssh_compression, Some(true));
+
+        let direct_default: thurm_direct::DirectTarget = serde_json::from_str(
+            r#"{"host":"127.0.0.1","port":22,"user":"me","host_keys":[],"mode":"ssh"}"#,
+        )
+        .unwrap();
+        assert!(!direct_default.allow_tailscale_ssh);
+        assert_eq!(direct_default.ssh_compression, None);
+
+        let direct_custom: thurm_direct::DirectTarget = serde_json::from_str(
+            r#"{"host":"127.0.0.1","port":22,"user":"me","host_keys":[],"mode":"ssh","allow_tailscale_ssh":true,"ssh_compression":false}"#,
+        )
+        .unwrap();
+        assert!(direct_custom.allow_tailscale_ssh);
+        assert_eq!(direct_custom.ssh_compression, Some(false));
+
+        // 6. Invalid UTF-8 password / key_passphrase invoke auth_drop & key_drop exactly once on
+        //    both `thurm_direct_connect_with_auth` and `thurm_direct_connect_fd_with_auth`.
+        let bad_utf8 = [0xffu8, 0xfe];
+        for (use_passphrase, expected_kind) in [(false, "auth_failed"), (true, "bad_passphrase")] {
+            for use_fd in [false, true] {
+                let auth_drops = Arc::new(AtomicUsize::new(0));
+                let key_drops = Arc::new(AtomicUsize::new(0));
+                let key_with_drop = thurm_device_key {
+                    ctx: Arc::as_ptr(&key_drops) as *mut c_void,
+                    public_sec1: pub_bytes.as_ptr(),
+                    public_len: pub_bytes.len(),
+                    sign: Some(dummy_sign),
+                };
+                let auth_bad = thurm_ssh_auth {
+                    auth_ctx: Arc::as_ptr(&auth_drops) as *mut c_void,
+                    auth_drop: Some(count_drop),
+                    on_prompt: None,
+                    on_check_url: None,
+                    cancel: std::ptr::null(),
+                    password: if use_passphrase {
+                        std::ptr::null()
+                    } else {
+                        bad_utf8.as_ptr()
+                    },
+                    password_len: if use_passphrase { 0 } else { bad_utf8.len() },
+                    private_key_pem: std::ptr::null(),
+                    private_key_pem_len: 0,
+                    key_passphrase: if use_passphrase {
+                        bad_utf8.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    key_passphrase_len: if use_passphrase { bad_utf8.len() } else { 0 },
+                    allow_tailscale_ssh: false,
+                    skip_device_key: false,
+                };
+                let target_json =
+                    c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[],\"mode\":\"ssh\"}"
+                        .as_ptr();
+                let mut err = std::ptr::null_mut();
+                let mut peer_opt = None;
+                let c = unsafe {
+                    if use_fd {
+                        let (ours, peer) = UnixStream::pair().unwrap();
+                        peer_opt = Some(peer);
+                        thurm_direct_connect_fd_with_auth(
+                            ours.into_raw_fd(),
+                            target_json,
+                            key_with_drop,
+                            Some(count_drop),
+                            &auth_bad,
+                            c"ios".as_ptr(),
+                            None,
+                            None,
+                            std::ptr::null_mut(),
+                            &mut err,
+                        )
+                    } else {
+                        thurm_direct_connect_with_auth(
+                            target_json,
+                            key_with_drop,
+                            Some(count_drop),
+                            &auth_bad,
+                            c"ios".as_ptr(),
+                            None,
+                            None,
+                            std::ptr::null_mut(),
+                            &mut err,
+                        )
+                    }
+                };
+                assert!(c.is_null());
+                assert!(!err.is_null());
+                let err_str = unsafe { std::ffi::CStr::from_ptr(err) }
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                unsafe { crate::thurm_string_free(err) };
+                let err_val: serde_json::Value = serde_json::from_str(&err_str).unwrap();
+                assert_eq!(err_val["kind"], expected_kind);
+                assert_eq!(
+                    auth_drops.load(Ordering::SeqCst),
+                    1,
+                    "auth_drop must run exactly once (use_passphrase={use_passphrase}, use_fd={use_fd})"
+                );
+                assert_eq!(
+                    key_drops.load(Ordering::SeqCst),
+                    1,
+                    "key_drop must run exactly once"
+                );
+                if let Some(mut peer) = peer_opt {
+                    let mut buf = [0u8; 1];
+                    assert_eq!(peer.read(&mut buf).unwrap(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ffi_direct_connect_fd_with_check_url_only_handles_kbi_passphrase_and_key_rejected() {
+        use std::ffi::CString;
+        use std::os::fd::IntoRawFd as _;
+        use thurm_ssh::DeviceKey as _;
+        use thurm_ssh::testing::{KbiChallenge, Options, TestKey, serve_with, target};
+
+        struct UrlLog {
+            urls: std::sync::Mutex<Vec<String>>,
+            drops: Arc<AtomicUsize>,
+        }
+        unsafe extern "C" fn record_url(ctx: *mut c_void, url: *const c_char) {
+            let log = unsafe { &*(ctx as *const UrlLog) };
+            let url = unsafe { std::ffi::CStr::from_ptr(url) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            log.urls.lock().unwrap().push(url);
+        }
+        unsafe extern "C" fn drop_url_log(ctx: *mut c_void) {
+            let log = unsafe { &*(ctx as *const UrlLog) };
+            log.drops.fetch_add(1, Ordering::SeqCst);
+        }
+
+        struct RealKeyCtx {
+            key: Arc<TestKey>,
+            drops: Arc<AtomicUsize>,
+        }
+        unsafe extern "C" fn real_sign(
+            ctx: *mut c_void,
+            data: *const u8,
+            len: usize,
+            sig: *mut u8,
+        ) -> bool {
+            let kctx = unsafe { &*(ctx as *const RealKeyCtx) };
+            let msg = unsafe { std::slice::from_raw_parts(data, len) };
+            let Ok(raw_sig) = kctx.key.sign(msg) else {
+                return false;
+            };
+            unsafe { std::ptr::copy_nonoverlapping(raw_sig.as_ptr(), sig, raw_sig.len()) };
+            true
+        }
+        unsafe extern "C" fn drop_real_key(ctx: *mut c_void) {
+            let kctx = unsafe { &*(ctx as *const RealKeyCtx) };
+            kctx.drops.fetch_add(1, Ordering::SeqCst);
+        }
+
+        let test_key = TestKey::new(1);
+        let pub_sec1 = test_key.public_sec1();
+
+        let make_target_cstr = |server: &thurm_ssh::testing::TestServer| -> CString {
+            let t = target(server);
+            let json = serde_json::json!({
+                "host": t.host,
+                "port": t.port,
+                "user": t.user,
+                "host_keys": t.host_keys,
+                "mode": "ssh",
+            })
+            .to_string();
+            CString::new(json).unwrap()
+        };
+
+        // Scenario A: Static password succeeds against single-prompt hidden KBI server (PAM)
+        // when `on_check_url != NULL` and `on_prompt == NULL`.
+        let pam_server = serve_with(
+            &test_key,
+            Options {
+                reject_publickey: true,
+                kbi_challenge: Some(KbiChallenge {
+                    name: String::new(),
+                    instructions: String::new(),
+                    prompts: vec![("Password: ".into(), false)],
+                    expected_answers: vec!["pam-secret".into()],
+                }),
+                ..Default::default()
+            },
+        );
+        let pam_target = make_target_cstr(&pam_server);
+        let url_log = UrlLog {
+            urls: std::sync::Mutex::new(Vec::new()),
+            drops: Arc::new(AtomicUsize::new(0)),
+        };
+        let key_ctx = RealKeyCtx {
+            key: test_key.clone(),
+            drops: Arc::new(AtomicUsize::new(0)),
+        };
+        let dev_key = thurm_device_key {
+            ctx: (&raw const key_ctx) as *mut c_void,
+            public_sec1: pub_sec1.as_ptr(),
+            public_len: pub_sec1.len(),
+            sign: Some(real_sign),
+        };
+        let pw = b"pam-secret";
+        let auth_a = thurm_ssh_auth {
+            auth_ctx: (&raw const url_log) as *mut c_void,
+            auth_drop: Some(drop_url_log),
+            on_prompt: None,
+            on_check_url: Some(record_url),
+            cancel: std::ptr::null(),
+            password: pw.as_ptr(),
+            password_len: pw.len(),
+            private_key_pem: std::ptr::null(),
+            private_key_pem_len: 0,
+            key_passphrase: std::ptr::null(),
+            key_passphrase_len: 0,
+            allow_tailscale_ssh: false,
+            skip_device_key: false,
+        };
+        let mut err = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_direct_connect_fd_with_auth(
+                pam_server.connect_socketpair().into_raw_fd(),
+                pam_target.as_ptr(),
+                dev_key,
+                Some(drop_real_key),
+                &auth_a,
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(err.is_null(), "Scenario A failed unexpectedly");
+        assert!(!client.is_null());
+        unsafe { crate::thurm_disconnect(client) };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (url_log.drops.load(Ordering::SeqCst) < 1
+            || key_ctx.drops.load(Ordering::SeqCst) < 1)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(url_log.drops.load(Ordering::SeqCst), 1);
+        assert_eq!(key_ctx.drops.load(Ordering::SeqCst), 1);
+        assert!(url_log.urls.lock().unwrap().is_empty());
+
+        // Scenario B: Encrypted PEM with `key_passphrase = NULL` returns `"passphrase_required"`
+        // (NOT `"auth_cancelled"`) when `on_check_url != NULL` and `on_prompt == NULL`.
+        let enc_pem =
+            b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+        let auth_b = thurm_ssh_auth {
+            auth_ctx: (&raw const url_log) as *mut c_void,
+            auth_drop: Some(drop_url_log),
+            on_prompt: None,
+            on_check_url: Some(record_url),
+            cancel: std::ptr::null(),
+            password: std::ptr::null(),
+            password_len: 0,
+            private_key_pem: enc_pem.as_ptr(),
+            private_key_pem_len: enc_pem.len(),
+            key_passphrase: std::ptr::null(),
+            key_passphrase_len: 0,
+            allow_tailscale_ssh: false,
+            skip_device_key: false,
+        };
+        let mut err = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_direct_connect_fd_with_auth(
+                pam_server.connect_socketpair().into_raw_fd(),
+                pam_target.as_ptr(),
+                dev_key,
+                Some(drop_real_key),
+                &auth_b,
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(client.is_null());
+        assert!(!err.is_null());
+        let err_str = unsafe { std::ffi::CStr::from_ptr(err) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(err) };
+        let err_val: serde_json::Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(err_val["kind"], "passphrase_required");
+        assert_eq!(url_log.drops.load(Ordering::SeqCst), 2);
+        assert_eq!(key_ctx.drops.load(Ordering::SeqCst), 2);
+
+        // Scenario C: Rejected DeviceKey on a server advertising `password` and
+        // `keyboard-interactive` returns `"key_rejected"` (NOT `"auth_cancelled"`) when
+        // `on_check_url != NULL` and `on_prompt == NULL`.
+        let multi_server = serve_with(
+            &test_key,
+            Options {
+                reject_publickey: true,
+                password: Some("server-pw".into()),
+                kbi_challenge: Some(KbiChallenge {
+                    name: "PAM".into(),
+                    instructions: String::new(),
+                    prompts: vec![("Password: ".into(), false)],
+                    expected_answers: vec!["server-pw".into()],
+                }),
+                ..Default::default()
+            },
+        );
+        let multi_target = make_target_cstr(&multi_server);
+        let auth_c = thurm_ssh_auth {
+            auth_ctx: (&raw const url_log) as *mut c_void,
+            auth_drop: Some(drop_url_log),
+            on_prompt: None,
+            on_check_url: Some(record_url),
+            cancel: std::ptr::null(),
+            password: std::ptr::null(),
+            password_len: 0,
+            private_key_pem: std::ptr::null(),
+            private_key_pem_len: 0,
+            key_passphrase: std::ptr::null(),
+            key_passphrase_len: 0,
+            allow_tailscale_ssh: false,
+            skip_device_key: false,
+        };
+        let mut err = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_direct_connect_fd_with_auth(
+                multi_server.connect_socketpair().into_raw_fd(),
+                multi_target.as_ptr(),
+                dev_key,
+                Some(drop_real_key),
+                &auth_c,
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(client.is_null());
+        assert!(!err.is_null());
+        let err_str = unsafe { std::ffi::CStr::from_ptr(err) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(err) };
+        let err_val: serde_json::Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(err_val["kind"], "key_rejected");
+        assert_eq!(url_log.drops.load(Ordering::SeqCst), 3);
+        assert_eq!(key_ctx.drops.load(Ordering::SeqCst), 3);
+        assert!(url_log.urls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn direct_app_capabilities_never_advertise_deflate() {
+        // Direct connections default `DirectTarget.ssh_compression` to `true`, so `APP_CAPABILITIES`
+        // must never advertise `CAP_DEFLATE` or `CAP_DEFLATE_V2` (preventing double compression).
+        assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_DEFLATE));
+        assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_DEFLATE_V2));
+        assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_DEFLATE));
+        assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_DEFLATE_V2));
     }
 }

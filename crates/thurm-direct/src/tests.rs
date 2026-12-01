@@ -24,6 +24,7 @@ fn direct_target(server: &TestServer, mode: Mode) -> DirectTarget {
         mosh_server: None,
         mosh_ports: None,
         allow_tailscale_ssh: false,
+        ssh_compression: None,
     }
 }
 
@@ -708,6 +709,7 @@ fn race_candidates_waits_for_sibling_after_auth_error() {
                     host_keys: vec![],
                     socket: None,
                     allow_tailscale_ssh: false,
+                    ssh_compression: None,
                 };
                 match Session::connect_checked(&t, key.clone(), Duration::from_secs(1)) {
                     Ok(_) => unreachable!(),
@@ -1077,10 +1079,10 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let inner = Arc::new(Inner {
         target: t,
-        auth: AuthOptions {
+        auth: DirectAuth::from(AuthOptions {
             device_key: Some(TestKey::new(1)),
             ..Default::default()
-        },
+        }),
         fd_backed: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
@@ -1232,10 +1234,10 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let inner = Arc::new(Inner {
         target: t,
-        auth: AuthOptions {
+        auth: DirectAuth::from(AuthOptions {
             device_key: Some(TestKey::new(1)),
             ..Default::default()
-        },
+        }),
         fd_backed: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
@@ -1475,10 +1477,10 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let inner = Arc::new(Inner {
         target: t,
-        auth: AuthOptions {
+        auth: DirectAuth::from(AuthOptions {
             device_key: Some(TestKey::new(1)),
             ..Default::default()
-        },
+        }),
         fd_backed: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
@@ -1929,12 +1931,12 @@ fn dual_address_device_key_rejection_falls_back_to_check_url_without_deadlock() 
         }
     }
 
-    let auth = AuthOptions {
+    let auth = DirectAuth::from(AuthOptions {
         device_key: Some(key),
         allow_tailscale_ssh: true,
         callback: Some(Arc::new(UrlCapture(url_tx))),
         ..Default::default()
-    };
+    });
     let started = Instant::now();
     let (session, _ip) =
         connect_addrs_with_auth(&dt, &addrs, &auth, Duration::from_millis(5), None, None)
@@ -1945,4 +1947,439 @@ fn dual_address_device_key_rejection_falls_back_to_check_url_without_deadlock() 
         "https://auth.example.com/check/dual1"
     );
     session.disconnect();
+}
+
+#[test]
+fn direct_supports_password_kbi_imported_key_compression_and_auth_gate_prompt_serialization() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thurm_ssh::testing::KbiChallenge;
+
+    let key = TestKey::new(1);
+
+    // 1. DirectTarget.ssh_compression defaults to None (-> true) and can be set to Some(false).
+    let default_target = direct_target(&ssh_server(&key), Mode::Ssh);
+    assert_eq!(default_target.ssh_compression, None);
+    assert!(default_target.ssh_compression.unwrap_or(true));
+
+    // 2. Static password & imported Ed25519 PEM via Direct::serve_with_auth.
+    let pw_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            password: Some("direct-pw".into()),
+            ..Default::default()
+        },
+    );
+    let mut t_pw = direct_target(&pw_server, Mode::Ssh);
+    t_pw.ssh_compression = Some(false);
+    let (stream, direct) = super::serve_with_auth(
+        t_pw,
+        DirectAuth {
+            password: Some(SecretString::new("direct-pw".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = Client::from_stream(stream, "ios-pw", false, &[thurm_proto::CAP_MOBILE], |_| {}, || {})
+        .unwrap();
+    assert!(matches!(
+        client.request(Request::ListPanes),
+        Ok(Response::Panes(_))
+    ));
+    drop(client);
+    drop(direct);
+
+    let (ed_pub, ed_pem) = thurm_ssh::testing::ed25519_keypair([55; 32]);
+    let ed_server = serve_with(
+        &key,
+        Options {
+            allowed_public_keys: vec![ed_pub],
+            ..Default::default()
+        },
+    );
+    let (stream, direct) = super::serve_with_auth(
+        direct_target(&ed_server, Mode::Ssh),
+        DirectAuth {
+            private_key_pem: Some(thurm_ssh::SecretBytes::new(ed_pem.as_bytes().to_vec())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = Client::from_stream(stream, "ios-ed", false, &[thurm_proto::CAP_MOBILE], |_| {}, || {})
+        .unwrap();
+    assert!(matches!(
+        client.request(Request::ListPanes),
+        Ok(Response::Panes(_))
+    ));
+    drop(client);
+    drop(direct);
+
+    // 3. KBI via serve_fd_with_auth.
+    let kbi_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            kbi_challenge: Some(KbiChallenge {
+                name: "Auth".into(),
+                instructions: "Code".into(),
+                prompts: vec![("Code: ".into(), true)],
+                expected_answers: vec!["777".into()],
+            }),
+            ..Default::default()
+        },
+    );
+    struct CodePrompter;
+    impl AuthCallback for CodePrompter {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, _req: PromptRequest) -> PromptOutcome {
+            PromptOutcome::Answered(vec![SecretString::new("777".into())])
+        }
+    }
+    let fd = kbi_server.connect_socketpair();
+    let (stream, direct) = super::serve_fd_with_auth(
+        fd,
+        direct_target(&kbi_server, Mode::Ssh),
+        DirectAuth {
+            base: AuthOptions {
+                callback: Some(Arc::new(CodePrompter)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    drop(stream);
+    drop(direct);
+
+    // 4. AuthGate serializes `on_prompt` across concurrent Happy Eyeballs dials and aborts
+    //    siblings immediately when the user cancels (returns PromptOutcome::Cancelled).
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    struct CancelFirstPrompter(Arc<AtomicUsize>);
+    impl AuthCallback for CancelFirstPrompter {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, _req: PromptRequest) -> PromptOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(60));
+            PromptOutcome::Cancelled
+        }
+    }
+    let gate = Arc::new(AuthGate::new());
+    let won = Arc::new(AtomicBool::new(false));
+    let cb: Arc<dyn AuthCallback> = Arc::new(CancelFirstPrompter(prompt_calls.clone()));
+    let lease1 = DialAuthLease::new(gate.clone(), won.clone());
+    let lease2 = DialAuthLease::new(gate, won);
+    let r1 = Arc::new(RacingCallback::new(cb.clone(), lease1.clone()));
+    let r2 = Arc::new(RacingCallback::new(cb, lease2.clone()));
+
+    let r1_bg = r1.clone();
+    let lease1_bg = lease1.clone();
+    let t1 = std::thread::spawn(move || {
+        let out = r1_bg.on_prompt(PromptRequest {
+            kind: PromptKind::Password,
+            name: String::new(),
+            instructions: String::new(),
+            prompts: vec![PromptItem {
+                prompt: "Password".into(),
+                echo: false,
+            }],
+        });
+        lease1_bg.finish(false);
+        out
+    });
+    std::thread::sleep(Duration::from_millis(15));
+    let out2 = r2.on_prompt(PromptRequest {
+        kind: PromptKind::Password,
+        name: String::new(),
+        instructions: String::new(),
+        prompts: vec![PromptItem {
+            prompt: "Password".into(),
+            echo: false,
+        }],
+    });
+    lease2.finish(false);
+    let out1 = t1.join().unwrap();
+    assert!(matches!(out1, PromptOutcome::Cancelled));
+    assert!(matches!(out2, PromptOutcome::Cancelled));
+    assert_eq!(
+        prompt_calls.load(Ordering::SeqCst),
+        1,
+        "cancelled first prompt must prevent sibling dials from re-prompting"
+    );
+}
+
+#[test]
+fn dual_address_device_key_rejection_falls_back_to_prompt_without_deadlock() {
+    use thurm_ssh::testing::KbiChallenge;
+
+    let key = TestKey::new(1);
+    let opts = Options {
+        reject_publickey: true,
+        kbi_challenge: Some(KbiChallenge {
+            name: "Auth".into(),
+            instructions: "Enter OTP".into(),
+            prompts: vec![("OTP: ".into(), true)],
+            expected_answers: vec!["424242".into()],
+        }),
+        ..Default::default()
+    };
+    let s1 = serve_with(&key, opts.clone());
+    let s2 = serve_with(&key, opts);
+    let t1 = target(&s1);
+    let t2 = target(&s2);
+    let mut dt = direct_target(&s1, Mode::Ssh);
+    dt.host = "dual.example".into();
+    dt.host_keys = vec![t1.host_keys[0].clone(), t2.host_keys[0].clone()];
+    let addrs = [
+        SocketAddr::new(t1.host.parse().unwrap(), t1.port),
+        SocketAddr::new(t2.host.parse().unwrap(), t2.port),
+    ];
+
+    struct OtpPrompter;
+    impl AuthCallback for OtpPrompter {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, req: PromptRequest) -> PromptOutcome {
+            assert_eq!(req.kind, PromptKind::KeyboardInteractive);
+            PromptOutcome::Answered(vec![SecretString::new("424242".into())])
+        }
+    }
+
+    let auth = DirectAuth {
+        base: AuthOptions {
+            device_key: Some(key),
+            callback: Some(Arc::new(OtpPrompter)),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let started = Instant::now();
+    let (session, _ip) =
+        connect_addrs_with_auth(&dt, &addrs, &auth, Duration::from_millis(5), None, None)
+            .expect("dual-address fallback to on_prompt after publickey rejection must not deadlock");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    session.disconnect();
+}
+
+#[test]
+fn pre_cancelled_token_skips_passphrase_prompt_in_serve_with_auth() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thurm_ssh::{CancelToken, SecretBytes};
+
+    let key = TestKey::new(1);
+    let server = ssh_server(&key);
+    let dt = direct_target(&server, Mode::Ssh);
+
+    let prompt_calls = Arc::new(AtomicUsize::new(0));
+    struct CountingPrompter(Arc<AtomicUsize>);
+    impl AuthCallback for CountingPrompter {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, _req: PromptRequest) -> PromptOutcome {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            PromptOutcome::Answered(vec![SecretString::new("unused".into())])
+        }
+    }
+
+    let cancel = CancelToken::new();
+    cancel.cancel();
+
+    let encrypted_pem = b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    let auth = DirectAuth {
+        base: AuthOptions {
+            callback: Some(Arc::new(CountingPrompter(prompt_calls.clone()))),
+            cancel: Some(cancel),
+            ..Default::default()
+        },
+        private_key_pem: Some(SecretBytes::new(encrypted_pem.to_vec())),
+        ..Default::default()
+    };
+
+    assert!(matches!(
+        super::serve_with_auth(dt.clone(), auth.clone()),
+        Err(DirectError::AuthCancelled)
+    ));
+    let fd = server.connect_socketpair();
+    assert!(matches!(
+        super::serve_fd_with_auth(fd, dt, auth),
+        Err(DirectError::AuthCancelled)
+    ));
+    assert_eq!(
+        prompt_calls.load(Ordering::SeqCst),
+        0,
+        "pre-cancelled CancelToken must prevent prepare_direct_auth from invoking on_prompt"
+    );
+
+    // Mid-prompt cancellation while `prepare_direct_auth` is waiting on `PromptKind::Passphrase`
+    // also aborts immediately without waiting for `on_prompt` to return.
+    struct BlockingPassphrasePrompt(mpsc::Sender<()>);
+    impl AuthCallback for BlockingPassphrasePrompt {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, req: PromptRequest) -> PromptOutcome {
+            assert_eq!(req.kind, PromptKind::Passphrase);
+            let _ = self.0.send(());
+            std::thread::sleep(Duration::from_secs(30));
+            PromptOutcome::Cancelled
+        }
+    }
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let cancel_mid = CancelToken::new();
+    let cancel_mid_bg = cancel_mid.clone();
+    let canceller = std::thread::spawn(move || {
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel_mid_bg.cancel();
+    });
+    let started = Instant::now();
+    let res = super::serve_with_auth(
+        direct_target(&server, Mode::Ssh),
+        DirectAuth {
+            base: AuthOptions {
+                callback: Some(Arc::new(BlockingPassphrasePrompt(entered_tx))),
+                cancel: Some(cancel_mid),
+                ..Default::default()
+            },
+            private_key_pem: Some(SecretBytes::new(encrypted_pem.to_vec())),
+            ..Default::default()
+        },
+    );
+    canceller.join().unwrap();
+    assert!(matches!(res, Err(DirectError::AuthCancelled)));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn url_only_callback_never_breaks_direct_auth_or_acquires_lease() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use thurm_ssh::SecretBytes;
+    use thurm_ssh::testing::KbiChallenge;
+
+    struct UrlOnlyCallback(AtomicUsize);
+    impl AuthCallback for UrlOnlyCallback {
+        fn on_check_url(&self, _url: &str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // 1. RacingCallback delegates supports_prompt() == false and never acquires DialAuthLease
+    //    or cancels AuthGate when prompting is unsupported.
+    let gate = Arc::new(AuthGate::new());
+    let won = Arc::new(AtomicBool::new(false));
+    let lease = DialAuthLease::new(gate.clone(), won);
+    let url_cb = Arc::new(UrlOnlyCallback(AtomicUsize::new(0)));
+    let racing = RacingCallback::new(url_cb.clone(), lease.clone());
+    assert!(!racing.supports_prompt());
+    assert!(racing.supports_check_url());
+    let out = racing.on_prompt(PromptRequest {
+        kind: PromptKind::Password,
+        name: String::new(),
+        instructions: String::new(),
+        prompts: vec![PromptItem {
+            prompt: "Password".into(),
+            echo: false,
+        }],
+    });
+    assert!(matches!(out, PromptOutcome::Unsupported));
+    assert!(!lease.holding.load(Ordering::Acquire));
+    assert!(!gate.signing());
+    assert!(matches!(*gate.state.lock(), AuthState::Idle));
+
+    // 2. Scenario A: Direct::serve_with_auth with static password succeeds against single-prompt
+    //    hidden KBI server (PAM) when a URL-only callback is set.
+    let key = TestKey::new(1);
+    let pam_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            kbi_challenge: Some(KbiChallenge {
+                name: String::new(),
+                instructions: String::new(),
+                prompts: vec![("Password: ".into(), false)],
+                expected_answers: vec!["direct-pam-pw".into()],
+            }),
+            ..Default::default()
+        },
+    );
+    let dt_pam = direct_target(&pam_server, Mode::Ssh);
+    let (stream, direct) = super::serve_with_auth(
+        dt_pam.clone(),
+        DirectAuth {
+            base: AuthOptions {
+                callback: Some(url_cb.clone()),
+                ..Default::default()
+            },
+            password: Some(SecretString::new("direct-pam-pw".into())),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let client = Client::from_stream(stream, "ios-pam", false, &[thurm_proto::CAP_MOBILE], |_| {}, || {})
+        .unwrap();
+    assert!(matches!(
+        client.request(Request::ListPanes),
+        Ok(Response::Panes(_))
+    ));
+    drop(client);
+    drop(direct);
+
+    // 3. Scenario B: Encrypted PEM without key_passphrase returns PassphraseRequired, not AuthCancelled.
+    let encrypted_pem = b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n";
+    assert!(matches!(
+        super::serve_with_auth(
+            dt_pam,
+            DirectAuth {
+                base: AuthOptions {
+                    callback: Some(url_cb.clone()),
+                    ..Default::default()
+                },
+                private_key_pem: Some(SecretBytes::new(encrypted_pem.to_vec())),
+                ..Default::default()
+            },
+        ),
+        Err(DirectError::PassphraseRequired)
+    ));
+
+    // 4. Scenario C: Rejected DeviceKey on a server advertising password + keyboard-interactive
+    //    returns KeyRejected, not AuthCancelled.
+    let multi_server = serve_with(
+        &key,
+        Options {
+            reject_publickey: true,
+            password: Some("server-pw".into()),
+            kbi_challenge: Some(KbiChallenge {
+                name: "PAM".into(),
+                instructions: String::new(),
+                prompts: vec![("Password: ".into(), false)],
+                expected_answers: vec!["server-pw".into()],
+            }),
+            ..Default::default()
+        },
+    );
+    let dt_multi = direct_target(&multi_server, Mode::Ssh);
+    assert!(matches!(
+        super::serve_with_auth(
+            dt_multi,
+            DirectAuth {
+                base: AuthOptions {
+                    device_key: Some(key),
+                    callback: Some(url_cb.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ),
+        Err(DirectError::KeyRejected)
+    ));
+    assert_eq!(url_cb.0.load(Ordering::SeqCst), 0);
 }

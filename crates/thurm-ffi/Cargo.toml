@@ -33,3 +33,6 @@ desktop = ["dep:thurm-remote"]
 # The iOS app: no process spawning, remote hosts over an in-process ssh transport, or over
 # Tailscale to a daemon serving there, and hosts without Thurm over ssh or mosh.
 mobile = ["dep:thurm-ssh", "dep:thurm-tailnet-client", "dep:thurm-direct"]
+
+[dev-dependencies]
+thurm-ssh = { workspace = true, features = ["testing"] }
