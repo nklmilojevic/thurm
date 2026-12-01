@@ -497,9 +497,13 @@ final class FadingLabelView: NSView {
 final class TabRowView: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("TabRow")
     static let normalHeight: CGFloat = 40
-    static let compactHeight: CGFloat = 30
+    static let compactHeight: CGFloat = 32
     static let normalIconSize: CGFloat = 20
     static let compactIconSize: CGFloat = 18
+    static let normalIconLeading: CGFloat = 6
+    static let compactIconLeading: CGFloat = 4
+    static let normalTitleSpacing: CGFloat = 8
+    static let compactTitleSpacing: CGFloat = 6
 
     private let icon = NSImageView()
     private let dot = NSView()
@@ -511,10 +515,12 @@ final class TabRowView: NSTableCellView {
     private var trailingDetail: String?
     private var shortcutHint = ""
     private let hold: CommandHold
+    private var iconLeading: NSLayoutConstraint!
     private var iconWidth: NSLayoutConstraint!
     private var iconHeight: NSLayoutConstraint!
     private var iconBottom: NSLayoutConstraint!
     private var dotCenterY: NSLayoutConstraint!
+    private var titleLeading: NSLayoutConstraint!
     private var titleEnd: NSLayoutConstraint!
     private var subtitleEnd: NSLayoutConstraint!
     private var normalConstraints: [NSLayoutConstraint] = []
@@ -552,10 +558,12 @@ final class TabRowView: NSTableCellView {
         subtitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         shortcut.setContentHuggingPriority(.required, for: .horizontal)
         // An empty hint has no width, and the gap goes with it: the branch gets the row back.
+        iconLeading = icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.normalIconLeading)
         iconWidth = icon.widthAnchor.constraint(equalToConstant: Self.normalIconSize)
         iconHeight = icon.heightAnchor.constraint(equalToConstant: 26)
         iconBottom = icon.bottomAnchor.constraint(equalTo: centerYAnchor, constant: 10)
         dotCenterY = dot.centerYAnchor.constraint(equalTo: icon.bottomAnchor, constant: -19)
+        titleLeading = titleBox.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: Self.normalTitleSpacing)
         titleEnd = titleBox.trailingAnchor.constraint(lessThanOrEqualTo: working.leadingAnchor, constant: -6)
         subtitleEnd = subtitle.trailingAnchor.constraint(lessThanOrEqualTo: shortcut.leadingAnchor)
         normalConstraints = [
@@ -574,7 +582,7 @@ final class TabRowView: NSTableCellView {
             shortcut.firstBaselineAnchor.constraint(equalTo: title.firstBaselineAnchor),
         ]
         NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            iconLeading,
             // Centered on the row, not the title: the status dot on its corner stays inside
             // the selection.
             // The tile's bottom stays put; the panes stacked behind it rise above.
@@ -585,7 +593,7 @@ final class TabRowView: NSTableCellView {
             dotCenterY,
             dot.widthAnchor.constraint(equalToConstant: 8),
             dot.heightAnchor.constraint(equalToConstant: 8),
-            titleBox.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
+            titleLeading,
             titleEnd,
             shortcut.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
             // Under the title and branch, in the row's bottom padding: the row keeps its height.
@@ -603,10 +611,12 @@ final class TabRowView: NSTableCellView {
         isCompact = compact
         subtitle.isHidden = compact
         titleBox.fadesOverflow = compact
+        iconLeading.constant = compact ? Self.compactIconLeading : Self.normalIconLeading
         iconWidth.constant = compact ? Self.compactIconSize : Self.normalIconSize
         iconHeight.constant = compact ? 23 : 26
         iconBottom.constant = compact ? 9 : 10
         dotCenterY.constant = compact ? -17 : -19
+        titleLeading.constant = compact ? Self.compactTitleSpacing : Self.normalTitleSpacing
         if compact {
             NSLayoutConstraint.deactivate(normalConstraints)
             NSLayoutConstraint.activate(compactConstraints)
@@ -647,7 +657,9 @@ final class TabRowView: NSTableCellView {
         self.tab = tab.tab ?? tab.controller?.selectedTab
         let chrome = SessionManager.shared.config.chrome
         title.stringValue = tab.title
-        title.font = .systemFont(ofSize: 13, weight: tab.selected ? .medium : .regular)
+        // Keep a steady regular weight across selection changes so the raised pill carries the
+        // selection cue without shifting title width or truncation.
+        title.font = .systemFont(ofSize: 13, weight: .regular)
         title.textColor = chrome.contentPrimary
         shortcut.textColor = chrome.contentTertiary
         if !compact {
