@@ -1223,14 +1223,13 @@ impl Client {
 
     pub(super) fn active_flags(&self, pane: PaneId) -> (bool, bool) {
         let ap = self.active_panes.lock();
+        let has_foreground =
+            ap.focused.is_some() || !ap.owned.is_empty() || !ap.attached.is_empty();
         let active = ap.focused == Some(pane)
             || ap.owned.contains(&pane)
             || ap.attached.contains(&pane)
-            || ap.subscribed.contains(&pane);
-        let empty = ap.focused.is_none()
-            && ap.owned.is_empty()
-            && ap.attached.is_empty()
-            && ap.subscribed.is_empty();
+            || (!has_foreground && ap.subscribed.contains(&pane));
+        let empty = !has_foreground && ap.subscribed.is_empty();
         (active, empty)
     }
 

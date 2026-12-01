@@ -6443,15 +6443,6 @@ fn subscribed_pane_large_attach_and_followup_output_stay_in_normal_lane() {
         Arc::new(AtomicBool::new(false)),
     );
     let (client, rx) = daemon.add_client();
-    let pane1 = daemon
-        .create_pane(
-            CreatePane {
-                command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
-                ..Default::default()
-            },
-            None,
-        )
-        .expect("pane1");
     let pane2 = daemon
         .create_pane(
             CreatePane {
@@ -6462,15 +6453,14 @@ fn subscribed_pane_large_attach_and_followup_output_stay_in_normal_lane() {
         )
         .expect("pane2");
 
-    // Client already owns pane1 (`empty == false`), and queues unrelated Bulk traffic.
-    client.add_owned(&[pane1]);
+    // Client has no foreground pane (`focused`/`owned`/`attached`), and queues unrelated Bulk traffic.
     client.send(ServerMessage::Event(Event::ClipboardStore {
-        pane: pane1,
+        pane: pane2,
         text: "b".repeat(80 * 1024),
     }));
 
-    // Subscribing to pane2 marks pane2 active in `active_panes` so even a > 64 KiB Attach
-    // and follow-up Output go to Lane::Normal (ahead of ClipboardStore in Lane::Bulk).
+    // With no foreground pane, subscribing to pane2 marks it active in `active_panes` so even a
+    // > 64 KiB Attach and follow-up Output go to Lane::Normal (ahead of ClipboardStore in Lane::Bulk).
     daemon
         .prepare_subscribe(&client, pane2, None)
         .expect("prepare_subscribe")
@@ -6524,10 +6514,250 @@ fn subscribed_pane_large_attach_and_followup_output_stay_in_normal_lane() {
     daemon
         .dispatch(&client, Request::Unsubscribe { pane: pane2 })
         .unwrap();
-    assert!(!client.active_flags(pane2).0);
+    assert_eq!(client.active_flags(pane2), (false, true));
+
+    daemon.close_pane(pane2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_subscribed_panes_route_to_bulk_when_foreground_pane_exists() {
+    let dir = test_dir("background-subscribed-bulk");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let make_pane = |label: &str| {
+        daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect(label)
+    };
+    let pane1 = make_pane("pane1");
+    let pane2 = make_pane("pane2");
+    let pane3 = make_pane("pane3");
+
+    for p in [pane1, pane2, pane3] {
+        daemon
+            .prepare_subscribe(&client, p, None)
+            .expect("prepare_subscribe")
+            .expect("pending attach")
+            .commit();
+    }
+    while rx.try_recv().is_ok() {}
+
+    let info1 = daemon.pane(pane1).unwrap().state.lock().info.clone();
+    let info2 = daemon.pane(pane2).unwrap().state.lock().info.clone();
+    let info3 = daemon.pane(pane3).unwrap().state.lock().info.clone();
+
+    // Case A: Focused pane1 + background subscribed pane2/pane3.
+    client.set_focus(pane1, true);
+    assert_eq!(client.active_flags(pane1), (true, false));
+    assert_eq!(client.active_flags(pane2), (false, false));
+    assert_eq!(client.active_flags(pane3), (false, false));
+
+    // Queue a burst (> CLIENT_NORMAL_BURST_FRAMES and > CLIENT_NORMAL_BURST_BYTES) on pane2/pane3
+    // BEFORE pane1 echo and a High response.
+    client.send(ServerMessage::Event(Event::Attach {
+        pane: pane2,
+        size: PaneSize::default(),
+        state: vec![b'a'; 128 * 1024],
+    }));
+    for i in 0..10 {
+        let p = if i % 2 == 0 { pane2 } else { pane3 };
+        client.send(ServerMessage::Event(Event::Output {
+            pane: p,
+            data: vec![b'b'; 64 * 1024],
+        }));
+    }
+    client.send(ServerMessage::Event(Event::AttachDelta {
+        pane: pane3,
+        seq: 1,
+        data: b"delta-bg".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::PaneInfo(info2.clone())));
+    client.send(ServerMessage::Event(Event::PaneActivity(
+        thurm_proto::PaneActivity::from(info2.clone()),
+    )));
+    client.send(ServerMessage::Event(Event::PaneTitles(
+        thurm_proto::PaneTitles::from_info(info3.clone(), Some("bg-title".into())),
+    )));
+
+    // Enqueue active pane1 traffic and a High-lane Response afterward.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane1,
+        data: b"active-echo".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::PaneInfo(info1.clone())));
+    client.send(ServerMessage::Event(Event::PaneTitles(
+        thurm_proto::PaneTitles::from_info(info1.clone(), Some("fg-title".into())),
+    )));
+    client.send(ServerMessage::Response {
+        id: 101,
+        result: Ok(Response::Ok),
+    });
+
+    let mut batch = Vec::new();
+    assert!(rx.pop_batch(&mut batch, 64));
+    let mut tags = Vec::new();
+    for msg in &batch {
+        match msg {
+            ServerMessage::Response { id: 101, .. } => tags.push("high_resp"),
+            ServerMessage::Event(Event::Output { pane, .. }) if *pane == pane1 => {
+                tags.push("fg_out")
+            }
+            ServerMessage::Event(Event::PaneInfo(i)) if i.id == pane1 => tags.push("fg_info"),
+            ServerMessage::Event(Event::PaneTitles(pt)) if pt.info.id == pane1 => {
+                tags.push("fg_titles")
+            }
+            ServerMessage::Event(Event::Output { pane, .. })
+            | ServerMessage::Event(Event::Attach { pane, .. })
+            | ServerMessage::Event(Event::AttachDelta { pane, .. })
+                if *pane == pane2 || *pane == pane3 =>
+            {
+                tags.push("bg_stream")
+            }
+            ServerMessage::Event(Event::PaneInfo(i)) if i.id == pane2 => tags.push("bg_info"),
+            ServerMessage::Event(Event::PaneActivity(a)) if a.info.id == pane2 => {
+                tags.push("bg_activity")
+            }
+            ServerMessage::Event(Event::PaneTitles(pt)) if pt.info.id == pane3 => {
+                tags.push("bg_titles")
+            }
+            _ => {}
+        }
+    }
+    let idx_high = tags.iter().position(|&t| t == "high_resp").unwrap();
+    let idx_fg_out = tags.iter().position(|&t| t == "fg_out").unwrap();
+    let idx_fg_info = tags.iter().position(|&t| t == "fg_info").unwrap();
+    let idx_fg_titles = tags.iter().position(|&t| t == "fg_titles").unwrap();
+    let idx_first_bg = tags
+        .iter()
+        .position(|&t| t.starts_with("bg_"))
+        .expect("background bulk items");
+    assert!(idx_high < idx_fg_out, "High must precede Normal: {tags:?}");
+    assert!(
+        idx_fg_out < idx_first_bg && idx_fg_info < idx_first_bg && idx_fg_titles < idx_first_bg,
+        "Active pane1 Normal frames must preempt background Bulk burst: {tags:?}"
+    );
+
+    // Case B: Owned multi-pane split (pane1, pane2) + background subscribed pane3.
+    client.add_owned(&[pane1, pane2]);
+    assert_eq!(client.active_flags(pane1), (true, false));
+    assert_eq!(client.active_flags(pane2), (true, false));
+    assert_eq!(client.active_flags(pane3), (false, false));
+
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane3,
+        data: b"bg-pane3".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane2,
+        data: b"owned-pane2".to_vec(),
+    }));
+    assert!(rx.pop_batch(&mut batch, 16));
+    let split_order: Vec<PaneId> = batch
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::Event(Event::Output { pane, .. }) => Some(*pane),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(split_order, vec![pane2, pane3]);
+
+    // Case C: Promotion & demotion preserve per-pane Bulk FIFO via `bulk_pane_counts`.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane3,
+        data: b"bulk-1".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::AttachDelta {
+        pane: pane3,
+        seq: 2,
+        data: b"bulk-2".to_vec(),
+    }));
+    // Promote pane3 to focused & owned while demoting pane1 to subscribed-only.
+    client.set_focus(pane3, true);
+    client.add_owned(&[pane3]);
+    client.remove_owned(&[pane1]);
+    assert_eq!(client.active_flags(pane3), (true, false));
+    assert_eq!(client.active_flags(pane1), (false, false));
+
+    // Stream frame sent right after promotion must stay behind pane3's queued Bulk items.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane3,
+        data: b"post-promote".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane1,
+        data: b"demoted-1".to_vec(),
+    }));
+    assert!(rx.pop_batch(&mut batch, 16));
+    let promo_seq: Vec<&[u8]> = batch
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::Event(Event::Output { pane, data }) if *pane == pane3 => {
+                Some(data.as_slice())
+            }
+            ServerMessage::Event(Event::AttachDelta { pane, data, .. }) if *pane == pane3 => {
+                Some(data.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        promo_seq,
+        vec![
+            b"bulk-1".as_slice(),
+            b"bulk-2".as_slice(),
+            b"post-promote".as_slice()
+        ],
+        "Promoted pane must preserve FIFO order behind already-queued Bulk items"
+    );
+
+    // Once pane3's bulk_pane_counts reaches 0, pane3 preempts demoted pane1 in Normal lane.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane1,
+        data: b"demoted-2".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane3,
+        data: b"normal-now".to_vec(),
+    }));
+    assert!(rx.pop_batch(&mut batch, 16));
+    let steady_order: Vec<PaneId> = batch
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::Event(Event::Output { pane, .. }) => Some(*pane),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(steady_order, vec![pane3, pane1]);
+
+    // Case D: Clearing focus and owned restores subscribed pane fallback; Unsubscribe/PaneClosed clean up.
+    client.set_focus(pane3, false);
+    client.remove_owned(&[]);
+    assert_eq!(client.active_flags(pane3), (true, false));
+    assert_eq!(client.active_flags(pane1), (true, false));
+
+    daemon
+        .dispatch(&client, Request::Unsubscribe { pane: pane1 })
+        .unwrap();
+    assert_eq!(client.active_flags(pane1), (false, false));
+
+    daemon.close_pane(pane2);
+    daemon.close_pane(pane3);
+    assert_eq!(client.active_flags(pane2), (false, true));
+    assert_eq!(client.active_flags(pane3), (false, true));
 
     daemon.close_pane(pane1);
-    daemon.close_pane(pane2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
