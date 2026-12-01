@@ -768,6 +768,14 @@ struct FdDialer {
     dial_fd: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> c_int,
 }
 
+fn validate_open_fd(fd: c_int) -> Result<(), std::io::Error> {
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 impl FdDialer {
     fn dial(&self) -> Result<OwnedFd, ::thurm_client::ClientError> {
         let mut err_buf = vec![0u8; 512];
@@ -779,7 +787,12 @@ impl FdDialer {
             )
         };
         if fd >= 0 {
-            // SAFETY: `dial_fd` transfers ownership of a newly opened file descriptor.
+            if let Err(e) = validate_open_fd(fd) {
+                return Err(::thurm_client::ClientError::Connect(format!(
+                    "tailnet dial returned invalid socket: {e}"
+                )));
+            }
+            // SAFETY: `dial_fd` transfers ownership of a newly opened, open-validated fd.
             return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
         }
         if let Some(last) = err_buf.last_mut() {
@@ -1116,10 +1129,16 @@ unsafe fn tailnet_connect_fd(
             None
         }
     };
-    let Some(fd) = take_open_fd(fd) else {
+    if fd < 0 {
         set_err(err, "no socket".into());
         return std::ptr::null_mut();
-    };
+    }
+    if let Err(e) = validate_open_fd(fd) {
+        set_err(err, format!("invalid socket: {e}"));
+        return std::ptr::null_mut();
+    }
+    // SAFETY: the caller hands over an open fd it no longer uses, validated via `F_GETFD`.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
     let Some(url) = (unsafe { opt_str(url) }).map(str::to_owned) else {
         set_err(err, "no address".into());
         return std::ptr::null_mut();
@@ -3181,6 +3200,143 @@ mod tests {
         for jh in state.bridges.lock().unwrap().drain(..) {
             jh.join().unwrap();
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailnet_connect_fd_and_dialer_reject_closed_fd_without_aborting() {
+        use std::ffi::CStr;
+        use std::io::Write as _;
+        use std::os::fd::IntoRawFd as _;
+
+        struct ClosedDialState {
+            drops: AtomicUsize,
+            dials: AtomicUsize,
+        }
+
+        unsafe extern "C" fn closed_dial_fd(
+            ctx: *mut c_void,
+            _err_buf: *mut c_char,
+            _err_cap: usize,
+        ) -> c_int {
+            let st = unsafe { &*(ctx as *const ClosedDialState) };
+            st.dials.fetch_add(1, Ordering::SeqCst);
+            let (ours, _theirs) = UnixStream::pair().unwrap();
+            let raw = ours.into_raw_fd();
+            unsafe { libc::close(raw) };
+            raw
+        }
+
+        unsafe extern "C" fn closed_dial_drop(ctx: *mut c_void) {
+            let st = unsafe { &*(ctx as *const ClosedDialState) };
+            st.drops.fetch_add(1, Ordering::SeqCst);
+        }
+
+        // 1. Primary fd already closed before calling `thurm_tailnet_connect_fd_with_dialer`.
+        let st = Arc::new(ClosedDialState {
+            drops: AtomicUsize::new(0),
+            dials: AtomicUsize::new(0),
+        });
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let closed_primary = ours.into_raw_fd();
+        unsafe { libc::close(closed_primary) };
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_tailnet_connect_fd_with_dialer(
+                closed_primary,
+                c"wss://node.ts.net/v1/connect".as_ptr(),
+                Some(closed_dial_fd),
+                Arc::as_ptr(&st) as *mut c_void,
+                Some(closed_dial_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        let err_str = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { crate::thurm_string_free(err) };
+        assert!(
+            err_str.contains("invalid socket"),
+            "unexpected error for closed primary fd: {err_str}"
+        );
+        assert_eq!(st.drops.load(Ordering::SeqCst), 1);
+
+        // 2. Secondary fd returned by `dial_fd` already closed -> upload errors cleanly without aborting.
+        let dir = std::env::temp_dir().join(format!("thurm-ffi-ebadf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("up.bin");
+        std::fs::File::create(&src_path)
+            .unwrap()
+            .write_all(b"closed-fd-test")
+            .unwrap();
+
+        let uploaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (primary_ours, primary_theirs) = UnixStream::pair().unwrap();
+        let primary_bridge = spawn_ws_daemon_bridge(primary_theirs, uploaded, Vec::new());
+
+        let mut err = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_tailnet_connect_plain_fd_with_dialer(
+                primary_ours.into_raw_fd(),
+                c"ws://127.0.0.1/v1/connect".as_ptr(),
+                Some(closed_dial_fd),
+                Arc::as_ptr(&st) as *mut c_void,
+                Some(closed_dial_drop),
+                c"ios-test".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(
+            err.is_null(),
+            "{}",
+            unsafe { CStr::from_ptr(err) }.to_string_lossy()
+        );
+        assert!(!client.is_null());
+
+        struct UploadDone {
+            tx: std::sync::mpsc::Sender<serde_json::Value>,
+        }
+        unsafe extern "C" fn on_done(ctx: *mut c_void, json: *const c_char) {
+            let r = unsafe { &*(ctx as *const UploadDone) };
+            let s = unsafe { CStr::from_ptr(json) }.to_str().unwrap();
+            let v: serde_json::Value = serde_json::from_str(s).unwrap();
+            if v.get("finished") == Some(&serde_json::Value::Bool(true)) {
+                let _ = r.tx.send(v);
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let done_ctx = UploadDone { tx };
+        let files_json =
+            std::ffi::CString::new(serde_json::json!([{"path": src_path}]).to_string()).unwrap();
+        let id = unsafe {
+            crate::transfer::thurm_upload(
+                client,
+                1,
+                files_json.as_ptr(),
+                Some(on_done),
+                (&done_ctx as *const UploadDone).cast_mut().cast(),
+            )
+        };
+        assert_ne!(id, 0);
+        let done = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let msg = done["error"].as_str().unwrap_or_default();
+        assert!(
+            msg.contains("invalid socket"),
+            "expected invalid socket error from closed dial_fd, got {done}"
+        );
+        assert_eq!(st.dials.load(Ordering::SeqCst), 1);
+
+        unsafe { crate::thurm_disconnect(client) };
+        assert_eq!(st.drops.load(Ordering::SeqCst), 2);
+        primary_bridge.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

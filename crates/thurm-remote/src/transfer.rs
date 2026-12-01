@@ -444,11 +444,17 @@ pub fn upload_on(
             abort_ticket(opener, &ticket.ticket);
             return Err(TransferError::Cancelled);
         }
-        let (reader, writer, watch, handle) = match open_watched(opener, &ticket.ticket, cancel) {
+        let (reader, writer, watch, handle) = match open_watched_pair_outcome(
+            opener,
+            &ticket.ticket,
+            &CancelPair::from_external(cancel),
+        ) {
             Ok(opened) => opened,
             Err(e) => {
-                abort_ticket(opener, &ticket.ticket);
-                return Err(e);
+                if e.abort_ticket {
+                    abort_ticket(opener, &ticket.ticket);
+                }
+                return Err(e.err);
             }
         };
         let writer = send_one(&mut source, writer, watch, &handle, cancel, |n| {
@@ -459,6 +465,7 @@ pub fn upload_on(
     }
 
     let batch_abort = Cancel::default();
+    let open_failed = AtomicBool::new(false);
     let pair = CancelPair {
         external: cancel.clone(),
         internal: batch_abort.clone(),
@@ -508,14 +515,21 @@ pub fn upload_on(
                     .map_err(TransferError::from)
                     .and_then(|ticket| {
                         if pair.is_cancelled() {
-                            abort_ticket(opener, &ticket.ticket);
+                            if !open_failed.load(Ordering::Acquire) {
+                                abort_ticket(opener, &ticket.ticket);
+                            }
                             return Err(TransferError::Cancelled);
                         }
-                        match open_watched_pair(opener, &ticket.ticket, &pair) {
+                        match open_watched_pair_outcome(opener, &ticket.ticket, &pair) {
                             Ok(opened) => Ok((source, opened)),
                             Err(e) => {
-                                abort_ticket(opener, &ticket.ticket);
-                                Err(e)
+                                if e.open_raw_failed {
+                                    open_failed.store(true, Ordering::Release);
+                                }
+                                if e.abort_ticket {
+                                    abort_ticket(opener, &ticket.ticket);
+                                }
+                                Err(e.err)
                             }
                         }
                     })
@@ -606,6 +620,12 @@ pub fn upload_on(
     wait_cancellable(reader, writer, handle, cancel)
 }
 
+struct OpenError {
+    err: TransferError,
+    open_raw_failed: bool,
+    abort_ticket: bool,
+}
+
 /// Opens the stream `ticket` reserved, with a watch that cuts its connection once `cancel` is
 /// set: a read or write blocked on a host that stopped then returns.
 fn open_watched(
@@ -616,26 +636,58 @@ fn open_watched(
     open_watched_pair(opener, ticket, &CancelPair::from_external(cancel))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn open_watched_pair(
     opener: &dyn StreamOpener,
     ticket: &str,
     cancel: &CancelPair,
 ) -> Result<(StreamReader, StreamWriter, CancelWatch, UnixStream), TransferError> {
+    open_watched_pair_outcome(opener, ticket, cancel).map_err(|e| e.err)
+}
+
+fn open_watched_pair_outcome(
+    opener: &dyn StreamOpener,
+    ticket: &str,
+    cancel: &CancelPair,
+) -> Result<(StreamReader, StreamWriter, CancelWatch, UnixStream), OpenError> {
     if cancel.is_cancelled() {
-        return Err(TransferError::Cancelled);
+        return Err(OpenError {
+            err: TransferError::Cancelled,
+            open_raw_failed: false,
+            abort_ticket: false,
+        });
     }
     let conn = match opener.open_raw(stream::OPEN_TIMEOUT) {
         Ok(conn) => conn,
-        Err(_) if cancel.is_cancelled() => return Err(TransferError::Cancelled),
-        Err(e) => return Err(e.into()),
+        Err(_) if cancel.is_cancelled() => {
+            return Err(OpenError {
+                err: TransferError::Cancelled,
+                open_raw_failed: true,
+                abort_ticket: false,
+            });
+        }
+        Err(e) => {
+            return Err(OpenError {
+                err: e.into(),
+                open_raw_failed: true,
+                abort_ticket: false,
+            });
+        }
     };
     if cancel.is_cancelled() {
         let _ = conn.shutdown(std::net::Shutdown::Both);
-        return Err(TransferError::Cancelled);
+        return Err(OpenError {
+            err: TransferError::Cancelled,
+            open_raw_failed: false,
+            abort_ticket: false,
+        });
     }
     let clone = || {
-        conn.try_clone()
-            .map_err(|e| TransferError::Local(format!("cannot watch the transfer: {e}")))
+        conn.try_clone().map_err(|e| OpenError {
+            err: TransferError::Local(format!("cannot watch the transfer: {e}")),
+            open_raw_failed: false,
+            abort_ticket: !cancel.is_cancelled(),
+        })
     };
     let (shutdown, handle) = (clone()?, clone()?);
     open_watched_on_pair(conn, shutdown, handle, ticket, cancel)
@@ -658,6 +710,7 @@ fn open_watched_on(
         ticket,
         &CancelPair::from_external(cancel),
     )
+    .map_err(|e| e.err)
 }
 
 fn open_watched_on_pair(
@@ -666,13 +719,24 @@ fn open_watched_on_pair(
     handle: UnixStream,
     ticket: &str,
     cancel: &CancelPair,
-) -> Result<(StreamReader, StreamWriter, CancelWatch, UnixStream), TransferError> {
-    let watch = CancelWatch::start_pair(cancel.clone(), shutdown)
-        .map_err(|e| TransferError::Local(format!("cannot watch the transfer for Cancel: {e}")))?;
+) -> Result<(StreamReader, StreamWriter, CancelWatch, UnixStream), OpenError> {
+    let watch = CancelWatch::start_pair(cancel.clone(), shutdown).map_err(|e| OpenError {
+        err: TransferError::Local(format!("cannot watch the transfer for Cancel: {e}")),
+        open_raw_failed: false,
+        abort_ticket: !cancel.is_cancelled(),
+    })?;
     match stream::open_on(conn, ticket) {
         Ok((reader, writer)) => Ok((reader, writer, watch, handle)),
-        Err(_) if cancel.is_cancelled() => Err(TransferError::Cancelled),
-        Err(e) => Err(e.into()),
+        Err(_) if cancel.is_cancelled() => Err(OpenError {
+            err: TransferError::Cancelled,
+            open_raw_failed: false,
+            abort_ticket: false,
+        }),
+        Err(e) => Err(OpenError {
+            err: e.into(),
+            open_raw_failed: false,
+            abort_ticket: true,
+        }),
     }
 }
 
@@ -3161,5 +3225,237 @@ mod tests {
         let mut peer = mid_opener.peer.lock().unwrap().take().unwrap();
         let mut buf = [0u8; 1];
         assert_eq!(peer.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn upload_on_failing_opener_does_not_redial_abort_ticket() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailingOpener {
+            calls: Arc<AtomicUsize>,
+        }
+        impl StreamOpener for FailingOpener {
+            fn open_raw(&self, _timeout: std::time::Duration) -> Result<UnixStream, ClientError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                Err(ClientError::Connect("dial failed".into()))
+            }
+        }
+
+        for (label, count) in [("single", 1usize), ("multi", 4usize)] {
+            let dir = temp_dir(&format!("fail-opener-{label}"));
+            let (sock, stop, srv) =
+                start_mock_transfer_server(&dir, |name, _, _| Ok(format!("ticket-{name}")), |_, _, _| {});
+
+            let stream = thurm_client::connect_daemon(&sock).unwrap();
+            let client = Client::from_stream(stream, "test", true, &[], |_| {}, || {}).unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let opener = FailingOpener {
+                calls: Arc::clone(&calls),
+            };
+            let files: Vec<Upload> = (0..count)
+                .map(|i| Upload::Data {
+                    name: format!("f{i}.bin"),
+                    data: vec![i as u8; 16],
+                })
+                .collect();
+
+            let err = upload_on(&client, &opener, 1, &files, &Cancel::default(), |_| {}).unwrap_err();
+            assert!(
+                matches!(err, TransferError::Remote(ref m) if m.contains("dial failed")),
+                "{label}: expected Connect error, got {err:?}"
+            );
+            let n_calls = calls.load(Ordering::SeqCst);
+            assert!(
+                n_calls >= 1 && n_calls <= count,
+                "{label}: expected at most {count} open_raw calls (no abort_ticket redial), got {n_calls}"
+            );
+
+            drop(client);
+            stop.store(true, Ordering::Release);
+            srv.join().unwrap();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn upload_on_cancel_during_stalled_stream_open_returns_promptly_without_redial() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct StalledOpenOpener {
+            calls: Arc<AtomicUsize>,
+            seen_open_tx: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            srv_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+        }
+        impl StreamOpener for StalledOpenOpener {
+            fn open_raw(&self, _timeout: std::time::Duration) -> Result<UnixStream, ClientError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let (ours, theirs) = UnixStream::pair().unwrap();
+                let seen_tx = self.seen_open_tx.lock().unwrap().take();
+                let rel_rx = self.release_rx.lock().unwrap().take();
+                let jh = std::thread::spawn(move || {
+                    let mut r = std::io::BufReader::new(theirs.try_clone().unwrap());
+                    let mut w = theirs;
+                    let Ok(Some(hello_frame)) = codec::read_frame(&mut r) else {
+                        return;
+                    };
+                    let hello: Envelope = codec::decode(&hello_frame).unwrap();
+                    let _ = codec::write_message(
+                        &mut w,
+                        &ServerMessage::Response {
+                            id: hello.id,
+                            result: Ok(Response::Hello {
+                                version: PROTOCOL_VERSION,
+                                daemon_pid: 1,
+                                restored: false,
+                                build: "fixture".into(),
+                                capabilities: vec![
+                                    CAP_ACTIVE_SIZE.into(),
+                                    CAP_STREAMS.into(),
+                                    CAP_TRANSFER.into(),
+                                ],
+                            }),
+                        },
+                    );
+                    // Read StreamOpen, then stall without replying.
+                    let _ = codec::read_frame(&mut r);
+                    if let Some(tx) = seen_tx {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = rel_rx {
+                        let _ = rx.recv();
+                    }
+                });
+                self.srv_threads.lock().unwrap().push(jh);
+                Ok(ours)
+            }
+        }
+
+        let dir = temp_dir("stalled-open-cancel");
+        let (sock, stop, srv) =
+            start_mock_transfer_server(&dir, |name, _, _| Ok(format!("ticket-{name}")), |_, _, _| {});
+        let stream = thurm_client::connect_daemon(&sock).unwrap();
+        let client = Client::from_stream(stream, "test", true, &[], |_| {}, || {}).unwrap();
+
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (rel_tx, rel_rx) = std::sync::mpsc::channel();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let opener = Arc::new(StalledOpenOpener {
+            calls: Arc::clone(&calls),
+            seen_open_tx: std::sync::Mutex::new(Some(seen_tx)),
+            release_rx: std::sync::Mutex::new(Some(rel_rx)),
+            srv_threads: std::sync::Mutex::new(Vec::new()),
+        });
+        let cancel = Cancel::default();
+        let cancel_trigger = cancel.clone();
+        let opener_w = Arc::clone(&opener);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let uploader = std::thread::spawn(move || {
+            let files = [Upload::Data {
+                name: "stalled.bin".into(),
+                data: vec![1u8; 32],
+            }];
+            let res = upload_on(&client, opener_w.as_ref(), 1, &files, &cancel, |_| {});
+            let _ = done_tx.send((res, client));
+        });
+
+        seen_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("StreamOpen did not reach server");
+        let cancel_at = std::time::Instant::now();
+        cancel_trigger.cancel();
+
+        let (res, client) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("upload_on did not return after cancel during StreamOpen");
+        let cancel_elapsed = cancel_at.elapsed();
+        assert!(matches!(res, Err(TransferError::Cancelled)), "{res:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "must not redial abort_ticket on cancelled StreamOpen"
+        );
+        assert!(
+            cancel_elapsed < Duration::from_millis(500),
+            "expected prompt cancel without 1s ABORT_WRITE hang, took {cancel_elapsed:?}"
+        );
+
+        let _ = rel_tx.send(());
+        uploader.join().unwrap();
+        for jh in opener.srv_threads.lock().unwrap().drain(..) {
+            jh.join().unwrap();
+        }
+        drop(client);
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn upload_on_aborts_ticket_when_stream_open_fails_without_cancel() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropFirstThenPassOpener {
+            sock: PathBuf,
+            calls: Arc<AtomicUsize>,
+        }
+        impl StreamOpener for DropFirstThenPassOpener {
+            fn open_raw(&self, timeout: std::time::Duration) -> Result<UnixStream, ClientError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // First connection drops immediately before answering Hello (not cancelled).
+                    let (ours, theirs) = UnixStream::pair().unwrap();
+                    drop(theirs);
+                    Ok(ours)
+                } else {
+                    UnixSocketOpener(self.sock.clone()).open_raw(timeout)
+                }
+            }
+        }
+
+        let dir = temp_dir("open-fail-abort");
+        let (aborted_tx, aborted_rx) = std::sync::mpsc::channel();
+        let aborted_tx = std::sync::Mutex::new(aborted_tx);
+        let (sock, stop, srv) = start_mock_transfer_server(
+            &dir,
+            |name, _, _| Ok(format!("ticket-{name}")),
+            move |ticket, r, w| {
+                while let Ok(Some(frame)) = thurm_proto::stream::read_frame(r) {
+                    if matches!(frame, StreamFrame::Close(StreamClose::Aborted)) {
+                        let _ = aborted_tx.lock().unwrap().send(ticket.clone());
+                        let _ = thurm_proto::stream::write_frame(
+                            w,
+                            &StreamFrame::Close(StreamClose::Internal("aborted".into())),
+                        );
+                        break;
+                    }
+                }
+            },
+        );
+        let stream = thurm_client::connect_daemon(&sock).unwrap();
+        let client = Client::from_stream(stream, "test", true, &[], |_| {}, || {}).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let opener = DropFirstThenPassOpener {
+            sock: sock.clone(),
+            calls: Arc::clone(&calls),
+        };
+        let files = [Upload::Data {
+            name: "x.bin".into(),
+            data: vec![7u8; 16],
+        }];
+        let res = upload_on(&client, &opener, 1, &files, &Cancel::default(), |_| {});
+        assert!(res.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let aborted = aborted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected abort_ticket when open_on failed without cancel");
+        assert_eq!(aborted, "ticket-x.bin");
+
+        drop(client);
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

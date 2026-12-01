@@ -100,13 +100,13 @@ fn same_principal(a: &Principal, b: &Principal) -> bool {
         && match a.kind {
             PrincipalKind::Peer => a.uid == b.uid,
             PrincipalKind::Tailscale => {
-                (a.user_id.is_some() && a.user_id == b.user_id)
+                (a.user_id.is_some_and(|id| id != 0) && a.user_id == b.user_id)
                     || (a.user_id.is_none()
                         && b.user_id.is_none()
                         && a.via.as_deref() == Some("serve")
                         && b.via.as_deref() == Some("serve")
                         && a.login_name.as_deref().is_some_and(|l| {
-                            !l.is_empty()
+                            !l.trim().is_empty()
                                 && b.login_name
                                     .as_deref()
                                     .is_some_and(|r| l.eq_ignore_ascii_case(r))
@@ -539,6 +539,8 @@ mod tests {
         let alice = tailnet_serve(Some("alice@example.com"));
         let bob = tailnet_serve(Some("bob@example.com"));
         let empty = tailnet_serve(Some(""));
+        let whitespace = tailnet_serve(Some("   "));
+        let tabs_newlines = tailnet_serve(Some("\t\n"));
         let missing = tailnet_serve(None);
         let non_serve_same_login = Principal {
             kind: PrincipalKind::Tailscale,
@@ -560,16 +562,36 @@ mod tests {
             login_name: Some("alice@example.com".into()),
             ..Default::default()
         };
+        let zero_user_id_a = Principal {
+            kind: PrincipalKind::Tailscale,
+            user_id: Some(0),
+            via: Some("serve".into()),
+            login_name: Some("alice@example.com".into()),
+            ..Default::default()
+        };
+        let zero_user_id_b = Principal {
+            kind: PrincipalKind::Tailscale,
+            user_id: Some(0),
+            via: Some("serve".into()),
+            login_name: Some("bob@example.com".into()),
+            ..Default::default()
+        };
 
         assert!(!same_principal(&alice, &bob));
         assert!(!same_principal(&alice, &empty));
         assert!(!same_principal(&empty, &empty));
+        assert!(!same_principal(&alice, &whitespace));
+        assert!(!same_principal(&whitespace, &whitespace));
+        assert!(!same_principal(&tabs_newlines, &tabs_newlines));
         assert!(!same_principal(&alice, &missing));
         assert!(!same_principal(&missing, &missing));
         assert!(!same_principal(&alice, &non_serve_same_login));
         assert!(!same_principal(&non_serve_same_login, &non_serve_same_login));
         assert!(!same_principal(&alice, &user_id_caller));
         assert!(!same_principal(&alice, &serve_with_user_id));
+        assert!(!same_principal(&tailnet(0), &tailnet(0)));
+        assert!(!same_principal(&zero_user_id_a, &zero_user_id_a));
+        assert!(!same_principal(&zero_user_id_a, &zero_user_id_b));
     }
 
     #[test]
