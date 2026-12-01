@@ -606,9 +606,6 @@ extension TerminalView {
         guard pressedButton != nil else { return }
         pressedButton = nil
         sendMouse(event, kind: MouseKindCode.release, button: MouseButtonCode.left)
-        if config.copyOnSelect && (snapshotModes & TermMode.mouseAny) == 0 {
-            copy(nil)
-        }
     }
 
     override func rightMouseDown(with event: NSEvent) {

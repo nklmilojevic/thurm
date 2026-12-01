@@ -1081,9 +1081,19 @@ impl Transfers {
             .values()
             .map(|f| f.path.display().to_string())
             .collect();
-        let quoted: Vec<String> = paths.iter().map(|p| crate::shell::shell_quote(p)).collect();
-        let (client, pane, text) = (b.client, b.pane, quoted.join(" ") + " ");
+        let (client, pane) = (b.client, b.pane);
         drop(st);
+        let shell = daemon.pane_shell(pane);
+        let quoted: Vec<String> = paths
+            .iter()
+            .map(|p| {
+                shell.as_deref().map_or_else(
+                    || crate::shell::shell_quote(p),
+                    |sh| crate::shell::quote_for_shell(sh, p),
+                )
+            })
+            .collect();
+        let text = quoted.join(" ") + " ";
         let typed = daemon.paste_for(client, pane, &text);
         let mut st = self.state.lock();
         let mut uploaded = false;

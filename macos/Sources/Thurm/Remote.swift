@@ -532,7 +532,7 @@ final class Remotes {
 
     static func osc52ClipboardText(_ pb: NSPasteboard, allowed: Bool,
                                    maxBytes: Int = osc52ClipMax) -> String {
-        guard allowed, let text = pb.string(forType: .string),
+        guard allowed, let text = PasteboardCache.shared.string(pb),
               text.utf8.count <= maxBytes
         else { return "" }
         return text
@@ -540,7 +540,9 @@ final class Remotes {
 
     /// OSC 52 read: this Mac's panes as before; a remote pane asks (per `clipboard_read`).
     func clipboardRequest(_ key: PaneKey) {
+        let epoch = Core.shared.connectionEpoch(for: key.host)
         let allowed = clipboardReadAllowed(key, asker: "OSC 52")
+        guard Core.shared.connectionEpoch(for: key.host) == epoch else { return }
         let text = Self.osc52ClipboardText(NSPasteboard.general, allowed: allowed)
         Core.shared.send(object: ["ClipboardReply": ["pane": key.number, "text": text]], host: key.host)
     }
@@ -580,6 +582,7 @@ final class Remotes {
             // stacked behind it.
             guard let token = asking.begin(key.host) else { return false }
             defer { asking.end(key.host, token) }
+            let epoch = Core.shared.connectionEpoch(for: key.host)
             let alert = NSAlert()
             alert.messageText = "\(key.host) wants to read your clipboard"
             alert.informativeText = "A program in a pane on \(key.host) asked for the contents of this Mac's "
@@ -603,8 +606,9 @@ final class Remotes {
             let deadline = Date().addingTimeInterval(Self.askTimeout)
             switch Self.questionAnswer(alert.runModal(), deadline: deadline) {
             case .once:
-                return true
+                return Core.shared.connectionEpoch(for: key.host) == epoch
             case .always:
+                guard Core.shared.connectionEpoch(for: key.host) == epoch else { return false }
                 if let e = (Core.shared.remoteCall(["op": "allow_clipboard", "name": key.host]) as? [String: Any])?["error"] {
                     tlog("could not save the clipboard permission: \(e)")
                 }
@@ -683,8 +687,11 @@ final class Remotes {
             answer(read == .deny ? nil : Data(Self.clipboardTypes(pb).map { $0 + "\n" }.joined().utf8))
             return
         }
+        let epoch = Core.shared.connectionEpoch(for: key.host)
         let tool = mime == Self.clipPNG ? "an image, through a clipboard tool" : "a clipboard tool such as xclip or pbpaste"
-        answer(clipboardReadAllowed(key, asker: tool) ? Self.clipboardData(pb, mime: mime) : nil)
+        let allowed = clipboardReadAllowed(key, asker: tool)
+        guard Core.shared.connectionEpoch(for: key.host) == epoch else { return }
+        answer(allowed ? Self.clipboardData(pb, mime: mime) : nil)
     }
 
     static let clipText = "text/plain"
@@ -712,18 +719,25 @@ final class Remotes {
         // `setString` hardly ever does) leaves it empty; the tool hears it was not done. What it
         // held is not read beforehand to put back: a host allowed to write the clipboard is not
         // one allowed to make the app fetch every item on it.
+        PasteboardCache.shared.invalidate(pb)
         pb.clearContents()
         // Empty text is a clear: no text type left that a type listing would show.
-        guard let text, !text.isEmpty else { return true }
-        return (put ?? { $0.setString($1, forType: .string) })(pb, text)
+        guard let text, !text.isEmpty else {
+            PasteboardCache.shared.invalidate(pb)
+            return true
+        }
+        let ok = (put ?? { $0.setString($1, forType: .string) })(pb, text)
+        PasteboardCache.shared.invalidate(pb)
+        return ok
     }
 
     /// The types a clipboard tool can paste from `pb`, without reading them: a large or lazily
     /// provided clipboard is fetched only for a paste the user allowed.
     static func clipboardTypes(_ pb: NSPasteboard) -> [String] {
+        let summary = PasteboardCache.shared.typesSummary(pb)
         var types: [String] = []
-        if pb.availableType(from: [.string]) != nil { types.append(clipText) }
-        if pb.availableType(from: [.png, .tiff]) != nil { types.append(clipPNG) }
+        if summary.hasString { types.append(clipText) }
+        if summary.hasImage { types.append(clipPNG) }
         return types
     }
 
@@ -735,16 +749,13 @@ final class Remotes {
         case clipText:
             // The pasteboard hands over the whole string; measured before a second copy is made.
             // No text is empty text, as pbpaste prints nothing and succeeds on a Mac.
-            let text = pb.string(forType: .string) ?? ""
+            let text = PasteboardCache.shared.string(pb) ?? ""
             data = text.utf8.count <= clipMax ? Data(text.utf8) : nil
         case clipPNG:
             // NSPasteboard tells no item's size before handing it over, so an image over the cap
             // is let go here, before the answer: one at a time, as queries come on the main
             // thread, the app never holds more than the one image the user copied.
-            data = autoreleasepool {
-                (pb.data(forType: .png) ?? pb.data(forType: .tiff).flatMap { pngFromTIFF($0) })
-                    .flatMap { $0.count <= clipMax ? $0 : nil }
-            }
+            data = PasteboardCache.shared.pngData(pb).flatMap { $0.count <= clipMax ? $0 : nil }
         default:
             data = nil
         }
@@ -1077,9 +1088,7 @@ extension SessionManager {
             alert.addButton(withTitle: "Cancel")
             switch alert.runModal() {
             case .alertFirstButtonReturn:
-                let pb = NSPasteboard.general
-                pb.clearContents()
-                pb.setString(path, forType: .string)
+                PasteboardCache.shared.writeString(path)
             case .alertSecondButtonReturn where transfers:
                 view(for: pane)?.previewRemote(.path(path), cwd: panes[pane]?.cwd)
             case .alertThirdButtonReturn where transfers:

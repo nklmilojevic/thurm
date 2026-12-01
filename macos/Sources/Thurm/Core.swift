@@ -930,26 +930,59 @@ final class Core {
         thurm_grid_set_smooth_scroll(c, pane.id, active)
     }
 
-    /// Writes `data` to a new private file on `host` (in its daemon's runtime directory).
-    /// Returns the path there, or the error.
-    func writeTempFile(host: HostId, name: String, data: Data) -> (path: String?, error: String?) {
-        guard let c = clients[host] else { return (nil, "\(host) is not connected") }
-        var err: UnsafeMutablePointer<CChar>? = nil
-        let raw: UnsafeMutablePointer<CChar>? = data.withUnsafeBytes { buf in
+    /// Asynchronously writes `data` to a new private file on `host` (in its daemon's runtime
+    /// directory), invoking `completion` on the main actor with the remote path or an error.
+    func writeTempFileAsync(
+        host: HostId,
+        name: String,
+        data: Data,
+        timeout: TimeInterval = 30,
+        completion: @escaping @MainActor @Sendable ((path: String?, error: String?)) -> Void
+    ) {
+        assert(Thread.isMainThread, "Core requests resolve connections on the main thread")
+        guard let c = clients[host] else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion((nil, "\(host) is not connected")) }
+            }
+            return
+        }
+        let box = Unmanaged.passRetained(TempFileResponseBox(completion)).toOpaque()
+        let timeoutMs = UInt64(max(0, timeout) * 1000)
+        let invoke: (UnsafePointer<UInt8>, Int) -> Void = { ptr, len in
             name.withCString { n in
-                thurm_write_temp_file(c, n, buf.bindMemory(to: UInt8.self).baseAddress, buf.count, &err)
+                thurm_write_temp_file_async(c, n, ptr, len, timeoutMs, { ctx, raw in
+                    guard let ctx else { return }
+                    let box = Unmanaged<TempFileResponseBox>.fromOpaque(ctx).takeRetainedValue()
+                    let text: String? = raw.map { ptr in
+                        defer { thurm_string_free(ptr) }
+                        return String(cString: ptr)
+                    }
+                    let parsed = text.flatMap(JSON.decode) as? [String: Any]
+                    let result: (path: String?, error: String?)
+                    if let path = jsonString(parsed?["Text"]) {
+                        result = (path, nil)
+                    } else {
+                        result = (nil, jsonString(parsed?["error"]) ?? "cannot write the file")
+                    }
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated { box.completion(result) }
+                    }
+                }, box)
             }
         }
-        if let raw {
-            defer { thurm_string_free(raw) }
-            return (String(cString: raw), nil)
+        if data.isEmpty {
+            var empty: UInt8 = 0
+            invoke(&empty, 0)
+        } else {
+            data.withUnsafeBytes { buf in
+                guard let base = buf.bindMemory(to: UInt8.self).baseAddress else {
+                    var empty: UInt8 = 0
+                    invoke(&empty, 0)
+                    return
+                }
+                invoke(base, buf.count)
+            }
         }
-        var message = "cannot write the file"
-        if let e = err {
-            message = String(cString: e)
-            thurm_string_free(e)
-        }
-        return (nil, message)
     }
 
     // MARK: File transfers
@@ -1114,4 +1147,12 @@ final class Core {
 private final class ResponseBox: Sendable {
     let completion: @MainActor @Sendable (Any?) -> Void
     init(_ completion: @escaping @MainActor @Sendable (Any?) -> Void) { self.completion = completion }
+}
+
+/// Carries a `writeTempFileAsync` completion through the C callback.
+private final class TempFileResponseBox: Sendable {
+    let completion: @MainActor @Sendable ((path: String?, error: String?)) -> Void
+    init(_ completion: @escaping @MainActor @Sendable ((path: String?, error: String?)) -> Void) {
+        self.completion = completion
+    }
 }

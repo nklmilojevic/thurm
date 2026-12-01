@@ -58,9 +58,7 @@ extension TerminalView {
 
     @objc func copy(_ sender: Any?) {
         guard let text = selectedText() else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
+        PasteboardCache.shared.writeString(text)
     }
 
     @objc func insertPath(_ sender: Any?) {
@@ -148,28 +146,39 @@ extension TerminalView {
             case let plan: return startUpload(plan, from: pb)
             }
         }
-        if pb.string(forType: .string) == nil, pb.availableType(from: [.png, .tiff]) != nil {
+        if PasteboardCache.shared.string(pb) == nil, PasteboardCache.shared.hasImage(pb) {
             // An image: its file's path (on the pane's host).
-            if let path = imagePath(pb), let escaped = Self.shellEscape(path) {
+            if pane.isRemote {
+                guard let png = Self.pngData(pb) else { return }
+                uploadRemoteTempImage(png)
+            } else if let path = Self.saveDroppedImage(pb), let escaped = Self.shellEscape(path) {
                 type(escaped + " ")
             }
             return
         }
-        guard let text = pb.string(forType: .string), !text.isEmpty, pasteConfirmed(text) else { return }
+        guard let text = PasteboardCache.shared.string(pb), !text.isEmpty, pasteConfirmed(text) else { return }
         type(text)
     }
 
     /// `confirm_multiline_paste`: several lines into a program without bracketed paste would
-    /// run one by one as they arrive; ask first. For pastes and drops alike.
+    /// run one by one as they arrive, or text containing `\x1b[201~` could break out of bracketed
+    /// paste; ask first. For pastes and drops alike.
     func pasteConfirmed(_ text: String) -> Bool {
         let bracketed = (snapshotModes & TermMode.bracketedPaste) != 0
-        guard let lines = TerminalTextInputLogic.multilinePasteLineCount(
+        guard let kind = TerminalTextInputLogic.pasteConfirmation(
             text, confirmEnabled: config.confirmMultilinePaste, bracketedPaste: bracketed
         ) else { return true }
         let alert = NSAlert()
-        alert.messageText = "Paste \(lines) lines?"
-        alert.informativeText = "The program in this pane did not enable bracketed paste, so every line "
-            + "may run as a separate command as soon as it is pasted."
+        switch kind {
+        case .multiline(let lines):
+            alert.messageText = lines == 1 ? "Paste 1 line?" : "Paste \(lines) lines?"
+            alert.informativeText = "The program in this pane did not enable bracketed paste, so every line "
+                + "may run as a separate command as soon as it is pasted."
+        case .unsafeSequence:
+            alert.messageText = "Paste text containing terminal escape sequences?"
+            alert.informativeText = "The text contains a bracketed-paste end sequence that could break out "
+                + "of paste mode and run commands in this pane."
+        }
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Paste")
         alert.addButton(withTitle: "Cancel")
@@ -188,26 +197,33 @@ extension TerminalView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         if isOffline { return false }
+        let pb = sender.draggingPasteboard
         // Files dropped on a remote pane go to its host, and their paths there are typed. Files
         // only once asked, by name: the app a drag comes from may put a file's address in it
         // beside what it shows.
         if hostTakesFiles {
-            switch Self.uploadPlan(sender.draggingPasteboard, pasting: false) {
+            switch Self.uploadPlan(pb, pasting: false) {
             case .none: break
             case .files(let urls):
                 window?.makeKeyAndOrderFront(nil)
                 window?.makeFirstResponder(self)
                 guard (confirmSend ?? Self.askToSend)(urls, pane.host) else { return false }
-                startUpload(.files(urls), from: sender.draggingPasteboard)
+                startUpload(.files(urls), from: pb)
                 return true
             case let plan:
                 window?.makeKeyAndOrderFront(nil)
                 window?.makeFirstResponder(self)
-                startUpload(plan, from: sender.draggingPasteboard)
+                startUpload(plan, from: pb)
                 return true
             }
         }
-        guard let text = dropText(sender.draggingPasteboard, materialize: true) else { return false }
+        if pane.isRemote, PasteboardCache.shared.hasImage(pb), let png = Self.pngData(pb) {
+            window?.makeKeyAndOrderFront(nil)
+            window?.makeFirstResponder(self)
+            uploadRemoteTempImage(png)
+            return true
+        }
+        guard let text = dropText(pb, materialize: true) else { return false }
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(self)
         guard pasteConfirmed(text) else { return false }
@@ -219,22 +235,23 @@ extension TerminalView {
     /// a temporary PNG (e.g. an image dragged out of a browser), or plain text. `materialize`
     /// writes that PNG; without it only the kind of content is checked.
     func dropText(_ pb: NSPasteboard, materialize: Bool = false) -> String? {
-        let fileOpts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
         // Mac paths mean nothing on a remote host: files dropped on a remote pane go by name only
         // when they are images (copied over), else as their paths as text.
-        if let urls = pb.readObjects(forClasses: [NSURL.self], options: fileOpts) as? [URL], !urls.isEmpty,
-           !pane.isRemote || pb.availableType(from: [.png, .tiff]) == nil {
+        let urls = PasteboardCache.shared.fileURLs(pb)
+        if !urls.isEmpty, !pane.isRemote || !PasteboardCache.shared.hasImage(pb) {
             let paths = urls.compactMap { Self.shellEscape($0.path) }
             return paths.isEmpty ? "" : paths.joined(separator: " ") + " "
         }
-        if pb.availableType(from: [.png, .tiff]) != nil {
+        if PasteboardCache.shared.hasImage(pb) {
             guard materialize else { return "" }
-            if let path = imagePath(pb), let escaped = Self.shellEscape(path) { return escaped + " " }
+            if !pane.isRemote, let path = Self.saveDroppedImage(pb), let escaped = Self.shellEscape(path) {
+                return escaped + " "
+            }
         }
         if let url = pb.readObjects(forClasses: [NSURL.self], options: nil)?.first as? URL {
             return url.absoluteString
         }
-        if let text = pb.string(forType: .string), !text.isEmpty { return text }
+        if let text = PasteboardCache.shared.string(pb), !text.isEmpty { return text }
         return nil
     }
 
@@ -243,12 +260,10 @@ extension TerminalView {
     /// on the pasteboard tells such a file from one the user meant to send. Files copied with
     /// their names as text (Finder's) go with **Send Copied Files**, asked for by name.
     static func uploadPlan(_ pb: NSPasteboard, pasting: Bool) -> UploadPlan {
-        let fileOpts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        let urls = pb.readObjects(forClasses: [NSURL.self], options: fileOpts) as? [URL] ?? []
-        return TerminalTextInputLogic.uploadPlan(
-            fileURLs: urls,
-            hasImage: pb.availableType(from: [.png, .tiff]) != nil,
-            stringValue: pb.string(forType: .string),
+        TerminalTextInputLogic.uploadPlan(
+            fileURLs: PasteboardCache.shared.fileURLs(pb),
+            hasImage: PasteboardCache.shared.hasImage(pb),
+            stringValue: PasteboardCache.shared.string(pb),
             pasting: pasting
         ) { url in
             var isDir: ObjCBool = false
@@ -278,8 +293,7 @@ extension TerminalView {
 
     /// Whether `pb` has files to send to the host (for **Send Copied Files**).
     static func hasCopiedFiles(_ pb: NSPasteboard) -> Bool {
-        let fileOpts: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
-        return !((pb.readObjects(forClasses: [NSURL.self], options: fileOpts) as? [URL]) ?? []).isEmpty
+        !PasteboardCache.shared.fileURLs(pb).isEmpty
     }
 
     /// Sends what `plan` names to the pane's host as one batch, with a toast that shows how far
@@ -485,24 +499,28 @@ extension TerminalView {
 
     /// The pasteboard's image as PNG.
     static func pngData(_ pb: NSPasteboard) -> Data? {
-        var data = pb.data(forType: .png)
-        if data == nil, let tiff = pb.data(forType: .tiff) {
-            data = autoreleasepool { Remotes.pngFromTIFF(tiff) }
-        }
-        return data
+        PasteboardCache.shared.pngData(pb)
     }
 
-    /// Where the pasted or dropped image is now: a temporary PNG here, or, for a remote pane,
-    /// a private file on its host written through its daemon (only what the user pastes goes
-    /// over).
-    func imagePath(_ pb: NSPasteboard) -> String? {
-        guard pane.isRemote else { return Self.saveDroppedImage(pb) }
-        guard let png = Self.pngData(pb) else { return nil }
-        let written = Core.shared.writeTempFile(host: pane.host, name: "paste.png", data: png)
-        if let e = written.error {
-            showToast("Could not copy the image to \(pane.host): \(e)", duration: 5)
+    /// Uploads a pasted or dropped image to a private file on a remote pane's host
+    /// asynchronously, inserting its escaped remote path once written.
+    func uploadRemoteTempImage(_ png: Data) {
+        let targetPane = pane
+        let host = pane.host
+        let epoch = currentConnectionEpoch(host)
+        tempFileWriter(host, "paste.png", png) { [weak self] written in
+            guard let self, !self.isDetached, !self.isOffline,
+                  self.pane == targetPane, self.currentConnectionEpoch(host) == epoch
+            else { return }
+            if let error = written.error {
+                self.showToast("Could not copy the image to \(host): \(error)", duration: 5)
+                return
+            }
+            guard let path = written.path, let escaped = Self.shellEscape(path) else { return }
+            let text = escaped + " "
+            guard self.pasteConfirmed(text) else { return }
+            self.type(text)
         }
-        return written.path
     }
 
     static func saveDroppedImage(_ pb: NSPasteboard) -> String? {
@@ -712,13 +730,11 @@ extension TerminalView {
 
     @objc func copyLinkFromMenu(_ sender: NSMenuItem) {
         guard let url = sender.representedObject as? URL else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        PasteboardCache.shared.writeString(url.absoluteString)
     }
 
     @objc func copyPaneID(_ sender: Any?) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(pane.copyText, forType: .string)
+        PasteboardCache.shared.writeString(pane.copyText)
     }
 }
 

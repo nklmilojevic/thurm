@@ -1083,8 +1083,7 @@ struct PairPhoneSheet: View {
                     Text("Use an address the phone can reach (a Tailscale name works anywhere).")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Copy Pairing Link") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(link, forType: .string)
+                        PasteboardCache.shared.writeString(link)
                     }
                     // Without the host keys the phone can never trust this Mac over ssh.
                     .disabled(!canPair)
@@ -1279,8 +1278,7 @@ struct PairPhoneSheet: View {
                         Text(text).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
                         Spacer()
                         Button("Copy") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(text, forType: .string)
+                            PasteboardCache.shared.writeString(text)
                         }
                     }
                 }

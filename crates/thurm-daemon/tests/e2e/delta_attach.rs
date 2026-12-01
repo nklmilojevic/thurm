@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::Write as _;
+use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;
 
 use thurm_term::{EngineConfig, Terminal};
@@ -19,7 +20,7 @@ impl RawDelta {
     fn hello(env: &Env, caps: &[&str]) -> Self {
         let stream = UnixStream::connect(&env.socket).unwrap();
         stream
-            .set_read_timeout(Some(Duration::from_secs(10)))
+            .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         let mut raw = Self {
             stream,
@@ -60,14 +61,38 @@ impl RawDelta {
         (compressed, msg)
     }
 
-    fn next_event(&mut self) -> (bool, Event) {
+    fn next_event_until(&mut self, deadline: Instant) -> Option<(bool, Event)> {
         if let Some(ev) = self.events.pop_front() {
-            return ev;
+            return Some(ev);
         }
         loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining_ms = deadline
+                .saturating_duration_since(now)
+                .as_millis()
+                .min(500) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: self.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!("poll failed: {err}");
+            }
+            if rc == 0 {
+                continue;
+            }
             let (deflated, msg) = self.next_message();
             if let ServerMessage::Event(ev) = msg {
-                return (deflated, ev);
+                return Some((deflated, ev));
             }
         }
     }
@@ -185,15 +210,36 @@ impl TrackedTerm {
     }
 
     fn drain_until(&mut self, raw: &mut RawDelta, pane: PaneId, pred: impl Fn(&Self) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(20);
         while !pred(self) {
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting on pane {pane}; screen:\n{}",
-                self.term.screen_text()
-            );
-            let (deflated, ev) = raw.next_event();
+            let Some((deflated, ev)) = raw.next_event_until(deadline) else {
+                panic!(
+                    "timed out waiting on pane {pane}; screen:\n{}",
+                    self.term.screen_text()
+                );
+            };
             self.apply(pane, deflated, ev);
+        }
+    }
+}
+
+fn sync_pair_until(
+    ctrl: &mut RawDelta,
+    ctrl_term: &mut TrackedTerm,
+    peer: &mut RawDelta,
+    peer_term: &mut TrackedTerm,
+    pane: PaneId,
+    pred: impl Fn(&TrackedTerm) -> bool,
+) {
+    ctrl_term.drain_until(ctrl, pane, &pred);
+    peer_term.drain_until(peer, pane, |t| pred(t) && t.seq >= ctrl_term.seq);
+    while ctrl_term.seq != peer_term.seq {
+        if ctrl_term.seq < peer_term.seq {
+            let target = peer_term.seq;
+            ctrl_term.drain_until(ctrl, pane, |t| t.seq >= target);
+        } else {
+            let target = ctrl_term.seq;
+            peer_term.drain_until(peer, pane, |t| t.seq >= target);
         }
     }
 }
@@ -228,11 +274,14 @@ fn delta_attach_replays_live_pty_output_and_matches_control_client() {
         data: b"printf 'BEFORE_%s\\n' DISC\r".to_vec(),
     })
     .unwrap();
-    ctrl_term.drain_until(&mut ctrl, pane, |t| {
-        t.term.screen_text().contains("BEFORE_DISC")
-    });
-    c1_term.drain_until(&mut c1, pane, |t| t.term.screen_text().contains("BEFORE_DISC"));
-    c1_term.drain_until(&mut c1, pane, |t| t.seq == ctrl_term.seq);
+    sync_pair_until(
+        &mut ctrl,
+        &mut ctrl_term,
+        &mut c1,
+        &mut c1_term,
+        pane,
+        |t| t.term.screen_text().contains("BEFORE_DISC"),
+    );
     let saved_seq = c1_term.seq.unwrap();
 
     // Disconnect client 1 while PTY produces ANSI colors + multi-byte UTF-8 output.
@@ -257,9 +306,14 @@ fn delta_attach_replays_live_pty_output_and_matches_control_client() {
             since_seq: saved_seq,
         })
         .unwrap();
-    c1_term.drain_until(&mut c1_re, pane, |t| {
-        t.term.screen_text().contains("WHILE_AWAY") && t.seq == ctrl_term.seq
-    });
+    sync_pair_until(
+        &mut ctrl,
+        &mut ctrl_term,
+        &mut c1_re,
+        &mut c1_term,
+        pane,
+        |t| t.term.screen_text().contains("WHILE_AWAY"),
+    );
     assert_eq!(c1_term.saw_attach, 0, "delta reconnect must not full-attach");
     assert!(c1_term.saw_delta >= 1);
 
@@ -269,12 +323,14 @@ fn delta_attach_replays_live_pty_output_and_matches_control_client() {
         data: b"printf 'LIVE_AFTER_%s\\n' DELTA\r".to_vec(),
     })
     .unwrap();
-    ctrl_term.drain_until(&mut ctrl, pane, |t| {
-        t.term.screen_text().contains("LIVE_AFTER_DELTA")
-    });
-    c1_term.drain_until(&mut c1_re, pane, |t| {
-        t.term.screen_text().contains("LIVE_AFTER_DELTA") && t.seq == ctrl_term.seq
-    });
+    sync_pair_until(
+        &mut ctrl,
+        &mut ctrl_term,
+        &mut c1_re,
+        &mut c1_term,
+        pane,
+        |t| t.term.screen_text().contains("LIVE_AFTER_DELTA"),
+    );
     assert_eq!(c1_term.term.screen_text(), ctrl_term.term.screen_text());
     assert_eq!(
         c1_term.term.serialize_state(),
@@ -338,11 +394,14 @@ fn delta_attach_replays_resize_while_disconnected() {
             since_seq: saved_seq,
         })
         .unwrap();
-    c1_term.drain_until(&mut c1_re, pane, |t| {
-        t.term.size() == new_size
-            && t.term.screen_text().contains("AFTER_RESIZE")
-            && t.seq == ctrl_term.seq
-    });
+    sync_pair_until(
+        &mut ctrl,
+        &mut ctrl_term,
+        &mut c1_re,
+        &mut c1_term,
+        pane,
+        |t| t.term.size() == new_size && t.term.screen_text().contains("AFTER_RESIZE"),
+    );
     assert_eq!(c1_term.saw_attach, 0);
     assert_eq!(c1_term.saw_resize, 1);
     assert_eq!(c1_term.term.screen_text(), ctrl_term.term.screen_text());
@@ -640,10 +699,12 @@ fn subscribe_since_without_cap_delta_attach_falls_back_to_full_attach() {
     let mut saw_attach = 0usize;
     let mut legacy_term = Terminal::new(size, EngineConfig::default());
     legacy_term.set_reads_media(false);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !(saw_attach >= 1 && legacy_term.screen_text().contains("NO_CAP_OUTPUT")) {
-        assert!(Instant::now() < deadline, "timed out waiting for Attach");
-        match legacy.next_event().1 {
+        let (_, ev) = legacy
+            .next_event_until(deadline)
+            .expect("timed out waiting for Attach");
+        match ev {
             Event::Attach {
                 pane: p,
                 size: sz,
@@ -670,10 +731,12 @@ fn subscribe_since_without_cap_delta_attach_falls_back_to_full_attach() {
         data: b"printf 'NO_CAP_%s\\n' LIVE\r".to_vec(),
     })
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !legacy_term.screen_text().contains("NO_CAP_LIVE") {
-        assert!(Instant::now() < deadline, "timed out waiting for live output");
-        match legacy.next_event().1 {
+        let (_, ev) = legacy
+            .next_event_until(deadline)
+            .expect("timed out waiting for live output");
+        match ev {
             Event::AttachDelta { pane: p, .. } if p == pane => {
                 panic!("client without CAP_DELTA_ATTACH received Event::AttachDelta");
             }

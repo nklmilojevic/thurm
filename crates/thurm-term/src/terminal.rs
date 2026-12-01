@@ -1051,9 +1051,9 @@ impl Terminal {
                 }
                 Chunk::Osc(body) => {
                     self.handle_osc(&body);
-                    // A shared OSC (52) follows as a Pass chunk too: forward it once.
                     if let Some(f) = &mut self.forward
-                        && !crate::filter::osc_is_passed(&body)
+                        && !body.starts_with(b"52;")
+                        && !body.starts_with(b"5522;")
                     {
                         f.extend_from_slice(b"\x1b]");
                         f.extend_from_slice(&body);
@@ -1205,6 +1205,10 @@ impl Terminal {
                 format!("\x1b]52;{sel};{data}\x07").into_bytes(),
             ));
         }
+    }
+
+    pub fn clear_clipboard_load(&mut self) {
+        self.clipboard_load = None;
     }
 
     pub fn resize(&mut self, size: PaneSize) {

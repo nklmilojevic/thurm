@@ -10,27 +10,19 @@ use std::borrow::Cow;
 
 /// OSC numbers Thurm handles (libghostty-vt has no way to report them, or Thurm does more).
 const INTERCEPTED_OSC: &[u32] = &[
-    52,   // clipboard reads (libghostty-vt drops them; writes are libghostty-vt's)
+    52,   // clipboard reads (handled by daemon) and writes (libghostty-vt via Private)
     99,   // kitty desktop notifications
     133,  // FinalTerm / shell integration prompt marks
     633,  // VS Code shell integration (same semantics as 133 for our purposes)
     3008, // context signalling (OSC 3008) – swallowed
+    5522, // kitty clipboard protocol (libghostty-vt via Private; never forwarded)
     7501, // program status
     7577, // program resume (daemon-only; never forwarded to clients or libghostty-vt)
 ];
 
-/// Intercepted OSC numbers libghostty-vt gets too (it handles other parts of them).
-const SHARED_OSC: &[u32] = &[52];
-
-/// Intercepted OSC numbers libghostty-vt handles, as they came, but that are the daemon's
-/// alone: clients' copies of the pane don't get them.
-const PRIVATE_OSC: &[u32] = &[7501];
-
-/// Whether the filter passes this intercepted OSC on as well (see `SHARED_OSC`): then the
-/// passed copy is the one to forward.
-pub fn osc_is_passed(body: &[u8]) -> bool {
-    osc_number(body).is_some_and(|n| SHARED_OSC.contains(&n))
-}
+/// Intercepted OSC numbers libghostty-vt gets too, as they came, without forwarding them
+/// to clients' copies of the pane (`Event::Output`).
+const PRIVATE_OSC: &[u32] = &[52, 5522, 7501];
 
 const MAX_PENDING_TITLE: usize = 4096;
 
@@ -124,6 +116,10 @@ enum State {
     OscPass,
     /// Saw ESC inside a passed-through OSC.
     OscPassEsc,
+    /// Passing a private OSC (past MAX_OSC) to VT without forwarding to clients.
+    OscPrivatePass,
+    /// Saw ESC inside a private passed-through OSC.
+    OscPrivatePassEsc,
     /// APC control data not complete yet (buffered until we know whether it is ours).
     ApcCtl,
     /// Buffering an intercepted APC.
@@ -478,6 +474,51 @@ impl StreamFilter {
                         self.state = State::Esc;
                     }
                 }
+                State::OscPrivatePass => {
+                    match input[i..]
+                        .iter()
+                        .position(|&b| matches!(b, 0x07 | 0x1b | CAN | SUB))
+                    {
+                        Some(off) if matches!(input[i + off], CAN | SUB) => {
+                            if off > 0 {
+                                out.push(Chunk::Private(input[i..i + off].to_vec()));
+                            }
+                            self.state = State::Ground;
+                            i += off;
+                        }
+                        Some(off) => {
+                            if input[i + off] == 0x07 {
+                                out.push(Chunk::Private(input[i..=i + off].to_vec()));
+                                self.state = State::Ground;
+                            } else {
+                                if off > 0 {
+                                    out.push(Chunk::Private(input[i..i + off].to_vec()));
+                                }
+                                self.state = State::OscPrivatePassEsc;
+                            }
+                            i += off + 1;
+                        }
+                        None => {
+                            if i < input.len() {
+                                out.push(Chunk::Private(input[i..].to_vec()));
+                            }
+                            i = input.len();
+                        }
+                    }
+                    pass_start = i;
+                }
+                State::OscPrivatePassEsc => {
+                    if b == b'\\' {
+                        out.push(Chunk::Private(vec![0x1b, b'\\']));
+                        self.state = State::Ground;
+                        i += 1;
+                        pass_start = i;
+                    } else {
+                        // ESC aborted the private OSC and starts a new sequence.
+                        self.state = State::Esc;
+                        pass_start = i;
+                    }
+                }
                 State::Osc => {
                     let is_7577 = osc_number(&self.buf) == Some(7577);
                     match input[i..]
@@ -486,14 +527,21 @@ impl StreamFilter {
                     {
                         Some(off) if matches!(input[i + off], CAN | SUB) => {
                             // CAN/SUB cancel the sequence: hand it to the terminal as it came,
-                            // which drops it (except OSC 7577, which stays daemon-only).
+                            // which drops it (except OSC 7577, which stays daemon-only; private
+                            // OSCs go only to the local VT, never forwarded to clients).
                             if is_7577 {
                                 self.buf.clear();
                             } else {
                                 self.osc_append(&input[i..i + off]);
+                                let is_private = osc_number(&self.buf)
+                                    .is_some_and(|n| PRIVATE_OSC.contains(&n));
                                 let mut raw = b"\x1b]".to_vec();
                                 raw.append(&mut self.buf);
-                                out.push(Chunk::Pass(Cow::Owned(raw)));
+                                if is_private {
+                                    out.push(Chunk::Private(raw));
+                                } else {
+                                    out.push(Chunk::Pass(Cow::Owned(raw)));
+                                }
                             }
                             self.state = State::Ground;
                             i += off;
@@ -536,11 +584,20 @@ impl StreamFilter {
                         }
                     }
                     if self.state == State::Osc && !is_7577 && self.buf.len() > MAX_OSC {
-                        // Give up intercepting: replay what we have and pass the rest through.
+                        // Give up intercepting: replay what we have and stream the rest.
+                        // Private OSCs (52 writes, 5522, 7501) stream to Chunk::Private so
+                        // huge clipboard payloads never leak into forwarded Event::Output.
+                        let is_private =
+                            osc_number(&self.buf).is_some_and(|n| PRIVATE_OSC.contains(&n));
                         let mut raw = b"\x1b]".to_vec();
                         raw.append(&mut self.buf);
-                        out.push(Chunk::Pass(Cow::Owned(raw)));
-                        self.state = State::OscPass;
+                        if is_private {
+                            out.push(Chunk::Private(raw));
+                            self.state = State::OscPrivatePass;
+                        } else {
+                            out.push(Chunk::Pass(Cow::Owned(raw)));
+                            self.state = State::OscPass;
+                        }
                     }
                     pass_start = i;
                 }
@@ -555,6 +612,14 @@ impl StreamFilter {
                         // ESC + b through normal escape handling so CSI/RIS/OSC/APC state stays
                         // in sync with libghostty-vt.
                         self.buf.clear();
+                        self.state = State::Esc;
+                        pass_start = i;
+                    } else if osc_number(&self.buf).is_some_and(|n| PRIVATE_OSC.contains(&n)) {
+                        // ESC aborted a private OSC: flush buffered bytes to local VT only,
+                        // then reprocess ESC + b normally.
+                        let mut raw = b"\x1b]".to_vec();
+                        raw.append(&mut self.buf);
+                        out.push(Chunk::Private(raw));
                         self.state = State::Esc;
                         pass_start = i;
                     } else {
@@ -859,6 +924,8 @@ impl StreamFilter {
                     total_len,
                 });
             }
+        } else if num == Some(52) && is_osc52_query(&body) {
+            out.push(Chunk::Osc(body));
         } else if num.is_some_and(|n| PRIVATE_OSC.contains(&n)) {
             let mut raw = Vec::with_capacity(body.len() + 4);
             raw.extend_from_slice(b"\x1b]");
@@ -866,17 +933,7 @@ impl StreamFilter {
             raw.extend_from_slice(if self.osc_bel { b"\x07" } else { b"\x1b\\" });
             out.push(Chunk::Private(raw));
         } else if num.is_some_and(|n| INTERCEPTED_OSC.contains(&n)) {
-            let raw = num.is_some_and(|n| SHARED_OSC.contains(&n)).then(|| {
-                let mut raw = Vec::with_capacity(body.len() + 4);
-                raw.extend_from_slice(b"\x1b]");
-                raw.extend_from_slice(&body);
-                raw.extend_from_slice(if self.osc_bel { b"\x07" } else { b"\x1b\\" });
-                raw
-            });
             out.push(Chunk::Osc(body));
-            if let Some(raw) = raw {
-                out.push(Chunk::Pass(Cow::Owned(raw)));
-            }
         } else {
             let mut raw = Vec::with_capacity(body.len() + 4);
             raw.extend_from_slice(b"\x1b]");
@@ -937,6 +994,16 @@ fn format_change(format: MouseFormat, fin: u8) -> Option<FormatChange> {
 fn osc_number(body: &[u8]) -> Option<u32> {
     let num_end = body.iter().position(|&b| b == b';').unwrap_or(body.len());
     std::str::from_utf8(&body[..num_end]).ok()?.parse().ok()
+}
+
+fn is_osc52_query(body: &[u8]) -> bool {
+    let Some(rest) = body.strip_prefix(b"52;") else {
+        return false;
+    };
+    let Some(split) = rest.iter().position(|&b| b == b';') else {
+        return false;
+    };
+    &rest[split + 1..] == b"?"
 }
 
 fn is_intercepted(body: &[u8]) -> bool {
@@ -1408,10 +1475,20 @@ mod tests {
                 Chunk::Osc(b"133;A".to_vec())
             ]
         );
-        // Shared with libghostty-vt: taken and passed on too.
+        // OSC 52 query: intercepted without forwarding in Chunk::Pass.
         let (pass, seqs) = run(b"x\x1b]52;c;?\x1b\\y");
-        assert_eq!(pass, b"x\x1b]52;c;?\x1b\\y");
+        assert_eq!(pass, b"xy");
         assert_eq!(seqs, vec![Chunk::Osc(b"52;c;?".to_vec())]);
+        // OSC 52 write and OSC 5522: routed to Chunk::Private only.
+        let (pass, seqs) = run(b"x\x1b]52;c;aGVsbG8=\x07y\x1b]5522;type=write;aGVsbG8=\x1b\\z");
+        assert_eq!(pass, b"xyz");
+        assert_eq!(
+            seqs,
+            vec![
+                Chunk::Private(b"\x1b]52;c;aGVsbG8=\x07".to_vec()),
+                Chunk::Private(b"\x1b]5522;type=write;aGVsbG8=\x1b\\".to_vec()),
+            ]
+        );
     }
 
     #[test]
@@ -1528,5 +1605,76 @@ mod tests {
         out.clear();
         f.feed(b"payload", &mut out);
         assert_eq!(out, vec![Chunk::Pass(Cow::Borrowed(&b"payload"[..]))]);
+    }
+
+    #[test]
+    fn oversized_private_osc_stays_private_and_recovers_on_abort_or_cancel() {
+        let feed_parts = |parts: &[&[u8]]| -> (Vec<u8>, Vec<u8>, bool) {
+            let mut f = StreamFilter::new();
+            let mut pass = Vec::new();
+            let mut priv_bytes = Vec::new();
+            let mut other = false;
+            for p in parts {
+                let mut out = Vec::new();
+                f.feed(p, &mut out);
+                for c in out {
+                    match c {
+                        Chunk::Pass(b) => pass.extend_from_slice(&b),
+                        Chunk::Private(b) => priv_bytes.extend_from_slice(&b),
+                        _ => other = true,
+                    }
+                }
+            }
+            (pass, priv_bytes, other)
+        };
+
+        // Exceed MAX_OSC (8 MiB) on OSC 52 write and OSC 5522: must stream via Chunk::Private
+        // and never leak into Chunk::Pass, even when split right across ESC and '\'.
+        for prefix in [&b"\x1b]52;c;"[..], b"\x1b]5522;type=write;"] {
+            let mut body = b"before".to_vec();
+            body.extend_from_slice(prefix);
+            body.extend(std::iter::repeat_n(b'A', MAX_OSC + 1024));
+            body.extend_from_slice(b"\x1b\\after");
+
+            let (pass, priv_bytes, other) = feed_parts(&[&body]);
+            assert!(!other);
+            assert_eq!(pass, b"beforeafter");
+            let mut expected = prefix.to_vec();
+            expected.extend(std::iter::repeat_n(b'A', MAX_OSC + 1024));
+            expected.extend_from_slice(b"\x1b\\");
+            assert_eq!(priv_bytes, expected);
+
+            // Split between ESC and '\' of ST inside OscPrivatePass.
+            let split_at = body.len() - b"\\after".len();
+            let (a, b) = body.split_at(split_at);
+            let (pass2, priv2, other2) = feed_parts(&[a, b]);
+            assert!(!other2);
+            assert_eq!(pass2, b"beforeafter");
+            assert_eq!(priv2, expected);
+        }
+
+        // CAN / SUB inside OscPrivatePass returns to Ground without leaking payload.
+        let mut can_input = b"\x1b]52;c;".to_vec();
+        can_input.extend(std::iter::repeat_n(b'B', MAX_OSC + 64));
+        can_input.push(CAN);
+        can_input.extend_from_slice(b"after");
+        let (pass, _, other) = feed_parts(&[&can_input]);
+        assert!(!other);
+        assert_eq!(pass, b"\x18after");
+
+        // ESC + non-'\' inside OscPrivatePassEsc aborts cleanly into normal CSI parsing
+        // (both whole and split right after ESC).
+        let mut esc_input = b"\x1b]5522;".to_vec();
+        esc_input.extend(std::iter::repeat_n(b'C', MAX_OSC + 64));
+        esc_input.extend_from_slice(b"\x1b[1mafter");
+        let (pass, _, other) = feed_parts(&[&esc_input]);
+        assert!(!other);
+        assert_eq!(pass, b"\x1b[1mafter");
+
+        let split_esc = esc_input.len() - b"[1mafter".len();
+        let (a, b) = esc_input.split_at(split_esc);
+        let (pass_split, _, other_split) = feed_parts(&[a, b]);
+        assert!(!other_split);
+        assert_eq!(pass_split, b"\x1b[1mafter");
     }
 }

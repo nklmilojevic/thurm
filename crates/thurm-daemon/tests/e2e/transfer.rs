@@ -1950,3 +1950,50 @@ fn a_copy_from_the_host_keeps_to_the_size_a_copy_takes() {
     assert_eq!(info.size, limit + 1);
     assert!(info.ticket.is_some());
 }
+
+#[test]
+fn fish_pane_upload_quotes_paths_with_fish_escapes() {
+    let env = Env::new("transfer-fish-quote");
+    let dir = work_dir(&env);
+    let bin = env.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fish = bin.join("fish");
+    std::fs::write(&fish, "#!/bin/sh\nprintf 'READY\\n'\nexec cat > out.txt\n").unwrap();
+    std::fs::set_permissions(&fish, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let r = c
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec![fish.display().to_string()]),
+            cwd: Some(dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+    let Response::PaneCreated { pane } = r else {
+        panic!("{r:?}")
+    };
+    wait_match(&c, pane, "READY");
+
+    let reader = send(
+        &env,
+        &c,
+        pane,
+        ("fish1", 0, 1),
+        "a'b\\c$x.txt",
+        2,
+        b"hi",
+    );
+    reader.wait_closed().unwrap();
+
+    let out = typed(&c, pane, &dir);
+    let trimmed = out.trim();
+    assert!(
+        trimmed.contains("\\'") && trimmed.contains("\\\\"),
+        "expected fish backslash escaping (\\' and \\\\), got: {trimmed:?}"
+    );
+    assert!(
+        !trimmed.contains("'\\''"),
+        "POSIX '\'' escaping must not be used in a fish pane: {trimmed:?}"
+    );
+}

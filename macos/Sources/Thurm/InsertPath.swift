@@ -53,14 +53,17 @@ final class InsertPathPicker {
     private var refresh: DispatchWorkItem?
     private var active = false
 
-    /// Escape a complete path for insertion as one shell word. Never send control characters.
+    /// Escape a complete path for insertion as one shell word. Never send control, format, or
+    /// line/paragraph-separator scalars.
     static func shellText(_ path: String) -> String? {
-        guard !path.isEmpty, !path.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
-        else { return nil }
+        guard !path.isEmpty else { return nil }
+        let scalars = path.unicodeScalars
+        let hasSafePrefix = scalars.starts(with: "/".unicodeScalars)
+            || scalars.starts(with: "./".unicodeScalars)
+            || scalars.starts(with: "../".unicodeScalars)
         // Prevent option parsing, tilde expansion, and assignment syntax for relative names.
-        let path = path.hasPrefix("/") || path.hasPrefix("./") || path.hasPrefix("../") ? path : "./" + path
-        let safe = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-")
-        return path.unicodeScalars.map { safe.contains($0) ? String($0) : "\\" + String($0) }.joined() + " "
+        let normalized = hasSafePrefix ? path : "./" + path
+        return TerminalTextInputLogic.shellEscape(normalized).map { $0 + " " }
     }
 
     func show(for terminal: TerminalView) {

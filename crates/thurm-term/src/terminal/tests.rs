@@ -2382,22 +2382,31 @@ fn shell_path_needs_the_pane_token() {
 }
 
 #[test]
-fn osc52_is_forwarded_once() {
+fn osc52_and_5522_are_not_forwarded_in_output() {
     let mut t = term(40, 5);
     t.set_config(EngineConfig {
         osc52: thurm_config::Osc52Mode::CopyPaste,
         ..EngineConfig::default()
     });
     let _ = t.drain_events();
-    let data = t.advance_forward(b"\x1b]52;c;aGVsbG8=\x07");
+    let data = t.advance_forward(
+        b"hi\x1b]52;c;aGVsbG8=\x07\x1b]52;c;?\x07\x1b]5522;type=write;d29ybGQ=\x1b\\bye",
+    );
     let text = String::from_utf8_lossy(&data);
-    assert_eq!(text.matches("]52;").count(), 1, "{text:?}");
-    let stores = t
-        .drain_events()
+    assert_eq!(text, "hibye", "{text:?}");
+    assert!(!data.windows(4).any(|w| w == b"]52;"), "{text:?}");
+    assert!(!data.windows(6).any(|w| w == b"]5522;"), "{text:?}");
+    let events = t.drain_events();
+    let stores = events
         .iter()
         .filter(|e| matches!(e, TermEvent::ClipboardStore(_)))
         .count();
+    let loads = events
+        .iter()
+        .filter(|e| matches!(e, TermEvent::ClipboardLoad))
+        .count();
     assert_eq!(stores, 1);
+    assert_eq!(loads, 1);
 }
 
 #[test]

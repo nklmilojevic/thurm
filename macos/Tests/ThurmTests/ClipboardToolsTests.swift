@@ -275,4 +275,56 @@ final class ClipboardToolsTests: XCTestCase {
         pb.setString(String(repeating: "x", count: Remotes.osc52ClipMax + 1), forType: .string)
         XCTAssertEqual(Remotes.osc52ClipboardText(pb, allowed: true), "")
     }
+
+    func testPasteboardCacheReusesReadsAndRespectsDistinctEmptyInvalidationAndCaps() {
+        PasteboardCache.shared.invalidateAll()
+
+        final class CountingProvider: NSObject, NSPasteboardItemDataProvider {
+            var asked = 0
+            func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                            provideDataForType type: NSPasteboard.PasteboardType) {
+                asked += 1
+                item.setString("cached-\(asked)", forType: type)
+            }
+        }
+
+        // 1. Unchanged changeCount reuses cached string without re-invoking lazy provider.
+        let provider = CountingProvider()
+        let item = NSPasteboardItem()
+        item.setDataProvider(provider, forTypes: [.string])
+        pb.clearContents()
+        pb.writeObjects([item])
+        XCTAssertEqual(Remotes.clipboardTypes(pb), ["text/plain"])
+        XCTAssertEqual(provider.asked, 0)
+        XCTAssertEqual(Remotes.clipboardData(pb, mime: "text/plain"), Data("cached-1".utf8))
+        XCTAssertEqual(Remotes.clipboardData(pb, mime: "text/plain"), Data("cached-1".utf8))
+        XCTAssertEqual(provider.asked, 1)
+
+        // 2. Two distinct NSPasteboard instances do not collide even when changeCounts match.
+        let pb2 = NSPasteboard(name: NSPasteboard.Name("thurm-clip-tests-other-\(UUID().uuidString)"))
+        defer { pb2.releaseGlobally() }
+        pb2.clearContents()
+        pb2.setString("second", forType: .string)
+        XCTAssertEqual(Remotes.clipboardData(pb2, mime: "text/plain"), Data("second".utf8))
+        XCTAssertEqual(Remotes.clipboardData(pb, mime: "text/plain"), Data("cached-1".utf8))
+
+        // 3. clearContents() + empty read + setString() does not serve stale empty cache.
+        pb.clearContents()
+        XCTAssertEqual(Remotes.clipboardTypes(pb), [])
+        XCTAssertFalse(TerminalView.hasCopiedFiles(pb))
+        pb.setString("after-clear", forType: .string)
+        XCTAssertEqual(Remotes.clipboardTypes(pb), ["text/plain"])
+        XCTAssertEqual(Remotes.clipboardData(pb, mime: "text/plain"), Data("after-clear".utf8))
+
+        // 4. clipboardWrite and PasteboardCache.writeString invalidate cache for that pasteboard.
+        XCTAssertTrue(Remotes.clipboardWrite(pb, text: "written", allowed: true))
+        XCTAssertEqual(Remotes.clipboardData(pb, mime: "text/plain"), Data("written".utf8))
+        XCTAssertTrue(PasteboardCache.shared.writeString("direct", to: pb))
+        XCTAssertEqual(Remotes.clipboardData(pb, mime: "text/plain"), Data("direct".utf8))
+
+        // 5. Payloads > Remotes.clipMax are refused and not retained in cache.
+        pb.clearContents()
+        pb.setString(String(repeating: "z", count: Remotes.clipMax + 1), forType: .string)
+        XCTAssertNil(Remotes.clipboardData(pb, mime: "text/plain"))
+    }
 }

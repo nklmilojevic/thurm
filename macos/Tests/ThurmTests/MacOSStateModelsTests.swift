@@ -2,6 +2,7 @@ import XCTest
 import Foundation
 import CoreGraphics
 import os
+import CThurm
 @testable import Thurm
 
 final class MacOSStateModelsTests: XCTestCase {
@@ -344,6 +345,49 @@ final class MacOSStateModelsTests: XCTestCase {
         XCTAssertNil(TerminalTextInputLogic.multilinePasteLineCount("a\nb", confirmEnabled: false, bracketedPaste: false))
         XCTAssertNil(TerminalTextInputLogic.multilinePasteLineCount("a\nb", confirmEnabled: true, bracketedPaste: true))
         XCTAssertEqual(TerminalTextInputLogic.multilinePasteLineCount("a\n\nb\rc\n", confirmEnabled: true, bracketedPaste: false), 3)
+        XCTAssertEqual(TerminalTextInputLogic.multilinePasteLineCount("\n", confirmEnabled: true, bracketedPaste: false), 1)
+        XCTAssertEqual(TerminalTextInputLogic.multilinePasteLineCount("\r\n", confirmEnabled: true, bracketedPaste: false), 1)
+        XCTAssertEqual(TerminalTextInputLogic.multilinePasteLineCount("\n\n", confirmEnabled: true, bracketedPaste: false), 1)
+
+        // pasteConfirmation + thurm_paste_is_safe
+        XCTAssertNil(TerminalTextInputLogic.pasteConfirmation("hello", confirmEnabled: true, bracketedPaste: false))
+        XCTAssertNil(TerminalTextInputLogic.pasteConfirmation("a\nb", confirmEnabled: true, bracketedPaste: true))
+        XCTAssertEqual(
+            TerminalTextInputLogic.pasteConfirmation("a\nb", confirmEnabled: true, bracketedPaste: false),
+            .multiline(lines: 2)
+        )
+        XCTAssertEqual(
+            TerminalTextInputLogic.pasteConfirmation("\n", confirmEnabled: true, bracketedPaste: false),
+            .multiline(lines: 1)
+        )
+        XCTAssertEqual(
+            TerminalTextInputLogic.pasteConfirmation("a\u{1b}[201~b", confirmEnabled: true, bracketedPaste: false),
+            .unsafeSequence
+        )
+        XCTAssertEqual(
+            TerminalTextInputLogic.pasteConfirmation("a\u{1b}[201~b", confirmEnabled: true, bracketedPaste: true),
+            .unsafeSequence
+        )
+        XCTAssertEqual(
+            TerminalTextInputLogic.pasteConfirmation("a\u{1b}[201~b", confirmEnabled: false, bracketedPaste: false),
+            .unsafeSequence
+        )
+        XCTAssertEqual(
+            TerminalTextInputLogic.pasteConfirmation("a\u{1b}[201~b", confirmEnabled: false, bracketedPaste: true),
+            .unsafeSequence
+        )
+        XCTAssertEqual(
+            TerminalTextInputLogic.pasteConfirmation("a\n\u{1b}[201~b", confirmEnabled: false, bracketedPaste: false),
+            .unsafeSequence
+        )
+        XCTAssertNil(TerminalTextInputLogic.pasteConfirmation("a\nb", confirmEnabled: false, bracketedPaste: false))
+        XCTAssertTrue(TerminalTextInputLogic.pasteIsSafe(""))
+        XCTAssertTrue(TerminalTextInputLogic.pasteIsSafe("ls -la"))
+        XCTAssertFalse(TerminalTextInputLogic.pasteIsSafe("ok\0\nb"))
+        XCTAssertFalse(TerminalTextInputLogic.pasteIsSafe("ok\0\u{1b}[201~"))
+        XCTAssertTrue(thurm_paste_is_safe(nil, 0))
+        var badByte: UInt8 = 0xff
+        XCTAssertFalse(thurm_paste_is_safe(&badByte, 1))
 
         // commandLineEditSequence
         XCTAssertEqual(TerminalTextInputLogic.commandLineEditSequence(keyCode: 0x33, hasShift: false, hasControl: false, hasOption: false), "\u{15}")

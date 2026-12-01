@@ -814,7 +814,7 @@ pub fn try_fish_quote(s: &str) -> Result<String, &'static str> {
 }
 
 pub fn is_fish(shell: &str) -> bool {
-    shell.rsplit('/').next().unwrap_or(shell) == "fish"
+    shell.rsplit('/').next().unwrap_or(shell).trim_start_matches('-') == "fish"
 }
 
 pub fn quote_for_shell(shell: &str, s: &str) -> String {
@@ -843,6 +843,13 @@ mod tests {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote(""), "''");
+        assert!(is_fish("fish"));
+        assert!(is_fish("/opt/homebrew/bin/fish"));
+        assert!(is_fish("-fish"));
+        assert!(!is_fish("zsh"));
+        assert!(!is_fish("-zsh"));
+        assert_eq!(quote_for_shell("-fish", "a'b\\c"), "'a\\'b\\\\c'");
+        assert_eq!(quote_for_shell("/bin/sh", "a'b\\c"), "'a'\\''b\\c'");
     }
 
     #[test]

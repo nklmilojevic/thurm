@@ -230,12 +230,17 @@ impl Daemon {
             restored,
             ..Default::default()
         };
+        let resolved_shell = command
+            .as_ref()
+            .and_then(|c| c.first().cloned())
+            .or_else(|| Some(shell::interactive_shell(&cfg).0));
         self.install_pane(
             InstallPane {
                 term,
                 pty,
                 info,
                 command,
+                shell: resolved_shell,
                 hold: req.hold,
                 osc_cwd: None,
                 shell_integration_seen: false,
@@ -290,6 +295,8 @@ impl Daemon {
                 pty: p.pty,
                 info: p.info,
                 command: p.command,
+                shell: p.shell,
+                pending_osc52_read: None,
                 hold: p.hold,
                 closed: false,
                 subscribers: HashMap::new(),
@@ -755,6 +762,7 @@ impl Daemon {
         let mut info_changed = false;
         let mut resume_changed = false;
         let mut outgoing: Vec<Outgoing> = Vec::new();
+        let mut direct_events: Vec<(Arc<Client>, Event)> = Vec::new();
         {
             let mut st = pane.state.lock();
             for ev in events {
@@ -776,9 +784,16 @@ impl Daemon {
                             text,
                         }))
                     }
-                    TermEvent::ClipboardLoad => {
-                        outgoing.push(Outgoing::from(Event::ClipboardRequest { pane: pane.id }))
-                    }
+                    TermEvent::ClipboardLoad => match self.clipboard_ui(pane.id) {
+                        Ok(ui) => {
+                            st.pending_osc52_read = Some(ui.id);
+                            direct_events.push((ui, Event::ClipboardRequest { pane: pane.id }));
+                        }
+                        Err(_) => {
+                            st.pending_osc52_read = None;
+                            st.term.clear_clipboard_load();
+                        }
+                    },
                     TermEvent::Notify { title, body } => {
                         st.agent.flag_attention();
                         if cfg.enabled && cfg.program_notifications {
@@ -923,6 +938,9 @@ impl Daemon {
             for ev in outgoing {
                 self.broadcast_outgoing(ev, true);
             }
+        }
+        for (ui, ev) in direct_events {
+            ui.send(ServerMessage::Event(ev));
         }
         if resume_changed
             && self.config.read().session.resume_programs != thurm_config::ResumeProgramsMode::Off

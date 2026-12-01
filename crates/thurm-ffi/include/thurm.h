@@ -210,6 +210,10 @@ void thurm_input(thurm_client *client, thurm_pane_id pane, const uint8_t *data, 
 /* User paste (bracketed paste is applied when the program enabled it). UTF-8. */
 void thurm_paste(thurm_client *client, thurm_pane_id pane, const char *text);
 
+/* Whether `data` (`len` UTF-8 bytes) is safe to paste without a confirmation prompt
+ * (no CR, LF, or bracketed-paste end escape `\x1b[201~`). */
+bool thurm_paste_is_safe(const uint8_t *data, size_t len);
+
 void thurm_resize(thurm_client *client, thurm_pane_id pane, uint16_t cols, uint16_t rows,
                   uint16_t cell_width_px, uint16_t cell_height_px);
 

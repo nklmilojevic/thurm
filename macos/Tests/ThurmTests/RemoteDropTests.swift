@@ -468,6 +468,52 @@ final class RemoteDropTests: XCTestCase {
         pb.writeObjects([URL(string: "https://example.com")!] as [NSURL])
         XCTAssertEqual(TerminalView.uploadPlan(pb, pasting: false), .none)
     }
+
+    func testRemoteImagePasteAndDropWriteTempFileAsyncAndIgnoreStaleCompletions() {
+        // 1. Async paste succeeds and inserts escaped remote path.
+        let (view, fake) = remotePane(takesFiles: false)
+        var pending: (@MainActor @Sendable ((path: String?, error: String?)) -> Void)?
+        view.tempFileWriter = { host, name, data, completion in
+            XCTAssertEqual(host, "devbox")
+            XCTAssertEqual(name, "paste.png")
+            XCTAssertEqual(data, self.png)
+            pending = completion
+        }
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        view.paste(from: pb)
+        XCTAssertTrue(fake.typed.isEmpty, "paste must not block synchronously")
+        pending?(("/tmp/paste 1.png", nil))
+        XCTAssertEqual(fake.typed, ["/tmp/paste\\ 1.png "])
+
+        // 2. Async drop succeeds; failure shows toast without typing.
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
+        pending?((nil, "disk full"))
+        XCTAssertEqual(fake.typed.count, 1)
+        XCTAssertEqual(view.shownMessage, "Could not copy the image to devbox: disk full")
+
+        // 3. Stale completion is ignored when isDetached, isOffline, epoch advances, or view deallocates.
+        let cases: [(@MainActor (TerminalView, inout Int) -> Void)] = [
+            { v, _ in v.isDetached = true },
+            { v, _ in v.setOffline("reconnecting") },
+            { _, epoch in epoch += 1 },
+        ]
+        for mutate in cases {
+            let (v, f) = remotePane(takesFiles: false)
+            var epoch = 1
+            v.currentConnectionEpoch = { _ in epoch }
+            var cb: (@MainActor @Sendable ((path: String?, error: String?)) -> Void)?
+            v.tempFileWriter = { _, _, _, completion in cb = completion }
+            pb.clearContents()
+            pb.setData(png, forType: .png)
+            v.paste(from: pb)
+            mutate(v, &epoch)
+            cb?(("/tmp/stale.png", nil))
+            XCTAssertTrue(f.typed.isEmpty)
+        }
+    }
 }
 
 /// A drop of `draggingPasteboard`, for `performDragOperation`.

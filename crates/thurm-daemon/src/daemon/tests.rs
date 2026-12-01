@@ -620,6 +620,30 @@ fn a_large_copy_is_no_output_backlog() {
         client.clip_queued.load(Ordering::SeqCst),
         thurm_proto::CLIP_MAX
     );
+    assert_eq!(
+        message_weights(&ServerMessage::Event(Event::ClipboardStore {
+            pane: 1,
+            text: "x".repeat(4096),
+        })),
+        (false, 4096)
+    );
+    assert_eq!(
+        message_weights(&ServerMessage::Event(Event::ClipboardWrite {
+            pane: 1,
+            id: 2,
+            text: Some("y".repeat(2048)),
+        })),
+        (false, 2048)
+    );
+    assert_eq!(
+        message_weights(&ServerMessage::Response {
+            id: 3,
+            result: Ok(Response::ClipboardData {
+                data: vec![0u8; 8192],
+            }),
+        }),
+        (false, 8192)
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3349,6 +3373,7 @@ fn read_ahead_hysteresis_and_buffer_reuse_with_quiesce_readers() {
                     ..Default::default()
                 },
                 command: None,
+                shell: None,
                 hold: false,
                 osc_cwd: None,
                 shell_integration_seen: false,
@@ -3454,6 +3479,8 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 pty,
                 info: PaneInfo::default(),
                 command: None,
+                shell: None,
+                pending_osc52_read: None,
                 hold: false,
                 closed: false,
                 subscribers: HashMap::new(),
@@ -3945,6 +3972,8 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             pty,
             info,
             command: None,
+            shell: None,
+            pending_osc52_read: None,
             hold: false,
             closed: false,
             subscribers: HashMap::new(),
@@ -4985,4 +5014,102 @@ fn send_lanes_preserves_fifo_order_for_attach_chunk_attach_delta_and_output() {
         ev4,
         ServerMessage::Event(Event::Resized { pane: 9, .. })
     ));
+}
+
+#[test]
+fn pane_shell_skips_explicit_command_login_wrapper() {
+    let dir =
+        std::env::temp_dir().join(format!("thurm-pane-shell-wrapper-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let size = PaneSize {
+        cols: 80,
+        rows: 24,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    let pty = crate::pty::Pty::spawn(crate::pty::SpawnOptions {
+        program: "/bin/sh".into(),
+        args: vec![
+            "-l".into(),
+            "-c".into(),
+            "exec >/dev/null; sleep 30".into(),
+        ],
+        argv0: None,
+        cwd: None,
+        env: Vec::new(),
+        size,
+    })
+    .unwrap();
+    let pid = pty.pid();
+    let id = daemon.next_pane.fetch_add(1, Ordering::Relaxed);
+    let mut term = Terminal::new(size, EngineConfig::default());
+    term.set_reads_media(false);
+    daemon
+        .install_pane(
+            InstallPane {
+                term,
+                pty,
+                info: PaneInfo {
+                    id,
+                    title: "fish".into(),
+                    pid: Some(pid),
+                    alive: true,
+                    size,
+                    ..Default::default()
+                },
+                command: Some(vec!["/opt/homebrew/bin/fish".into()]),
+                shell: Some("/opt/homebrew/bin/fish".into()),
+                hold: false,
+                osc_cwd: None,
+                shell_integration_seen: false,
+                carry: Vec::new(),
+                forwarded_carry: Vec::new(),
+                programs_pgrp: None,
+                resume: ProgramResumeState::default(),
+                pending_input: None,
+                pending_waits: 0,
+                typed: false,
+            },
+            false,
+        )
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let info = loop {
+        let fg = daemon
+            .pane(id)
+            .unwrap()
+            .state
+            .lock()
+            .pty
+            .foreground_pgrp();
+        if fg == Some(pid)
+            && let Some(info) = procinfo::process_info(pid)
+            && !info.argv.is_empty()
+        {
+            break info;
+        }
+        assert!(Instant::now() < deadline, "fg never became ready for {pid}");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(info.argv.get(1).map(String::as_str), Some("-l"));
+    assert_eq!(info.argv.get(2).map(String::as_str), Some("-c"));
+    assert!(
+        info.argv.get(3).is_some_and(|s| s.starts_with("exec ")),
+        "expected exec wrapper argv: {:?}",
+        info.argv
+    );
+
+    assert_eq!(
+        daemon.pane_shell(id).as_deref(),
+        Some("/opt/homebrew/bin/fish")
+    );
+    daemon.close_pane(id);
+    let _ = std::fs::remove_dir_all(&dir);
 }

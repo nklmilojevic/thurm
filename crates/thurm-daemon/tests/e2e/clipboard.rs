@@ -902,3 +902,171 @@ fn regex_escape(s: &str) -> String {
         })
         .collect()
 }
+
+#[test]
+fn write_temp_file_runs_on_request_pool_without_blocking_ping() {
+    let env = clip_env("clip-temp-pool", "copy-paste");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let payload = vec![0x89u8; 2 * 1024 * 1024];
+    let c2 = c.clone();
+    let write_handle = std::thread::spawn(move || {
+        c2.request(Request::WriteTempFile {
+            name: "shot.png".into(),
+            data: payload,
+        })
+    });
+    for _ in 0..5 {
+        assert!(matches!(c.request(Request::Ping), Ok(Response::Ok)));
+    }
+    let resp = write_handle.join().unwrap().unwrap();
+    let Response::Text(path) = resp else {
+        panic!("expected Response::Text, got {resp:?}");
+    };
+    assert_eq!(std::fs::read(&path).unwrap().len(), 2 * 1024 * 1024);
+}
+
+#[test]
+fn clipboard_store_is_suppressed_for_mobile_clients() {
+    let env = clip_env("clip-no-mobile-store", "copy-paste");
+    let _daemon = env.start();
+    let (desktop, desktop_rx) = env.connect();
+    let (m_tx, mobile_rx) = unbounded();
+    let mobile = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-ios",
+        true,
+        &[CAP_MOBILE],
+        move |ev| {
+            let _ = m_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+
+    let pane = create(&desktop, &env.dir);
+    focus(&desktop, pane);
+    send_until(
+        &desktop,
+        pane,
+        b"printf '\\033]52;c;aGVsbG8=\\007DONE\\n'\r",
+        "DONE",
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_desktop = false;
+    while Instant::now() < deadline {
+        if let Ok(ev) = desktop_rx.recv_timeout(Duration::from_millis(100))
+            && matches!(ev, Event::ClipboardStore { pane: p, ref text } if p == pane && text == "hello")
+        {
+            got_desktop = true;
+            break;
+        }
+    }
+    assert!(got_desktop, "desktop UI should receive ClipboardStore");
+
+    while let Ok(ev) = mobile_rx.recv_timeout(Duration::from_millis(250)) {
+        assert!(
+            !matches!(ev, Event::ClipboardStore { .. }),
+            "mobile client must not receive ClipboardStore: {ev:?}"
+        );
+    }
+    drop(mobile);
+}
+
+#[test]
+fn clipboard_request_routes_to_clipboard_ui_and_reply_enforces_guards() {
+    let env = clip_env("clip-osc52-read", "copy-paste");
+    let _daemon = env.start();
+    let (a, a_rx) = env.connect();
+    let (b, b_rx) = env.connect();
+    let (m_tx, mobile_rx) = unbounded();
+    let mobile = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-ios",
+        true,
+        &[CAP_MOBILE],
+        move |ev| {
+            let _ = m_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+
+    let pane = create(&a, &env.dir);
+    focus(&a, pane);
+    focus(&b, pane);
+    focus(&mobile, pane);
+
+    // Emit an OSC 52 read query from the shell.
+    a.request(Request::Input {
+        pane,
+        data: b"printf '\\033]52;c;?\\007'\r".to_vec(),
+    })
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_b = false;
+    while Instant::now() < deadline {
+        if let Ok(ev) = b_rx.recv_timeout(Duration::from_millis(100))
+            && matches!(ev, Event::ClipboardRequest { pane: p } if p == pane)
+        {
+            got_b = true;
+            break;
+        }
+    }
+    assert!(got_b, "b (last focused desktop UI) must receive ClipboardRequest");
+
+    while let Ok(ev) = a_rx.recv_timeout(Duration::from_millis(200)) {
+        assert!(
+            !matches!(ev, Event::ClipboardRequest { .. }),
+            "non-target UI a must not receive ClipboardRequest: {ev:?}"
+        );
+    }
+    while let Ok(ev) = mobile_rx.recv_timeout(Duration::from_millis(200)) {
+        assert!(
+            !matches!(ev, Event::ClipboardRequest { .. }),
+            "mobile client must not receive ClipboardRequest: {ev:?}"
+        );
+    }
+
+    // Wrong UI cannot reply.
+    assert!(
+        a.request(Request::ClipboardReply {
+            pane,
+            text: "wrong".into(),
+        })
+        .is_err()
+    );
+    // Mobile cannot reply.
+    assert!(
+        mobile
+            .request(Request::ClipboardReply {
+                pane,
+                text: "mobile".into(),
+            })
+            .is_err()
+    );
+    // Oversized reply (> CLIP_MAX) is rejected without consuming the pending read or replying.
+    assert!(
+        b.request(Request::ClipboardReply {
+            pane,
+            text: "x".repeat(thurm_proto::CLIP_MAX + 1),
+        })
+        .is_err()
+    );
+    // Valid reply from target UI b succeeds once.
+    b.request(Request::ClipboardReply {
+        pane,
+        text: "from-b".into(),
+    })
+    .unwrap();
+    // Single-reply guard: second reply from b is rejected.
+    assert!(
+        b.request(Request::ClipboardReply {
+            pane,
+            text: "second".into(),
+        })
+        .is_err()
+    );
+}

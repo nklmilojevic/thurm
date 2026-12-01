@@ -354,6 +354,7 @@ impl Daemon {
                     pty,
                     info,
                     command: p.command,
+                    shell: None,
                     hold: p.hold,
                     osc_cwd: p.osc_cwd,
                     shell_integration_seen: p.shell_integration_seen,

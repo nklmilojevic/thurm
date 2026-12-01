@@ -238,7 +238,6 @@ final class AppConfig {
     var cursorThickness: CGFloat = 2
 
     // [terminal]
-    var copyOnSelect = false
     var scrollMultiplier: CGFloat = 3
     var smoothScroll = true
     var tabCompletion = true
@@ -455,7 +454,6 @@ final class AppConfig {
             cursorThickness = CGFloat(clamped(cur["thickness"], 0, 20) ?? Double(cursorThickness))
         }
         if let term = c["terminal"] as? [String: Any] {
-            copyOnSelect = jsonBool(term["copy_on_select"]) ?? copyOnSelect
             smoothScroll = jsonBool(term["smooth_scroll"]) ?? smoothScroll
             tabCompletion = jsonBool(term["tab_completion"]) ?? tabCompletion
             scrollMultiplier = CGFloat(clamped(term["scroll_multiplier"], 0.1, 100) ?? Double(scrollMultiplier))

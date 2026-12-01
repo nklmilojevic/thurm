@@ -295,7 +295,8 @@ impl Daemon {
             | Request::UploadBegin { .. }
             | Request::DownloadBegin { .. }
             | Request::CopyTo { .. }
-            | Request::CopyFrom { .. }) => {
+            | Request::CopyFrom { .. }
+            | Request::WriteTempFile { .. }) => {
                 let daemon = self.clone();
                 let c = client.clone();
                 match self.spawn_request(client, id, move || daemon.dispatch(&c, slow)) {
@@ -698,7 +699,10 @@ impl Daemon {
                     (outcome == MouseOutcome::SelectionDone && copy_on_select)
                         .then(|| st.term.selection_text())
                 })?;
-                if let Some(text) = text.filter(|t| !t.is_empty()) {
+                if let Some(text) = text.filter(|t| !t.is_empty())
+                    && client.ui.load(Ordering::Relaxed)
+                    && !client.mobile.load(Ordering::Relaxed)
+                {
                     client.send(ServerMessage::Event(Event::ClipboardStore { pane, text }));
                 }
                 Ok(Response::Ok)
@@ -1014,12 +1018,37 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::ClipboardReply { pane, text } => {
+                if text.len() > thurm_proto::CLIP_MAX {
+                    return Err("the clipboard is larger than 32 MiB".into());
+                }
+                if !matches!(
+                    self.config.read().terminal.osc52,
+                    thurm_config::Osc52Mode::Paste | thurm_config::Osc52Mode::CopyPaste
+                ) {
+                    return Err(
+                        "pastes from the clipboard are off on this host (terminal.osc52)".into(),
+                    );
+                }
+                if !clip::shares_clipboard(client)
+                    || (ext::verifies_its_app() && !client.clip_verified.load(Ordering::Relaxed))
+                {
+                    return Err("only the Thurm app can answer a clipboard read".into());
+                }
                 let events = self.with_input_pane(client.id, pane, |_, st| {
+                    if !st
+                        .pending_osc52_read
+                        .is_some_and(|expected| expected == client.id)
+                    {
+                        return Err("no clipboard read is waiting for this app".to_owned());
+                    }
+                    st.pending_osc52_read = None;
                     st.term.clipboard_reply(&text);
-                    st.term.drain_events()
-                })?;
-                let pane = self.pane(pane).ok_or("pane vanished")?;
-                self.handle_term_events(&pane, events);
+                    Ok::<_, String>(st.term.drain_events())
+                })??;
+                if !events.is_empty() {
+                    let pane = self.pane(pane).ok_or("pane vanished")?;
+                    self.handle_term_events(&pane, events);
+                }
                 Ok(Response::Ok)
             }
             Request::FocusHistory => {
