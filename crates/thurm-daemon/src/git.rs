@@ -27,7 +27,7 @@ const MAX_UNTRACKED_FILE_BYTES: u64 = 32 * 1024;
 /// Maximum files included in a single [`GitDiff`] response.
 const MAX_DIFF_FILES: usize = 200;
 
-use thurm_proto::{GitDiff, GitDiffFile, GitFileStatus, GitInfo};
+use thurm_proto::{GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, GitInfo};
 
 /// Repository status of `cwd`, or `None` when it isn't inside a work tree (or git is missing).
 pub fn probe(cwd: &str) -> Option<GitInfo> {
@@ -83,9 +83,7 @@ pub fn probe(cwd: &str) -> Option<GitInfo> {
     })
 }
 
-/// Bounded working-tree diff (tracked changes vs HEAD plus untracked text files) for `cwd`,
-/// using the same non-executing git flags as [`probe`].
-pub fn diff(cwd: &str) -> Result<GitDiff, String> {
+fn resolve_repo_and_branch(cwd: &str) -> Result<(String, String, bool), String> {
     if !Path::new(cwd).is_dir() {
         return Err("The pane's working directory does not exist.".into());
     }
@@ -109,6 +107,38 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
             .map(|s| s.trim().to_owned())
             .unwrap_or_else(|| "HEAD".into());
     }
+    Ok((root, branch, has_head))
+}
+
+fn validate_commit_ref(rev: Option<&str>) -> Result<&str, String> {
+    let target = rev
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD");
+    if target.len() > 256
+        || target.starts_with('-')
+        || target.contains("..")
+        || target.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid commit reference.".into());
+    }
+    Ok(target)
+}
+
+/// Bounded working-tree diff (tracked changes vs HEAD plus untracked text files) for `cwd`,
+/// using the same non-executing git flags as [`probe`].
+pub fn diff(cwd: &str) -> Result<GitDiff, String> {
+    diff_scoped(cwd, GitDiffScope::Working)
+}
+
+/// Bounded diff for `cwd` restricted to `scope`, using the same non-executing git flags and
+/// untrusted-repo safety checks as [`diff`].
+pub fn diff_scoped(cwd: &str, scope: GitDiffScope) -> Result<GitDiff, String> {
+    if let GitDiffScope::Commit { ref rev } = scope {
+        validate_commit_ref(rev.as_deref())?;
+    }
+
+    let (root, branch, has_head) = resolve_repo_and_branch(cwd)?;
 
     if repo_has_unsafe_filters(&root) {
         return Ok(GitDiff {
@@ -123,17 +153,46 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
     let mut total_bytes = 0usize;
     let mut truncated = false;
 
-    let (unmerged, unmerged_capped) = unmerged_paths(&root);
+    let include_untracked = matches!(scope, GitDiffScope::Working | GitDiffScope::Unstaged);
+    let (unmerged, unmerged_capped) = if include_untracked {
+        unmerged_paths(&root)
+    } else {
+        (HashSet::new(), false)
+    };
     if unmerged_capped {
         truncated = true;
     }
+
+    let commit_oid = if let GitDiffScope::Commit { ref rev } = scope {
+        if !has_head {
+            return Err("Unknown commit reference.".into());
+        }
+        let target = validate_commit_ref(rev.as_deref())?;
+        let spec = format!("{target}^{{commit}}");
+        let oid = git(
+            &root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &spec,
+            ],
+        )
+        .map(|s| s.trim().to_owned())
+        .filter(|s| (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| "Unknown commit reference.".to_owned())?;
+        Some(oid)
+    } else {
+        None
+    };
 
     // Pre-flight `--numstat -z` so huge lockfiles or generated files are excluded from the
     // unified `git diff` invocation via pathspecs rather than streaming megabytes over the pipe.
     let mut excluded_specs: Vec<String> = Vec::new();
     let mut oversized_files: Vec<GitDiffFile> = Vec::new();
-    let numstat_args: &[&str] = if has_head {
-        &[
+    let numstat_args: Vec<&str> = match (&scope, commit_oid.as_deref()) {
+        (GitDiffScope::Working, _) if has_head => vec![
             "diff",
             "--numstat",
             "-z",
@@ -141,9 +200,8 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
             "--no-textconv",
             "-M",
             "HEAD",
-        ]
-    } else {
-        &[
+        ],
+        (GitDiffScope::Working, _) => vec![
             "diff",
             "--cached",
             "--numstat",
@@ -151,10 +209,49 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
             "--no-ext-diff",
             "--no-textconv",
             "-M",
-        ]
+        ],
+        (GitDiffScope::Staged, _) if has_head => vec![
+            "diff",
+            "--cached",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            "HEAD",
+        ],
+        (GitDiffScope::Staged, _) => vec![
+            "diff",
+            "--cached",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+        ],
+        (GitDiffScope::Unstaged, _) => vec![
+            "diff",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+        ],
+        (GitDiffScope::Commit { .. }, Some(oid)) => vec![
+            "show",
+            "--format=",
+            "--first-parent",
+            "--numstat",
+            "-z",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-M",
+            oid,
+        ],
+        (GitDiffScope::Commit { .. }, None) => unreachable!(),
     };
     if let Some((code, numstat_raw, numstat_capped)) =
-        run_git_bounded(&root, numstat_args, MAX_RAW_DIFF_BYTES)
+        run_git_bounded(&root, &numstat_args, MAX_RAW_DIFF_BYTES)
         && (code == Some(0) || numstat_capped)
     {
         let numstat_slice = if numstat_capped {
@@ -191,8 +288,8 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
         }
     }
 
-    let mut diff_args: Vec<&str> = if has_head {
-        vec![
+    let mut diff_args: Vec<&str> = match (&scope, commit_oid.as_deref()) {
+        (GitDiffScope::Working, _) if has_head => vec![
             "diff",
             "--no-ext-diff",
             "--no-textconv",
@@ -200,9 +297,8 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
             "-M",
             "-U3",
             "HEAD",
-        ]
-    } else {
-        vec![
+        ],
+        (GitDiffScope::Working, _) => vec![
             "diff",
             "--cached",
             "--no-ext-diff",
@@ -210,7 +306,47 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
             "--no-color",
             "-M",
             "-U3",
-        ]
+        ],
+        (GitDiffScope::Staged, _) if has_head => vec![
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "-U3",
+            "HEAD",
+        ],
+        (GitDiffScope::Staged, _) => vec![
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "-U3",
+        ],
+        (GitDiffScope::Unstaged, _) => vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "-U3",
+        ],
+        (GitDiffScope::Commit { .. }, Some(oid)) => vec![
+            "show",
+            "--format=",
+            "--first-parent",
+            "-p",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "-M",
+            "-U3",
+            oid,
+        ],
+        (GitDiffScope::Commit { .. }, None) => unreachable!(),
     };
     if !excluded_specs.is_empty() {
         diff_args.push("--");
@@ -248,51 +384,53 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
         }
     }
 
-    // Ensure every conflicted path from `git status` appears even if `git diff` omitted it.
-    let mut unmerged_sorted: Vec<&str> = unmerged.iter().map(String::as_str).collect();
-    unmerged_sorted.sort_unstable();
-    for path in unmerged_sorted {
-        if files.len() >= MAX_DIFF_FILES {
-            truncated = true;
-            break;
-        }
-        if !files.iter().any(|f| f.path == path) {
-            files.push(GitDiffFile {
-                path: path.to_owned(),
-                old_path: None,
-                status: GitFileStatus::Unmerged,
-                added: 0,
-                removed: 0,
-                patch: String::new(),
-                binary: false,
-                truncated: false,
-            });
-        }
-    }
-
-    if let Some((code, untracked, capped)) = run_git_bounded(
-        &root,
-        &["ls-files", "--others", "--exclude-standard", "-z"],
-        MAX_RAW_DIFF_BYTES,
-    ) && (code == Some(0) || capped)
-    {
-        let untracked_slice = if capped {
-            truncated = true;
-            trim_incomplete_nul_record(&untracked)
-        } else {
-            &untracked
-        };
-        for rel in untracked_slice.split('\0').filter(|s| !s.is_empty()) {
+    if include_untracked {
+        // Ensure every conflicted path from `git status` appears even if `git diff` omitted it.
+        let mut unmerged_sorted: Vec<&str> = unmerged.iter().map(String::as_str).collect();
+        unmerged_sorted.sort_unstable();
+        for path in unmerged_sorted {
             if files.len() >= MAX_DIFF_FILES {
                 truncated = true;
                 break;
             }
-            if files.iter().any(|f| f.path == rel) {
-                continue;
+            if !files.iter().any(|f| f.path == path) {
+                files.push(GitDiffFile {
+                    path: path.to_owned(),
+                    old_path: None,
+                    status: GitFileStatus::Unmerged,
+                    added: 0,
+                    removed: 0,
+                    patch: String::new(),
+                    binary: false,
+                    truncated: false,
+                });
             }
-            let entry =
-                untracked_file_diff(Path::new(&root), rel, &mut total_bytes, &mut truncated);
-            files.push(entry);
+        }
+
+        if let Some((code, untracked, capped)) = run_git_bounded(
+            &root,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+            MAX_RAW_DIFF_BYTES,
+        ) && (code == Some(0) || capped)
+        {
+            let untracked_slice = if capped {
+                truncated = true;
+                trim_incomplete_nul_record(&untracked)
+            } else {
+                &untracked
+            };
+            for rel in untracked_slice.split('\0').filter(|s| !s.is_empty()) {
+                if files.len() >= MAX_DIFF_FILES {
+                    truncated = true;
+                    break;
+                }
+                if files.iter().any(|f| f.path == rel) {
+                    continue;
+                }
+                let entry =
+                    untracked_file_diff(Path::new(&root), rel, &mut total_bytes, &mut truncated);
+                files.push(entry);
+            }
         }
     }
 
@@ -302,6 +440,67 @@ pub fn diff(cwd: &str) -> Result<GitDiff, String> {
         files,
         truncated,
     })
+}
+
+/// Recent commits on `HEAD` for `cwd`, bounded to `limit.clamp(1, 50)`.
+pub fn commits(cwd: &str, limit: u32) -> Result<Vec<GitCommitInfo>, String> {
+    let (root, _branch, has_head) = resolve_repo_and_branch(cwd)?;
+    if !has_head {
+        return Ok(Vec::new());
+    }
+    let count = limit.clamp(1, 50).to_string();
+    let Some((code, raw, capped)) = run_git_bounded(
+        &root,
+        &[
+            "log",
+            "-n",
+            &count,
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ct%x1e",
+            "HEAD",
+        ],
+        MAX_RAW_DIFF_BYTES,
+    ) else {
+        return Err("Failed to read commit history.".into());
+    };
+    if code != Some(0) && !capped {
+        return Err("Failed to read commit history.".into());
+    }
+    let slice = if capped {
+        match raw.rfind('\x1e') {
+            Some(pos) => &raw[..pos],
+            None => "",
+        }
+    } else {
+        &raw
+    };
+    let mut out = Vec::new();
+    for rec in slice.split('\x1e') {
+        let rec = rec.trim_matches(|c| c == '\n' || c == '\r');
+        if rec.is_empty() {
+            continue;
+        }
+        let mut fields = rec.splitn(5, '\x1f');
+        let (Some(oid), Some(short_oid), Some(summary), Some(author), Some(ts)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        if oid.is_empty() {
+            continue;
+        }
+        out.push(GitCommitInfo {
+            oid: oid.to_owned(),
+            short_oid: short_oid.to_owned(),
+            summary: summary.to_owned(),
+            author: author.to_owned(),
+            timestamp: ts.trim().parse::<u64>().unwrap_or(0),
+        });
+    }
+    Ok(out)
 }
 
 struct NumstatEntry {
@@ -1419,6 +1618,141 @@ mod tests {
         let unmerged = parse_unmerged_porcelain_z("UU conflict.txt\0UU truncated_path", true);
         assert_eq!(unmerged.len(), 1);
         assert!(unmerged.contains("conflict.txt"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_scoped_supports_staged_unstaged_commit_and_rejects_bad_refs() {
+        let dir = std::env::temp_dir().join(format!("thurm-git-scoped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        run(&dir, &["init", "-q", "-b", "main"]);
+
+        // Unborn repo with a staged file and an untracked file.
+        std::fs::write(dir.join("staged_unborn.txt"), "s\n").unwrap();
+        std::fs::write(dir.join("untracked_unborn.txt"), "u\n").unwrap();
+        run(&dir, &["add", "staged_unborn.txt"]);
+
+        assert!(commits(dir.to_str().unwrap(), 20).unwrap().is_empty());
+        let staged_unborn = diff_scoped(dir.to_str().unwrap(), GitDiffScope::Staged).unwrap();
+        assert_eq!(staged_unborn.files.len(), 1);
+        assert_eq!(staged_unborn.files[0].path, "staged_unborn.txt");
+        assert_eq!(staged_unborn.files[0].status, GitFileStatus::Added);
+
+        let unstaged_unborn = diff_scoped(dir.to_str().unwrap(), GitDiffScope::Unstaged).unwrap();
+        assert_eq!(unstaged_unborn.files.len(), 1);
+        assert_eq!(unstaged_unborn.files[0].path, "untracked_unborn.txt");
+        assert_eq!(unstaged_unborn.files[0].status, GitFileStatus::Untracked);
+
+        let err = diff_scoped(
+            dir.to_str().unwrap(),
+            GitDiffScope::Commit { rev: None },
+        )
+        .unwrap_err();
+        assert!(err.contains("Unknown commit reference"), "{err}");
+
+        // Root commit + second commit + merge commit.
+        std::fs::write(dir.join("a.txt"), "base\n").unwrap();
+        run(&dir, &["add", "a.txt"]);
+        run(&dir, &["commit", "-q", "-m", "root commit"]);
+
+        let root_oid = git(dir.to_str().unwrap(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        let root_diff = diff_scoped(
+            dir.to_str().unwrap(),
+            GitDiffScope::Commit {
+                rev: Some(root_oid.clone()),
+            },
+        )
+        .unwrap();
+        assert!(
+            root_diff.files.iter().any(|f| f.path == "a.txt" && f.status == GitFileStatus::Added),
+            "{root_diff:?}"
+        );
+
+        std::fs::write(dir.join("a.txt"), "staged\n").unwrap();
+        run(&dir, &["add", "a.txt"]);
+        run(&dir, &["commit", "-q", "-m", "second commit"]);
+
+        // Merge commit on a side branch so Commit scope diffs cleanly against --first-parent.
+        run(&dir, &["checkout", "-q", "-b", "side"]);
+        std::fs::write(dir.join("side.txt"), "side\n").unwrap();
+        run(&dir, &["add", "side.txt"]);
+        run(&dir, &["commit", "-q", "-m", "side commit"]);
+        run(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("main_only.txt"), "m\n").unwrap();
+        run(&dir, &["add", "main_only.txt"]);
+        run(&dir, &["commit", "-q", "-m", "main commit"]);
+        run(&dir, &["merge", "--no-ff", "-m", "merge side", "side"]);
+
+        let merge_diff =
+            diff_scoped(dir.to_str().unwrap(), GitDiffScope::Commit { rev: None }).unwrap();
+        assert_eq!(merge_diff.files.len(), 1, "{merge_diff:?}");
+        assert_eq!(merge_diff.files[0].path, "side.txt");
+
+        // Stage one change, leave another unstaged + one untracked.
+        std::fs::write(dir.join("a.txt"), "in-index\n").unwrap();
+        run(&dir, &["add", "a.txt"]);
+        std::fs::write(dir.join("a.txt"), "in-worktree\n").unwrap();
+        std::fs::write(dir.join("brand_new.txt"), "hello\n").unwrap();
+
+        let staged = diff_scoped(dir.to_str().unwrap(), GitDiffScope::Staged).unwrap();
+        assert_eq!(staged.files.len(), 1, "{staged:?}");
+        assert_eq!(staged.files[0].path, "a.txt");
+        assert!(staged.files[0].patch.contains("+in-index"));
+
+        let unstaged = diff_scoped(dir.to_str().unwrap(), GitDiffScope::Unstaged).unwrap();
+        assert!(unstaged.files.iter().any(|f| f.path == "a.txt" && f.patch.contains("+in-worktree")));
+        assert!(unstaged.files.iter().any(|f| f.path == "brand_new.txt" && f.status == GitFileStatus::Untracked));
+
+        // Commit list returns newest-first and respects clamping.
+        let list = commits(dir.to_str().unwrap(), 2).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].summary, "merge side");
+        assert!(list[0].timestamp > 0);
+        assert!(!list[0].short_oid.is_empty());
+
+        // Reject option injection, ranges, control chars, whitespace, and overly long refs.
+        let too_long = "a".repeat(257);
+        for bad in [
+            "-p",
+            "--upload-pack=evil",
+            "HEAD~1..HEAD",
+            "HEAD...main",
+            "HEAD\n--stat",
+            "HEAD\0foo",
+            "HEAD main",
+            too_long.as_str(),
+        ] {
+            let err = diff_scoped(
+                dir.to_str().unwrap(),
+                GitDiffScope::Commit {
+                    rev: Some(bad.into()),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, "Invalid commit reference.", "bad ref: {bad:?}");
+        }
+
+        // Unsafe filter drivers fail closed on all scopes.
+        let marker = dir.join("evil-ran");
+        let hook = format!("touch {}", marker.display());
+        run(&dir, &["config", "filter.evil.clean", &hook]);
+        std::fs::write(dir.join(".gitattributes"), "* filter=evil\n").unwrap();
+        for scope in [
+            GitDiffScope::Working,
+            GitDiffScope::Staged,
+            GitDiffScope::Unstaged,
+            GitDiffScope::Commit { rev: None },
+        ] {
+            let d = diff_scoped(dir.to_str().unwrap(), scope).unwrap();
+            assert!(d.truncated);
+            assert!(d.files.is_empty());
+        }
+        assert!(!marker.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

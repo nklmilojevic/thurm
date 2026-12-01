@@ -98,6 +98,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_PUSH_START,
     CAP_UI_WINDOW,
     CAP_LAYOUT_SYNC,
+    CAP_GIT_DIFF_SCOPES,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -139,6 +140,10 @@ pub const CAP_PROGRAM_RESUME: &str = "program-resume";
 
 /// The daemon answers [`Request::GitDiff`] with [`Response::GitDiff`].
 pub const CAP_GIT_DIFF: &str = "git-diff";
+
+/// The daemon answers [`Request::GitDiffScoped`] with [`Response::GitDiff`] and
+/// [`Request::GitCommits`] with [`Response::GitCommits`].
+pub const CAP_GIT_DIFF_SCOPES: &str = "git-diff-scopes";
 
 /// The daemon answers [`Request::SubscribeAgent`], [`Request::UnsubscribeAgent`] and
 /// [`Request::AgentStreamPage`], and pushes [`Event::AgentStream`] deltas for subscribed panes.
@@ -835,6 +840,19 @@ pub enum Request {
         json: String,
         expected_rev: u64,
     },
+    /// Git diff for `pane`'s directory restricted to `scope` (working tree, staged, unstaged, or
+    /// a single commit). Answers [`Response::GitDiff`]. Requires [`CAP_GIT_DIFF_SCOPES`].
+    GitDiffScoped {
+        pane: PaneId,
+        scope: GitDiffScope,
+    },
+    /// Recent commits in `pane`'s git repository (bounded). Answers [`Response::GitCommits`].
+    /// Requires [`CAP_GIT_DIFF_SCOPES`].
+    GitCommits {
+        pane: PaneId,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
 }
 
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
@@ -1073,6 +1091,8 @@ pub enum Response {
         rev: u64,
         json: Option<String>,
     },
+    /// Recent commits in a pane's git repository ([`Request::GitCommits`]).
+    GitCommits(Vec<GitCommitInfo>),
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1556,6 +1576,33 @@ pub struct GitDiff {
     pub files: Vec<GitDiffFile>,
     /// True when the response hit size/file caps or custom git filter drivers prevented diffing.
     pub truncated: bool,
+}
+
+/// Scope for [`Request::GitDiffScoped`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GitDiffScope {
+    /// Tracked working-tree + staged changes vs HEAD plus untracked files (same as `Request::GitDiff`).
+    Working,
+    /// Staged changes only (`git diff --cached`).
+    Staged,
+    /// Unstaged working-tree changes vs index plus untracked files.
+    Unstaged,
+    /// Changes introduced by a single commit (defaults to `HEAD` when `rev` is `None`).
+    Commit {
+        #[serde(default)]
+        rev: Option<String>,
+    },
+}
+
+/// Summary of a single git commit returned by [`Request::GitCommits`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct GitCommitInfo {
+    pub oid: String,
+    pub short_oid: String,
+    pub summary: String,
+    pub author: String,
+    pub timestamp: u64,
 }
 
 /// File change kind inside [`GitDiffFile`].
@@ -2836,5 +2883,105 @@ mod tests {
             };
             assert_eq!(serde_json::to_string(&back).unwrap(), json);
         }
+    }
+
+    #[test]
+    fn git_diff_scopes_and_commits_postcard_and_json() {
+        assert_eq!(CAP_GIT_DIFF_SCOPES, "git-diff-scopes");
+        assert!(CAPABILITIES.contains(&CAP_GIT_DIFF_SCOPES));
+
+        let reqs = [
+            (
+                Request::GitDiffScoped {
+                    pane: 4,
+                    scope: GitDiffScope::Working,
+                },
+                r#"{"GitDiffScoped":{"pane":4,"scope":"working"}}"#,
+            ),
+            (
+                Request::GitDiffScoped {
+                    pane: 4,
+                    scope: GitDiffScope::Staged,
+                },
+                r#"{"GitDiffScoped":{"pane":4,"scope":"staged"}}"#,
+            ),
+            (
+                Request::GitDiffScoped {
+                    pane: 4,
+                    scope: GitDiffScope::Unstaged,
+                },
+                r#"{"GitDiffScoped":{"pane":4,"scope":"unstaged"}}"#,
+            ),
+            (
+                Request::GitDiffScoped {
+                    pane: 4,
+                    scope: GitDiffScope::Commit { rev: None },
+                },
+                r#"{"GitDiffScoped":{"pane":4,"scope":{"commit":{"rev":null}}}}"#,
+            ),
+            (
+                Request::GitDiffScoped {
+                    pane: 4,
+                    scope: GitDiffScope::Commit {
+                        rev: Some("HEAD~1".into()),
+                    },
+                },
+                r#"{"GitDiffScoped":{"pane":4,"scope":{"commit":{"rev":"HEAD~1"}}}}"#,
+            ),
+            (
+                Request::GitCommits {
+                    pane: 4,
+                    limit: Some(15),
+                },
+                r#"{"GitCommits":{"pane":4,"limit":15}}"#,
+            ),
+        ];
+
+        for (i, (req, expected_json)) in reqs.iter().enumerate() {
+            assert_eq!(to_json(req), *expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).expect("decodes json");
+            let bytes = postcard::to_allocvec(&Envelope {
+                id: i as u64 + 1,
+                request: parsed,
+            })
+            .expect("encodes");
+            let back: Envelope = postcard::from_bytes(&bytes).expect("decodes");
+            assert_eq!(to_json(&back.request), *expected_json);
+        }
+
+        // Default fields in JSON decode cleanly.
+        let commit_default: Request =
+            serde_json::from_str(r#"{"GitDiffScoped":{"pane":4,"scope":{"commit":{}}}}"#)
+                .expect("decodes commit default");
+        assert!(matches!(
+            commit_default,
+            Request::GitDiffScoped {
+                pane: 4,
+                scope: GitDiffScope::Commit { rev: None }
+            }
+        ));
+        let commits_default: Request =
+            serde_json::from_str(r#"{"GitCommits":{"pane":4}}"#).expect("decodes commits default");
+        assert!(matches!(
+            commits_default,
+            Request::GitCommits {
+                pane: 4,
+                limit: None
+            }
+        ));
+
+        let resp = ServerMessage::Response {
+            id: 7,
+            result: Ok(Response::GitCommits(vec![GitCommitInfo {
+                oid: "0123456789abcdef0123456789abcdef01234567".into(),
+                short_oid: "0123456".into(),
+                summary: "feat: initial".into(),
+                author: "Author".into(),
+                timestamp: 1_700_000_000,
+            }])),
+        };
+        let bytes = postcard::to_allocvec(&resp).expect("encodes");
+        let back: ServerMessage = postcard::from_bytes(&bytes).expect("decodes");
+        assert_eq!(to_json(&back), to_json(&resp));
     }
 }

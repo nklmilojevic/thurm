@@ -2179,3 +2179,103 @@ fn push_to_start_is_suppressed_while_mobile_client_is_open() {
     assert_eq!(start["event"], "start");
     assert_eq!(start["pane"], pane);
 }
+
+#[test]
+fn git_diff_scoped_and_commits_roundtrip_over_daemon() {
+    let env = Env::new("git-diff-scopes");
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(&env.dir)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap();
+    std::fs::write(env.dir.join("tracked.txt"), "base\n").unwrap();
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(&env.dir)
+        .args(["add", "tracked.txt"])
+        .status()
+        .unwrap();
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(&env.dir)
+        .args([
+            "-c",
+            "user.name=Dev",
+            "-c",
+            "user.email=dev@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "init repo",
+        ])
+        .status()
+        .unwrap();
+
+    std::fs::write(env.dir.join("tracked.txt"), "staged\n").unwrap();
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(&env.dir)
+        .args(["add", "tracked.txt"])
+        .status()
+        .unwrap();
+    std::fs::write(env.dir.join("tracked.txt"), "unstaged\n").unwrap();
+    std::fs::write(env.dir.join("new.txt"), "hi\n").unwrap();
+
+    let _daemon = env.start();
+    let (phone, _) = mobile(&env);
+    assert!(phone.capabilities().iter().any(|c| c == CAP_GIT_DIFF_SCOPES));
+
+    let pane = create(&phone, &env.dir);
+
+    let Response::GitDiff(staged) = phone
+        .request(Request::GitDiffScoped {
+            pane,
+            scope: thurm_proto::GitDiffScope::Staged,
+        })
+        .unwrap()
+    else {
+        panic!("expected GitDiff");
+    };
+    assert_eq!(staged.files.len(), 1);
+    assert!(staged.files[0].patch.contains("+staged"));
+
+    let Response::GitDiff(unstaged) = phone
+        .request(Request::GitDiffScoped {
+            pane,
+            scope: thurm_proto::GitDiffScope::Unstaged,
+        })
+        .unwrap()
+    else {
+        panic!("expected GitDiff");
+    };
+    assert!(unstaged.files.iter().any(|f| f.path == "tracked.txt" && f.patch.contains("+unstaged")));
+    assert!(unstaged.files.iter().any(|f| f.path == "new.txt" && f.status == thurm_proto::GitFileStatus::Untracked));
+
+    let Response::GitCommits(commits) = phone
+        .request(Request::GitCommits {
+            pane,
+            limit: Some(10),
+        })
+        .unwrap()
+    else {
+        panic!("expected GitCommits");
+    };
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].summary, "init repo");
+
+    let Response::GitDiff(commit_diff) = phone
+        .request(Request::GitDiffScoped {
+            pane,
+            scope: thurm_proto::GitDiffScope::Commit {
+                rev: Some(commits[0].oid.clone()),
+            },
+        })
+        .unwrap()
+    else {
+        panic!("expected GitDiff");
+    };
+    assert_eq!(commit_diff.files.len(), 1);
+    assert_eq!(commit_diff.files[0].path, "tracked.txt");
+    assert_eq!(commit_diff.files[0].status, thurm_proto::GitFileStatus::Added);
+}
