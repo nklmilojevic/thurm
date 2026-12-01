@@ -6443,15 +6443,6 @@ fn subscribed_pane_large_attach_and_followup_output_stay_in_normal_lane() {
         Arc::new(AtomicBool::new(false)),
     );
     let (client, rx) = daemon.add_client();
-    let pane1 = daemon
-        .create_pane(
-            CreatePane {
-                command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
-                ..Default::default()
-            },
-            None,
-        )
-        .expect("pane1");
     let pane2 = daemon
         .create_pane(
             CreatePane {
@@ -6462,15 +6453,14 @@ fn subscribed_pane_large_attach_and_followup_output_stay_in_normal_lane() {
         )
         .expect("pane2");
 
-    // Client already owns pane1 (`empty == false`), and queues unrelated Bulk traffic.
-    client.add_owned(&[pane1]);
+    // Client has no foreground pane (`focused`/`owned`/`attached`), and queues unrelated Bulk traffic.
     client.send(ServerMessage::Event(Event::ClipboardStore {
-        pane: pane1,
+        pane: pane2,
         text: "b".repeat(80 * 1024),
     }));
 
-    // Subscribing to pane2 marks pane2 active in `active_panes` so even a > 64 KiB Attach
-    // and follow-up Output go to Lane::Normal (ahead of ClipboardStore in Lane::Bulk).
+    // With no foreground pane, subscribing to pane2 marks it active in `active_panes` so even a
+    // > 64 KiB Attach and follow-up Output go to Lane::Normal (ahead of ClipboardStore in Lane::Bulk).
     daemon
         .prepare_subscribe(&client, pane2, None)
         .expect("prepare_subscribe")
@@ -6524,10 +6514,253 @@ fn subscribed_pane_large_attach_and_followup_output_stay_in_normal_lane() {
     daemon
         .dispatch(&client, Request::Unsubscribe { pane: pane2 })
         .unwrap();
-    assert!(!client.active_flags(pane2).0);
+    assert_eq!(client.active_flags(pane2), (false, true));
+
+    daemon.close_pane(pane2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn background_subscribed_panes_route_to_bulk_when_foreground_pane_exists() {
+    let dir = test_dir("background-subscribed-bulk");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let make_pane = |label: &str| {
+        daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect(label)
+    };
+    let pane1 = make_pane("pane1");
+    let pane2 = make_pane("pane2");
+    let pane3 = make_pane("pane3");
+
+    for p in [pane1, pane2, pane3] {
+        daemon
+            .prepare_subscribe(&client, p, None)
+            .expect("prepare_subscribe")
+            .expect("pending attach")
+            .commit();
+    }
+    while rx.try_recv().is_ok() {}
+
+    let info1 = daemon.pane(pane1).unwrap().state.lock().info.clone();
+    let info2 = daemon.pane(pane2).unwrap().state.lock().info.clone();
+    let info3 = daemon.pane(pane3).unwrap().state.lock().info.clone();
+
+    // Case A: Focused pane1 + background subscribed pane2/pane3.
+    client.set_focus(pane1, true);
+    assert_eq!(client.active_flags(pane1), (true, false));
+    assert_eq!(client.active_flags(pane2), (false, false));
+    assert_eq!(client.active_flags(pane3), (false, false));
+
+    // Queue a burst (> CLIENT_NORMAL_BURST_FRAMES and > CLIENT_NORMAL_BURST_BYTES) on pane2/pane3
+    // BEFORE pane1 echo and a High response.
+    client.send(ServerMessage::Event(Event::Attach {
+        pane: pane2,
+        size: PaneSize::default(),
+        state: vec![b'a'; 128 * 1024],
+    }));
+    for i in 0..10 {
+        let p = if i % 2 == 0 { pane2 } else { pane3 };
+        client.send(ServerMessage::Event(Event::Output {
+            pane: p,
+            data: vec![b'b'; 64 * 1024],
+        }));
+    }
+    client.send(ServerMessage::Event(Event::AttachDelta {
+        pane: pane3,
+        seq: 1,
+        data: b"delta-bg".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::PaneInfo(info2.clone())));
+    client.send(ServerMessage::Event(Event::PaneActivity(
+        thurm_proto::PaneActivity::from(info2.clone()),
+    )));
+    client.send(ServerMessage::Event(Event::PaneTitles(
+        thurm_proto::PaneTitles::from_info(info3.clone(), Some("bg-title".into())),
+    )));
+
+    // Enqueue active pane1 traffic and a High-lane Response afterward.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane1,
+        data: b"active-echo".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::PaneInfo(info1.clone())));
+    client.send(ServerMessage::Event(Event::PaneTitles(
+        thurm_proto::PaneTitles::from_info(info1.clone(), Some("fg-title".into())),
+    )));
+    client.send(ServerMessage::Response {
+        id: 101,
+        result: Ok(Response::Ok),
+    });
+
+    let mut batch = Vec::new();
+    assert!(rx.pop_batch(&mut batch, 64));
+    let mut tags = Vec::new();
+    for msg in &batch {
+        match msg {
+            ServerMessage::Response { id: 101, .. } => tags.push("high_resp"),
+            ServerMessage::Event(Event::Output { pane, .. }) if *pane == pane1 => {
+                tags.push("fg_out")
+            }
+            ServerMessage::Event(Event::PaneInfo(i)) if i.id == pane1 => tags.push("fg_info"),
+            ServerMessage::Event(Event::PaneTitles(pt)) if pt.info.id == pane1 => {
+                tags.push("fg_titles")
+            }
+            ServerMessage::Event(Event::Output { pane, .. })
+            | ServerMessage::Event(Event::Attach { pane, .. })
+            | ServerMessage::Event(Event::AttachDelta { pane, .. })
+                if *pane == pane2 || *pane == pane3 =>
+            {
+                tags.push("bg_stream")
+            }
+            ServerMessage::Event(Event::PaneInfo(i)) if i.id == pane2 => tags.push("bg_info"),
+            ServerMessage::Event(Event::PaneActivity(a)) if a.info.id == pane2 => {
+                tags.push("bg_activity")
+            }
+            ServerMessage::Event(Event::PaneTitles(pt)) if pt.info.id == pane3 => {
+                tags.push("bg_titles")
+            }
+            _ => {}
+        }
+    }
+    let idx_high = tags.iter().position(|&t| t == "high_resp").unwrap();
+    let idx_fg_out = tags.iter().position(|&t| t == "fg_out").unwrap();
+    let idx_fg_info = tags.iter().position(|&t| t == "fg_info").unwrap();
+    let idx_fg_titles = tags.iter().position(|&t| t == "fg_titles").unwrap();
+    let idx_first_bg = tags
+        .iter()
+        .position(|&t| t.starts_with("bg_"))
+        .expect("background bulk items");
+    assert!(idx_high < idx_fg_out, "High must precede Normal: {tags:?}");
+    assert!(
+        idx_fg_out < idx_first_bg && idx_fg_info < idx_first_bg && idx_fg_titles < idx_first_bg,
+        "Active pane1 Normal frames must preempt background Bulk burst: {tags:?}"
+    );
+
+    // Drain remaining Case A Bulk batches before testing Case B.
+    while rx.try_recv().is_ok() {}
+
+    // Case B: Owned multi-pane split (pane1, pane2) + background subscribed pane3.
+    client.add_owned(&[pane1, pane2]);
+    assert_eq!(client.active_flags(pane1), (true, false));
+    assert_eq!(client.active_flags(pane2), (true, false));
+    assert_eq!(client.active_flags(pane3), (false, false));
+
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane3,
+        data: b"bg-pane3".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane2,
+        data: b"owned-pane2".to_vec(),
+    }));
+    assert!(rx.pop_batch(&mut batch, 16));
+    let split_order: Vec<PaneId> = batch
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::Event(Event::Output { pane, .. }) => Some(*pane),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(split_order, vec![pane2, pane3]);
+
+    // Case C: Promotion & demotion preserve per-pane Bulk FIFO via `bulk_pane_counts`.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane3,
+        data: b"bulk-1".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::AttachDelta {
+        pane: pane3,
+        seq: 2,
+        data: b"bulk-2".to_vec(),
+    }));
+    // Promote pane3 to focused & owned while demoting pane1 to subscribed-only.
+    client.set_focus(pane3, true);
+    client.add_owned(&[pane3]);
+    client.remove_owned(&[pane1]);
+    assert_eq!(client.active_flags(pane3), (true, false));
+    assert_eq!(client.active_flags(pane1), (false, false));
+
+    // Stream frame sent right after promotion must stay behind pane3's queued Bulk items.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane3,
+        data: b"post-promote".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane1,
+        data: b"demoted-1".to_vec(),
+    }));
+    assert!(rx.pop_batch(&mut batch, 16));
+    let promo_seq: Vec<&[u8]> = batch
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::Event(Event::Output { pane, data }) if *pane == pane3 => {
+                Some(data.as_slice())
+            }
+            ServerMessage::Event(Event::AttachDelta { pane, data, .. }) if *pane == pane3 => {
+                Some(data.as_slice())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        promo_seq,
+        vec![
+            b"bulk-1".as_slice(),
+            b"bulk-2".as_slice(),
+            b"post-promote".as_slice()
+        ],
+        "Promoted pane must preserve FIFO order behind already-queued Bulk items"
+    );
+
+    // Once pane3's bulk_pane_counts reaches 0, pane3 preempts demoted pane1 in Normal lane.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane1,
+        data: b"demoted-2".to_vec(),
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane3,
+        data: b"normal-now".to_vec(),
+    }));
+    assert!(rx.pop_batch(&mut batch, 16));
+    let steady_order: Vec<PaneId> = batch
+        .iter()
+        .filter_map(|m| match m {
+            ServerMessage::Event(Event::Output { pane, .. }) => Some(*pane),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(steady_order, vec![pane3, pane1]);
+
+    // Case D: Clearing focus and owned restores subscribed pane fallback; Unsubscribe/PaneClosed clean up.
+    client.set_focus(pane3, false);
+    client.remove_owned(&[]);
+    assert_eq!(client.active_flags(pane3), (true, false));
+    assert_eq!(client.active_flags(pane1), (true, false));
+
+    daemon
+        .dispatch(&client, Request::Unsubscribe { pane: pane1 })
+        .unwrap();
+    assert_eq!(client.active_flags(pane1), (false, false));
+
+    daemon.close_pane(pane2);
+    daemon.close_pane(pane3);
+    assert_eq!(client.active_flags(pane2), (false, true));
+    assert_eq!(client.active_flags(pane3), (false, true));
 
     daemon.close_pane(pane1);
-    daemon.close_pane(pane2);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6753,5 +6986,445 @@ fn ui_client_routes_deterministically_across_focus_and_pane_toast() {
                 && payload.contains("fallback toast")
     ));
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pop_batch_caps_bulk_bytes_per_batch_and_allows_preemption() {
+    let dir = test_dir("pop-batch-bulk-cap");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    let make_pane = |label: &str| {
+        daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect(label)
+    };
+    let pane1 = make_pane("pane1");
+    let pane2 = make_pane("pane2");
+
+    for p in [pane1, pane2] {
+        daemon
+            .prepare_subscribe(&client, p, None)
+            .expect("prepare_subscribe")
+            .expect("pending attach")
+            .commit();
+    }
+    while rx.try_recv().is_ok() {}
+    client.set_focus(pane1, true);
+
+    // 1) 64 x 256 KiB Bulk frames: pop_batch(64) must yield at most 1 frame (~CLIENT_BULK_BURST_BYTES)
+    //    and let newly queued High/Normal frames preempt on the very next batch.
+    for _ in 0..64 {
+        client.send(ServerMessage::Event(Event::Output {
+            pane: pane2,
+            data: vec![b'x'; 256 * 1024],
+        }));
+    }
+    let mut batch = Vec::new();
+    assert!(rx.pop_batch(&mut batch, 64));
+    assert_eq!(batch.len(), 1);
+
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane1,
+        data: b"echo".to_vec(),
+    }));
+    client.send(ServerMessage::Response {
+        id: 77,
+        result: Ok(Response::Ok),
+    });
+    assert!(rx.pop_batch(&mut batch, 64));
+    assert_eq!(batch.len(), 3);
+    assert!(matches!(batch[0], ServerMessage::Response { id: 77, .. }));
+    assert!(matches!(
+        batch[1],
+        ServerMessage::Event(Event::Output { pane, .. }) if pane == pane1
+    ));
+    assert!(matches!(
+        batch[2],
+        ServerMessage::Event(Event::Output { pane, .. }) if pane == pane2
+    ));
+
+    let mut remaining_bulk = 0usize;
+    for _ in 0..62 {
+        assert!(rx.pop_batch(&mut batch, 64));
+        assert_eq!(batch.len(), 1);
+        remaining_bulk += batch.len();
+    }
+    assert_eq!(remaining_bulk, 62);
+    assert!(rx.try_recv().is_err());
+
+    // 2) 64 x 64 KiB Bulk frames: pop_batch(64) drains 4 frames (256 KiB) per batch.
+    for _ in 0..64 {
+        client.send(ServerMessage::Event(Event::Output {
+            pane: pane2,
+            data: vec![b'y'; 64 * 1024],
+        }));
+    }
+    for _ in 0..16 {
+        assert!(rx.pop_batch(&mut batch, 64));
+        assert_eq!(batch.len(), 4);
+    }
+    assert!(rx.try_recv().is_err());
+
+    // 3) Oversized single Bulk frame (> CLIENT_BULK_BURST_BYTES) still makes progress as first item.
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane2,
+        data: vec![b'z'; 512 * 1024],
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane2,
+        data: vec![b'w'; 64 * 1024],
+    }));
+    client.send(ServerMessage::Event(Event::Output {
+        pane: pane2,
+        data: vec![b'w'; 64 * 1024],
+    }));
+    assert!(rx.pop_batch(&mut batch, 64));
+    assert_eq!(batch.len(), 1);
+    assert!(rx.pop_batch(&mut batch, 64));
+    assert_eq!(batch.len(), 2);
+
+    daemon.close_pane(pane1);
+    daemon.close_pane(pane2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn send_subscribers_and_set_owner_drop_clients_lock_before_send() {
+    let dir = test_dir("drop-clients-lock-send");
+    let daemon = Arc::new(Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    ));
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p = daemon.pane(pane).unwrap();
+
+    let (healthy, healthy_rx) = daemon.add_client();
+    let (slow1, _slow1_rx) = daemon.add_client();
+    let (slow2, _slow2_rx) = daemon.add_client();
+    for c in [&healthy, &slow1, &slow2] {
+        c.pane_owner.store(true, Ordering::Relaxed);
+        daemon
+            .prepare_subscribe(c, pane, None)
+            .expect("prepare_subscribe")
+            .expect("pending attach")
+            .commit();
+    }
+    while healthy_rx.try_recv().is_ok() {}
+
+    // 1) send_subscribers drops self.clients.lock() before c.send(...) / evict_slow_reader.
+    slow1.max_total_bytes.store(1, Ordering::Relaxed);
+    let sock1 = slow1.socket.lock();
+    let t1 = {
+        let daemon = daemon.clone();
+        let p = p.clone();
+        std::thread::spawn(move || {
+            let mut st = p.state.lock();
+            daemon.send_subscribers(
+                &mut st,
+                Event::Resized {
+                    pane,
+                    size: PaneSize {
+                        cols: 90,
+                        rows: 30,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                },
+            );
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !slow1.evicted.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for slow1 eviction inside send_subscribers"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        daemon.clients.try_lock().is_some(),
+        "self.clients lock must not be held during send_subscribers c.send/eviction"
+    );
+    drop(sock1);
+    t1.join().unwrap();
+
+    let mut saw_resized = false;
+    while let Ok(msg) = healthy_rx.try_recv() {
+        if matches!(msg, ServerMessage::Event(Event::Resized { pane: got, .. }) if got == pane) {
+            saw_resized = true;
+        }
+    }
+    assert!(saw_resized);
+
+    // 2) set_owner drops self.clients.lock() before c.send(...) / evict_slow_reader.
+    {
+        let mut st = p.state.lock();
+        daemon.set_owner(&mut st, Some(healthy.id));
+    }
+    while healthy_rx.try_recv().is_ok() {}
+
+    slow2.max_total_bytes.store(1, Ordering::Relaxed);
+    let sock2 = slow2.socket.lock();
+    let t2 = {
+        let daemon = daemon.clone();
+        let p = p.clone();
+        let target_id = slow2.id;
+        std::thread::spawn(move || {
+            let mut st = p.state.lock();
+            daemon.set_owner(&mut st, Some(target_id));
+        })
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !slow2.evicted.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for slow2 eviction inside set_owner"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        daemon.clients.try_lock().is_some(),
+        "self.clients lock must not be held during set_owner c.send/eviction"
+    );
+    drop(sock2);
+    t2.join().unwrap();
+
+    let mut saw_owner_lost = false;
+    while let Ok(msg) = healthy_rx.try_recv() {
+        if matches!(
+            msg,
+            ServerMessage::Event(Event::SizeOwner {
+                pane: got,
+                yours: false
+            }) if got == pane
+        ) {
+            saw_owner_lost = true;
+        }
+    }
+    assert!(saw_owner_lost);
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sibling_split_close_with_background_resize_keeps_held_size_owner_and_input_fast_path() {
+    let dir = test_dir("sibling-split-close-size-owner");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (desktop, desktop_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &desktop,
+            Request::Hello {
+                client: "desktop".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_ACTIVE_SIZE.into(),
+                    thurm_proto::CAP_PANE_OWNER.into(),
+                ],
+            },
+        )
+        .unwrap();
+
+    let (tablet, tablet_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &tablet,
+            Request::Hello {
+                client: "tablet".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    thurm_proto::CAP_MOBILE.into(),
+                    thurm_proto::CAP_ACTIVE_SIZE.into(),
+                    thurm_proto::CAP_PANE_OWNER.into(),
+                    thurm_proto::CAP_PANE_PAGER.into(),
+                ],
+            },
+        )
+        .unwrap();
+
+    let make_pane = || {
+        daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+    };
+    let pane1 = make_pane();
+    let pane2 = make_pane();
+    let sz = |cols, rows| PaneSize {
+        cols,
+        rows,
+        cell_width: 8,
+        cell_height: 16,
+    };
+
+    daemon
+        .dispatch(&desktop, Request::Subscribe { pane: pane1 })
+        .unwrap();
+    daemon
+        .dispatch(&tablet, Request::Subscribe { pane: pane1 })
+        .unwrap();
+
+    daemon
+        .dispatch(
+            &desktop,
+            Request::Resize {
+                pane: pane1,
+                size: sz(93, 49),
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &tablet,
+            Request::OwnPanes {
+                panes: vec![pane1, pane2],
+                mode: thurm_proto::OwnMode::Take,
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &tablet,
+            Request::Resize {
+                pane: pane1,
+                size: sz(106, 33),
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &tablet,
+            Request::Resize {
+                pane: pane2,
+                size: sz(106, 33),
+            },
+        )
+        .unwrap();
+
+    while desktop_rx.try_recv().is_ok() {}
+    while tablet_rx.try_recv().is_ok() {}
+
+    let p1 = daemon.pane(pane1).unwrap();
+    assert_eq!(p1.size_owner.load(Ordering::Acquire), tablet.id);
+
+    // Sibling split closes and desktop lays out the expanded surviving pane without a spurious
+    // `Request::Focus { focused: true }`.
+    daemon
+        .dispatch(&desktop, Request::ClosePane { pane: pane2 })
+        .unwrap();
+    daemon
+        .dispatch(&tablet, Request::DisownPanes { panes: vec![pane2] })
+        .unwrap();
+    daemon
+        .dispatch(
+            &desktop,
+            Request::Resize {
+                pane: pane1,
+                size: sz(187, 49),
+            },
+        )
+        .unwrap();
+
+    assert_eq!(p1.size_owner.load(Ordering::Acquire), tablet.id);
+    {
+        let st = p1.state.lock();
+        assert_eq!(st.size_held_by, Some(tablet.id));
+        assert_eq!(st.size_claimed_by, Some(tablet.id));
+        assert_eq!(st.info.size, sz(106, 33));
+        assert_eq!(
+            st.wanted.get(&desktop.id).map(|w| w.size),
+            Some(sz(187, 49))
+        );
+
+        // Tablet typing stays on the lock-free fast path even while `p1.state` is locked.
+        assert!(matches!(
+            daemon.dispatch(
+                &tablet,
+                Request::Input {
+                    pane: pane1,
+                    data: b"a".to_vec(),
+                },
+            ),
+            Ok(Response::Ok)
+        ));
+    }
+    assert_eq!(p1.size_owner.load(Ordering::Acquire), tablet.id);
+
+    while let Ok(msg) = tablet_rx.try_recv() {
+        assert!(
+            !matches!(
+                msg,
+                ServerMessage::Event(Event::Resized { pane, .. }) if pane == pane1
+            ),
+            "unexpected Event::Resized on held pane: {msg:?}"
+        );
+        assert!(
+            !matches!(
+                msg,
+                ServerMessage::Event(Event::SizeOwner { pane, yours: false }) if pane == pane1
+            ),
+            "unexpected Event::SizeOwner(false) on held pane: {msg:?}"
+        );
+    }
+    while let Ok(msg) = desktop_rx.try_recv() {
+        assert!(
+            !matches!(
+                msg,
+                ServerMessage::Event(Event::Resized { pane, .. }) if pane == pane1
+            ),
+            "unexpected Event::Resized on desktop after background resize: {msg:?}"
+        );
+    }
+
+    // Explicit user interaction on desktop (Focus(true)) still restores desktop's size.
+    daemon
+        .dispatch(
+            &desktop,
+            Request::Focus {
+                pane: pane1,
+                focused: true,
+            },
+        )
+        .unwrap();
+    assert_eq!(p1.size_owner.load(Ordering::Acquire), desktop.id);
+    assert_eq!(p1.state.lock().info.size, sz(187, 49));
+
+    daemon.close_pane(pane1);
     let _ = std::fs::remove_dir_all(&dir);
 }

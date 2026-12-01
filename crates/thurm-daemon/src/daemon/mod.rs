@@ -724,75 +724,98 @@ impl SendLanes {
         }
     }
 
-    fn pop_next(&mut self) -> Option<ServerMessage> {
+    fn next_lane(&self) -> Option<Lane> {
         let has_high = !self.high.is_empty();
         let has_normal = !self.normal.is_empty();
         let has_bulk = !self.bulk.is_empty();
-        let item = if has_high
+        if has_high
             && ((!has_normal && !has_bulk)
                 || (self.high_run_frames < CLIENT_HIGH_BURST_FRAMES
                     && self.high_run_bytes < CLIENT_HIGH_BURST_BYTES))
         {
-            let has_other = has_normal || has_bulk;
-            let item = self.high.pop_front()?;
-            if has_other {
-                self.high_run_frames += 1;
-                self.high_run_bytes += item.weight;
-            } else {
-                self.high_run_frames = 0;
-                self.high_run_bytes = 0;
-            }
-            item
+            Some(Lane::High)
         } else if has_normal
             && (!has_bulk
                 || (self.normal_run_frames < CLIENT_NORMAL_BURST_FRAMES
                     && self.normal_run_bytes < CLIENT_NORMAL_BURST_BYTES))
         {
-            let item = self.normal.pop_front()?;
-            if !has_bulk && !has_high {
-                self.high_run_frames = 0;
-                self.high_run_bytes = 0;
-                self.normal_run_frames = 0;
-                self.normal_run_bytes = 0;
-            } else {
-                self.normal_run_frames += 1;
-                self.normal_run_bytes += item.weight;
-                if !has_bulk
-                    && (self.normal.is_empty()
-                        || self.normal_run_frames >= CLIENT_NORMAL_BURST_FRAMES
-                        || self.normal_run_bytes >= CLIENT_NORMAL_BURST_BYTES)
+            Some(Lane::Normal)
+        } else if has_bulk {
+            Some(Lane::Bulk)
+        } else {
+            None
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<ServerMessage> {
+        self.pop_next_tracked().map(|(_, _, msg)| msg)
+    }
+
+    fn pop_next_tracked(&mut self) -> Option<(Lane, usize, ServerMessage)> {
+        let lane = self.next_lane()?;
+        let has_high = !self.high.is_empty();
+        let has_normal = !self.normal.is_empty();
+        let has_bulk = !self.bulk.is_empty();
+        let item = match lane {
+            Lane::High => {
+                let has_other = has_normal || has_bulk;
+                let item = self.high.pop_front()?;
+                if has_other {
+                    self.high_run_frames += 1;
+                    self.high_run_bytes += item.weight;
+                } else {
+                    self.high_run_frames = 0;
+                    self.high_run_bytes = 0;
+                }
+                item
+            }
+            Lane::Normal => {
+                let item = self.normal.pop_front()?;
+                if !has_bulk && !has_high {
+                    self.high_run_frames = 0;
+                    self.high_run_bytes = 0;
+                    self.normal_run_frames = 0;
+                    self.normal_run_bytes = 0;
+                } else {
+                    self.normal_run_frames += 1;
+                    self.normal_run_bytes += item.weight;
+                    if !has_bulk
+                        && (self.normal.is_empty()
+                            || self.normal_run_frames >= CLIENT_NORMAL_BURST_FRAMES
+                            || self.normal_run_bytes >= CLIENT_NORMAL_BURST_BYTES)
+                    {
+                        self.high_run_frames = 0;
+                        self.high_run_bytes = 0;
+                        self.normal_run_frames = 0;
+                        self.normal_run_bytes = 0;
+                    }
+                }
+                item
+            }
+            Lane::Bulk => {
+                let item = self.bulk.pop_front()?;
+                self.bulk_run_bytes += item.weight;
+                if self.bulk.is_empty()
+                    || self.bulk_run_bytes >= CLIENT_BULK_BURST_BYTES
+                    || !self.high.is_empty()
+                    || !self.normal.is_empty()
                 {
                     self.high_run_frames = 0;
                     self.high_run_bytes = 0;
                     self.normal_run_frames = 0;
                     self.normal_run_bytes = 0;
+                    self.bulk_run_bytes = 0;
                 }
+                item
             }
-            item
-        } else if has_bulk {
-            let item = self.bulk.pop_front()?;
-            self.bulk_run_bytes += item.weight;
-            if self.bulk.is_empty()
-                || self.bulk_run_bytes >= CLIENT_BULK_BURST_BYTES
-                || !self.high.is_empty()
-                || !self.normal.is_empty()
-            {
-                self.high_run_frames = 0;
-                self.high_run_bytes = 0;
-                self.normal_run_frames = 0;
-                self.normal_run_bytes = 0;
-                self.bulk_run_bytes = 0;
-            }
-            item
-        } else {
-            return None;
         };
 
+        let weight = item.weight;
         if item.is_output {
-            self.output_bytes = self.output_bytes.saturating_sub(item.weight);
+            self.output_bytes = self.output_bytes.saturating_sub(weight);
             self.output_msgs = self.output_msgs.saturating_sub(1);
         } else {
-            self.non_output_bytes = self.non_output_bytes.saturating_sub(item.weight);
+            self.non_output_bytes = self.non_output_bytes.saturating_sub(weight);
             self.non_output_msgs = self.non_output_msgs.saturating_sub(1);
         }
         if let Some(pane) = item.bulk_pane
@@ -803,7 +826,7 @@ impl SendLanes {
                 self.bulk_pane_counts.remove(&pane);
             }
         }
-        Some(item.msg)
+        Some((lane, weight, item.msg))
     }
 }
 
@@ -937,16 +960,24 @@ impl ClientReceiver {
         }
     }
 
-    /// Blocks for at least one message, then pops up to `max` messages total in priority order.
+    /// Blocks for at least one message, then pops up to `max` messages total in priority order,
+    /// capping `Lane::Bulk` bytes per batch at `~CLIENT_BULK_BURST_BYTES` (allowing at least the
+    /// first `Bulk` item so oversized single frames still make progress).
     pub fn pop_batch(&self, out: &mut Vec<ServerMessage>, max: usize) -> bool {
         out.clear();
         let mut lanes = self.queue.lanes.lock();
         loop {
-            if let Some(first) = lanes.pop_next() {
+            if let Some((lane, weight, first)) = lanes.pop_next_tracked() {
+                let mut bulk_bytes = if lane == Lane::Bulk { weight } else { 0 };
                 out.push(first);
                 while out.len() < max
-                    && let Some(next) = lanes.pop_next()
+                    && !(bulk_bytes >= CLIENT_BULK_BURST_BYTES
+                        && lanes.next_lane() == Some(Lane::Bulk))
+                    && let Some((lane, weight, next)) = lanes.pop_next_tracked()
                 {
+                    if lane == Lane::Bulk {
+                        bulk_bytes = bulk_bytes.saturating_add(weight);
+                    }
                     out.push(next);
                 }
                 return true;
@@ -1223,14 +1254,13 @@ impl Client {
 
     pub(super) fn active_flags(&self, pane: PaneId) -> (bool, bool) {
         let ap = self.active_panes.lock();
+        let has_foreground =
+            ap.focused.is_some() || !ap.owned.is_empty() || !ap.attached.is_empty();
         let active = ap.focused == Some(pane)
             || ap.owned.contains(&pane)
             || ap.attached.contains(&pane)
-            || ap.subscribed.contains(&pane);
-        let empty = ap.focused.is_none()
-            && ap.owned.is_empty()
-            && ap.attached.is_empty()
-            && ap.subscribed.is_empty();
+            || (!has_foreground && ap.subscribed.contains(&pane));
+        let empty = !has_foreground && ap.subscribed.is_empty();
         (active, empty)
     }
 

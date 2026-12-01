@@ -715,15 +715,31 @@ impl Daemon {
     /// Re-sends the full state to a pane's subscribers after a change that isn't part of the
     /// output stream (clearing the scrollback, a reset, a resize).
     pub(super) fn send_subscribers(&self, st: &mut PaneState, ev: Event) {
-        let clients = self.clients.lock();
         let is_resize = matches!(ev, Event::Resized { .. });
-        for (cid, sub) in st.subscribers.iter_mut() {
-            if is_resize && matches!(sub.state, SubState::Attaching { .. }) {
-                sub.state = SubState::Resync;
-                continue;
+        let targets: Vec<Arc<Client>> = {
+            let clients = self.clients.lock();
+            let mut out = Vec::with_capacity(st.subscribers.len());
+            for (cid, sub) in st.subscribers.iter_mut() {
+                if is_resize && matches!(sub.state, SubState::Attaching { .. }) {
+                    sub.state = SubState::Resync;
+                    continue;
+                }
+                if let Some(c) = clients.get(cid) {
+                    out.push(c.clone());
+                }
             }
-            if let Some(c) = clients.get(cid) {
-                c.send(ServerMessage::Event(ev.clone()));
+            out
+        };
+        let last = targets.len().saturating_sub(1);
+        let mut ev = Some(ev);
+        for (i, c) in targets.into_iter().enumerate() {
+            let event = if i == last {
+                ev.take()
+            } else {
+                ev.as_ref().cloned()
+            };
+            if let Some(event) = event {
+                c.send(ServerMessage::Event(event));
             }
         }
     }

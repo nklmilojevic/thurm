@@ -152,6 +152,15 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var keySenderForTesting: ((PaneKey, UInt32, UInt32, UInt8, UInt8, String?) -> Void)?
     var plainInputSenderForTesting: ((PaneKey, String) -> Void)?
     var completionFocusOverrideForTesting: Bool?
+    private static var daemonFocusSuppressionDepth = 0
+    var focusSenderForTesting: ((PaneKey, Bool) -> Void)?
+    var focusReportEnvOverrideForTesting: (() -> Bool)?
+
+    static func withoutDaemonFocusReporting<T>(_ body: () -> T) -> T {
+        daemonFocusSuppressionDepth += 1
+        defer { daemonFocusSuppressionDepth -= 1 }
+        return body()
+    }
 
     // Mouse / scroll state.
     var wheelState = TerminalWheelState()
@@ -763,10 +772,19 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     /// Tells the daemon about focus changes (for focus reporting mode and agent detection).
     func reportFocus(hasResponder: Bool? = nil) {
         let responder = hasResponder ?? (window?.firstResponder === self)
-        let focused = responder && NSApp.isActive && (window?.isKeyWindow ?? false)
+        let appAndWindowActive = focusReportEnvOverrideForTesting?()
+            ?? (NSApp.isActive && (window?.isKeyWindow ?? false))
+        let focused = responder && appAndWindowActive
+        if focused && Self.daemonFocusSuppressionDepth > 0 {
+            return
+        }
         if focused != reportedFocus {
             reportedFocus = focused
-            Core.shared.focus(pane, focused: focused)
+            if let sender = focusSenderForTesting {
+                sender(pane, focused)
+            } else {
+                Core.shared.focus(pane, focused: focused)
+            }
         }
     }
 
