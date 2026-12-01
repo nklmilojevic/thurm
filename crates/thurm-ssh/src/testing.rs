@@ -262,7 +262,37 @@ pub struct TestServer {
     pub sizes: Arc<Mutex<Vec<(String, u32, u32)>>>,
     /// Each ended shell's exit code.
     pub exits: Arc<Mutex<Vec<i32>>>,
+    allowed: PublicKey,
+    opts: Options,
+    config: Arc<server::Config>,
     _rt: tokio::runtime::Runtime,
+}
+
+impl TestServer {
+    /// Opens a fresh `UnixStream::pair()`, spawns the SSH server on the server end, and returns
+    /// the client end as an [`OwnedFd`](std::os::fd::OwnedFd) for `connect_fd` tests.
+    pub fn connect_socketpair(&self) -> std::os::fd::OwnedFd {
+        let (client_end, server_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        server_end.set_nonblocking(true).unwrap();
+        let _guard = self._rt.enter();
+        let server_stream = tokio::net::UnixStream::from_std(server_end).unwrap();
+        let handler = Server {
+            allowed: self.allowed.clone(),
+            shells: Default::default(),
+            sizes: self.sizes.clone(),
+            exits: self.exits.clone(),
+            no_pty: self.opts.no_pty,
+            shell_init: self.opts.shell_init.clone(),
+            no_exit_status: self.opts.no_exit_status,
+        };
+        let config = self.config.clone();
+        self._rt.spawn(async move {
+            if let Ok(running) = server::run_stream(config, server_stream, handler).await {
+                let _ = running.await;
+            }
+        });
+        client_end.into()
+    }
 }
 
 pub fn serve(device: &TestKey) -> TestServer {
@@ -287,21 +317,24 @@ pub fn serve_with(device: &TestKey, opts: Options) -> TestServer {
         nodelay: true,
         ..Default::default()
     });
+    let server_allowed = allowed.clone();
+    let server_opts = opts.clone();
+    let server_config = config.clone();
     rt.spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
             let handler = Server {
-                allowed: allowed.clone(),
+                allowed: server_allowed.clone(),
                 shells: Default::default(),
                 sizes: seen.clone(),
                 exits: ended.clone(),
-                no_pty: opts.no_pty,
-                shell_init: opts.shell_init.clone(),
-                no_exit_status: opts.no_exit_status,
+                no_pty: server_opts.no_pty,
+                shell_init: server_opts.shell_init.clone(),
+                no_exit_status: server_opts.no_exit_status,
             };
-            let config = config.clone();
+            let config = server_config.clone();
             tokio::spawn(async move {
                 if let Ok(running) = server::run_stream(config, tcp, handler).await {
                     let _ = running.await;
@@ -313,6 +346,9 @@ pub fn serve_with(device: &TestKey, opts: Options) -> TestServer {
         port,
         sizes,
         exits,
+        allowed,
+        opts,
+        config,
         _rt: rt,
     }
 }

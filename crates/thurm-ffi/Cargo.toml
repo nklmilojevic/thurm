@@ -24,6 +24,7 @@ serde.workspace = true
 parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
 serde_json.workspace = true
 log.workspace = true
+libc.workspace = true
 
 [features]
 default = ["desktop"]

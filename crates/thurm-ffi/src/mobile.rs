@@ -123,6 +123,19 @@ fn set_err(err: *mut *mut c_char, e: String) {
     }
 }
 
+fn take_open_fd(fd: c_int) -> Option<OwnedFd> {
+    if fd < 0 {
+        return None;
+    }
+    // Verify `fd` is actually open before wrapping in `OwnedFd` so an invalid or already-closed
+    // positive descriptor fails cleanly instead of aborting on `OwnedFd::drop`.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+        return None;
+    }
+    // SAFETY: `fd` is non-negative, verified open, and ownership is transferred by the caller.
+    Some(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// `thurm_ssh_connect`'s failure, as the JSON `thurm_direct_connect` uses.
 fn ssh_failure(kind: &str, message: impl std::fmt::Display, fingerprint: Option<&str>) -> String {
     match fingerprint {
@@ -206,6 +219,98 @@ pub unsafe extern "C" fn thurm_ssh_connect_with_key_drop(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        ssh_connect_inner(
+            None,
+            target_json,
+            key,
+            key_drop,
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_ssh_connect`], over an already-connected stream socket `fd` (for example from an
+/// embedded Tailscale dial). Takes ownership of `fd` unconditionally (`fd < 0` fails closed;
+/// otherwise `fd` is closed when the connection ends or immediately on error).
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_ssh_connect_fd(
+    fd: c_int,
+    target_json: *const c_char,
+    key: thurm_device_key,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    unsafe {
+        thurm_ssh_connect_fd_with_key_drop(
+            fd,
+            target_json,
+            key,
+            None,
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_ssh_connect_fd`], invoking `key_drop(key.ctx)` once Rust releases its last
+/// reference to `key`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_ssh_connect_fd_with_key_drop(
+    fd: c_int,
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    let Some(fd) = take_open_fd(fd) else {
+        let _key_guard = KeyCtxGuard::new(key.ctx, key_drop);
+        set_err(err, ssh_failure("failed", "no socket", None));
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        ssh_connect_inner(
+            Some(fd),
+            target_json,
+            key,
+            key_drop,
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn ssh_connect_inner(
+    fd: Option<OwnedFd>,
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
     let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
     let target = match unsafe { opt_str(target_json) }
         .ok_or_else(|| "no target".to_owned())
@@ -229,8 +334,11 @@ pub unsafe extern "C" fn thurm_ssh_connect_with_key_drop(
         .to_owned();
     let ssh_key_host = format!("ssh:{}:{}", target.host, target.port);
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
-        let remote = thurm_ssh::connect(&target, key, &name, on_ev, on_disc)
-            .map_err(|e| map_ssh_connect_error(&e))?;
+        let remote = match fd {
+            Some(fd) => thurm_ssh::connect_fd(fd, &target, key, &name, on_ev, on_disc),
+            None => thurm_ssh::connect(&target, key, &name, on_ev, on_disc),
+        }
+        .map_err(|e| map_ssh_connect_error(&e))?;
         let transport: Box<dyn std::any::Any + Send> = Box::new(remote.session);
         Ok((remote.client, Some(transport)))
     });
@@ -391,12 +499,10 @@ unsafe fn tailnet_connect_fd(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
-    if fd < 0 {
+    let Some(fd) = take_open_fd(fd) else {
         set_err(err, "no socket".into());
         return std::ptr::null_mut();
-    }
-    // SAFETY: the caller hands over an open fd it no longer uses.
-    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    };
     let Some(url) = (unsafe { opt_str(url) }).map(str::to_owned) else {
         set_err(err, "no address".into());
         return std::ptr::null_mut();
@@ -492,6 +598,101 @@ pub unsafe extern "C" fn thurm_direct_connect_with_key_drop(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    unsafe {
+        direct_connect_inner(
+            None,
+            target_json,
+            key,
+            key_drop,
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_direct_connect`], over an already-connected stream socket `fd` (for example from
+/// an embedded Tailscale dial). Takes ownership of `fd` unconditionally (`fd < 0` fails closed)
+/// and never falls back to raw OS TCP/UDP outside `fd`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_direct_connect_fd(
+    fd: c_int,
+    target_json: *const c_char,
+    key: thurm_device_key,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    unsafe {
+        thurm_direct_connect_fd_with_key_drop(
+            fd,
+            target_json,
+            key,
+            None,
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+/// Like [`thurm_direct_connect_fd`], invoking `key_drop(key.ctx)` once Rust releases its last
+/// reference to `key`.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn thurm_direct_connect_fd_with_key_drop(
+    fd: c_int,
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
+    let Some(fd) = take_open_fd(fd) else {
+        let _key_guard = KeyCtxGuard::new(key.ctx, key_drop);
+        set_err(
+            err,
+            serde_json::json!({"kind": "failed", "message": "no socket"}).to_string(),
+        );
+        return std::ptr::null_mut();
+    };
+    unsafe {
+        direct_connect_inner(
+            Some(fd),
+            target_json,
+            key,
+            key_drop,
+            client_name,
+            on_event,
+            on_frame,
+            ctx,
+            err,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn direct_connect_inner(
+    fd: Option<OwnedFd>,
+    target_json: *const c_char,
+    key: thurm_device_key,
+    key_drop: thurm_key_drop_cb,
+    client_name: *const c_char,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut thurm_client {
     let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
     let failed =
         |message: String| serde_json::json!({"kind": "failed", "message": message}).to_string();
@@ -517,8 +718,11 @@ pub unsafe extern "C" fn thurm_direct_connect_with_key_drop(
         .unwrap_or("Thurm iOS")
         .to_owned();
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
-        let (stream, direct) =
-            thurm_direct::serve(target, key).map_err(|e| map_direct_connect_error(&e))?;
+        let (stream, direct) = match fd {
+            Some(fd) => thurm_direct::serve_fd(fd, target, key),
+            None => thurm_direct::serve(target, key),
+        }
+        .map_err(|e| map_direct_connect_error(&e))?;
         let client = ::thurm_client::Client::from_stream(
             stream,
             &name,
@@ -751,5 +955,198 @@ mod tests {
             assert!(caps.contains(&thurm_proto::CAP_MOBILE));
             assert!(caps.contains(&thurm_proto::CAP_MOBILE_CLIPBOARD));
         }
+    }
+
+    #[test]
+    fn connect_fd_closes_owned_fd_once_and_runs_key_drop_on_early_errors() {
+        use std::io::Read as _;
+        use std::os::fd::IntoRawFd as _;
+        use std::os::unix::net::UnixStream;
+
+        let pub_bytes = [0x04u8; 65];
+        let drops = Arc::new(AtomicUsize::new(0));
+        let raw_ctx = Arc::as_ptr(&drops) as *mut c_void;
+        let key = thurm_device_key {
+            ctx: raw_ctx,
+            public_sec1: pub_bytes.as_ptr(),
+            public_len: pub_bytes.len(),
+            sign: Some(dummy_sign),
+        };
+
+        // 1. fd < 0 still invokes key_drop once on both ssh and direct fd entry points.
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_ssh_connect_fd_with_key_drop(
+                -1,
+                c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}".as_ptr(),
+                key,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_direct_connect_fd_with_key_drop(
+                -1,
+                c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}".as_ptr(),
+                key,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
+
+        // 2. Bad target_json closes the passed fd immediately (peer reads EOF) and runs key_drop.
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_ssh_connect_fd_with_key_drop(
+                ours.into_raw_fd(),
+                c"not-json".as_ptr(),
+                key,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+        let mut buf = [0u8; 1];
+        assert_eq!(peer.read(&mut buf).unwrap(), 0);
+
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_direct_connect_fd_with_key_drop(
+                ours.into_raw_fd(),
+                c"not-json".as_ptr(),
+                key,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 4);
+        assert_eq!(peer.read(&mut buf).unwrap(), 0);
+
+        // 3. Invalid device key closes the passed fd immediately and runs key_drop.
+        let no_sign = thurm_device_key {
+            ctx: raw_ctx,
+            public_sec1: pub_bytes.as_ptr(),
+            public_len: pub_bytes.len(),
+            sign: None,
+        };
+        let (ours, mut peer) = UnixStream::pair().unwrap();
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_ssh_connect_fd_with_key_drop(
+                ours.into_raw_fd(),
+                c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}".as_ptr(),
+                no_sign,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 5);
+        assert_eq!(peer.read(&mut buf).unwrap(), 0);
+
+        // 4. Valid key + target with closed peer fails SSH handshake cleanly, drops fd & key once.
+        let (ours, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_direct_connect_fd_with_key_drop(
+                ours.into_raw_fd(),
+                c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}".as_ptr(),
+                key,
+                Some(count_drop),
+                c"ios".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c.is_null());
+        assert!(!err.is_null());
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(drops.load(Ordering::SeqCst), 6);
+
+        // 5. Invalid/closed positive fd fails cleanly without OwnedFd IO-safety abort and runs key_drop once.
+        let closed_fd: c_int = 999_999;
+        assert_eq!(unsafe { libc::fcntl(closed_fd, libc::F_GETFD) }, -1);
+        for use_direct in [false, true] {
+            let mut err = std::ptr::null_mut();
+            let c = unsafe {
+                if use_direct {
+                    thurm_direct_connect_fd_with_key_drop(
+                        closed_fd,
+                        c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}"
+                            .as_ptr(),
+                        key,
+                        Some(count_drop),
+                        c"ios".as_ptr(),
+                        None,
+                        None,
+                        std::ptr::null_mut(),
+                        &mut err,
+                    )
+                } else {
+                    thurm_ssh_connect_fd_with_key_drop(
+                        closed_fd,
+                        c"{\"host\":\"127.0.0.1\",\"port\":22,\"user\":\"me\",\"host_keys\":[]}"
+                            .as_ptr(),
+                        key,
+                        Some(count_drop),
+                        c"ios".as_ptr(),
+                        None,
+                        None,
+                        std::ptr::null_mut(),
+                        &mut err,
+                    )
+                }
+            };
+            assert!(c.is_null());
+            assert!(!err.is_null());
+            let err_str = unsafe { std::ffi::CStr::from_ptr(err) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            unsafe { crate::thurm_string_free(err) };
+            let err_val: serde_json::Value = serde_json::from_str(&err_str).unwrap();
+            assert_eq!(err_val["kind"], "failed");
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 8);
     }
 }

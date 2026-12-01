@@ -691,6 +691,20 @@ thurm_client *thurm_ssh_connect_with_key_drop(const char *target_json, thurm_dev
                                               const char *client_name, thurm_event_cb on_event,
                                               thurm_frame_cb on_frame, void *ctx, char **err);
 
+/* Like `thurm_ssh_connect` / `thurm_ssh_connect_with_key_drop`, over an already-connected
+ * stream socket `fd` (for example from an embedded Tailscale dial). Takes ownership of `fd`
+ * unconditionally (`fd < 0` fails closed; otherwise closed when the connection ends or on
+ * error). */
+thurm_client *thurm_ssh_connect_fd(int fd, const char *target_json, thurm_device_key key,
+                                   const char *client_name, thurm_event_cb on_event,
+                                   thurm_frame_cb on_frame, void *ctx, char **err);
+thurm_client *thurm_ssh_connect_fd_with_key_drop(int fd, const char *target_json,
+                                                 thurm_device_key key,
+                                                 thurm_key_drop_cb key_drop,
+                                                 const char *client_name,
+                                                 thurm_event_cb on_event,
+                                                 thurm_frame_cb on_frame, void *ctx, char **err);
+
 /* The device key as an authorized_keys line ending in `comment`, for pairing. Free the result;
  * NULL when the key is unusable. */
 char *thurm_ssh_authorized_key(thurm_device_key key, const char *comment);
@@ -750,6 +764,19 @@ thurm_client *thurm_direct_connect_with_key_drop(const char *target_json, thurm_
                                                  thurm_key_drop_cb key_drop,
                                                  const char *client_name, thurm_event_cb on_event,
                                                  thurm_frame_cb on_frame, void *ctx, char **err);
+
+/* Like `thurm_direct_connect` / `thurm_direct_connect_with_key_drop`, over an already-connected
+ * stream socket `fd` (for example from an embedded Tailscale dial). Takes ownership of `fd`
+ * unconditionally (`fd < 0` fails closed) and never falls back to raw OS TCP/UDP outside `fd`. */
+thurm_client *thurm_direct_connect_fd(int fd, const char *target_json, thurm_device_key key,
+                                      const char *client_name, thurm_event_cb on_event,
+                                      thurm_frame_cb on_frame, void *ctx, char **err);
+thurm_client *thurm_direct_connect_fd_with_key_drop(int fd, const char *target_json,
+                                                    thurm_device_key key,
+                                                    thurm_key_drop_cb key_drop,
+                                                    const char *client_name,
+                                                    thurm_event_cb on_event,
+                                                    thurm_frame_cb on_frame, void *ctx, char **err);
 
 /* The network changed or the app came back to the foreground: a client of
  * thurm_direct_connect moves its mosh sessions to new sockets at once. Does nothing for other
