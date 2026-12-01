@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use thurm_client::proto::stream::Loopback;
+use thurm_client::stream::{StreamOpener, UnixSocketOpener};
 use thurm_client::{Client, ClientError, ConnectOptions};
 use thurm_proto::{PaneId, PortEntry};
 
@@ -146,12 +147,210 @@ impl HostPorts {
     }
 }
 
+/// Connection and secondary-stream opener for a host's daemon.
+#[derive(Clone)]
+pub struct Endpoint {
+    pub client: Arc<Client>,
+    pub opener: Arc<dyn StreamOpener>,
+    pub epoch: u64,
+}
+
+/// Resolves the control [`Client`] and secondary [`StreamOpener`] for a forwarded host.
+pub trait EndpointProvider: Send + Sync + 'static {
+    fn control(&self, host: &str, fresh: bool, since: u64) -> Result<Endpoint, ClientError>;
+
+    fn connected(&self, host: &str) -> bool {
+        let _ = host;
+        false
+    }
+
+    fn invalidate(&self, host: &str) {
+        let _ = host;
+    }
+
+    fn retain_hosts(&self, hosts: &[&str]) {
+        let _ = hosts;
+    }
+}
+
+/// Default [`EndpointProvider`] dialing a host's local Unix domain socket.
+pub struct UnixEndpointProvider {
+    socket_for: SocketFor,
+    controls: Mutex<HashMap<String, Arc<Client>>>,
+    generations: Mutex<HashMap<String, u64>>,
+}
+
+impl UnixEndpointProvider {
+    pub fn new(socket_for: impl Fn(&str) -> PathBuf + Send + Sync + 'static) -> Self {
+        Self {
+            socket_for: Arc::new(socket_for),
+            controls: Default::default(),
+            generations: Default::default(),
+        }
+    }
+}
+
+impl EndpointProvider for UnixEndpointProvider {
+    fn control(&self, host: &str, fresh: bool, since: u64) -> Result<Endpoint, ClientError> {
+        let socket = (self.socket_for)(host);
+        let generation = {
+            let gens = self.generations.lock();
+            let controls = self.controls.lock();
+            if !fresh
+                && let Some(c) = controls.get(host)
+                && c.is_alive()
+            {
+                return Ok(Endpoint {
+                    client: c.clone(),
+                    opener: Arc::new(UnixSocketOpener(socket)),
+                    epoch: since,
+                });
+            }
+            gens.get(host).copied().unwrap_or(0)
+        };
+        let c = Client::connect(
+            ConnectOptions {
+                socket: socket.clone(),
+                spawn_daemon: None,
+                client_name: "thurm-forward",
+                ui: false,
+            },
+            |_| {},
+            || {},
+        )?;
+        let gens = self.generations.lock();
+        if gens.get(host).copied().unwrap_or(0) != generation {
+            return Err(ClientError::Daemon(format!(
+                "{host} was pointed elsewhere while connecting to it"
+            )));
+        }
+        self.controls.lock().insert(host.to_owned(), c.clone());
+        Ok(Endpoint {
+            client: c,
+            opener: Arc::new(UnixSocketOpener(socket)),
+            epoch: since,
+        })
+    }
+
+    fn connected(&self, host: &str) -> bool {
+        self.controls.lock().contains_key(host)
+    }
+
+    fn invalidate(&self, host: &str) {
+        let mut gens = self.generations.lock();
+        *gens.entry(host.to_owned()).or_default() += 1;
+        self.controls.lock().remove(host);
+    }
+
+    fn retain_hosts(&self, hosts: &[&str]) {
+        let mut gens = self.generations.lock();
+        let mut controls = self.controls.lock();
+        let dropped: Vec<String> = controls
+            .keys()
+            .filter(|h| !hosts.contains(&h.as_str()))
+            .cloned()
+            .collect();
+        for h in dropped {
+            *gens.entry(h).or_default() += 1;
+        }
+        controls.retain(|h, _| hosts.contains(&h.as_str()));
+    }
+}
+
+/// [`EndpointProvider`] backed by explicit `(host, Endpoint)` registrations from an external
+/// connection manager (such as mobile client connections).
+#[derive(Default)]
+pub struct ClientRegistryProvider {
+    endpoints: Mutex<HashMap<String, Endpoint>>,
+}
+
+impl ClientRegistryProvider {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers `endpoint` for `host`, replacing any previous registration.
+    pub fn attach(&self, host: &str, endpoint: Endpoint) {
+        self.endpoints.lock().insert(host.to_owned(), endpoint);
+    }
+
+    /// Registers `endpoint` for `host` unless an endpoint with a strictly newer `epoch` is
+    /// already attached.
+    pub fn attach_if_newer(&self, host: &str, endpoint: Endpoint) {
+        let mut g = self.endpoints.lock();
+        if g.get(host).is_some_and(|e| e.epoch > endpoint.epoch) {
+            return;
+        }
+        g.insert(host.to_owned(), endpoint);
+    }
+
+    /// Removes `host`'s endpoint only if its `epoch` matches. Returns `true` if removed.
+    pub fn detach_if_epoch(&self, host: &str, epoch: u64) -> bool {
+        let mut g = self.endpoints.lock();
+        if g.get(host).is_some_and(|e| e.epoch == epoch) {
+            g.remove(host);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically handles a disconnect event for `(host, epoch)`: removes the endpoint and
+    /// returns `true` when `epoch` matches (or when no endpoint is attached), and returns `false`
+    /// without mutating state when a different `epoch` is currently attached.
+    pub fn on_disconnect_epoch(&self, host: &str, epoch: u64) -> bool {
+        let mut g = self.endpoints.lock();
+        match g.get(host) {
+            Some(e) if e.epoch == epoch => {
+                g.remove(host);
+                true
+            }
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    pub fn remove(&self, host: &str) {
+        self.endpoints.lock().remove(host);
+    }
+
+    pub fn get(&self, host: &str) -> Option<Endpoint> {
+        self.endpoints.lock().get(host).cloned()
+    }
+}
+
+impl EndpointProvider for ClientRegistryProvider {
+    fn control(&self, host: &str, _fresh: bool, _since: u64) -> Result<Endpoint, ClientError> {
+        let g = self.endpoints.lock();
+        match g.get(host) {
+            Some(ep) if ep.client.is_alive() => Ok(ep.clone()),
+            _ => Err(ClientError::Disconnected),
+        }
+    }
+
+    fn connected(&self, host: &str) -> bool {
+        self.endpoints
+            .lock()
+            .get(host)
+            .is_some_and(|e| e.client.is_alive())
+    }
+
+    fn invalidate(&self, host: &str) {
+        self.remove(host);
+    }
+
+    fn retain_hosts(&self, hosts: &[&str]) {
+        self.endpoints
+            .lock()
+            .retain(|h, _| hosts.contains(&h.as_str()));
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     next_id: u64,
     open: BTreeMap<u64, Entry>,
     hosts: HashMap<String, HostPorts>,
-    controls: HashMap<String, Arc<Client>>,
     sweeping: bool,
     /// How many times each host has moved ([`Forwards::host_moved`]).
     epochs: HashMap<String, u64>,
@@ -196,7 +395,7 @@ impl Inner {
 pub struct Forwards {
     inner: Arc<Mutex<Inner>>,
     remembered: PathBuf,
-    socket_for: SocketFor,
+    provider: Arc<dyn EndpointProvider>,
     on_change: Arc<Mutex<Option<OnChange>>>,
     on_connections: Arc<Mutex<Option<OnConnections>>>,
     /// A notice to `on_connections` is on its way.
@@ -260,10 +459,15 @@ impl Forwards {
         remembered: PathBuf,
         socket_for: impl Fn(&str) -> PathBuf + Send + Sync + 'static,
     ) -> Forwards {
+        Self::with_provider(remembered, Arc::new(UnixEndpointProvider::new(socket_for)))
+    }
+
+    /// Forwards remembering local ports in `remembered`, reaching each host via `provider`.
+    pub fn with_provider(remembered: PathBuf, provider: Arc<dyn EndpointProvider>) -> Forwards {
         Forwards {
             inner: Default::default(),
             remembered,
-            socket_for: Arc::new(socket_for),
+            provider,
             on_change: Default::default(),
             on_connections: Default::default(),
             connections_due: Default::default(),
@@ -527,8 +731,8 @@ impl Forwards {
     /// Whether `host`'s daemon answers and carries streams: what a forward needs, checked
     /// before opening one so the user hears why it can't work.
     pub fn check(&self, host: &str) -> Result<(), String> {
-        let c = match self.control(host, false) {
-            Ok(c) => c,
+        let ep = match self.control(host, false) {
+            Ok(ep) => ep,
             // Refused (the host moved meanwhile, another protocol): no use asking again.
             Err(ClientError::Daemon(why)) => return Err(why),
             // The kept connection dropped: once more, afresh.
@@ -536,7 +740,7 @@ impl Forwards {
                 .control(host, true)
                 .map_err(|e| format!("{host} is not connected: {e}"))?,
         };
-        if c.has_capability(thurm_proto::CAP_STREAMS) {
+        if ep.client.has_capability(thurm_proto::CAP_STREAMS) {
             Ok(())
         } else {
             Err(format!(
@@ -651,7 +855,7 @@ impl Forwards {
             g.moving.insert(host.to_owned(), u64::MAX);
             g.starting.remove(host);
             g.hosts.remove(host);
-            g.controls.remove(host);
+            self.provider.invalidate(host);
             g.open
                 .values()
                 .filter(|e| e.forward.host == host)
@@ -659,6 +863,35 @@ impl Forwards {
                 .collect()
         };
         self.close_soon(&ids, "host");
+    }
+
+    /// Clears any pending move or startup gate for `host` once an external transport endpoint
+    /// is attached.
+    pub fn clear_moving(&self, host: &str) {
+        let mut g = self.inner.lock();
+        g.moving.remove(host);
+        g.starting.remove(host);
+    }
+
+    /// Shuts down all currently open connections carried by forwards of `host` without closing
+    /// the loopback listeners themselves.
+    pub fn close_active_connections(&self, host: &str) {
+        let conns_list: Vec<Conns> = {
+            let g = self.inner.lock();
+            g.open
+                .values()
+                .filter(|e| e.forward.host == host)
+                .map(|e| e.conns.clone())
+                .collect()
+        };
+        for conns in conns_list {
+            for conn in conns.lock().values() {
+                let _ = conn.local.shutdown(Shutdown::Both);
+                if let Some(s) = &conn.stream {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+            }
+        }
     }
 
     /// `host`, moved, reaches its new destination once its tunnel connects with `settings`
@@ -706,7 +939,7 @@ impl Forwards {
 
     /// Whether a connection to `host`'s daemon is kept.
     pub fn connected(&self, host: &str) -> bool {
-        self.inner.lock().controls.contains_key(host)
+        self.provider.connected(host)
     }
 
     /// Closes the forwards of hosts not in `hosts` (removed or disabled), and forgets their
@@ -715,7 +948,7 @@ impl Forwards {
         let ids: Vec<u64> = {
             let mut g = self.inner.lock();
             g.hosts.retain(|h, _| hosts.contains(&h.as_str()));
-            g.controls.retain(|h, _| hosts.contains(&h.as_str()));
+            self.provider.retain_hosts(hosts);
             // A forward being opened for a host now gone (or turned off) is refused when it gets
             // there, as one checked before a move is.
             let dropped: Vec<String> = g
@@ -963,39 +1196,19 @@ impl Forwards {
         }
     }
 
-    /// A control connection to `host`'s daemon, made once and kept.
-    fn control(&self, host: &str, fresh: bool) -> Result<Arc<Client>, ClientError> {
-        // A kept connection that has dropped (the tunnel went down) is made again.
-        let since = {
-            let g = self.inner.lock();
-            if !fresh
-                && let Some(c) = g.controls.get(host)
-                && c.is_alive()
-            {
-                return Ok(c.clone());
-            }
-            g.epoch(host)
-        };
-        let c = Client::connect(
-            ConnectOptions {
-                socket: (self.socket_for)(host),
-                spawn_daemon: None,
-                client_name: "thurm-forward",
-                ui: false,
-            },
-            |_| {},
-            || {},
-        )?;
+    /// A control connection and stream opener for `host`'s daemon.
+    fn control(&self, host: &str, fresh: bool) -> Result<Endpoint, ClientError> {
+        let since = self.inner.lock().epoch(host);
+        let ep = self.provider.control(host, fresh, since)?;
         // Made while the host was pointed elsewhere (or removed): it may reach the old
         // destination, so it is neither kept nor used.
-        let mut g = self.inner.lock();
-        if g.epoch(host) != since {
+        if self.inner.lock().epoch(host) != since {
+            self.provider.invalidate(host);
             return Err(ClientError::Daemon(format!(
                 "{host} was pointed elsewhere while connecting to it"
             )));
         }
-        g.controls.insert(host.to_owned(), c.clone());
-        Ok(c)
+        Ok(ep)
     }
 
     /// One connection to `forward`: a stream to its port on its host, spliced both ways.
@@ -1022,14 +1235,18 @@ impl Forwards {
         // Checked again once the connection to the daemon is made (that can take a while), just
         // before asking it to dial.
         let dial = |fresh: bool| -> Result<_, String> {
-            let c = self.control(host, fresh).map_err(|e| e.to_string())?;
+            let ep = self.control(host, fresh).map_err(|e| e.to_string())?;
             if let Some(why) = gone() {
                 return Err(why);
             }
-            c.dial_at(port, forward.at).map_err(|e| e.to_string())
+            let ticket = ep
+                .client
+                .dial_at_timeout(port, forward.at, Some(thurm_client::stream::OPEN_TIMEOUT))
+                .map_err(|e| e.to_string())?;
+            Ok((ep, ticket))
         };
-        let ticket = match dial(false) {
-            Ok(t) => t,
+        let (ep, ticket) = match dial(false) {
+            Ok(pair) => pair,
             Err(why) if closed.load(Ordering::Acquire) => return Err(why),
             // The kept connection may be gone (the tunnel reconnected): once more, afresh.
             Err(_) => dial(true)?,
@@ -1040,8 +1257,10 @@ impl Forwards {
         // The stream's socket is registered beside the local one before it is used, so closing
         // the forward cuts it too: a client that already sent all it had (its side ended) would
         // otherwise leave the host's side waiting on the service for good.
-        let socket = (self.socket_for)(host);
-        let to_daemon = thurm_client::connect_daemon(&socket).map_err(|e| e.to_string())?;
+        let to_daemon = ep
+            .opener
+            .open_raw(thurm_client::stream::OPEN_TIMEOUT)
+            .map_err(|e| e.to_string())?;
         let closer = to_daemon.try_clone().map_err(|e| e.to_string())?;
         if let Some(c) = conns.lock().get_mut(&conn_id) {
             c.stream = Some(closer);
@@ -1051,8 +1270,12 @@ impl Forwards {
             let _ = to_daemon.shutdown(Shutdown::Both);
             return Err(why);
         }
-        let (mut down, up) =
-            thurm_client::stream::open_on(to_daemon, &ticket.ticket).map_err(|e| e.to_string())?;
+        let (mut down, up) = thurm_client::stream::open_on_timeout(
+            to_daemon,
+            &ticket.ticket,
+            thurm_client::stream::OPEN_TIMEOUT,
+        )
+        .map_err(|e| e.to_string())?;
         let _ = conn.set_nodelay(true);
         splice(conn, &mut down, up, closed)
     }
@@ -2270,6 +2493,130 @@ mod tests {
         assert_eq!(f.list(), vec![b.clone()]);
         assert!(f.close(a.id).is_err());
         f.close(b.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn connected_mock_client(with_streams_cap: bool) -> Arc<Client> {
+        use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
+        let (ours, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        std::thread::spawn(move || {
+            while let Ok(Some(frame)) = codec::read_frame(&mut peer) {
+                let env: Envelope = codec::decode(&frame).unwrap();
+                let result = match env.request {
+                    Request::Hello { .. } => Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: if with_streams_cap {
+                            thurm_proto::CAPABILITIES
+                                .iter()
+                                .map(|c| (*c).to_owned())
+                                .collect()
+                        } else {
+                            vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()]
+                        },
+                    }),
+                    _ => Ok(Response::Ok),
+                };
+                let msg = ServerMessage::Response { id: env.id, result };
+                if peer.write_all(&codec::encode(&msg).unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Client::from_stream(ours, "test", false, &[], |_| {}, || {}).unwrap()
+    }
+
+    #[test]
+    fn client_registry_provider_checks_epoch_and_clear_moving() {
+        let dir = tempdir("registry");
+        let registry = Arc::new(ClientRegistryProvider::new());
+        let f = Forwards::with_provider(dir.join("forwards.json"), registry.clone());
+
+        let c1 = connected_mock_client(true);
+        let c2 = connected_mock_client(true);
+        let opener: Arc<dyn StreamOpener> = Arc::new(UnixSocketOpener(dir.join("unused.sock")));
+
+        registry.attach(
+            "mac",
+            Endpoint {
+                client: c1.clone(),
+                opener: opener.clone(),
+                epoch: 10,
+            },
+        );
+        assert!(f.connected("mac"));
+        f.check("mac").unwrap();
+
+        // Stale epoch does not detach epoch 10.
+        assert!(!registry.detach_if_epoch("mac", 9));
+        assert!(f.connected("mac"));
+
+        // Reattach newer epoch 20, then ensure on_disconnect_epoch(10) is a no-op.
+        registry.attach_if_newer(
+            "mac",
+            Endpoint {
+                client: c2.clone(),
+                opener: opener.clone(),
+                epoch: 20,
+            },
+        );
+        // Older epoch must not overwrite newer epoch.
+        registry.attach_if_newer(
+            "mac",
+            Endpoint {
+                client: c1,
+                opener: opener.clone(),
+                epoch: 15,
+            },
+        );
+        assert_eq!(registry.get("mac").unwrap().epoch, 20);
+        assert!(!registry.on_disconnect_epoch("mac", 10));
+        assert!(f.connected("mac"));
+
+        // Matching epoch detaches cleanly.
+        assert!(registry.on_disconnect_epoch("mac", 20));
+        assert!(!f.connected("mac"));
+        assert!(f.check("mac").is_err());
+
+        // Missing CAP_STREAMS fails check cleanly.
+        let old_cli = connected_mock_client(false);
+        registry.attach(
+            "old",
+            Endpoint {
+                client: old_cli,
+                opener: opener.clone(),
+                epoch: 30,
+            },
+        );
+        assert!(f.check("old").unwrap_err().contains("too old"));
+
+        // host_moved removes endpoint and sets moving; clear_moving unlocks reopen after reattach.
+        registry.attach(
+            "mac",
+            Endpoint {
+                client: c2.clone(),
+                opener: opener.clone(),
+                epoch: 40,
+            },
+        );
+        let (fw, _) = f.open("mac", 5173, Some(0)).unwrap();
+        f.host_moved("mac");
+        assert!(registry.get("mac").is_none());
+        assert!(f.open("mac", 5173, Some(0)).is_err());
+        registry.attach(
+            "mac",
+            Endpoint {
+                client: c2,
+                opener,
+                epoch: 41,
+            },
+        );
+        f.clear_moving("mac");
+        let (fw2, _) = f.open("mac", 5173, Some(0)).unwrap();
+        assert_ne!(fw.id, fw2.id);
+        f.close(fw2.id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

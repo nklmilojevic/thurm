@@ -4,6 +4,8 @@
 
 #[cfg(feature = "mobile")]
 mod mobile;
+#[cfg(feature = "mobile")]
+mod mobile_forwards;
 #[cfg(feature = "desktop")]
 mod remote;
 mod transfer;
@@ -28,6 +30,8 @@ use thurm_term::{ClientView, EngineConfig, MouseOutcome, TermEvent, Terminal};
 pub type thurm_event_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
 pub type thurm_frame_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, pane: u64)>;
 pub type thurm_ctx_drop_cb = Option<unsafe extern "C" fn(ctx: *mut c_void)>;
+pub type thurm_remote_status_cb =
+    Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
 pub type thurm_clipboard_chunk_cb = Option<
     unsafe extern "C" fn(
         ctx: *mut c_void,
@@ -580,7 +584,7 @@ struct PendingReplay {
 }
 
 struct Shared {
-    id: u64,
+    pub(crate) id: u64,
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
     locked: Mutex<HashMap<PaneId, LockedGrid>>,
     images: Mutex<HashMap<(PaneId, u32), Arc<ImageSlot>>>,
@@ -771,7 +775,7 @@ impl Drop for thurm_client {
 }
 
 #[derive(Clone, Copy)]
-struct Ctx(*mut c_void);
+pub(crate) struct Ctx(pub(crate) *mut c_void);
 unsafe impl Send for Ctx {}
 unsafe impl Sync for Ctx {}
 
@@ -821,7 +825,7 @@ fn emit_json(cb: thurm_event_cb, ctx: &CallbackCtx, json: &str) {
     }
 }
 
-unsafe fn opt_str<'a>(p: *const c_char) -> Option<&'a str> {
+pub(crate) unsafe fn opt_str<'a>(p: *const c_char) -> Option<&'a str> {
     if p.is_null() {
         None
     } else {
@@ -829,13 +833,13 @@ unsafe fn opt_str<'a>(p: *const c_char) -> Option<&'a str> {
     }
 }
 
-fn into_c(s: String) -> *mut c_char {
+pub(crate) fn into_c(s: String) -> *mut c_char {
     CString::new(s.replace('\0', ""))
         .unwrap_or_default()
         .into_raw()
 }
 
-fn error_json(e: impl std::fmt::Display) -> String {
+pub(crate) fn error_json(e: impl std::fmt::Display) -> String {
     serde_json::json!({ "error": e.to_string() }).to_string()
 }
 
@@ -970,10 +974,9 @@ unsafe fn connect_to(
     match connected {
         Ok(client) => {
             unsafe {
-                (*client).shared.set_retention_key(Some(format!(
-                    "socket:{}",
-                    streams_on.display()
-                )));
+                (*client)
+                    .shared
+                    .set_retention_key(Some(format!("socket:{}", streams_on.display())));
                 (*client).opener = Some(Arc::new(::thurm_client::stream::UnixSocketOpener(
                     streams_on,
                 )));
@@ -1110,7 +1113,7 @@ struct PoolState {
     idle: usize,
 }
 
-struct BoundedPool {
+pub(crate) struct BoundedPool {
     name: &'static str,
     max_workers: usize,
     max_queue: usize,
@@ -1119,7 +1122,7 @@ struct BoundedPool {
 }
 
 impl BoundedPool {
-    const fn new(name: &'static str, max_workers: usize, max_queue: usize) -> Self {
+    pub(crate) const fn new(name: &'static str, max_workers: usize, max_queue: usize) -> Self {
         Self {
             name,
             max_workers,
@@ -1133,7 +1136,10 @@ impl BoundedPool {
         }
     }
 
-    fn try_submit(&'static self, job: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    pub(crate) fn try_submit(
+        &'static self,
+        job: impl FnOnce() + Send + 'static,
+    ) -> Result<(), String> {
         self.try_submit_with(job, || {
             std::thread::Builder::new()
                 .name(self.name.into())
@@ -2522,7 +2528,7 @@ pub unsafe extern "C" fn thurm_string_free(s: *mut c_char) {
     }
 }
 
-unsafe fn client_ref<'a>(c: *mut thurm_client) -> Option<&'a thurm_client> {
+pub(crate) unsafe fn client_ref<'a>(c: *mut thurm_client) -> Option<&'a thurm_client> {
     unsafe { c.as_ref() }
 }
 

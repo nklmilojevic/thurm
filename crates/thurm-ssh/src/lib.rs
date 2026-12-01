@@ -2199,6 +2199,7 @@ pub const MOBILE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
+    thurm_proto::CAP_PORT_EVENTS,
     thurm_proto::CAP_DEFLATE,
     thurm_proto::CAP_DEFLATE_V2,
 ];
@@ -2211,6 +2212,7 @@ pub const MOBILE_CAPABILITIES_NO_DEFLATE: &[&str] = &[
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
+    thurm_proto::CAP_PORT_EVENTS,
 ];
 
 /// Connects to `target`, starts its daemon when none runs, and says Hello as a mobile client.
@@ -2392,6 +2394,16 @@ mod unit_tests {
     }
 
     #[test]
+    fn mobile_capabilities_no_deflate_matches_mobile_without_deflate() {
+        let expected: Vec<&str> = MOBILE_CAPABILITIES
+            .iter()
+            .copied()
+            .filter(|c| *c != thurm_proto::CAP_DEFLATE && *c != thurm_proto::CAP_DEFLATE_V2)
+            .collect();
+        assert_eq!(MOBILE_CAPABILITIES_NO_DEFLATE, expected.as_slice());
+    }
+
+    #[test]
     fn preferred_compression_excludes_pre_auth_zlib_legacy() {
         let pref = client_preferred();
         assert!(!pref.compression.contains(&compression::ZLIB_LEGACY));
@@ -2409,7 +2421,11 @@ mod unit_tests {
         assert_eq!(no_ssh_comp.compression.as_ref(), &[compression::NONE]);
 
         let with_ssh_comp = client_preferred_for(true);
-        assert!(!with_ssh_comp.compression.contains(&compression::ZLIB_LEGACY));
+        assert!(
+            !with_ssh_comp
+                .compression
+                .contains(&compression::ZLIB_LEGACY)
+        );
         assert_eq!(
             with_ssh_comp.compression.as_ref(),
             &[compression::ZLIB, compression::NONE]
