@@ -13,7 +13,7 @@ mod transfer;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -330,12 +330,89 @@ impl LocalPane {
     }
 }
 
+const MAX_WARM_PANE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WARM_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+enum WarmOp {
+    Output(Vec<u8>),
+    Resized(PaneSize),
+    AttachDelta { seq: u64, data: Vec<u8> },
+}
+
+impl WarmOp {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Output(data) => data.len(),
+            Self::Resized(_) => 0,
+            Self::AttachDelta { data, .. } => data.len(),
+        }
+    }
+}
+
+struct WarmQueue {
+    items: VecDeque<WarmOp>,
+    bytes: usize,
+    in_flight: bool,
+    scheduled: bool,
+    is_high: bool,
+    cancelled: bool,
+}
+
+impl Default for WarmQueue {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            bytes: 0,
+            in_flight: false,
+            scheduled: false,
+            is_high: true,
+            cancelled: false,
+        }
+    }
+}
+
+fn sub_atomic_sat(counter: &AtomicUsize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    while let Err(actual) = counter.compare_exchange_weak(
+        cur,
+        cur.saturating_sub(n),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        cur = actual;
+    }
+}
+
+fn try_reserve_warm_bytes(counter: &AtomicUsize, add: usize, max_total: usize) -> bool {
+    if add == 0 {
+        return true;
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(add) else {
+            return false;
+        };
+        if next > max_total {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
 /// Per-pane local state with atomic keystroke mode cache and standalone encoder so `thurm_key`
 /// never contends with output parsing or snapshot locks in steady state.
 struct LocalEntry {
     key_state: AtomicU32,
     key_enc: Mutex<StandaloneKeyEncoder>,
     pane: Mutex<Option<LocalPane>>,
+    warm: Mutex<WarmQueue>,
+    warm_cancelled: AtomicBool,
     compress_activity: AtomicU64,
     compress_scheduled: AtomicBool,
 }
@@ -348,6 +425,8 @@ impl LocalEntry {
             key_state: AtomicU32::new(state),
             key_enc: Mutex::new(StandaloneKeyEncoder::new()),
             pane: Mutex::new(Some(local)),
+            warm: Mutex::new(WarmQueue::default()),
+            warm_cancelled: AtomicBool::new(false),
             compress_activity: AtomicU64::new(activity),
             compress_scheduled: AtomicBool::new(false),
         })
@@ -356,6 +435,25 @@ impl LocalEntry {
     fn sync_key_state(&self, term: &mut Terminal) {
         self.key_state
             .store(term.key_state_bits(), Ordering::Release);
+    }
+
+    fn cancel_warm(&self, total_bytes: &AtomicUsize) {
+        self.warm_cancelled.store(true, Ordering::Release);
+        let drained = {
+            let mut w = self.warm.lock();
+            w.cancelled = true;
+            w.scheduled = false;
+            let bytes = std::mem::take(&mut w.bytes);
+            if bytes > 0 {
+                sub_atomic_sat(total_bytes, bytes);
+            }
+            std::mem::take(&mut w.items)
+        };
+        drop(drained);
+    }
+
+    fn is_warm_cancelled(&self) -> bool {
+        self.warm_cancelled.load(Ordering::Acquire)
     }
 }
 
@@ -532,7 +630,9 @@ impl Subscriptions {
             let was_subscribed = self.subscribed.remove(&old);
             shared.pending_replays.lock().remove(&old);
             shared.pending_replays_cv.notify_all();
-            shared.locals.lock().remove(&old);
+            if let Some(old_entry) = shared.locals.lock().remove(&old) {
+                old_entry.cancel_warm(&shared.warm_queued_bytes);
+            }
             shared.retained_pending.lock().remove(&old);
             shared.pending_attach_chunks.lock().remove(&old);
             sync_timer_worker().cancel_pane(shared.id, old);
@@ -596,6 +696,8 @@ struct Shared {
     pending_replays_cv: Condvar,
     next_replay_token: AtomicU64,
     pending_attach_chunks: Mutex<HashMap<PaneId, AttachChunks>>,
+    warm_queued_bytes: AtomicUsize,
+    warm_cancelled: AtomicBool,
     engine: Mutex<Engine>,
     engine_gen: AtomicU64,
     retention_key: Mutex<Option<String>>,
@@ -619,6 +721,8 @@ impl Default for Shared {
             pending_replays_cv: Condvar::new(),
             next_replay_token: AtomicU64::new(1),
             pending_attach_chunks: Default::default(),
+            warm_queued_bytes: AtomicUsize::new(0),
+            warm_cancelled: AtomicBool::new(false),
             engine: Mutex::new(Engine {
                 cfg: thurm_config::Config::load().unwrap_or_default(),
                 dark: true,
@@ -635,6 +739,8 @@ impl Default for Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        self.warm_cancelled.store(true, Ordering::Release);
+        warm_worker().cancel_client(self.id);
         sync_timer_worker().cancel_client(self.id);
     }
 }
@@ -652,6 +758,11 @@ impl Shared {
         }
     }
 
+    #[cfg(test)]
+    fn wait_warm_idle(&self) {
+        warm_worker().wait_client(self.id);
+    }
+
     fn set_retention_key(&self, key: Option<String>) {
         *self.retention_key.lock() = key.filter(|s| !s.is_empty());
     }
@@ -665,6 +776,9 @@ impl Shared {
         entries.extend(self.retained_pending.lock().drain());
         if entries.is_empty() {
             return;
+        }
+        for (_, entry) in &entries {
+            entry.cancel_warm(&self.warm_queued_bytes);
         }
         if !self.delta_attach.load(Ordering::Acquire) {
             return;
@@ -769,7 +883,9 @@ pub struct thurm_client {
 
 impl Drop for thurm_client {
     fn drop(&mut self) {
+        self.shared.warm_cancelled.store(true, Ordering::Release);
         self.shared.stash_retained();
+        warm_worker().cancel_client(self.shared.id);
         sync_timer_worker().cancel_client(self.shared.id);
     }
 }
@@ -1021,11 +1137,13 @@ fn new_connection(
     let disc_shared = shared.clone();
     let disc_ctx = ctx.clone();
     let on_disc = move || {
+        disc_shared.warm_cancelled.store(true, Ordering::Release);
         disc_shared.subs.lock().clear();
         disc_shared.pending_replays.lock().clear();
         disc_shared.pending_replays_cv.notify_all();
         disc_shared.pending_attach_chunks.lock().clear();
         disc_shared.stash_retained();
+        warm_worker().cancel_client(disc_shared.id);
         sync_timer_worker().cancel_client(disc_shared.id);
         emit_json(on_event, &disc_ctx, "\"Disconnected\"");
     };
@@ -1712,6 +1830,472 @@ fn schedule_idle_compress(shared: &Arc<Shared>, pane: PaneId, local: &LocalEntry
     }
 }
 
+struct WarmTask {
+    client_id: u64,
+    shared: Weak<Shared>,
+    pane: PaneId,
+    entry: Arc<LocalEntry>,
+    on_frame: thurm_frame_cb,
+    ctx: Arc<CallbackCtx>,
+}
+
+struct WarmWorkerInner {
+    high: VecDeque<WarmTask>,
+    normal: VecDeque<WarmTask>,
+    started: bool,
+    in_flight_by_client: HashMap<u64, usize>,
+}
+
+struct WarmWorker {
+    mu: Mutex<WarmWorkerInner>,
+    cv: Condvar,
+    idle_cv: Condvar,
+}
+
+impl WarmWorker {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(WarmWorkerInner {
+                high: VecDeque::new(),
+                normal: VecDeque::new(),
+                started: false,
+                in_flight_by_client: HashMap::new(),
+            }),
+            cv: Condvar::new(),
+            idle_cv: Condvar::new(),
+        }
+    }
+
+    fn schedule_locked(&self, task: WarmTask, high: bool) -> Result<(), WarmTask> {
+        let mut inner = self.mu.lock();
+        if !inner.started {
+            match std::thread::Builder::new()
+                .name("thurm-warm-output".into())
+                .spawn(run_warm_worker)
+            {
+                Ok(_) => inner.started = true,
+                Err(e) => {
+                    log::warn!("cannot start warm output worker: {e}");
+                    return Err(task);
+                }
+            }
+        }
+        if high {
+            inner.high.push_back(task);
+        } else {
+            inner.normal.push_back(task);
+        }
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn promote_locked(&self, client_id: u64, pane: PaneId) {
+        let mut inner = self.mu.lock();
+        let mut i = 0;
+        let mut moved = false;
+        while i < inner.normal.len() {
+            if inner.normal[i].client_id == client_id
+                && inner.normal[i].pane == pane
+                && let Some(task) = inner.normal.remove(i)
+            {
+                inner.high.push_back(task);
+                moved = true;
+                continue;
+            }
+            i += 1;
+        }
+        if moved {
+            self.cv.notify_one();
+        }
+    }
+
+    fn cancel_client(&self, client_id: u64) {
+        let mut removed = Vec::new();
+        {
+            let mut inner = self.mu.lock();
+            let mut i = 0;
+            while i < inner.high.len() {
+                if inner.high[i].client_id == client_id
+                    && let Some(task) = inner.high.remove(i)
+                {
+                    removed.push(task);
+                    continue;
+                }
+                i += 1;
+            }
+            let mut i = 0;
+            while i < inner.normal.len() {
+                if inner.normal[i].client_id == client_id
+                    && let Some(task) = inner.normal.remove(i)
+                {
+                    removed.push(task);
+                    continue;
+                }
+                i += 1;
+            }
+            self.idle_cv.notify_all();
+        }
+        drop(removed);
+    }
+
+    fn finish_in_flight(&self, client_id: u64) {
+        let mut inner = self.mu.lock();
+        if let Some(cnt) = inner.in_flight_by_client.get_mut(&client_id) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                inner.in_flight_by_client.remove(&client_id);
+                self.idle_cv.notify_all();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn wait_client(&self, client_id: u64) {
+        let mut inner = self.mu.lock();
+        while inner
+            .in_flight_by_client
+            .get(&client_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+            || inner.high.iter().any(|t| t.client_id == client_id)
+            || inner.normal.iter().any(|t| t.client_id == client_id)
+        {
+            self.idle_cv.wait(&mut inner);
+        }
+    }
+}
+
+fn warm_worker() -> &'static WarmWorker {
+    static WORKER: OnceLock<WarmWorker> = OnceLock::new();
+    WORKER.get_or_init(WarmWorker::new)
+}
+
+fn run_warm_worker() {
+    let worker = warm_worker();
+    loop {
+        let task = {
+            let mut inner = worker.mu.lock();
+            loop {
+                if let Some(t) = inner.high.pop_front().or_else(|| inner.normal.pop_front()) {
+                    *inner.in_flight_by_client.entry(t.client_id).or_insert(0) += 1;
+                    break t;
+                }
+                worker.cv.wait(&mut inner);
+            }
+        };
+        let client_id = task.client_id;
+        let Some(shared) = task.shared.upgrade() else {
+            drop(task);
+            worker.finish_in_flight(client_id);
+            continue;
+        };
+        if shared.warm_cancelled.load(Ordering::Acquire) || task.entry.is_warm_cancelled() {
+            drop(task);
+            drop(shared);
+            worker.finish_in_flight(client_id);
+            continue;
+        }
+        let op = {
+            let mut w = task.entry.warm.lock();
+            w.scheduled = false;
+            if w.cancelled {
+                None
+            } else if let Some(op) = w.items.pop_front() {
+                let op_bytes = op.byte_len();
+                w.bytes = w.bytes.saturating_sub(op_bytes);
+                if op_bytes > 0 {
+                    sub_atomic_sat(&shared.warm_queued_bytes, op_bytes);
+                }
+                w.in_flight = true;
+                Some(op)
+            } else {
+                None
+            }
+        };
+        let Some(op) = op else {
+            drop(task);
+            drop(shared);
+            worker.finish_in_flight(client_id);
+            continue;
+        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            apply_warm_op(
+                &shared,
+                task.pane,
+                &task.entry,
+                op,
+                task.on_frame,
+                &task.ctx,
+                true,
+            );
+        }));
+        let entry = Arc::clone(&task.entry);
+        let mut drop_task: Option<WarmTask> = None;
+        {
+            let mut w = entry.warm.lock();
+            w.in_flight = false;
+            let more = !w.cancelled
+                && !w.items.is_empty()
+                && !shared.warm_cancelled.load(Ordering::Acquire);
+            let high = w.is_high;
+            if more && !w.scheduled {
+                w.scheduled = true;
+                let mut inner = worker.mu.lock();
+                if high {
+                    inner.high.push_back(task);
+                } else {
+                    inner.normal.push_back(task);
+                }
+                if let Some(cnt) = inner.in_flight_by_client.get_mut(&client_id) {
+                    *cnt = cnt.saturating_sub(1);
+                    if *cnt == 0 {
+                        inner.in_flight_by_client.remove(&client_id);
+                    }
+                }
+                worker.cv.notify_one();
+            } else {
+                drop_task = Some(task);
+            }
+        }
+        if let Some(task) = drop_task {
+            drop(task);
+            drop(shared);
+            worker.finish_in_flight(client_id);
+        }
+    }
+}
+
+fn apply_warm_op(
+    shared: &Arc<Shared>,
+    pane: PaneId,
+    local: &Arc<LocalEntry>,
+    op: WarmOp,
+    on_frame: thurm_frame_cb,
+    ctx: &Arc<CallbackCtx>,
+    from_worker: bool,
+) {
+    let still_live = |entry: &Arc<LocalEntry>| -> bool {
+        if from_worker {
+            !entry.is_warm_cancelled()
+                && shared
+                    .local_entry(pane)
+                    .is_some_and(|cur| Arc::ptr_eq(&cur, entry))
+        } else {
+            true
+        }
+    };
+    if !still_live(local) {
+        return;
+    }
+    enum OpOutcome {
+        Skip,
+        Updated(Option<Instant>),
+        DeltaMismatch,
+    }
+    let outcome = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return;
+        };
+        match op {
+            WarmOp::Output(data) => {
+                l.term.advance(&data);
+                if !from_worker || !local.is_warm_cancelled() {
+                    l.drain(pane, &shared.images);
+                }
+                if let Some(s) = l.seq {
+                    l.seq = s.checked_add(data.len() as u64);
+                }
+                local.sync_key_state(&mut l.term);
+                OpOutcome::Updated(l.term.sync_deadline())
+            }
+            WarmOp::Resized(size) => {
+                l.term.resize(size);
+                if shared.delta_attach.load(Ordering::Acquire) {
+                    l.seq = l.seq.and_then(|s| s.checked_add(1));
+                }
+                local.sync_key_state(&mut l.term);
+                OpOutcome::Updated(l.term.sync_deadline())
+            }
+            WarmOp::AttachDelta { seq, data } => {
+                if (l.seq.is_none() || l.seq == Some(seq)) && data.is_empty() {
+                    l.seq = Some(seq);
+                    OpOutcome::Skip
+                } else if l
+                    .seq
+                    .is_some_and(|s| s.checked_add(data.len() as u64) == Some(seq))
+                {
+                    l.term.advance(&data);
+                    if !from_worker || !local.is_warm_cancelled() {
+                        l.drain(pane, &shared.images);
+                    }
+                    l.seq = Some(seq);
+                    local.sync_key_state(&mut l.term);
+                    OpOutcome::Updated(l.term.sync_deadline())
+                } else {
+                    l.seq = None;
+                    OpOutcome::DeltaMismatch
+                }
+            }
+        }
+    };
+    if !still_live(local) {
+        return;
+    }
+    match outcome {
+        OpOutcome::Skip => {}
+        OpOutcome::Updated(sync) => {
+            schedule_idle_compress(shared, pane, local);
+            match sync {
+                Some(deadline) => {
+                    schedule_sync_flush(shared, pane, deadline, on_frame, ctx.clone());
+                }
+                None => {
+                    if !shared.is_warm(pane) {
+                        fire_frame(on_frame, ctx, pane);
+                    }
+                }
+            }
+        }
+        OpOutcome::DeltaMismatch => trigger_subscribe_fallback(shared, pane),
+    }
+}
+
+fn evict_warm_overflow(shared: &Arc<Shared>, pane: PaneId, entry: &Arc<LocalEntry>) {
+    let mut subs = shared.subs.lock();
+    if !subs.is_warm(pane) {
+        drop(subs);
+        trigger_subscribe_fallback(shared, pane);
+        return;
+    }
+    let removed = {
+        let mut locals = shared.locals.lock();
+        if locals.get(&pane).is_some_and(|cur| Arc::ptr_eq(cur, entry)) {
+            locals.remove(&pane)
+        } else {
+            None
+        }
+    };
+    let Some(old) = removed else {
+        return;
+    };
+    old.cancel_warm(&shared.warm_queued_bytes);
+    subs.remove_warm(pane);
+    let was_subscribed = subs.subscribed.remove(&pane);
+    shared.pending_replays.lock().remove(&pane);
+    shared.pending_replays_cv.notify_all();
+    shared.retained_pending.lock().remove(&pane);
+    shared.pending_attach_chunks.lock().remove(&pane);
+    sync_timer_worker().cancel_pane(shared.id, pane);
+    if was_subscribed {
+        subs.note_unsubscribe_sent(pane);
+        if let Some(client) = shared.client.get().and_then(Weak::upgrade) {
+            send_checked(&client, Request::Unsubscribe { pane });
+        }
+    }
+}
+
+fn enqueue_or_run_warm(
+    shared: &Arc<Shared>,
+    pane: PaneId,
+    local: &Arc<LocalEntry>,
+    op: WarmOp,
+    on_frame: thurm_frame_cb,
+    ctx: &Arc<CallbackCtx>,
+) {
+    enum Action {
+        RunInline(WarmOp),
+        EvictOverflow,
+        Queued,
+    }
+    let action = {
+        let mut w = local.warm.lock();
+        if w.cancelled || shared.warm_cancelled.load(Ordering::Acquire) {
+            return;
+        }
+        if w.is_high && !w.in_flight && w.items.is_empty() {
+            Action::RunInline(op)
+        } else {
+            let op_bytes = op.byte_len();
+            if !w.is_high {
+                let pane_ok = w.bytes.saturating_add(op_bytes) <= MAX_WARM_PANE_BYTES;
+                let total_ok = pane_ok
+                    && try_reserve_warm_bytes(
+                        &shared.warm_queued_bytes,
+                        op_bytes,
+                        MAX_WARM_TOTAL_BYTES,
+                    );
+                if !total_ok {
+                    Action::EvictOverflow
+                } else {
+                    w.bytes = w.bytes.saturating_add(op_bytes);
+                    w.items.push_back(op);
+                    if !w.scheduled && !w.in_flight {
+                        w.scheduled = true;
+                        let task = WarmTask {
+                            client_id: shared.id,
+                            shared: Arc::downgrade(shared),
+                            pane,
+                            entry: Arc::clone(local),
+                            on_frame,
+                            ctx: Arc::clone(ctx),
+                        };
+                        if warm_worker().schedule_locked(task, false).is_err() {
+                            w.scheduled = false;
+                            let op = w.items.pop_back().expect("just pushed");
+                            let op_bytes = op.byte_len();
+                            w.bytes = w.bytes.saturating_sub(op_bytes);
+                            sub_atomic_sat(&shared.warm_queued_bytes, op_bytes);
+                            Action::RunInline(op)
+                        } else {
+                            Action::Queued
+                        }
+                    } else {
+                        Action::Queued
+                    }
+                }
+            } else {
+                if op_bytes > 0 {
+                    shared
+                        .warm_queued_bytes
+                        .fetch_add(op_bytes, Ordering::AcqRel);
+                }
+                w.bytes = w.bytes.saturating_add(op_bytes);
+                w.items.push_back(op);
+                if !w.scheduled && !w.in_flight {
+                    w.scheduled = true;
+                    let task = WarmTask {
+                        client_id: shared.id,
+                        shared: Arc::downgrade(shared),
+                        pane,
+                        entry: Arc::clone(local),
+                        on_frame,
+                        ctx: Arc::clone(ctx),
+                    };
+                    if warm_worker().schedule_locked(task, true).is_err() {
+                        w.scheduled = false;
+                        let op = w.items.pop_back().expect("just pushed");
+                        let op_bytes = op.byte_len();
+                        w.bytes = w.bytes.saturating_sub(op_bytes);
+                        sub_atomic_sat(&shared.warm_queued_bytes, op_bytes);
+                        Action::RunInline(op)
+                    } else {
+                        Action::Queued
+                    }
+                } else {
+                    Action::Queued
+                }
+            }
+        }
+    };
+    match action {
+        Action::RunInline(op) => apply_warm_op(shared, pane, local, op, on_frame, ctx, false),
+        Action::EvictOverflow => evict_warm_overflow(shared, pane, local),
+        Action::Queued => {}
+    }
+}
+
 const INLINE_ATTACH_MAX: usize = 4 * 1024;
 const ATTACH_REPLAY_WORKERS: usize = 4;
 const MAX_REPLAY_JOBS: usize = 256;
@@ -1874,9 +2458,13 @@ fn apply_attach_inline(
         // Clear stale images before exposing the new LocalPane so a concurrent
         // thurm_grid_lock that snapshots the new LocalPane cannot have its fresh
         // images wiped out.
+        let is_warm = subs.is_warm(pane);
+        local.warm.lock().is_high = !is_warm;
         shared.images.lock().retain(|(p, _), _| *p != pane);
-        shared.locals.lock().insert(pane, local.clone());
-        !subs.is_warm(pane)
+        if let Some(old) = shared.locals.lock().insert(pane, local.clone()) {
+            old.cancel_warm(&shared.warm_queued_bytes);
+        }
+        !is_warm
     };
     schedule_idle_compress(shared, pane, &local);
     if should_fire {
@@ -2015,13 +2603,17 @@ fn run_attach_replay(job: ReplayJob) {
         shared.retained_pending.lock().remove(&pane);
         shared.images.lock().retain(|(p, _), _| *p != pane);
         let sync = term.sync_deadline();
+        let is_warm = subs.is_warm(pane);
         let local = LocalEntry::new(LocalPane {
             term,
             view: ClientView::new(),
             seq,
         });
-        shared.locals.lock().insert(pane, local.clone());
-        let should_fire = !subs.is_warm(pane);
+        local.warm.lock().is_high = !is_warm;
+        if let Some(old) = shared.locals.lock().insert(pane, local.clone()) {
+            old.cancel_warm(&shared.warm_queued_bytes);
+        }
+        let should_fire = !is_warm;
         drop(replays);
         drop(subs);
         schedule_idle_compress(&shared, pane, &local);
@@ -2248,9 +2840,13 @@ fn promote_retained_pending(
                 }
                 subs.pending_attach.remove(&pane);
                 subs.fallback_sent.remove(&pane);
+                let is_warm = subs.is_warm(pane);
+                entry.warm.lock().is_high = !is_warm;
                 shared.images.lock().retain(|(p, _), _| *p != pane);
-                shared.locals.lock().insert(pane, entry.clone());
-                !subs.is_warm(pane)
+                if let Some(old) = shared.locals.lock().insert(pane, entry.clone()) {
+                    old.cancel_warm(&shared.warm_queued_bytes);
+                }
+                !is_warm
             };
             schedule_idle_compress(shared, pane, &entry);
             match sync {
@@ -2323,53 +2919,14 @@ fn handle_event(
                 return;
             }
             if let Some(local) = shared.local_entry(pane) {
-                enum DeltaResult {
-                    Anchor,
-                    Advanced(Option<Instant>),
-                    Mismatch,
-                    Missing,
-                }
-                let res = {
-                    let mut guard = local.pane.lock();
-                    match guard.as_mut() {
-                        None => DeltaResult::Missing,
-                        Some(l) => {
-                            if (l.seq.is_none() || l.seq == Some(seq)) && data.is_empty() {
-                                l.seq = Some(seq);
-                                DeltaResult::Anchor
-                            } else if l
-                                .seq
-                                .is_some_and(|s| s.checked_add(data.len() as u64) == Some(seq))
-                            {
-                                l.term.advance(&data);
-                                l.drain(pane, &shared.images);
-                                l.seq = Some(seq);
-                                local.sync_key_state(&mut l.term);
-                                DeltaResult::Advanced(l.term.sync_deadline())
-                            } else {
-                                l.seq = None;
-                                DeltaResult::Mismatch
-                            }
-                        }
-                    }
-                };
-                match res {
-                    DeltaResult::Anchor | DeltaResult::Missing => {}
-                    DeltaResult::Advanced(sync) => {
-                        schedule_idle_compress(shared, pane, &local);
-                        match sync {
-                            Some(deadline) => {
-                                schedule_sync_flush(shared, pane, deadline, on_frame, ctx.clone());
-                            }
-                            None => {
-                                if !shared.is_warm(pane) {
-                                    fire_frame(on_frame, ctx, pane);
-                                }
-                            }
-                        }
-                    }
-                    DeltaResult::Mismatch => trigger_subscribe_fallback(shared, pane),
-                }
+                enqueue_or_run_warm(
+                    shared,
+                    pane,
+                    &local,
+                    WarmOp::AttachDelta { seq, data },
+                    on_frame,
+                    ctx,
+                );
                 return;
             }
             if shared.subs.lock().pending_attach.contains(&pane) {
@@ -2384,60 +2941,14 @@ fn handle_event(
             let Some(local) = shared.local_entry(pane) else {
                 return;
             };
-            let sync = {
-                let mut guard = local.pane.lock();
-                let Some(l) = guard.as_mut() else {
-                    return;
-                };
-                l.term.advance(&data);
-                l.drain(pane, &shared.images);
-                if let Some(s) = l.seq {
-                    l.seq = s.checked_add(data.len() as u64);
-                }
-                local.sync_key_state(&mut l.term);
-                l.term.sync_deadline()
-            };
-            schedule_idle_compress(shared, pane, &local);
-            match sync {
-                Some(deadline) => {
-                    schedule_sync_flush(shared, pane, deadline, on_frame, ctx.clone())
-                }
-                None => {
-                    if !shared.is_warm(pane) {
-                        fire_frame(on_frame, ctx, pane);
-                    }
-                }
-            }
+            enqueue_or_run_warm(shared, pane, &local, WarmOp::Output(data), on_frame, ctx);
         }
         Event::Resized { pane, size } => {
             if push_trailing_resized(shared, pane, size) {
                 return;
             }
             if let Some(local) = shared.local_entry(pane) {
-                let held = {
-                    let mut guard = local.pane.lock();
-                    let Some(l) = guard.as_mut() else {
-                        return;
-                    };
-                    l.term.resize(size);
-                    if shared.delta_attach.load(Ordering::Acquire) {
-                        l.seq = l.seq.and_then(|s| s.checked_add(1));
-                    }
-                    local.sync_key_state(&mut l.term);
-                    l.term.sync_deadline()
-                };
-                schedule_idle_compress(shared, pane, &local);
-                // The resized grid waits for the program's redraw (see `Terminal::resize`).
-                match held {
-                    Some(deadline) => {
-                        schedule_sync_flush(shared, pane, deadline, on_frame, ctx.clone())
-                    }
-                    None => {
-                        if !shared.is_warm(pane) {
-                            fire_frame(on_frame, ctx, pane);
-                        }
-                    }
-                }
+                enqueue_or_run_warm(shared, pane, &local, WarmOp::Resized(size), on_frame, ctx);
             } else {
                 let delta_attach = shared.delta_attach.load(Ordering::Acquire);
                 promote_retained_pending(shared, pane, on_frame, ctx, |entry, l| {
@@ -2482,7 +2993,9 @@ fn handle_event(
                 shared.pending_attach_chunks.lock().remove(pane);
                 shared.retained_pending.lock().remove(pane);
                 shared.grids.lock().remove(pane);
-                shared.locals.lock().remove(pane);
+                if let Some(old) = shared.locals.lock().remove(pane) {
+                    old.cancel_warm(&shared.warm_queued_bytes);
+                }
                 shared.images.lock().retain(|(p, _), _| p != pane);
                 sync_timer_worker().cancel_pane(shared.id, *pane);
                 let key = shared.retention_key.lock().clone();
@@ -2883,9 +3396,15 @@ pub unsafe extern "C" fn thurm_subscribe(client: *mut thurm_client, pane: u64) {
     let fire = {
         let mut subs = c.shared.subs.lock();
         let already_subscribed = if subs.subscribed.contains(&pane) {
-            if c.shared.locals.lock().contains_key(&pane) {
+            let warm_hit = c.shared.locals.lock().get(&pane).cloned();
+            if let Some(entry) = warm_hit {
                 *subs.active.entry(pane).or_insert(0) += 1;
                 subs.remove_warm(pane);
+                {
+                    let mut w = entry.warm.lock();
+                    w.is_high = true;
+                    warm_worker().promote_locked(c.shared.id, pane);
+                }
                 return {
                     drop(subs);
                     fire_frame(c.on_frame, &c.ctx, pane);
@@ -2963,13 +3482,18 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
         // Keep the local copy subscribed and warm in LRU order.
         subs.remove_warm(pane);
         subs.warm_order.push_back(pane);
+        if let Some(entry) = c.shared.locals.lock().get(&pane).cloned() {
+            entry.warm.lock().is_high = false;
+        }
         subs.evict_excess(&c.shared, &c.client);
     } else if subs.warm_limit == 0 {
         // Legacy behavior: drop copy immediately and unsubscribe on the daemon.
         let was_subscribed = subs.subscribed.remove(&pane);
         c.shared.pending_replays.lock().remove(&pane);
         c.shared.pending_replays_cv.notify_all();
-        c.shared.locals.lock().remove(&pane);
+        if let Some(old) = c.shared.locals.lock().remove(&pane) {
+            old.cancel_warm(&c.shared.warm_queued_bytes);
+        }
         c.shared.retained_pending.lock().remove(&pane);
         c.shared.pending_attach_chunks.lock().remove(&pane);
         sync_timer_worker().cancel_pane(c.shared.id, pane);
@@ -2980,7 +3504,9 @@ pub unsafe extern "C" fn thurm_unsubscribe(client: *mut thurm_client, pane: u64)
     } else {
         c.shared.pending_replays.lock().remove(&pane);
         c.shared.pending_replays_cv.notify_all();
-        c.shared.locals.lock().remove(&pane);
+        if let Some(old) = c.shared.locals.lock().remove(&pane) {
+            old.cancel_warm(&c.shared.warm_queued_bytes);
+        }
         c.shared.retained_pending.lock().remove(&pane);
         sync_timer_worker().cancel_pane(c.shared.id, pane);
     }
@@ -3007,7 +3533,9 @@ pub unsafe extern "C" fn thurm_evict_pane(client: *mut thurm_client, pane: u64) 
     let was_subscribed = subs.subscribed.remove(&pane);
     c.shared.pending_replays.lock().remove(&pane);
     c.shared.pending_replays_cv.notify_all();
-    c.shared.locals.lock().remove(&pane);
+    if let Some(old) = c.shared.locals.lock().remove(&pane) {
+        old.cancel_warm(&c.shared.warm_queued_bytes);
+    }
     c.shared.retained_pending.lock().remove(&pane);
     c.shared.pending_attach_chunks.lock().remove(&pane);
     sync_timer_worker().cancel_pane(c.shared.id, pane);
@@ -3095,6 +3623,9 @@ fn clear_local_selection(client: *mut thurm_client, pane: PaneId) {
     let Some(local) = c.shared.local_entry(pane) else {
         return;
     };
+    if (local.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION) == 0 {
+        return;
+    }
     let cleared = {
         let mut guard = local.pane.lock();
         let Some(l) = guard.as_mut() else {
@@ -4521,6 +5052,7 @@ mod tests {
             unsafe { thurm_string_free(out) };
             if let Some(c) = unsafe { client_ref(self.client) } {
                 c.shared.wait_pending_replays();
+                c.shared.wait_warm_idle();
             }
         }
 
@@ -6562,6 +7094,7 @@ mod tests {
             unsafe { thurm_string_free(out) };
             if let Some(c) = unsafe { client_ref(self.ptr()) } {
                 c.shared.wait_pending_replays();
+                c.shared.wait_warm_idle();
             }
         }
 
@@ -8149,5 +8682,468 @@ mod tests {
         });
         d.sync();
         assert_eq!(d.read_row0(14), Some((40, 10, "new-winner".into())));
+    }
+
+    #[test]
+    fn thurm_input_and_paste_skip_local_pane_lock_when_no_selection() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, SelectionOp, ServerMessage, codec};
+
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<Request>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                if matches!(env.request, Request::Input { .. } | Request::Paste { .. }) {
+                    let _ = tx.send(env.request);
+                }
+            }
+        });
+
+        let frames = Arc::new(Mutex::new(Vec::<PaneId>::new()));
+        let frames_ptr = Arc::into_raw(frames.clone()) as *mut c_void;
+        unsafe extern "C" fn on_frame(ctx: *mut c_void, pane: u64) {
+            let list = unsafe { &*(ctx as *const Mutex<Vec<PaneId>>) };
+            list.lock().push(pane);
+        }
+        unsafe extern "C" fn on_drop(ctx: *mut c_void) {
+            unsafe { drop(Arc::from_raw(ctx as *const Mutex<Vec<PaneId>>)) };
+        }
+
+        let client = new_connection(None, Some(on_frame), frames_ptr, |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        unsafe { thurm_client_set_ctx_drop(client, Some(on_drop)) };
+
+        let c = unsafe { client_ref(client) }.unwrap();
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut term = Terminal::new(size, EngineConfig::default());
+        term.advance(b"hello");
+        let entry = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry.clone());
+        assert_eq!(
+            entry.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION,
+            0
+        );
+
+        // Hold `entry.pane` lock across both `thurm_input` and `thurm_paste`: must not deadlock.
+        let held = entry.pane.lock();
+        unsafe { thurm_input(client, 1, b"abc".as_ptr(), 3) };
+        unsafe { thurm_paste(client, 1, c"def".as_ptr()) };
+
+        match rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+            Request::Input { pane: 1, data } => assert_eq!(data, b"abc"),
+            other => panic!("expected Request::Input, got {other:?}"),
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+            Request::Paste { pane: 1, text } => assert_eq!(text, "def"),
+            other => panic!("expected Request::Paste, got {other:?}"),
+        }
+        drop(held);
+
+        // Once a selection exists (`HAS_SELECTION != 0`), `thurm_input` must clear it and fire on_frame.
+        let _ = c.local_request(Request::Selection {
+            pane: 1,
+            op: SelectionOp::SelectAll,
+        });
+        assert_ne!(
+            entry.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION,
+            0
+        );
+        frames.lock().clear();
+
+        unsafe { thurm_input(client, 1, b"x".as_ptr(), 1) };
+        match rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+            Request::Input { pane: 1, data } => assert_eq!(data, b"x"),
+            other => panic!("expected Request::Input, got {other:?}"),
+        }
+        assert_eq!(
+            entry.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION,
+            0
+        );
+        assert_eq!(*frames.lock(), vec![1]);
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn warm_pane_output_does_not_block_reader_thread_for_active_pane() {
+        let d = MockDaemon::start(true);
+        unsafe { thurm_set_warm_limit(d.client, 4) };
+
+        // Subscribe active pane 1 and prewarm pane 2.
+        unsafe { thurm_subscribe(d.client, 1) };
+        unsafe { thurm_prewarm_pane(d.client, 2) };
+        d.sync();
+        let _ = d.take_frames();
+
+        // Hold warm pane 2's `pane` lock on the test thread so `WarmWorker` blocks on pane 2.
+        let warm_entry = unsafe { client_ref(d.client) }
+            .unwrap()
+            .shared
+            .local_entry(2)
+            .unwrap();
+        let held = warm_entry.pane.lock();
+
+        d.push(Event::Output {
+            pane: 2,
+            data: b"\x1b[H\x1b[2Kwarm-burst".to_vec(),
+        });
+        d.push(Event::Output {
+            pane: 1,
+            data: b"\x1b[H\x1b[2Kactive-echo".to_vec(),
+        });
+
+        // Reader thread must deliver active pane 1's frame and answer `ListPanes` while pane 2 is locked!
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !d.callbacks.frames.lock().contains(&1) {
+            assert!(
+                Instant::now() < deadline,
+                "active pane 1 frame blocked by locked warm pane 2"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let out = unsafe { thurm_request(d.client, c"\"ListPanes\"".as_ptr()) };
+        assert!(!out.is_null());
+        unsafe { thurm_string_free(out) };
+        assert_eq!(d.read_row0(1), Some((40, 10, "active-echo".into())));
+
+        // Release warm pane 2's lock, wait for background parsing to finish, and verify warm hit.
+        drop(held);
+        d.sync();
+        let _ = d.take_frames();
+        unsafe { thurm_subscribe(d.client, 2) };
+        assert_eq!(d.take_frames(), vec![2]);
+        assert_eq!(d.read_row0(2), Some((40, 10, "warm-burst".into())));
+    }
+
+    #[test]
+    fn warm_pane_promotion_preserves_fifo_order_with_resize_and_delta() {
+        let d = DeltaClient::connect(9200, all_caps(), None);
+        unsafe { thurm_set_warm_limit(d.ptr(), 4) };
+
+        unsafe { thurm_subscribe(d.ptr(), 2) };
+        assert_eq!(d.take_ops(), vec![DeltaOp::Sub(2)]);
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        d.push(Event::Attach {
+            pane: 2,
+            size,
+            state: Vec::new(),
+        });
+        d.push(Event::AttachDelta {
+            pane: 2,
+            seq: 100,
+            data: Vec::new(),
+        });
+        d.sync();
+
+        // Park pane 2 warm and reset captured frames.
+        unsafe { thurm_unsubscribe(d.ptr(), 2) };
+        let _ = d.callbacks.frames.lock().drain(..);
+        let entry2 = unsafe { client_ref(d.ptr()) }
+            .unwrap()
+            .shared
+            .local_entry(2)
+            .unwrap();
+
+        // Hold `entry2.pane` so `WarmWorker` starts `"A"` (`in_flight == true`) and pauses there.
+        let held = entry2.pane.lock();
+        d.push(Event::Output {
+            pane: 2,
+            data: b"A".to_vec(),
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !entry2.warm.lock().in_flight {
+            assert!(Instant::now() < deadline, "WarmWorker did not start A");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Queue Resized, Output, and AttachDelta while `"A"` is in flight on `WarmWorker`.
+        d.push(Event::Resized {
+            pane: 2,
+            size: PaneSize {
+                cols: 60,
+                rows: 12,
+                ..size
+            },
+        });
+        d.push(Event::Output {
+            pane: 2,
+            data: b"B".to_vec(),
+        });
+        d.push(Event::AttachDelta {
+            pane: 2,
+            seq: 104,
+            data: b"C".to_vec(),
+        });
+        // Round-trip `ListPanes` so the reader thread has queued all 3 ops into `entry2.warm`.
+        let out = unsafe { thurm_request(d.ptr(), c"\"ListPanes\"".as_ptr()) };
+        assert!(!out.is_null());
+        unsafe { thurm_string_free(out) };
+
+        // Promote pane 2 back to active while warm items are queued, then push `"D"`.
+        unsafe { thurm_subscribe(d.ptr(), 2) };
+        d.push(Event::Output {
+            pane: 2,
+            data: b"D".to_vec(),
+        });
+        let out = unsafe { thurm_request(d.ptr(), c"\"ListPanes\"".as_ptr()) };
+        assert!(!out.is_null());
+        unsafe { thurm_string_free(out) };
+
+        // Release lock and wait for sync + resize sync timer if any.
+        drop(held);
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while Instant::now() < deadline {
+            d.sync();
+            let in_sync = entry2
+                .pane
+                .lock()
+                .as_ref()
+                .is_some_and(|l| l.term.in_sync());
+            if !in_sync {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Must NOT trigger fallback Subscribe; strict FIFO order and seq continuity must hold.
+        assert_eq!(d.take_ops(), Vec::<DeltaOp>::new());
+        assert_eq!(d.read_grid_size_and_row0(2), Some((60, 12, "ABCD".into())));
+        assert_eq!(entry2.pane.lock().as_ref().unwrap().seq, Some(105));
+        assert!(d.callbacks.frames.lock().contains(&2));
+    }
+
+    #[test]
+    fn warm_pane_overflow_evicts_cleanly_and_disconnect_cancels_warm_tasks() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::AtomicUsize;
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        // Part A: Runaway warm pane exceeding `MAX_WARM_PANE_BYTES` evicts cleanly and resets bytes.
+        {
+            let d = MockDaemon::start(true);
+            unsafe { thurm_set_warm_limit(d.client, 4) };
+            unsafe { thurm_subscribe(d.client, 2) };
+            d.sync();
+            let _ = d.take_ops();
+            unsafe { thurm_unsubscribe(d.client, 2) };
+
+            let entry2 = unsafe { client_ref(d.client) }
+                .unwrap()
+                .shared
+                .local_entry(2)
+                .unwrap();
+            let held = entry2.pane.lock();
+            d.push(Event::Output {
+                pane: 2,
+                data: b"trigger".to_vec(),
+            });
+            let deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while !entry2.warm.lock().in_flight {
+                assert!(
+                    Instant::now() < deadline,
+                    "WarmWorker did not start trigger op"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            for _ in 0..5 {
+                d.push(Event::Output {
+                    pane: 2,
+                    data: vec![b'z'; 1024 * 1024],
+                });
+            }
+            // Round-trip `ListPanes` so reader thread hits the overflow and evicts pane 2.
+            let out = unsafe { thurm_request(d.client, c"\"ListPanes\"".as_ptr()) };
+            assert!(!out.is_null());
+            unsafe { thurm_string_free(out) };
+            drop(held);
+            d.sync();
+
+            assert_eq!(d.take_ops(), vec![SubOp::Unsub(2)]);
+            let shared = &unsafe { client_ref(d.client) }.unwrap().shared;
+            assert!(shared.local_entry(2).is_none());
+            assert_eq!(shared.warm_queued_bytes.load(Ordering::Acquire), 0);
+
+            // Re-subscribing after overflow eviction re-attaches cleanly.
+            unsafe { thurm_subscribe(d.client, 2) };
+            assert_eq!(d.take_ops(), vec![SubOp::Sub(2)]);
+            assert_eq!(d.read_row0(2), Some((40, 10, "pane-2".into())));
+        }
+
+        // Part B: Disconnect cancels queued warm tasks without executing stale items or leaking `CallbackCtx`.
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let (srv_tx, srv_rx) = std::sync::mpsc::channel::<()>();
+        let server_writer = Arc::new(Mutex::new(peer.try_clone().unwrap()));
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                if matches!(env.request, Request::ListPanes) {
+                    let _ = codec::write_message(
+                        &mut *server_writer.lock(),
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: Ok(Response::Panes(vec![])),
+                        },
+                    );
+                }
+            }
+            let _ = srv_tx.send(());
+        });
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let raw = Arc::into_raw(drops.clone()) as *mut c_void;
+        unsafe extern "C" fn on_drop(ctx: *mut c_void) {
+            let counter = unsafe { Arc::from_raw(ctx as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+        let client = new_connection(None, None, raw, |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        unsafe { thurm_client_set_ctx_drop(client, Some(on_drop)) };
+        unsafe { thurm_set_warm_limit(client, 4) };
+
+        let shared = unsafe { client_ref(client) }.unwrap().shared.clone();
+        let size = PaneSize {
+            cols: 40,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let entry2 = LocalEntry::new(LocalPane {
+            term: Terminal::new(size, EngineConfig::default()),
+            view: ClientView::new(),
+            seq: None,
+        });
+        entry2.warm.lock().is_high = false;
+        let entry3 = LocalEntry::new(LocalPane {
+            term: Terminal::new(size, EngineConfig::default()),
+            view: ClientView::new(),
+            seq: None,
+        });
+        entry3.warm.lock().is_high = false;
+        {
+            let mut subs = shared.subs.lock();
+            subs.subscribed.insert(2);
+            subs.subscribed.insert(3);
+            subs.warm_order.push_back(2);
+            subs.warm_order.push_back(3);
+        }
+        shared.locals.lock().insert(2, entry2.clone());
+        shared.locals.lock().insert(3, entry3.clone());
+
+        // Block `WarmWorker` on pane 2 while queueing work for pane 3 behind it.
+        let held2 = entry2.pane.lock();
+        enqueue_or_run_warm(
+            &shared,
+            2,
+            &entry2,
+            WarmOp::Output(b"block".to_vec()),
+            None,
+            &unsafe { client_ref(client) }.unwrap().ctx,
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !entry2.warm.lock().in_flight {
+            assert!(
+                Instant::now() < deadline,
+                "WarmWorker did not pick up pane 2"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        enqueue_or_run_warm(
+            &shared,
+            3,
+            &entry3,
+            WarmOp::Output(b"should-not-parse".to_vec()),
+            None,
+            &unsafe { client_ref(client) }.unwrap().ctx,
+        );
+        assert!(shared.warm_queued_bytes.load(Ordering::Acquire) > 0);
+
+        // Disconnect must return immediately, clear queued warm bytes, and cancel pane 3's task.
+        unsafe { thurm_disconnect(client) };
+        assert_eq!(shared.warm_queued_bytes.load(Ordering::Acquire), 0);
+        assert!(entry3.is_warm_cancelled());
+
+        drop(held2);
+        shared.wait_warm_idle();
+        drop(shared);
+        let _ = srv_rx.recv_timeout(std::time::Duration::from_secs(2));
+        server.join().unwrap();
+
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while drops.load(Ordering::SeqCst) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "ctx_drop was blocked by uncancelled warm tasks"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        // Pane 3's queued op was cancelled before ever running `advance`.
+        let mut g3 = entry3.pane.lock();
+        let l3 = g3.as_mut().unwrap();
+        let row0: String = l3
+            .term
+            .snapshot(3, &mut l3.view)
+            .and_then(|s| s.frame.lines.into_iter().next())
+            .map(|r| r.cells.into_iter().map(|c| c.ch).collect())
+            .unwrap_or_default();
+        assert_eq!(row0.trim_end_matches([' ', '\0']), "");
     }
 }
