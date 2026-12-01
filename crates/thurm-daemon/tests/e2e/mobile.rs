@@ -2397,12 +2397,23 @@ fn answer_permission_with_and_interrupt_agent_e2e() {
     assert!(phone.capabilities().iter().any(|c| c == CAP_AGENT_INTERRUPT));
 
     let pane = create(&mac, &env.dir);
-    run_cat(&mac, pane);
+    mac.request(Request::Input {
+        pane,
+        data: b"stty -echo && /bin/cat\r".to_vec(),
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !matches!(mac.request(Request::PaneInfo { pane }), Ok(Response::PaneInfo(i))
+        if i.foreground.as_ref().is_some_and(|f| f.name == "cat"))
+    {
+        assert!(Instant::now() < deadline, "cat never became the foreground");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // Put a 2-option prompt on screen first: AllowForSession must fail closed and keep prompt.
     mac.request(Request::Input {
         pane,
-        data: b"1. Yes\r2. No\r".to_vec(),
+        data: b"Do you want to proceed?\r1. Yes\r2. No\r".to_vec(),
     })
     .unwrap();
     wait_match(&mac, pane, "2\\. No");
@@ -2451,7 +2462,7 @@ fn answer_permission_with_and_interrupt_agent_e2e() {
     // Put a 3-option Claude-style prompt on screen and trigger a fresh permission-prompt hook.
     mac.request(Request::Input {
         pane,
-        data: b"1. Yes\r2. Yes, allow during this session\r3. No, and tell Claude what to do\r".to_vec(),
+        data: b"Do you want to proceed?\r1. Yes\r2. Yes, allow during this session\r3. No, and tell Claude what to do\r".to_vec(),
     })
     .unwrap();
     wait_match(&mac, pane, "tell Claude what to do");

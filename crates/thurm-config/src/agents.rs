@@ -2,11 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-fn default_interrupt_key() -> &'static [u8] {
-    b"\x1b"
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct AgentDef {
     /// Stable identifier ("claude").
@@ -36,27 +32,9 @@ pub struct AgentDef {
     /// Starts a copy of one session (`{session}` as above), for "Fork Agent Session".
     pub fork_session: Option<Vec<String>>,
     /// Key sequence sent to interrupt the agent while working (Escape by default, Ctrl-C for Cursor).
-    #[serde(skip, default = "default_interrupt_key")]
+    /// Empty for deserialized overrides so [`AgentDef::interrupt_bytes`] applies `kind`/`working` fallbacks.
+    #[serde(skip)]
     pub interrupt_key: &'static [u8],
-}
-
-impl Default for AgentDef {
-    fn default() -> Self {
-        Self {
-            kind: String::new(),
-            name: String::new(),
-            processes: Vec::new(),
-            argv: Vec::new(),
-            working: Vec::new(),
-            working_title: Vec::new(),
-            attention: Vec::new(),
-            launch: None,
-            resume: None,
-            resume_session: None,
-            fork_session: None,
-            interrupt_key: default_interrupt_key(),
-        }
-    }
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -427,5 +405,24 @@ mod tests {
             assert_eq!(def(kind).interrupt_key, b"\x1b", "{kind}");
             assert_eq!(def(kind).interrupt_bytes(), b"\x1b", "{kind}");
         }
+
+        // Config-deserialized defs (including overriding `cursor` or custom `ctrl+c` working
+        // hints) leave `interrupt_key` empty so `interrupt_bytes()` applies the fallback.
+        let cursor_override: AgentDef =
+            serde_json::from_str(r#"{"kind":"cursor","name":"Cursor"}"#).unwrap();
+        assert!(cursor_override.interrupt_key.is_empty());
+        assert_eq!(cursor_override.interrupt_bytes(), b"\x03");
+
+        let custom_ctrl_c: AgentDef = serde_json::from_str(
+            r#"{"kind":"custom","name":"Custom","working":["ctrl+c to stop"]}"#,
+        )
+        .unwrap();
+        assert_eq!(custom_ctrl_c.interrupt_bytes(), b"\x03");
+
+        let custom_esc: AgentDef = serde_json::from_str(
+            r#"{"kind":"custom-esc","name":"CustomEsc","working":["esc to cancel"]}"#,
+        )
+        .unwrap();
+        assert_eq!(custom_esc.interrupt_bytes(), b"\x1b");
     }
 }
