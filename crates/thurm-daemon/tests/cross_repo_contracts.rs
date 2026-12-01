@@ -10,10 +10,10 @@ use serde_json::Value;
 use thurm_proto::{
     AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
     CAP_AGENT_ACTIVITY, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF, CAP_MOBILE,
-    CAP_PENDING_PROMPT, CAP_PUSH_RULES, CAP_PUSH_START, CAPABILITIES, Envelope, Event, GitDiff,
-    GitDiffFile, GitFileStatus, GitInfo, PaneActivity, PaneInfo, PaneSize, ProcessInfo,
-    ProgramMatch, ProgramRecord, ProgramState, Progress, ProgressState, PushRules, Request,
-    Response, ServerMessage, codec,
+    CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PENDING_PROMPT, CAP_PUSH_RULES,
+    CAP_PUSH_START, CAPABILITIES, Envelope, Event, GitDiff, GitDiffFile, GitFileStatus, GitInfo,
+    PaneActivity, PaneInfo, PaneSize, ProcessInfo, ProgramMatch, ProgramRecord, ProgramState,
+    Progress, ProgressState, PushRules, Request, Response, ServerMessage, codec, ext,
 };
 
 fn assert_keys(value: &Value, expected: &[&str], context: &str) {
@@ -1216,4 +1216,130 @@ fn layout_sync_and_ui_window_wire_and_json_contract() {
         .unwrap()[4],
         34
     );
+}
+
+#[test]
+fn mobile_ext_ui_and_forwards_wire_and_capability_contract() {
+    assert_eq!(CAP_MOBILE_EXT_UI, "mobile-ext-ui");
+    assert_eq!(CAP_MOBILE_EXT_FORWARDS, "mobile-ext-forwards");
+    assert!(!CAPABILITIES.contains(&CAP_MOBILE_EXT_UI));
+    assert!(!CAPABILITIES.contains(&CAP_MOBILE_EXT_FORWARDS));
+
+    let toast = ext::UiRequest::Toast {
+        id: 1,
+        text: "Saved".into(),
+        pane: Some(4),
+    };
+    let toast_v = serde_json::to_value(&toast).unwrap();
+    assert_keys(
+        &toast_v,
+        &["kind", "id", "text", "pane"],
+        "UiRequest::Toast",
+    );
+    assert_eq!(toast_v["kind"], "toast");
+    assert_eq!(json_roundtrip(&toast), toast);
+
+    let pick = ext::UiRequest::Pick {
+        id: 2,
+        pick: ext::Pick {
+            title: "Branch".into(),
+            placeholder: "Filter...".into(),
+            items: vec![ext::PickItem {
+                id: serde_json::json!("main"),
+                title: "main".into(),
+                detail: "default".into(),
+            }],
+        },
+    };
+    let pick_v = serde_json::to_value(&pick).unwrap();
+    assert_keys(
+        &pick_v,
+        &["kind", "id", "title", "placeholder", "items"],
+        "UiRequest::Pick",
+    );
+    assert_eq!(pick_v["kind"], "pick");
+    assert_eq!(json_roundtrip(&pick), pick);
+
+    let input = ext::UiRequest::Input {
+        id: 3,
+        input: ext::Input {
+            title: "Name".into(),
+            placeholder: "Enter name".into(),
+            value: "abc".into(),
+        },
+    };
+    let input_v = serde_json::to_value(&input).unwrap();
+    assert_keys(
+        &input_v,
+        &["kind", "id", "title", "placeholder", "value"],
+        "UiRequest::Input",
+    );
+    assert_eq!(input_v["kind"], "input");
+    assert_eq!(json_roundtrip(&input), input);
+
+    let confirm = ext::UiRequest::Confirm {
+        id: 4,
+        confirm: ext::Confirm {
+            title: "Deploy?".into(),
+            body: "Proceed".into(),
+            ok: "Yes".into(),
+            cancel: "No".into(),
+        },
+    };
+    let confirm_v = serde_json::to_value(&confirm).unwrap();
+    assert_keys(
+        &confirm_v,
+        &["kind", "id", "title", "body", "ok", "cancel"],
+        "UiRequest::Confirm",
+    );
+    assert_eq!(confirm_v["kind"], "confirm");
+    assert_eq!(json_roundtrip(&confirm), confirm);
+
+    let fwd_open = ext::UiRequest::ForwardOpen {
+        id: 5,
+        open: ext::ForwardOpen {
+            host: "devbox".into(),
+            port: 5173,
+            browse: true,
+        },
+    };
+    let fwd_open_v = serde_json::to_value(&fwd_open).unwrap();
+    assert_keys(
+        &fwd_open_v,
+        &["kind", "id", "host", "port", "browse"],
+        "UiRequest::ForwardOpen",
+    );
+    assert_eq!(fwd_open_v["kind"], "forward_open");
+    assert_eq!(json_roundtrip(&fwd_open), fwd_open);
+
+    let fwd_close = ext::UiRequest::ForwardClose { id: 6, forward: 9 };
+    let fwd_close_v = serde_json::to_value(&fwd_close).unwrap();
+    assert_keys(
+        &fwd_close_v,
+        &["kind", "id", "forward"],
+        "UiRequest::ForwardClose",
+    );
+    assert_eq!(fwd_close_v["kind"], "forward_close");
+    assert_eq!(json_roundtrip(&fwd_close), fwd_close);
+
+    let cancel_notice = Event::Ext {
+        name: ext::notice::UI_CANCEL.into(),
+        payload: serde_json::json!({ "id": 5 }).to_string(),
+    };
+    let cancel_back = postcard_roundtrip(&cancel_notice);
+    assert!(matches!(
+        cancel_back,
+        Event::Ext { ref name, ref payload }
+            if name == ext::notice::UI_CANCEL
+                && serde_json::from_str::<Value>(payload).unwrap()["id"] == 5
+    ));
+
+    let reply = ext::Reply {
+        id: 2,
+        result: serde_json::json!({ "index": 0, "id": "main" }),
+        error: None,
+    };
+    let reply_v = serde_json::to_value(&reply).unwrap();
+    assert_keys(&reply_v, &["id", "result", "error"], "ext::Reply");
+    assert_eq!(json_roundtrip(&reply), reply);
 }

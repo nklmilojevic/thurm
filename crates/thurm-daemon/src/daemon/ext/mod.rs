@@ -33,11 +33,25 @@ const MAX_DEPTH: u32 = 16;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// A question to a client: who was asked, how deep an action it is (0 for one to the user),
-/// and where the answer goes.
+/// whether it is a port-forward request, and where the answer goes.
 struct Pending {
     to: u64,
     depth: u32,
+    is_forward: bool,
     tx: Sender<ext::Reply>,
+}
+
+#[derive(Clone, Default)]
+struct ForwardHolder {
+    desktop: bool,
+    forwards: Vec<ext::ForwardInfo>,
+}
+
+fn pick_forwarding_app(forwards: &HashMap<u64, ForwardHolder>) -> Option<u64> {
+    forwards
+        .iter()
+        .min_by_key(|&(&id, holder)| (!holder.desktop, id))
+        .map(|(&id, _)| id)
 }
 
 /// The extension API's state in the daemon.
@@ -48,10 +62,10 @@ pub struct Ext {
     /// client and where its answer goes.
     pending: Mutex<HashMap<u64, Pending>>,
     next: AtomicU64,
-    /// Every app that forwards (by client), with the forwards it reported last
-    /// ([`method::FORWARDS_REPORT`]). Its ids are that app's own: plugins see only the first
-    /// app's (see [`Daemon::forwarding_app`]).
-    forwards: Mutex<HashMap<u64, Vec<ext::ForwardInfo>>>,
+    /// Every app that forwards (by client), with whether it is a desktop app and the forwards it
+    /// reported last ([`method::FORWARDS_REPORT`]). Desktop apps always outrank mobile clients;
+    /// plugins see only the active holder's forwards (see [`Daemon::forwarding_app`]).
+    forwards: Mutex<HashMap<u64, ForwardHolder>>,
     /// Held from a change of `forwards` until its `forward_opened` and `forward_closed` are
     /// sent (a report, an app gone): plugins hear the changes in the order they were made.
     /// Taken before any other of these locks.
@@ -108,11 +122,20 @@ fn remote_payload(host: &str, pane: u64, list: &RemoteList, initial: bool) -> Va
 
 pub use thurm_proto::ext::method_blocks as blocks;
 
-/// What a tailnet caller may ask of the extension API: only to read what there is. Running
-/// actions and programs, providing actions, hearing events and managing plugins are for this
-/// machine's own clients and its plugins.
-fn over_tailnet(method: &str) -> bool {
-    matches!(method, method::ACTIONS_LIST | method::PLUGINS_LIST)
+/// What a tailnet caller may ask of the extension API: reading action/plugin lists, plus
+/// `ui.reply` when opted into [`thurm_proto::CAP_MOBILE_EXT_UI`] and `forwards.report` /
+/// `ports.report` when opted into [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`]. Running actions and
+/// programs, providing actions, hearing events and managing plugins remain for this machine's own
+/// clients and its plugins.
+fn over_tailnet(client: &Client, method: &str) -> bool {
+    match method {
+        method::ACTIONS_LIST | method::PLUGINS_LIST => true,
+        method::UI_REPLY => client.mobile_ext_ui.load(Ordering::Relaxed),
+        method::FORWARDS_REPORT | method::PORTS_REPORT => {
+            client.mobile_ext_forwards.load(Ordering::Relaxed)
+        }
+        _ => false,
+    }
 }
 
 /// A caller the Tailscale helper admitted, rather than a process of this machine.
@@ -157,9 +180,11 @@ fn remote_lists(all: &HashMap<u64, RemoteLists>, app: Option<u64>) -> Vec<Value>
         .collect()
 }
 
-/// Refuses `method` unless `client` is the app, which opens forwards.
+/// Refuses `method` unless `client` is an app that opens forwards.
 fn only_the_app(client: &Client, method: &str) -> Result<(), String> {
-    if client.ext_forwards.load(Ordering::Relaxed) {
+    if client.ext_forwards.load(Ordering::Relaxed)
+        || client.mobile_ext_forwards.load(Ordering::Relaxed)
+    {
         Ok(())
     } else {
         Err(format!("{method} is only for the Thurm app"))
@@ -216,7 +241,7 @@ impl Daemon {
         if client.gone.load(Ordering::SeqCst) {
             return Err("this client was disconnected".into());
         }
-        if client_is_tailnet(client) && !over_tailnet(method) {
+        if client_is_tailnet(client) && !over_tailnet(client, method) {
             return Err(format!(
                 "{method} is for this machine's own clients, not over the tailnet"
             ));
@@ -492,8 +517,12 @@ impl Daemon {
             method::FORWARDS_LIST => {
                 let app = self.forwarding_app()?;
                 let forwards = self.ext.forwards.lock();
-                let mut list: Vec<&ext::ForwardInfo> =
-                    forwards.get(&app.id).into_iter().flatten().collect();
+                let mut list: Vec<&ext::ForwardInfo> = forwards
+                    .get(&app.id)
+                    .map(|h| h.forwards.as_slice())
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 list.sort_by_key(|f| f.id);
                 Ok(json!(list))
             }
@@ -503,12 +532,15 @@ impl Daemon {
                     return Err("a host and a port to forward".into());
                 }
                 let app = self.forwarding_app()?;
-                self.ask(&app, client, |id| ext::UiRequest::ForwardOpen { id, open })
+                self.ask(&app, client, true, |id| ext::UiRequest::ForwardOpen {
+                    id,
+                    open,
+                })
             }
             method::FORWARDS_CLOSE => {
                 let forward = opt_u64(&p, "id")?.ok_or("missing \"id\"")?;
                 let app = self.forwarding_app()?;
-                self.ask(&app, client, |id| ext::UiRequest::ForwardClose {
+                self.ask(&app, client, true, |id| ext::UiRequest::ForwardClose {
                     id,
                     forward,
                 })
@@ -587,7 +619,7 @@ impl Daemon {
 
     /// The app that holds plugins' forwards, connected or leaving now.
     fn forwarding_app_id(&self) -> Option<u64> {
-        self.ext.forwards.lock().keys().min().copied()
+        pick_forwarding_app(&self.ext.forwards.lock())
     }
 
     /// Remote panes whose lists plugins heard and nobody keeps up now (the app lost the host,
@@ -622,23 +654,88 @@ impl Daemon {
         }
     }
 
-    /// An app that forwards connected ([`thurm_proto::CAP_EXT_FORWARDS`]).
-    pub(super) fn ext_forwarding_app_came(&self, client: u64) {
-        self.ext.forwards.lock().entry(client).or_default();
+    /// An app that forwards connected ([`thurm_proto::CAP_EXT_FORWARDS`] or
+    /// [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`]).
+    ///
+    /// Desktop apps always outrank mobile clients; when a desktop connects while a mobile client
+    /// holds forwards, plugins hear `remote_lists_ended` and `forward_closed` (`"app"`) for the
+    /// superseded mobile client, and any in-flight forward requests to it are cancelled with
+    /// [`notice::UI_CANCEL`].
+    pub(super) fn ext_forwarding_app_came(&self, client: u64, desktop: bool) {
+        let _ordered = self.ext.forward_events.lock();
+        let all = self.ext.remote_ports.lock();
+        let (superseded_forwards, prev_id) = {
+            let mut forwards = self.ext.forwards.lock();
+            let prev = pick_forwarding_app(&forwards);
+            let entry = forwards.entry(client).or_insert_with(|| ForwardHolder {
+                desktop,
+                forwards: Vec::new(),
+            });
+            if desktop {
+                entry.desktop = true;
+            }
+            let now = pick_forwarding_app(&forwards);
+            if now == Some(client)
+                && let Some(prev_id) = prev
+                && prev_id != client
+            {
+                let prev_forwards = forwards
+                    .get(&prev_id)
+                    .map(|h| h.forwards.clone())
+                    .unwrap_or_default();
+                (prev_forwards, Some(prev_id))
+            } else {
+                (Vec::new(), None)
+            }
+        };
+        if let Some(prev_id) = prev_id {
+            let ended: Vec<(String, u64)> = all
+                .get(&prev_id)
+                .into_iter()
+                .flat_map(|lists| lists.iter())
+                .filter(|(_, list)| !list.is_known_empty())
+                .map(|(k, _)| k.clone())
+                .collect();
+            self.remote_lists_ended(&ended);
+            drop(all);
+            let mut cancelled = Vec::new();
+            {
+                let mut pending = self.ext.pending.lock();
+                pending.retain(|&id, p| {
+                    if p.to == prev_id && p.is_forward {
+                        cancelled.push(id);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            if !cancelled.is_empty()
+                && let Some(prev_client) = self.clients.lock().get(&prev_id).cloned()
+            {
+                for id in cancelled {
+                    send_ext(&prev_client, notice::UI_CANCEL, &json!({ "id": id }));
+                }
+            }
+            for f in &superseded_forwards {
+                self.forward_event(FORWARD_CLOSED, f, Some("app"));
+            }
+        }
     }
 
-    /// The app that holds plugins' forwards: the one that connected first, for as long as it
-    /// stays. Each app numbers its own forwards, so listing, opening, closing and the forward
-    /// events all go by this one app's; another app's are heard once it is the first.
+    /// The app that holds plugins' forwards: a desktop app first, or the first connected mobile
+    /// forwarding client when no desktop is present. Each app numbers its own forwards, so listing,
+    /// opening, closing and the forward events all go by this one app's; another app's are heard
+    /// once it takes over.
     fn forwarding_app(&self) -> Result<Arc<Client>, String> {
-        let first = self.ext.forwards.lock().keys().min().copied();
+        let first = self.forwarding_app_id();
         first
             .and_then(|id| self.clients.lock().get(&id).cloned())
             .filter(|c| !c.gone.load(Ordering::SeqCst))
             .ok_or_else(|| "no Thurm app that forwards ports is open (or it is too old)".into())
     }
 
-    /// The forwards app `client` has now. Of the first app's, the ones that came are
+    /// The forwards app `client` has now. Of the active holder's, the ones that came are
     /// `forward_opened`, the ones that went `forward_closed`, with why when the report says;
     /// another app's are only kept.
     fn forwards_reported(&self, app: &Client, report: ext::ForwardsReport) {
@@ -656,10 +753,12 @@ impl Daemon {
             if app.gone.load(Ordering::SeqCst) {
                 return;
             }
-            let old = forwards
-                .insert(client, report.forwards.clone())
-                .unwrap_or_default();
-            if forwards.keys().min() != Some(&client) {
+            let entry = forwards.entry(client).or_insert_with(|| ForwardHolder {
+                desktop: app.ext_forwards.load(Ordering::Relaxed),
+                forwards: Vec::new(),
+            });
+            let old = std::mem::replace(&mut entry.forwards, report.forwards.clone());
+            if pick_forwarding_app(&forwards) != Some(client) {
                 return;
             }
             old
@@ -885,7 +984,7 @@ impl Daemon {
                     .get(&id)
                     .cloned()
                     .ok_or_else(|| format!("{} is gone", entry.info.source))?;
-                let (qid, rx) = self.ext_question(id, depth + 1);
+                let (qid, rx) = self.ext_question(id, depth + 1, false);
                 // A provider that left before the question was there to be dropped with it.
                 if client.gone.load(Ordering::SeqCst) {
                     self.ext.pending.lock().remove(&qid);
@@ -910,29 +1009,37 @@ impl Daemon {
                 };
                 send_ext(&client, notice::ACTION_INVOKE, &json!(invoke));
                 self.ext_wait(qid, &rx, &entry.info.source, caller)
+                    .map_err(|(e, _)| e)
             }
         }
     }
 
     /// A new question to client `to`: its id, and where the answer comes.
-    fn ext_question(&self, to: u64, depth: u32) -> (u64, Receiver<ext::Reply>) {
+    fn ext_question(&self, to: u64, depth: u32, is_forward: bool) -> (u64, Receiver<ext::Reply>) {
         let id = self.ext.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = bounded(1);
-        self.ext
-            .pending
-            .lock()
-            .insert(id, Pending { to, depth, tx });
+        self.ext.pending.lock().insert(
+            id,
+            Pending {
+                to,
+                depth,
+                is_forward,
+                tx,
+            },
+        );
         (id, rx)
     }
 
     /// Waits for the answer to question `id`; gives up when `caller`, who waits for it, is gone.
+    /// On error, returns `(message, needs_ui_cancel)`: `Disconnected` skips `UI_CANCEL` because
+    /// the receiver either left or was already cancelled by handover.
     fn ext_wait(
         &self,
         id: u64,
         rx: &Receiver<ext::Reply>,
         who: &str,
         caller: &Client,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, (String, bool)> {
         let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
         let reply = loop {
             let step = deadline
@@ -944,7 +1051,7 @@ impl Daemon {
                 {
                     if caller.gone.load(Ordering::SeqCst) {
                         self.ext.pending.lock().remove(&id);
-                        return Err("the caller went away".into());
+                        return Err(("the caller went away".into(), true));
                     }
                 }
                 other => break other,
@@ -952,13 +1059,13 @@ impl Daemon {
         };
         self.ext.pending.lock().remove(&id);
         match reply {
-            Ok(ext::Reply { error: Some(e), .. }) => Err(e),
+            Ok(ext::Reply { error: Some(e), .. }) => Err((e, true)),
             Ok(r) => Ok(r.result),
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                Err(format!("{who} did not answer"))
+                Err((format!("{who} did not answer"), true))
             }
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                Err(format!("{who} went away before it answered"))
+                Err((format!("{who} went away before it answered"), false))
             }
         }
     }
@@ -1005,10 +1112,13 @@ impl Daemon {
         let mut all = self.ext.remote_ports.lock();
         let (first, gone, next, next_app) = {
             let mut forwards = self.ext.forwards.lock();
-            let first = forwards.keys().min() == Some(&client);
-            let gone = forwards.remove(&client).filter(|_| first);
-            let next_app = forwards.keys().min().copied().filter(|_| first);
-            let next = next_app.and_then(|id| forwards.get(&id).cloned());
+            let first = pick_forwarding_app(&forwards) == Some(client);
+            let gone = forwards
+                .remove(&client)
+                .filter(|_| first)
+                .map(|h| h.forwards);
+            let next_app = pick_forwarding_app(&forwards).filter(|_| first);
+            let next = next_app.and_then(|id| forwards.get(&id).map(|h| h.forwards.clone()));
             (first, gone, next, next_app)
         };
         // Tests: a handover that takes a while, for a report of the next app meanwhile.
@@ -1287,26 +1397,60 @@ impl Daemon {
         Ok(json!({ "pane": pane, "shown": shown }))
     }
 
-    /// The desktop app that shows plugins' UI: the one with a focused pane, else any.
-    fn ui_client(&self) -> Option<Arc<Client>> {
-        let clients: Vec<Arc<Client>> = self
-            .clients
+    fn ui_clients(&self) -> Vec<Arc<Client>> {
+        self.clients
             .lock()
             .values()
-            .filter(|c| c.ext_ui.load(Ordering::Relaxed))
+            .filter(|c| {
+                !c.gone.load(Ordering::Relaxed)
+                    && (c.ext_ui.load(Ordering::Relaxed) || c.mobile_ext_ui.load(Ordering::Relaxed))
+            })
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    fn pick_ui_client(clients: Vec<Arc<Client>>, focused: &[u64]) -> Option<Arc<Client>> {
+        clients.into_iter().min_by_key(|c| {
+            let is_desktop = c.ext_ui.load(Ordering::Relaxed);
+            let is_focused = focused.contains(&c.id);
+            let tier = match (is_desktop, is_focused) {
+                (true, true) => 0u8,
+                (false, true) => 1,
+                (true, false) => 2,
+                (false, false) => 3,
+            };
+            (tier, c.id)
+        })
+    }
+
+    /// The app that shows plugins' UI: desktop over mobile and focused over unfocused, tie-broken
+    /// deterministically by client id.
+    pub(super) fn ui_client(&self) -> Option<Arc<Client>> {
+        let clients = self.ui_clients();
         let focused = self.focus.lock().focused_clients();
-        clients
-            .iter()
-            .find(|c| focused.contains(&c.id))
-            .or(clients.first())
-            .cloned()
+        Self::pick_ui_client(clients, &focused)
+    }
+
+    /// The app that shows a toast over `pane`, preferring an eligible client whose active pane is
+    /// `pane` (desktop before mobile, lowest client id), else falling back to [`Self::ui_client`].
+    fn toast_client(&self, pane: Option<PaneId>) -> Option<Arc<Client>> {
+        let clients = self.ui_clients();
+        if let Some(p) = pane
+            && let Some(target) = clients
+                .iter()
+                .filter(|c| c.active_panes.lock().focused == Some(p))
+                .min_by_key(|c| (!c.ext_ui.load(Ordering::Relaxed), c.id))
+                .cloned()
+        {
+            return Some(target);
+        }
+        let focused = self.focus.lock().focused_clients();
+        Self::pick_ui_client(clients, &focused)
     }
 
     /// A short message over `pane` (the focused one), or in the log without an app to show it.
     pub(super) fn toast(&self, text: String, pane: Option<PaneId>) {
-        match self.ui_client() {
+        match self.toast_client(pane) {
             Some(c) => {
                 let id = self.ext.next.fetch_add(1, Ordering::Relaxed) + 1;
                 let req = ext::UiRequest::Toast { id, text, pane };
@@ -1325,7 +1469,7 @@ impl Daemon {
         let app = self
             .ui_client()
             .ok_or("no Thurm window is open to ask in (or the app is too old)")?;
-        self.ask(&app, caller, make)
+        self.ask(&app, caller, false, make)
     }
 
     /// Sends `make(id)` to `app` and waits for its answer.
@@ -1333,23 +1477,28 @@ impl Daemon {
         &self,
         app: &Arc<Client>,
         caller: &Client,
+        is_forward: bool,
         make: impl FnOnce(u64) -> ext::UiRequest,
     ) -> Result<Value, String> {
         // Nothing is asked for a caller that went: the app would act for no one.
         if caller.gone.load(Ordering::SeqCst) {
             return Err("the caller went away".into());
         }
-        let (id, rx) = self.ext_question(app.id, 0);
+        let (id, rx) = self.ext_question(app.id, 0, is_forward);
         if app.gone.load(Ordering::SeqCst) {
             self.ext.pending.lock().remove(&id);
             return Err("the app went away".into());
         }
         send_ext(app, notice::UI_REQUEST, &json!(make(id)));
-        let answer = self.ext_wait(id, &rx, "the app", caller);
-        if answer.is_err() {
-            send_ext(app, notice::UI_CANCEL, &json!({ "id": id }));
+        match self.ext_wait(id, &rx, "the app", caller) {
+            Ok(v) => Ok(v),
+            Err((e, needs_cancel)) => {
+                if needs_cancel {
+                    send_ext(app, notice::UI_CANCEL, &json!({ "id": id }));
+                }
+                Err(e)
+            }
         }
-        answer
     }
 }
 

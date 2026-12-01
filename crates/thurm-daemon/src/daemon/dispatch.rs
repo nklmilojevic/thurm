@@ -558,8 +558,20 @@ impl Daemon {
                     let trusted = client.ext_ui.load(Ordering::Relaxed);
                     client.ext_forwards.store(trusted, Ordering::Relaxed);
                     if trusted {
-                        self.ext_forwarding_app_came(client.id);
+                        self.ext_forwarding_app_came(client.id, true);
                     }
+                }
+                if is_mobile
+                    && has(thurm_proto::CAP_MOBILE_EXT_UI)
+                    && self.is_trusted_mobile_ui(client)
+                {
+                    client.mobile_ext_ui.store(true, Ordering::Relaxed);
+                }
+                if client.mobile_ext_ui.load(Ordering::Relaxed)
+                    && has(thurm_proto::CAP_MOBILE_EXT_FORWARDS)
+                {
+                    client.mobile_ext_forwards.store(true, Ordering::Relaxed);
+                    self.ext_forwarding_app_came(client.id, false);
                 }
                 log::info!(
                     "client {} hello: {name} (protocol {version}{}{}{}{}{})",
@@ -602,6 +614,8 @@ impl Daemon {
                         .chain([
                             thurm_proto::CAP_PENDING_PROMPT,
                             thurm_proto::CAP_MOBILE_CLIPBOARD,
+                            thurm_proto::CAP_MOBILE_EXT_UI,
+                            thurm_proto::CAP_MOBILE_EXT_FORWARDS,
                         ])
                         .map(str::to_owned)
                         .collect(),

@@ -18,7 +18,7 @@ fn ext_client(env: &Env, name: &'static str) -> (Arc<Client>, Receiver<(String, 
         &[CAP_EXT],
         move |ev| {
             if let Event::Ext { name, payload } = ev {
-                let _ = tx.send((name, serde_json::from_str(&payload).unwrap()));
+                let _ = tx.send((name, serde_json::from_str::<Value>(&payload).unwrap()));
             }
         },
         || {},
@@ -1018,7 +1018,7 @@ fn app_client(env: &Env) -> (Arc<Client>, Receiver<(String, Value)>) {
         &[CAP_EXT, CAP_EXT_UI],
         move |ev| {
             if let Event::Ext { name, payload } = ev {
-                let _ = tx.send((name, serde_json::from_str(&payload).unwrap()));
+                let _ = tx.send((name, serde_json::from_str::<Value>(&payload).unwrap()));
             }
         },
         || {},
@@ -1545,7 +1545,7 @@ fn forwarding_app(env: &Env, caps: &[&str]) -> (Arc<Client>, Receiver<(String, V
         caps,
         move |ev| {
             if let Event::Ext { name, payload } = ev {
-                let _ = tx.send((name, serde_json::from_str(&payload).unwrap()));
+                let _ = tx.send((name, serde_json::from_str::<Value>(&payload).unwrap()));
             }
         },
         || {},
@@ -2470,4 +2470,561 @@ fn a_report_during_a_handover_is_heard_once() {
     // The handover is done by now, and told nothing more.
     std::thread::sleep(Duration::from_millis(800));
     no_more_ports(&plugin, &rx);
+}
+
+fn tailnet_mobile_ext(env: &Env, caps: &[&str]) -> (Arc<Client>, Receiver<(String, Value)>) {
+    use thurm_proto::tailnet::write_ingress;
+    let stream = std::os::unix::net::UnixStream::connect(&env.socket).unwrap();
+    let mut s = stream.try_clone().unwrap();
+    write_ingress(
+        &mut s,
+        &Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "mobile@example.com".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (tx, rx) = unbounded();
+    let c = Client::from_stream(
+        stream,
+        "mobile-ios",
+        false,
+        caps,
+        move |ev| {
+            if let Event::Ext { name, payload } = ev {
+                let _ = tx.send((name, serde_json::from_str::<Value>(&payload).unwrap()));
+            }
+        },
+        || {},
+    )
+    .unwrap();
+    (c, rx)
+}
+
+#[test]
+fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
+    let env = Env::new("ext-mobile-tailnet");
+    let _d = env.start();
+    let (plugin, plugin_rx) = ext_client(&env, "plugin");
+    call(
+        &plugin,
+        method::EVENTS_SUBSCRIBE,
+        json!({ "names": ["forward_opened", "forward_closed", "ports_changed"] }),
+    )
+    .unwrap();
+
+    let (mobile, mobile_rx) = tailnet_mobile_ext(
+        &env,
+        &[
+            CAP_EXT,
+            CAP_MOBILE,
+            CAP_MOBILE_EXT_UI,
+            CAP_MOBILE_EXT_FORWARDS,
+        ],
+    );
+    assert!(mobile.has_capability(CAP_MOBILE_EXT_UI));
+    assert!(mobile.has_capability(CAP_MOBILE_EXT_FORWARDS));
+
+    // Toast
+    call(
+        &plugin,
+        method::UI_TOAST,
+        json!({ "text": "Ready", "pane": 1 }),
+    )
+    .unwrap();
+    let toast = next(&mobile_rx, notice::UI_REQUEST);
+    assert_eq!(toast["kind"], "toast");
+    assert_eq!(toast["text"], "Ready");
+    assert_eq!(toast["pane"], 1);
+
+    // Pick
+    let picking = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || {
+            call(
+                &plugin,
+                method::UI_PICK,
+                json!({
+                    "title": "Pick one",
+                    "items": [{ "id": "a", "title": "A" }, { "id": "b", "title": "B" }]
+                }),
+            )
+        }
+    });
+    let req = next(&mobile_rx, notice::UI_REQUEST);
+    assert_eq!(req["kind"], "pick");
+    call(
+        &mobile,
+        method::UI_REPLY,
+        json!({ "id": req["id"], "result": { "index": 1, "id": "b" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        picking.join().unwrap().unwrap(),
+        json!({ "index": 1, "id": "b" })
+    );
+
+    // Input
+    let inputting = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || call(&plugin, method::UI_INPUT, json!({ "title": "Name?" }))
+    });
+    let req = next(&mobile_rx, notice::UI_REQUEST);
+    assert_eq!(req["kind"], "input");
+    call(
+        &mobile,
+        method::UI_REPLY,
+        json!({ "id": req["id"], "result": "thurm" }),
+    )
+    .unwrap();
+    assert_eq!(inputting.join().unwrap().unwrap(), json!("thurm"));
+
+    // Confirm
+    let confirming = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || call(&plugin, method::UI_CONFIRM, json!({ "title": "Proceed?" }))
+    });
+    let req = next(&mobile_rx, notice::UI_REQUEST);
+    assert_eq!(req["kind"], "confirm");
+    call(
+        &mobile,
+        method::UI_REPLY,
+        json!({ "id": req["id"], "result": true }),
+    )
+    .unwrap();
+    assert_eq!(confirming.join().unwrap().unwrap(), json!(true));
+
+    // Caller gone cancels the UI request on mobile.
+    {
+        use std::io::Write as _;
+        let mut raw = std::os::unix::net::UnixStream::connect(&env.socket).unwrap();
+        let hello = codec::encode(&Envelope {
+            id: 1,
+            request: Request::Hello {
+                client: "ephemeral".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: CAPABILITIES.iter().map(|c| (*c).to_owned()).collect(),
+            },
+        })
+        .unwrap();
+        raw.write_all(&hello).unwrap();
+        loop {
+            let frame = codec::read_frame(&mut raw).unwrap().unwrap();
+            if matches!(
+                codec::decode(&frame).unwrap(),
+                ServerMessage::Response {
+                    id: 1,
+                    result: Ok(_)
+                }
+            ) {
+                break;
+            }
+        }
+        let ui_req = codec::encode(&Envelope {
+            id: 2,
+            request: Request::Ext {
+                method: method::UI_INPUT.into(),
+                params: json!({ "title": "Cancel me" }).to_string(),
+            },
+        })
+        .unwrap();
+        raw.write_all(&ui_req).unwrap();
+        let req = next(&mobile_rx, notice::UI_REQUEST);
+        assert_eq!(req["kind"], "input");
+        drop(raw);
+        let cancel = next(&mobile_rx, notice::UI_CANCEL);
+        assert_eq!(cancel["id"], req["id"]);
+    }
+
+    // ForwardOpen + ForwardsReport + PortsReport + ForwardClose
+    let opening = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || {
+            call(
+                &plugin,
+                method::FORWARDS_OPEN,
+                json!({ "host": "devbox", "port": 5173, "browse": true }),
+            )
+        }
+    });
+    let req = next(&mobile_rx, notice::UI_REQUEST);
+    assert_eq!(req["kind"], "forward_open");
+    assert_eq!(req["host"], "devbox");
+    assert_eq!(req["port"], 5173);
+    let fwd = json!({
+        "id": 11,
+        "host": "devbox",
+        "remote_port": 5173,
+        "local_port": 15173,
+        "url": "http://localhost:15173/",
+    });
+    let mut open_ans = fwd.clone();
+    open_ans["new"] = json!(true);
+    call(
+        &mobile,
+        method::UI_REPLY,
+        json!({ "id": req["id"], "result": open_ans }),
+    )
+    .unwrap();
+    assert_eq!(opening.join().unwrap().unwrap(), open_ans);
+
+    call(
+        &mobile,
+        method::FORWARDS_REPORT,
+        json!({ "forwards": [fwd], "change": { "change": "opened", "forward": fwd } }),
+    )
+    .unwrap();
+    let opened = next_event(&plugin_rx, "forward_opened");
+    assert_eq!(opened["id"], 11);
+
+    call(
+        &mobile,
+        method::PORTS_REPORT,
+        json!({
+            "host": "devbox",
+            "pane": 3,
+            "complete": true,
+            "ports": [{ "port": 5173, "address": "127.0.0.1", "pid": 9, "command": "vite" }]
+        }),
+    )
+    .unwrap();
+    let ports = next_event(&plugin_rx, "ports_changed");
+    assert_eq!(ports["host"], "devbox");
+    assert_eq!(ports["id"], 3);
+
+    let closing = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || call(&plugin, method::FORWARDS_CLOSE, json!({ "id": 11 }))
+    });
+    let req = next(&mobile_rx, notice::UI_REQUEST);
+    assert_eq!(req["kind"], "forward_close");
+    assert_eq!(req["forward"], 11);
+    call(
+        &mobile,
+        method::UI_REPLY,
+        json!({ "id": req["id"], "result": fwd }),
+    )
+    .unwrap();
+    assert_eq!(closing.join().unwrap().unwrap()["id"], 11);
+
+    // Tailnet boundary: privileged extension methods remain blocked over Tailscale, while local
+    // Peer callers can still run actions.
+    call(
+        &plugin,
+        method::ACTIONS_REGISTER,
+        json!({ "actions": [{ "name": "test.ping" }] }),
+    )
+    .unwrap();
+    for (m, p) in [
+        (method::ACTIONS_RUN, json!({ "name": "test.ping" })),
+        (method::ACTIONS_REGISTER, json!({ "actions": [] })),
+        (method::EVENTS_SUBSCRIBE, json!({ "names": ["bell"] })),
+        (method::EXEC, json!({ "argv": ["true"] })),
+        (method::SCRIPT_RUN, json!({ "source": "return 1" })),
+        (method::PLUGINS_DISABLE, json!({ "name": "x" })),
+        (method::PANES_OPEN, json!({})),
+        (
+            method::FORWARDS_OPEN,
+            json!({ "host": "devbox", "port": 3000 }),
+        ),
+    ] {
+        let e = call(&mobile, m, p).unwrap_err();
+        assert!(e.contains("tailnet"), "{m}: {e}");
+    }
+    assert!(call(&mobile, method::ACTIONS_LIST, Value::Null).is_ok());
+
+    // Local/SSH Peer caller can run registered actions.
+    let (local_caller, _) = ext_client(&env, "local-caller");
+    let running = std::thread::spawn(move || {
+        call(
+            &local_caller,
+            method::ACTIONS_RUN,
+            json!({ "name": "test.ping" }),
+        )
+    });
+    let invoke = next(&plugin_rx, notice::ACTION_INVOKE);
+    call(
+        &plugin,
+        method::ACTIONS_RESULT,
+        json!({ "id": invoke["id"], "result": { "pong": true } }),
+    )
+    .unwrap();
+    assert_eq!(running.join().unwrap().unwrap(), json!({ "pong": true }));
+
+    // A dialer-less Tailnet mobile (CAP_MOBILE_EXT_UI without CAP_MOBILE_EXT_FORWARDS) cannot
+    // report forwards/ports over the tailnet.
+    let (ui_only_mobile, _) = tailnet_mobile_ext(&env, &[CAP_EXT, CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    for (m, p) in [
+        (method::FORWARDS_REPORT, json!({ "forwards": [] })),
+        (
+            method::PORTS_REPORT,
+            json!({ "host": "devbox", "gone": true }),
+        ),
+    ] {
+        let e = call(&ui_only_mobile, m, p).unwrap_err();
+        assert!(e.contains("tailnet"), "{m}: {e}");
+    }
+}
+
+#[test]
+fn untrusted_local_mobile_claiming_mobile_ext_caps_is_denied_when_trust_env_off() {
+    let env = Env::new("ext-mobile-untrusted");
+    let _d = env.start_with(&[("THURM_TRUST_UI_CLIENTS", Path::new("0"))]);
+    let (tx, rx) = unbounded();
+    let stream = std::os::unix::net::UnixStream::connect(&env.socket).unwrap();
+    let local_mobile = Client::from_stream(
+        stream,
+        "untrusted-mobile",
+        false,
+        &[
+            CAP_EXT,
+            CAP_MOBILE,
+            CAP_MOBILE_EXT_UI,
+            CAP_MOBILE_EXT_FORWARDS,
+        ],
+        move |ev| {
+            if let Event::Ext { name, payload } = ev {
+                let _ = tx.send((name, serde_json::from_str::<Value>(&payload).unwrap()));
+            }
+        },
+        || {},
+    )
+    .unwrap();
+    let (plugin, _) = ext_client(&env, "plugin");
+
+    let e_ui = call(&plugin, method::UI_INPUT, json!({ "title": "Secret?" })).unwrap_err();
+    assert!(e_ui.contains("window"), "{e_ui}");
+
+    let e_fwd = call(
+        &plugin,
+        method::FORWARDS_OPEN,
+        json!({ "host": "devbox", "port": 5173 }),
+    )
+    .unwrap_err();
+    assert!(e_fwd.contains("forwards ports"), "{e_fwd}");
+
+    let e_report = call(
+        &local_mobile,
+        method::FORWARDS_REPORT,
+        json!({ "forwards": [] }),
+    )
+    .unwrap_err();
+    assert!(e_report.contains("only for the Thurm app"), "{e_report}");
+    assert!(rx.try_iter().all(|(n, _)| n != notice::UI_REQUEST));
+}
+
+#[test]
+fn desktop_retains_priority_over_mobile_for_ui_and_forwards_even_when_mobile_connects_first() {
+    let env = Env::new("ext-desktop-priority");
+    let _d = env.start();
+    let (plugin, plugin_rx) = ext_client(&env, "plugin");
+    call(
+        &plugin,
+        method::EVENTS_SUBSCRIBE,
+        json!({ "names": ["forward_opened", "forward_closed", "ports_changed"] }),
+    )
+    .unwrap();
+
+    // Mobile connects first and holds forwards + remote ports.
+    let (mobile, mobile_rx) = tailnet_mobile_ext(
+        &env,
+        &[
+            CAP_EXT,
+            CAP_MOBILE,
+            CAP_MOBILE_EXT_UI,
+            CAP_MOBILE_EXT_FORWARDS,
+        ],
+    );
+    let mobile_fwd = json!({
+        "id": 1,
+        "host": "devbox",
+        "remote_port": 5173,
+        "local_port": 15173,
+        "url": "http://localhost:15173/",
+    });
+    call(
+        &mobile,
+        method::FORWARDS_REPORT,
+        json!({ "forwards": [mobile_fwd] }),
+    )
+    .unwrap();
+    assert_eq!(next_event(&plugin_rx, "forward_opened")["id"], 1);
+    call(
+        &mobile,
+        method::PORTS_REPORT,
+        json!({
+            "host": "devbox",
+            "pane": 1,
+            "complete": true,
+            "ports": [{ "port": 5173, "address": "127.0.0.1", "pid": 9, "command": "vite" }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(next_event(&plugin_rx, "ports_changed")["id"], 1);
+
+    // Start an in-flight ForwardOpen on mobile, then connect desktop while it is pending.
+    let inflight_open = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || {
+            call(
+                &plugin,
+                method::FORWARDS_OPEN,
+                json!({ "host": "devbox", "port": 3000 }),
+            )
+        }
+    });
+    let inflight_req = next(&mobile_rx, notice::UI_REQUEST);
+    assert_eq!(inflight_req["kind"], "forward_open");
+
+    let (desktop, desktop_rx) = forwarding_app(&env, &[CAP_EXT, CAP_EXT_UI, CAP_EXT_FORWARDS]);
+
+    // Mobile's in-flight ForwardOpen is cancelled with ui.cancel, and its remote ports & forwards
+    // are ended/closed on handover to desktop.
+    let cancel = next(&mobile_rx, notice::UI_CANCEL);
+    assert_eq!(cancel["id"], inflight_req["id"]);
+    assert!(inflight_open.join().unwrap().is_err());
+
+    let ports_gone = next_event(&plugin_rx, "ports_changed");
+    assert_eq!(ports_gone["host"], "devbox");
+    assert_eq!(ports_gone["id"], 1);
+    assert_eq!(ports_gone["gone"], true);
+
+    let closed = next_event(&plugin_rx, "forward_closed");
+    assert_eq!(closed["id"], 1);
+    assert_eq!(closed["why"], "app");
+
+    assert_eq!(
+        call(&plugin, method::FORWARDS_LIST, Value::Null).unwrap(),
+        json!([])
+    );
+
+    // Subsequent ForwardOpen goes to desktop, never mobile.
+    let desktop_open = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || {
+            call(
+                &plugin,
+                method::FORWARDS_OPEN,
+                json!({ "host": "devbox", "port": 8080 }),
+            )
+        }
+    });
+    let req = next(&desktop_rx, notice::UI_REQUEST);
+    assert_eq!(req["kind"], "forward_open");
+    assert_eq!(req["port"], 8080);
+    assert!(mobile_rx.try_iter().all(|(n, _)| n != notice::UI_REQUEST));
+    call(
+        &desktop,
+        method::UI_REPLY,
+        json!({
+            "id": req["id"],
+            "result": {
+                "id": 2,
+                "host": "devbox",
+                "remote_port": 8080,
+                "local_port": 18080,
+                "url": "http://localhost:18080/",
+                "new": true
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(desktop_open.join().unwrap().unwrap()["id"], 2);
+
+    // UI prompt priority: focused desktop beats focused mobile; unfocused desktop yields to
+    // focused mobile.
+    let create_pane = |c: &Client| -> PaneId {
+        match c
+            .request(Request::CreatePane(CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                cwd: Some(env.dir.display().to_string()),
+                ..Default::default()
+            }))
+            .unwrap()
+        {
+            Response::PaneCreated { pane } => pane,
+            other => panic!("{other:?}"),
+        }
+    };
+    let pane_d = create_pane(&desktop);
+    let pane_m = create_pane(&desktop);
+    desktop
+        .request(Request::Focus {
+            pane: pane_d,
+            focused: true,
+        })
+        .unwrap();
+    mobile
+        .request(Request::Focus {
+            pane: pane_m,
+            focused: true,
+        })
+        .unwrap();
+
+    let ask_desktop = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || {
+            call(
+                &plugin,
+                method::UI_INPUT,
+                json!({ "title": "Desktop first" }),
+            )
+        }
+    });
+    let req = next(&desktop_rx, notice::UI_REQUEST);
+    assert_eq!(req["kind"], "input");
+    assert!(mobile_rx.try_iter().all(|(n, _)| n != notice::UI_REQUEST));
+    call(
+        &desktop,
+        method::UI_REPLY,
+        json!({ "id": req["id"], "result": "from-desktop" }),
+    )
+    .unwrap();
+    assert_eq!(ask_desktop.join().unwrap().unwrap(), json!("from-desktop"));
+
+    // Unfocus desktop while mobile stays focused -> UI_PICK routes to focused mobile.
+    desktop
+        .request(Request::Focus {
+            pane: pane_d,
+            focused: false,
+        })
+        .unwrap();
+    let ask_mobile = std::thread::spawn({
+        let plugin = plugin.clone();
+        move || {
+            call(
+                &plugin,
+                method::UI_PICK,
+                json!({ "title": "Mobile active", "items": [{ "id": "x", "title": "X" }] }),
+            )
+        }
+    });
+    let req = next(&mobile_rx, notice::UI_REQUEST);
+    assert_eq!(req["kind"], "pick");
+    assert!(desktop_rx.try_iter().all(|(n, _)| n != notice::UI_REQUEST));
+    call(
+        &mobile,
+        method::UI_REPLY,
+        json!({ "id": req["id"], "result": { "index": 0, "id": "x" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        ask_mobile.join().unwrap().unwrap(),
+        json!({ "index": 0, "id": "x" })
+    );
+
+    // When desktop quits, mobile resumes holding forwards and remote ports.
+    drop(desktop);
+    let ports_back = next_event(&plugin_rx, "ports_changed");
+    assert_eq!(ports_back["host"], "devbox");
+    assert_eq!(ports_back["id"], 1);
+    let reopened = next_event(&plugin_rx, "forward_opened");
+    assert_eq!(reopened["id"], 1);
+    assert_eq!(reopened["remote_port"], 5173);
+    assert_eq!(
+        call(&plugin, method::FORWARDS_LIST, Value::Null).unwrap()[0]["remote_port"],
+        5173
+    );
 }

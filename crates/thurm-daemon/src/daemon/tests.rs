@@ -6399,3 +6399,228 @@ fn subscribed_pane_large_attach_and_followup_output_stay_in_normal_lane() {
     daemon.close_pane(pane2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn mobile_ext_ui_and_forwards_denied_for_untrusted_local_socket_when_trust_env_off() {
+    let dir =
+        std::env::temp_dir().join(format!("thurm-mobile-ext-untrusted-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (local_mobile, _rx) = daemon.add_client();
+    let (s, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    *local_mobile.socket.lock() = Some(s);
+    *local_mobile.peer_pid.lock() = Some(std::process::id());
+    *local_mobile.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }),
+        display: "local".into(),
+        ..Default::default()
+    });
+    local_mobile.mobile.store(true, Ordering::Relaxed);
+    assert!(!local_mobile.is_trusted_mobile_ui_with(false, |_| false));
+    if !ext::unverified_ui_allowed() {
+        daemon
+            .dispatch(
+                &local_mobile,
+                Request::Hello {
+                    client: "untrusted-local-mobile".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: vec![
+                        thurm_proto::CAP_MOBILE.into(),
+                        thurm_proto::CAP_MOBILE_EXT_UI.into(),
+                        thurm_proto::CAP_MOBILE_EXT_FORWARDS.into(),
+                    ],
+                },
+            )
+            .unwrap();
+        assert!(!local_mobile.mobile_ext_ui.load(Ordering::Relaxed));
+        assert!(!local_mobile.mobile_ext_forwards.load(Ordering::Relaxed));
+        assert!(!local_mobile.ext_ui.load(Ordering::Relaxed));
+        assert!(!local_mobile.ext_forwards.load(Ordering::Relaxed));
+        assert!(!daemon.has_ui_clients());
+    } else {
+        eprintln!(
+            "skipping live Hello dispatch assertion because ext::unverified_ui_allowed() is true"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mobile_ext_ui_and_forwards_allowed_for_tailscale_principal_without_setting_ui_or_ext_ui() {
+    let dir = std::env::temp_dir().join(format!("thurm-mobile-ext-tailnet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (mobile, _rx) = daemon.add_client();
+    *mobile.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        ..Default::default()
+    });
+    let resp = daemon
+        .dispatch(
+            &mobile,
+            Request::Hello {
+                client: "ios-tailnet".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    thurm_proto::CAP_MOBILE.into(),
+                    thurm_proto::CAP_MOBILE_EXT_UI.into(),
+                    thurm_proto::CAP_MOBILE_EXT_FORWARDS.into(),
+                ],
+            },
+        )
+        .unwrap();
+    let Response::Hello { capabilities, .. } = resp else {
+        panic!("expected Response::Hello, got {resp:?}");
+    };
+    assert!(
+        capabilities
+            .iter()
+            .any(|c| c == thurm_proto::CAP_MOBILE_EXT_UI)
+    );
+    assert!(
+        capabilities
+            .iter()
+            .any(|c| c == thurm_proto::CAP_MOBILE_EXT_FORWARDS)
+    );
+    assert!(mobile.mobile.load(Ordering::Relaxed));
+    assert!(mobile.mobile_ext_ui.load(Ordering::Relaxed));
+    assert!(mobile.mobile_ext_forwards.load(Ordering::Relaxed));
+    assert!(!mobile.ui.load(Ordering::Relaxed));
+    assert!(!mobile.ext_ui.load(Ordering::Relaxed));
+    assert!(!mobile.ext_forwards.load(Ordering::Relaxed));
+    assert!(!daemon.has_ui_clients());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn legacy_mobile_without_opt_in_caps_gets_no_ext_ui_or_forwards() {
+    let dir = std::env::temp_dir().join(format!("thurm-mobile-ext-legacy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (legacy, _rx) = daemon.add_client();
+    *legacy.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        ..Default::default()
+    });
+    daemon
+        .dispatch(
+            &legacy,
+            Request::Hello {
+                client: "legacy-mobile".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_MOBILE.into(),
+                    thurm_proto::CAP_EXT.into(),
+                    thurm_proto::CAP_EXT_UI.into(),
+                    thurm_proto::CAP_EXT_FORWARDS.into(),
+                ],
+            },
+        )
+        .unwrap();
+    assert!(!legacy.mobile_ext_ui.load(Ordering::Relaxed));
+    assert!(!legacy.mobile_ext_forwards.load(Ordering::Relaxed));
+    assert!(!legacy.ext_ui.load(Ordering::Relaxed));
+    assert!(!legacy.ext_forwards.load(Ordering::Relaxed));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ui_client_routes_deterministically_across_focus_and_pane_toast() {
+    let dir = std::env::temp_dir().join(format!("thurm-ui-client-routing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (mobile_a, rx_ma) = daemon.add_client();
+    mobile_a.mobile.store(true, Ordering::Relaxed);
+    mobile_a.mobile_ext_ui.store(true, Ordering::Relaxed);
+
+    let (desktop_b, rx_db) = daemon.add_client();
+    desktop_b.ui.store(true, Ordering::Relaxed);
+    desktop_b.ext_ui.store(true, Ordering::Relaxed);
+
+    let (mobile_c, rx_mc) = daemon.add_client();
+    mobile_c.mobile.store(true, Ordering::Relaxed);
+    mobile_c.mobile_ext_ui.store(true, Ordering::Relaxed);
+
+    // None focused: unfocused desktop beats unfocused mobiles.
+    assert_eq!(daemon.ui_client().unwrap().id, desktop_b.id);
+
+    // Mobile focused while desktop unfocused: focused mobile beats unfocused desktop.
+    daemon
+        .focus
+        .lock()
+        .focus(mobile_c.id, 10, true, Instant::now());
+    assert_eq!(daemon.ui_client().unwrap().id, mobile_c.id);
+
+    // Both focused: focused desktop beats focused mobile.
+    daemon
+        .focus
+        .lock()
+        .focus(desktop_b.id, 20, true, Instant::now());
+    assert_eq!(daemon.ui_client().unwrap().id, desktop_b.id);
+
+    // Pane-targeted toast routes to the client actively focusing that pane even when desktop
+    // focuses a different pane.
+    mobile_a.set_focus(11, true);
+    desktop_b.set_focus(20, true);
+    mobile_c.set_focus(10, true);
+    daemon.toast("for pane 11".into(), Some(11));
+
+    let got_ma = rx_ma
+        .try_recv()
+        .expect("mobile_a should receive pane 11 toast");
+    assert!(matches!(
+        got_ma,
+        ServerMessage::Event(Event::Ext { ref name, ref payload })
+            if name == thurm_proto::ext::notice::UI_REQUEST
+                && payload.contains("for pane 11")
+    ));
+    assert!(rx_db.try_recv().is_err());
+    assert!(rx_mc.try_recv().is_err());
+
+    // Toast for a pane nobody focuses falls back to ui_client() (focused desktop).
+    daemon.toast("fallback toast".into(), Some(99));
+    let got_db = rx_db
+        .try_recv()
+        .expect("desktop_b should receive fallback toast");
+    assert!(matches!(
+        got_db,
+        ServerMessage::Event(Event::Ext { ref name, ref payload })
+            if name == thurm_proto::ext::notice::UI_REQUEST
+                && payload.contains("fallback toast")
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
