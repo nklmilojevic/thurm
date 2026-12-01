@@ -62,7 +62,10 @@ fn state_events_clients_get_output_driven_pane_info_only() {
         events.iter().any(|e| {
             matches!(
                 e,
-                Event::ClipboardStore { .. } | Event::Notify { .. } | Event::Output { .. }
+                Event::ClipboardStore { .. }
+                    | Event::ClipboardSpoolReady { .. }
+                    | Event::Notify { .. }
+                    | Event::Output { .. }
             )
         })
     };

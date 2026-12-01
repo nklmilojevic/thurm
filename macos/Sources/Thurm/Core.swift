@@ -1127,6 +1127,34 @@ final class Core {
         }
     }
 
+    /// Asynchronously reads one byte chunk of a spooled clipboard blob (`Event::ClipboardSpoolReady`
+    /// with `inline == nil`) from `host`.
+    func clipboardReadChunk(
+        host: HostId,
+        pane: UInt64,
+        id: UInt64,
+        offset: UInt64,
+        maxBytes: UInt32
+    ) async throws -> ClipboardChunkResult {
+        assert(Thread.isMainThread, "Core requests resolve connections on the main thread")
+        guard let c = clients[host] else {
+            throw ClipboardSpoolError(message: "\(host) is not connected")
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            let box = Unmanaged.passRetained(ClipboardChunkBox(continuation)).toOpaque()
+            thurm_clipboard_read_chunk_async(c, pane, id, offset, maxBytes, { ctx, data, len, eof, err in
+                guard let ctx else { return }
+                let box = Unmanaged<ClipboardChunkBox>.fromOpaque(ctx).takeRetainedValue()
+                if let err {
+                    box.continuation.resume(throwing: ClipboardSpoolError(message: String(cString: err)))
+                    return
+                }
+                let chunk = (data != nil && len > 0) ? Data(bytes: data!, count: len) : Data()
+                box.continuation.resume(returning: ClipboardChunkResult(data: chunk, eof: eof))
+            }, box)
+        }
+    }
+
     // MARK: Remote operations
 
     /// `thurm_remote_call` with a pre-encoded JSON request string: blocking; ssh-backed
@@ -1154,5 +1182,22 @@ private final class TempFileResponseBox: Sendable {
     let completion: @MainActor @Sendable ((path: String?, error: String?)) -> Void
     init(_ completion: @escaping @MainActor @Sendable ((path: String?, error: String?)) -> Void) {
         self.completion = completion
+    }
+}
+
+struct ClipboardChunkResult: Sendable {
+    let data: Data
+    let eof: Bool
+}
+
+struct ClipboardSpoolError: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+private final class ClipboardChunkBox: Sendable {
+    let continuation: CheckedContinuation<ClipboardChunkResult, Error>
+    init(_ continuation: CheckedContinuation<ClipboardChunkResult, Error>) {
+        self.continuation = continuation
     }
 }

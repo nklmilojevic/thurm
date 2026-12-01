@@ -25,6 +25,180 @@ pub(super) fn max_held() -> usize {
         .unwrap_or(MAX_HELD)
 }
 
+pub(super) const SPOOL_MAX_BLOBS: usize = 4;
+pub(super) const SPOOL_MAX_PANE_BYTES: usize = thurm_proto::CLIP_SPOOL_MAX_BYTES;
+pub(super) const SPOOL_MAX_GLOBAL_BYTES: usize = 64 * 1024 * 1024;
+const SPOOL_TTL: Duration = Duration::from_secs(60);
+
+fn spool_ttl() -> Duration {
+    std::env::var("THURM_CLIP_SPOOL_TTL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(SPOOL_TTL)
+}
+
+fn spool_global_max() -> usize {
+    std::env::var("THURM_CLIP_SPOOL_GLOBAL_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(SPOOL_MAX_GLOBAL_BYTES)
+}
+
+struct SpoolBlob {
+    id: u64,
+    data: Arc<[u8]>,
+    created_at: Instant,
+}
+
+/// Per-pane bounded spool for large clipboard copies (`> CLIP_SPOOL_INLINE_MAX`).
+/// Leaf-locked: never acquires any other daemon lock while held.
+pub(crate) struct ClipboardSpool {
+    blobs: VecDeque<SpoolBlob>,
+    total_bytes: usize,
+    next_id: u64,
+    global_bytes: Arc<AtomicUsize>,
+}
+
+impl ClipboardSpool {
+    pub(super) fn new(global_bytes: Arc<AtomicUsize>) -> Self {
+        Self {
+            blobs: VecDeque::new(),
+            total_bytes: 0,
+            next_id: 1,
+            global_bytes,
+        }
+    }
+
+    pub(super) fn purge_expired(&mut self, now: Instant) {
+        self.purge_expired_with(now, spool_ttl());
+    }
+
+    fn purge_expired_with(&mut self, now: Instant, ttl: Duration) {
+        let mut freed = 0usize;
+        self.blobs.retain(|b| {
+            let keep = now.saturating_duration_since(b.created_at) < ttl;
+            if !keep {
+                freed += b.data.len();
+            }
+            keep
+        });
+        if freed > 0 {
+            self.total_bytes = self.total_bytes.saturating_sub(freed);
+            self.global_bytes.fetch_sub(freed, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn insert(&mut self, text: String, now: Instant) -> Result<u64, String> {
+        self.insert_with(text, now, spool_global_max(), spool_ttl())
+    }
+
+    fn insert_with(
+        &mut self,
+        text: String,
+        now: Instant,
+        max_global: usize,
+        ttl: Duration,
+    ) -> Result<u64, String> {
+        let len = text.len();
+        if len == 0 || len > SPOOL_MAX_PANE_BYTES {
+            return Err(text);
+        }
+        self.purge_expired_with(now, ttl);
+        while !self.blobs.is_empty()
+            && (self.blobs.len() >= SPOOL_MAX_BLOBS
+                || self.total_bytes.saturating_add(len) > SPOOL_MAX_PANE_BYTES)
+        {
+            if let Some(old) = self.blobs.pop_front() {
+                let n = old.data.len();
+                self.total_bytes = self.total_bytes.saturating_sub(n);
+                self.global_bytes.fetch_sub(n, Ordering::AcqRel);
+            }
+        }
+        loop {
+            let cur = self.global_bytes.load(Ordering::Acquire);
+            let Some(next) = cur.checked_add(len) else {
+                return Err(text);
+            };
+            if next > max_global {
+                return Err(text);
+            }
+            if self
+                .global_bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let data: Arc<[u8]> = Arc::from(text.into_bytes());
+        self.total_bytes += len;
+        self.blobs.push_back(SpoolBlob {
+            id,
+            data,
+            created_at: now,
+        });
+        Ok(id)
+    }
+
+    pub(super) fn read_chunk(
+        &mut self,
+        id: u64,
+        offset: u64,
+        max_bytes: u32,
+        now: Instant,
+    ) -> Result<(Vec<u8>, bool), String> {
+        self.read_chunk_with(id, offset, max_bytes, now, spool_ttl())
+    }
+
+    fn read_chunk_with(
+        &mut self,
+        id: u64,
+        offset: u64,
+        max_bytes: u32,
+        now: Instant,
+        ttl: Duration,
+    ) -> Result<(Vec<u8>, bool), String> {
+        self.purge_expired_with(now, ttl);
+        if id == 0 {
+            return Err("clipboard blob expired or unavailable".into());
+        }
+        let Some(blob) = self.blobs.iter().find(|b| b.id == id) else {
+            return Err("clipboard blob expired or unavailable".into());
+        };
+        let len = blob.data.len();
+        if offset > len as u64 {
+            return Err("clipboard offset out of range".into());
+        }
+        let start = offset as usize;
+        let limit = if max_bytes == 0 {
+            thurm_proto::CLIP_SPOOL_CHUNK_DEFAULT
+        } else {
+            max_bytes.min(thurm_proto::CLIP_SPOOL_CHUNK_MAX)
+        } as usize;
+        let end = start.saturating_add(limit).min(len);
+        let eof = end == len;
+        Ok((blob.data[start..end].to_vec(), eof))
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.blobs.clear();
+        if self.total_bytes > 0 {
+            self.global_bytes
+                .fetch_sub(self.total_bytes, Ordering::AcqRel);
+            self.total_bytes = 0;
+        }
+    }
+}
+
+impl Drop for ClipboardSpool {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 /// The clipboard tools' contents `msg` carries, for [`Client::clip_queued`]: counted while it
 /// is queued for the client, until its writer has written or dropped it. Only the tools' own (a
 /// copy handed to the app, a paste's answer): an OSC 52 copy goes to every app and phone, and a
@@ -605,6 +779,181 @@ mod tests {
         assert_eq!(
             pick_ui(Some(4), &[(2, true), (4, true), (5, false)], false),
             Some(4)
+        );
+    }
+
+    #[test]
+    fn spool_enforces_fifo_pane_global_and_ttl_caps() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let global = Arc::new(AtomicUsize::new(0));
+        let mut spool = super::ClipboardSpool::new(Arc::clone(&global));
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(60);
+
+        // Empty and > SPOOL_MAX_PANE_BYTES are rejected and preserve the input String.
+        assert_eq!(
+            spool.insert_with(String::new(), t0, super::SPOOL_MAX_GLOBAL_BYTES, ttl),
+            Err(String::new())
+        );
+        let over_pane = "x".repeat(super::SPOOL_MAX_PANE_BYTES + 1);
+        assert_eq!(
+            spool.insert_with(
+                over_pane.clone(),
+                t0,
+                super::SPOOL_MAX_GLOBAL_BYTES,
+                ttl,
+            ),
+            Err(over_pane)
+        );
+        assert_eq!(global.load(Ordering::Acquire), 0);
+
+        // 4-blob FIFO cap evicts oldest blob and returns its bytes.
+        let mut ids = Vec::new();
+        for i in 0..5 {
+            let id = spool
+                .insert_with(
+                    format!("{i}:{}", "a".repeat(100)),
+                    t0,
+                    super::SPOOL_MAX_GLOBAL_BYTES,
+                    ttl,
+                )
+                .unwrap();
+            assert!(id > 0);
+            ids.push(id);
+        }
+        assert!(
+            spool
+                .read_chunk_with(ids[0], 0, 0, t0, ttl)
+                .is_err(),
+            "oldest blob should be evicted at 5th insert"
+        );
+        let (chunk, eof) = spool.read_chunk_with(ids[1], 0, 0, t0, ttl).unwrap();
+        assert!(eof);
+        assert!(chunk.starts_with(b"1:"));
+        assert_eq!(global.load(Ordering::Acquire), 4 * 102);
+
+        // Per-pane byte cap (16 MiB) evicts older blobs so a 10 MiB + 10 MiB fits only the newest.
+        let big = "b".repeat(10 * 1024 * 1024);
+        let b1 = spool
+            .insert_with(big.clone(), t0, super::SPOOL_MAX_GLOBAL_BYTES, ttl)
+            .unwrap();
+        assert_eq!(global.load(Ordering::Acquire), 10 * 1024 * 1024 + 3 * 102);
+        let b2 = spool
+            .insert_with(big, t0, super::SPOOL_MAX_GLOBAL_BYTES, ttl)
+            .unwrap();
+        assert!(spool.read_chunk_with(b1, 0, 0, t0, ttl).is_err());
+        assert!(spool.read_chunk_with(b2, 0, 0, t0, ttl).is_ok());
+        assert_eq!(global.load(Ordering::Acquire), 10 * 1024 * 1024);
+
+        // Global cap blocks inserts on a second pane once full, until first pane clears/drops.
+        let mut spool2 = super::ClipboardSpool::new(Arc::clone(&global));
+        let max_global = 12 * 1024 * 1024;
+        let over_global = "c".repeat(3 * 1024 * 1024);
+        assert_eq!(
+            spool2.insert_with(over_global.clone(), t0, max_global, ttl),
+            Err(over_global)
+        );
+        spool.clear();
+        assert_eq!(global.load(Ordering::Acquire), 0);
+        let b3 = spool2
+            .insert_with("c".repeat(3 * 1024 * 1024), t0, max_global, ttl)
+            .unwrap();
+        assert_eq!(global.load(Ordering::Acquire), 3 * 1024 * 1024);
+
+        // TTL expiry frees global bytes.
+        assert!(
+            spool2
+                .read_chunk_with(b3, 0, 0, t0 + ttl, ttl)
+                .is_err()
+        );
+        assert_eq!(global.load(Ordering::Acquire), 0);
+
+        // Drop returns held bytes.
+        let b4 = spool2
+            .insert_with("d".repeat(512), t0, max_global, ttl)
+            .unwrap();
+        assert!(b4 > b3);
+        assert_eq!(global.load(Ordering::Acquire), 512);
+        drop(spool2);
+        assert_eq!(global.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn spool_chunk_reads_clamp_bounds_and_preserve_multibyte_utf8() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        let global = Arc::new(AtomicUsize::new(0));
+        let mut spool = super::ClipboardSpool::new(global);
+        let t0 = Instant::now();
+        let ttl = Duration::from_secs(60);
+
+        // Build > 960 KiB payload containing 4-byte emoji splitting across chunk boundaries.
+        let unit = "ab🚀cd"; // 1+1+4+1+1 = 8 bytes
+        let text = unit.repeat(130 * 1024); // 1,040 KiB > CLIP_SPOOL_CHUNK_MAX (960 KiB)
+        let id = spool
+            .insert_with(text.clone(), t0, super::SPOOL_MAX_GLOBAL_BYTES, ttl)
+            .unwrap();
+
+        // max_bytes == 0 uses CLIP_SPOOL_CHUNK_DEFAULT (48 KiB).
+        let (first, eof0) = spool.read_chunk_with(id, 0, 0, t0, ttl).unwrap();
+        assert_eq!(first.len(), thurm_proto::CLIP_SPOOL_CHUNK_DEFAULT as usize);
+        assert!(!eof0);
+
+        // max_bytes > CLIP_SPOOL_CHUNK_MAX clamps to CLIP_SPOOL_CHUNK_MAX (960 KiB).
+        let (clamped, eof1) = spool.read_chunk_with(id, 0, u32::MAX, t0, ttl).unwrap();
+        assert_eq!(clamped.len(), thurm_proto::CLIP_SPOOL_CHUNK_MAX as usize);
+        assert!(!eof1);
+
+        // Reassemble with an odd chunk size that splits multi-byte UTF-8 across chunks.
+        let mut assembled = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let (chunk, eof) = spool.read_chunk_with(id, offset, 5, t0, ttl).unwrap();
+            offset += chunk.len() as u64;
+            assembled.extend_from_slice(&chunk);
+            if eof {
+                break;
+            }
+        }
+        assert_eq!(String::from_utf8(assembled).unwrap(), text);
+
+        // Exact EOF offset returns empty with eof = true; past EOF or id == 0 errors.
+        let (tail, eof_tail) = spool
+            .read_chunk_with(id, text.len() as u64, 0, t0, ttl)
+            .unwrap();
+        assert!(tail.is_empty());
+        assert!(eof_tail);
+        assert!(
+            spool
+                .read_chunk_with(id, text.len() as u64 + 1, 0, t0, ttl)
+                .is_err()
+        );
+        assert!(spool.read_chunk_with(0, 0, 0, t0, ttl).is_err());
+
+        // clip_weight remains 0 for ClipboardSpoolReady and ClipboardChunk.
+        assert_eq!(
+            super::clip_weight(&super::ServerMessage::Event(
+                super::Event::ClipboardSpoolReady {
+                    pane: 1,
+                    id: 1,
+                    bytes: 100_000,
+                    inline: None,
+                }
+            )),
+            0
+        );
+        assert_eq!(
+            super::clip_weight(&super::ServerMessage::Response {
+                id: 1,
+                result: Ok(super::Response::ClipboardChunk {
+                    data: vec![1; 1024],
+                    eof: true,
+                }),
+            }),
+            0
         );
     }
 }

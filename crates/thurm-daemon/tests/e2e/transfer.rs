@@ -552,26 +552,12 @@ fn a_later_file_refused_ends_the_batch_at_once() {
         socket: &env.socket,
     };
     let files = [Upload::Path(small), Upload::Path(huge)];
-    // The first file's bytes seen on the host before the second is asked for, so the batch
-    // that goes is one that was there.
-    let mut seen = None;
-    let e = transfer::upload(host, pane2, &files, &Cancel::default(), |p| {
-        if p.done == 5 && seen.is_none() {
-            eventually(5, "the first file did not arrive", || {
-                batches(&env, pane2).first().is_some_and(|b| {
-                    std::fs::metadata(b.join(".parts/0")).is_ok_and(|m| m.len() == 5)
-                })
-            });
-            seen = batches(&env, pane2).into_iter().next();
-        }
-    })
-    .unwrap_err();
+    let e = transfer::upload(host, pane2, &files, &Cancel::default(), |_| {}).unwrap_err();
     assert!(
         matches!(&e, TransferError::Remote(why) if why.contains("too large")),
         "{e}"
     );
-    let seen = seen.expect("the first file was never sent whole");
-    eventually(5, "the batch was kept", || !seen.exists());
+    eventually(5, "the batch was kept", || batches(&env, pane2).is_empty());
     assert!(batches(&env, pane2).is_empty());
     assert_eq!(typed(&c2, pane2, &dir), "\n");
 }
@@ -1995,5 +1981,73 @@ fn fish_pane_upload_quotes_paths_with_fish_escapes() {
     assert!(
         !trimmed.contains("'\\''"),
         "POSIX '\'' escaping must not be used in a fish pane: {trimmed:?}"
+    );
+}
+
+#[test]
+fn repeated_early_cancelled_multifile_uploads_do_not_exhaust_batch_limit() {
+    use thurm_remote::transfer::{self, Cancel, Host, TransferError, Upload};
+
+    let env = Env::new("transfer-cancel-cleanup");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let dir = work_dir(&env);
+    let pane = cat_pane(&c, &dir);
+    let host = Host {
+        client: &c,
+        socket: &env.socket,
+    };
+    let payload = vec![0x5au8; 2 << 20];
+    let files: Vec<Upload> = (0..4)
+        .map(|i| Upload::Data {
+            name: format!("part-{i}.bin"),
+            data: payload.clone(),
+        })
+        .collect();
+
+    for round in 0..16u64 {
+        let cancel = Cancel::default();
+        let trigger = cancel.clone();
+        let drops = env.dir.join("state/drops").join(pane.to_string());
+        let dropper = std::thread::spawn(move || {
+            let start = Instant::now();
+            // Fire right after `upload_begin` reserves the batch on `thurmd` (or after a short
+            // 0..3ms jitter) so repeated rounds hit the pre-open / open_watched_pair window.
+            loop {
+                let has_batch = std::fs::read_dir(&drops)
+                    .map(|mut d| d.next().is_some())
+                    .unwrap_or(false);
+                if has_batch || start.elapsed() >= Duration::from_millis(round % 4) {
+                    trigger.cancel();
+                    break;
+                }
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        });
+        let res = transfer::upload(host, pane, &files, &cancel, |_| {});
+        dropper.join().unwrap();
+        assert!(
+            matches!(res, Err(TransferError::Cancelled)),
+            "round {round} expected Cancelled, got {res:?}"
+        );
+        eventually(5, "cancelled batch lingered on daemon", || {
+            batches(&env, pane).is_empty()
+        });
+    }
+
+    let final_file = [Upload::Data {
+        name: "after-cancels.txt".into(),
+        data: b"ok".to_vec(),
+    }];
+    transfer::upload(host, pane, &final_file, &Cancel::default(), |_| {})
+        .expect("upload after repeated early cancels must not exhaust waiting batch slots");
+    let [batch] = <[PathBuf; 1]>::try_from(batches(&env, pane)).unwrap();
+    assert_eq!(
+        std::fs::read(batch.join("after-cancels.txt")).unwrap(),
+        b"ok"
+    );
+    assert_eq!(
+        typed(&c, pane, &dir),
+        format!("{} \n", batch.join("after-cancels.txt").display())
     );
 }

@@ -143,6 +143,20 @@ uint64_t thurm_download_to_folder(thurm_client *client, thurm_pane_id pane, cons
  * the same way: empty data (not NULL) once done, NULL when refused. Does not wait. */
 void thurm_clipboard_answer(thurm_client *client, uint64_t id, const uint8_t *data, size_t len);
 
+/* Callback for thurm_clipboard_read_chunk_async: when `err` is NULL, `data` points to `len`
+ * borrowed bytes (non-NULL even when `len == 0`) and `eof` is true on the final chunk; when
+ * `err` is non-NULL, `data` is NULL and `len` is 0. Both `data` and `err` are borrowed for
+ * the duration of the callback only. */
+typedef void (*thurm_clipboard_chunk_cb)(void *ctx, const uint8_t *data, size_t len, bool eof,
+                                         const char *err);
+
+/* Asynchronously reads a byte chunk from a spooled clipboard payload (`Event::ClipboardSpoolReady`
+ * with `inline == NULL`). `max_bytes == 0` defaults to 48 KiB and clamps to 960 KiB.
+ * Requires the daemon's `clip-spool` capability. */
+void thurm_clipboard_read_chunk_async(thurm_client *client, thurm_pane_id pane, uint64_t id,
+                                      uint64_t offset, uint32_t max_bytes,
+                                      thurm_clipboard_chunk_cb cb, void *ctx);
+
 /* Re-read this Mac's config into the connection's terminal copies. The local daemon's
  * "ConfigReloaded" does this for its own connection; call it for remote connections. */
 void thurm_reload_engine(thurm_client *client);

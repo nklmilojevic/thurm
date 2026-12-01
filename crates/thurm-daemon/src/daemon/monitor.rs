@@ -55,6 +55,9 @@ impl Daemon {
                     if !st.info.alive {
                         drop(st);
                         sweep_expired_agent_stream(&pane);
+                        if let Some(mut spool) = pane.clip_spool.try_lock() {
+                            spool.purge_expired(Instant::now());
+                        }
                         continue;
                     }
                     if st.term.last_output.elapsed() >= Duration::from_millis(250) {
@@ -255,6 +258,9 @@ impl Daemon {
                     self.schedule_agent_stream_delta(&pane);
                 } else {
                     sweep_expired_agent_stream(&pane);
+                }
+                if let Some(mut spool) = pane.clip_spool.try_lock() {
+                    spool.purge_expired(Instant::now());
                 }
             }
             let resume_due = self.resume_save_due.swap(false, Ordering::Relaxed);

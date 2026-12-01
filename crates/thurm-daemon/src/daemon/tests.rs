@@ -644,6 +644,78 @@ fn a_large_copy_is_no_output_backlog() {
         }),
         (false, 8192)
     );
+    assert_eq!(
+        message_weights(&ServerMessage::Event(Event::ClipboardSpoolReady {
+            pane: 1,
+            id: 0,
+            bytes: 4096,
+            inline: Some("z".repeat(4096)),
+        })),
+        (false, 4096)
+    );
+    assert_eq!(
+        message_weights(&ServerMessage::Event(Event::ClipboardSpoolReady {
+            pane: 1,
+            id: 2,
+            bytes: 1_000_000,
+            inline: None,
+        })),
+        (false, 256)
+    );
+    assert_eq!(
+        message_weights(&ServerMessage::Response {
+            id: 4,
+            result: Ok(Response::ClipboardChunk {
+                data: vec![1u8; 16384],
+                eof: false,
+            }),
+        }),
+        (false, 16384)
+    );
+    assert_eq!(
+        classify_outbound(
+            &client,
+            &ServerMessage::Event(Event::ClipboardSpoolReady {
+                pane: 1,
+                id: 2,
+                bytes: 1_000_000,
+                inline: None,
+            }),
+            false,
+            256,
+        ),
+        Lane::Normal
+    );
+    assert_eq!(
+        classify_outbound(
+            &client,
+            &ServerMessage::Response {
+                id: 5,
+                result: Ok(Response::ClipboardChunk {
+                    data: vec![1u8; 4096],
+                    eof: true,
+                }),
+            },
+            false,
+            4096,
+        ),
+        Lane::Normal
+    );
+    assert_eq!(
+        classify_outbound(
+            &client,
+            &ServerMessage::Response {
+                id: 6,
+                result: Ok(Response::ClipboardChunk {
+                    data: vec![1u8; 65 * 1024],
+                    eof: false,
+                }),
+            },
+            false,
+            65 * 1024,
+        ),
+        Lane::Bulk
+    );
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -3474,6 +3546,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
             pending_meta: Mutex::new(None),
             meta_flush_queued: AtomicBool::new(false),
             pipe: Arc::new(ReadAhead::default()),
+            clip_spool: Mutex::new(clip::ClipboardSpool::new(Arc::default())),
             state: Mutex::new(PaneState {
                 term: Terminal::new(PaneSize::default(), EngineConfig::default()),
                 pty,
@@ -3967,6 +4040,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
         pending_meta: Mutex::new(None),
         meta_flush_queued: AtomicBool::new(false),
         pipe: Arc::new(ReadAhead::default()),
+        clip_spool: Mutex::new(clip::ClipboardSpool::new(Arc::default())),
         state: Mutex::new(PaneState {
             term: Terminal::new(initial_size, EngineConfig::default()),
             pty,
@@ -5111,5 +5185,73 @@ fn pane_shell_skips_explicit_command_login_wrapper() {
         Some("/opt/homebrew/bin/fish")
     );
     daemon.close_pane(id);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hello_updates_clip_verified_for_legacy_desktop_ui_without_clip_caps() {
+    let dir =
+        std::env::temp_dir().join(format!("thurm-clip-verified-hello-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Desktop UI without CAP_CLIP_QUERY or CAP_CLIP_SPOOL still runs the clip_verified check.
+    let (legacy_ui, _rx1) = daemon.add_client();
+    legacy_ui.clip_verified.store(true, Ordering::Relaxed);
+    let (s1, _peer1) = std::os::unix::net::UnixStream::pair().unwrap();
+    let expected = ext::peer_is_our_app(&s1);
+    *legacy_ui.socket.lock() = Some(s1);
+    let resp = daemon
+        .dispatch(
+            &legacy_ui,
+            Request::Hello {
+                client: "legacy-desktop".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(resp, Response::Hello { .. }));
+    assert_eq!(legacy_ui.clip_verified.load(Ordering::Relaxed), expected);
+
+    // Socketless desktop UI without clip caps fails closed (false).
+    let (socketless_ui, _rx2) = daemon.add_client();
+    socketless_ui.clip_verified.store(true, Ordering::Relaxed);
+    daemon
+        .dispatch(
+            &socketless_ui,
+            Request::Hello {
+                client: "socketless-desktop".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: Vec::new(),
+            },
+        )
+        .unwrap();
+    assert!(!socketless_ui.clip_verified.load(Ordering::Relaxed));
+
+    // Mobile UI never becomes clip_verified.
+    let (mobile_ui, _rx3) = daemon.add_client();
+    let (s2, _peer2) = std::os::unix::net::UnixStream::pair().unwrap();
+    *mobile_ui.socket.lock() = Some(s2);
+    daemon
+        .dispatch(
+            &mobile_ui,
+            Request::Hello {
+                client: "mobile".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![thurm_proto::CAP_MOBILE.into()],
+            },
+        )
+        .unwrap();
+    assert!(!mobile_ui.clip_verified.load(Ordering::Relaxed));
+
     let _ = std::fs::remove_dir_all(&dir);
 }

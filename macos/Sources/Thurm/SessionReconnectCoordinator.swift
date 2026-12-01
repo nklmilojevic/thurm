@@ -182,6 +182,7 @@ extension SessionManager {
 
     func handleDisconnect(host: HostId) {
         guard !isTerminating else { return }
+        clipboardSpool.cancel(host: host)
         if host != localHost {
             Remotes.shared.connectionLost(host)
             return
@@ -256,6 +257,7 @@ extension SessionManager {
 
     func prepareForTermination() {
         guard !isTerminating else { return }
+        clipboardSpool.cancel()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         saveLayoutNow(force: true, blocking: true)
         isTerminating = true

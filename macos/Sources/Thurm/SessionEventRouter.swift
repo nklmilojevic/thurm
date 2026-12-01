@@ -18,6 +18,7 @@ extension SessionManager {
             }
         case "PaneClosed":
             if let id = key {
+                clipboardSpool.cancel(pane: id)
                 Core.shared.removeDirtyState(id)
                 evictWarmPane(id)
                 Notifications.shared.withdraw(pane: id)
@@ -60,6 +61,17 @@ extension SessionManager {
             if let text = jsonString(dict?["text"]),
                jsonBool(dict?["user"]) == true || Remotes.shared.clipboardWriteAllowed(host) {
                 PasteboardCache.shared.writeString(text)
+            }
+        case "ClipboardSpoolReady":
+            if let id = key,
+               let blobId = jsonUInt64(dict?["id"]),
+               let bytes = jsonUInt64(dict?["bytes"]) {
+                clipboardSpool.handleSpoolReady(
+                    id,
+                    id: blobId,
+                    bytes: bytes,
+                    inline: jsonString(dict?["inline"])
+                )
             }
         case "ClipboardWrite":
             if let key, let id = jsonUInt64(dict?["id"]) {

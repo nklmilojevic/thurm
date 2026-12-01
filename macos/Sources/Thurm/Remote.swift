@@ -431,6 +431,7 @@ final class Remotes {
 
     /// `host`'s connection dropped (the daemon went away or the tunnel did).
     func connectionLost(_ host: HostId) {
+        SessionManager.shared.clipboardSpool.cancel(host: host)
         Core.shared.disconnect(host)
         SessionManager.shared.remotePortsUnknown(host)
         updateOverlays(host)

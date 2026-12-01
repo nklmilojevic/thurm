@@ -37,7 +37,16 @@ pub fn open_on(
     stream: UnixStream,
     ticket: &str,
 ) -> Result<(StreamReader, StreamWriter), ClientError> {
-    let opened = handshake(&stream, ticket);
+    open_on_timeout(stream, ticket, OPEN_TIMEOUT)
+}
+
+/// Like [`open_on`], with `timeout` as the limit for the Hello and `StreamOpen` together.
+pub fn open_on_timeout(
+    stream: UnixStream,
+    ticket: &str,
+    timeout: Duration,
+) -> Result<(StreamReader, StreamWriter), ClientError> {
+    let opened = handshake(&stream, ticket, timeout);
     if opened.is_err() {
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
@@ -50,9 +59,13 @@ pub fn open_on(
     Ok((reader, writer))
 }
 
-fn handshake(stream: &UnixStream, ticket: &str) -> Result<StreamReader, ClientError> {
-    stream.set_read_timeout(Some(OPEN_TIMEOUT))?;
-    stream.set_write_timeout(Some(OPEN_TIMEOUT))?;
+fn handshake(
+    stream: &UnixStream,
+    ticket: &str,
+    timeout: Duration,
+) -> Result<StreamReader, ClientError> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
     let mut r = BufReader::new(stream.try_clone()?);
     let hello = ask(
         stream,
@@ -475,5 +488,20 @@ mod tests {
         };
         assert!(e.contains("unknown"), "{e}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn open_on_timeout_times_out_within_requested_duration() {
+        let (ours, _peer) = UnixStream::pair().unwrap();
+        let started = std::time::Instant::now();
+        let err = open_on_timeout(ours, "t-timeout", Duration::from_millis(120))
+            .err()
+            .expect("stalled handshake must time out");
+        assert!(matches!(err, ClientError::Timeout), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timed out too slowly: {:?}",
+            started.elapsed()
+        );
     }
 }

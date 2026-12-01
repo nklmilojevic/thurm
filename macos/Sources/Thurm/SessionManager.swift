@@ -80,6 +80,26 @@ final class SessionManager: NSObject, CoreDelegate {
             Core.shared.prewarm(pane)
         }
     )
+    lazy var clipboardSpool = ClipboardSpoolCoordinator(
+        isFocused: { [weak self] key in
+            self?.isPaneFocused(key) ?? false
+        },
+        writeAllowed: { host in
+            Remotes.shared.clipboardWriteAllowed(host)
+        },
+        currentEpoch: { host in
+            Core.shared.connectionEpoch(for: host)
+        },
+        readChunk: { key, id, offset, maxBytes in
+            try await Core.shared.clipboardReadChunk(
+                host: key.host,
+                pane: key.id,
+                id: id,
+                offset: offset,
+                maxBytes: maxBytes
+            )
+        }
+    )
 
     private override init() {
         super.init()
@@ -703,6 +723,7 @@ final class SessionManager: NSObject, CoreDelegate {
     // MARK: - Focus side effects (secure input, badges)
 
     func focusChanged() {
+        clipboardSpool.cancel()
         updateSecureInput()
         withdrawNotificationsOnScreen()
         updateDockBadge()
@@ -789,6 +810,7 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func appDidResignActive() {
+        clipboardSpool.cancel()
         SecureInput.shared.setAppActive(false)
         for c in liveControllers { c.content.focusedView?.reportFocus() }
         refreshLockBadges()

@@ -410,8 +410,16 @@ impl Daemon {
                     client.port_events.store(true, Ordering::Relaxed);
                     self.ports.subscribed(self.clone(), client.id);
                 }
+                let is_desktop_spool = has(thurm_proto::CAP_CLIP_SPOOL)
+                    && ui
+                    && !client.mobile.load(Ordering::Relaxed);
+                if is_desktop_spool {
+                    client.clip_spool.store(true, Ordering::Relaxed);
+                }
                 if has(thurm_proto::CAP_CLIP_QUERY) {
                     client.clip_query.store(true, Ordering::Relaxed);
+                }
+                if ui && !client.mobile.load(Ordering::Relaxed) {
                     let verified = client
                         .socket
                         .lock()
@@ -702,8 +710,39 @@ impl Daemon {
                 if let Some(text) = text.filter(|t| !t.is_empty())
                     && client.ui.load(Ordering::Relaxed)
                     && !client.mobile.load(Ordering::Relaxed)
+                    && (!ext::verifies_its_app() || client.clip_verified.load(Ordering::Relaxed))
                 {
-                    client.send(ServerMessage::Event(Event::ClipboardStore { pane, text }));
+                    if client.clip_spool.load(Ordering::Relaxed) {
+                        let bytes = text.len() as u64;
+                        if text.len() <= thurm_proto::CLIP_SPOOL_INLINE_MAX {
+                            client.send(ServerMessage::Event(Event::ClipboardSpoolReady {
+                                pane,
+                                id: 0,
+                                bytes,
+                                inline: Some(text),
+                            }));
+                        } else if let Some(p) = self.pane(pane) {
+                            let inserted = { p.clip_spool.lock().insert(text, Instant::now()) };
+                            match inserted {
+                                Ok(id) => {
+                                    client.send(ServerMessage::Event(Event::ClipboardSpoolReady {
+                                        pane,
+                                        id,
+                                        bytes,
+                                        inline: None,
+                                    }));
+                                }
+                                Err(fallback_text) => {
+                                    client.send(ServerMessage::Event(Event::ClipboardStore {
+                                        pane,
+                                        text: fallback_text,
+                                    }));
+                                }
+                            }
+                        }
+                    } else {
+                        client.send(ServerMessage::Event(Event::ClipboardStore { pane, text }));
+                    }
                 }
                 Ok(Response::Ok)
             }
@@ -1050,6 +1089,30 @@ impl Daemon {
                     self.handle_term_events(&pane, events);
                 }
                 Ok(Response::Ok)
+            }
+            Request::ClipboardReadChunk {
+                pane,
+                id,
+                offset,
+                max_bytes,
+            } => {
+                if !client.ui.load(Ordering::Relaxed)
+                    || client.mobile.load(Ordering::Relaxed)
+                    || (ext::verifies_its_app() && !client.clip_verified.load(Ordering::Relaxed))
+                {
+                    return Err("not allowed".into());
+                }
+                if client.total_queued_bytes() > 64 * 1024 * 1024 {
+                    return Err("busy: read previous responses first".into());
+                }
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                let (data, eof) =
+                    p.clip_spool
+                        .lock()
+                        .read_chunk(id, offset, max_bytes, Instant::now())?;
+                Ok(Response::ClipboardChunk { data, eof })
             }
             Request::FocusHistory => {
                 let at = Instant::now();
