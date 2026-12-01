@@ -278,6 +278,22 @@ fn handle_client_with_timeouts(daemon: Arc<Daemon>, stream: UnixStream, timeouts
             return;
         }
     };
+    let peer_pid = thurm_config::peer_pid(&stream);
+    if principal
+        .as_ref()
+        .is_some_and(|p| p.kind == thurm_proto::PrincipalKind::Tailscale)
+    {
+        let trusted_ingress = peer_pid.is_some_and(|pid| daemon.tailnet.is_helper_pid(pid))
+            || (!crate::daemon::ext::verifies_its_app()
+                && crate::daemon::ext::unverified_ui_allowed());
+        if !trusted_ingress {
+            log::warn!(
+                "rejecting tailnet ingress from unauthorized peer pid {:?}",
+                peer_pid
+            );
+            return;
+        }
+    }
     let principal = principal.unwrap_or_else(|| {
         let uid = thurm_config::peer_uid(&stream);
         thurm_proto::Principal {
@@ -295,9 +311,7 @@ fn handle_client_with_timeouts(daemon: Arc<Daemon>, stream: UnixStream, timeouts
             principal.via.as_deref().unwrap_or("?")
         );
     }
-    if principal.kind == thurm_proto::PrincipalKind::Peer {
-        *client.peer_pid.lock() = thurm_config::peer_pid(&stream);
-    }
+    *client.peer_pid.lock() = peer_pid;
     *client.principal.lock() = Some(principal);
     *client.socket.lock() = stream.try_clone().ok();
     let write_stream = match stream.try_clone() {
@@ -743,7 +757,11 @@ mod tests {
         let mut buf = [0u8; 1];
         assert_eq!(local_stall.read(&mut buf).unwrap(), 0);
 
-        // 2. Tailnet connection that sends ingress preamble then stalls before Hello times out.
+        // 2. Tailnet connection that sends ingress preamble from the active helper then stalls
+        // before Hello times out.
+        daemon
+            .tailnet
+            .set_test_helper_pid(std::process::id() as i32);
         let (mut tailnet_stall, done_rx, join) = spawn_handler(Duration::from_millis(100));
         thurm_proto::tailnet::write_ingress(
             &mut tailnet_stall,
@@ -759,6 +777,26 @@ mod tests {
             .expect("stalled tailnet handshake after ingress should time out");
         join.join().unwrap();
         assert_eq!(tailnet_stall.read(&mut buf).unwrap(), 0);
+
+        // 3. Unauthorized tailnet ingress (not from the helper pid) is dropped immediately.
+        daemon.tailnet.set_test_helper_pid(i32::MAX);
+        if !crate::daemon::ext::unverified_ui_allowed() {
+            let (mut spoof, done_rx, join) = spawn_handler(Duration::from_secs(5));
+            thurm_proto::tailnet::write_ingress(
+                &mut spoof,
+                &thurm_proto::Principal {
+                    kind: thurm_proto::PrincipalKind::Tailscale,
+                    display: "spoofer@example".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            done_rx
+                .recv_timeout(Duration::from_millis(500))
+                .expect("unauthorized tailnet ingress should be rejected promptly");
+            join.join().unwrap();
+            assert_eq!(spoof.read(&mut buf).unwrap(), 0);
+        }
 
         // 3. Valid non-mobile Hello clears the timeout so idle clients remain open past it.
         let (client_stream, done_rx, join) = spawn_handler(Duration::from_millis(80));

@@ -925,6 +925,8 @@ fn delta_attach_wire_and_json_contract() {
 fn clip_spool_wire_and_json_contract() {
     assert_eq!(thurm_proto::CAP_CLIP_SPOOL, "clip-spool");
     assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_CLIP_SPOOL));
+    assert_eq!(thurm_proto::CAP_MOBILE_CLIPBOARD, "mobile-clipboard");
+    assert!(!CAPABILITIES.contains(&thurm_proto::CAP_MOBILE_CLIPBOARD));
 
     let req_json = r#"{"ClipboardReadChunk":{"pane":5,"id":42,"offset":49152,"max_bytes":983040}}"#;
     let req: Request = serde_json::from_str(req_json).unwrap();

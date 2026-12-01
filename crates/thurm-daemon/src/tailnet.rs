@@ -426,6 +426,34 @@ impl Tailnet {
             .inspect_err(|_| self.inner.lock().want.node.hostname = before)
     }
 
+    /// Whether `pid` is the currently active `thurm-tailnet` helper process.
+    pub fn is_helper_pid(&self, pid: u32) -> bool {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        pid > 0
+            && self
+                .inner
+                .lock()
+                .helper
+                .as_ref()
+                .is_some_and(|h| h.pid == pid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_helper_pid(&self, pid: i32) {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let mut inner = self.inner.lock();
+        inner.generation += 1;
+        let generation = inner.generation;
+        inner.helper = Some(Helper {
+            ctl: ours,
+            pid,
+            reaper: ChildReaper::adopted(0),
+            generation,
+        });
+    }
+
     /// The helper's pid and control socket, to carry through an in-place upgrade (cleared of
     /// `FD_CLOEXEC` by the caller).
     pub fn handoff(&self) -> Option<(i32, RawFd)> {

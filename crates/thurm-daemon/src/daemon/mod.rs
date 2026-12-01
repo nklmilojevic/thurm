@@ -1050,6 +1050,9 @@ pub struct Client {
     pub clip_spool: AtomicBool,
     /// That client is this daemon's own app (see `ext::peer_is_our_app`): asked before others.
     pub clip_verified: AtomicBool,
+    /// Trusted mobile client opted into clipboard copies and queries
+    /// ([`thurm_proto::CAP_MOBILE_CLIPBOARD`]).
+    pub mobile_clipboard: AtomicBool,
     /// Clipboard bytes queued in `queue` (see [`clip::clip_weight`]); the writer subtracts what
     /// it wrote. Counted against the clipboard data the daemon holds at once.
     pub clip_queued: AtomicUsize,
@@ -1106,6 +1109,7 @@ impl Client {
             clip_query: AtomicBool::new(false),
             clip_spool: AtomicBool::new(false),
             clip_verified: AtomicBool::new(false),
+            mobile_clipboard: AtomicBool::new(false),
             clip_queued: AtomicUsize::new(0),
             evicted: AtomicBool::new(false),
             active_panes: Mutex::new(ActivePanes::default()),
@@ -1335,6 +1339,38 @@ impl Client {
             .is_some_and(|tty| ttys.contains(&tty))
     }
 
+    /// Whether this mobile client is a trusted remote/UI connection rather than an arbitrary local
+    /// process claiming [`thurm_proto::CAP_MOBILE`].
+    ///
+    /// Trusted when `mobile` is set and at least one of:
+    /// - admitted over the Tailscale gateway (`PrincipalKind::Tailscale`),
+    /// - a same-user local peer whose process is an OpenSSH daemon (`sshd` / `sshd-session`), or
+    /// - `THURM_TRUST_UI_CLIENTS=1` is set for local same-user peers (e.g. test harnesses).
+    pub(super) fn is_trusted_mobile_ui_with(
+        &self,
+        unverified_allowed: bool,
+        is_tailnet_helper: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        if !self.mobile.load(Ordering::Relaxed) {
+            return false;
+        }
+        let kind = self.principal.lock().as_ref().map(|p| (p.kind, p.uid));
+        match kind {
+            Some((thurm_proto::PrincipalKind::Tailscale, _)) => match *self.peer_pid.lock() {
+                Some(pid) => {
+                    is_tailnet_helper(pid) || (!ext::verifies_its_app() && unverified_allowed)
+                }
+                None => true,
+            },
+            Some((thurm_proto::PrincipalKind::Peer, uid))
+                if uid == Some(unsafe { libc::getuid() }) =>
+            {
+                is_ssh_daemon_peer(*self.peer_pid.lock()) || unverified_allowed
+            }
+            _ => false,
+        }
+    }
+
     /// `n` clipboard bytes left the queue. Never below zero: after [`Client::writer_ended`]
     /// set the count to zero, a send that counted its message and then failed gives it back
     /// to nothing.
@@ -1412,6 +1448,16 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.queue.close_graceful();
     }
+}
+
+pub(super) fn is_ssh_daemon_executable(exe: &Path) -> bool {
+    exe.file_name()
+        .is_some_and(|n| n == "sshd" || n == "sshd-session")
+}
+
+pub(super) fn is_ssh_daemon_peer(pid: Option<u32>) -> bool {
+    pid.and_then(crate::procinfo::exe_path)
+        .is_some_and(|exe| is_ssh_daemon_executable(&exe))
 }
 
 pub(crate) fn deflate_mode_from(
@@ -2882,15 +2928,15 @@ impl Daemon {
             event,
             Event::ClipboardStore { .. } | Event::ClipboardSpoolReady { .. }
         );
-        let desktop_only = matches!(event, Event::Ui(_)) || is_clipboard;
+        let desktop_only = matches!(event, Event::Ui(_));
         let pane_info = matches!(event, Event::PaneInfo(_));
         let verifies = is_clipboard && ext::verifies_its_app();
         for c in clients {
             let mobile = c.mobile.load(Ordering::Relaxed);
-            let app = if desktop_only {
-                c.ui.load(Ordering::Relaxed)
-                    && !mobile
-                    && (!verifies || c.clip_verified.load(Ordering::Relaxed))
+            let app = if is_clipboard {
+                self.client_receives_clipboard_copy(&c, verifies)
+            } else if desktop_only {
+                c.ui.load(Ordering::Relaxed) && !mobile
             } else {
                 c.ui.load(Ordering::Relaxed) || mobile
             };
@@ -2900,18 +2946,30 @@ impl Daemon {
         }
     }
 
+    pub(super) fn is_trusted_mobile_ui(&self, client: &Client) -> bool {
+        client.is_trusted_mobile_ui_with(ext::unverified_ui_allowed(), |pid| {
+            self.tailnet.is_helper_pid(pid)
+        })
+    }
+
+    pub(super) fn client_receives_clipboard_copy(&self, c: &Client, verifies: bool) -> bool {
+        if c.gone.load(Ordering::Relaxed) {
+            return false;
+        }
+        if c.mobile.load(Ordering::Relaxed) {
+            c.mobile_clipboard.load(Ordering::Relaxed)
+        } else {
+            c.ui.load(Ordering::Relaxed) && (!verifies || c.clip_verified.load(Ordering::Relaxed))
+        }
+    }
+
     pub(super) fn broadcast_clipboard_copy(&self, pane: &Arc<Pane>, text: String) {
         let verifies = ext::verifies_its_app();
         let (spool_targets, legacy_targets): (Vec<Arc<Client>>, Vec<Arc<Client>>) = {
             let clients = self.clients.lock();
             clients
                 .values()
-                .filter(|c| {
-                    c.ui.load(Ordering::Relaxed)
-                        && !c.mobile.load(Ordering::Relaxed)
-                        && !c.gone.load(Ordering::Relaxed)
-                        && (!verifies || c.clip_verified.load(Ordering::Relaxed))
-                })
+                .filter(|c| self.client_receives_clipboard_copy(c, verifies))
                 .cloned()
                 .partition(|c| c.clip_spool.load(Ordering::Relaxed))
         };

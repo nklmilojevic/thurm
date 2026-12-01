@@ -399,24 +399,40 @@ impl Daemon {
             })
     }
 
-    /// The desktop UI to ask about `pane` (see [`pick_ui`]), or why there is none.
+    /// The UI to ask about `pane` (see [`pick_ui`]), or why there is none.
     pub(super) fn clipboard_ui(&self, pane: PaneId) -> Result<Arc<Client>, String> {
         let last = self.focus.lock().last_client(pane);
         let clients = self.clients.lock();
+        let only_verified = ext::verifies_its_app();
+        let apply_verified = only_verified
+            || clients.values().any(|c| {
+                shares_clipboard(c)
+                    && !c.gone.load(Ordering::Relaxed)
+                    && !c.mobile.load(Ordering::Relaxed)
+                    && c.clip_verified.load(Ordering::Relaxed)
+            });
         let candidates: Vec<(u64, bool)> = clients
             .values()
             .filter(|c| shares_clipboard(c) && !c.gone.load(Ordering::Relaxed))
-            .map(|c| (c.id, c.clip_verified.load(Ordering::Relaxed)))
+            .map(|c| {
+                let verified = apply_verified
+                    && (c.clip_verified.load(Ordering::Relaxed)
+                        || (c.mobile.load(Ordering::Relaxed)
+                            && c.mobile_clipboard.load(Ordering::Relaxed)));
+                (c.id, verified)
+            })
             .collect();
-        // A daemon that can tell its own app asks only that: another client saying it is a UI
-        // is never asked, the app connected or not.
-        let only_verified = ext::verifies_its_app();
+        // A daemon that can tell its own app asks only that (or an opted-in, verified-remote
+        // mobile client): another local client saying it is a UI is never asked, the app
+        // connected or not. On a non-verifying daemon where no desktop UI is `clip_verified`
+        // (e.g. Linux or unbundled macOS without `THURM_TRUST_UI_CLIENTS=1`), all clipboard-
+        // sharing clients compete by focus alone.
         match pick_ui(last, &candidates, only_verified) {
             Some(id) => clients
                 .get(&id)
                 .cloned()
                 .ok_or_else(|| "the Thurm app left".into()),
-            None if candidates.len() > 1 && !only_verified => Err(
+            None if eligible_ids(&candidates, only_verified).len() > 1 => Err(
                 "more than one Thurm app is connected and none has shown this pane since: \
                  show it in the one whose clipboard to use"
                     .into(),
@@ -576,20 +592,24 @@ impl Daemon {
     }
 }
 
-/// Of the desktop UIs that can answer (`candidates`: id, and whether it is verified as this
-/// daemon's own app, see `ext::peer_is_our_app`), the one to ask: the one that focused the pane
-/// `last`, else the only one there is: with several and none of them the last to show the pane,
-/// none, rather than the clipboard of a Mac the user is not at. A verified app goes before every
-/// other client, so another program saying it is a UI cannot take the app's questions; a daemon
-/// that cannot verify its app (on a remote host, reached through ssh or the tailnet) verifies
-/// none and goes by focus alone.
-fn pick_ui(last: Option<u64>, candidates: &[(u64, bool)], only_verified: bool) -> Option<u64> {
+fn eligible_ids(candidates: &[(u64, bool)], only_verified: bool) -> Vec<u64> {
     let any_verified = only_verified || candidates.iter().any(|&(_, v)| v);
-    let eligible: Vec<u64> = candidates
+    candidates
         .iter()
         .filter(|&&(_, v)| v || !any_verified)
         .map(|&(id, _)| id)
-        .collect();
+        .collect()
+}
+
+/// Of the UIs that can answer (`candidates`: id, and whether it is verified as this
+/// daemon's own app or an opted-in trusted mobile client), the one to ask: the one that focused
+/// the pane `last`, else the only one there is: with several and none of them the last to show
+/// the pane, none, rather than the clipboard of a device the user is not at. A verified app goes
+/// before every other client, so another program saying it is a UI cannot take the app's
+/// questions; a daemon that cannot verify its app (on a remote host, reached through ssh or the
+/// tailnet) verifies none and goes by focus alone.
+fn pick_ui(last: Option<u64>, candidates: &[(u64, bool)], only_verified: bool) -> Option<u64> {
+    let eligible = eligible_ids(candidates, only_verified);
     match (last.filter(|id| eligible.contains(id)), eligible.as_slice()) {
         (Some(id), _) => Some(id),
         (None, [only]) => Some(*only),
@@ -597,12 +617,12 @@ fn pick_ui(last: Option<u64>, candidates: &[(u64, bool)], only_verified: bool) -
     }
 }
 
-/// Whether `c` is a desktop UI a clipboard tool's request may go to: an app with
-/// `clip-query`, not a phone.
+/// Whether `c` is a desktop UI or opted-in mobile client a clipboard tool's request or OSC 52
+/// read may go to: requires `clip-query` and either desktop `ui` or trusted `mobile-clipboard`.
 pub(super) fn shares_clipboard(c: &Client) -> bool {
-    c.ui.load(Ordering::Relaxed)
-        && !c.mobile.load(Ordering::Relaxed)
-        && c.clip_query.load(Ordering::Relaxed)
+    c.clip_query.load(Ordering::Relaxed)
+        && ((c.ui.load(Ordering::Relaxed) && !c.mobile.load(Ordering::Relaxed))
+            || (c.mobile.load(Ordering::Relaxed) && c.mobile_clipboard.load(Ordering::Relaxed)))
 }
 
 #[cfg(test)]
@@ -780,6 +800,7 @@ mod tests {
             pick_ui(Some(4), &[(2, true), (4, true), (5, false)], false),
             Some(4)
         );
+        assert_eq!(super::eligible_ids(&[(2, true), (3, true)], true), vec![2, 3]);
     }
 
     #[test]

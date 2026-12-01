@@ -248,6 +248,12 @@ pub const CLIP_MAX: usize = 32 * 1024 * 1024;
 /// The daemon spools terminal clipboard copies ([`Event::ClipboardSpoolReady`]) and serves
 /// chunked reads via [`Request::ClipboardReadChunk`] / [`Response::ClipboardChunk`].
 pub const CAP_CLIP_SPOOL: &str = "clip-spool";
+/// Sent by a mobile client ([`CAP_MOBILE`]) that opts into clipboard copy delivery
+/// ([`Event::ClipboardStore`], [`Event::ClipboardSpoolReady`]), OSC 52 read replies
+/// ([`Event::ClipboardRequest`], [`Request::ClipboardReply`]), and clipboard tool queries/writes
+/// ([`Event::ClipboardQuery`], [`Event::ClipboardWrite`], [`Request::ClipboardAnswer`]) while
+/// keeping `Hello.ui = false`. Intentionally omitted from [`CAPABILITIES`].
+pub const CAP_MOBILE_CLIPBOARD: &str = "mobile-clipboard";
 /// Payloads up to this byte length are delivered inline in [`Event::ClipboardSpoolReady`].
 pub const CLIP_SPOOL_INLINE_MAX: usize = 48 * 1024;
 /// Default chunk size when [`Request::ClipboardReadChunk::max_bytes`] is `0`.
