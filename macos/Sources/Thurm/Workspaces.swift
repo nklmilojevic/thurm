@@ -150,6 +150,14 @@ final class Workspace {
         syncingHiddenTabs = false
     }
 
+    /// Updates `hiddenTabs[index]` from its live `cachedTabs[index]` without invalidating `cachedTabs`.
+    func syncCachedTab(at index: Int) {
+        guard let cached = cachedTabs, cached.indices.contains(index), hiddenTabs.indices.contains(index) else { return }
+        syncingHiddenTabs = true
+        hiddenTabs[index] = cached[index].tabLayout()
+        syncingHiddenTabs = false
+    }
+
     /// Removes any single-pane tab holding only `pane`, preserving `cachedTabs` for remaining tabs.
     func removeSinglePaneTab(_ pane: PaneKey) -> Bool {
         let before = hiddenTabs.count
@@ -316,7 +324,231 @@ extension SessionManager {
     /// The workspace showing `pane`, or holding it in a hidden tab.
     func workspace(containing pane: PaneKey) -> Workspace? {
         if let t = tab(for: pane) { return workspace(t.workspaceID) }
-        return workspaces.first { $0.hiddenTabs.contains { $0.panes.contains(pane) } }
+        return hiddenTabLocation(for: pane)?.workspace
+    }
+
+    /// Locates `pane` inside an unshown workspace's hidden/cached tabs.
+    func hiddenTabLocation(for pane: PaneKey) -> (workspace: Workspace, index: Int)? {
+        for ws in workspaces where !isShown(ws) {
+            if let cached = ws.cachedTabs,
+               let idx = cached.firstIndex(where: { $0.content.contains(pane) }) {
+                return (ws, idx)
+            }
+            if let idx = ws.hiddenTabs.firstIndex(where: { $0.panes.contains(pane) }) {
+                return (ws, idx)
+            }
+        }
+        return nil
+    }
+
+    /// Mutates a tab in a hidden workspace (updating `cachedTabs` in place when warm, or
+    /// `hiddenTabs` directly otherwise) without forcing the workspace onto screen.
+    func mutateHiddenTab(in ws: Workspace, at index: Int,
+                         cachedAction: (TabItem) -> Void,
+                         layoutAction: (inout TabLayout) -> Void) {
+        if let cached = ws.cachedTabs, cached.indices.contains(index) {
+            cachedAction(cached[index])
+            ws.syncCachedTab(at: index)
+        } else if ws.hiddenTabs.indices.contains(index) {
+            var tab = ws.hiddenTabs[index]
+            layoutAction(&tab)
+            ws.hiddenTabs[index] = tab
+        }
+        refreshSidebars()
+    }
+
+    func splitHiddenTab(in ws: Workspace, at index: Int, target: PaneKey, newPane: PaneKey,
+                        direction: SplitDirName, share: CGFloat? = nil, takeFocus: Bool = true) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.split(target: target, newPane: newPane, direction: direction,
+                              share: share, takeFocus: takeFocus)
+        }, layoutAction: { tab in
+            var node = SplitNode(layout: tab.root)
+            let anchor = node.contains(target) ? target : (node.panes.first ?? target)
+            node = node.inserting(newPane, at: anchor, direction: direction, share: share ?? 0.5)
+            if share == nil && config.autoBalance { node = node.equalized() }
+            tab.root = node.layoutNode
+            tab.zoomed = nil
+            if takeFocus { tab.focused = newPane.id }
+        })
+    }
+
+    func equalizeHiddenTab(in ws: Workspace, at index: Int) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.equalize()
+        }, layoutAction: { tab in
+            tab.root = SplitNode(layout: tab.root).equalized().layoutNode
+        })
+    }
+
+    func setHiddenTabTitle(in ws: Workspace, at index: Int, title: String?) {
+        let normalized = (title?.isEmpty ?? true) ? nil : title
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.titleOverride = normalized
+        }, layoutAction: { tab in
+            tab.title = normalized
+        })
+    }
+
+    func zoomHiddenTab(in ws: Workspace, at index: Int, pane: PaneKey, on: Bool?) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.zoom(pane, on)
+        }, layoutAction: { tab in
+            if var floating = tab.floating, let i = floating.firstIndex(where: { $0.pane == pane }) {
+                let next = on ?? !floating[i].zoomed
+                floating[i].zoomed = next
+                if next {
+                    floating[i].minimized = false
+                    tab.floatingHidden = nil
+                    tab.focused = pane.id
+                }
+                tab.floating = floating
+                return
+            }
+            guard tab.root.panes.contains(pane) else { return }
+            let wantZoom = on ?? (tab.zoomed != pane.id)
+            if wantZoom {
+                guard tab.root.panes.count > 1 else { return }
+                tab.zoomed = pane.id
+                tab.focused = pane.id
+            } else {
+                tab.zoomed = nil
+            }
+        })
+    }
+
+    func floatHiddenTab(in ws: Workspace, at index: Int, pane: PaneKey, on: Bool?) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.setFloating(pane, on)
+        }, layoutAction: { tab in
+            var floating = tab.floating ?? []
+            if let fi = floating.firstIndex(where: { $0.pane == pane }) {
+                guard on != true else { return }
+                let card = floating.remove(at: fi)
+                var node = SplitNode(layout: tab.root)
+                let anchor = node.panes.first ?? pane
+                node = node.inserting(card.pane, at: anchor, direction: .right)
+                if config.autoBalance { node = node.equalized() }
+                tab.root = node.layoutNode
+                tab.floating = floating.isEmpty ? nil : floating
+                if floating.isEmpty { tab.floatingHidden = nil }
+                tab.focused = pane.id
+            } else {
+                guard on != false, tab.root.panes.count > 1,
+                      var rest = SplitNode(layout: tab.root).removing(pane) else { return }
+                if config.autoBalance { rest = rest.equalized() }
+                if tab.zoomed == pane.id { tab.zoomed = nil }
+                let def = FloatingGeometry.defaultFraction(index: floating.count)
+                floating.append(FloatingPane(pane: pane, frame: [def.minX, def.minY, def.width, def.height].map(Double.init)))
+                tab.root = rest.layoutNode
+                tab.floating = floating
+                tab.floatingHidden = nil
+                tab.focused = pane.id
+            }
+        })
+    }
+
+    func openFloatingInHiddenTab(in ws: Workspace, at index: Int, pane: PaneKey,
+                                 place: FloatPlace?, takeFocus: Bool, minimized: Bool) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.addNewFloating(pane, place: place, takeFocus: takeFocus, minimized: minimized)
+        }, layoutAction: { tab in
+            guard !tab.panes.contains(pane) else { return }
+            var floating = tab.floating ?? []
+            let def = FloatingGeometry.defaultFraction(index: floating.count)
+            let frame: [Double]
+            let cells: CardCells?
+            if case let .fraction(r) = place {
+                frame = [r.minX, r.minY, r.width, r.height].map(Double.init)
+                cells = nil
+            } else if case let .cells(_, _, _, size) = place {
+                frame = [def.minX, def.minY, def.width, def.height].map(Double.init)
+                cells = size
+            } else {
+                frame = [def.minX, def.minY, def.width, def.height].map(Double.init)
+                cells = nil
+            }
+            floating.append(FloatingPane(pane: pane, frame: frame, cells: cells, minimized: minimized))
+            tab.floating = floating
+            if !minimized { tab.floatingHidden = nil }
+            if takeFocus && !minimized { tab.focused = pane.id }
+        })
+    }
+
+    func minimizeHiddenTab(in ws: Workspace, at index: Int, pane: PaneKey,
+                           minimized: Bool, place: FloatPlace?) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.minimize(pane, minimized, at: place)
+        }, layoutAction: { tab in
+            if minimized && !((tab.floating ?? []).contains { $0.pane == pane }) {
+                guard tab.root.panes.count > 1,
+                      var rest = SplitNode(layout: tab.root).removing(pane) else { return }
+                if config.autoBalance { rest = rest.equalized() }
+                if tab.zoomed == pane.id { tab.zoomed = nil }
+                var floating = tab.floating ?? []
+                let def = FloatingGeometry.defaultFraction(index: floating.count)
+                let frame: [Double]
+                let cells: CardCells?
+                if case let .fraction(r) = place {
+                    frame = [r.minX, r.minY, r.width, r.height].map(Double.init)
+                    cells = nil
+                } else if case let .cells(_, _, _, size) = place {
+                    frame = [def.minX, def.minY, def.width, def.height].map(Double.init)
+                    cells = size
+                } else {
+                    frame = [def.minX, def.minY, def.width, def.height].map(Double.init)
+                    cells = nil
+                }
+                floating.append(FloatingPane(pane: pane, frame: frame, cells: cells, minimized: true))
+                tab.root = rest.layoutNode
+                tab.floating = floating
+                if tab.focused == pane.id, let first = tab.root.panes.first { tab.focused = first.id }
+                return
+            }
+            guard var floating = tab.floating, let i = floating.firstIndex(where: { $0.pane == pane }) else { return }
+            floating[i].minimized = minimized
+            if case let .fraction(r) = place {
+                floating[i].frame = [r.minX, r.minY, r.width, r.height].map(Double.init)
+                floating[i].cells = nil
+            } else if case let .cells(_, _, _, size) = place {
+                floating[i].cells = size
+            }
+            if !minimized {
+                tab.floatingHidden = nil
+                tab.focused = pane.id
+            } else if tab.focused == pane.id, let first = tab.root.panes.first {
+                tab.focused = first.id
+            }
+            tab.floating = floating
+        })
+    }
+
+    func placeHiddenTab(in ws: Workspace, at index: Int, pane: PaneKey, place: FloatPlace) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.placeFloating(pane, at: place)
+        }, layoutAction: { tab in
+            if !((tab.floating ?? []).contains { $0.pane == pane }) {
+                guard tab.root.panes.count > 1,
+                      var rest = SplitNode(layout: tab.root).removing(pane) else { return }
+                if config.autoBalance { rest = rest.equalized() }
+                if tab.zoomed == pane.id { tab.zoomed = nil }
+                var floating = tab.floating ?? []
+                let def = FloatingGeometry.defaultFraction(index: floating.count)
+                floating.append(FloatingPane(pane: pane, frame: [def.minX, def.minY, def.width, def.height].map(Double.init)))
+                tab.root = rest.layoutNode
+                tab.floating = floating
+            }
+            guard var floating = tab.floating, let i = floating.firstIndex(where: { $0.pane == pane }) else { return }
+            if case let .fraction(r) = place {
+                floating[i].frame = [r.minX, r.minY, r.width, r.height].map(Double.init)
+                floating[i].cells = nil
+            } else if case let .cells(_, _, _, size) = place {
+                floating[i].cells = size
+            }
+            floating[i].minimized = false
+            tab.floating = floating
+            tab.floatingHidden = nil
+        })
     }
 
     var currentWorkspace: Workspace? {

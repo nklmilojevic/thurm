@@ -96,6 +96,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_CLIP_SPOOL,
     CAP_PUSH_RULES,
     CAP_PUSH_START,
+    CAP_UI_WINDOW,
+    CAP_LAYOUT_SYNC,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -196,6 +198,20 @@ pub const UI_TOO_OLD: &str = "the Thurm app is too old for this; update it";
 /// Sent only by the iOS app: it gets notifications like a desktop UI, but takes no UI commands
 /// and does not count as an open window.
 pub const CAP_MOBILE: &str = "mobile";
+
+/// Sent by a remote-workspace tunnel that mirrors pane state, notifications, ports, and clipboard
+/// events for a remote daemon without owning or persisting layouts on that daemon. The daemon
+/// still delivers events to the client, while `CheckUi`, `Request::Ui`, `layout_ui`, and
+/// `ApplyLayout` ignore it.
+pub const CAP_PASSIVE_UI: &str = "passive-ui";
+
+/// The daemon accepts [`Request::SetUiWindow`] so a desktop client can report whether it
+/// currently has at least one regular open window.
+pub const CAP_UI_WINDOW: &str = "ui-window";
+
+/// The daemon tracks a monotonic layout revision and answers [`Request::GetLayoutVersioned`] and
+/// [`Request::SetLayoutIfMatch`] for conflict-free layout synchronization.
+pub const CAP_LAYOUT_SYNC: &str = "layout-sync";
 
 /// Sent only by the iOS app, besides [`CAP_MOBILE`]: it shows a pane full-screen and pages
 /// between panes, so a pane it sizes keeps that size against other clients' `Resize` until it
@@ -794,6 +810,20 @@ pub enum Request {
         device: String,
         rules: PushRules,
     },
+    /// Report whether an active desktop UI client currently has at least one regular open window.
+    /// Requires [`CAP_UI_WINDOW`].
+    SetUiWindow {
+        open: bool,
+    },
+    /// Return the current sanitized layout along with its monotonic revision counter.
+    /// Requires [`CAP_LAYOUT_SYNC`].
+    GetLayoutVersioned,
+    /// Atomically replace the stored layout only when the daemon's current revision matches
+    /// `expected_rev`. Answers [`Response::LayoutUpdate`]. Requires [`CAP_LAYOUT_SYNC`].
+    SetLayoutIfMatch {
+        json: String,
+        expected_rev: u64,
+    },
 }
 
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
@@ -1020,6 +1050,17 @@ pub enum Response {
         #[serde(with = "bytes")]
         data: Vec<u8>,
         eof: bool,
+    },
+    /// Sanitized layout JSON and monotonic revision counter for [`Request::GetLayoutVersioned`].
+    LayoutVersioned {
+        json: Option<String>,
+        rev: u64,
+    },
+    /// Compare-and-swap layout update result for [`Request::SetLayoutIfMatch`].
+    LayoutUpdate {
+        applied: bool,
+        rev: u64,
+        json: Option<String>,
     },
 }
 
@@ -2723,5 +2764,66 @@ mod tests {
             back,
             ServerMessage::Event(Event::AgentStream(d)) if d == delta
         ));
+    }
+
+    #[test]
+    fn layout_sync_and_ui_window_roundtrips() {
+        assert!(!CAPABILITIES.contains(&CAP_PASSIVE_UI));
+        assert!(CAPABILITIES.contains(&CAP_UI_WINDOW));
+        assert!(CAPABILITIES.contains(&CAP_LAYOUT_SYNC));
+
+        let reqs = [
+            Request::SetUiWindow { open: false },
+            Request::GetLayoutVersioned,
+            Request::SetLayoutIfMatch {
+                json: r#"{"windows":[]}"#.into(),
+                expected_rev: 7,
+            },
+        ];
+        for (i, req) in reqs.iter().enumerate() {
+            let json = serde_json::to_string(req).unwrap();
+            let parsed: Request = serde_json::from_str(&json).unwrap();
+            let bytes = postcard::to_allocvec(&Envelope {
+                id: i as u64 + 1,
+                request: parsed,
+            })
+            .unwrap();
+            let back: Envelope = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(serde_json::to_string(&back.request).unwrap(), json);
+        }
+
+        let resps = [
+            Response::LayoutVersioned {
+                json: Some(r#"{"windows":[]}"#.into()),
+                rev: 4,
+            },
+            Response::LayoutVersioned { json: None, rev: 0 },
+            Response::LayoutUpdate {
+                applied: true,
+                rev: 5,
+                json: None,
+            },
+            Response::LayoutUpdate {
+                applied: false,
+                rev: 6,
+                json: Some(r#"{"windows":[]}"#.into()),
+            },
+        ];
+        for (i, resp) in resps.iter().enumerate() {
+            let json = serde_json::to_string(resp).unwrap();
+            let parsed: Response = serde_json::from_str(&json).unwrap();
+            let bytes = postcard::to_allocvec(&ServerMessage::Response {
+                id: i as u64 + 1,
+                result: Ok(parsed),
+            })
+            .unwrap();
+            let ServerMessage::Response {
+                result: Ok(back), ..
+            } = postcard::from_bytes(&bytes).unwrap()
+            else {
+                panic!("expected response");
+            };
+            assert_eq!(serde_json::to_string(&back).unwrap(), json);
+        }
     }
 }

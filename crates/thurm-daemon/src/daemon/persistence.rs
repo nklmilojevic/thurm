@@ -2,6 +2,31 @@
 
 use super::*;
 
+/// Generates a monotonic non-zero epoch-based layout revision on restore or handoff adoption so
+/// a restarted/upgraded daemon never reuses low revisions (e.g. `1`) a stale client might hold.
+pub(super) fn next_layout_epoch_rev() -> u64 {
+    static LAST_EPOCH_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        .min(u64::MAX as u128) as u64;
+    let floor = now.max(2);
+    let mut prev = LAST_EPOCH_REV.load(Ordering::Relaxed);
+    loop {
+        let next = floor.max(prev.saturating_add(1));
+        match LAST_EPOCH_REV.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 /// Whether `exe` is the `thurm` CLI (by name: see [`Client::is_local_cli`]).
 pub(super) fn is_cli_executable(exe: &std::path::Path) -> bool {
     exe.file_name().is_some_and(|n| n == "thurm")
@@ -65,8 +90,21 @@ impl Daemon {
 
     /// The layout without the panes that are gone, except those in `keep`.
     pub(super) fn sanitized_layout(&self, keep: &[Arc<Pane>]) -> Option<String> {
-        let raw = self.layout.lock().clone()?;
-        let mut layout: Layout = serde_json::from_str(&raw).ok()?;
+        let raw = self.layout.lock().json.clone()?;
+        self.sanitize_layout_raw(&raw, keep)
+    }
+
+    pub(super) fn sanitized_layout_versioned(&self, keep: &[Arc<Pane>]) -> (Option<String>, u64) {
+        let (raw, rev) = {
+            let store = self.layout.lock();
+            (store.json.clone(), store.rev)
+        };
+        let json = raw.and_then(|r| self.sanitize_layout_raw(&r, keep));
+        (json, rev)
+    }
+
+    pub(super) fn sanitize_layout_raw(&self, raw: &str, keep: &[Arc<Pane>]) -> Option<String> {
+        let mut layout: Layout = serde_json::from_str(raw).ok()?;
         let panes = self.panes.lock();
         layout.retain_panes(&|id| panes.contains_key(&id) || keep.iter().any(|p| p.id == id));
         serde_json::to_string(&layout).ok()
@@ -264,12 +302,17 @@ impl Daemon {
                 osc_7577_discard: st.term.osc_7577_discard(),
             });
         }
+        let (layout, layout_rev) = {
+            let g = self.layout.lock();
+            (g.json.clone(), g.rev)
+        };
         upgrade::Handoff {
             version: upgrade::HANDOFF_VERSION,
             listener_fd,
             lock_fd: None,
             log_to_file,
-            layout: self.layout.lock().clone(),
+            layout,
+            layout_rev,
             next_pane_id: self.next_pane.load(Ordering::Relaxed),
             restored: self.restored.load(Ordering::Relaxed),
             panes,
@@ -396,7 +439,14 @@ impl Daemon {
             }
         }
         self.next_pane.fetch_max(h.next_pane_id, Ordering::Relaxed);
-        *self.layout.lock() = h.layout;
+        let rev = if h.layout.is_some() || h.layout_rev > 0 {
+            h.layout_rev
+                .saturating_add(1)
+                .max(next_layout_epoch_rev())
+        } else {
+            0
+        };
+        *self.layout.lock() = LayoutStore { json: h.layout, rev };
         self.restored.store(h.restored, Ordering::Relaxed);
         self.loading.store(false, Ordering::Relaxed);
         log::info!("adopted {adopted} panes from the previous daemon");
@@ -853,7 +903,15 @@ impl Daemon {
         }
         self.next_pane
             .fetch_max(snap.next_pane_id, Ordering::Relaxed);
-        *self.layout.lock() = snap.layout;
+        let rev = if snap.layout.is_some() {
+            next_layout_epoch_rev()
+        } else {
+            0
+        };
+        *self.layout.lock() = LayoutStore {
+            json: snap.layout,
+            rev,
+        };
         self.loading.store(false, Ordering::Relaxed);
         if restored > 0 {
             self.restored.store(true, Ordering::Relaxed);

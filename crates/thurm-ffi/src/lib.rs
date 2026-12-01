@@ -856,7 +856,9 @@ pub unsafe extern "C" fn thurm_connect_socket(
 
 /// What a remote connection says in `Hello` besides the build's capabilities. Both tailnet
 /// relays and desktop ssh tunnels (`-o Compression=no`) leave compression to the inner protocol
-/// (`CAP_DEFLATE`), and the desktop app hears a remote host's ports to forward them.
+/// (`CAP_DEFLATE`), the desktop app hears a remote host's ports to forward them, and
+/// [`CAP_PASSIVE_UI`] marks the tunnel as a passive monitor that does not own layouts on the
+/// remote daemon.
 fn remote_capabilities() -> &'static [&'static str] {
     #[cfg(feature = "desktop")]
     {
@@ -864,11 +866,12 @@ fn remote_capabilities() -> &'static [&'static str] {
             thurm_proto::CAP_DEFLATE,
             thurm_proto::CAP_DEFLATE_V2,
             thurm_proto::CAP_PORT_EVENTS,
+            thurm_proto::CAP_PASSIVE_UI,
         ]
     }
     #[cfg(not(feature = "desktop"))]
     {
-        &[]
+        &[thurm_proto::CAP_PASSIVE_UI]
     }
 }
 
@@ -5623,6 +5626,7 @@ mod tests {
             let caps = remote_capabilities();
             assert!(caps.contains(&thurm_proto::CAP_DEFLATE));
             assert!(caps.contains(&thurm_proto::CAP_PORT_EVENTS));
+            assert!(caps.contains(&thurm_proto::CAP_PASSIVE_UI));
         }
 
         let dir = std::env::temp_dir().join(format!("thurm-ffi-rcaps-{}", std::process::id()));
@@ -5673,6 +5677,10 @@ mod tests {
         assert!(!client.is_null());
         let seen = caps_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         let _ = &seen;
+        assert!(
+            seen.iter().any(|c| c == thurm_proto::CAP_PASSIVE_UI),
+            "{seen:?}"
+        );
         #[cfg(feature = "desktop")]
         {
             assert!(seen.iter().any(|c| c == thurm_proto::CAP_DEFLATE), "{seen:?}");

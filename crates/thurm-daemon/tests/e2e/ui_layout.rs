@@ -380,3 +380,100 @@ fn focus_history_and_pane_modes() {
     };
     assert_eq!(h.iter().map(|r| r.pane).collect::<Vec<_>>(), vec![a]);
 }
+
+#[test]
+fn passive_ui_and_versioned_layout_sync_e2e() {
+    let env = Env::new("passive-ui-sync");
+    let _d = env.start();
+
+    // Connect a passive UI tunnel (`CAP_PASSIVE_UI` + `ui: true`) and a non-UI caller.
+    let mut passive = ui_with(&env, &[CAP_ACTIVE_SIZE, CAP_UI_LAYOUT, CAP_PASSIVE_UI]);
+    let caller = Client::connect(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "e2e-caller",
+            ui: false,
+        },
+        |_| {},
+        || {},
+    )
+    .expect("connect non-ui caller");
+    let pane = create(&caller, &env.dir);
+
+    assert!(caller.request(Request::CheckUi).is_err());
+    assert!(
+        caller
+            .request(Request::Ui(UiCommand::Split {
+                target: Some(pane),
+                pane,
+                dir: SplitDir::Right,
+            }))
+            .is_err()
+    );
+
+    // Passive UI still receives PaneRead / Notify broadcasts.
+    let _ = send(&mut passive, 2, Request::PaneInfo { pane }).unwrap();
+    caller
+        .request(Request::SetLayout {
+            json: serde_json::to_string(&Layout {
+                windows: vec![WindowLayout {
+                    tabs: vec![TabLayout {
+                        title: Some("sync-test".into()),
+                        root: LayoutNode::local(pane),
+                        focused: pane,
+                        zoomed: None,
+                        handoff: None,
+                        wall: None,
+                        floating: Vec::new(),
+                        floating_hidden: false,
+                        pinned: false,
+                    }],
+                    workspace: 1,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+            .unwrap(),
+        })
+        .unwrap();
+
+    // Passive UI receives LayoutChanged broadcast from peer SetLayout.
+    passive
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut saw_layout_changed = false;
+    for _ in 0..8 {
+        if let Ok(Some(frame)) = codec::read_frame(&mut passive)
+            && matches!(
+                codec::decode::<ServerMessage>(&frame),
+                Ok(ServerMessage::Event(Event::LayoutChanged))
+            )
+        {
+            saw_layout_changed = true;
+            break;
+        }
+    }
+    assert!(saw_layout_changed);
+
+    // CAS roundtrip over live daemon socket.
+    let Response::LayoutVersioned { json, rev } =
+        caller.request(Request::GetLayoutVersioned).unwrap()
+    else {
+        panic!("expected LayoutVersioned");
+    };
+    assert_eq!(rev, 1);
+    assert!(json.is_some());
+
+    let Response::LayoutUpdate { applied, rev, .. } = caller
+        .request(Request::SetLayoutIfMatch {
+            json: json.unwrap(),
+            expected_rev: 0,
+        })
+        .unwrap()
+    else {
+        panic!("expected LayoutUpdate");
+    };
+    assert!(!applied);
+    assert_eq!(rev, 1);
+}

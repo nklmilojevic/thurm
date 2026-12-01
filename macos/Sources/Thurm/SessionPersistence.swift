@@ -7,7 +7,7 @@ extension SessionManager {
     func restoreSession() {
         // Nothing is changed (or saved over the daemon's layout) unless both answered: a failed
         // request is not an empty session.
-        guard let infos = fetchPanes(), let saved = fetchLayout() else {
+        guard let infos = fetchPanes(), let fetched = fetchLayoutVersioned() else {
             restoreFailures += 1
             tlog("restoring the session failed (\(restoreFailures))")
             if let delay = SessionReconnectPolicy.restoreRetryDelay(failureCount: restoreFailures) {
@@ -24,6 +24,8 @@ extension SessionManager {
             }
             return
         }
+        let saved = fetched.layout
+        layoutRevision = fetched.rev
         restoreFailures = 0
         panes = panes.filter { $0.key.isRemote }
         for info in infos { panes[info.key] = info }
@@ -80,6 +82,7 @@ extension SessionManager {
         sessionReady = true
         prewarmHiddenWorkspaces()
         TailscaleService.shared.refresh()
+        syncUiWindowState(force: true)
         saveLayoutNow(force: true)
         focusChanged()
         onSessionReady?()
@@ -206,22 +209,357 @@ extension SessionManager {
 
     /// Sends the layout to the daemon when it changed (or always with `force`).
     func saveLayoutNow(force: Bool = false, blocking: Bool = false) {
-        guard sessionReady, Core.shared.isConnected else { return }
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(debouncedSave), object: nil)
+        guard sessionReady, !isReconcilingExternalLayout else { return }
+        if let hook = onLayoutSaveForTesting {
+            guard let json = buildLayout().jsonString() else { return }
+            if !force && json == lastLayoutJSON { return }
+            lastLayoutJSON = json
+            hook(json, force, blocking)
+            return
+        }
+        guard Core.shared.isConnected else { return }
         guard let json = buildLayout().jsonString() else { return }
         if !force && json == lastLayoutJSON { return }
         lastLayoutJSON = json
-        let request: [String: Any] = ["SetLayout": ["json": json]]
         if blocking {
             // At quit: a daemon that stopped answering must not hold up Quit (or an update).
-            Core.shared.request(object: request, timeout: 3)
+            Core.shared.request(object: ["SetLayout": ["json": json]], timeout: 3)
+            return
+        }
+        guard Core.shared.hasCapability(localHost, "layout-sync") else {
+            Core.shared.send(object: ["SetLayout": ["json": json]])
+            return
+        }
+        if layoutSaveInFlight {
+            pendingLayoutSave = true
+            return
+        }
+        sendVersionedLayoutSave(json: json)
+    }
+
+    private func sendVersionedLayoutSave(json: String) {
+        layoutSaveInFlight = true
+        let epoch = Core.shared.connectionEpoch(for: localHost)
+        let expectedRev = layoutRevision
+        Core.shared.requestAsync(
+            object: ["SetLayoutIfMatch": ["json": json, "expected_rev": expectedRev]],
+            host: localHost,
+            timeout: 5
+        ) { [weak self] resp in
+            guard let self else { return }
+            self.layoutSaveInFlight = false
+            guard self.sessionReady, Core.shared.isConnected(localHost),
+                  Core.shared.connectionEpoch(for: localHost) == epoch else {
+                self.lastLayoutJSON = nil
+                self.pendingLayoutSave = false
+                self.pendingExternalLayoutSync = false
+                return
+            }
+            self.handleVersionedLayoutSaveResult(resp: resp, expectedRev: expectedRev)
+        }
+    }
+
+    func handleVersionedLayoutSaveResult(resp: Any?, expectedRev: UInt64) {
+        if let v = JSON.variant(resp), v.name == "LayoutUpdate",
+           let d = v.payload as? [String: Any] {
+            let applied = jsonBool(d["applied"]) ?? false
+            let rev = jsonUInt64(d["rev"]) ?? expectedRev
+            if applied {
+                layoutRevision = max(layoutRevision, rev)
+                if pendingLayoutSave {
+                    pendingLayoutSave = false
+                    saveLayoutNow(force: true)
+                } else if pendingExternalLayoutSync {
+                    pendingExternalLayoutSync = false
+                    syncExternalLayout()
+                }
+            } else {
+                pendingLayoutSave = false
+                pendingExternalLayoutSync = false
+                if let currentJSON = jsonString(d["json"]),
+                   let layout = Layout.from(json: currentJSON) {
+                    reconcileExternalLayout(layout, revision: rev)
+                } else {
+                    if rev > layoutRevision { layoutRevision = rev }
+                    lastLayoutJSON = nil
+                    syncExternalLayout()
+                }
+            }
+            return
+        }
+        // Failed, timed-out, or unrecognized SetLayoutIfMatch: clear lastLayoutJSON so later
+        // non-forced saves retry, and immediately replay any coalesced pending save.
+        lastLayoutJSON = nil
+        let retry = pendingLayoutSave
+        pendingLayoutSave = false
+        if retry {
+            saveLayoutNow(force: true)
+        } else if pendingExternalLayoutSync {
+            pendingExternalLayoutSync = false
+            syncExternalLayout()
+        }
+    }
+
+    /// Triggered by `Event::LayoutChanged` from `localHost` (excluding self-echoes): fetches
+    /// and reconciles external layout updates without clobbering them on the next timer tick.
+    func handleExternalLayoutChanged() {
+        guard sessionReady, Core.shared.isConnected(localHost) else { return }
+        if layoutSaveInFlight || layoutFetchInFlight {
+            pendingExternalLayoutSync = true
+            return
+        }
+        syncExternalLayout()
+    }
+
+    private func syncExternalLayout() {
+        guard sessionReady, Core.shared.isConnected(localHost), !layoutFetchInFlight else { return }
+        layoutFetchInFlight = true
+        let epoch = Core.shared.connectionEpoch(for: localHost)
+        let versioned = Core.shared.hasCapability(localHost, "layout-sync")
+        let req = versioned ? "\"GetLayoutVersioned\"" : "\"GetLayout\""
+        Core.shared.requestAsync(object: JSON.decode(req) ?? req, host: localHost, timeout: 5) { [weak self] resp in
+            guard let self else { return }
+            self.layoutFetchInFlight = false
+            guard self.sessionReady, Core.shared.isConnected(localHost),
+                  Core.shared.connectionEpoch(for: localHost) == epoch else {
+                self.pendingExternalLayoutSync = false
+                return
+            }
+            if versioned {
+                if let v = JSON.variant(resp), v.name == "LayoutVersioned",
+                   let d = v.payload as? [String: Any] {
+                    let rev = jsonUInt64(d["rev"]) ?? self.layoutRevision
+                    if let currentJSON = jsonString(d["json"]),
+                       let layout = Layout.from(json: currentJSON) {
+                        self.reconcileExternalLayout(layout, revision: rev)
+                    } else if rev > self.layoutRevision {
+                        self.layoutRevision = rev
+                    }
+                }
+            } else if let v = JSON.variant(resp), v.name == "Layout",
+                      let currentJSON = v.payload as? String,
+                      let layout = Layout.from(json: currentJSON) {
+                self.reconcileExternalLayout(layout, revision: nil)
+            }
+            if self.pendingExternalLayoutSync && !self.layoutSaveInFlight {
+                self.pendingExternalLayoutSync = false
+                self.syncExternalLayout()
+            }
+        }
+    }
+
+    /// Reconciles an external `Layout` (e.g. from mobile/CLI `SetLayout`) into live windows and
+    /// hidden workspaces without scheduling an echo `SetLayout`.
+    func reconcileExternalLayout(_ incoming: Layout, revision: UInt64?) {
+        if let revision {
+            guard revision > layoutRevision else { return }
+            layoutRevision = revision
+        }
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(debouncedSave), object: nil)
+        pendingLayoutSave = false
+
+        if Core.shared.isConnected(localHost) {
+            let needed = incoming.windows.flatMap(\.tabs).flatMap(\.panes)
+                + incoming.workspaces.flatMap(\.tabs).flatMap(\.panes)
+            if needed.contains(where: { !$0.isRemote && panes[$0] == nil }),
+               let infos = fetchPanes() {
+                for info in infos { panes[info.key] = info }
+            }
+        }
+
+        isReconcilingExternalLayout = true
+        defer { isReconcilingExternalLayout = false }
+
+        // 1. Update workspace metadata and hidden workspaces from `incoming.workspaces`.
+        for wsLayout in incoming.workspaces {
+            if let existing = workspace(wsLayout.id) {
+                existing.name = wsLayout.name
+                let incomingDate = Date(timeIntervalSince1970: TimeInterval(wsLayout.lastActive))
+                if incomingDate > existing.lastActive { existing.lastActive = incomingDate }
+                if !isShown(existing) {
+                    let clampedSel = wsLayout.tabs.isEmpty ? 0 : min(max(0, wsLayout.selectedTab), wsLayout.tabs.count - 1)
+                    if existing.hiddenTabs != wsLayout.tabs || existing.hiddenSelectedTab != clampedSel {
+                        existing.hiddenTabs = wsLayout.tabs
+                        existing.hiddenSelectedTab = clampedSel
+                    }
+                }
+            } else {
+                workspaces.append(Workspace(layout: wsLayout))
+            }
+        }
+
+        // 2. Reconcile `incoming.windows` against shown controllers (or park in hidden workspaces
+        //    when Mac currently has 0 open windows).
+        var retainedWsIDs = Set(incoming.workspaces.map(\.id))
+            .union(incoming.windows.map(\.workspace).filter { $0 != 0 })
+        if regularControllers.isEmpty {
+            for w in incoming.windows where !w.tabs.isEmpty {
+                let host = w.tabs.first?.focusedKey.host ?? localHost
+                let ws: Workspace
+                if w.workspace != 0 {
+                    ws = ensureWorkspace(id: w.workspace, host: host)
+                } else {
+                    ws = workspaces.first(where: { $0.host == host && !retainedWsIDs.contains($0.id) })
+                        ?? makeWorkspace(host: host)
+                }
+                ws.hiddenTabs = w.tabs
+                ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
+                retainedWsIDs.insert(ws.id)
+            }
         } else {
-            Core.shared.send(object: request)
+            let liveRegular = regularControllers
+            var handledWindows = Set<Int>()
+            for (wi, w) in incoming.windows.enumerated() where !w.tabs.isEmpty {
+                let matchedControllers: [TerminalWindowController]
+                if w.workspace != 0 {
+                    matchedControllers = liveRegular.filter { $0.workspaceID == w.workspace }
+                } else if incoming.windows.count == 1,
+                          let soleWs = liveRegular.first?.workspaceID,
+                          liveRegular.allSatisfy({ $0.workspaceID == soleWs }) {
+                    matchedControllers = liveRegular
+                } else {
+                    matchedControllers = []
+                }
+                guard let firstController = matchedControllers.first else {
+                    if w.workspace != 0 {
+                        let host = w.tabs.first?.focusedKey.host ?? localHost
+                        let ws = ensureWorkspace(id: w.workspace, host: host)
+                        ws.hiddenTabs = w.tabs
+                        ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
+                        retainedWsIDs.insert(ws.id)
+                    }
+                    continue
+                }
+                handledWindows.insert(wi)
+                if firstController.usesSingleWindowTabs && group(of: firstController).count == 1 {
+                    reconcileSidebarController(firstController, with: w)
+                } else {
+                    reconcileNativeControllers(matchedControllers, with: w)
+                }
+            }
+            // Also check if a shown workspace had its tabs updated under `incoming.workspaces`.
+            for wsLayout in incoming.workspaces where !wsLayout.tabs.isEmpty {
+                if let c = liveRegular.first(where: { $0.workspaceID == wsLayout.id }),
+                   !incoming.windows.contains(where: { $0.workspace == wsLayout.id }) {
+                    let synth = WindowLayout(frame: nil, tabs: wsLayout.tabs,
+                                             selectedTab: wsLayout.selectedTab,
+                                             fullscreen: false, workspace: wsLayout.id)
+                    if c.usesSingleWindowTabs && group(of: c).count == 1 {
+                        reconcileSidebarController(c, with: synth)
+                    } else {
+                        reconcileNativeControllers(liveRegular.filter { $0.workspaceID == wsLayout.id }, with: synth)
+                    }
+                }
+            }
+            _ = handledWindows
+        }
+
+        // 3. Remove unshown workspaces that were removed externally.
+        workspaces.removeAll { ws in
+            !isShown(ws) && !retainedWsIDs.contains(ws.id)
+        }
+
+        invalidateLiveTabIndex()
+        refreshSidebars()
+        for c in liveControllers { c.updateTitle() }
+        lastLayoutJSON = buildLayout().jsonString()
+    }
+
+    private func ensureWorkspace(id: UInt64, host: HostId) -> Workspace {
+        if let existing = workspace(id) { return existing }
+        let taken = Set(workspaces.map(\.name))
+        let name = host == localHost
+            ? Codename.make(avoiding: taken)
+            : (taken.contains(host) ? "\(host)-\(Codename.make(avoiding: taken))" : host)
+        let created = Workspace(id: id, name: name, host: host)
+        workspaces.append(created)
+        return created
+    }
+
+    private func reconcileSidebarController(_ c: TerminalWindowController, with windowLayout: WindowLayout) {
+        let oldTabs = c.tabs
+        var usedOld = Set<Int>()
+        var matches: [Int?] = Array(repeating: nil, count: windowLayout.tabs.count)
+        // First pass: exact pane-set match.
+        for (ni, newTab) in windowLayout.tabs.enumerated() {
+            let newSet = Set(newTab.panes)
+            if let oi = oldTabs.indices.first(where: { !usedOld.contains($0) && Set(oldTabs[$0].content.paneIds) == newSet }) {
+                usedOld.insert(oi)
+                matches[ni] = oi
+            }
+        }
+        // Second pass: overlapping panes (splits added or removed).
+        for (ni, newTab) in windowLayout.tabs.enumerated() where matches[ni] == nil {
+            let newSet = Set(newTab.panes)
+            let best = oldTabs.indices
+                .filter { !usedOld.contains($0) }
+                .compactMap { oi -> (Int, Int)? in
+                    let overlap = Set(oldTabs[oi].content.paneIds).intersection(newSet).count
+                    return overlap > 0 ? (oi, overlap) : nil
+                }
+                .max { $0.1 < $1.1 }
+            if let best {
+                usedOld.insert(best.0)
+                matches[ni] = best.0
+            }
+        }
+        // Detach removed tabs and panes moving out of matched tabs before creating/expanding tabs.
+        for oi in oldTabs.indices where !usedOld.contains(oi) {
+            oldTabs[oi].content.detachAll()
+            oldTabs[oi].isClosed = true
+        }
+        for (ni, newTab) in windowLayout.tabs.enumerated() {
+            if let oi = matches[ni] {
+                oldTabs[oi].content.detachRemovedPanes(keeping: Set(newTab.panes))
+            }
+        }
+        var reconciled: [TabItem] = []
+        reconciled.reserveCapacity(windowLayout.tabs.count)
+        for (ni, newTab) in windowLayout.tabs.enumerated() {
+            if let oi = matches[ni] {
+                let existing = oldTabs[oi]
+                existing.titleOverride = newTab.title
+                existing.adopt(newTab)
+                existing.content.applyLayout(newTab)
+                reconciled.append(existing)
+            } else {
+                reconciled.append(TabItem(layout: newTab))
+            }
+        }
+        guard !reconciled.isEmpty else { return }
+        let selIdx = min(max(0, windowLayout.selectedTab), reconciled.count - 1)
+        let sameOrder = reconciled.count == oldTabs.count
+            && zip(reconciled, oldTabs).allSatisfy { $0 === $1 }
+        if sameOrder {
+            if c.selectedTabIndex != selIdx {
+                c.selectTab(reconciled[selIdx], focus: false)
+            }
+            c.updateTitle()
+        } else {
+            _ = c.replaceTabs(reconciled, selectedIndex: selIdx, workspaceID: c.workspaceID)
+        }
+    }
+
+    private func reconcileNativeControllers(_ controllers: [TerminalWindowController], with windowLayout: WindowLayout) {
+        var used = Set<Int>()
+        for newTab in windowLayout.tabs {
+            let newSet = Set(newTab.panes)
+            if let ci = controllers.indices.first(where: { !used.contains($0) && Set(controllers[$0].selectedTab.content.paneIds) == newSet })
+                ?? controllers.indices.first(where: { !used.contains($0) && !Set(controllers[$0].selectedTab.content.paneIds).isDisjoint(with: newSet) }) {
+                used.insert(ci)
+                let tab = controllers[ci].selectedTab
+                tab.titleOverride = newTab.title
+                tab.adopt(newTab)
+                tab.content.applyLayout(newTab)
+                controllers[ci].updateTitle()
+            }
         }
     }
 
     /// Debounced (500 ms) layout save.
     func scheduleLayoutSave() {
-        guard !isTerminating, !isSwitchingWorkspace else { return }
+        guard !isTerminating, !isSwitchingWorkspace, !isReconcilingExternalLayout else { return }
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(debouncedSave), object: nil)
         perform(#selector(debouncedSave), with: nil, afterDelay: 0.5)
     }
