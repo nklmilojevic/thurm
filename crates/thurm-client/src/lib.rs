@@ -136,6 +136,7 @@ fn request_priority(req: &Request, frame_bytes: usize) -> WritePriority {
         }
         Request::WriteTempFile { .. }
         | Request::GitDiff { .. }
+        | Request::GitDiffScoped { .. }
         | Request::AgentStreamPage { .. }
         | Request::ApplyLayout { .. }
         | Request::ClipboardSet { .. }
@@ -152,6 +153,7 @@ fn write_budget(req: &Request, frame_bytes: usize) -> WriteBudget {
         | Request::WriteTempFile { .. }
         | Request::ClipboardReply { .. }
         | Request::GitDiff { .. }
+        | Request::GitDiffScoped { .. }
         | Request::SubscribeAgent { .. }
         | Request::AgentStreamPage { .. }
         | Request::ApplyLayout { .. } => WriteBudget::Bulk,
@@ -5173,6 +5175,46 @@ mod tests {
         assert_eq!(
             write_budget(&Request::GitDiff { pane: 1 }, 64),
             WriteBudget::Bulk
+        );
+        assert_eq!(
+            write_budget(
+                &Request::GitDiffScoped {
+                    pane: 1,
+                    scope: thurm_proto::GitDiffScope::Staged,
+                },
+                64
+            ),
+            WriteBudget::Bulk
+        );
+        assert_eq!(
+            request_priority(
+                &Request::GitDiffScoped {
+                    pane: 1,
+                    scope: thurm_proto::GitDiffScope::Working,
+                },
+                64
+            ),
+            WritePriority::Bulk
+        );
+        assert_eq!(
+            write_budget(
+                &Request::GitCommits {
+                    pane: 1,
+                    limit: Some(20),
+                },
+                64
+            ),
+            WriteBudget::Normal
+        );
+        assert_eq!(
+            request_priority(
+                &Request::GitCommits {
+                    pane: 1,
+                    limit: Some(20),
+                },
+                64
+            ),
+            WritePriority::Normal
         );
         assert_eq!(
             write_budget(

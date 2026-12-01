@@ -9,11 +9,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thurm_proto::{
     AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
-    CAP_AGENT_ACTIVITY, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF, CAP_MOBILE,
-    CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PENDING_PROMPT, CAP_PUSH_RULES,
-    CAP_PUSH_START, CAPABILITIES, Envelope, Event, GitDiff, GitDiffFile, GitFileStatus, GitInfo,
-    PaneActivity, PaneInfo, PaneSize, ProcessInfo, ProgramMatch, ProgramRecord, ProgramState,
-    Progress, ProgressState, PushRules, Request, Response, ServerMessage, codec, ext,
+    CAP_AGENT_ACTIVITY, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF, CAP_GIT_DIFF_SCOPES,
+    CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PENDING_PROMPT, CAP_PUSH_RULES,
+    CAP_PUSH_START, CAPABILITIES, Envelope, Event, GitCommitInfo, GitDiff, GitDiffFile,
+    GitDiffScope, GitFileStatus, GitInfo, PaneActivity, PaneInfo, PaneSize, ProcessInfo,
+    ProgramMatch, ProgramRecord, ProgramState, Progress, ProgressState, PushRules, Request,
+    Response, ServerMessage, codec, ext,
 };
 
 fn assert_keys(value: &Value, expected: &[&str], context: &str) {
@@ -1342,4 +1343,98 @@ fn mobile_ext_ui_and_forwards_wire_and_capability_contract() {
     let reply_v = serde_json::to_value(&reply).unwrap();
     assert_keys(&reply_v, &["id", "result", "error"], "ext::Reply");
     assert_eq!(json_roundtrip(&reply), reply);
+}
+
+#[test]
+fn git_diff_scopes_wire_and_json_contract() {
+    assert_eq!(CAP_GIT_DIFF_SCOPES, "git-diff-scopes");
+    assert!(CAPABILITIES.contains(&CAP_GIT_DIFF_SCOPES));
+
+    let reqs = [
+        r#"{"GitDiffScoped":{"pane":4,"scope":"working"}}"#,
+        r#"{"GitDiffScoped":{"pane":4,"scope":"staged"}}"#,
+        r#"{"GitDiffScoped":{"pane":4,"scope":"unstaged"}}"#,
+        r#"{"GitDiffScoped":{"pane":4,"scope":{"commit":{"rev":null}}}}"#,
+        r#"{"GitDiffScoped":{"pane":4,"scope":{"commit":{"rev":"abc1234"}}}}"#,
+        r#"{"GitCommits":{"pane":4,"limit":25}}"#,
+    ];
+    for (i, raw) in reqs.iter().enumerate() {
+        let req: Request = serde_json::from_str(raw).unwrap();
+        let env = Envelope {
+            id: 200 + i as u64,
+            request: req,
+        };
+        let back = postcard_roundtrip(&env);
+        assert_eq!(back.id, 200 + i as u64);
+        assert_eq!(serde_json::to_string(&back.request).unwrap(), *raw);
+    }
+
+    let commits_resp = ServerMessage::Response {
+        id: 205,
+        result: Ok(Response::GitCommits(vec![GitCommitInfo {
+            oid: "0123456789abcdef0123456789abcdef01234567".into(),
+            short_oid: "0123456".into(),
+            summary: "feat: scope diff".into(),
+            author: "Dev".into(),
+            timestamp: 1_700_000_000,
+        }])),
+    };
+    let val = serde_json::to_value(&commits_resp).unwrap();
+    let arr = val
+        .get("Response")
+        .and_then(|r| r.get("result"))
+        .and_then(|r| r.get("Ok"))
+        .and_then(|ok| ok.get("GitCommits"))
+        .and_then(Value::as_array)
+        .expect("GitCommits array");
+    assert_eq!(arr.len(), 1);
+    assert_keys(
+        &arr[0],
+        &["oid", "short_oid", "summary", "author", "timestamp"],
+        "GitCommitInfo",
+    );
+    let back: ServerMessage = postcard_roundtrip(&commits_resp);
+    assert_eq!(
+        serde_json::to_string(&back).unwrap(),
+        serde_json::to_string(&commits_resp).unwrap()
+    );
+
+    // Frozen v18 indices stay intact; new variants append at 96..=97 / 35.
+    assert_eq!(
+        codec::encode(&Request::SetLayoutIfMatch {
+            json: "{}".into(),
+            expected_rev: 1,
+        })
+        .unwrap()[4],
+        95
+    );
+    assert_eq!(
+        codec::encode(&Request::GitDiffScoped {
+            pane: 1,
+            scope: GitDiffScope::Staged,
+        })
+        .unwrap()[4],
+        96
+    );
+    assert_eq!(
+        codec::encode(&Request::GitCommits {
+            pane: 1,
+            limit: None,
+        })
+        .unwrap()[4],
+        97
+    );
+    assert_eq!(
+        codec::encode(&Response::LayoutUpdate {
+            applied: true,
+            rev: 1,
+            json: None,
+        })
+        .unwrap()[4],
+        34
+    );
+    assert_eq!(
+        codec::encode(&Response::GitCommits(Vec::new())).unwrap()[4],
+        35
+    );
 }

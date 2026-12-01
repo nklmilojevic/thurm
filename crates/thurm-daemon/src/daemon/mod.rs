@@ -1545,6 +1545,7 @@ fn classify_outbound(
                 && matches!(
                     resp,
                     Response::GitDiff(_)
+                        | Response::GitCommits(_)
                         | Response::AgentStream(_)
                         | Response::ResumeRecords(_)
                         | Response::ClipboardData { .. }
@@ -1797,6 +1798,17 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                             .map(|f| 128 + f.path.len() + f.patch.len())
                             .sum::<usize>(),
                     )
+                    .max(256),
+                Response::GitCommits(commits) => commits
+                    .iter()
+                    .map(|c| {
+                        64usize
+                            .saturating_add(c.oid.len())
+                            .saturating_add(c.short_oid.len())
+                            .saturating_add(c.summary.len())
+                            .saturating_add(c.author.len())
+                    })
+                    .sum::<usize>()
                     .max(256),
                 Response::AgentStream(s) => agent_items_weight(&s.items),
                 Response::Compressed { data } => data.len().max(256),

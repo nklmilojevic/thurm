@@ -390,6 +390,8 @@ impl Daemon {
             slow @ (Request::Complete { .. }
             | Request::SearchPaths { .. }
             | Request::GitDiff { .. }
+            | Request::GitDiffScoped { .. }
+            | Request::GitCommits { .. }
             | Request::AgentStreamPage { .. }
             | Request::Processes { .. }
             | Request::Ports { .. }
@@ -1887,26 +1889,16 @@ impl Daemon {
                     .map_err(|e| e.to_string())
             }
             Request::GitDiff { pane } => {
-                let (cwd, foreground, alive) = self.with_pane(pane, |_, st| {
-                    (
-                        st.info.cwd.clone(),
-                        st.info.foreground.clone(),
-                        st.info.alive,
-                    )
-                })?;
-                if !alive {
-                    return Err("This terminal has closed.".into());
-                }
-                if foreground
-                    .as_ref()
-                    .is_some_and(|p| matches!(p.name.as_str(), "ssh" | "mosh" | "mosh-client"))
-                {
-                    return Err("Use a Thurm remote workspace to view diffs on this host.".into());
-                }
-                let cwd = cwd
-                    .filter(|s| Path::new(s).is_absolute())
-                    .ok_or("The terminal's working folder is not available.")?;
+                let cwd = self.pane_git_cwd(pane)?;
                 crate::git::diff(&cwd).map(Response::GitDiff)
+            }
+            Request::GitDiffScoped { pane, scope } => {
+                let cwd = self.pane_git_cwd(pane)?;
+                crate::git::diff_scoped(&cwd, scope).map(Response::GitDiff)
+            }
+            Request::GitCommits { pane, limit } => {
+                let cwd = self.pane_git_cwd(pane)?;
+                crate::git::commits(&cwd, limit.unwrap_or(20)).map(Response::GitCommits)
             }
             Request::SubscribeAgent { pane, limit } => self
                 .subscribe_agent_inner(client, pane, limit, |_| {})
@@ -1959,5 +1951,26 @@ impl Daemon {
         };
         let result = self.ext_call(client, method, params)?;
         Ok(Response::Text(result.to_string()))
+    }
+
+    fn pane_git_cwd(&self, pane: PaneId) -> Result<String, String> {
+        let (cwd, foreground, alive) = self.with_pane(pane, |_, st| {
+            (
+                st.info.cwd.clone(),
+                st.info.foreground.clone(),
+                st.info.alive,
+            )
+        })?;
+        if !alive {
+            return Err("This terminal has closed.".into());
+        }
+        if foreground
+            .as_ref()
+            .is_some_and(|p| matches!(p.name.as_str(), "ssh" | "mosh" | "mosh-client"))
+        {
+            return Err("Use a Thurm remote workspace to view diffs on this host.".into());
+        }
+        cwd.filter(|s| Path::new(s).is_absolute())
+            .ok_or_else(|| "The terminal's working folder is not available.".to_owned())
     }
 }
