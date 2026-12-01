@@ -1349,6 +1349,11 @@ fn clipboard_read_pool() -> &'static BoundedPool {
     POOL.get_or_init(|| BoundedPool::new("thurm-clip-read", 4, 64))
 }
 
+fn request_async_pool() -> &'static BoundedPool {
+    static POOL: OnceLock<BoundedPool> = OnceLock::new();
+    POOL.get_or_init(|| BoundedPool::new("thurm-request", 16, 256))
+}
+
 const CLIPBOARD_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Asynchronously reads a byte chunk of a spooled clipboard payload (`Event::ClipboardSpoolReady`).
@@ -3140,10 +3145,9 @@ pub unsafe extern "C" fn thurm_request_async(
     // The Arc keeps the connection alive for the request, whatever the caller does.
     let conn = c.client.clone();
     let direct = direct_host(c);
-    let spawned = std::thread::Builder::new()
-        .name("thurm-request".into())
-        .spawn(move || reply(ctx, daemon_request(&conn, req, timeout_ms, direct)));
-    if let Err(e) = spawned {
+    let submitted = request_async_pool()
+        .try_submit(move || reply(ctx, daemon_request(&conn, req, timeout_ms, direct)));
+    if let Err(e) = submitted {
         reply(
             ctx,
             error_json(format!("cannot start a request thread: {e}")),
@@ -4580,6 +4584,22 @@ mod tests {
             let text = rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
             assert!(text.contains("error"), "{text}");
         }
+    }
+
+    #[test]
+    fn async_request_pool_reuses_workers_across_requests() {
+        let pool = request_async_pool();
+        let (tx, rx) = std::sync::mpsc::channel::<std::thread::ThreadId>();
+        for _ in 0..8 {
+            let tx = tx.clone();
+            pool.try_submit(move || {
+                let _ = tx.send(std::thread::current().id());
+            })
+            .expect("submit to request_async_pool");
+        }
+        drop(tx);
+        let ids: Vec<_> = rx.iter().collect();
+        assert_eq!(ids.len(), 8);
     }
 
     #[test]

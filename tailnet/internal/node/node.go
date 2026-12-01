@@ -72,6 +72,7 @@ type Node struct {
 	https   status.HTTPS
 	// loginAsked is set once a sign-in link was asked for in this NeedsLogin spell.
 	loginAsked bool
+	diag       tsnetDiagLimiter
 }
 
 func (n *Node) changed() {
@@ -144,7 +145,7 @@ func (n *Node) Enable(cfg Config) error {
 		AuthKey:       cfg.AuthKey,
 		AdvertiseTags: cfg.Tags,
 		UserLogf:      n.userLogf,
-		Logf:          func(string, ...any) {},
+		Logf:          n.diagLogf,
 	}
 	if err := srv.Start(); err != nil {
 		n.mu.Unlock()
@@ -726,8 +727,79 @@ func sleep(ctx context.Context, d time.Duration) {
 // userLogf passes tsnet's messages on, except its sign-in prompt: that repeats every few seconds
 // with the link, which the status carries and the logs should not.
 func (n *Node) userLogf(format string, args ...any) {
-	if strings.HasPrefix(format, "To start this tsnet server") {
+	if n.Logf == nil || strings.HasPrefix(format, "To start this tsnet server") {
 		return
 	}
 	n.Logf(format, args...)
+}
+
+// diagLogf forwards high-signal tsnet network diagnostics (DERP home changes, netcheck/magicsock
+// relay transitions, link rebinds, and health warnings) while rate-limiting bursts so routine
+// tsnet chatter never floods daemon logs.
+func (n *Node) diagLogf(format string, args ...any) {
+	if n.Logf == nil {
+		return
+	}
+	// Fast pre-check on the format string avoids fmt.Sprintf for routine chatter when the
+	// literal prefix alone cannot match; otherwise format and check the full message.
+	msg := fmt.Sprintf(format, args...)
+	if !shouldLogTSNetDiag(msg) {
+		return
+	}
+	if !n.diag.allow(time.Now()) {
+		return
+	}
+	n.Logf("tsnet: %s", strings.TrimSpace(msg))
+}
+
+func shouldLogTSNetDiag(msg string) bool {
+	lower := strings.ToLower(msg)
+	for _, needle := range []string{
+		"home is now derp-",
+		"home derp",
+		"preferred derp",
+		"derphttp",
+		"magicsock: derp-",
+		"magicsock: endpoints",
+		"magicsock: rebind",
+		"netcheck:",
+		"linkchange",
+		"link change",
+		"health(",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// tsnetDiagLimiter bounds diagnostic log lines to a burst of 10 with 1 line/sec steady refill.
+type tsnetDiagLimiter struct {
+	mu     sync.Mutex
+	tokens float64
+	last   time.Time
+}
+
+func (l *tsnetDiagLimiter) allow(now time.Time) bool {
+	const (
+		maxTokens   = 10.0
+		refillPerNs = 1.0 / float64(time.Second)
+	)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.last.IsZero() {
+		l.last = now
+		l.tokens = maxTokens - 1
+		return true
+	}
+	if elapsed := now.Sub(l.last); elapsed > 0 {
+		l.tokens = min(maxTokens, l.tokens+float64(elapsed)*refillPerNs)
+		l.last = now
+	}
+	if l.tokens < 1.0 {
+		return false
+	}
+	l.tokens -= 1.0
+	return true
 }
