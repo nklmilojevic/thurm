@@ -33,19 +33,23 @@ const REMOTE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
+    thurm_proto::CAP_MOBILE_EXT_UI,
+    thurm_proto::CAP_MOBILE_EXT_FORWARDS,
     thurm_proto::CAP_PORT_EVENTS,
     thurm_proto::CAP_DEFLATE,
     thurm_proto::CAP_DEFLATE_V2,
 ];
 
-/// [`REMOTE_CAPABILITIES`] without [`thurm_proto::CAP_PORT_EVENTS`], used for dialer-less FD
-/// connections that have no secondary-stream opener.
+/// [`REMOTE_CAPABILITIES`] without [`thurm_proto::CAP_PORT_EVENTS`] or
+/// [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`], used for dialer-less FD connections that have no
+/// secondary-stream opener.
 const REMOTE_CAPABILITIES_NO_PORTS: &[&str] = &[
     thurm_proto::CAP_MOBILE,
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
+    thurm_proto::CAP_MOBILE_EXT_UI,
     thurm_proto::CAP_DEFLATE,
     thurm_proto::CAP_DEFLATE_V2,
 ];
@@ -1828,6 +1832,13 @@ mod tests {
         assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_PORT_EVENTS));
         assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_PORT_EVENTS));
         assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_PORT_EVENTS));
+
+        assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_MOBILE_EXT_UI));
+        assert!(REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_MOBILE_EXT_FORWARDS));
+        assert!(REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_MOBILE_EXT_UI));
+        assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_MOBILE_EXT_FORWARDS));
+        assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_MOBILE_EXT_UI));
+        assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_MOBILE_EXT_FORWARDS));
     }
 
     #[test]

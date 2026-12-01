@@ -2199,6 +2199,8 @@ pub const MOBILE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
+    thurm_proto::CAP_MOBILE_EXT_UI,
+    thurm_proto::CAP_MOBILE_EXT_FORWARDS,
     thurm_proto::CAP_PORT_EVENTS,
     thurm_proto::CAP_DEFLATE,
     thurm_proto::CAP_DEFLATE_V2,
@@ -2212,6 +2214,8 @@ pub const MOBILE_CAPABILITIES_NO_DEFLATE: &[&str] = &[
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
     thurm_proto::CAP_MOBILE_CLIPBOARD,
+    thurm_proto::CAP_MOBILE_EXT_UI,
+    thurm_proto::CAP_MOBILE_EXT_FORWARDS,
     thurm_proto::CAP_PORT_EVENTS,
 ];
 

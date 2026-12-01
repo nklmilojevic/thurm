@@ -1020,6 +1020,12 @@ pub struct Client {
     pub ext_ui: AtomicBool,
     /// Opens forwards for plugins and reports its own ([`thurm_proto::CAP_EXT_FORWARDS`]).
     pub ext_forwards: AtomicBool,
+    /// Trusted mobile client opted into UI prompts and replies
+    /// ([`thurm_proto::CAP_MOBILE_EXT_UI`]).
+    pub mobile_ext_ui: AtomicBool,
+    /// Trusted mobile client opted into port forwarding requests and reports
+    /// ([`thurm_proto::CAP_MOBILE_EXT_FORWARDS`]).
+    pub mobile_ext_forwards: AtomicBool,
     /// Hears which ports panes listen on ([`thurm_proto::CAP_PORT_EVENTS`]).
     pub port_events: AtomicBool,
     /// The plugin this client is the daemon's connection for.
@@ -1102,6 +1108,8 @@ impl Client {
             ext: AtomicBool::new(false),
             ext_ui: AtomicBool::new(false),
             ext_forwards: AtomicBool::new(false),
+            mobile_ext_ui: AtomicBool::new(false),
+            mobile_ext_forwards: AtomicBool::new(false),
             port_events: AtomicBool::new(false),
             plugin: Mutex::new(None),
             gone: AtomicBool::new(false),

@@ -165,6 +165,17 @@ pub const CAP_EXT_UI: &str = "ext-ui";
 /// Taken only from a client the daemon takes [`CAP_EXT_UI`] from.
 pub const CAP_EXT_FORWARDS: &str = "ext-forwards";
 
+/// Sent only by a trusted [`CAP_MOBILE`] client (keeping `Hello.ui = false`) that opts in to
+/// receiving [`ext::UiRequest::{Toast, Pick, Input, Confirm}`] and [`ext::notice::UI_CANCEL`],
+/// and replying via [`ext::method::UI_REPLY`]. Intentionally omitted from [`CAPABILITIES`].
+pub const CAP_MOBILE_EXT_UI: &str = "mobile-ext-ui";
+
+/// Sent only by a trusted [`CAP_MOBILE`] client with [`CAP_MOBILE_EXT_UI`] and stream
+/// forwarding support that opts in to servicing [`ext::UiRequest::{ForwardOpen, ForwardClose}`]
+/// and reporting via [`ext::method::FORWARDS_REPORT`] / [`ext::method::PORTS_REPORT`] when no
+/// desktop [`CAP_EXT_FORWARDS`] app is connected. Intentionally omitted from [`CAPABILITIES`].
+pub const CAP_MOBILE_EXT_FORWARDS: &str = "mobile-ext-forwards";
+
 /// The pane takes the size of the client that used it last (see the daemon's `active_size`)
 /// instead of the last `Resize`.
 pub const CAP_ACTIVE_SIZE: &str = "active-size";

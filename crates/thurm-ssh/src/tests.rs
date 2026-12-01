@@ -324,6 +324,8 @@ fn reaches_the_daemon_socket_as_a_mobile_client() {
         thurm_proto::CAP_PANE_PAGER,
         thurm_proto::CAP_AGENT_ACTIVITY,
         thurm_proto::CAP_MOBILE_CLIPBOARD,
+        thurm_proto::CAP_MOBILE_EXT_UI,
+        thurm_proto::CAP_MOBILE_EXT_FORWARDS,
         thurm_proto::CAP_PORT_EVENTS,
     ] {
         assert!(caps.iter().any(|c| c == cap), "{cap} missing from {caps:?}");
