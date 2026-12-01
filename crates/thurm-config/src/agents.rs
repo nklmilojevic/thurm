@@ -31,6 +31,10 @@ pub struct AgentDef {
     pub resume_session: Option<Vec<String>>,
     /// Starts a copy of one session (`{session}` as above), for "Fork Agent Session".
     pub fork_session: Option<Vec<String>>,
+    /// Key sequence sent to interrupt the agent while working (Escape by default, Ctrl-C for Cursor).
+    /// Empty for deserialized overrides so [`AgentDef::interrupt_bytes`] applies `kind`/`working` fallbacks.
+    #[serde(skip)]
+    pub interrupt_key: &'static [u8],
 }
 
 fn s(v: &[&str]) -> Vec<String> {
@@ -66,6 +70,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["claude", "--continue"])),
             resume_session: Some(s(&["claude", "--resume", "{session}"])),
             fork_session: Some(s(&["claude", "--resume", "{session}", "--fork-session"])),
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "codex".into(),
@@ -84,6 +89,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["codex", "resume", "--last"])),
             resume_session: Some(s(&["codex", "resume", "{session}"])),
             fork_session: Some(s(&["codex", "fork", "{session}"])),
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "pi".into(),
@@ -101,6 +107,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["pi", "--continue"])),
             resume_session: Some(s(&["pi", "--session", "{session}"])),
             fork_session: Some(s(&["pi", "--fork", "{session}"])),
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "agy".into(),
@@ -114,6 +121,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["agy", "--continue"])),
             resume_session: Some(s(&["agy", "--conversation", "{session}"])),
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "gemini".into(),
@@ -131,6 +139,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: None,
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "aider".into(),
@@ -144,6 +153,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["aider", "--restore-chat-history"])),
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "opencode".into(),
@@ -157,6 +167,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["opencode", "--continue"])),
             resume_session: Some(s(&["opencode", "--session", "{session}"])),
             fork_session: Some(s(&["opencode", "--session", "{session}", "--fork"])),
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "goose".into(),
@@ -170,6 +181,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["goose", "session", "--resume"])),
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "cursor".into(),
@@ -183,6 +195,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["cursor-agent", "resume"])),
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x03",
         },
         AgentDef {
             kind: "amp".into(),
@@ -196,6 +209,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: None,
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "copilot".into(),
@@ -209,6 +223,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["copilot", "--continue"])),
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "qwen".into(),
@@ -222,6 +237,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: None,
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "crush".into(),
@@ -235,6 +251,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: None,
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "droid".into(),
@@ -248,6 +265,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: None,
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "kiro".into(),
@@ -261,6 +279,7 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: Some(s(&["kiro-cli", "chat", "--resume"])),
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
         AgentDef {
             kind: "grok".into(),
@@ -274,11 +293,27 @@ pub fn builtin_agents() -> Vec<AgentDef> {
             resume: None,
             resume_session: None,
             fork_session: None,
+            interrupt_key: b"\x1b",
         },
     ]
 }
 
 impl AgentDef {
+    pub fn interrupt_bytes(&self) -> &'static [u8] {
+        if !self.interrupt_key.is_empty() {
+            self.interrupt_key
+        } else if self.kind == "cursor"
+            || self
+                .working
+                .iter()
+                .any(|w| w.to_ascii_lowercase().contains("ctrl+c"))
+        {
+            b"\x03"
+        } else {
+            b"\x1b"
+        }
+    }
+
     /// The `working_title` pattern `title` shows as a word of its own ("◐ Task", "thurm ⠙"):
     /// a braille letter inside a word of the session's name is no spinner.
     pub fn title_spinner(&self, title: &str) -> Option<&str> {
@@ -360,5 +395,34 @@ mod tests {
         assert_eq!(claude.title_spinner("✳ Translate ⠓⠑⠇⠇⠕"), None);
         assert_eq!(def("codex").title_spinner("thurm ⠙"), Some("⠙"));
         assert_eq!(def("codex").title_spinner("thurm"), None);
+    }
+
+    #[test]
+    fn interrupt_keys_default_to_escape_and_use_ctrl_c_for_cursor() {
+        assert_eq!(def("cursor").interrupt_key, b"\x03");
+        assert_eq!(def("cursor").interrupt_bytes(), b"\x03");
+        for kind in ["claude", "codex", "opencode", "gemini", "agy"] {
+            assert_eq!(def(kind).interrupt_key, b"\x1b", "{kind}");
+            assert_eq!(def(kind).interrupt_bytes(), b"\x1b", "{kind}");
+        }
+
+        // Config-deserialized defs (including overriding `cursor` or custom `ctrl+c` working
+        // hints) leave `interrupt_key` empty so `interrupt_bytes()` applies the fallback.
+        let cursor_override: AgentDef =
+            serde_json::from_str(r#"{"kind":"cursor","name":"Cursor"}"#).unwrap();
+        assert!(cursor_override.interrupt_key.is_empty());
+        assert_eq!(cursor_override.interrupt_bytes(), b"\x03");
+
+        let custom_ctrl_c: AgentDef = serde_json::from_str(
+            r#"{"kind":"custom","name":"Custom","working":["ctrl+c to stop"]}"#,
+        )
+        .unwrap();
+        assert_eq!(custom_ctrl_c.interrupt_bytes(), b"\x03");
+
+        let custom_esc: AgentDef = serde_json::from_str(
+            r#"{"kind":"custom-esc","name":"CustomEsc","working":["esc to cancel"]}"#,
+        )
+        .unwrap();
+        assert_eq!(custom_esc.interrupt_bytes(), b"\x1b");
     }
 }

@@ -1648,6 +1648,82 @@ impl Daemon {
                 self.pane_read(pane);
                 Ok(Response::Ok)
             }
+            Request::AnswerPermissionWith {
+                pane,
+                prompt,
+                action,
+            } => {
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                let mut outcome: Result<(), &'static str> =
+                    Err("that permission prompt is no longer showing");
+                self.update_agent(pane, |st| {
+                    if st
+                        .terminal_attachment
+                        .is_some_and(|(owner, _)| owner != client.id)
+                    {
+                        outcome = Err("pane input belongs to an attached terminal");
+                        return Vec::new();
+                    }
+                    let screen = st.term.screen_text();
+                    match st.agent.answer_permission_with(prompt, &action, &screen, |text| {
+                        st.term.paste(text)
+                    }) {
+                        Ok(keys) => {
+                            self.used_by(client, st);
+                            p.write(keys);
+                            outcome = Ok(());
+                        }
+                        Err(err) => {
+                            outcome = Err(err);
+                        }
+                    }
+                    Vec::new()
+                });
+                outcome.map_err(str::to_owned)?;
+                self.pane_read(pane);
+                Ok(Response::Ok)
+            }
+            Request::InterruptAgent { pane } => {
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                let defs = self.agent_defs.read().clone();
+                let mut dead = false;
+                let mut attached = false;
+                let mut interrupted = false;
+                self.update_agent(pane, |st| {
+                    if !st.info.alive {
+                        dead = true;
+                        return Vec::new();
+                    }
+                    if st
+                        .terminal_attachment
+                        .is_some_and(|(owner, _)| owner != client.id)
+                    {
+                        attached = true;
+                        return Vec::new();
+                    }
+                    if let Some(keys) = st.agent.interrupt_working(&defs) {
+                        self.used_by(client, st);
+                        p.write(keys.to_vec());
+                        interrupted = true;
+                    }
+                    Vec::new()
+                });
+                if dead {
+                    return Err("pane is no longer running".into());
+                }
+                if attached {
+                    return Err("pane input belongs to an attached terminal".into());
+                }
+                if !interrupted {
+                    return Err("no working agent in pane".into());
+                }
+                self.pane_read(pane);
+                Ok(Response::Ok)
+            }
             Request::SetTheme { spec } => {
                 let spec = thurm_config::ThemeSpec::parse(&spec);
                 spec.validate()?;

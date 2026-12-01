@@ -123,6 +123,8 @@ fn request_priority(req: &Request, frame_bytes: usize) -> WritePriority {
         | Request::AttachTerminal { .. }
         | Request::DetachTerminal { .. }
         | Request::AnswerPermission { .. }
+        | Request::AnswerPermissionWith { .. }
+        | Request::InterruptAgent { .. }
         | Request::Hello { .. }
         | Request::StreamOpen { .. }
         | Request::Paste { .. }
@@ -178,6 +180,8 @@ fn write_budget(req: &Request, frame_bytes: usize) -> WriteBudget {
         | Request::AttachTerminal { .. }
         | Request::DetachTerminal { .. }
         | Request::AnswerPermission { .. }
+        | Request::AnswerPermissionWith { .. }
+        | Request::InterruptAgent { .. }
         | Request::Hello { .. }
         | Request::StreamOpen { .. }
         | Request::Shutdown { .. }
@@ -5216,6 +5220,17 @@ mod tests {
             ),
             WritePriority::Normal
         );
+        for req in [
+            Request::AnswerPermissionWith {
+                pane: 1,
+                prompt: 9,
+                action: thurm_proto::PermissionAction::AllowForSession,
+            },
+            Request::InterruptAgent { pane: 1 },
+        ] {
+            assert_eq!(request_priority(&req, 64), WritePriority::High);
+            assert_eq!(write_budget(&req, 64), WriteBudget::HighPri);
+        }
         assert_eq!(
             write_budget(
                 &Request::SubscribeAgent {
