@@ -181,8 +181,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     lazy var previewCache = RemoteFileCache.shared
     /// Takes what a paste or drop types into the pane, in place of sending it (tests).
     var pasteText: ((String) -> Void)?
-    /// Asks whether to send copied or dropped files to the host (tests answer for the user).
-    var confirmSend: (([URL], HostId) -> Bool)?
     /// Starts an upload (`Core.startUpload`; tests stand in for it).
     var uploader: Core.UploadStarter = Core.startUpload
     /// Writes a temporary paste file to a remote host (`Core.shared.writeTempFileAsync`; tests stand in for it).
@@ -194,6 +192,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var currentConnectionEpoch: @MainActor (HostId) -> Int = { Core.shared.connectionEpoch(for: $0) }
     /// Takes the file Quick Look would open in place of the panel (tests).
     var openPreview: ((URL) -> Void)?
+    var photoPickerCoordinator: PhotoPickerCoordinator?
+    var pickFiles: ((@escaping @MainActor ([URL]) -> Void) -> Void)?
+    var pickPhotos: ((@escaping @MainActor ([URL]) -> Void) -> Void)?
 
     // Animation state.
     private var blinkEpoch = CACurrentMediaTime()
@@ -215,12 +216,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var transfers: [PaneTransfer] = [] {
         didSet { syncTeardownTransfers() }
     }
-    var transferToast: (box: NSView, label: NSTextField)?
+    var transferToast: (box: NSView, label: NSTextField, progressBar: CALayer)?
+    var transferRevealDelay: TimeInterval = 0.3
+    nonisolated(unsafe) var transferRevealWork: DispatchWorkItem?
     /// Batches waiting for the one being sent: each goes when the one before it ends, so their
     /// paths are typed in the order they were dropped.
-    /// `owned`: a file made here for the batch (a pasted image), deleted when the batch ends.
-    var uploadQueue: [(files: [(path: String, name: String?)], what: String, item: PaneTransfer,
-                       owned: URL?)] = [] {
+    /// `owned`: temporary files made here for the batch (pasted images, exported photos), deleted when the batch ends.
+    var uploadQueue: [(files: [(path: String, name: String?)], totalBytes: UInt64, item: PaneTransfer,
+                       owned: [URL])] = [] {
         didSet { syncTeardownTransfers() }
     }
     var uploading = false
@@ -229,7 +232,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     var offlineOverlay: OfflineOverlay?
 
     private func syncTeardownTransfers() {
-        teardown.setTransfers(transfers, ownedURLs: uploadQueue.compactMap(\.owned))
+        teardown.setTransfers(transfers, ownedURLs: uploadQueue.flatMap(\.owned))
     }
 
     init(pane: PaneKey) {
@@ -254,6 +257,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         blinkTimer?.invalidate()
         resizeFrameTimeout?.cancel()
         resizeDebounceWork?.cancel()
+        transferRevealWork?.cancel()
         NotificationCenter.default.removeObserver(self)
         let state = teardown.take()
         for url in state.ownedURLs { try? FileManager.default.removeItem(at: url) }

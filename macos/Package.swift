@@ -52,6 +52,7 @@ let package = Package(
                 .linkedFramework("CoreText"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("Carbon"),
+                .linkedFramework("PhotosUI"),
                 .linkedFramework("UserNotifications"),
                 // Needed by Rust's std / dependencies inside the static library.
                 .linkedFramework("CoreFoundation"),

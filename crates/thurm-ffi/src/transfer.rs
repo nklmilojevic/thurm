@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::json;
-use thurm_remote::transfer::{self, Cancel, Downloaded, Host, Progress, TransferError, Upload};
+use thurm_remote::transfer::{
+    self, Cancel, Downloaded, Host, Progress, TransferError, TransferErrorKind, Upload,
+};
 
 use crate::{Ctx, client_ref, opt_str, thurm_client};
 
@@ -46,6 +48,7 @@ fn finished(error: Option<&TransferError>) -> serde_json::Value {
         "folder": matches!(error, Some(TransferError::Folder(_))),
         "not_found": matches!(error, Some(TransferError::NotFound(_))),
         "error": error.map(|e| e.to_string()),
+        "error_kind": error.and_then(TransferError::kind).map(TransferErrorKind::as_str),
     })
 }
 
@@ -298,4 +301,42 @@ pub unsafe extern "C" fn thurm_download_to_folder(
 #[unsafe(no_mangle)]
 pub extern "C" fn thurm_download_cancel(id: u64) {
     cancel(id);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finished_json_emits_error_kind_for_structured_errors() {
+        let ok = finished(None);
+        assert_eq!(ok["finished"], json!(true));
+        assert_eq!(ok["error_kind"], serde_json::Value::Null);
+
+        let cases = [
+            (
+                TransferError::Local("a.txt changed since it was chosen".into()),
+                "file_changed",
+            ),
+            (
+                TransferError::Remote("not enough free space for a.txt".into()),
+                "no_space",
+            ),
+            (
+                TransferError::Remote("connection to thurmd lost".into()),
+                "disconnected",
+            ),
+            (
+                TransferError::Remote("This terminal has closed.".into()),
+                "terminal_closed",
+            ),
+        ];
+        for (err, expected) in cases {
+            let v = finished(Some(&err));
+            assert_eq!(v["error_kind"], json!(expected));
+        }
+
+        let generic = finished(Some(&TransferError::Remote("permission denied".into())));
+        assert_eq!(generic["error_kind"], serde_json::Value::Null);
+    }
 }

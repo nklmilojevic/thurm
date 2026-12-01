@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import XCTest
 @testable import Thurm
 
@@ -41,11 +42,8 @@ final class RemoteDropTests: XCTestCase {
         var progress: [(TransferProgress) -> Void] = []
         var finish: [(TransferOutcome) -> Void] = []
         var cancels = 0
-        /// Pasted files asked about, and the answer.
-        var asked: [[String]] = []
         /// What was typed into the pane.
         var typed: [String] = []
-        var answer = true
 
         func upload(_ pane: PaneKey, _ files: [(path: String, name: String?)],
                     _ onProgress: @escaping (TransferProgress) -> Void,
@@ -80,18 +78,24 @@ final class RemoteDropTests: XCTestCase {
     }
 
     /// A remote pane whose host takes files, its uploads going to a `FakeTransfers`.
-    private func remotePane(takesFiles: Bool = true) -> (TerminalView, FakeTransfers) {
+    private func remotePane(takesFiles: Bool = true, revealDelay: TimeInterval = 0) -> (TerminalView, FakeTransfers) {
         let view = TerminalView(pane: PaneKey("devbox", 7))
         // No connection in the tests: the pane would show as offline and take no input.
         view.setOffline(nil)
         view.transfersFiles = takesFiles
+        view.transferRevealDelay = revealDelay
         let fake = FakeTransfers()
         view.uploader = fake.upload
         view.pasteText = { fake.typed.append($0) }
-        view.confirmSend = { urls, _ in
-            fake.asked.append(urls.map(\.path))
-            return fake.answer
-        }
+        return (view, fake)
+    }
+
+    private func localPane() -> (TerminalView, FakeTransfers) {
+        let view = TerminalView(pane: PaneKey.local(9))
+        view.setOffline(nil)
+        let fake = FakeTransfers()
+        view.uploader = fake.upload
+        view.pasteText = { fake.typed.append($0) }
         return (view, fake)
     }
 
@@ -107,7 +111,7 @@ final class RemoteDropTests: XCTestCase {
         XCTAssertEqual(fake.started, [urls.map(\.path), urls.map(\.path)])
     }
 
-    func testDroppedFilesGoOnlyOnceAskedEvenBesideWhatTheDragShows() throws {
+    func testDroppedFilesGoImmediatelyEvenBesideWhatTheDragShows() throws {
         // A drag from another app: text it shows, and a file's address beside it.
         let secret = try file("id_ed25519")
         pb.clearContents()
@@ -115,20 +119,21 @@ final class RemoteDropTests: XCTestCase {
         pb.setString("a picture", forType: .string)
         pb.setString(secret.absoluteString, forType: .fileURL)
         let (view, fake) = remotePane()
-        fake.answer = false
-        XCTAssertFalse(view.performDragOperation(FakeDrag(pb)))
-        XCTAssertEqual(fake.asked, [[secret.path]])
-        XCTAssertTrue(fake.started.isEmpty)
-        XCTAssertTrue(fake.typed.isEmpty)
-        // Confirmed, it goes.
-        fake.answer = true
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
         XCTAssertEqual(fake.started, [[secret.path]])
+        XCTAssertTrue(fake.typed.isEmpty)
     }
 
     func testASecondDropWaitsForTheFirstInsteadOfCancellingIt() throws {
         let first = [try file("a.txt")]
         let second = [try file("b.txt"), try file("c.txt")]
+        let firstSize = TerminalTextInputLogic.uploadToastTitle(
+            fileCount: 1, totalBytes: TerminalView.regularFileSize(first[0])!
+        )
+        let secondSize = TerminalTextInputLogic.uploadToastTitle(
+            fileCount: 2,
+            totalBytes: TerminalView.regularFileSize(second[0])! + TerminalView.regularFileSize(second[1])!
+        )
         let (view, fake) = remotePane()
         pb.clearContents()
         pb.writeObjects(first as [NSURL])
@@ -138,32 +143,37 @@ final class RemoteDropTests: XCTestCase {
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
         XCTAssertEqual(fake.started, [first.map(\.path)])
         XCTAssertEqual(fake.cancels, 0)
-        XCTAssertEqual(view.shownTransfer, "Sending a.txt to devbox… (1 more)")
+        XCTAssertEqual(view.shownTransfer, "\(firstSize) (1 more)")
         // The first lands; then the second goes.
         fake.finish[0](TransferOutcome())
         XCTAssertEqual(fake.started, [first.map(\.path), second.map(\.path)])
         XCTAssertEqual(fake.cancels, 0)
-        XCTAssertEqual(view.shownTransfer, "Sending 2 files to devbox…")
-        // Cancel stops the one shown, and only it.
+        XCTAssertEqual(view.shownTransfer, secondSize)
+        // Cancel stops the one shown, silently with no error toast.
         view.cancelShownTransfer(nil)
         XCTAssertEqual(fake.cancels, 1)
         var cancelled = TransferOutcome(error: "cancelled")
         cancelled.cancelled = true
         fake.finish[1](cancelled)
         XCTAssertNil(view.shownTransfer)
+        XCTAssertNil(view.shownMessage)
     }
 
     func testAnotherToastDoesNotTakeTheUploadsCancelAway() throws {
+        let a = try file("a.txt")
+        let expected = TerminalTextInputLogic.uploadToastTitle(
+            fileCount: 1, totalBytes: TerminalView.regularFileSize(a)!, fraction: 0.4
+        )
         let (view, fake) = remotePane()
         pb.clearContents()
-        pb.writeObjects([try file("a.txt")] as [NSURL])
+        pb.writeObjects([a] as [NSURL])
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
         view.showToast("Session restored", duration: 0.05)
         // Its fade has begun, and its removal is due, when the next progress comes.
         RunLoop.current.run(until: Date().addingTimeInterval(0.08))
         fake.progress[0](TransferProgress(done: 2, total: 5))
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-        XCTAssertEqual(view.shownTransfer, "Sending a.txt to devbox… 40%")
+        XCTAssertEqual(view.shownTransfer, expected)
     }
 
     /// The toast's Cancel, and Finder for one that finishes, under the name it was saved as.
@@ -195,15 +205,19 @@ final class RemoteDropTests: XCTestCase {
     }
 
     func testATransfersCancelComesBackAfterAnotherToast() throws {
+        let a = try file("a.txt")
+        let expected = TerminalTextInputLogic.uploadToastTitle(
+            fileCount: 1, totalBytes: TerminalView.regularFileSize(a)!
+        )
         let (view, _) = remotePane()
         pb.clearContents()
-        pb.writeObjects([try file("a.txt")] as [NSURL])
+        pb.writeObjects([a] as [NSURL])
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
         // A message comes and goes, and the transfer reports nothing more.
         view.showToast("Session restored", duration: 0.05)
         XCTAssertNil(view.shownTransfer)
         RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-        XCTAssertEqual(view.shownTransfer, "Sending a.txt to devbox…")
+        XCTAssertEqual(view.shownTransfer, expected)
     }
 
     func testAPastedOrDroppedImageIsSentAsAFile() throws {
@@ -233,25 +247,22 @@ final class RemoteDropTests: XCTestCase {
         view.paste(from: pb)
         XCTAssertEqual(fake.typed, ["make test"])
         XCTAssertEqual(fake.started, [])
-        XCTAssertEqual(fake.asked, [])
-        // Text that names the file beside it is no different: nothing on the pasteboard says
-        // who put the file there. The text is pasted.
+        // Finder copied files (filename list in .string alongside .fileURL): Cmd+V uploads directly.
         pb.clearContents()
         pb.writeObjects([secret] as [NSURL])
         pb.setString("id_ed25519", forType: .string)
         view.paste(from: pb)
-        XCTAssertEqual(fake.typed, ["make test", "id_ed25519"])
-        XCTAssertEqual(fake.started, [])
-        XCTAssertEqual(fake.asked, [])
-        // Files copied in Finder go when asked for: Send Copied Files, naming them.
+        XCTAssertEqual(fake.typed, ["make test"])
+        XCTAssertEqual(fake.started, [[secret.path]])
+        fake.finish[0](TransferOutcome())
+
         let copied = [try file("one.txt"), try file("two.txt")]
         pb.clearContents()
         pb.writeObjects(copied as [NSURL])
         pb.setString("one.txt\rtwo.txt", forType: .string)
         XCTAssertTrue(TerminalView.hasCopiedFiles(pb))
-        view.sendCopiedFiles(from: pb)
-        XCTAssertEqual(fake.asked, [copied.map(\.path)])
-        XCTAssertEqual(fake.started, [copied.map(\.path)])
+        view.paste(from: pb)
+        XCTAssertEqual(fake.started, [[secret.path], copied.map(\.path)])
     }
 
     func testAnImageMadeForAnUploadGoesWhenTheUploadEnds() throws {
@@ -292,27 +303,20 @@ final class RemoteDropTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: user.path))
     }
 
-    func testPastedFilesGoOnlyOnceTheUserSaysSo() throws {
+    func testPastedFilesGoImmediatelyWithoutModalAndImagesDoToo() throws {
         let files = [try file("one.txt"), try file("two.txt")]
         let (view, fake) = remotePane()
         pb.clearContents()
         pb.writeObjects(files as [NSURL])
-        fake.answer = false
-        view.paste(from: pb)
-        XCTAssertEqual(fake.asked, [files.map(\.path)])
-        XCTAssertEqual(fake.started, [])
-        fake.answer = true
         view.paste(from: pb)
         XCTAssertEqual(fake.started, [files.map(\.path)])
-        // A drop asks too; a pasted image names no file of this Mac.
         fake.finish[0](TransferOutcome())
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
-        XCTAssertEqual(fake.asked.count, 3)
+        XCTAssertEqual(fake.started.count, 2)
         fake.finish[1](TransferOutcome())
         pb.clearContents()
         pb.setData(png, forType: .png)
         view.paste(from: pb)
-        XCTAssertEqual(fake.asked.count, 3)
         XCTAssertEqual(fake.started.count, 3)
     }
 
@@ -323,6 +327,7 @@ final class RemoteDropTests: XCTestCase {
             let view = TerminalView(pane: PaneKey("devbox", 8))
             view.setOffline(nil)
             view.transfersFiles = true
+            view.transferRevealDelay = 0
             view.uploader = fake.upload
             pb.clearContents()
             pb.setData(png, forType: .png)
@@ -340,16 +345,6 @@ final class RemoteDropTests: XCTestCase {
         fake.finish[0](cancelled)
         XCTAssertEqual(drops().subtracting(before), [])
         XCTAssertEqual(fake.started.count, 1)
-    }
-
-    func testTheSendQuestionNamesEveryFile() throws {
-        let urls = try (1...12).map { try file("f\($0).txt") }
-        let alert = TerminalView.sendAlert(urls, "devbox")
-        XCTAssertEqual(alert.messageText, "Send 12 files to devbox?")
-        let list = try XCTUnwrap((alert.accessoryView as? NSScrollView)?.documentView as? NSTextView)
-        // The ninth and every later one too, none behind an ellipsis.
-        XCTAssertEqual(list.string, urls.map(\.path).joined(separator: "\n"))
-        XCTAssertFalse(alert.informativeText.contains("…"))
     }
 
     func testAPreviewBeingFetchedShowsProgressAndCancels() throws {
@@ -390,8 +385,8 @@ final class RemoteDropTests: XCTestCase {
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
         // The first fails; the second starts and reports progress at once.
         fake.finish[0](TransferOutcome(error: "the host's disk is full"))
-        fake.progress[1](TransferProgress(done: 1, total: 2))
-        XCTAssertEqual(view.shownMessage, "Could not send a.txt to devbox: the host's disk is full")
+        fake.progress[1](TransferProgress(done: 4, total: 8))
+        XCTAssertEqual(view.shownMessage, "Could not upload to devbox: the host's disk is full")
         XCTAssertNil(view.shownTransfer)
     }
 
@@ -423,14 +418,36 @@ final class RemoteDropTests: XCTestCase {
         let (view, fake) = remotePane()
         XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
         XCTAssertEqual(fake.started, [])
+        XCTAssertEqual(view.shownMessage, "\"folder\" can't be uploaded. Select regular files.")
+
+        // Remote pane without CAP_TRANSFER: disallows file URL drops and never pastes local Mac paths.
+        let two = try file("two.txt")
         pb.clearContents()
-        pb.writeObjects([try file("two.txt")] as [NSURL])
+        pb.writeObjects([two] as [NSURL])
         let (older, olderFake) = remotePane(takesFiles: false)
-        XCTAssertTrue(older.performDragOperation(FakeDrag(pb)))
+        XCTAssertEqual(older.draggingEntered(FakeDrag(pb)), [])
+        XCTAssertFalse(older.performDragOperation(FakeDrag(pb)))
         XCTAssertEqual(olderFake.started, [])
-        // As before: the dropped file's path here is typed.
-        let path = dir.appendingPathComponent("two.txt").path
-        XCTAssertEqual(olderFake.typed, [path.contains(" ") ? "'\(path)' " : path + " "])
+        XCTAssertEqual(olderFake.typed, [])
+        // Even with an image preview alongside a file URL, remote !takesFiles refuses the drop.
+        pb.clearContents()
+        pb.declareTypes([.fileURL, .png], owner: nil)
+        pb.setString(two.absoluteString, forType: .fileURL)
+        pb.setData(png, forType: .png)
+        XCTAssertEqual(older.draggingEntered(FakeDrag(pb)), [])
+        XCTAssertFalse(older.performDragOperation(FakeDrag(pb)))
+        XCTAssertEqual(olderFake.typed, [])
+        // Cmd+V with .fileURL (and no .string) types nothing; with .string, pastes only the .string.
+        pb.clearContents()
+        pb.writeObjects([two] as [NSURL])
+        older.paste(from: pb)
+        XCTAssertEqual(olderFake.typed, [])
+        pb.clearContents()
+        pb.declareTypes([.fileURL, .string], owner: nil)
+        pb.setString(two.absoluteString, forType: .fileURL)
+        pb.setString("plain text", forType: .string)
+        older.paste(from: pb)
+        XCTAssertEqual(olderFake.typed, ["plain text"])
     }
 
     func testDroppedFilesArePlannedInOrder() throws {
@@ -447,7 +464,7 @@ final class RemoteDropTests: XCTestCase {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         pb.clearContents()
         pb.writeObjects([try file("one.txt"), folder] as [NSURL])
-        XCTAssertEqual(TerminalView.uploadPlan(pb, pasting: false), .folder("folder"))
+        XCTAssertEqual(TerminalView.uploadPlan(pb, pasting: false), .invalidFile("folder"))
     }
 
     func testImagesGoAsFilesAndTextStaysText() {
@@ -513,6 +530,297 @@ final class RemoteDropTests: XCTestCase {
             cb?(("/tmp/stale.png", nil))
             XCTAssertTrue(f.typed.isEmpty)
         }
+    }
+
+    func testLstatRejectsDirectoriesSymlinksAndFifosBeforeRPC() throws {
+        let regular = try file("ok.txt")
+        let folder = dir.appendingPathComponent("subdir", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let liveLink = dir.appendingPathComponent("live-link.txt")
+        try FileManager.default.createSymbolicLink(at: liveLink, withDestinationURL: regular)
+        let danglingLink = dir.appendingPathComponent("dangling-link.txt")
+        try FileManager.default.createSymbolicLink(at: danglingLink, withDestinationURL: dir.appendingPathComponent("missing"))
+        let fifo = dir.appendingPathComponent("named-pipe")
+        XCTAssertEqual(Darwin.mkfifo(fifo.path, 0o600), 0)
+
+        XCTAssertNotNil(TerminalView.regularFileSize(regular))
+        XCTAssertNil(TerminalView.regularFileSize(folder))
+        XCTAssertNil(TerminalView.regularFileSize(liveLink))
+        XCTAssertNil(TerminalView.regularFileSize(danglingLink))
+        XCTAssertNil(TerminalView.regularFileSize(fifo))
+
+        let (view, fake) = remotePane()
+        for bad in [folder, liveLink, danglingLink, fifo] {
+            pb.clearContents()
+            pb.writeObjects([regular, bad] as [NSURL])
+            XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
+            XCTAssertEqual(fake.started, [], "no RPC should start when \(bad.lastPathComponent) is non-regular")
+            XCTAssertEqual(view.shownMessage, "\"\(bad.lastPathComponent)\" can't be uploaded. Select regular files.")
+
+            view.paste(from: pb)
+            XCTAssertEqual(fake.started, [])
+        }
+    }
+
+    func testFastUploadDoesNotFlashToastWithinRevealDelayAndDelayedUploadRevealsProgressBar() throws {
+        let a = try file("fast.txt")
+        let sizeTitle = TerminalTextInputLogic.uploadToastTitle(
+            fileCount: 1, totalBytes: TerminalView.regularFileSize(a)!
+        )
+        let progressTitle = TerminalTextInputLogic.uploadToastTitle(
+            fileCount: 1, totalBytes: TerminalView.regularFileSize(a)!, fraction: 0.5
+        )
+        let (view, fake) = remotePane(revealDelay: 0.08)
+
+        // 1. Fast upload finishes before revealDelay: toast never flashes.
+        pb.clearContents()
+        pb.writeObjects([a] as [NSURL])
+        XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
+        XCTAssertNil(view.shownTransfer)
+        fake.finish[0](TransferOutcome())
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        XCTAssertNil(view.shownTransfer)
+
+        // 2. Slow upload stays active past revealDelay: toast reveals with 2px progress bar, and cancel is silent.
+        XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
+        XCTAssertNil(view.shownTransfer)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.12))
+        XCTAssertEqual(view.shownTransfer, sizeTitle)
+
+        fake.progress[1](TransferProgress(done: 4, total: 8))
+        XCTAssertEqual(view.shownTransfer, progressTitle)
+        let toast = try XCTUnwrap(view.transferToast)
+        XCTAssertEqual(toast.progressBar.frame.height, 2)
+        XCTAssertGreaterThan(toast.progressBar.frame.width, 0)
+
+        view.cancelShownTransfer(nil)
+        XCTAssertEqual(fake.cancels, 1)
+        var cancelled = TransferOutcome(error: "cancelled")
+        cancelled.cancelled = true
+        fake.finish[1](cancelled)
+        XCTAssertNil(view.shownTransfer)
+        XCTAssertNil(view.shownMessage)
+    }
+
+    func testQueuedUploadDrainsAndUnlinksOwnedTempFilesWhenPaneClosesOrGoesOffline() throws {
+        let (view, fake) = remotePane()
+        let before = drops()
+        pb.clearContents()
+        pb.setData(png, forType: .png)
+        view.paste(from: pb)
+        view.paste(from: pb)
+        XCTAssertEqual(fake.started.count, 1)
+        let added = drops().subtracting(before)
+        XCTAssertEqual(added.count, 2)
+
+        // Pane closes while first batch is active and second is queued.
+        SessionManager.shared.panes[view.pane] = PaneInfo(json: ["id": view.pane.number, "title": "closed", "alive": false])
+        defer { SessionManager.shared.panes[view.pane] = nil }
+
+        fake.finish[0](TransferOutcome())
+        XCTAssertEqual(fake.started.count, 1, "queued batch must not start on dead pane")
+        XCTAssertEqual(drops().subtracting(before), [], "all owned temp files must be unlinked")
+        XCTAssertEqual(view.shownMessage, "This terminal has closed.")
+    }
+
+    func testStructuredTransferErrorKindsDisplayActionableToasts() throws {
+        let jsonCases: [(String, TransferOutcome.ErrorKind)] = [
+            ("file_changed", .fileChanged),
+            ("no_space", .noSpace),
+            ("disconnected", .disconnected),
+            ("terminal_closed", .terminalClosed),
+        ]
+        for (raw, expected) in jsonCases {
+            let decoded = TransferOutcome(json: ["finished": true, "error": "raw", "error_kind": raw])
+            XCTAssertEqual(decoded.errorKind, expected)
+        }
+
+        let (view, fake) = remotePane()
+        let a = try file("a.txt")
+        let expectedMessages: [(TransferOutcome.ErrorKind, String)] = [
+            (.fileChanged, "Could not upload to devbox: a file was modified during upload."),
+            (.noSpace, "Could not upload to devbox: not enough free space on the host."),
+            (.disconnected, "Could not upload to devbox: connection interrupted."),
+            (.terminalClosed, "Could not upload: this terminal has closed."),
+        ]
+        for (idx, (kind, msg)) in expectedMessages.enumerated() {
+            pb.clearContents()
+            pb.writeObjects([a] as [NSURL])
+            XCTAssertTrue(view.performDragOperation(FakeDrag(pb)))
+            fake.finish[idx](TransferOutcome(error: "raw", errorKind: kind))
+            XCTAssertEqual(view.shownMessage, msg)
+        }
+    }
+
+    func testInsertFilesAndPhotosMenuValidationCommandPaletteAndRouting() throws {
+        _ = NSApplication.shared
+        let main = MainMenu.build()
+        let editSub = main.items.first { $0.title == "Edit" }?.submenu
+        let filesItem = try XCTUnwrap(editSub?.items.first { $0.identifier == MainMenu.actionIdentifier("insert_files") })
+        let photosItem = try XCTUnwrap(editSub?.items.first { $0.identifier == MainMenu.actionIdentifier("insert_photos") })
+        XCTAssertEqual(filesItem.title, "Insert Files…")
+        XCTAssertEqual(photosItem.title, "Insert Photos…")
+
+        let (remote, remoteFake) = remotePane(takesFiles: true)
+        XCTAssertTrue(remote.validateMenuItem(filesItem))
+        XCTAssertTrue(remote.validateMenuItem(photosItem))
+        remote.transfersFiles = false
+        XCTAssertFalse(remote.validateMenuItem(filesItem))
+        XCTAssertFalse(remote.validateMenuItem(photosItem))
+        remote.transfersFiles = true
+        remote.setOffline("offline")
+        XCTAssertFalse(remote.validateMenuItem(filesItem))
+        remote.setOffline(nil)
+        remote.isDetached = true
+        XCTAssertFalse(remote.validateMenuItem(filesItem))
+        remote.isDetached = false
+
+        let (local, localFake) = localPane()
+        XCTAssertTrue(local.validateMenuItem(filesItem))
+        XCTAssertTrue(local.validateMenuItem(photosItem))
+        filesItem.target = local
+        photosItem.target = local
+        let paletteTitles = Set(CommandPalette.menuCommands(main).map(\.title))
+        XCTAssertTrue(paletteTitles.contains("Insert Files…"))
+        XCTAssertTrue(paletteTitles.contains("Insert Photos…"))
+
+        // Insert Files… on remote validates regular files via lstat and uploads.
+        let one = try file("picked one.txt")
+        let link = dir.appendingPathComponent("picked-link.txt")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: one)
+        remote.pickFiles = { done in done([one, link]) }
+        remote.insertFiles(nil)
+        XCTAssertEqual(remoteFake.started, [])
+        XCTAssertEqual(remote.shownMessage, "\"picked-link.txt\" can't be uploaded. Select regular files.")
+
+        remote.pickFiles = { done in done([one]) }
+        remote.insertFiles(nil)
+        XCTAssertEqual(remoteFake.started, [[one.path]])
+        remoteFake.finish[0](TransferOutcome())
+
+        // Insert Files… on local shell-escapes and inserts into PTY.
+        local.pickFiles = { done in done([one]) }
+        local.insertFiles(nil)
+        XCTAssertEqual(localFake.typed, [TerminalView.shellEscape(one.path)! + " "])
+
+        // Insert Photos… on remote owns and cleans up all exported photo temp files; on local keeps them.
+        let srcPhoto1 = try file("p1.png")
+        let srcPhoto2 = try file("p2.jpg")
+        try png.write(to: srcPhoto1)
+        try png.write(to: srcPhoto2)
+        let exported1 = try XCTUnwrap(TerminalView.exportPhotoFile(from: srcPhoto1))
+        let exported2 = try XCTUnwrap(TerminalView.exportPhotoFile(from: srcPhoto2))
+        defer {
+            try? FileManager.default.removeItem(at: exported1)
+            try? FileManager.default.removeItem(at: exported2)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exported1.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: exported2.path))
+
+        remote.pickPhotos = { done in done([exported1, exported2]) }
+        remote.insertPhotos(nil)
+        XCTAssertEqual(remoteFake.started, [[one.path], [exported1.path, exported2.path]])
+        remoteFake.finish[1](TransferOutcome())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exported1.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: exported2.path))
+
+        let localExported = try XCTUnwrap(TerminalView.exportPhotoFile(from: srcPhoto1))
+        defer { try? FileManager.default.removeItem(at: localExported) }
+        local.pickPhotos = { done in done([localExported]) }
+        local.insertPhotos(nil)
+        XCTAssertEqual(localFake.typed.last, TerminalView.shellEscape(localExported.path)! + " ")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: localExported.path), "local photo temp file stays for shell consumption")
+
+        // Streaming export handles multi-chunk (>64 KiB) files and rejects symlinks.
+        let largePhoto = dir.appendingPathComponent("large.heic")
+        let largeBytes = Data(repeating: 0x5A, count: 150_000)
+        try largeBytes.write(to: largePhoto)
+        let largeExported = try XCTUnwrap(TerminalView.exportPhotoFile(from: largePhoto))
+        defer { try? FileManager.default.removeItem(at: largeExported) }
+        XCTAssertEqual(try Data(contentsOf: largeExported), largeBytes)
+        let photoLink = dir.appendingPathComponent("link.png")
+        try FileManager.default.createSymbolicLink(at: photoLink, withDestinationURL: srcPhoto1)
+        XCTAssertNil(TerminalView.exportPhotoFile(from: photoLink))
+    }
+
+    func testPastedFinderFilesWithLeadingOrTrailingSpacesUploadInsteadOfPastingText() throws {
+        let lead = try file(" leading.txt")
+        let trail = try file("trailing.txt ")
+        let (view, fake) = remotePane()
+
+        pb.clearContents()
+        pb.writeObjects([lead] as [NSURL])
+        pb.setString(" leading.txt", forType: .string)
+        view.paste(from: pb)
+        XCTAssertEqual(fake.started, [[lead.path]])
+        XCTAssertEqual(fake.typed, [])
+        fake.finish[0](TransferOutcome())
+
+        pb.clearContents()
+        pb.writeObjects([trail] as [NSURL])
+        pb.setString("trailing.txt ", forType: .string)
+        view.paste(from: pb)
+        XCTAssertEqual(fake.started, [[lead.path], [trail.path]])
+        XCTAssertEqual(fake.typed, [])
+        fake.finish[1](TransferOutcome())
+
+        pb.clearContents()
+        pb.writeObjects([lead, trail] as [NSURL])
+        pb.setString(" leading.txt\r\ntrailing.txt \r\n", forType: .string)
+        view.paste(from: pb)
+        XCTAssertEqual(fake.started, [[lead.path], [trail.path], [lead.path, trail.path]])
+        XCTAssertEqual(fake.typed, [])
+        fake.finish[2](TransferOutcome())
+
+        pb.clearContents()
+        pb.writeObjects([lead] as [NSURL])
+        pb.setString(" make test ", forType: .string)
+        view.paste(from: pb)
+        XCTAssertEqual(fake.started.count, 3)
+        XCTAssertEqual(fake.typed, [" make test "])
+    }
+
+    func testHandlePickedPhotosShowsOfflineVsClosedToastAndUnlinksOwnedFiles() throws {
+        let srcPhoto = try file("photo.png")
+        try png.write(to: srcPhoto)
+
+        // 1. Offline while pane is alive -> "Not connected to <host>." and unlink all owned files.
+        let (offlineView, offlineFake) = remotePane()
+        let e1 = try XCTUnwrap(TerminalView.exportPhotoFile(from: srcPhoto))
+        let e2 = try XCTUnwrap(TerminalView.exportPhotoFile(from: srcPhoto))
+        defer {
+            try? FileManager.default.removeItem(at: e1)
+            try? FileManager.default.removeItem(at: e2)
+        }
+        SessionManager.shared.panes[offlineView.pane] = PaneInfo(json: ["id": offlineView.pane.number, "title": "live", "alive": true])
+        defer { SessionManager.shared.panes[offlineView.pane] = nil }
+        offlineView.setOffline("reconnecting")
+        offlineView.handlePickedPhotos([e1, e2], failures: 0)
+        XCTAssertEqual(offlineFake.started, [])
+        XCTAssertEqual(offlineView.shownMessage, "Not connected to devbox.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: e1.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: e2.path))
+
+        // 2. Pane closed while sheet open -> "This terminal has closed." and unlink owned file.
+        let (closedView, closedFake) = remotePane()
+        let e3 = try XCTUnwrap(TerminalView.exportPhotoFile(from: srcPhoto))
+        defer { try? FileManager.default.removeItem(at: e3) }
+        SessionManager.shared.panes[closedView.pane] = PaneInfo(json: ["id": closedView.pane.number, "title": "closed", "alive": false])
+        defer { SessionManager.shared.panes[closedView.pane] = nil }
+        closedView.handlePickedPhotos([e3], failures: 0)
+        XCTAssertEqual(closedFake.started, [])
+        XCTAssertEqual(closedView.shownMessage, "This terminal has closed.")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: e3.path))
+
+        // 3. Detached -> silent and unlink owned file.
+        let (detachedView, detachedFake) = remotePane()
+        let e4 = try XCTUnwrap(TerminalView.exportPhotoFile(from: srcPhoto))
+        defer { try? FileManager.default.removeItem(at: e4) }
+        detachedView.isDetached = true
+        detachedView.handlePickedPhotos([e4], failures: 0)
+        XCTAssertEqual(detachedFake.started, [])
+        XCTAssertNil(detachedView.shownMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: e4.path))
     }
 }
 

@@ -2051,3 +2051,180 @@ fn repeated_early_cancelled_multifile_uploads_do_not_exhaust_batch_limit() {
         format!("{} \n", batch.join("after-cancels.txt").display())
     );
 }
+
+fn bracketed_cat_pane(c: &Client, dir: &Path) -> PaneId {
+    let r = c
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "printf '\\033[?2004hREADY\\n'; exec cat > out.txt".into(),
+            ]),
+            cwd: Some(dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+    let Response::PaneCreated { pane } = r else {
+        panic!("{r:?}")
+    };
+    eventually(5, "bracketed paste READY did not appear", || {
+        capture(c, pane).contains("READY")
+    });
+    pane
+}
+
+#[test]
+fn concurrent_out_of_order_batch_preserves_paste_order_and_bracketed_paste() {
+    let env = Env::new("transfer-ooo-bracket");
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let dir = work_dir(&env);
+    let pane = bracketed_cat_pane(&c, &dir);
+
+    // Reserve slot 0..4, but land and finish 1, 2, 3 before sending 0's payload.
+    let t0 = c
+        .upload_begin(
+            pane,
+            "zero.txt",
+            4,
+            Some(UploadBatch {
+                id: "ooo".into(),
+                index: 0,
+                count: 4,
+            }),
+        )
+        .unwrap();
+    let (r0, mut w0) = stream::open(&env.socket, &t0.ticket).unwrap();
+
+    let mut late_readers = Vec::new();
+    for (idx, name) in [(1u32, "one.txt"), (2, "two words.txt"), (3, "three.txt")] {
+        let r = send(&env, &c, pane, ("ooo", idx, 4), name, 1, b"x");
+        late_readers.push(r);
+    }
+    eventually(5, "indices 1..=3 did not land first", || {
+        batches(&env, pane).first().is_some_and(|b| {
+            b.join("one.txt").exists()
+                && b.join("two words.txt").exists()
+                && b.join("three.txt").exists()
+        })
+    });
+
+    // Now finish slot 0 last.
+    w0.write_all(b"zero").unwrap();
+    w0.finish().unwrap();
+    r0.wait_closed().unwrap();
+    for r in late_readers {
+        r.wait_closed().unwrap();
+    }
+
+    let [batch] = <[PathBuf; 1]>::try_from(batches(&env, pane)).unwrap();
+    let expected_inner = format!(
+        "{} {} '{}' {} ",
+        batch.join("zero.txt").display(),
+        batch.join("one.txt").display(),
+        batch.join("two words.txt").display(),
+        batch.join("three.txt").display(),
+    );
+    let expected = format!("\x1b[200~{expected_inner}\x1b[201~\n");
+    assert_eq!(typed(&c, pane, &dir), expected);
+}
+
+#[test]
+fn fish_pane_multi_file_batch_escapes_and_brackets() {
+    let env = Env::new("transfer-fish-batch");
+    let dir = work_dir(&env);
+    let bin = env.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fish = bin.join("fish");
+    std::fs::write(
+        &fish,
+        "#!/bin/sh\nprintf '\\033[?2004hREADY\\n'\nexec cat > out.txt\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fish, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _daemon = env.start();
+    let (c, _rx) = env.connect();
+    let r = c
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec![fish.display().to_string()]),
+            cwd: Some(dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap();
+    let Response::PaneCreated { pane } = r else {
+        panic!("{r:?}")
+    };
+    eventually(5, "fish bracketed paste READY did not appear", || {
+        capture(&c, pane).contains("READY")
+    });
+
+    let r0 = send(
+        &env,
+        &c,
+        pane,
+        ("fish-multi", 0, 2),
+        "a'b\\c$x.txt",
+        2,
+        b"hi",
+    );
+    let r1 = send(
+        &env,
+        &c,
+        pane,
+        ("fish-multi", 1, 2),
+        "two words.txt",
+        2,
+        b"ok",
+    );
+    r0.wait_closed().unwrap();
+    r1.wait_closed().unwrap();
+
+    let [batch] = <[PathBuf; 1]>::try_from(batches(&env, pane)).unwrap();
+    let p0 = format!("'{}/a\\'b\\\\c$x.txt'", batch.display());
+    let p1 = format!("'{}/two words.txt'", batch.display());
+    let expected = format!("\x1b[200~{p0} {p1} \x1b[201~\n");
+    assert_eq!(typed(&c, pane, &dir), expected);
+}
+
+#[test]
+fn smart_keep_free_does_not_evict_when_deficit_exceeds_kept_reclaimable() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let env = Env::new("transfer-smart-keep-free");
+    // 1 GiB must stay free; with nothing kept, 13 bytes above floor:
+    // 1 (drops) + 1 (p1) + 6 (b1: dir + .parts + .done + 3B) + 1 (p2) + 4 (b2: dir + .parts + .done + 1B) = 13.
+    let _daemon = env.start_with(&[
+        ("THURM_TRANSFER_FREE_BYTES", Path::new("1073741837")),
+        ("THURM_TRANSFER_BLOCK", Path::new("1")),
+    ]);
+    let (c, _rx) = env.connect();
+    let dir = work_dir(&env);
+    let p1 = cat_pane(&c, &dir);
+    let p2 = cat_pane(&c, &dir);
+
+    // Batch 1 (undeletable): 3 bytes + 2 dirs + 1 done = 6 bytes.
+    send(&env, &c, p1, ("k1", 0, 1), "k1.txt", 3, b"111")
+        .wait_closed()
+        .unwrap();
+    // Batch 2 (deletable): 1 byte + 2 dirs + 1 done = 4 bytes.
+    send(&env, &c, p2, ("k2", 0, 1), "k2.txt", 1, b"2")
+        .wait_closed()
+        .unwrap();
+    let [b1] = <[PathBuf; 1]>::try_from(batches(&env, p1)).unwrap();
+    let [b2] = <[PathBuf; 1]>::try_from(batches(&env, p2)).unwrap();
+
+    // Now free space is 0 above MIN_FREE (10 - 6 - 4 = 0). Make b1 undeletable so only b2 (4 bytes)
+    // is reclaimable. Requesting 6 bytes (+ 2 dirs = 8 needed) exceeds reclaimable 4 bytes even if
+    // b2 were evicted: must reject immediately with "not enough free space" and delete ZERO batches!
+    std::fs::set_permissions(&b1, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let e = c.upload_begin(p2, "need8.txt", 6, None).unwrap_err();
+    std::fs::set_permissions(&b1, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        e.to_string().contains("not enough free space"),
+        "expected not enough free space, got: {e}"
+    );
+    assert!(b1.join("k1.txt").exists(), "undeletable batch must remain");
+    assert!(b2.join("k2.txt").exists(), "deletable batch must not be evicted in vain");
+}
