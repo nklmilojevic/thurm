@@ -962,6 +962,12 @@ pub struct Client {
     pub id: u64,
     pub(super) queue: Arc<ClientSendQueue>,
     pub ui: AtomicBool,
+    /// Passive remote monitor tunnel ([`thurm_proto::CAP_PASSIVE_UI`]): receives UI events
+    /// (`PaneInfo`, `Notify`, `ClipboardStore`, `PortsChanged`, etc.) without owning layouts.
+    pub passive_ui: AtomicBool,
+    /// Whether an active desktop UI currently has at least one regular open window
+    /// ([`thurm_proto::CAP_UI_WINDOW`]). Defaults to `true` for older desktop clients.
+    pub ui_window: AtomicBool,
     /// The iOS app ([`thurm_proto::CAP_MOBILE`]).
     pub mobile: AtomicBool,
     /// The push device the iOS app registered over this connection: while it is connected,
@@ -1070,6 +1076,8 @@ impl Client {
             id,
             queue,
             ui: AtomicBool::new(false),
+            passive_ui: AtomicBool::new(false),
+            ui_window: AtomicBool::new(true),
             mobile: AtomicBool::new(false),
             push_device: Mutex::new(None),
             socket: Mutex::new(None),
@@ -1116,6 +1124,13 @@ impl Client {
             max_non_output_bytes: AtomicUsize::new(max_non_out),
             max_total_bytes: AtomicUsize::new(max_total),
         }
+    }
+
+    pub(super) fn is_layout_ui(&self) -> bool {
+        self.ui.load(Ordering::Relaxed)
+            && !self.mobile.load(Ordering::Relaxed)
+            && !self.passive_ui.load(Ordering::Relaxed)
+            && self.ui_window.load(Ordering::Relaxed)
     }
 
     pub fn total_queued_bytes(&self) -> usize {
@@ -1667,6 +1682,9 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 Response::PaneActivity(pa) => pane_info_weight(&pa.info).saturating_add(16),
                 Response::Text(s) => s.len().max(256),
                 Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
+                Response::LayoutVersioned { json, .. } | Response::LayoutUpdate { json, .. } => {
+                    json.as_ref().map_or(0, String::len).max(256)
+                }
                 Response::AgentPresets(presets) => presets
                     .iter()
                     .map(|p| 64 + p.name.len() + p.command.iter().map(|s| s.len() + 8).sum::<usize>())
@@ -2562,6 +2580,12 @@ impl StateNotify {
     }
 }
 
+#[derive(Default)]
+pub(super) struct LayoutStore {
+    pub(super) json: Option<String>,
+    pub(super) rev: u64,
+}
+
 pub struct Daemon {
     pub config: RwLock<Config>,
     pub(super) engine: RwLock<EngineConfig>,
@@ -2581,7 +2605,7 @@ pub struct Daemon {
     pub ports: crate::ports::Watcher,
     /// Files coming in and going out on streams.
     pub transfers: crate::transfer::Transfers,
-    pub(super) layout: Mutex<Option<String>>,
+    pub(super) layout: Mutex<LayoutStore>,
     pub(super) next_pane: AtomicU64,
     pub(super) next_client: AtomicU64,
     pub(super) next_layout: AtomicU64,
@@ -2713,7 +2737,7 @@ impl Daemon {
             // On the state directory's disk: the socket's runtime directory is often a small
             // memory-backed one.
             transfers: crate::transfer::Transfers::new(state_dir.join("drops")),
-            layout: Mutex::new(None),
+            layout: Mutex::new(LayoutStore::default()),
             next_pane: AtomicU64::new(1),
             next_client: AtomicU64::new(1),
             next_layout: AtomicU64::new(1),
@@ -2803,7 +2827,20 @@ impl Daemon {
         self.broadcast_outgoing(Outgoing::from(event), ui_only);
     }
 
+    pub(super) fn broadcast_except(&self, event: Event, ui_only: bool, exclude_client: u64) {
+        self.broadcast_outgoing_filtered(Outgoing::from(event), ui_only, Some(exclude_client));
+    }
+
     pub(super) fn broadcast_outgoing(&self, out: Outgoing, ui_only: bool) {
+        self.broadcast_outgoing_filtered(out, ui_only, None);
+    }
+
+    fn broadcast_outgoing_filtered(
+        &self,
+        out: Outgoing,
+        ui_only: bool,
+        exclude_client: Option<u64>,
+    ) {
         let Outgoing { event, push_kind } = out;
         let clients: Vec<_> = self.clients.lock().values().cloned().collect();
         let push_active = self.push.has_active_devices();
@@ -2928,15 +2965,22 @@ impl Daemon {
             event,
             Event::ClipboardStore { .. } | Event::ClipboardSpoolReady { .. }
         );
-        let desktop_only = matches!(event, Event::Ui(_));
+        let is_ui_cmd = matches!(event, Event::Ui(_));
         let pane_info = matches!(event, Event::PaneInfo(_));
         let verifies = is_clipboard && ext::verifies_its_app();
         for c in clients {
+            if exclude_client == Some(c.id) {
+                continue;
+            }
             let mobile = c.mobile.load(Ordering::Relaxed);
             let app = if is_clipboard {
                 self.client_receives_clipboard_copy(&c, verifies)
-            } else if desktop_only {
-                c.ui.load(Ordering::Relaxed) && !mobile
+            } else if is_ui_cmd {
+                if ui_only {
+                    c.is_layout_ui()
+                } else {
+                    c.ui.load(Ordering::Relaxed) && !mobile
+                }
             } else {
                 c.ui.load(Ordering::Relaxed) || mobile
             };
@@ -3058,10 +3102,7 @@ impl Daemon {
     }
 
     pub(super) fn has_ui_clients(&self) -> bool {
-        self.clients
-            .lock()
-            .values()
-            .any(|c| c.ui.load(Ordering::Relaxed))
+        self.clients.lock().values().any(|c| c.is_layout_ui())
     }
 
     /// A [`thurm_proto::CAP_UI_LAYOUT`] command, to the desktop UIs that carry it out. Refused
@@ -3072,7 +3113,7 @@ impl Daemon {
             .clients
             .lock()
             .values()
-            .filter(|c| c.ui.load(Ordering::Relaxed) && !c.mobile.load(Ordering::Relaxed))
+            .filter(|c| c.is_layout_ui())
             .cloned()
             .collect();
         let wall = cmd.needs_agent_wall();

@@ -32,7 +32,7 @@ impl Daemon {
                 .clients
                 .lock()
                 .values()
-                .filter(|c| c.ui.load(Ordering::Relaxed) && !tried.contains(&c.id))
+                .filter(|c| c.is_layout_ui() && !tried.contains(&c.id))
                 .min_by_key(|c| c.id)
                 .cloned()
                 .ok_or(thurm_proto::LAYOUT_NO_WINDOW)?;

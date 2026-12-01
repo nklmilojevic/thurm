@@ -84,6 +84,7 @@ extension SessionManager {
             helloRefused: { self.helloRefused($0) },
             setLocalDaemonBuild: { Notices.shared.localDaemonBuild = $0 },
             onConnected: {
+                self.syncUiWindowState(force: true)
                 self.sendAppearance()
                 Extensions.shared.connected()
                 PhonePairing.flushPendingPushRevokes(for: localHost)
@@ -188,6 +189,11 @@ extension SessionManager {
             return
         }
         Extensions.shared.disconnected()
+        lastReportedUiWindow = nil
+        layoutSaveInFlight = false
+        pendingLayoutSave = false
+        layoutFetchInFlight = false
+        pendingExternalLayoutSync = false
         Core.shared.disconnect()
         if replacingDaemon {
             tlog("lost connection to thurmd while replacing it")
@@ -249,6 +255,10 @@ extension SessionManager {
         for c in live { c.updateTitle() }
         currentController?.content.focusedView?.showToast("Reconnected")
         TailscaleService.shared.refresh()
+        if let current = fetchLayoutVersioned() {
+            layoutRevision = max(layoutRevision, current.rev)
+        }
+        syncUiWindowState(force: true)
         saveLayoutNow(force: true)
         focusChanged()
     }

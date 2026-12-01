@@ -65,8 +65,21 @@ impl Daemon {
 
     /// The layout without the panes that are gone, except those in `keep`.
     pub(super) fn sanitized_layout(&self, keep: &[Arc<Pane>]) -> Option<String> {
-        let raw = self.layout.lock().clone()?;
-        let mut layout: Layout = serde_json::from_str(&raw).ok()?;
+        let raw = self.layout.lock().json.clone()?;
+        self.sanitize_layout_raw(&raw, keep)
+    }
+
+    pub(super) fn sanitized_layout_versioned(&self, keep: &[Arc<Pane>]) -> (Option<String>, u64) {
+        let (raw, rev) = {
+            let store = self.layout.lock();
+            (store.json.clone(), store.rev)
+        };
+        let json = raw.and_then(|r| self.sanitize_layout_raw(&r, keep));
+        (json, rev)
+    }
+
+    pub(super) fn sanitize_layout_raw(&self, raw: &str, keep: &[Arc<Pane>]) -> Option<String> {
+        let mut layout: Layout = serde_json::from_str(raw).ok()?;
         let panes = self.panes.lock();
         layout.retain_panes(&|id| panes.contains_key(&id) || keep.iter().any(|p| p.id == id));
         serde_json::to_string(&layout).ok()
@@ -269,7 +282,7 @@ impl Daemon {
             listener_fd,
             lock_fd: None,
             log_to_file,
-            layout: self.layout.lock().clone(),
+            layout: self.layout.lock().json.clone(),
             next_pane_id: self.next_pane.load(Ordering::Relaxed),
             restored: self.restored.load(Ordering::Relaxed),
             panes,
@@ -396,7 +409,8 @@ impl Daemon {
             }
         }
         self.next_pane.fetch_max(h.next_pane_id, Ordering::Relaxed);
-        *self.layout.lock() = h.layout;
+        let rev = if h.layout.is_some() { 1 } else { 0 };
+        *self.layout.lock() = LayoutStore { json: h.layout, rev };
         self.restored.store(h.restored, Ordering::Relaxed);
         self.loading.store(false, Ordering::Relaxed);
         log::info!("adopted {adopted} panes from the previous daemon");
@@ -853,7 +867,11 @@ impl Daemon {
         }
         self.next_pane
             .fetch_max(snap.next_pane_id, Ordering::Relaxed);
-        *self.layout.lock() = snap.layout;
+        let rev = if snap.layout.is_some() { 1 } else { 0 };
+        *self.layout.lock() = LayoutStore {
+            json: snap.layout,
+            rev,
+        };
         self.loading.store(false, Ordering::Relaxed);
         if restored > 0 {
             self.restored.store(true, Ordering::Relaxed);

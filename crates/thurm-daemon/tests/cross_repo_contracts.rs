@@ -1093,7 +1093,7 @@ fn push_rules_and_start_wire_and_json_contract() {
         other => panic!("unexpected partial request: {other:?}"),
     }
 
-    // Frozen index 91 remains ClipboardReadChunk; new SetPushRules is 92.
+    // Frozen index 91 remains ClipboardReadChunk; SetPushRules is 92.
     assert_eq!(
         codec::encode(&Request::ClipboardReadChunk {
             pane: 1,
@@ -1120,4 +1120,100 @@ fn push_rules_and_start_wire_and_json_contract() {
         }
         other => panic!("unexpected roundtrip request: {other:?}"),
     }
+}
+
+#[test]
+fn layout_sync_and_ui_window_wire_and_json_contract() {
+    assert_eq!(thurm_proto::CAP_PASSIVE_UI, "passive-ui");
+    assert_eq!(thurm_proto::CAP_UI_WINDOW, "ui-window");
+    assert_eq!(thurm_proto::CAP_LAYOUT_SYNC, "layout-sync");
+    assert!(!thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_PASSIVE_UI));
+    assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_UI_WINDOW));
+    assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_LAYOUT_SYNC));
+
+    let reqs = [
+        r#"{"SetUiWindow":{"open":false}}"#,
+        r#""GetLayoutVersioned""#,
+        r#"{"SetLayoutIfMatch":{"json":"{\"windows\":[]}","expected_rev":3}}"#,
+    ];
+    for (i, raw) in reqs.iter().enumerate() {
+        let req: Request = serde_json::from_str(raw).unwrap();
+        let env = Envelope {
+            id: 100 + i as u64,
+            request: req,
+        };
+        let back = postcard_roundtrip(&env);
+        assert_eq!(back.id, 100 + i as u64);
+    }
+
+    let resps = [
+        ServerMessage::Response {
+            id: 101,
+            result: Ok(Response::LayoutVersioned {
+                json: Some(r#"{"windows":[]}"#.into()),
+                rev: 4,
+            }),
+        },
+        ServerMessage::Response {
+            id: 102,
+            result: Ok(Response::LayoutUpdate {
+                applied: false,
+                rev: 4,
+                json: Some(r#"{"windows":[]}"#.into()),
+            }),
+        },
+    ];
+    for resp in resps {
+        let back: ServerMessage = postcard_roundtrip(&resp);
+        assert_eq!(
+            serde_json::to_string(&back).unwrap(),
+            serde_json::to_string(&resp).unwrap()
+        );
+    }
+
+    // Frozen v18 indices stay intact; SetPushRules is 92, and layout sync variants occupy 93..=95 / 33..=34.
+    assert_eq!(
+        codec::encode(&Request::ClipboardReadChunk {
+            pane: 1,
+            id: 1,
+            offset: 0,
+            max_bytes: 0,
+        })
+        .unwrap()[4],
+        91
+    );
+    assert_eq!(
+        codec::encode(&Request::SetUiWindow { open: true }).unwrap()[4],
+        93
+    );
+    assert_eq!(codec::encode(&Request::GetLayoutVersioned).unwrap()[4], 94);
+    assert_eq!(
+        codec::encode(&Request::SetLayoutIfMatch {
+            json: "{}".into(),
+            expected_rev: 1,
+        })
+        .unwrap()[4],
+        95
+    );
+    assert_eq!(
+        codec::encode(&Response::ClipboardChunk {
+            data: vec![1],
+            eof: true,
+        })
+        .unwrap()[4],
+        32
+    );
+    assert_eq!(
+        codec::encode(&Response::LayoutVersioned { json: None, rev: 0 }).unwrap()[4],
+        33
+    );
+    assert_eq!(
+        codec::encode(&Response::LayoutUpdate {
+            applied: true,
+            rev: 1,
+            json: None,
+        })
+        .unwrap()[4],
+        34
+    );
 }

@@ -87,6 +87,8 @@ extension SessionManager {
             }
         case "Ui":
             handleUi(payload, host: host)
+        case "LayoutChanged":
+            if host == localHost { handleExternalLayoutChanged() }
         case "Ext":
             // A remote daemon's plugins ask its own users.
             if host == localHost, let dict { Extensions.shared.handle(dict) }
@@ -242,7 +244,7 @@ extension SessionManager {
                     c.window?.close()
                 }
             }
-            scheduleLayoutSave()
+            saveLayoutNow()
             if tab.root.panes.allSatisfy({ self.tab(for: $0)?.workspaceID == ws.id }) {
                 failure = nil
             }
@@ -254,9 +256,15 @@ extension SessionManager {
                 // gets its own workspace, unless that would leave the window without a tab.
                 if ownWorkspace, t.content.paneIds.count == 1, windowTabs(of: c).count > 1 {
                     moveTabToNewWorkspace(t)
+                    saveLayoutNow()
                 } else {
                     focusPane(pane, activate: true)
                 }
+                return
+            }
+            if hiddenTabLocation(for: pane) != nil {
+                focusPane(pane, activate: true)
+                saveLayoutNow()
                 return
             }
             if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
@@ -273,51 +281,73 @@ extension SessionManager {
                        handoff: Remotes.shared.handoff(host: daemon, pane: pane.id)?.id)
                 NSApp.activate()
             }
+            saveLayoutNow()
         case "Split":
             guard let pane = key("pane") else { return }
-            if tab(for: pane) != nil {
+            if tab(for: pane) != nil || hiddenTabLocation(for: pane) != nil {
                 focusPane(pane, activate: true)
+                saveLayoutNow()
                 return
             }
             if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
             let dir = SplitDirName(rawValue: jsonString(d["dir"]) ?? "right") ?? .right
             let target = key("target")
-            let host = target.flatMap { tab(for: $0) }
-                ?? (currentController?.host == daemon ? currentController?.selectedTab : nil)
-            if let host = host {
-                host.content.split(target: target, newPane: pane, direction: dir)
-                scheduleLayoutSave()
+            if let target {
+                if let host = tab(for: target) {
+                    host.content.split(target: target, newPane: pane, direction: dir)
+                } else if let (ws, idx) = hiddenTabLocation(for: target) {
+                    splitHiddenTab(in: ws, at: idx, target: target, newPane: pane, direction: dir)
+                } else {
+                    newTab(from: currentRegularController, pane: pane)
+                }
+            } else if let host = currentRegularController?.host == daemon ? currentRegularController?.selectedTab : nil {
+                host.content.split(target: nil, newPane: pane, direction: dir)
             } else {
-                newTab(from: currentController, pane: pane)
+                newTab(from: currentRegularController, pane: pane)
             }
+            saveLayoutNow()
         case "Focus":
             if let pane = key("pane") { focusPane(pane, activate: true) }
         case "Equalize":
-            if let pane = key("pane") { tab(for: pane)?.content.equalize() }
+            if let pane = key("pane") {
+                if let t = tab(for: pane) {
+                    t.content.equalize()
+                    saveLayoutNow()
+                } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                    equalizeHiddenTab(in: ws, at: idx)
+                    saveLayoutNow()
+                }
+            }
         case "Scroll":
             // The viewport lives in the app's copy of the terminal.
             if let pane = key("pane"), let scroll = d["scroll"] {
                 Core.shared.send(object: ["Scroll": ["pane": pane.number, "scroll": scroll]], host: daemon)
             }
         case "SetTabTitle":
-            if let pane = key("pane"), let t = tab(for: pane) {
+            if let pane = key("pane") {
                 let title = jsonString(d["title"])
-                t.titleOverride = (title?.isEmpty ?? true) ? nil : title
-                scheduleLayoutSave()
+                if let t = tab(for: pane) {
+                    t.titleOverride = (title?.isEmpty ?? true) ? nil : title
+                    saveLayoutNow()
+                } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                    setHiddenTabTitle(in: ws, at: idx, title: title)
+                    saveLayoutNow()
+                }
             }
         case "RenameWorkspace":
             let name = (jsonString(d["name"]) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if let pane = key("pane"), !name.isEmpty, let ws = workspace(containing: pane) {
                 ws.name = name
                 refreshSidebars()
-                scheduleLayoutSave()
+                saveLayoutNow()
             }
         case "Open":
             // `thurm new-tab` / `split` with options (`--background`, `--size`).
             guard let pane = key("pane") else { return }
             let background = jsonBool(d["background"]) ?? false
-            if tab(for: pane) != nil {
+            if tab(for: pane) != nil || hiddenTabLocation(for: pane) != nil {
                 if !background { focusPane(pane, activate: true) }
+                saveLayoutNow()
                 return
             }
             if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
@@ -325,23 +355,40 @@ extension SessionManager {
             let share = jsonUInt64(d["percent"]).map { CGFloat(min(99, max(1, $0))) / 100 }
             if let dir = jsonString(d["split"]).flatMap(SplitDirName.init(rawValue:)) {
                 let target = key("target")
-                let host = target.flatMap { tab(for: $0) }
-                    ?? (currentController?.host == daemon ? currentController?.selectedTab : nil)
-                if let host {
-                    host.content.split(target: target, newPane: pane, direction: dir, share: share,
+                if let target {
+                    if let host = tab(for: target) {
+                        host.content.split(target: target, newPane: pane, direction: dir, share: share,
+                                           takeFocus: !background)
+                    } else if let (ws, idx) = hiddenTabLocation(for: target) {
+                        splitHiddenTab(in: ws, at: idx, target: target, newPane: pane, direction: dir,
+                                       share: share, takeFocus: !background)
+                        if !background { focusPane(pane, activate: false) }
+                    } else {
+                        newTab(from: currentRegularController, pane: pane, background: background)
+                    }
+                } else if let host = currentRegularController?.host == daemon ? currentRegularController?.selectedTab : nil {
+                    host.content.split(target: nil, newPane: pane, direction: dir, share: share,
                                        takeFocus: !background)
-                    scheduleLayoutSave()
                 } else {
-                    newTab(from: currentController, pane: pane, background: background)
+                    newTab(from: currentRegularController, pane: pane, background: background)
                 }
             } else if jsonBool(d["new_window"]) ?? false {
                 newWindow(pane: pane, background: true)
             } else {
                 newCommandTab(pane, target: key("target"), background: background)
             }
+            saveLayoutNow()
             if !background { NSApp.activate() }
         case "Zoom":
-            if let pane = key("pane") { tab(for: pane)?.content.zoom(pane, jsonBool(d["zoom"])) }
+            if let pane = key("pane") {
+                if let t = tab(for: pane) {
+                    t.content.zoom(pane, jsonBool(d["zoom"]))
+                    saveLayoutNow()
+                } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                    zoomHiddenTab(in: ws, at: idx, pane: pane, on: jsonBool(d["zoom"]))
+                    saveLayoutNow()
+                }
+            }
         case "MovePane":
             guard let pane = key("pane"), let target = key("target"), pane != target,
                   let from = tab(for: pane), let to = tab(for: target),
@@ -368,12 +415,21 @@ extension SessionManager {
                 }
                 focusChanged()
             }
-            scheduleLayoutSave()
+            saveLayoutNow()
         case "AgentWall":
-            if let pane = key("pane"), let c = controller(for: pane) { toggleAgentWall(in: c, on: jsonBool(d["on"])) }
+            if let pane = key("pane"), let c = controller(for: pane) {
+                toggleAgentWall(in: c, on: jsonBool(d["on"]))
+                saveLayoutNow()
+            }
         case "Float":
-            guard let pane = key("pane"), let t = tab(for: pane), !t.isQuick || t.content.isFloating(pane) else { return }
-            t.content.setFloating(pane, jsonBool(d["on"]))
+            guard let pane = key("pane") else { return }
+            if let t = tab(for: pane), !t.isQuick || t.content.isFloating(pane) {
+                t.content.setFloating(pane, jsonBool(d["on"]))
+                saveLayoutNow()
+            } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                floatHiddenTab(in: ws, at: idx, pane: pane, on: jsonBool(d["on"]))
+                saveLayoutNow()
+            }
         case "OpenFloating", "OpenFloatingAt":
             // `thurm new-float`, with `--frame` or `--cells` for `OpenFloatingAt`.
             guard let pane = key("pane") else { return }
@@ -382,6 +438,13 @@ extension SessionManager {
             if let t = tab(for: pane) {
                 if let place, !t.isQuick { t.content.placeFloating(pane, at: place) }
                 if !background { focusPane(pane, activate: true) }
+                saveLayoutNow()
+                return
+            }
+            if let (ws, idx) = hiddenTabLocation(for: pane) {
+                if let place { placeHiddenTab(in: ws, at: idx, pane: pane, place: place) }
+                if !background { focusPane(pane, activate: true) }
+                saveLayoutNow()
                 return
             }
             if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
@@ -389,19 +452,24 @@ extension SessionManager {
             // Placed in cells, it goes on the tab of the pane it counts from.
             var anchor: UInt64? = nil
             if case let .cells(a, _, _, _) = place { anchor = a }
-            let host = anchor.flatMap { tab(for: PaneKey(daemon, $0)) }
-                ?? key("target").flatMap { tab(for: $0) }
-                ?? (currentController?.host == daemon ? currentController?.selectedTab : nil)
-            if let host, !host.isQuick, let hc = host.windowController {
+            let targetKey = anchor.map { PaneKey(daemon, $0) } ?? key("target")
+            if let host = targetKey.flatMap({ tab(for: $0) })
+                ?? (targetKey == nil && currentRegularController?.host == daemon ? currentRegularController?.selectedTab : nil),
+               !host.isQuick, let hc = host.windowController {
                 host.content.addNewFloating(pane, place: place, takeFocus: !background)
                 if host.isSelected { hc.updateTitle() } else { refreshSidebars() }
                 if !background {
                     if hc.usesSingleWindowTabs && !host.isSelected { hc.selectTab(host, focus: false) }
                     hc.window?.makeKeyAndOrderFront(nil)
                 }
+            } else if let targetKey, let (ws, idx) = hiddenTabLocation(for: targetKey) {
+                openFloatingInHiddenTab(in: ws, at: idx, pane: pane, place: place,
+                                        takeFocus: !background, minimized: false)
+                if !background { focusPane(pane, activate: false) }
             } else {
-                newTab(from: currentController, pane: pane, background: background)
+                newTab(from: currentRegularController, pane: pane, background: background)
             }
+            saveLayoutNow()
             if !background { NSApp.activate() }
         case "OpenFloatingMinimized":
             // `thurm new-float --minimized`: a chip from the start, that never takes the focus.
@@ -409,34 +477,57 @@ extension SessionManager {
             let place = FloatPlace(json: d["place"])
             if let t = tab(for: pane) {
                 if !t.isQuick { t.content.minimize(pane, true, at: place) }
+                saveLayoutNow()
+                return
+            }
+            if let (ws, idx) = hiddenTabLocation(for: pane) {
+                minimizeHiddenTab(in: ws, at: idx, pane: pane, minimized: true, place: place)
+                saveLayoutNow()
                 return
             }
             if panes[pane] == nil, let info = fetchPaneInfo(pane) { panes[pane] = info }
             takeHiddenTab(pane)
             var anchor: UInt64? = nil
             if case let .cells(a, _, _, _) = place { anchor = a }
-            let host = anchor.flatMap { tab(for: PaneKey(daemon, $0)) }
-                ?? key("target").flatMap { tab(for: $0) }
-                ?? (currentController?.host == daemon ? currentController?.selectedTab : nil)
-            if let host, !host.isQuick {
+            let targetKey = anchor.map { PaneKey(daemon, $0) } ?? key("target")
+            if let host = targetKey.flatMap({ tab(for: $0) })
+                ?? (targetKey == nil && currentRegularController?.host == daemon ? currentRegularController?.selectedTab : nil),
+               !host.isQuick {
                 host.content.addNewFloating(pane, place: place, takeFocus: false, minimized: true)
                 if host.isSelected { host.windowController?.updateTitle() } else { refreshSidebars() }
+            } else if let targetKey, let (ws, idx) = hiddenTabLocation(for: targetKey) {
+                openFloatingInHiddenTab(in: ws, at: idx, pane: pane, place: place,
+                                        takeFocus: false, minimized: true)
             } else {
-                newTab(from: currentController, pane: pane, background: true)
+                newTab(from: currentRegularController, pane: pane, background: true)
             }
+            saveLayoutNow()
         case "MinimizeFloating":
             // `thurm float --minimize/--restore`.
-            guard let pane = key("pane"), let t = tab(for: pane),
-                  !t.isQuick || t.content.isFloating(pane) else { return }
-            t.content.minimize(pane, jsonBool(d["minimized"]) ?? true, at: FloatPlace(json: d["place"]))
+            guard let pane = key("pane") else { return }
+            let minimized = jsonBool(d["minimized"]) ?? true
+            let place = FloatPlace(json: d["place"])
+            if let t = tab(for: pane), !t.isQuick || t.content.isFloating(pane) {
+                t.content.minimize(pane, minimized, at: place)
+                saveLayoutNow()
+            } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                minimizeHiddenTab(in: ws, at: idx, pane: pane, minimized: minimized, place: place)
+                saveLayoutNow()
+            }
         case "PlaceFloating":
             // `thurm float --frame/--cells`.
-            guard let pane = key("pane"), let place = FloatPlace(json: d["place"]),
-                  let t = tab(for: pane), !t.isQuick else { return }
-            t.content.placeFloating(pane, at: place)
+            guard let pane = key("pane"), let place = FloatPlace(json: d["place"]) else { return }
+            if let t = tab(for: pane), !t.isQuick {
+                t.content.placeFloating(pane, at: place)
+                saveLayoutNow()
+            } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                placeHiddenTab(in: ws, at: idx, pane: pane, place: place)
+                saveLayoutNow()
+            }
         case "SwapPanes":
             guard let a = key("a"), let b = key("b") else { return }
             swapPanes(a, b)
+            saveLayoutNow()
         default:
             tlog("unknown UI command \(v.name)")
         }

@@ -354,6 +354,9 @@ impl Daemon {
                 if has(thurm_proto::CAP_MOBILE) {
                     client.mobile.store(true, Ordering::Relaxed);
                 }
+                if has(thurm_proto::CAP_PASSIVE_UI) {
+                    client.passive_ui.store(true, Ordering::Relaxed);
+                }
                 if has(thurm_proto::CAP_ACTIVE_SIZE) {
                     client.active_size.store(true, Ordering::Relaxed);
                 }
@@ -437,7 +440,9 @@ impl Daemon {
                 // a tailnet caller or a phone saying so is not trusted with them.
                 if has(thurm_proto::CAP_EXT_UI) {
                     let local = client.is_local_peer();
-                    let desktop = ui && !client.mobile.load(Ordering::Relaxed);
+                    let desktop = ui
+                        && !client.mobile.load(Ordering::Relaxed)
+                        && !client.passive_ui.load(Ordering::Relaxed);
                     let app = client
                         .socket
                         .lock()
@@ -915,12 +920,70 @@ impl Daemon {
             Request::SetLayout { json } => {
                 serde_json::from_str::<Layout>(&json)
                     .map_err(|e| format!("invalid layout: {e}"))?;
-                *self.layout.lock() = Some(json);
-                self.broadcast(Event::LayoutChanged, false);
+                {
+                    let mut store = self.layout.lock();
+                    store.json = Some(json);
+                    store.rev = store.rev.saturating_add(1);
+                }
+                self.broadcast_except(Event::LayoutChanged, false, client.id);
                 self.session_dirty.store(true, Ordering::Relaxed);
                 Ok(Response::Ok)
             }
             Request::GetLayout => Ok(Response::Layout(self.sanitized_layout(&[]))),
+            Request::GetLayoutVersioned => {
+                let (json, rev) = self.sanitized_layout_versioned(&[]);
+                Ok(Response::LayoutVersioned { json, rev })
+            }
+            Request::SetLayoutIfMatch { json, expected_rev } => {
+                serde_json::from_str::<Layout>(&json)
+                    .map_err(|e| format!("invalid layout: {e}"))?;
+                enum Outcome {
+                    Applied(u64),
+                    Conflict { rev: u64, raw: Option<String> },
+                }
+                let outcome = {
+                    let mut store = self.layout.lock();
+                    if store.rev == expected_rev {
+                        store.json = Some(json);
+                        store.rev = store.rev.saturating_add(1);
+                        Outcome::Applied(store.rev)
+                    } else {
+                        Outcome::Conflict {
+                            rev: store.rev,
+                            raw: store.json.clone(),
+                        }
+                    }
+                };
+                match outcome {
+                    Outcome::Applied(rev) => {
+                        self.broadcast_except(Event::LayoutChanged, false, client.id);
+                        self.session_dirty.store(true, Ordering::Relaxed);
+                        Ok(Response::LayoutUpdate {
+                            applied: true,
+                            rev,
+                            json: None,
+                        })
+                    }
+                    Outcome::Conflict { rev, raw } => {
+                        let json = raw.and_then(|r| self.sanitize_layout_raw(&r, &[]));
+                        Ok(Response::LayoutUpdate {
+                            applied: false,
+                            rev,
+                            json,
+                        })
+                    }
+                }
+            }
+            Request::SetUiWindow { open } => {
+                if !client.ui.load(Ordering::Relaxed)
+                    || client.mobile.load(Ordering::Relaxed)
+                    || client.passive_ui.load(Ordering::Relaxed)
+                {
+                    return Err("only active desktop UI clients can report window state".into());
+                }
+                client.ui_window.store(open, Ordering::Relaxed);
+                Ok(Response::Ok)
+            }
             Request::ApplyLayout { json, timeout_ms } => {
                 let result = self
                     .apply_layout(client.id, json, timeout_ms)

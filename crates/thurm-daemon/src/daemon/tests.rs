@@ -5611,3 +5611,424 @@ fn clipboard_ui_routes_by_focus_without_evicting_unverified_desktop() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn passive_ui_and_windowless_ui_are_ignored_for_layout_routing_but_still_receive_events() {
+    let dir = std::env::temp_dir().join(format!("thurm-passive-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Passive remote UI tunnel (`CAP_PASSIVE_UI` with `ui: true`).
+    let (passive, passive_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &passive,
+            Request::Hello {
+                client: "remote-tunnel".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_UI_LAYOUT.into(),
+                    thurm_proto::CAP_PASSIVE_UI.into(),
+                    thurm_proto::CAP_CLIP_QUERY.into(),
+                ],
+            },
+        )
+        .unwrap();
+    // Non-UI client (e.g. mobile or CLI).
+    let (caller, _caller_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &caller,
+            Request::Hello {
+                client: "caller".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: Vec::new(),
+            },
+        )
+        .unwrap();
+
+    let Response::PaneCreated { pane } = daemon
+        .dispatch(
+            &caller,
+            Request::CreatePane(CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+
+    // Passive UI alone does not satisfy CheckUi, Request::Ui, or ApplyLayout.
+    assert!(!daemon.has_ui_clients());
+    assert_eq!(
+        daemon.dispatch(&caller, Request::CheckUi).unwrap_err(),
+        thurm_proto::LAYOUT_NO_WINDOW
+    );
+    assert_eq!(
+        daemon
+            .dispatch(
+                &caller,
+                Request::Ui(thurm_proto::UiCommand::Split {
+                    target: Some(pane),
+                    pane,
+                    dir: thurm_proto::SplitDir::Right,
+                }),
+            )
+            .unwrap_err(),
+        thurm_proto::LAYOUT_NO_WINDOW
+    );
+    let tab_json = serde_json::to_string(&thurm_proto::TabLayout {
+        title: None,
+        root: thurm_proto::LayoutNode::local(pane),
+        focused: pane,
+        zoomed: None,
+        handoff: None,
+        wall: None,
+        floating: Vec::new(),
+        floating_hidden: false,
+        pinned: false,
+    })
+    .unwrap();
+    let Response::LayoutResult(res) = daemon
+        .dispatch(
+            &caller,
+            Request::ApplyLayout {
+                json: tab_json,
+                timeout_ms: 100,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected LayoutResult");
+    };
+    assert!(!res.committed);
+    assert_eq!(res.error.as_deref(), Some(thurm_proto::LAYOUT_NO_WINDOW));
+
+    // Passive UI STILL receives non-layout ui_only events (`Notify`, `PaneInfo`, `PaneRead`,
+    // `ClipboardStore`, `PortsChanged`) and cannot hijack `SetUiWindow` or `ext_ui`.
+    assert!(
+        daemon
+            .dispatch(&passive, Request::SetUiWindow { open: true })
+            .is_err()
+    );
+    assert!(!passive.ext_ui.load(Ordering::Relaxed));
+    assert!(clip::shares_clipboard(&passive));
+
+    daemon.broadcast(
+        Event::Notify {
+            pane,
+            title: "Done".into(),
+            body: "Finished".into(),
+            permission: None,
+            sound: None,
+        },
+        true,
+    );
+    daemon.broadcast(Event::PaneRead { pane }, true);
+    daemon.broadcast(
+        Event::ClipboardStore {
+            pane,
+            text: "copied".into(),
+        },
+        true,
+    );
+    daemon.broadcast(
+        Event::PortsChanged {
+            pane,
+            ports: Vec::new(),
+            complete: true,
+            initial: true,
+        },
+        true,
+    );
+
+    let mut events = Vec::new();
+    while let Ok(msg) = passive_rx.try_recv() {
+        if let ServerMessage::Event(ev) = msg {
+            events.push(ev);
+        }
+    }
+    assert!(events.iter().any(|e| matches!(e, Event::Notify { .. })));
+    assert!(events.iter().any(|e| matches!(e, Event::PaneRead { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::ClipboardStore { text, .. } if text == "copied"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::PortsChanged { .. }))
+    );
+
+    // An active desktop UI with `SetUiWindow { open: false }` is also ignored by `has_ui_clients`
+    // and `Request::Ui`, but once it opens a window (`open: true`), `Event::Ui` goes ONLY to the
+    // active UI and NOT to the passive tunnel.
+    let (active, active_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &active,
+            Request::Hello {
+                client: "desktop-app".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_UI_LAYOUT.into(),
+                    thurm_proto::CAP_UI_WINDOW.into(),
+                ],
+            },
+        )
+        .unwrap();
+    assert!(daemon.has_ui_clients());
+
+    daemon
+        .dispatch(&active, Request::SetUiWindow { open: false })
+        .unwrap();
+    assert!(!daemon.has_ui_clients());
+    assert_eq!(
+        daemon.dispatch(&caller, Request::CheckUi).unwrap_err(),
+        thurm_proto::LAYOUT_NO_WINDOW
+    );
+
+    daemon
+        .dispatch(&active, Request::SetUiWindow { open: true })
+        .unwrap();
+    assert!(daemon.has_ui_clients());
+    daemon.dispatch(&caller, Request::CheckUi).unwrap();
+
+    // Drain any earlier events from both receivers.
+    while passive_rx.try_recv().is_ok() {}
+    while active_rx.try_recv().is_ok() {}
+
+    let split_cmd = thurm_proto::UiCommand::Split {
+        target: Some(pane),
+        pane,
+        dir: thurm_proto::SplitDir::Right,
+    };
+    daemon
+        .dispatch(&caller, Request::Ui(split_cmd.clone()))
+        .unwrap();
+
+    let mut active_saw_split = false;
+    while let Ok(msg) = active_rx.try_recv() {
+        if matches!(msg, ServerMessage::Event(Event::Ui(ref c)) if *c == split_cmd) {
+            active_saw_split = true;
+        }
+    }
+    assert!(active_saw_split, "active desktop UI must receive Event::Ui");
+    while let Ok(msg) = passive_rx.try_recv() {
+        assert!(
+            !matches!(msg, ServerMessage::Event(Event::Ui(_))),
+            "passive remote UI must not receive Request::Ui commands: {msg:?}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn versioned_layout_cas_and_self_echo_suppression() {
+    let dir = std::env::temp_dir().join(format!("thurm-layout-cas-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (client_a, rx_a) = daemon.add_client();
+    let (client_b, rx_b) = daemon.add_client();
+    for (c, name) in [(&client_a, "mac"), (&client_b, "remote")] {
+        daemon
+            .dispatch(
+                c,
+                Request::Hello {
+                    client: name.into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_LAYOUT_SYNC.into()],
+                },
+            )
+            .unwrap();
+    }
+
+    let Response::PaneCreated { pane } = daemon
+        .dispatch(
+            &client_a,
+            Request::CreatePane(CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+
+    // Initial state has None at revision 0.
+    let Response::LayoutVersioned { json, rev } = daemon
+        .dispatch(&client_a, Request::GetLayoutVersioned)
+        .unwrap()
+    else {
+        panic!("expected LayoutVersioned");
+    };
+    assert_eq!(json, None);
+    assert_eq!(rev, 0);
+
+    let layout_v1 = serde_json::to_string(&Layout {
+        windows: vec![thurm_proto::WindowLayout {
+            tabs: vec![thurm_proto::TabLayout {
+                title: Some("one".into()),
+                root: thurm_proto::LayoutNode::local(pane),
+                focused: pane,
+                zoomed: None,
+                handoff: None,
+                wall: None,
+                floating: Vec::new(),
+                floating_hidden: false,
+                pinned: false,
+            }],
+            workspace: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+
+    while rx_a.try_recv().is_ok() {}
+    while rx_b.try_recv().is_ok() {}
+
+    // Client A succeeds with expected_rev = 0 -> rev becomes 1; only Client B gets LayoutChanged.
+    let Response::LayoutUpdate { applied, rev, json } = daemon
+        .dispatch(
+            &client_a,
+            Request::SetLayoutIfMatch {
+                json: layout_v1.clone(),
+                expected_rev: 0,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected LayoutUpdate");
+    };
+    assert!(applied);
+    assert_eq!(rev, 1);
+    assert!(json.is_none());
+
+    let mut a_saw_changed = false;
+    while let Ok(msg) = rx_a.try_recv() {
+        if matches!(msg, ServerMessage::Event(Event::LayoutChanged)) {
+            a_saw_changed = true;
+        }
+    }
+    assert!(!a_saw_changed, "sender must not receive LayoutChanged echo");
+
+    let mut b_saw_changed = false;
+    while let Ok(msg) = rx_b.try_recv() {
+        if matches!(msg, ServerMessage::Event(Event::LayoutChanged)) {
+            b_saw_changed = true;
+        }
+    }
+    assert!(b_saw_changed, "peer must receive LayoutChanged");
+
+    // Client B updates with expected_rev = 1 -> rev becomes 2; only Client A gets LayoutChanged.
+    let layout_v2 = serde_json::to_string(&Layout {
+        windows: vec![thurm_proto::WindowLayout {
+            tabs: vec![thurm_proto::TabLayout {
+                title: Some("two".into()),
+                root: thurm_proto::LayoutNode::local(pane),
+                focused: pane,
+                zoomed: None,
+                handoff: None,
+                wall: None,
+                floating: Vec::new(),
+                floating_hidden: false,
+                pinned: false,
+            }],
+            workspace: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    let Response::LayoutUpdate { applied, rev, .. } = daemon
+        .dispatch(
+            &client_b,
+            Request::SetLayoutIfMatch {
+                json: layout_v2,
+                expected_rev: 1,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected LayoutUpdate");
+    };
+    assert!(applied);
+    assert_eq!(rev, 2);
+
+    // Stale Client A write with expected_rev = 1 is rejected without clobbering v2!
+    let Response::LayoutUpdate { applied, rev, json } = daemon
+        .dispatch(
+            &client_a,
+            Request::SetLayoutIfMatch {
+                json: layout_v1,
+                expected_rev: 1,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected LayoutUpdate");
+    };
+    assert!(!applied);
+    assert_eq!(rev, 2);
+    let current_json = json.expect("conflict returns current sanitized layout");
+    let current: Layout = serde_json::from_str(&current_json).unwrap();
+    assert_eq!(current.windows[0].tabs[0].title.as_deref(), Some("two"));
+
+    // Legacy SetLayout still bumps revision and suppresses self-echo.
+    while rx_a.try_recv().is_ok() {}
+    while rx_b.try_recv().is_ok() {}
+    let layout_v3 = serde_json::to_string(&Layout {
+        windows: vec![thurm_proto::WindowLayout {
+            tabs: vec![thurm_proto::TabLayout {
+                title: Some("three".into()),
+                root: thurm_proto::LayoutNode::local(pane),
+                focused: pane,
+                zoomed: None,
+                handoff: None,
+                wall: None,
+                floating: Vec::new(),
+                floating_hidden: false,
+                pinned: false,
+            }],
+            workspace: 1,
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+    .unwrap();
+    daemon
+        .dispatch(&client_b, Request::SetLayout { json: layout_v3 })
+        .unwrap();
+    let Response::LayoutVersioned { json, rev } = daemon
+        .dispatch(&client_a, Request::GetLayoutVersioned)
+        .unwrap()
+    else {
+        panic!("expected LayoutVersioned");
+    };
+    assert_eq!(rev, 3);
+    let restored: Layout = serde_json::from_str(&json.unwrap()).unwrap();
+    assert_eq!(restored.windows[0].tabs[0].title.as_deref(), Some("three"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

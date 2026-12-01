@@ -56,6 +56,15 @@ final class SessionManager: NSObject, CoreDelegate {
     /// Restores in a row whose ListPanes or GetLayout failed.
     var restoreFailures = 0
     var lastLayoutJSON: String?
+    var layoutRevision: UInt64 = 0
+    var layoutSaveInFlight = false
+    var pendingLayoutSave = false
+    var layoutFetchInFlight = false
+    var pendingExternalLayoutSync = false
+    var isReconcilingExternalLayout = false
+    var lastReportedUiWindow: Bool?
+    var onLayoutSaveForTesting: ((String, Bool, Bool) -> Void)?
+    var onUiWindowReportedForTesting: ((Bool) -> Void)?
     var periodicTimer: Timer?
     var reconnectAttempt = 0
     var appearanceObservation: NSKeyValueObservation?
@@ -191,6 +200,42 @@ final class SessionManager: NSObject, CoreDelegate {
         guard let v = JSON.variant(Core.shared.request("\"GetLayout\"")), v.name == "Layout" else { return nil }
         guard let json = v.payload as? String else { return v.payload is NSNull ? Layout(windows: []) : nil }
         return Layout.from(json: json)
+    }
+
+    func fetchLayoutVersioned() -> (layout: Layout, rev: UInt64)? {
+        if Core.shared.hasCapability(localHost, "layout-sync") {
+            guard let v = JSON.variant(Core.shared.request("\"GetLayoutVersioned\"")),
+                  v.name == "LayoutVersioned",
+                  let d = v.payload as? [String: Any]
+            else { return nil }
+            let rev = jsonUInt64(d["rev"]) ?? 0
+            if let json = jsonString(d["json"]) {
+                guard let layout = Layout.from(json: json) else { return nil }
+                return (layout, rev)
+            }
+            return (d["json"] == nil || d["json"] is NSNull) ? (Layout(windows: []), rev) : nil
+        }
+        guard let layout = fetchLayout() else { return nil }
+        return (layout, 0)
+    }
+
+    func syncUiWindowState(force: Bool = false) {
+        let hasOpenWindow = !regularControllers.isEmpty
+        if let hook = onUiWindowReportedForTesting {
+            if force || lastReportedUiWindow != hasOpenWindow {
+                lastReportedUiWindow = hasOpenWindow
+                hook(hasOpenWindow)
+            }
+            return
+        }
+        guard Core.shared.isConnected(localHost) else {
+            lastReportedUiWindow = nil
+            return
+        }
+        guard Core.shared.hasCapability(localHost, "ui-window") else { return }
+        if !force && lastReportedUiWindow == hasOpenWindow { return }
+        lastReportedUiWindow = hasOpenWindow
+        Core.shared.send(object: ["SetUiWindow": ["open": hasOpenWindow]], host: localHost)
     }
 
     /// Creates a pane in `host`'s daemon (default: the host of the pane it inherits from).
@@ -358,6 +403,7 @@ final class SessionManager: NSObject, CoreDelegate {
             c.window?.setFrame(frame, display: false)
         }
         controllers.append(c)
+        if !quick { syncUiWindowState() }
         return c
     }
 
@@ -371,6 +417,7 @@ final class SessionManager: NSObject, CoreDelegate {
             c.window?.setFrame(frame, display: false)
         }
         controllers.append(c)
+        if !quick { syncUiWindowState() }
         return c
     }
 
@@ -650,6 +697,7 @@ final class SessionManager: NSObject, CoreDelegate {
     func controllerDidClose(_ c: TerminalWindowController) {
         c.isClosed = true
         if c.isQuick { QuickTerminal.shared.controllerClosed(c) }
+        if !isTerminating { syncUiWindowState() }
         refreshSidebars()
         if lastKeyController === c { lastKeyController = nil }
         if lastRegularKeyController === c { lastRegularKeyController = nil }

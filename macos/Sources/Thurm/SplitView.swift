@@ -841,6 +841,42 @@ final class TabContentView: NSView {
         window?.invalidateCursorRects(for: self)
     }
 
+    /// Detaches any pane view not present in `kept`, before another tab takes ownership of moved panes.
+    func detachRemovedPanes(keeping kept: Set<PaneKey>) {
+        let removed = paneIds.filter { !kept.contains($0) }
+        guard !removed.isEmpty else { return }
+        for id in removed {
+            views[id]?.detach()
+        }
+    }
+
+    /// Reconciles this tab's splits, floating cards, zoom, and focus against an external `TabLayout`
+    /// while preserving existing `TerminalView`s.
+    func applyLayout(_ tab: TabLayout) {
+        let newRoot = SplitNode(layout: tab.root)
+        let newFloating = (tab.floating ?? []).map(FloatingCard.init)
+        let newFloatingHidden = (tab.floatingHidden ?? false) && !newFloating.isEmpty
+        let newZoomed = tab.zoomedKey.flatMap { newRoot.contains($0) ? $0 : nil }
+        let rootChanged = root.layoutNode != newRoot.layoutNode
+        let floatingChanged = floating != newFloating || floatingHidden != newFloatingHidden
+        let zoomedChanged = zoomedPane != newZoomed
+        if rootChanged || floatingChanged || zoomedChanged {
+            transitionLayout {
+                root = newRoot
+                floating = newFloating
+                floatingHidden = newFloatingHidden
+                zoomedPane = newZoomed
+            }
+            window?.invalidateCursorRects(for: self)
+        }
+        let targetFocus = tab.focusedKey
+        if contains(targetFocus), focusedPane != targetFocus {
+            setFocusedPane(targetFocus)
+        } else if !contains(focusedPane), let first = root.panes.first {
+            setFocusedPane(first)
+        }
+    }
+
     /// Exchanges the places of two panes of this tab.
     func swap(_ a: PaneKey, _ b: PaneKey) {
         guard contains(a), contains(b) else { return }
