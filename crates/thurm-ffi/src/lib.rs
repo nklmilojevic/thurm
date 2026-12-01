@@ -3041,6 +3041,12 @@ pub unsafe extern "C" fn thurm_client_set_ctx_drop(
     }
 }
 
+/// Monotonic, non-zero connection identifier for `client`, or `0` when `client` is NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_connection_id(client: *const thurm_client) -> u64 {
+    unsafe { client.as_ref() }.map_or(0, |c| c.shared.id)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_string_free(s: *mut c_char) {
     if !s.is_null() {
@@ -9199,5 +9205,21 @@ mod tests {
         assert!(shared.subs.lock().fallback_sent.contains(&2));
         d.sync();
         assert_eq!(d.take_ops(), vec![SubOp::Sub(2)]);
+    }
+
+    #[test]
+    fn thurm_connection_id_returns_zero_for_null_and_monotonic_id_for_clients() {
+        assert_eq!(unsafe { thurm_connection_id(std::ptr::null()) }, 0);
+
+        let d1 = MockDaemon::start(false);
+        let d2 = MockDaemon::start(false);
+        let id1 = unsafe { thurm_connection_id(d1.client) };
+        let id2 = unsafe { thurm_connection_id(d2.client) };
+
+        assert!(id1 > 0);
+        assert!(id2 > id1);
+        assert_eq!(id1, unsafe { client_ref(d1.client) }.unwrap().shared.id);
+        assert_eq!(id2, unsafe { client_ref(d2.client) }.unwrap().shared.id);
+        assert_eq!(unsafe { thurm_connection_id(d1.client) }, id1);
     }
 }

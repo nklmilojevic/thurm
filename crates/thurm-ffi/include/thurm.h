@@ -73,6 +73,10 @@ void thurm_disconnect(thurm_client *client);
 typedef void (*thurm_ctx_drop_cb)(void *ctx);
 void thurm_client_set_ctx_drop(thurm_client *client, thurm_ctx_drop_cb on_drop);
 
+/* Monotonic, non-zero identifier for this connection (0 when `client` is NULL). Never reused
+ * across `thurm_client` lifetimes. */
+uint64_t thurm_connection_id(const thurm_client *client);
+
 /* Callback for asynchronous requests (`thurm_request_async`, `thurm_write_temp_file_async`):
  * `json` is heap allocated and must be freed with thurm_string_free(). */
 typedef void (*thurm_response_cb)(void *ctx, char *json);
