@@ -85,6 +85,21 @@ final class SiblingCloseFocusTests: XCTestCase {
         ))
     }
 
+    private func keyDownEvent(in window: NSWindow, characters: String, keyCode: UInt16) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            characters: characters,
+            charactersIgnoringModifiers: characters,
+            isARepeat: false,
+            keyCode: keyCode
+        ))
+    }
+
     func testExternalPaneClosedDoesNotEmitDaemonFocusUntilUserInteracts() throws {
         let paneA = pane(1)
         let paneB = pane(2)
@@ -242,5 +257,68 @@ final class SiblingCloseFocusTests: XCTestCase {
         XCTAssertEqual(recorded.count, 1)
         XCTAssertEqual(recorded.first?.0, pane(21))
         XCTAssertEqual(recorded.first?.1, true)
+    }
+
+    func testExternalPaneClosedKeyboardTypingRestoresDaemonFocusBeforeKeystroke() throws {
+        let paneA = pane(30)
+        let paneB = pane(31)
+        registerPane(30)
+        registerPane(31)
+
+        let c = manager.makeController(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(paneA), second: .leaf(paneB)),
+            focused: paneB,
+            zoomed: nil,
+            title: nil,
+            frame: nil
+        )
+        let window = try XCTUnwrap(c.window)
+        let viewA = try XCTUnwrap(c.content.views[paneA])
+        let viewB = try XCTUnwrap(c.content.views[paneB])
+
+        var recorded: [(PaneKey, Bool)] = []
+        var ordered: [String] = []
+        viewA.focusReportEnvOverrideForTesting = { true }
+        viewA.focusSenderForTesting = { key, focused in
+            recorded.append((key, focused))
+            ordered.append("focus:\(key.number):\(focused)")
+        }
+        viewA.keySenderForTesting = { key, _, code, _, action, text in
+            ordered.append("key:\(key.number):\(code):\(action):\(text ?? "")")
+        }
+        viewB.focusReportEnvOverrideForTesting = { true }
+        viewB.focusSenderForTesting = { _, _ in }
+
+        XCTAssertTrue(window.makeFirstResponder(viewB))
+        recorded.removeAll()
+        ordered.removeAll()
+
+        manager.coreDidReceiveEvent("PaneClosed", payload: ["pane": paneB.number], host: localHost)
+
+        XCTAssertEqual(c.content.focusedPane, paneA)
+        XCTAssertTrue(window.firstResponder === viewA)
+        XCTAssertTrue(recorded.isEmpty, "external PaneClosed must not emit synthetic Focus(true): \(recorded)")
+
+        let keyA = try keyDownEvent(in: window, characters: "a", keyCode: 0)
+        viewA.keyDown(with: keyA)
+
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(recorded.first?.0, paneA)
+        XCTAssertEqual(recorded.first?.1, true)
+        XCTAssertEqual(ordered, [
+            "focus:\(paneA.number):true",
+            "key:\(paneA.number):97:\(KeyActionCode.press):a",
+        ])
+
+        // Steady-state follow-up keystroke must short-circuit without emitting duplicate Focus(true).
+        let keyB = try keyDownEvent(in: window, characters: "b", keyCode: 11)
+        viewA.keyDown(with: keyB)
+
+        XCTAssertEqual(recorded.count, 1)
+        XCTAssertEqual(ordered, [
+            "focus:\(paneA.number):true",
+            "key:\(paneA.number):97:\(KeyActionCode.press):a",
+            "key:\(paneA.number):98:\(KeyActionCode.press):b",
+        ])
     }
 }

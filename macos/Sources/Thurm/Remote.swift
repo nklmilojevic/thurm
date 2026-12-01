@@ -909,10 +909,12 @@ extension SessionManager {
         }
         // Tabs of panes the host no longer has close, with a notice.
         var gone = 0
-        for t in liveTabs {
-            for id in t.content.paneIds where id.host == host && !listed.contains(id) {
-                removePaneFromUI(id)
-                gone += 1
+        TerminalView.withoutDaemonFocusReporting {
+            for t in liveTabs {
+                for id in t.content.paneIds where id.host == host && !listed.contains(id) {
+                    removePaneFromUI(id)
+                    gone += 1
+                }
             }
         }
         for ws in workspaces where !isShown(ws) {

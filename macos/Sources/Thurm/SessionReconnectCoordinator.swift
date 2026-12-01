@@ -228,9 +228,11 @@ extension SessionManager {
         }
         panes = panes.filter { $0.key.isRemote }
         for info in infos { panes[info.key] = info }
-        for t in liveTabs {
-            for id in t.content.paneIds where !id.isRemote && panes[id] == nil {
-                removePaneFromUI(id)
+        TerminalView.withoutDaemonFocusReporting {
+            for t in liveTabs {
+                for id in t.content.paneIds where !id.isRemote && panes[id] == nil {
+                    removePaneFromUI(id)
+                }
             }
         }
         for ws in workspaces where !isShown(ws) {

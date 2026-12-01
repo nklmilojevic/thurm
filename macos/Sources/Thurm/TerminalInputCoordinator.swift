@@ -251,6 +251,9 @@ extension TerminalView {
 
     override func keyDown(with event: NSEvent) {
         if isOffline { return }
+        if window?.firstResponder === self {
+            reportFocus()
+        }
         if Perf.enabled { Perf.shared.key(pane: pane) }
         accessibilityModel.lastKey = CACurrentMediaTime()
         NSCursor.setHiddenUntilMouseMoves(true)
@@ -452,6 +455,9 @@ extension TerminalView {
         }
         // Outside keyDown (character palette, dictation, ...): plain text.
         if isOffline { return }
+        if window?.firstResponder === self {
+            reportFocus()
+        }
         if pendingFallbackTab != nil {
             completionQuery &+= 1
             flushPendingFallbackTab()
