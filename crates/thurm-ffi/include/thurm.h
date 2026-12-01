@@ -680,6 +680,23 @@ thurm_cancel_token *thurm_cancel_token_new(void);
 void thurm_cancel_token_cancel(thurm_cancel_token *token);
 void thurm_cancel_token_free(thurm_cancel_token *token);
 
+/* Opaque builder for responses inside `thurm_auth_prompt_cb`. */
+typedef struct thurm_prompt_reply thurm_prompt_reply;
+
+/* Appends one UTF-8 response (`len` bytes, non-NULL even when `len == 0` for an empty
+ * answer). Rust copies and zeroizes the bytes when finished. */
+bool thurm_prompt_reply_push(thurm_prompt_reply *reply, const uint8_t *utf8, size_t len);
+
+/* Interactive auth callback invoked on a background connect thread for password,
+ * keyboard-interactive, or encrypted-key passphrase prompts.
+ * `request_json` (borrowed):
+ *   {"kind":"password"|"keyboard_interactive"|"passphrase",
+ *    "name":"...","instructions":"...",
+ *    "prompts":[{"prompt":"...","echo":false}, ...]}
+ * Push one entry per prompt via `thurm_prompt_reply_push` and return true, or false to cancel. */
+typedef bool (*thurm_auth_prompt_cb)(void *auth_ctx, const char *request_json,
+                                     thurm_prompt_reply *reply);
+
 /* Non-blocking notification invoked on a background connect thread when Tailscale SSH supplies
  * a validated `https://` check/approval URL. Return promptly after dispatching UI presentation;
  * the SSH session remains open while awaiting approval or `cancel`. */
@@ -690,12 +707,23 @@ typedef void (*thurm_auth_url_cb)(void *auth_ctx, const char *url);
 typedef void (*thurm_auth_drop_cb)(void *auth_ctx);
 
 /* Authentication options for `thurm_ssh_connect*_with_auth` and
- * `thurm_direct_connect*_with_auth`. Zero-initialize before setting fields. */
+ * `thurm_direct_connect*_with_auth`. Zero-initialize before setting fields.
+ * For secret byte slices (`password`, `private_key_pem`, `key_passphrase`): NULL means absent;
+ * non-NULL means present (`len` bytes), borrowed only for the duration of the connect call.
+ * `password`, `private_key_pem`, `key_passphrase`, and `on_prompt` are only permitted on
+ * `thurm_direct_connect*_with_auth` and are rejected on managed `thurm_ssh_connect*` hosts. */
 typedef struct {
     void *auth_ctx;
     thurm_auth_drop_cb auth_drop;
+    thurm_auth_prompt_cb on_prompt;
     thurm_auth_url_cb on_check_url;
     const thurm_cancel_token *cancel;
+    const uint8_t *password;
+    size_t password_len;
+    const uint8_t *private_key_pem;
+    size_t private_key_pem_len;
+    const uint8_t *key_passphrase;
+    size_t key_passphrase_len;
     bool allow_tailscale_ssh;
     bool skip_device_key;
 } thurm_ssh_auth;
@@ -747,6 +775,14 @@ thurm_client *thurm_ssh_connect_fd_with_auth(int fd, const char *target_json,
  * NULL when the key is unusable. */
 char *thurm_ssh_authorized_key(thurm_device_key key, const char *comment);
 
+/* Validates an imported Ed25519 or ECDSA private key (OpenSSH / PEM / PKCS#8).
+ * Returns heap-allocated JSON {"algorithm":"...","fingerprint":"SHA256:...","public_key":"..."}
+ * (free with `thurm_string_free`), or NULL with `err` set to JSON
+ * {"kind":"passphrase_required"|"bad_passphrase"|"unsupported_key"|"invalid_key","message":"..."}. */
+char *thurm_ssh_inspect_private_key(const uint8_t *pem, size_t pem_len,
+                                    const uint8_t *passphrase, size_t passphrase_len,
+                                    char **err);
+
 /* Connect to a daemon served over Tailscale as a mobile client. `url` is the pairing code's
  * tailnet address, strictly `wss://<device>.<tailnet>.ts.net/v1/connect` (cleartext `ws://` is
  * rejected; use thurm_tailnet_connect_plain for Tailscale IP literals); the phone's Tailscale app
@@ -788,13 +824,16 @@ thurm_client *thurm_tailnet_connect_plain_fd(int fd, const char *url, const char
 /* Connect to a host without Thurm: a daemon in the app serves it, whose panes are shells on
  * the host (CreatePane opens one), over mosh or ssh. `target_json`:
  *   {"host":"server.example.com","port":22,"user":"me","host_keys":["SHA256:..."],
- *    "mode":"mosh","mosh_server":null,"mosh_ports":null}
+ *    "mode":"mosh","mosh_server":null,"mosh_ports":null,"allow_tailscale_ssh"?:false,
+ *    "ssh_compression"?:true}
  * `mode`: "mosh" (falls back to ssh when mosh can't start), "mosh_only" or "ssh". Blocks while
  * connecting: call it off the main thread. Returns NULL on failure with `err` set (free it), a
- * JSON object {"kind","message","fingerprint"}: kind "unknown_host_key" (ask the user to trust
- * `fingerprint`, then connect with it in host_keys), "host_key_changed",
- * "unsupported_host_key", "key_rejected" or "failed". Otherwise a client used like
- * thurm_connect's; thurm_disconnect also ends the host's shells. */
+ * JSON object {"kind","message","fingerprint","url"?}: kind "unknown_host_key" (ask the user to
+ * trust `fingerprint`, then connect with it in host_keys), "host_key_changed",
+ * "unsupported_host_key", "key_rejected", "password_rejected", "imported_key_rejected",
+ * "passphrase_required", "bad_passphrase", "unsupported_key", "invalid_key",
+ * "tailscale_check_required", "auth_cancelled", "auth_failed" or "failed". Otherwise a client
+ * used like thurm_connect's; thurm_disconnect also ends the host's shells. */
 thurm_client *thurm_direct_connect(const char *target_json, thurm_device_key key,
                                    const char *client_name, thurm_event_cb on_event,
                                    thurm_frame_cb on_frame, void *ctx, char **err);

@@ -264,27 +264,33 @@ fn fake_daemon(socket: &std::path::Path) -> Arc<Mutex<Vec<String>>> {
     let caps = Arc::new(Mutex::new(Vec::new()));
     let seen = caps.clone();
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        while let Ok(Some(frame)) = codec::read_frame(&mut stream) {
-            let env: Envelope = codec::decode(&frame).unwrap();
-            let result = match env.request {
-                Request::Hello { capabilities, .. } => {
-                    *seen.lock().unwrap() = capabilities;
-                    Ok(Response::Hello {
-                        version: thurm_proto::PROTOCOL_VERSION,
-                        daemon_pid: 1,
-                        restored: false,
-                        build: "test".into(),
-                        capabilities: thurm_proto::CAPABILITIES
-                            .iter()
-                            .map(|c| (*c).to_owned())
-                            .collect(),
-                    })
+        while let Ok((mut stream, _)) = listener.accept() {
+            let seen = seen.clone();
+            std::thread::spawn(move || {
+                while let Ok(Some(frame)) = codec::read_frame(&mut stream) {
+                    let env: Envelope = codec::decode(&frame).unwrap();
+                    let result = match env.request {
+                        Request::Hello { capabilities, .. } => {
+                            *seen.lock().unwrap() = capabilities;
+                            Ok(Response::Hello {
+                                version: thurm_proto::PROTOCOL_VERSION,
+                                daemon_pid: 1,
+                                restored: false,
+                                build: "test".into(),
+                                capabilities: thurm_proto::CAPABILITIES
+                                    .iter()
+                                    .map(|c| (*c).to_owned())
+                                    .collect(),
+                            })
+                        }
+                        _ => Ok(Response::Ok),
+                    };
+                    let msg = ServerMessage::Response { id: env.id, result };
+                    if stream.write_all(&codec::encode(&msg).unwrap()).is_err() {
+                        break;
+                    }
                 }
-                _ => Ok(Response::Ok),
-            };
-            let msg = ServerMessage::Response { id: env.id, result };
-            stream.write_all(&codec::encode(&msg).unwrap()).unwrap();
+            });
         }
     });
     caps
@@ -784,4 +790,750 @@ fn allow_tailscale_ssh_gates_none_and_supports_check_url_and_cancel() {
         rec_prompt_url.urls.lock().unwrap().is_empty(),
         "on_check_url must not fire when KBI InfoRequest carries interactive prompts"
     );
+}
+
+#[test]
+fn direct_auth_supports_password_kbi_and_ed25519_ecdsa_keys_and_enforces_boundaries() {
+    use crate::testing::KbiChallenge;
+    use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData};
+    use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+
+    let device = TestKey::new(1);
+
+    let ed_pk = PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[21; 32])),
+        "ed-test",
+    )
+    .unwrap();
+    let ed_pem = ed_pk.to_openssh(LineEnding::LF).unwrap();
+    let ed_enc_pem = ed_pk
+        .encrypt_with(
+            Cipher::Aes256Ctr,
+            Kdf::Bcrypt {
+                salt: vec![7u8; 16],
+                rounds: 4,
+            },
+            0x1234_5678,
+            b"ed-secret",
+        )
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap();
+
+    let p256_sk = p256::SecretKey::from_slice(&[22u8; 32]).unwrap();
+    let p256_pk = PrivateKey::new(
+        KeypairData::Ecdsa(EcdsaKeypair::NistP256 {
+            public: p256_sk.public_key().into(),
+            private: p256_sk.into(),
+        }),
+        "ecdsa-test",
+    )
+    .unwrap();
+    let p256_pem = p256_pk.to_openssh(LineEnding::LF).unwrap();
+
+    // 1. Key inspection: Ed25519, ECDSA P-256, encrypted passphrase errors, RSA/malformed errors.
+    let ed_info = inspect_private_key(ed_pem.as_bytes(), None).unwrap();
+    assert_eq!(ed_info.algorithm, "ssh-ed25519");
+    assert!(ed_info.public_key.starts_with("ssh-ed25519 "));
+    assert_eq!(
+        ed_info.fingerprint,
+        ed_pk.public_key().fingerprint(HashAlg::Sha256).to_string()
+    );
+
+    let p256_info = inspect_private_key(p256_pem.as_bytes(), None).unwrap();
+    assert_eq!(p256_info.algorithm, "ecdsa-sha2-nistp256");
+
+    assert_eq!(
+        inspect_private_key(ed_enc_pem.as_bytes(), None),
+        Err(PrivateKeyError::PassphraseRequired)
+    );
+    assert_eq!(
+        inspect_private_key(ed_enc_pem.as_bytes(), Some(b"wrong")),
+        Err(PrivateKeyError::BadPassphrase)
+    );
+    assert_eq!(
+        inspect_private_key(ed_enc_pem.as_bytes(), Some(b"ed-secret")).unwrap(),
+        ed_info
+    );
+    assert!(matches!(
+        inspect_private_key(
+            b"-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+            None
+        ),
+        Err(PrivateKeyError::UnsupportedKey(_))
+    ));
+    assert!(matches!(
+        inspect_private_key(b"not a key", None),
+        Err(PrivateKeyError::InvalidKey(_))
+    ));
+
+    // 2. Imported Ed25519 (encrypted, passphrase supplied via prompt) & ECDSA P-256 auth +
+    //    strict host-key pinning + imported_key_rejected error distinction.
+    let key_server = serve_with(
+        &device,
+        Options {
+            allowed_public_keys: vec![ed_pk.public_key().clone(), p256_pk.public_key().clone()],
+            ..Default::default()
+        },
+    );
+    let t = target(&key_server);
+
+    struct PassphrasePrompter(&'static str);
+    impl AuthCallback for PassphrasePrompter {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, req: PromptRequest) -> PromptOutcome {
+            assert_eq!(req.kind, PromptKind::Passphrase);
+            PromptOutcome::Answered(vec![SecretString::new(self.0.to_owned())])
+        }
+    }
+
+    let s = Session::connect_direct_with(
+        &t,
+        DirectAuth {
+            base: AuthOptions {
+                callback: Some(Arc::new(PassphrasePrompter("ed-secret"))),
+                ..Default::default()
+            },
+            private_key_pem: Some(SecretBytes::new(ed_enc_pem.as_bytes().to_vec())),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        s.run("echo ed-ok", &[], None, Duration::from_secs(5))
+            .unwrap(),
+        "ed-ok\n"
+    );
+
+    let s = Session::connect_direct_with(
+        &t,
+        DirectAuth {
+            private_key_pem: Some(SecretBytes::new(p256_pem.as_bytes().to_vec())),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        s.run("echo p256-ok", &[], None, Duration::from_secs(5))
+            .unwrap(),
+        "p256-ok\n"
+    );
+
+    // Wrong imported key yields ImportedKeyRejected (distinct from DeviceKey KeyRejected).
+    let other_ed = PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[99; 32])),
+        "wrong",
+    )
+    .unwrap()
+    .to_openssh(LineEnding::LF)
+    .unwrap();
+    match Session::connect_direct_with(
+        &t,
+        DirectAuth {
+            private_key_pem: Some(SecretBytes::new(other_ed.as_bytes().to_vec())),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    ) {
+        Err(SessionError::ImportedKeyRejected) => {}
+        Err(e) => panic!("expected ImportedKeyRejected, got {e}"),
+        Ok(_) => panic!("unexpected auth success"),
+    }
+
+    // Host-key pinning still rejects unpinned / changed host keys even with valid imported key.
+    let mut unpinned = t.clone();
+    unpinned.host_keys.clear();
+    assert!(matches!(
+        Session::connect_direct_with(
+            &unpinned,
+            DirectAuth {
+                private_key_pem: Some(SecretBytes::new(p256_pem.as_bytes().to_vec())),
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            true,
+        ),
+        Err(SessionError::UnknownHostKey(_))
+    ));
+
+    // 3. Password auth + password_rejected + keyboard-interactive 2FA + cancel.
+    let pw_server = serve_with(
+        &device,
+        Options {
+            reject_publickey: true,
+            password: Some("hunter2".into()),
+            ..Default::default()
+        },
+    );
+    let t_pw = target(&pw_server);
+    let s = Session::connect_direct_with(
+        &t_pw,
+        DirectAuth {
+            password: Some(SecretString::new("hunter2".into())),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        s.run("echo pw-ok", &[], None, Duration::from_secs(5))
+            .unwrap(),
+        "pw-ok\n"
+    );
+
+    match Session::connect_direct_with(
+        &t_pw,
+        DirectAuth {
+            password: Some(SecretString::new("nope".into())),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    ) {
+        Err(SessionError::PasswordRejected) => {}
+        Err(e) => panic!("expected PasswordRejected, got {e}"),
+        Ok(_) => panic!("wrong password accepted"),
+    }
+
+    let kbi_server = serve_with(
+        &device,
+        Options {
+            reject_publickey: true,
+            kbi_challenge: Some(KbiChallenge {
+                name: "2FA".into(),
+                instructions: "Enter code".into(),
+                prompts: vec![("OTP: ".into(), true)],
+                expected_answers: vec!["654321".into()],
+            }),
+            ..Default::default()
+        },
+    );
+    let t_kbi = target(&kbi_server);
+    struct OtpPrompter(Option<&'static str>);
+    impl AuthCallback for OtpPrompter {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, req: PromptRequest) -> PromptOutcome {
+            assert_eq!(req.kind, PromptKind::KeyboardInteractive);
+            match self.0 {
+                Some(code) => PromptOutcome::Answered(vec![SecretString::new(code.to_owned())]),
+                None => PromptOutcome::Cancelled,
+            }
+        }
+    }
+    let s = Session::connect_direct_with(
+        &t_kbi,
+        DirectAuth {
+            base: AuthOptions {
+                callback: Some(Arc::new(OtpPrompter(Some("654321")))),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .unwrap();
+    drop(s);
+
+    assert!(matches!(
+        Session::connect_direct_with(
+            &t_kbi,
+            DirectAuth {
+                base: AuthOptions {
+                    callback: Some(Arc::new(OtpPrompter(None))),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            true,
+        ),
+        Err(SessionError::AuthCancelled)
+    ));
+
+    // 3b. Interactive `PromptKind::Password` fallback when `password` is None and the server
+    //     advertises `MethodKind::Password`: accepted, PasswordRejected, and AuthCancelled.
+    struct PasswordPrompter(Option<&'static str>);
+    impl AuthCallback for PasswordPrompter {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, req: PromptRequest) -> PromptOutcome {
+            assert_eq!(req.kind, PromptKind::Password);
+            assert_eq!(req.prompts.len(), 1);
+            assert!(!req.prompts[0].echo);
+            match self.0 {
+                Some(pw) => PromptOutcome::Answered(vec![SecretString::new(pw.to_owned())]),
+                None => PromptOutcome::Cancelled,
+            }
+        }
+    }
+    let s = Session::connect_direct_with(
+        &t_pw,
+        DirectAuth {
+            base: AuthOptions {
+                callback: Some(Arc::new(PasswordPrompter(Some("hunter2")))),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        s.run("echo interactive-pw-ok", &[], None, Duration::from_secs(5))
+            .unwrap(),
+        "interactive-pw-ok\n"
+    );
+    drop(s);
+
+    assert!(matches!(
+        Session::connect_direct_with(
+            &t_pw,
+            DirectAuth {
+                base: AuthOptions {
+                    callback: Some(Arc::new(PasswordPrompter(Some("wrong")))),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            true,
+        ),
+        Err(SessionError::PasswordRejected)
+    ));
+
+    assert!(matches!(
+        Session::connect_direct_with(
+            &t_pw,
+            DirectAuth {
+                base: AuthOptions {
+                    callback: Some(Arc::new(PasswordPrompter(None))),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            true,
+        ),
+        Err(SessionError::AuthCancelled)
+    ));
+
+    // 4. Managed `.ssh` transport boundary: `connect_transport(..., direct_enabled = false, ...)`
+    //    must reject password/PEM credentials even if supplied internally.
+    assert!(matches!(
+        Session::connect_transport(
+            ConnectTransport::Tcp((t_pw.host.clone(), t_pw.port)),
+            &t_pw,
+            DirectAuth {
+                password: Some(SecretString::new("hunter2".into())),
+                ..Default::default()
+            },
+            false,
+            Duration::from_secs(5),
+            false,
+        ),
+        Err(SessionError::AuthFailed(_))
+    ));
+
+    // 5. Secrets are redacted in Debug and zeroized on drop.
+    let secret = SecretString::new("super-secret-value".to_owned());
+    let direct_auth = DirectAuth {
+        password: Some(secret.clone()),
+        private_key_pem: Some(SecretBytes::new(b"secret-pem-data".to_vec())),
+        key_passphrase: Some(SecretString::new("secret-pass".to_owned())),
+        ..Default::default()
+    };
+    let dbg = format!("{direct_auth:?}");
+    assert!(!dbg.contains("super-secret-value"), "{dbg}");
+    assert!(!dbg.contains("secret-pem-data"), "{dbg}");
+    assert!(!dbg.contains("secret-pass"), "{dbg}");
+    assert!(dbg.contains("[REDACTED]"), "{dbg}");
+
+    let mut raw_buf = b"sensitive-bytes".to_vec();
+    zeroize_slice(&mut raw_buf);
+    assert!(raw_buf.iter().all(|&b| b == 0));
+
+    // 6. End-to-end `ssh_compression` selection across `connect`, `connect_fd`, `Hello`
+    //    capabilities, and SSH transport compression negotiation.
+    let comp_dir = temp_dir("ssh-comp");
+    let comp_socket = comp_dir.join("d.sock");
+    let comp_caps = fake_daemon(&comp_socket);
+    let comp_server = serve_with(
+        &device,
+        Options {
+            stub_remote_daemon: true,
+            compression: Some(vec![compression::ZLIB, compression::NONE]),
+            ..Default::default()
+        },
+    );
+    let mut t_comp = target(&comp_server);
+    t_comp.socket = Some(comp_socket.to_str().unwrap().to_owned());
+    assert_eq!(t_comp.ssh_compression, None);
+
+    // Default (`ssh_compression = None`): sends `CAP_DEFLATE` + `CAP_DEFLATE_V2` in `Hello`.
+    let remote_default = connect(&t_comp, device.clone(), "ios-comp-off", |_| {}, || {}).unwrap();
+    drop(remote_default);
+    {
+        let caps = comp_caps.lock().unwrap();
+        assert!(caps.iter().any(|c| c == thurm_proto::CAP_DEFLATE), "{caps:?}");
+        assert!(caps.iter().any(|c| c == thurm_proto::CAP_DEFLATE_V2), "{caps:?}");
+    }
+
+    // `ssh_compression = Some(true)`: omits `CAP_DEFLATE` + `CAP_DEFLATE_V2` from `Hello`.
+    t_comp.ssh_compression = Some(true);
+    let fd = comp_server.connect_socketpair();
+    let remote_comp =
+        connect_fd(fd, &t_comp, device.clone(), "ios-comp-on", |_| {}, || {}).unwrap();
+    drop(remote_comp);
+    {
+        let caps = comp_caps.lock().unwrap();
+        assert!(!caps.iter().any(|c| c == thurm_proto::CAP_DEFLATE), "{caps:?}");
+        assert!(!caps.iter().any(|c| c == thurm_proto::CAP_DEFLATE_V2), "{caps:?}");
+        assert!(caps.iter().any(|c| c == thurm_proto::CAP_MOBILE), "{caps:?}");
+        assert!(caps.iter().any(|c| c == thurm_proto::CAP_MOBILE_CLIPBOARD), "{caps:?}");
+    }
+
+    // ZLIB-only SSH server proves `ssh_compression` actually controls SSH KEX negotiation:
+    // `ssh_compression = None` (and `Session::connect_checked_with(..., false)`) fails KEX,
+    // while `ssh_compression = Some(true)` (and `Session::connect_checked_with(..., true)`)
+    // negotiates `zlib@openssh.com` and connects end-to-end without `CAP_DEFLATE`.
+    let zlib_only_server = serve_with(
+        &device,
+        Options {
+            stub_remote_daemon: true,
+            compression: Some(vec![compression::ZLIB]),
+            ..Default::default()
+        },
+    );
+    let mut t_zlib = target(&zlib_only_server);
+    t_zlib.socket = Some(comp_socket.to_str().unwrap().to_owned());
+    assert!(Session::connect_checked_with(&t_zlib, device.clone(), Duration::from_secs(5), false).is_err());
+    assert!(Session::connect_checked_with(&t_zlib, device.clone(), Duration::from_secs(5), true).is_ok());
+    assert!(connect(&t_zlib, device.clone(), "ios-zlib-off", |_| {}, || {}).is_err());
+    t_zlib.ssh_compression = Some(true);
+    let remote_zlib = connect(&t_zlib, device.clone(), "ios-zlib-on", |_| {}, || {}).unwrap();
+    drop(remote_zlib);
+    {
+        let caps = comp_caps.lock().unwrap();
+        assert!(!caps.iter().any(|c| c == thurm_proto::CAP_DEFLATE), "{caps:?}");
+        assert!(!caps.iter().any(|c| c == thurm_proto::CAP_DEFLATE_V2), "{caps:?}");
+    }
+    let _ = std::fs::remove_dir_all(&comp_dir);
+
+    // 7. Half-open socketpair handshake aborts immediately on CancelToken without hanging.
+    let (client_end, _stalled_peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    let cancel = CancelToken::new();
+    let cancel_bg = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        cancel_bg.cancel();
+    });
+    let start = std::time::Instant::now();
+    let res = Session::connect_fd_checked_with_auth(
+        client_end.into(),
+        &t,
+        AuthOptions {
+            device_key: Some(device),
+            cancel: Some(cancel),
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+        false,
+    );
+    assert!(matches!(res, Err(SessionError::AuthCancelled)));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn cancel_token_aborts_blocked_passphrase_prompt_immediately() {
+    use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+    use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+
+    let device = TestKey::new(1);
+    let server = serve(&device);
+    let t = target(&server);
+
+    let ed_pk = PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[41; 32])),
+        "blocked-passphrase-test",
+    )
+    .unwrap();
+    let ed_enc_pem = ed_pk
+        .encrypt_with(
+            Cipher::Aes256Ctr,
+            Kdf::Bcrypt {
+                salt: vec![5u8; 16],
+                rounds: 4,
+            },
+            0x3344_5566,
+            b"never-entered",
+        )
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap();
+
+    struct BlockingPassphrasePrompt {
+        entered: std::sync::mpsc::Sender<()>,
+    }
+    impl AuthCallback for BlockingPassphrasePrompt {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, req: PromptRequest) -> PromptOutcome {
+            assert_eq!(req.kind, PromptKind::Passphrase);
+            let _ = self.entered.send(());
+            std::thread::sleep(Duration::from_secs(30));
+            PromptOutcome::Cancelled
+        }
+    }
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let cancel = CancelToken::new();
+    let cancel_bg = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel_bg.cancel();
+    });
+
+    let start = std::time::Instant::now();
+    let res = Session::connect_direct_with(
+        &t,
+        DirectAuth {
+            base: AuthOptions {
+                callback: Some(Arc::new(BlockingPassphrasePrompt { entered: entered_tx })),
+                cancel: Some(cancel),
+                ..Default::default()
+            },
+            private_key_pem: Some(SecretBytes::new(ed_enc_pem.as_bytes().to_vec())),
+            ..Default::default()
+        },
+        Duration::from_secs(30),
+        true,
+    );
+    canceller.join().unwrap();
+    assert!(matches!(res, Err(SessionError::AuthCancelled)));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "blocked passphrase prompt must abort promptly on CancelToken (elapsed {:?})",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn url_only_callback_preserves_static_kbi_passphrase_required_and_key_rejected() {
+    use crate::testing::{CheckUrlKbi, KbiChallenge};
+    use russh::keys::PrivateKey;
+    use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+    use russh::keys::ssh_key::{Cipher, Kdf, LineEnding};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct UrlOnlyCallback(AtomicUsize);
+    impl AuthCallback for UrlOnlyCallback {
+        fn on_check_url(&self, _url: &str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    struct PromptUnsupportedLieCallback;
+    impl AuthCallback for PromptUnsupportedLieCallback {
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, _req: PromptRequest) -> PromptOutcome {
+            PromptOutcome::Unsupported
+        }
+    }
+
+    let device = TestKey::new(1);
+
+    // Scenario A: Static password succeeds against a single-prompt hidden KBI server (PAM)
+    // even when a URL-only callback (supports_prompt == false or PromptOutcome::Unsupported) is set.
+    let pam_server = serve_with(
+        &device,
+        Options {
+            reject_publickey: true,
+            kbi_challenge: Some(KbiChallenge {
+                name: String::new(),
+                instructions: String::new(),
+                prompts: vec![("Password: ".into(), false)],
+                expected_answers: vec!["pam-secret".into()],
+            }),
+            ..Default::default()
+        },
+    );
+    let t_pam = target(&pam_server);
+    for cb in [
+        Arc::new(UrlOnlyCallback(AtomicUsize::new(0))) as Arc<dyn AuthCallback>,
+        Arc::new(PromptUnsupportedLieCallback) as Arc<dyn AuthCallback>,
+    ] {
+        let s = Session::connect_direct_with(
+            &t_pam,
+            DirectAuth {
+                base: AuthOptions {
+                    callback: Some(cb),
+                    ..Default::default()
+                },
+                password: Some(SecretString::new("pam-secret".into())),
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            s.run("echo pam-ok", &[], None, Duration::from_secs(5))
+                .unwrap(),
+            "pam-ok\n"
+        );
+    }
+
+    // Scenario B: Encrypted PEM with key_passphrase = None returns PassphraseRequired, not AuthCancelled.
+    let ed_pk = PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[33; 32])),
+        "enc-test",
+    )
+    .unwrap();
+    let ed_enc_pem = ed_pk
+        .encrypt_with(
+            Cipher::Aes256Ctr,
+            Kdf::Bcrypt {
+                salt: vec![9u8; 16],
+                rounds: 4,
+            },
+            0x2233_4455,
+            b"pem-secret",
+        )
+        .unwrap()
+        .to_openssh(LineEnding::LF)
+        .unwrap();
+    let url_cb = Arc::new(UrlOnlyCallback(AtomicUsize::new(0)));
+    assert!(matches!(
+        Session::connect_direct_with(
+            &t_pam,
+            DirectAuth {
+                base: AuthOptions {
+                    callback: Some(url_cb.clone()),
+                    ..Default::default()
+                },
+                private_key_pem: Some(SecretBytes::new(ed_enc_pem.as_bytes().to_vec())),
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            true,
+        ),
+        Err(SessionError::PassphraseRequired)
+    ));
+    assert!(matches!(
+        resolve_direct_private_key(ed_enc_pem.as_bytes(), None, Some(&PromptUnsupportedLieCallback)),
+        Err(SessionError::PassphraseRequired)
+    ));
+
+    // Scenario C: Rejected DeviceKey on a server advertising password + keyboard-interactive
+    // returns KeyRejected, not AuthCancelled.
+    let multi_auth_server = serve_with(
+        &device,
+        Options {
+            reject_publickey: true,
+            password: Some("server-pw".into()),
+            kbi_challenge: Some(KbiChallenge {
+                name: "PAM".into(),
+                instructions: String::new(),
+                prompts: vec![("Password: ".into(), false)],
+                expected_answers: vec!["server-pw".into()],
+            }),
+            ..Default::default()
+        },
+    );
+    let t_multi = target(&multi_auth_server);
+    assert!(matches!(
+        Session::connect_direct_with(
+            &t_multi,
+            DirectAuth {
+                base: AuthOptions {
+                    device_key: Some(device.clone()),
+                    callback: Some(url_cb.clone()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Duration::from_secs(5),
+            true,
+        ),
+        Err(SessionError::KeyRejected)
+    ));
+    assert_eq!(url_cb.0.load(Ordering::SeqCst), 0);
+
+    // Bonus: Prompt-only callback (supports_check_url == false) returns TailscaleCheckRequired
+    // immediately instead of dropping the URL and timing out.
+    struct PromptOnlyCallback;
+    impl AuthCallback for PromptOnlyCallback {
+        fn supports_check_url(&self) -> bool {
+            false
+        }
+
+        fn supports_prompt(&self) -> bool {
+            true
+        }
+
+        fn on_prompt(&self, _req: PromptRequest) -> PromptOutcome {
+            PromptOutcome::Cancelled
+        }
+    }
+    let check_server = serve_with(
+        &device,
+        Options {
+            reject_publickey: true,
+            check_url_kbi: Some(CheckUrlKbi {
+                name: "Tailscale SSH".into(),
+                instructions: "https://auth.example.com/check/no-url-handler".into(),
+                prompts: vec![],
+                approve: true,
+                delay: Duration::from_secs(30),
+            }),
+            ..Default::default()
+        },
+    );
+    let mut t_check = target(&check_server);
+    t_check.allow_tailscale_ssh = true;
+    let started = std::time::Instant::now();
+    match Session::connect_direct_with(
+        &t_check,
+        DirectAuth {
+            base: AuthOptions {
+                allow_tailscale_ssh: true,
+                callback: Some(Arc::new(PromptOnlyCallback)),
+                check_timeout: Some(Duration::from_secs(30)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    ) {
+        Err(SessionError::TailscaleCheckRequired(url)) => {
+            assert_eq!(url, "https://auth.example.com/check/no-url-handler");
+        }
+        Err(e) => panic!("expected TailscaleCheckRequired, got {e}"),
+        Ok(_) => panic!("expected TailscaleCheckRequired"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
 }

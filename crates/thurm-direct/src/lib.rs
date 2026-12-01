@@ -24,8 +24,14 @@ use thurm_proto::{
     CAP_ACTIVE_SIZE, CreatePane, Envelope, Event, LAYOUT_NO_WINDOW, PaneId, PaneInfo, PaneSize,
     ProgramMatch, Request, Response, ServerMessage, codec,
 };
-pub use thurm_ssh::{AuthCallback, AuthOptions, CancelToken};
-use thurm_ssh::{DeviceKey, Session, SessionError, Shell, ShellEvent, Target};
+pub use thurm_ssh::{
+    AuthCallback, AuthOptions, CancelToken, DirectAuth, PromptItem, PromptKind, PromptOutcome,
+    PromptRequest, SecretBytes, SecretString,
+};
+use thurm_ssh::{
+    DeviceKey, Session, SessionError, Shell, ShellEvent, Target,
+    resolve_direct_private_key_with_cancel,
+};
 use thurm_term::{EngineConfig, TermEvent, Terminal};
 
 /// A host as the app saved it.
@@ -48,6 +54,10 @@ pub struct DirectTarget {
     /// Allow Tailscale SSH keyless (`none`) and interactive `https://` check-URL approval.
     #[serde(default)]
     pub allow_tailscale_ssh: bool,
+    /// Optional SSH transport compression override (`None` / `Some(true)` enables delayed zlib;
+    /// `Some(false)` disables SSH transport compression).
+    #[serde(default)]
+    pub ssh_compression: Option<bool>,
 }
 
 /// How new shells reach the host.
@@ -72,6 +82,18 @@ pub enum DirectError {
     UnsupportedHostCertificate,
     /// The host does not accept the device's key.
     KeyRejected,
+    /// The host rejected the supplied password.
+    PasswordRejected,
+    /// The host rejected the imported private key.
+    ImportedKeyRejected,
+    /// An encrypted imported private key requires a passphrase.
+    PassphraseRequired,
+    /// The supplied passphrase failed to decrypt the imported private key.
+    BadPassphrase,
+    /// The imported private key uses an unsupported algorithm (e.g. RSA).
+    UnsupportedKey(String),
+    /// The imported private key is malformed.
+    InvalidKey(String),
     /// Tailscale SSH check mode requires interactive browser approval at this `https://` URL.
     TailscaleCheckRequired(String),
     /// Authentication was cancelled before completing.
@@ -97,6 +119,15 @@ impl std::fmt::Display for DirectError {
             DirectError::KeyRejected => f.write_str(
                 "the host did not accept this device's key; add it to ~/.ssh/authorized_keys there",
             ),
+            DirectError::PasswordRejected => f.write_str("the host rejected the password"),
+            DirectError::ImportedKeyRejected => {
+                f.write_str("the host rejected the imported private key")
+            }
+            DirectError::PassphraseRequired => {
+                f.write_str("private key is encrypted and requires a passphrase")
+            }
+            DirectError::BadPassphrase => f.write_str("incorrect private key passphrase"),
+            DirectError::UnsupportedKey(m) | DirectError::InvalidKey(m) => f.write_str(m),
             DirectError::TailscaleCheckRequired(url) => {
                 write!(f, "tailscale ssh approval required: {url}")
             }
@@ -115,6 +146,12 @@ impl From<SessionError> for DirectError {
             SessionError::HostKeyChanged(k) => DirectError::HostKeyChanged(k),
             SessionError::UnsupportedHostCertificate => DirectError::UnsupportedHostCertificate,
             SessionError::KeyRejected => DirectError::KeyRejected,
+            SessionError::PasswordRejected => DirectError::PasswordRejected,
+            SessionError::ImportedKeyRejected => DirectError::ImportedKeyRejected,
+            SessionError::PassphraseRequired => DirectError::PassphraseRequired,
+            SessionError::BadPassphrase => DirectError::BadPassphrase,
+            SessionError::UnsupportedKey(m) => DirectError::UnsupportedKey(m),
+            SessionError::InvalidKey(m) => DirectError::InvalidKey(m),
             SessionError::TailscaleCheckRequired(url) => DirectError::TailscaleCheckRequired(url),
             SessionError::AuthCancelled => DirectError::AuthCancelled,
             SessionError::AuthFailed(m) => DirectError::AuthFailed(m),
@@ -336,12 +373,18 @@ pub fn serve(
     serve_with_auth(target, auth)
 }
 
-/// Like [`serve`], with explicit [`AuthOptions`] (Tailscale SSH check-URL callback,
+/// Like [`serve`], with explicit [`DirectAuth`] (or [`AuthOptions`]: password,
+/// `keyboard-interactive`, imported Ed25519/ECDSA key, Tailscale SSH check-URL callback,
 /// cancellation token, optional device key).
 pub fn serve_with_auth(
     target: DirectTarget,
-    auth: AuthOptions,
+    auth: impl Into<DirectAuth>,
 ) -> Result<(UnixStream, Direct), DirectError> {
+    let mut auth = auth.into();
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
+    }
+    prepare_direct_auth(&mut auth)?;
     let (session, ip) = connect_with_auth(&target, &auth, None, None)?;
     serve_with_session(target, auth, session, Some(ip), false)
 }
@@ -363,12 +406,17 @@ pub fn serve_fd(
     serve_fd_with_auth(fd, target, auth)
 }
 
-/// Like [`serve_fd`], with explicit [`AuthOptions`].
+/// Like [`serve_fd`], with explicit [`DirectAuth`] (or [`AuthOptions`]).
 pub fn serve_fd_with_auth(
     fd: OwnedFd,
     target: DirectTarget,
-    auth: AuthOptions,
+    auth: impl Into<DirectAuth>,
 ) -> Result<(UnixStream, Direct), DirectError> {
+    let mut auth = auth.into();
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
+    }
+    prepare_direct_auth(&mut auth)?;
     let ssh_target = Target {
         host: target.host.clone(),
         port: target.port,
@@ -376,15 +424,41 @@ pub fn serve_fd_with_auth(
         host_keys: target.host_keys.clone(),
         socket: None,
         allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ssh_compression: target.ssh_compression,
     };
-    let session =
-        Session::connect_fd_checked_with_auth(fd, &ssh_target, auth.clone(), CONNECT_TIMEOUT, true)?;
+    let ssh_compression = target.ssh_compression.unwrap_or(true);
+    let session = Session::connect_direct_fd_with(
+        fd,
+        &ssh_target,
+        auth.clone(),
+        CONNECT_TIMEOUT,
+        ssh_compression,
+    )?;
     serve_with_session(target, auth, session, None, true)
+}
+
+fn prepare_direct_auth(auth: &mut DirectAuth) -> Result<(), DirectError> {
+    if auth.private_key.is_none()
+        && let Some(pem) = auth.private_key_pem.take()
+    {
+        let pass = auth.key_passphrase.take();
+        let pk = resolve_direct_private_key_with_cancel(
+            pem.expose(),
+            pass.as_ref().map(|p| p.expose().as_bytes()),
+            auth.base.callback.clone(),
+            auth.base.cancel.as_deref(),
+            CONNECT_TIMEOUT,
+        )?;
+        auth.private_key = Some(pk);
+    } else {
+        auth.key_passphrase = None;
+    }
+    Ok(())
 }
 
 fn serve_with_session(
     target: DirectTarget,
-    auth: AuthOptions,
+    auth: DirectAuth,
     session: Session,
     ip: Option<IpAddr>,
     fd_backed: bool,
@@ -676,6 +750,13 @@ impl DialAuthLease {
         }
     }
 
+    fn release_cancelled(&self) {
+        if !self.abandoned.load(Ordering::Acquire) {
+            self.holding.store(false, Ordering::Release);
+            self.gate.cancel();
+        }
+    }
+
     fn finish(&self, succeeded: bool) {
         self.abandoned.store(true, Ordering::Release);
         if succeeded {
@@ -762,11 +843,40 @@ impl RacingCallback {
 }
 
 impl AuthCallback for RacingCallback {
+    fn supports_check_url(&self) -> bool {
+        self.inner.supports_check_url()
+    }
+
     fn on_check_url(&self, url: &str) {
+        if !self.inner.supports_check_url() {
+            return;
+        }
         if self.lease.acquire().is_err() {
             return;
         }
         self.inner.on_check_url(url);
+    }
+
+    fn supports_prompt(&self) -> bool {
+        self.inner.supports_prompt()
+    }
+
+    fn on_prompt(&self, request: PromptRequest) -> PromptOutcome {
+        if !self.inner.supports_prompt() {
+            return PromptOutcome::Unsupported;
+        }
+        if self.lease.acquire().is_err() {
+            return PromptOutcome::Cancelled;
+        }
+        match self.inner.on_prompt(request) {
+            PromptOutcome::Answered(answers) => PromptOutcome::Answered(answers),
+            PromptOutcome::Cancelled => {
+                // User cancelled the interactive prompt: stop sibling dials from re-prompting.
+                self.lease.release_cancelled();
+                PromptOutcome::Cancelled
+            }
+            PromptOutcome::Unsupported => PromptOutcome::Unsupported,
+        }
     }
 }
 
@@ -976,11 +1086,11 @@ where
 /// mosh goes there.
 fn connect_with_auth(
     target: &DirectTarget,
-    auth: &AuthOptions,
+    auth: &DirectAuth,
     cancel: Option<Arc<AtomicBool>>,
     gate: Option<Arc<AuthGate>>,
 ) -> Result<(Session, IpAddr), DirectError> {
-    if auth.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(DirectError::AuthCancelled);
     }
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
@@ -997,11 +1107,11 @@ fn connect_with_cancel(
     cancel: Option<Arc<AtomicBool>>,
     gate: Option<Arc<AuthGate>>,
 ) -> Result<(Session, IpAddr), DirectError> {
-    let auth = AuthOptions {
+    let auth = DirectAuth::from(AuthOptions {
         device_key: Some(key.clone()),
         allow_tailscale_ssh: target.allow_tailscale_ssh,
         ..Default::default()
-    };
+    });
     connect_with_auth(target, &auth, cancel, gate)
 }
 
@@ -1023,18 +1133,18 @@ fn connect_addrs_with_cancel(
     cancel: Option<Arc<AtomicBool>>,
     pre_gate: Option<Arc<AuthGate>>,
 ) -> Result<(Session, IpAddr), DirectError> {
-    let auth = AuthOptions {
+    let auth = DirectAuth::from(AuthOptions {
         device_key: Some(key.clone()),
         allow_tailscale_ssh: target.allow_tailscale_ssh,
         ..Default::default()
-    };
+    });
     connect_addrs_with_auth(target, addrs, &auth, stagger, cancel, pre_gate)
 }
 
 fn connect_addrs_with_auth(
     target: &DirectTarget,
     addrs: &[SocketAddr],
-    auth: &AuthOptions,
+    auth: &DirectAuth,
     stagger: Duration,
     cancel: Option<Arc<AtomicBool>>,
     pre_gate: Option<Arc<AuthGate>>,
@@ -1042,12 +1152,13 @@ fn connect_addrs_with_auth(
     if addrs.is_empty() {
         return Err(DirectError::Failed(format!("{}: no address", target.host)));
     }
-    if auth.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(DirectError::AuthCancelled);
     }
     if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Err(DirectError::Failed("the connection is closing".into()));
     }
+    let ssh_compression = target.ssh_compression.unwrap_or(true);
     if addrs.len() == 1 {
         let addr = addrs[0];
         let t = Target {
@@ -1057,17 +1168,18 @@ fn connect_addrs_with_auth(
             host_keys: target.host_keys.clone(),
             socket: None,
             allow_tailscale_ssh: target.allow_tailscale_ssh,
+            ssh_compression: target.ssh_compression,
         };
         let mut dial_auth = auth.clone();
         if let Some(c) = &cancel
-            && let Some(k) = dial_auth.device_key.take()
+            && let Some(k) = dial_auth.base.device_key.take()
         {
-            dial_auth.device_key = Some(Arc::new(CancelKey {
+            dial_auth.base.device_key = Some(Arc::new(CancelKey {
                 inner: k,
                 cancel: c.clone(),
             }));
         }
-        return match Session::connect_checked_with_auth(&t, dial_auth, CONNECT_TIMEOUT, true) {
+        return match Session::connect_direct_with(&t, dial_auth, CONNECT_TIMEOUT, ssh_compression) {
             Ok(s) => Ok((s, addr.ip())),
             Err(e) => Err(e.into()),
         };
@@ -1099,28 +1211,34 @@ fn connect_addrs_with_auth(
                 host_keys: target.host_keys.clone(),
                 socket: None,
                 allow_tailscale_ssh: target.allow_tailscale_ssh,
+                ssh_compression: target.ssh_compression,
             };
             let mut dial_auth = auth.clone();
             let lease = DialAuthLease::new(gate_for_dial.clone(), won_for_dial.clone());
             let racing_key = dial_auth
+                .base
                 .device_key
                 .take()
                 .map(|k| Arc::new(RacingKey::new(k, lease.clone())));
             if let Some(rk) = &racing_key {
-                dial_auth.device_key = Some(rk.clone());
+                dial_auth.base.device_key = Some(rk.clone());
             }
             let racing_cb = dial_auth
+                .base
                 .callback
                 .take()
                 .map(|cb| Arc::new(RacingCallback::new(cb, lease.clone())));
             if let Some(rcb) = &racing_cb {
-                dial_auth.callback = Some(rcb.clone());
+                dial_auth.base.callback = Some(rcb.clone());
             }
-            let res = Session::connect_checked_with_auth(&t, dial_auth, CONNECT_TIMEOUT, true);
+            let res =
+                Session::connect_direct_with(&t, dial_auth, CONNECT_TIMEOUT, ssh_compression);
             // A rejected key or terminal auth answer stops further prompts before releasing gate.
             if matches!(
                 res,
                 Err(SessionError::KeyRejected
+                    | SessionError::PasswordRejected
+                    | SessionError::ImportedKeyRejected
                     | SessionError::TailscaleCheckRequired(_)
                     | SessionError::AuthCancelled
                     | SessionError::AuthFailed(_))
@@ -1305,7 +1423,7 @@ impl WakeDnsState {
 
 struct Inner {
     target: DirectTarget,
-    auth: AuthOptions,
+    auth: DirectAuth,
     fd_backed: bool,
     session: Mutex<SessionSlot>,
     next_session_id: AtomicU64,
@@ -2107,14 +2225,15 @@ mod unit_tests {
             mosh_server: None,
             mosh_ports: None,
             allow_tailscale_ssh: false,
+            ssh_compression: None,
         };
         let (ours, theirs) = UnixStream::pair().unwrap();
         let inner = Arc::new(Inner {
             target: target.clone(),
-            auth: AuthOptions {
+            auth: DirectAuth::from(AuthOptions {
                 device_key: Some(key.clone()),
                 ..Default::default()
-            },
+            }),
             fd_backed: false,
             session: Mutex::new(SessionSlot {
                 current: None,
