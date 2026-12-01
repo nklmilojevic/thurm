@@ -945,10 +945,20 @@ impl Daemon {
                         secret,
                         host,
                         name,
+                        rules: thurm_proto::PushRules::default(),
+                        push_start_gen: 0,
                     },
                     allow_local_http,
                 )?;
                 *client.push_device.lock() = Some(device);
+                Ok(Response::Ok)
+            }
+            Request::SetPushRules { device, rules } => {
+                let _admission = self.push_admission.lock();
+                if client.revoked.load(Ordering::SeqCst) {
+                    return Err("this connection was closed: a phone was revoked".into());
+                }
+                self.push.set_rules(&device, rules)?;
                 Ok(Response::Ok)
             }
             Request::UnregisterPushDevice { device } => {

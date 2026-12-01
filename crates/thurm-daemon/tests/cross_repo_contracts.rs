@@ -10,9 +10,10 @@ use serde_json::Value;
 use thurm_proto::{
     AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
     CAP_AGENT_ACTIVITY, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF, CAP_MOBILE,
-    CAP_PENDING_PROMPT, CAPABILITIES, Envelope, Event, GitDiff, GitDiffFile, GitFileStatus,
-    GitInfo, PaneActivity, PaneInfo, PaneSize, ProcessInfo, ProgramMatch, ProgramRecord,
-    ProgramState, Progress, ProgressState, Request, Response, ServerMessage, codec,
+    CAP_PENDING_PROMPT, CAP_PUSH_RULES, CAP_PUSH_START, CAPABILITIES, Envelope, Event, GitDiff,
+    GitDiffFile, GitFileStatus, GitInfo, PaneActivity, PaneInfo, PaneSize, ProcessInfo,
+    ProgramMatch, ProgramRecord, ProgramState, Progress, ProgressState, PushRules, Request,
+    Response, ServerMessage, codec,
 };
 
 fn assert_keys(value: &Value, expected: &[&str], context: &str) {
@@ -1053,4 +1054,68 @@ fn clip_spool_wire_and_json_contract() {
         .unwrap()[4],
         26
     );
+}
+
+#[test]
+fn push_rules_and_start_wire_and_json_contract() {
+    assert!(CAPABILITIES.contains(&CAP_PUSH_RULES));
+    assert!(CAPABILITIES.contains(&CAP_PUSH_START));
+
+    let raw_custom = r#"{"SetPushRules":{"device":"dev-1","rules":{"enabled":true,"permission":true,"needs_input":true,"done":false,"error":true,"push_to_start":true}}}"#;
+    let decoded_custom: Request = serde_json::from_str(raw_custom).unwrap();
+    match &decoded_custom {
+        Request::SetPushRules { device, rules } => {
+            assert_eq!(device, "dev-1");
+            assert_eq!(
+                *rules,
+                PushRules {
+                    enabled: true,
+                    permission: true,
+                    needs_input: true,
+                    done: false,
+                    error: true,
+                    push_to_start: true,
+                }
+            );
+        }
+        other => panic!("unexpected decoded request: {other:?}"),
+    }
+
+    let raw_partial = r#"{"SetPushRules":{"device":"dev-1","rules":{}}}"#;
+    let decoded_partial: Request = serde_json::from_str(raw_partial).unwrap();
+    match &decoded_partial {
+        Request::SetPushRules { device, rules } => {
+            assert_eq!(device, "dev-1");
+            assert_eq!(*rules, PushRules::default());
+        }
+        other => panic!("unexpected partial request: {other:?}"),
+    }
+
+    // Frozen index 91 remains ClipboardReadChunk; new SetPushRules is 92.
+    assert_eq!(
+        codec::encode(&Request::ClipboardReadChunk {
+            pane: 1,
+            id: 1,
+            offset: 0,
+            max_bytes: 0,
+        })
+        .unwrap()[4],
+        91
+    );
+    assert_eq!(codec::encode(&decoded_custom).unwrap()[4], 92);
+
+    let env = Envelope {
+        id: 89,
+        request: decoded_custom,
+    };
+    let round = postcard_roundtrip(&env);
+    assert_eq!(round.id, 89);
+    match round.request {
+        Request::SetPushRules { device, rules } => {
+            assert_eq!(device, "dev-1");
+            assert!(!rules.done);
+            assert!(rules.push_to_start);
+        }
+        other => panic!("unexpected roundtrip request: {other:?}"),
+    }
 }
