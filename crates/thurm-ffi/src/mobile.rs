@@ -19,6 +19,7 @@ const APP_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
+    thurm_proto::CAP_MOBILE_CLIPBOARD,
 ];
 
 /// [`APP_CAPABILITIES`] for a daemon across the network (the tailnet), which deflates its events
@@ -28,6 +29,7 @@ const REMOTE_CAPABILITIES: &[&str] = &[
     thurm_proto::CAP_PANE_PAGER,
     thurm_proto::CAP_AGENT_ACTIVITY,
     thurm_proto::CAP_PENDING_PROMPT,
+    thurm_proto::CAP_MOBILE_CLIPBOARD,
     thurm_proto::CAP_DEFLATE,
     thurm_proto::CAP_DEFLATE_V2,
 ];
@@ -741,5 +743,13 @@ mod tests {
         let direct_val: serde_json::Value = serde_json::from_str(&direct_json).unwrap();
         assert_eq!(direct_val["kind"], "unsupported_host_key");
         assert!(direct_val["fingerprint"].is_null());
+    }
+
+    #[test]
+    fn mobile_capability_lists_opt_into_mobile_clipboard() {
+        for caps in [APP_CAPABILITIES, REMOTE_CAPABILITIES] {
+            assert!(caps.contains(&thurm_proto::CAP_MOBILE));
+            assert!(caps.contains(&thurm_proto::CAP_MOBILE_CLIPBOARD));
+        }
     }
 }

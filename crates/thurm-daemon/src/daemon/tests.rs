@@ -5363,3 +5363,251 @@ fn hello_advertises_push_caps_and_tailnet_client_can_set_push_rules() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn is_ssh_daemon_peer_matches_only_sshd_executables() {
+    assert!(is_ssh_daemon_executable(Path::new("/usr/sbin/sshd")));
+    assert!(is_ssh_daemon_executable(Path::new(
+        "/usr/libexec/sshd-session"
+    )));
+    assert!(!is_ssh_daemon_executable(Path::new("/usr/local/bin/thurm")));
+    assert!(!is_ssh_daemon_executable(Path::new("/bin/sh")));
+    assert!(!is_ssh_daemon_executable(Path::new("")));
+
+    assert!(!is_ssh_daemon_peer(None));
+    assert!(!is_ssh_daemon_peer(Some(std::process::id())));
+}
+
+#[test]
+fn mobile_clipboard_is_denied_for_untrusted_local_socket_when_trust_env_off() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-mobile-clip-untrusted-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (local_mobile, _rx) = daemon.add_client();
+    let (s, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+    *local_mobile.socket.lock() = Some(s);
+    *local_mobile.peer_pid.lock() = Some(std::process::id());
+    *local_mobile.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }),
+        display: "local".into(),
+        ..Default::default()
+    });
+    local_mobile.mobile.store(true, Ordering::Relaxed);
+    assert!(!local_mobile.is_trusted_mobile_ui_with(false, |_| false));
+    *local_mobile.peer_pid.lock() = None;
+    assert!(!local_mobile.is_trusted_mobile_ui_with(false, |_| false));
+
+    // Fail closed when principal is None, even if unverified_allowed is true.
+    *local_mobile.principal.lock() = None;
+    assert!(!local_mobile.is_trusted_mobile_ui_with(true, |_| true));
+
+    // Tailscale principal with a socket peer_pid requires matching helper pid unless unverified_allowed.
+    *local_mobile.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "ios@example.com".into(),
+        ..Default::default()
+    });
+    *local_mobile.peer_pid.lock() = Some(4242);
+    assert!(!local_mobile.is_trusted_mobile_ui_with(false, |pid| pid == 9999));
+    assert!(local_mobile.is_trusted_mobile_ui_with(false, |pid| pid == 4242));
+    *local_mobile.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }),
+        display: "local".into(),
+        ..Default::default()
+    });
+
+    if !ext::unverified_ui_allowed() {
+        *local_mobile.peer_pid.lock() = Some(std::process::id());
+        daemon
+            .dispatch(
+                &local_mobile,
+                Request::Hello {
+                    client: "untrusted-local-mobile".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: vec![
+                        thurm_proto::CAP_MOBILE.into(),
+                        thurm_proto::CAP_MOBILE_CLIPBOARD.into(),
+                        thurm_proto::CAP_CLIP_SPOOL.into(),
+                        thurm_proto::CAP_CLIP_QUERY.into(),
+                    ],
+                },
+            )
+            .unwrap();
+        assert!(!local_mobile.mobile_clipboard.load(Ordering::Relaxed));
+        assert!(!local_mobile.clip_spool.load(Ordering::Relaxed));
+        assert!(!local_mobile.clip_verified.load(Ordering::Relaxed));
+        assert!(!daemon.has_ui_clients());
+        assert!(!daemon.client_receives_clipboard_copy(&local_mobile, false));
+        assert!(!clip::shares_clipboard(&local_mobile));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mobile_clipboard_allowed_for_tailscale_principal() {
+    let dir =
+        std::env::temp_dir().join(format!("thurm-mobile-clip-tailnet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (opt_in, _rx1) = daemon.add_client();
+    *opt_in.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        ..Default::default()
+    });
+    let resp = daemon
+        .dispatch(
+            &opt_in,
+            Request::Hello {
+                client: "ios-tailnet".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    thurm_proto::CAP_MOBILE.into(),
+                    thurm_proto::CAP_MOBILE_CLIPBOARD.into(),
+                    thurm_proto::CAP_CLIP_SPOOL.into(),
+                    thurm_proto::CAP_CLIP_QUERY.into(),
+                ],
+            },
+        )
+        .unwrap();
+    let Response::Hello { capabilities, .. } = resp else {
+        panic!("expected Response::Hello, got {resp:?}");
+    };
+    assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_MOBILE_CLIPBOARD));
+    assert!(!opt_in.ui.load(Ordering::Relaxed));
+    assert!(opt_in.mobile.load(Ordering::Relaxed));
+    assert!(opt_in.mobile_clipboard.load(Ordering::Relaxed));
+    assert!(opt_in.clip_spool.load(Ordering::Relaxed));
+    assert!(opt_in.clip_query.load(Ordering::Relaxed));
+    assert!(!opt_in.clip_verified.load(Ordering::Relaxed));
+    assert!(!daemon.has_ui_clients());
+    assert!(daemon.client_receives_clipboard_copy(&opt_in, true));
+    assert!(clip::shares_clipboard(&opt_in));
+
+    // Legacy mobile client over Tailscale without CAP_MOBILE_CLIPBOARD stays excluded.
+    let (legacy, _rx2) = daemon.add_client();
+    *legacy.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        ..Default::default()
+    });
+    daemon
+        .dispatch(
+            &legacy,
+            Request::Hello {
+                client: "ios-legacy-tailnet".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    thurm_proto::CAP_MOBILE.into(),
+                    thurm_proto::CAP_CLIP_SPOOL.into(),
+                    thurm_proto::CAP_CLIP_QUERY.into(),
+                ],
+            },
+        )
+        .unwrap();
+    assert!(!legacy.mobile_clipboard.load(Ordering::Relaxed));
+    assert!(!legacy.clip_spool.load(Ordering::Relaxed));
+    assert!(!legacy.clip_verified.load(Ordering::Relaxed));
+    assert!(!daemon.client_receives_clipboard_copy(&legacy, true));
+    assert!(!clip::shares_clipboard(&legacy));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clipboard_ui_routes_by_focus_without_evicting_unverified_desktop() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-clip-ui-nonverifying-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane = 1;
+
+    let (desktop, _rx_d) = daemon.add_client();
+    desktop.ui.store(true, Ordering::Relaxed);
+    desktop.clip_query.store(true, Ordering::Relaxed);
+    desktop.clip_verified.store(false, Ordering::Relaxed);
+
+    let (mobile, _rx_m) = daemon.add_client();
+    mobile.mobile.store(true, Ordering::Relaxed);
+    mobile.mobile_clipboard.store(true, Ordering::Relaxed);
+    mobile.clip_query.store(true, Ordering::Relaxed);
+    mobile.clip_verified.store(false, Ordering::Relaxed);
+
+    // When verifies_its_app() == false and no desktop client is clip_verified, neither client
+    // focused -> ambiguity error (mobile must not silently evict desktop).
+    if !ext::verifies_its_app() {
+        let err = match daemon.clipboard_ui(pane) {
+            Ok(c) => panic!("expected ambiguity error, got client {}", c.id),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("more than one Thurm app is connected"),
+            "unexpected error: {err}"
+        );
+
+        // Mobile focused first, desktop focused last -> desktop wins.
+        daemon.focus.lock().shown_by(mobile.id, pane);
+        daemon.focus.lock().shown_by(desktop.id, pane);
+        assert_eq!(daemon.clipboard_ui(pane).unwrap().id, desktop.id);
+
+        // Mobile focused last -> mobile wins.
+        daemon.focus.lock().shown_by(desktop.id, pane);
+        daemon.focus.lock().shown_by(mobile.id, pane);
+        assert_eq!(daemon.clipboard_ui(pane).unwrap().id, mobile.id);
+    }
+
+    // Once a non-mobile desktop client is clip_verified (e.g. THURM_TRUST_UI_CLIENTS=1), an
+    // unverified local ui=true client is excluded while desktop and mobile_clipboard compete by focus.
+    desktop.clip_verified.store(true, Ordering::Relaxed);
+    let (spoofer, _rx_s) = daemon.add_client();
+    spoofer.ui.store(true, Ordering::Relaxed);
+    spoofer.clip_query.store(true, Ordering::Relaxed);
+    spoofer.clip_verified.store(false, Ordering::Relaxed);
+
+    daemon.focus.lock().shown_by(desktop.id, pane);
+    daemon.focus.lock().shown_by(spoofer.id, pane);
+    // Spoofer focused last is excluded; last_client(pane) is spoofer (ineligible), so pick_ui
+    // returns None (ambiguity among verified desktop + mobile).
+    assert!(daemon.clipboard_ui(pane).is_err());
+
+    daemon.focus.lock().shown_by(mobile.id, pane);
+    assert_eq!(daemon.clipboard_ui(pane).unwrap().id, mobile.id);
+    daemon.focus.lock().shown_by(desktop.id, pane);
+    assert_eq!(daemon.clipboard_ui(pane).unwrap().id, desktop.id);
+
+    // When only verified desktop + spoofer are connected, spoofer focused last still routes to
+    // the sole eligible verified desktop client.
+    daemon.remove_client(mobile.id);
+    daemon.focus.lock().shown_by(spoofer.id, pane);
+    assert_eq!(daemon.clipboard_ui(pane).unwrap().id, desktop.id);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

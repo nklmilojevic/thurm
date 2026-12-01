@@ -1659,3 +1659,805 @@ fn legacy_desktop_ui_without_clip_caps_receives_clipboard_store() {
     assert_eq!(lp, pane);
     assert_eq!(lt, "legacy-ok");
 }
+
+#[test]
+fn opt_in_mobile_receives_inline_spooled_mouse_and_raw_clipboard_without_ui_flag() {
+    let env = Env::new("clip-mobile-opt-in-copy");
+    std::fs::write(
+        env.dir.join("config/config.toml"),
+        "[terminal]\nshell = [\"/bin/sh\"]\nosc52 = \"copy-paste\"\ncopy_on_select = true\n",
+    )
+    .unwrap();
+    let _daemon = env.start();
+
+    let (desktop, _desktop_rx) = env.connect();
+    let (opt_tx, opt_rx) = unbounded();
+    let opt_mobile = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-ios-opt-in",
+        false,
+        &[CAP_MOBILE, CAP_MOBILE_CLIPBOARD],
+        move |ev| {
+            let _ = opt_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+    assert!(opt_mobile.has_capability(CAP_MOBILE_CLIPBOARD));
+
+    let (leg_tx, leg_rx) = unbounded();
+    let legacy_mobile = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-ios-legacy",
+        false,
+        &[CAP_MOBILE],
+        move |ev| {
+            let _ = leg_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+
+    // Raw opt-in mobile without CAP_CLIP_SPOOL receives ClipboardStore.
+    let mut raw_mobile = UnixStream::connect(&env.socket).unwrap();
+    raw_mobile
+        .write_all(
+            &codec::encode(&Envelope {
+                id: 1,
+                request: Request::Hello {
+                    client: "e2e-ios-raw-opt-in".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: vec![
+                        CAP_ACTIVE_SIZE.into(),
+                        CAP_MOBILE.into(),
+                        CAP_MOBILE_CLIPBOARD.into(),
+                        CAP_CLIP_QUERY.into(),
+                    ],
+                },
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let frame = codec::read_frame(&mut raw_mobile).unwrap().unwrap();
+    assert!(matches!(
+        codec::decode(&frame).unwrap(),
+        ServerMessage::Response {
+            id: 1,
+            result: Ok(Response::Hello { .. })
+        }
+    ));
+
+    let pane = create(&desktop, &env.dir);
+
+    // 1. Inline OSC 52 copy.
+    let inline_text = "mobile-inline-hello";
+    emit_osc52_via_file(
+        &desktop,
+        &env,
+        pane,
+        "mob-inline.osc52",
+        inline_text,
+        "MOB_INLINE_DONE",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_inline = false;
+    while Instant::now() < deadline {
+        if let Ok(Event::ClipboardSpoolReady {
+            pane: p,
+            id: 0,
+            bytes,
+            inline: Some(ref s),
+        }) = opt_rx.recv_timeout(Duration::from_millis(100))
+            && p == pane
+            && s == inline_text
+        {
+            assert_eq!(bytes, inline_text.len() as u64);
+            got_inline = true;
+            break;
+        }
+    }
+    assert!(got_inline, "opt-in mobile must receive inline ClipboardSpoolReady");
+    let (rp, rt) = next_raw_clipboard_store(&mut raw_mobile).expect("raw mobile ClipboardStore");
+    assert_eq!((rp, rt.as_str()), (pane, inline_text));
+
+    // 2. Spooled OSC 52 copy (> CLIP_SPOOL_INLINE_MAX) + ClipboardReadChunk.
+    let large_text = "mn🚀pq".repeat(16 * 1024);
+    emit_osc52_via_file(
+        &desktop,
+        &env,
+        pane,
+        "mob-large.osc52",
+        &large_text,
+        "MOB_LARGE_DONE",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut blob_id = None;
+    while Instant::now() < deadline {
+        if let Ok(Event::ClipboardSpoolReady {
+            pane: p,
+            id,
+            bytes,
+            inline,
+        }) = opt_rx.recv_timeout(Duration::from_millis(100))
+            && p == pane
+            && id > 0
+        {
+            assert_eq!(bytes, large_text.len() as u64);
+            assert!(inline.is_none());
+            blob_id = Some(id);
+            break;
+        }
+    }
+    let blob_id = blob_id.expect("opt-in mobile must receive spooled ClipboardSpoolReady");
+    let (rp, rt) =
+        next_raw_clipboard_store(&mut raw_mobile).expect("raw mobile large ClipboardStore");
+    assert_eq!((rp, rt.as_str()), (pane, large_text.as_str()));
+
+    let mut assembled = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        match opt_mobile
+            .request(Request::ClipboardReadChunk {
+                pane,
+                id: blob_id,
+                offset,
+                max_bytes: 17_001,
+            })
+            .unwrap()
+        {
+            Response::ClipboardChunk { data, eof } => {
+                offset += data.len() as u64;
+                assembled.extend_from_slice(&data);
+                if eof {
+                    break;
+                }
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+    assert_eq!(String::from_utf8(assembled).unwrap(), large_text);
+
+    // Legacy mobile without CAP_MOBILE_CLIPBOARD cannot read chunks.
+    assert!(
+        legacy_mobile
+            .request(Request::ClipboardReadChunk {
+                pane,
+                id: blob_id,
+                offset: 0,
+                max_bytes: 0,
+            })
+            .is_err()
+    );
+
+    // 3. copy_on_select via Request::Mouse from opt-in mobile delivers ClipboardSpoolReady.
+    send_until(&desktop, pane, b"printf 'mobselect\\n'\r", "mobselect");
+    let screen = capture(&desktop, pane);
+    let row = screen
+        .lines()
+        .position(|l| l.contains("mobselect"))
+        .expect("row with mobselect") as u16;
+    let col = screen
+        .lines()
+        .nth(row as usize)
+        .unwrap()
+        .find("mobselect")
+        .unwrap() as u16;
+    for ev in [
+        MouseEvent {
+            kind: MouseKind::Press,
+            button: MouseButton::Left,
+            mods: 0,
+            clicks: 1,
+            col,
+            row,
+            right_half: false,
+            x: 0,
+            y: 0,
+        },
+        MouseEvent {
+            kind: MouseKind::Move,
+            button: MouseButton::Left,
+            mods: 0,
+            clicks: 1,
+            col: col + 8,
+            row,
+            right_half: true,
+            x: 0,
+            y: 0,
+        },
+        MouseEvent {
+            kind: MouseKind::Release,
+            button: MouseButton::Left,
+            mods: 0,
+            clicks: 1,
+            col: col + 8,
+            row,
+            right_half: true,
+            x: 0,
+            y: 0,
+        },
+    ] {
+        opt_mobile
+            .request(Request::Mouse { pane, event: ev })
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_mouse = false;
+    while Instant::now() < deadline {
+        if let Ok(Event::ClipboardSpoolReady {
+            pane: p,
+            id: 0,
+            inline: Some(ref s),
+            ..
+        }) = opt_rx.recv_timeout(Duration::from_millis(100))
+            && p == pane
+            && s == "mobselect"
+        {
+            got_mouse = true;
+            break;
+        }
+    }
+    assert!(got_mouse, "opt-in mobile copy_on_select must deliver ClipboardSpoolReady");
+
+    // Legacy mobile never received any clipboard copy events.
+    while let Ok(ev) = leg_rx.recv_timeout(Duration::from_millis(200)) {
+        assert!(
+            !matches!(
+                ev,
+                Event::ClipboardStore { .. } | Event::ClipboardSpoolReady { .. }
+            ),
+            "legacy mobile must not receive clipboard events: {ev:?}"
+        );
+    }
+
+    // 4. Opt-in mobile still cannot invoke local clipboard tool RPCs.
+    for req in [
+        Request::ClipboardGet {
+            pane,
+            mime: CLIP_TEXT.into(),
+        },
+        Request::ClipboardSet {
+            pane,
+            text: "x".into(),
+        },
+        Request::ClipboardClear { pane },
+    ] {
+        let e = opt_mobile.request(req).unwrap_err().to_string();
+        assert!(e.contains("programs on this machine"), "{e}");
+    }
+}
+
+#[test]
+fn opt_in_mobile_receives_clipboard_request_and_desktop_regains_priority() {
+    let env = clip_env("clip-mobile-osc52-read", "copy-paste");
+    let _daemon = env.start();
+
+    let (opt_tx, opt_rx) = unbounded();
+    let opt_mobile = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-ios-opt-in",
+        false,
+        &[CAP_MOBILE, CAP_MOBILE_CLIPBOARD],
+        move |ev| {
+            let _ = opt_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+
+    // Opt-in mobile with ui=false still does not count as an open desktop window.
+    let err = opt_mobile.request(Request::CheckUi).unwrap_err().to_string();
+    assert!(err.contains("no Thurm window is open"), "{err}");
+
+    let (desktop, desktop_rx) = env.connect();
+    let pane = create(&desktop, &env.dir);
+
+    // 1. Mobile focuses pane last -> ClipboardRequest routes to mobile, reply succeeds.
+    focus(&desktop, pane);
+    focus(&opt_mobile, pane);
+    desktop
+        .request(Request::Input {
+            pane,
+            data: b"printf '\\033]52;c;?\\007'\r".to_vec(),
+        })
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_mobile_req = false;
+    while Instant::now() < deadline {
+        if let Ok(ev) = opt_rx.recv_timeout(Duration::from_millis(100))
+            && matches!(ev, Event::ClipboardRequest { pane: p } if p == pane)
+        {
+            got_mobile_req = true;
+            break;
+        }
+    }
+    assert!(got_mobile_req, "opt-in mobile focused last must receive ClipboardRequest");
+    while let Ok(ev) = desktop_rx.recv_timeout(Duration::from_millis(150)) {
+        assert!(
+            !matches!(ev, Event::ClipboardRequest { .. }),
+            "desktop must not receive ClipboardRequest while mobile focused last: {ev:?}"
+        );
+    }
+    assert!(
+        desktop
+            .request(Request::ClipboardReply {
+                pane,
+                text: "wrong".into(),
+            })
+            .is_err()
+    );
+    opt_mobile
+        .request(Request::ClipboardReply {
+            pane,
+            text: "from-mobile".into(),
+        })
+        .unwrap();
+
+    // 2. Desktop focuses pane last -> desktop regains priority.
+    focus(&desktop, pane);
+    send_until(
+        &desktop,
+        pane,
+        b"\x03\nprintf '\\033]52;c;?\\007ASK2\\n'\r",
+        "ASK2",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_desktop_req = false;
+    while Instant::now() < deadline {
+        if let Ok(ev) = desktop_rx.recv_timeout(Duration::from_millis(100))
+            && matches!(ev, Event::ClipboardRequest { pane: p } if p == pane)
+        {
+            got_desktop_req = true;
+            break;
+        }
+    }
+    assert!(got_desktop_req, "desktop refocused last must regain ClipboardRequest");
+    while let Ok(ev) = opt_rx.recv_timeout(Duration::from_millis(150)) {
+        assert!(
+            !matches!(ev, Event::ClipboardRequest { .. }),
+            "mobile must not receive ClipboardRequest after desktop refocused: {ev:?}"
+        );
+    }
+    assert!(
+        opt_mobile
+            .request(Request::ClipboardReply {
+                pane,
+                text: "wrong-mobile".into(),
+            })
+            .is_err()
+    );
+    desktop
+        .request(Request::ClipboardReply {
+            pane,
+            text: "from-desktop".into(),
+        })
+        .unwrap();
+}
+
+#[test]
+fn opt_in_mobile_answers_clipboard_query_and_write_when_focused_last() {
+    let env = clip_env("clip-mobile-query-write", "copy-paste");
+    let _daemon = env.start();
+
+    let (desktop, desktop_rx) = env.connect();
+    let (opt_tx, opt_rx) = unbounded();
+    let opt_mobile = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-ios-opt-in",
+        false,
+        &[CAP_MOBILE, CAP_MOBILE_CLIPBOARD],
+        move |ev| {
+            let _ = opt_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+    let (leg_tx, leg_rx) = unbounded();
+    let legacy_mobile = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-ios-legacy",
+        false,
+        &[CAP_MOBILE],
+        move |ev| {
+            let _ = leg_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+
+    let pane = create(&desktop, &env.dir);
+    focus(&desktop, pane);
+    focus(&opt_mobile, pane);
+    // Legacy mobile focusing after opt-in mobile must not steal clipboard focus.
+    focus(&legacy_mobile, pane);
+
+    let tool_c = tool(&env);
+    let paste = get(&tool_c, pane, CLIP_TEXT);
+    let (qp, qid, qmime) = query(&opt_rx).expect("opt-in mobile receives ClipboardQuery");
+    assert_eq!((qp, qmime.as_str()), (pane, CLIP_TEXT));
+    no_query(&desktop_rx);
+    answer(&opt_mobile, qid, Some(b"mobile-paste".to_vec())).unwrap();
+    assert_eq!(paste.join().unwrap(), Ok(b"mobile-paste".to_vec()));
+
+    let copied = ask(
+        &tool_c,
+        Request::ClipboardSet {
+            pane,
+            text: "to-mobile".into(),
+        },
+    );
+    let (wp, wid, wtext) = write_of(&opt_rx).expect("opt-in mobile receives ClipboardWrite");
+    assert_eq!(wp, pane);
+    assert_eq!(wtext.as_deref(), Some("to-mobile"));
+    answer(&opt_mobile, wid, Some(Vec::new())).unwrap();
+    assert!(copied.join().unwrap().is_ok());
+
+    nothing_asked(&leg_rx);
+}
+
+#[test]
+fn untrusted_local_mobile_is_denied_clipboard_when_trust_env_is_off() {
+    let env = clip_env("clip-mobile-untrusted-env0", "copy-paste");
+    let _daemon = env.start_with(&[("THURM_TRUST_UI_CLIENTS", Path::new("0"))]);
+
+    let (desktop, desktop_rx) = env.connect();
+    let (mob_tx, mob_rx) = unbounded();
+    let untrusted_mobile = Client::from_stream(
+        thurm_client::connect_daemon(&env.socket).unwrap(),
+        "e2e-local-spoofer",
+        false,
+        &[CAP_MOBILE, CAP_MOBILE_CLIPBOARD],
+        move |ev| {
+            let _ = mob_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+
+    let pane = create(&desktop, &env.dir);
+    focus(&desktop, pane);
+    focus(&untrusted_mobile, pane);
+
+    emit_osc52_via_file(
+        &desktop,
+        &env,
+        pane,
+        "untrusted.osc52",
+        "secret",
+        "UNTRUSTED_DONE",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_desktop = false;
+    while Instant::now() < deadline {
+        if let Ok(Event::ClipboardSpoolReady { pane: p, .. }) =
+            desktop_rx.recv_timeout(Duration::from_millis(100))
+            && p == pane
+        {
+            got_desktop = true;
+            break;
+        }
+    }
+    assert!(got_desktop);
+
+    // Local non-SSH mobile client must not receive clipboard copies or requests when
+    // THURM_TRUST_UI_CLIENTS=0.
+    desktop
+        .request(Request::Input {
+            pane,
+            data: b"printf '\\033]52;c;?\\007'\r".to_vec(),
+        })
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(250));
+    while let Ok(ev) = mob_rx.recv_timeout(Duration::from_millis(100)) {
+        assert!(
+            !matches!(
+                ev,
+                Event::ClipboardStore { .. }
+                    | Event::ClipboardSpoolReady { .. }
+                    | Event::ClipboardRequest { .. }
+                    | Event::ClipboardQuery { .. }
+                    | Event::ClipboardWrite { .. }
+            ),
+            "untrusted local mobile must not receive clipboard events: {ev:?}"
+        );
+    }
+    assert!(
+        untrusted_mobile
+            .request(Request::ClipboardReadChunk {
+                pane,
+                id: 1,
+                offset: 0,
+                max_bytes: 0,
+            })
+            .is_err()
+    );
+    assert!(
+        untrusted_mobile
+            .request(Request::ClipboardReply {
+                pane,
+                text: "spoofed".into(),
+            })
+            .is_err()
+    );
+}
+
+#[test]
+#[ignore]
+fn tailnet_ingress_fixture() {
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::FromRawFd;
+    use std::os::unix::net::UnixListener;
+
+    let Some(bridge_sock) = std::env::var_os("THURM_E2E_TAILNET_BRIDGE") else {
+        return;
+    };
+    let Some(daemon_sock) = std::env::var_os("THURM_E2E_DAEMON_SOCK") else {
+        return;
+    };
+    let mut ctl = unsafe { UnixStream::from_raw_fd(3) };
+    let ctl_read = ctl.try_clone().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(ctl_read).lines().map_while(Result::ok) {
+            let id = serde_json::from_str::<serde_json::Value>(&line)
+                .ok()
+                .and_then(|v| v["id"].as_u64());
+            let Some(id) = id else { continue };
+            let reply = format!(
+                "{{\"id\":{id},\"error\":null,\"status\":{{\"state\":\"running\",\"hostname\":\"stub\",\"tags\":[],\"host_urls\":[],\"https\":{{\"state\":\"ready\"}}}}}}\n"
+            );
+            if ctl.write_all(reply.as_bytes()).is_err() {
+                break;
+            }
+        }
+        std::process::exit(0);
+    });
+
+    let listener = UnixListener::bind(&bridge_sock).unwrap();
+    for conn in listener.incoming() {
+        let Ok(mut client_conn) = conn else { break };
+        let daemon_sock = daemon_sock.clone();
+        std::thread::spawn(move || {
+            let Ok(mut daemon_conn) = UnixStream::connect(&daemon_sock) else {
+                return;
+            };
+            if thurm_proto::tailnet::write_ingress(
+                &mut daemon_conn,
+                &Principal {
+                    kind: PrincipalKind::Tailscale,
+                    display: "ios@tailnet".into(),
+                    user_id: Some(7),
+                    via: Some("node".into()),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+            {
+                return;
+            }
+            let (mut c_r, mut d_w) = (client_conn.try_clone().unwrap(), daemon_conn.try_clone().unwrap());
+            let t1 = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut c_r, &mut d_w);
+                let _ = d_w.shutdown(std::net::Shutdown::Write);
+            });
+            let _ = std::io::copy(&mut daemon_conn, &mut client_conn);
+            let _ = client_conn.shutdown(std::net::Shutdown::Write);
+            let _ = t1.join();
+        });
+    }
+}
+
+#[test]
+fn non_verifying_daemon_with_trust_env_off_routes_by_focus_and_rejects_spoofed_ingress() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = clip_env("clip-nt0", "copy-paste");
+    let helper = env.dir.join("thurm-tailnet");
+    let bridge_sock = env.dir.join("b.sock");
+    let exe = std::env::current_exe().unwrap();
+    let escaped_exe = exe.display().to_string().replace('\'', "'\\''");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\nexec '{escaped_exe}' --exact clipboard::tailnet_ingress_fixture --ignored --nocapture --test-threads=1\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let _daemon = env.start_with(&[
+        ("THURM_TRUST_UI_CLIENTS", Path::new("0")),
+        ("THURM_TAILNET", &helper),
+        ("THURM_E2E_TAILNET_BRIDGE", &bridge_sock),
+        ("THURM_E2E_DAEMON_SOCK", &env.socket),
+    ]);
+
+    let (desktop, desktop_rx) = env.connect();
+    desktop
+        .request_timeout(
+            Request::TailscaleEnable {
+                hostname: Some("stub".into()),
+                allow_tailnet_members: false,
+                advertise_tags: vec![],
+                auth_key: None,
+            },
+            Some(Duration::from_secs(10)),
+        )
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mobile_stream = loop {
+        match UnixStream::connect(&bridge_sock) {
+            Ok(s) => break s,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("bridge socket did not come up: {e}"),
+        }
+    };
+    let (mob_tx, mob_rx) = unbounded();
+    let tailnet_mobile = Client::from_stream(
+        mobile_stream,
+        "e2e-ios-tailnet",
+        false,
+        &[CAP_MOBILE, CAP_MOBILE_CLIPBOARD],
+        move |ev| {
+            let _ = mob_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+    assert!(tailnet_mobile.has_capability(CAP_MOBILE_CLIPBOARD));
+
+    let pane = create(&desktop, &env.dir);
+    let tool_c = tool(&env);
+
+    // 1. Neither focused -> ambiguity error (mobile must not evict unverified desktop).
+    let err = get(&tool_c, pane, CLIP_TEXT).join().unwrap().unwrap_err();
+    assert!(
+        err.contains("more than one Thurm app is connected"),
+        "expected multi-app ambiguity error, got: {err}"
+    );
+
+    // 2. Mobile focused first, Desktop focused last -> routes ClipboardGet and OSC 52 read to desktop.
+    focus(&tailnet_mobile, pane);
+    focus(&desktop, pane);
+    let paste = get(&tool_c, pane, CLIP_TEXT);
+    let (qp, qid, _) = query(&desktop_rx).expect("desktop focused last must receive ClipboardQuery");
+    assert_eq!(qp, pane);
+    no_query(&mob_rx);
+    answer(&desktop, qid, Some(b"from-desktop".to_vec())).unwrap();
+    assert_eq!(paste.join().unwrap(), Ok(b"from-desktop".to_vec()));
+
+    desktop
+        .request(Request::Input {
+            pane,
+            data: b"printf '\\033]52;c;?\\007'\r".to_vec(),
+        })
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_desktop_req = false;
+    while Instant::now() < deadline {
+        if let Ok(ev) = desktop_rx.recv_timeout(Duration::from_millis(100))
+            && matches!(ev, Event::ClipboardRequest { pane: p } if p == pane)
+        {
+            got_desktop_req = true;
+            break;
+        }
+    }
+    assert!(got_desktop_req, "desktop focused last must receive ClipboardRequest");
+    while let Ok(ev) = mob_rx.recv_timeout(Duration::from_millis(200)) {
+        assert!(
+            !matches!(ev, Event::ClipboardRequest { .. }),
+            "mobile must not receive ClipboardRequest when desktop focused last: {ev:?}"
+        );
+    }
+    desktop
+        .request(Request::ClipboardReply {
+            pane,
+            text: "desktop-osc52".into(),
+        })
+        .unwrap();
+
+    // 3. Mobile focused last -> routes ClipboardGet and OSC 52 read to mobile.
+    focus(&tailnet_mobile, pane);
+    let paste = get(&tool_c, pane, CLIP_TEXT);
+    let (qp, qid, _) = query(&mob_rx).expect("mobile focused last must receive ClipboardQuery");
+    assert_eq!(qp, pane);
+    no_query(&desktop_rx);
+    answer(&tailnet_mobile, qid, Some(b"from-mobile".to_vec())).unwrap();
+    assert_eq!(paste.join().unwrap(), Ok(b"from-mobile".to_vec()));
+
+    send_until(
+        &desktop,
+        pane,
+        b"\x03\nprintf '\\033]52;c;?\\007ASK_MOB\\n'\r",
+        "ASK_MOB",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_mob_req = false;
+    while Instant::now() < deadline {
+        if let Ok(ev) = mob_rx.recv_timeout(Duration::from_millis(100))
+            && matches!(ev, Event::ClipboardRequest { pane: p } if p == pane)
+        {
+            got_mob_req = true;
+            break;
+        }
+    }
+    assert!(got_mob_req, "mobile focused last must receive ClipboardRequest");
+    while let Ok(ev) = desktop_rx.recv_timeout(Duration::from_millis(200)) {
+        assert!(
+            !matches!(ev, Event::ClipboardRequest { .. }),
+            "desktop must not receive ClipboardRequest when mobile focused last: {ev:?}"
+        );
+    }
+    tailnet_mobile
+        .request(Request::ClipboardReply {
+            pane,
+            text: "mobile-osc52".into(),
+        })
+        .unwrap();
+
+    // 4. Local non-SSH process spoofing INGRESS_MAGIC (PrincipalKind::Tailscale) under
+    // THURM_TRUST_UI_CLIENTS=0 is rejected at ingress and cannot gain mobile_clipboard.
+    let mut spoofer = UnixStream::connect(&env.socket).unwrap();
+    spoofer
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    thurm_proto::tailnet::write_ingress(
+        &mut spoofer,
+        &Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "spoofer@tailnet".into(),
+            user_id: Some(7),
+            via: Some("node".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _ = spoofer.write_all(
+        &codec::encode(&Envelope {
+            id: 1,
+            request: Request::Hello {
+                client: "e2e-ingress-spoofer".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    CAP_MOBILE.into(),
+                    CAP_MOBILE_CLIPBOARD.into(),
+                    CAP_CLIP_SPOOL.into(),
+                    CAP_CLIP_QUERY.into(),
+                ],
+            },
+        })
+        .unwrap(),
+    );
+    assert!(
+        codec::read_frame(&mut spoofer).ok().flatten().is_none(),
+        "spoofed INGRESS_MAGIC from non-helper pid must be rejected under THURM_TRUST_UI_CLIENTS=0"
+    );
+
+    emit_osc52_via_file(
+        &desktop,
+        &env,
+        pane,
+        "trust0.osc52",
+        "trust0-ok",
+        "TRUST0_DONE",
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut got_mob_spool = false;
+    while Instant::now() < deadline {
+        if let Ok(Event::ClipboardSpoolReady {
+            pane: p,
+            inline: Some(ref s),
+            ..
+        }) = mob_rx.recv_timeout(Duration::from_millis(100))
+            && p == pane
+            && s == "trust0-ok"
+        {
+            got_mob_spool = true;
+            break;
+        }
+    }
+    assert!(got_mob_spool);
+}

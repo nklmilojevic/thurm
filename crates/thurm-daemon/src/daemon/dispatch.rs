@@ -410,16 +410,22 @@ impl Daemon {
                     client.port_events.store(true, Ordering::Relaxed);
                     self.ports.subscribed(self.clone(), client.id);
                 }
-                let is_desktop_spool = has(thurm_proto::CAP_CLIP_SPOOL)
-                    && ui
-                    && !client.mobile.load(Ordering::Relaxed);
-                if is_desktop_spool {
+                let is_mobile = client.mobile.load(Ordering::Relaxed);
+                let mobile_clipboard = is_mobile
+                    && has(thurm_proto::CAP_MOBILE_CLIPBOARD)
+                    && self.is_trusted_mobile_ui(client);
+                if mobile_clipboard {
+                    client.mobile_clipboard.store(true, Ordering::Relaxed);
+                }
+                let has_spool = has(thurm_proto::CAP_CLIP_SPOOL)
+                    && ((ui && !is_mobile) || client.mobile_clipboard.load(Ordering::Relaxed));
+                if has_spool {
                     client.clip_spool.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_CLIP_QUERY) {
                     client.clip_query.store(true, Ordering::Relaxed);
                 }
-                if ui && !client.mobile.load(Ordering::Relaxed) {
+                if ui && !is_mobile {
                     let verified = client
                         .socket
                         .lock()
@@ -486,7 +492,10 @@ impl Daemon {
                     capabilities: thurm_proto::CAPABILITIES
                         .iter()
                         .copied()
-                        .chain(std::iter::once(thurm_proto::CAP_PENDING_PROMPT))
+                        .chain([
+                            thurm_proto::CAP_PENDING_PROMPT,
+                            thurm_proto::CAP_MOBILE_CLIPBOARD,
+                        ])
                         .map(str::to_owned)
                         .collect(),
                 })
@@ -708,9 +717,7 @@ impl Daemon {
                         .then(|| st.term.selection_text())
                 })?;
                 if let Some(text) = text.filter(|t| !t.is_empty())
-                    && client.ui.load(Ordering::Relaxed)
-                    && !client.mobile.load(Ordering::Relaxed)
-                    && (!ext::verifies_its_app() || client.clip_verified.load(Ordering::Relaxed))
+                    && self.client_receives_clipboard_copy(client, ext::verifies_its_app())
                 {
                     if client.clip_spool.load(Ordering::Relaxed) {
                         let bytes = text.len() as u64;
@@ -1078,8 +1085,11 @@ impl Daemon {
                         "pastes from the clipboard are off on this host (terminal.osc52)".into(),
                     );
                 }
+                let verified_or_mobile = client.clip_verified.load(Ordering::Relaxed)
+                    || (client.mobile.load(Ordering::Relaxed)
+                        && client.mobile_clipboard.load(Ordering::Relaxed));
                 if !clip::shares_clipboard(client)
-                    || (ext::verifies_its_app() && !client.clip_verified.load(Ordering::Relaxed))
+                    || (ext::verifies_its_app() && !verified_or_mobile)
                 {
                     return Err("only the Thurm app can answer a clipboard read".into());
                 }
@@ -1106,10 +1116,7 @@ impl Daemon {
                 offset,
                 max_bytes,
             } => {
-                if !client.ui.load(Ordering::Relaxed)
-                    || client.mobile.load(Ordering::Relaxed)
-                    || (ext::verifies_its_app() && !client.clip_verified.load(Ordering::Relaxed))
-                {
+                if !self.client_receives_clipboard_copy(client, ext::verifies_its_app()) {
                     return Err("not allowed".into());
                 }
                 if client.total_queued_bytes() > 64 * 1024 * 1024 {
