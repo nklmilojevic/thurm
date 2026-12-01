@@ -1113,4 +1113,97 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn push_rules_and_start_capabilities_and_index() {
+        assert_eq!(CAP_PUSH_RULES, "push-rules");
+        assert_eq!(CAP_PUSH_START, "push-start");
+        assert_eq!(CAPABILITIES.get(27), Some(&CAP_CLIP_SPOOL));
+        assert_eq!(CAPABILITIES.get(28), Some(&CAP_PUSH_RULES));
+        assert_eq!(CAPABILITIES.get(29), Some(&CAP_PUSH_START));
+
+        // Frozen index 91 remains ClipboardReadChunk; new SetPushRules is 92.
+        assert_eq!(
+            postcard::to_stdvec(&Request::ClipboardReadChunk {
+                pane: 1,
+                id: 1,
+                offset: 0,
+                max_bytes: 0,
+            })
+            .unwrap()[0],
+            91
+        );
+
+        let default_rules = PushRules::default();
+        assert_eq!(
+            default_rules,
+            PushRules {
+                enabled: true,
+                permission: true,
+                needs_input: true,
+                done: true,
+                error: true,
+                push_to_start: false,
+            }
+        );
+        assert_eq!(
+            serde_json::from_str::<PushRules>("{}").unwrap(),
+            default_rules
+        );
+        assert_eq!(
+            serde_json::from_str::<PushRules>(r#"{"done":false,"push_to_start":true}"#).unwrap(),
+            PushRules {
+                done: false,
+                push_to_start: true,
+                ..default_rules.clone()
+            }
+        );
+
+        let custom = PushRules {
+            enabled: true,
+            permission: true,
+            needs_input: false,
+            done: false,
+            error: true,
+            push_to_start: true,
+        };
+        let req = Request::SetPushRules {
+            device: "dev-1".into(),
+            rules: custom.clone(),
+        };
+        let bytes = postcard::to_stdvec(&req).unwrap();
+        assert_eq!(bytes[0], 92);
+        match postcard::from_bytes::<Request>(&bytes).unwrap() {
+            Request::SetPushRules { device, rules } => {
+                assert_eq!(device, "dev-1");
+                assert_eq!(rules, custom);
+            }
+            other => panic!("unexpected postcard request: {other:?}"),
+        }
+
+        let json = serde_json::to_string(&req).unwrap();
+        match serde_json::from_str::<Request>(&json).unwrap() {
+            Request::SetPushRules { device, rules } => {
+                assert_eq!(device, "dev-1");
+                assert_eq!(rules, custom);
+            }
+            other => panic!("unexpected json request: {other:?}"),
+        }
+
+        let env = Envelope {
+            id: 77,
+            request: req,
+        };
+        let frame = encode(&env).unwrap();
+        match decode::<Envelope>(payload(&frame)).unwrap() {
+            Envelope {
+                id: 77,
+                request: Request::SetPushRules { device, rules },
+            } => {
+                assert_eq!(device, "dev-1");
+                assert_eq!(rules, custom);
+            }
+            other => panic!("unexpected envelope: {other:?}"),
+        }
+    }
 }

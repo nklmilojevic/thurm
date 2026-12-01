@@ -945,6 +945,7 @@ fn only_agent_notices_are_pushed() {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
     let notify = |pane, sound: Option<&str>| Event::Notify {
@@ -1313,6 +1314,7 @@ fn push_relay_notice_omits_private_agent_topic() {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone-7f3a".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -2962,6 +2964,7 @@ fn push_toggle_off_then_read_clears_last_notice_and_notified() {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
     assert!(daemon.push.has_active_devices());
@@ -3184,6 +3187,7 @@ fn osc7501_blocked_kind_routes_hooks_notifications_and_push_without_synthesizing
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -5252,6 +5256,110 @@ fn hello_updates_clip_verified_for_legacy_desktop_ui_without_clip_caps() {
         )
         .unwrap();
     assert!(!mobile_ui.clip_verified.load(Ordering::Relaxed));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hello_advertises_push_caps_and_tailnet_client_can_set_push_rules() {
+    let dir = std::env::temp_dir().join(format!("thurm-set-push-rules-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = Config::default();
+    cfg.push.relay = "https://push.example.net".into();
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (client, _rx) = daemon.add_client();
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "mobile@example.com".into(),
+        user_id: Some(42),
+        ..Default::default()
+    });
+
+    let hello = daemon
+        .dispatch(
+            &client,
+            Request::Hello {
+                client: "iOS".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![thurm_proto::CAP_MOBILE.into()],
+            },
+        )
+        .unwrap();
+    match hello {
+        Response::Hello { capabilities, .. } => {
+            assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_PUSH_RULES));
+            assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_PUSH_START));
+        }
+        other => panic!("unexpected hello response: {other:?}"),
+    }
+
+    // Unregistered device returns an error.
+    let missing_err = daemon
+        .dispatch(
+            &client,
+            Request::SetPushRules {
+                device: "dev-1".into(),
+                rules: thurm_proto::PushRules::default(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        missing_err.contains("register the device for push first"),
+        "{missing_err}"
+    );
+
+    // Tailnet client registers over HTTPS and updates rules.
+    daemon
+        .dispatch(
+            &client,
+            Request::RegisterPushDevice {
+                device: "dev-1".into(),
+                relay: "https://push.example.net".into(),
+                secret: "s".repeat(64),
+                host: "studio".into(),
+                name: "iPhone".into(),
+            },
+        )
+        .unwrap();
+
+    let custom = thurm_proto::PushRules {
+        enabled: true,
+        permission: true,
+        needs_input: false,
+        done: false,
+        error: true,
+        push_to_start: true,
+    };
+    let resp = daemon
+        .dispatch(
+            &client,
+            Request::SetPushRules {
+                device: "dev-1".into(),
+                rules: custom.clone(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(resp, Response::Ok), "{resp:?}");
+
+    // Revoked client is rejected.
+    client.revoked.store(true, Ordering::SeqCst);
+    let revoked_err = daemon
+        .dispatch(
+            &client,
+            Request::SetPushRules {
+                device: "dev-1".into(),
+                rules: custom,
+            },
+        )
+        .unwrap_err();
+    assert!(revoked_err.contains("revoked"), "{revoked_err}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

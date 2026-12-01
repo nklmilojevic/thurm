@@ -489,6 +489,48 @@ fn register(c: &Client, device: &str, relay: &str, name: &str) {
     assert!(matches!(r, Ok(Response::Ok)), "{r:?}");
 }
 
+fn set_push_rules(c: &Client, device: &str, rules: thurm_proto::PushRules) {
+    let r = c.request(Request::SetPushRules {
+        device: device.into(),
+        rules,
+    });
+    assert!(matches!(r, Ok(Response::Ok)), "{r:?}");
+}
+
+fn fake_relay_with(
+    responder: impl Fn(&str, &str) -> &'static str + Send + 'static,
+) -> (String, Receiver<(String, String)>) {
+    use std::io::{BufRead, BufReader, Read};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let (tx, rx) = unbounded();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            let mut len = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0; len];
+            let _ = reader.read_exact(&mut body);
+            let body_str = String::from_utf8_lossy(&body).into_owned();
+            let resp = responder(&head, &body_str);
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = tx.send((head, body_str));
+        }
+    });
+    (url, rx)
+}
+
 /// Runs `/bin/cat` in `pane` and waits for it, so agent hooks have a process to belong to.
 fn run_cat(c: &Client, pane: PaneId) {
     c.request(Request::Input {
@@ -1877,4 +1919,263 @@ fn osc7501_permission_blocked_kind_pushes_permission_copy_without_prompt_id() {
     assert_eq!(push["title"], "terraform");
     assert_eq!(push["body"], "asks for permission");
     assert!(push["permission"].is_null(), "PUSH-1 violated: {push:?}");
+}
+
+#[test]
+fn set_push_rules_filters_notices_by_kind_and_skips_muted_reads() {
+    let env = push_env("push-rules-e2e");
+    let _daemon = env.start();
+    let (mac, _) = env.connect();
+    let (relay, posts) = fake_relay();
+
+    // Unknown device returns an error without dropping the connection.
+    let err = mac
+        .request(Request::SetPushRules {
+            device: "unknown-dev".into(),
+            rules: thurm_proto::PushRules::default(),
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("register the device for push first"), "{err}");
+
+    register(&mac, "dev-filtered", &relay, "FilteredPhone");
+    register(&mac, "dev-all", &relay, "AllPhone");
+    register(&mac, "dev-disabled", &relay, "MutedPhone");
+
+    set_push_rules(
+        &mac,
+        "dev-filtered",
+        thurm_proto::PushRules {
+            enabled: true,
+            permission: true,
+            needs_input: true,
+            done: false,
+            error: true,
+            push_to_start: false,
+        },
+    );
+    set_push_rules(
+        &mac,
+        "dev-disabled",
+        thurm_proto::PushRules {
+            enabled: false,
+            ..Default::default()
+        },
+    );
+
+    let pane = create(&mac, &env.dir);
+    run_cat(&mac, pane);
+
+    // 1. Stop -> NoticeKind::Done: only dev-all receives /v1/push.
+    hook(&mac, pane, "prompt-submit", None);
+    hook(&mac, pane, "stop", None);
+    let push_done = next_push(&posts, Duration::from_secs(10)).expect("push for done");
+    assert_eq!(push_done["device"], "dev-all");
+    assert_eq!(push_done["body"], "finished");
+    assert!(
+        posts.recv_timeout(Duration::from_millis(350)).is_err(),
+        "muted devices must not receive Done push"
+    );
+
+    // Focus -> /v1/read goes ONLY to dev-all (never dev-filtered or dev-disabled).
+    mac.request(Request::Focus {
+        pane,
+        focused: true,
+    })
+    .unwrap();
+    let read_done = next_post(&posts, "/v1/read", Duration::from_secs(5)).expect("read for done");
+    assert_eq!(read_done["device"], "dev-all");
+    assert!(
+        posts.recv_timeout(Duration::from_millis(350)).is_err(),
+        "muted devices must not receive /v1/read"
+    );
+
+    // 2. Notification -> NoticeKind::NeedsInput: dev-filtered and dev-all receive /v1/push;
+    //    dev-disabled receives nothing.
+    hook(&mac, pane, "notification", None);
+    let mut got_devs = Vec::new();
+    for _ in 0..2 {
+        let p = next_push(&posts, Duration::from_secs(10)).expect("push for needs_input");
+        assert_eq!(p["body"], "is waiting for input");
+        got_devs.push(p["device"].as_str().unwrap().to_owned());
+    }
+    got_devs.sort();
+    assert_eq!(got_devs, vec!["dev-all", "dev-filtered"]);
+    assert!(posts.recv_timeout(Duration::from_millis(350)).is_err());
+
+    mac.request(Request::Focus {
+        pane,
+        focused: true,
+    })
+    .unwrap();
+    let mut read_devs = Vec::new();
+    for _ in 0..2 {
+        let r = next_post(&posts, "/v1/read", Duration::from_secs(5)).expect("read for needs_input");
+        read_devs.push(r["device"].as_str().unwrap().to_owned());
+    }
+    read_devs.sort();
+    assert_eq!(read_devs, vec!["dev-all", "dev-filtered"]);
+    assert!(posts.recv_timeout(Duration::from_millis(350)).is_err());
+}
+
+#[test]
+fn push_to_start_lifecycle_transitions_to_follow_and_recovers_from_activity_gone() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let env = push_env("push-start-e2e");
+    let _daemon = env.start();
+    let (mac, _) = env.connect();
+
+    let return_activity_gone = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&return_activity_gone);
+    let (relay, posts) = fake_relay_with(move |head, body| {
+        if head.starts_with("POST /v1/activity ")
+            && flag.load(Ordering::Acquire)
+            && body.contains("\"event\":\"start\"")
+        {
+            "HTTP/1.1 410 Gone\r\nX-Thurm-Activity: unknown\r\nContent-Length: 0\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        }
+    });
+
+    register(&mac, "dev-1", &relay, "iPhone");
+    set_push_rules(
+        &mac,
+        "dev-1",
+        thurm_proto::PushRules {
+            push_to_start: true,
+            ..Default::default()
+        },
+    );
+
+    let pane = create(&mac, &env.dir);
+    run_cat(&mac, pane);
+
+    // 1. Offline device with push_to_start=true receives event: "start" on working turn.
+    hook(&mac, pane, "prompt-submit", None);
+    let start = next_post(&posts, "/v1/activity", Duration::from_secs(10))
+        .expect("push-to-start activity");
+    assert_eq!(start["device"], "dev-1");
+    assert_eq!(start["host"], "studio");
+    assert_eq!(start["pane"], pane);
+    assert_eq!(start["event"], "start");
+    assert_eq!(start["attributes-type"], "AgentActivityAttributes");
+    assert_eq!(
+        start["attributes"],
+        serde_json::json!({ "host": "studio", "pane": pane })
+    );
+    assert!(start.get("token").is_none(), "start must omit token: {start:?}");
+    assert_eq!(start["state"]["status"], "working");
+    assert!(
+        start["state"].get("request").is_none(),
+        "PUSH-1 violated: {start:?}"
+    );
+
+    // 2. Permission prompt on same pane delivers /v1/push, NOT a second event: "start".
+    hook(&mac, pane, "permission-prompt", None);
+    let push = next_push(&posts, Duration::from_secs(10)).expect("permission push");
+    assert_eq!(push["device"], "dev-1");
+    assert!(
+        next_post(&posts, "/v1/activity", Duration::from_millis(400)).is_none(),
+        "must not send a duplicate event: start"
+    );
+
+    // 3. Phone opens, re-registers (must NOT wipe rules), follows the pane, then closes.
+    let (phone, _) = mobile(&env);
+    register(&phone, "dev-1", &relay, "iPhone");
+    let r = phone.request(Request::FollowAgent {
+        device: "dev-1".into(),
+        pane,
+        token: "aa11bb".into(),
+    });
+    assert!(matches!(r, Ok(Response::Ok)), "{r:?}");
+    drop(phone);
+    std::thread::sleep(Duration::from_millis(150));
+
+    hook(&mac, pane, "stop", None);
+    let upd = next_post(&posts, "/v1/activity", Duration::from_secs(10)).expect("follow update");
+    assert_eq!(upd["event"], "update");
+    assert_eq!(upd["token"], "aa11bb");
+    assert_eq!(upd["state"]["status"], "done");
+
+    mac.request(Request::ClosePane { pane }).unwrap();
+    let end = next_post(&posts, "/v1/activity", Duration::from_secs(10)).expect("follow end");
+    assert_eq!(end["event"], "end");
+    assert_eq!(end["token"], "aa11bb");
+
+    // 4. ActivityGone (410 + X-Thurm-Activity: unknown) on start clears push_to_start without
+    //    dropping dev-1 registration.
+    return_activity_gone.store(true, Ordering::Release);
+    let pane2 = create(&mac, &env.dir);
+    run_cat(&mac, pane2);
+    hook(&mac, pane2, "prompt-submit", None);
+    let gone_start =
+        next_post(&posts, "/v1/activity", Duration::from_secs(10)).expect("attempted start");
+    assert_eq!(gone_start["event"], "start");
+
+    // Drain any transient posts briefly, then confirm dev-1 still receives /v1/push.
+    std::thread::sleep(Duration::from_millis(200));
+    hook(&mac, pane2, "permission-prompt", None);
+    let still_pushed = next_push(&posts, Duration::from_secs(10))
+        .expect("device must remain registered after start ActivityGone");
+    assert_eq!(still_pushed["device"], "dev-1");
+
+    // 5. Re-enabling SetPushRules(push_to_start: true) restores Push-to-Start.
+    mac.request(Request::ClosePane { pane: pane2 }).unwrap();
+    return_activity_gone.store(false, Ordering::Release);
+    set_push_rules(
+        &mac,
+        "dev-1",
+        thurm_proto::PushRules {
+            push_to_start: true,
+            ..Default::default()
+        },
+    );
+    let pane3 = create(&mac, &env.dir);
+    run_cat(&mac, pane3);
+    hook(&mac, pane3, "prompt-submit", None);
+    let recovered =
+        next_post(&posts, "/v1/activity", Duration::from_secs(10)).expect("recovered start");
+    assert_eq!(recovered["event"], "start");
+    assert_eq!(recovered["pane"], pane3);
+}
+
+#[test]
+fn push_to_start_is_suppressed_while_mobile_client_is_open() {
+    let env = push_env("push-start-open");
+    let _daemon = env.start();
+    let (mac, _) = env.connect();
+    let (relay, posts) = fake_relay();
+
+    let (phone, _) = mobile(&env);
+    register(&phone, "dev-1", &relay, "iPhone");
+    set_push_rules(
+        &phone,
+        "dev-1",
+        thurm_proto::PushRules {
+            push_to_start: true,
+            ..Default::default()
+        },
+    );
+
+    let pane = create(&mac, &env.dir);
+    run_cat(&mac, pane);
+    hook(&mac, pane, "prompt-submit", None);
+    assert!(
+        next_post(&posts, "/v1/activity", Duration::from_millis(500)).is_none(),
+        "push-to-start must be suppressed while mobile client is open"
+    );
+    hook(&mac, pane, "stop", None);
+    assert!(next_post(&posts, "/v1/activity", Duration::from_millis(300)).is_none());
+
+    // Once mobile client disconnects, a fresh working turn triggers event: "start".
+    drop(phone);
+    std::thread::sleep(Duration::from_millis(200));
+    hook(&mac, pane, "prompt-submit", None);
+    let start =
+        next_post(&posts, "/v1/activity", Duration::from_secs(10)).expect("start after close");
+    assert_eq!(start["event"], "start");
+    assert_eq!(start["pane"], pane);
 }

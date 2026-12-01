@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use thurm_proto::PaneId;
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Device {
     pub device: String,
     pub relay: String,
@@ -32,6 +32,40 @@ pub struct Device {
     /// What the app calls this daemon.
     pub host: String,
     pub name: String,
+    /// Per-device alert filter and Push-to-Start Live Activity preference.
+    #[serde(default)]
+    pub rules: thurm_proto::PushRules,
+    /// Monotonic generation bumped when `rules.push_to_start` changes so a stale `410`
+    /// `ActivityGone` from an earlier rule toggle cannot clobber a newer `push_to_start = true`.
+    #[serde(skip)]
+    pub(crate) push_start_gen: u64,
+}
+
+impl PartialEq for Device {
+    fn eq(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.relay == other.relay
+            && self.secret == other.secret
+            && self.host == other.host
+            && self.name == other.name
+            && self.rules == other.rules
+    }
+}
+
+impl Device {
+    /// Same registration fields sent by `RegisterPushDevice` (ignoring `rules`).
+    pub(crate) fn same_registration(&self, other: &Device) -> bool {
+        self.device == other.device
+            && self.relay == other.relay
+            && self.secret == other.secret
+            && self.host == other.host
+            && self.name == other.name
+    }
+
+    /// Same relay authentication identity (`device`, `relay`, `secret`).
+    pub(crate) fn same_identity(&self, other: &Device) -> bool {
+        self.device == other.device && self.relay == other.relay && self.secret == other.secret
+    }
 }
 
 /// A Live Activity following a pane's agent.
@@ -102,8 +136,41 @@ struct ActivityJob {
     token: String,
     pane: PaneId,
     generation: u64,
+    push_start_gen: u64,
     state: ActivityState,
     end: bool,
+    start: bool,
+}
+
+/// Maximum simultaneous Live Activities (followed + pending Push-to-Start) per device.
+const MAX_DEVICE_ACTIVITIES: usize = 4;
+/// How long an un-adopted Push-to-Start attempt suppresses duplicate `"start"` posts.
+const PENDING_START_TTL: Duration = Duration::from_secs(45 * 60);
+
+#[derive(Clone, Copy, Debug)]
+struct PendingStart {
+    started_at: std::time::Instant,
+    generation: u64,
+}
+
+fn allows_notice(rules: &thurm_proto::PushRules, notice: &Notice) -> bool {
+    if !rules.enabled {
+        return false;
+    }
+    let kind = notice
+        .kind
+        .or_else(|| notice.permission.map(|_| NoticeKind::Permission));
+    match kind {
+        Some(NoticeKind::Permission) => rules.permission,
+        Some(NoticeKind::NeedsInput) => rules.needs_input,
+        Some(NoticeKind::Done) => rules.done,
+        Some(NoticeKind::Error) => rules.error,
+        None => true,
+    }
+}
+
+fn is_start_status(status: &str) -> bool {
+    matches!(status, "working" | "needs_input" | "permission")
 }
 
 /// Classification of an agent notification, used for alert copy and relay metadata.
@@ -236,9 +303,12 @@ fn coalesce_reads(reads: &mut Vec<ReadJob>, pane: PaneId, seq: u64, devices: Vec
 }
 
 /// Locks:
-/// - `notified -> devices -> follows/unsaved_gone -> workers -> relay.sending (try_lock only) -> relay.inner`
-/// - Relay workers hold `relay.sending -> devices -> follows` (never acquire `workers`, never
-///   acquire `relay.inner` under `relay.sending`).
+/// - `notified -> devices -> follows/unsaved_gone -> pending_starts`
+/// - `devices -> follows -> workers -> relay.sending (try_lock only) -> relay.inner`
+/// - `pending_starts` is a strict leaf lock (never held across `devices`, `follows`, `workers`, or
+///   `relay.inner`).
+/// - Relay workers hold `relay.sending -> devices -> follows -> pending_starts` (never acquire
+///   `workers`, never acquire `relay.inner` under `relay.sending`).
 /// - `Pusher::settle` clones queues under `workers`, drops `workers`, then locks `relay.sending`.
 /// - Never acquire `devices` or `workers` under `relay.inner`.
 pub struct Pusher {
@@ -259,11 +329,15 @@ pub struct Pusher {
     next_seq: AtomicU64,
     /// Monotonic generation assigned to each new [`Follow`].
     next_follow_gen: AtomicU64,
+    /// Monotonic generation assigned to each Push-to-Start attempt.
+    next_start_gen: AtomicU64,
     /// Shared with relay workers, which forget a device the relay no longer knows.
     devices: Arc<Mutex<Vec<Device>>>,
     /// See `Store::unsaved_gone`.
     unsaved_gone: Arc<Mutex<Vec<Device>>>,
     follows: Arc<Mutex<Vec<Follow>>>,
+    /// In-flight or recently dispatched Push-to-Start attempts awaiting [`Pusher::follow`].
+    pending_starts: Arc<Mutex<HashMap<(String, PaneId), PendingStart>>>,
     /// Lazily spawned per-relay delivery workers keyed by [`normalize_relay_key`].
     workers: Mutex<HashMap<String, RelayWorker>>,
     path: PathBuf,
@@ -330,9 +404,11 @@ impl Pusher {
             notified: Mutex::new(HashMap::new()),
             next_seq: AtomicU64::new(initial_seq),
             next_follow_gen: AtomicU64::new(next_follow_gen),
+            next_start_gen: AtomicU64::new(1),
             devices: Arc::new(Mutex::new(devices)),
             unsaved_gone: Arc::new(Mutex::new(Vec::new())),
             follows: Arc::new(Mutex::new(follows)),
+            pending_starts: Arc::new(Mutex::new(HashMap::new())),
             workers: Mutex::new(HashMap::new()),
             path,
             follows_path,
@@ -354,6 +430,9 @@ impl Pusher {
     /// devices registered earlier get nothing.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
+        if !enabled {
+            self.pending_starts.lock().clear();
+        }
     }
 
     /// Records the explicitly configured `[push] relay` URL so `http://` loopback relays are
@@ -431,12 +510,50 @@ impl Pusher {
                     for job in activities.into_iter().take_while(|_| still_active()) {
                         let _sending = queue.sending.lock();
                         if !still_active() || !store.registered(&job.device) {
+                            if job.start {
+                                store.clear_pending_start(
+                                    &job.device.device,
+                                    job.pane,
+                                    job.generation,
+                                );
+                            }
                             continue;
                         }
-                        let body =
-                            activity_body(&job.device, &job.token, job.pane, &job.state, job.end);
-                        let r = post(&agent, &job.device, "/v1/activity", &body);
-                        store.check_activity(&job.device, &job.token, job.generation, r);
+                        if job.start {
+                            if !store.start_allowed(&job.device, job.push_start_gen)
+                                || !store.pending_start_active(
+                                    &job.device.device,
+                                    job.pane,
+                                    job.generation,
+                                )
+                            {
+                                store.clear_pending_start(
+                                    &job.device.device,
+                                    job.pane,
+                                    job.generation,
+                                );
+                                continue;
+                            }
+                            let body = start_activity_body(&job.device, job.pane, &job.state);
+                            let r = post(&agent, &job.device, "/v1/activity", &body);
+                            store.check_start(
+                                &job.device,
+                                job.pane,
+                                job.generation,
+                                job.push_start_gen,
+                                r,
+                            );
+                        } else {
+                            let body = activity_body(
+                                &job.device,
+                                &job.token,
+                                job.pane,
+                                &job.state,
+                                job.end,
+                            );
+                            let r = post(&agent, &job.device, "/v1/activity", &body);
+                            store.check_activity(&job.device, &job.token, job.generation, r);
+                        }
                     }
                 }
             })
@@ -541,7 +658,7 @@ impl Pusher {
 
     pub fn register_with_policy(
         &self,
-        device: Device,
+        mut device: Device,
         allow_local_http: bool,
     ) -> Result<(), String> {
         if !self.enabled() {
@@ -558,12 +675,24 @@ impl Pusher {
         // told apart by id only: two phones may share a name (two "iPhone"s over the tailnet), and
         // a name says nothing about which SSH key a phone holds. A phone whose key was replaced is
         // forgotten by `revoke_named`, which the Mac sends after the key edit.
-        if devices.contains(&device) {
+        if devices.iter().any(|d| d.same_registration(&device)) {
             // The app registers on every connect: the same registration again changes nothing,
-            // and its activities go on.
+            // and its rules and activities go on.
             return Ok(());
         }
-        let replaced = devices.iter().any(|d| d.device == device.device);
+        let prev = devices.iter().find(|d| d.device == device.device).cloned();
+        let replaced = prev.is_some();
+        let identity_changed = prev.as_ref().is_some_and(|p| !p.same_identity(&device));
+        if let Some(p) = &prev
+            && !identity_changed
+        {
+            device.push_start_gen = p.push_start_gen;
+            if device.rules == thurm_proto::PushRules::default() {
+                device.rules = p.rules.clone();
+            }
+        } else {
+            device.push_start_gen = 0;
+        }
         if !replaced && devices.len() >= MAX_DEVICES {
             return Err(format!(
                 "too many push devices registered (max {MAX_DEVICES})"
@@ -583,13 +712,49 @@ impl Pusher {
         self.store().save_devices(&next)?;
         self.device_count.store(next.len(), Ordering::Release);
         *devices = next;
-        if replaced {
+        if identity_changed {
             let mut follows = self.follows.lock();
             let before = follows.len();
             follows.retain(|f| f.device != id);
             if follows.len() != before {
                 save_json(&self.follows_path, &*follows)?;
             }
+            self.pending_starts.lock().retain(|(dev, _), _| dev != &id);
+        }
+        Ok(())
+    }
+
+    /// Updates alert filters and Push-to-Start Live Activity preference for an already-registered
+    /// `device`.
+    pub fn set_rules(&self, device: &str, rules: thurm_proto::PushRules) -> Result<(), String> {
+        if !self.enabled() {
+            return Err("push notifications are off on this host ([push] relay is empty)".into());
+        }
+        let mut devices = self.devices.lock();
+        let Some(idx) = devices.iter().position(|d| d.device == device) else {
+            return Err("register the device for push first".into());
+        };
+        if devices[idx].rules == rules {
+            if !rules.push_to_start {
+                self.pending_starts
+                    .lock()
+                    .retain(|(dev, _), _| dev != device);
+                self.cancel_queued_starts(Some(device), None);
+            }
+            return Ok(());
+        }
+        let mut next = devices.clone();
+        if next[idx].rules.push_to_start != rules.push_to_start {
+            next[idx].push_start_gen = next[idx].push_start_gen.wrapping_add(1);
+        }
+        next[idx].rules = rules.clone();
+        self.store().save_devices(&next)?;
+        *devices = next;
+        if !rules.push_to_start {
+            self.pending_starts
+                .lock()
+                .retain(|(dev, _), _| dev != device);
+            self.cancel_queued_starts(Some(device), None);
         }
         Ok(())
     }
@@ -604,6 +769,7 @@ impl Pusher {
             device_count: Arc::clone(&self.device_count),
             unsaved_gone: Arc::clone(&self.unsaved_gone),
             follows: Arc::clone(&self.follows),
+            pending_starts: Arc::clone(&self.pending_starts),
             path: self.path.clone(),
             follows_path: self.follows_path.clone(),
         }
@@ -659,7 +825,7 @@ impl Pusher {
             .devices
             .lock()
             .iter()
-            .filter(|d| !open.contains(&d.device))
+            .filter(|d| !open.contains(&d.device) && allows_notice(&d.rules, &notice))
             .cloned()
             .collect();
         if devices.is_empty() || !self.fresh(&notice) {
@@ -842,24 +1008,31 @@ impl Pusher {
         }
         save_json(&self.follows_path, &next_follows)?;
         *follows = next_follows;
+        self.pending_starts
+            .lock()
+            .remove(&(device.to_owned(), pane));
         let (queued, evicted) = if post {
             let active_relays: HashSet<String> = devices
                 .iter()
                 .map(|d| normalize_relay_key(&d.relay))
                 .collect();
             let (shown, end) = shown_state(None, state.as_ref());
+            let push_start_gen = registered.push_start_gen;
             self.queue_activity_with_active(
                 ActivityJob {
                     device: registered,
                     token,
                     pane,
                     generation,
+                    push_start_gen,
                     state: shown,
                     end,
+                    start: false,
                 },
                 Some(&active_relays),
             )
         } else {
+            self.cancel_queued_starts(Some(device), Some(pane));
             (false, Vec::new())
         };
         let queue_failed = post && !queued;
@@ -887,6 +1060,10 @@ impl Pusher {
         next_follows.retain(|f| !(f.device == device && f.pane == pane));
         save_json(&self.follows_path, &next_follows)?;
         *follows = next_follows;
+        self.pending_starts
+            .lock()
+            .remove(&(device.to_owned(), pane));
+        self.cancel_queued_starts(Some(device), Some(pane));
         Ok(())
     }
 
@@ -899,9 +1076,6 @@ impl Pusher {
         }
         let devices = self.devices.lock();
         let mut follows = self.follows.lock();
-        if !follows.iter().any(|f| f.pane == pane) {
-            return;
-        }
         let active_relays: HashSet<String> = devices
             .iter()
             .map(|d| normalize_relay_key(&d.relay))
@@ -939,8 +1113,10 @@ impl Pusher {
                     token: f.token.clone(),
                     pane,
                     generation: f.generation,
+                    push_start_gen: device.push_start_gen,
                     state: shown,
                     end,
+                    start: false,
                 },
                 Some(&active_relays),
             );
@@ -954,6 +1130,74 @@ impl Pusher {
         });
         if changed {
             let _ = save_json(&self.follows_path, &*follows);
+        }
+        if state.is_none() {
+            self.pending_starts.lock().retain(|(_, p), _| *p != pane);
+            self.cancel_queued_starts(None, Some(pane));
+        } else if let Some(ref s) = state
+            && is_start_status(&s.status)
+        {
+            let mut start_jobs = Vec::new();
+            {
+                let now = std::time::Instant::now();
+                let mut pending = self.pending_starts.lock();
+                pending.retain(|_, ps| now.duration_since(ps.started_at) < PENDING_START_TTL);
+                for d in devices.iter() {
+                    if !d.rules.push_to_start
+                        || open.contains(&d.device)
+                        || follows.iter().any(|f| f.device == d.device && f.pane == pane)
+                        || pending.contains_key(&(d.device.clone(), pane))
+                    {
+                        continue;
+                    }
+                    let follow_count = follows.iter().filter(|f| f.device == d.device).count();
+                    let pending_count = pending
+                        .iter()
+                        .filter(|((dev, p), _)| {
+                            dev == &d.device
+                                && !follows.iter().any(|f| f.device == d.device && f.pane == *p)
+                        })
+                        .count();
+                    if follow_count + pending_count >= MAX_DEVICE_ACTIVITIES {
+                        continue;
+                    }
+                    let generation = self.next_start_gen.fetch_add(1, Ordering::Relaxed);
+                    pending.insert(
+                        (d.device.clone(), pane),
+                        PendingStart {
+                            started_at: now,
+                            generation,
+                        },
+                    );
+                    start_jobs.push((
+                        d.device.clone(),
+                        generation,
+                        ActivityJob {
+                            device: d.clone(),
+                            token: String::new(),
+                            pane,
+                            generation,
+                            push_start_gen: d.push_start_gen,
+                            state: s.clone(),
+                            end: false,
+                            start: true,
+                        },
+                    ));
+                }
+            }
+            for (dev_id, generation, job) in start_jobs {
+                let (queued, ev) = self.queue_activity_with_active(job, Some(&active_relays));
+                evicted.extend(ev);
+                if !queued {
+                    let mut pending = self.pending_starts.lock();
+                    if pending
+                        .get(&(dev_id.clone(), pane))
+                        .is_some_and(|ps| ps.generation == generation)
+                    {
+                        pending.remove(&(dev_id, pane));
+                    }
+                }
+            }
         }
         drop(follows);
         drop(devices);
@@ -974,8 +1218,15 @@ impl Pusher {
         if let Some(queue) = q_opt {
             let mut st = queue.inner.lock();
             if !st.shutdown {
-                st.activities
-                    .retain(|w| !(w.device.device == job.device.device && w.token == job.token));
+                st.activities.retain(|w| {
+                    if job.start {
+                        !(w.device.device == job.device.device && w.start && w.pane == job.pane)
+                    } else {
+                        !(w.device.device == job.device.device
+                            && ((!w.start && w.token == job.token)
+                                || (w.start && w.pane == job.pane)))
+                    }
+                });
                 st.activities.push(job);
                 queue.wake.notify_one();
                 return (true, evicted);
@@ -987,6 +1238,28 @@ impl Pusher {
             job.device.device
         );
         (false, evicted)
+    }
+
+    /// Removes still-queued `event: "start"` jobs matching optional `device` and `pane` filters.
+    ///
+    /// Must not be called while holding `pending_starts` or `relay.inner`.
+    fn cancel_queued_starts(&self, device: Option<&str>, pane: Option<PaneId>) {
+        let queues: Vec<Arc<RelayQueue>> = self
+            .workers
+            .lock()
+            .values()
+            .map(|w| Arc::clone(&w.queue))
+            .collect();
+        for queue in queues {
+            let mut st = queue.inner.lock();
+            if !st.shutdown {
+                st.activities.retain(|w| {
+                    !(w.start
+                        && device.is_none_or(|d| w.device.device == d)
+                        && pane.is_none_or(|p| w.pane == p))
+                });
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1069,6 +1342,7 @@ struct Store {
     /// too. Locked after `devices`.
     unsaved_gone: Arc<Mutex<Vec<Device>>>,
     follows: Arc<Mutex<Vec<Follow>>>,
+    pending_starts: Arc<Mutex<HashMap<(String, PaneId), PendingStart>>>,
     path: PathBuf,
     follows_path: PathBuf,
 }
@@ -1095,6 +1369,9 @@ impl Store {
         *devices = next;
         let mut follows = self.follows.lock();
         follows.retain(|f| !gone.contains(&f.device));
+        self.pending_starts
+            .lock()
+            .retain(|(dev, _), _| !gone.contains(dev));
         if let Err(e) = self.save_devices(&devices) {
             let mut unsaved = self.unsaved_gone.lock();
             unsaved.retain(|d| !gone.contains(&d.device));
@@ -1104,35 +1381,44 @@ impl Store {
         save_json(&self.follows_path, &*follows)
     }
 
-    /// `device` is registered as it is (not revoked, not registered again since).
+    /// `device` is registered with the same relay identity (not revoked, not re-registered with a
+    /// different relay or secret since).
     fn registered(&self, device: &Device) -> bool {
-        self.devices.lock().contains(device)
+        self.devices.lock().iter().any(|d| d.same_identity(device))
     }
 
-    /// Forgets `device` and its activities if it is still registered as it is: a registration
-    /// made since (another relay, a new secret) stays. Returns whether it was forgotten.
+    /// Forgets `device` and its activities if it still has the same relay identity: a
+    /// registration made since (another relay, a new secret) stays. Returns whether it was
+    /// forgotten.
     fn forget_registration(&self, device: &Device) -> Result<bool, String> {
         let mut devices = self.devices.lock();
-        if !devices.contains(device) {
+        if !devices.iter().any(|d| d.same_identity(device)) {
             return Ok(false);
         }
-        let next: Vec<Device> = devices.iter().filter(|d| *d != device).cloned().collect();
+        let next: Vec<Device> = devices
+            .iter()
+            .filter(|d| !d.same_identity(device))
+            .cloned()
+            .collect();
         self.save_devices(&next)?;
         self.device_count.store(next.len(), Ordering::Release);
         *devices = next;
         let mut follows = self.follows.lock();
         follows.retain(|f| f.device != device.device);
         save_json(&self.follows_path, &*follows)?;
+        self.pending_starts
+            .lock()
+            .retain(|(dev, _), _| dev != &device.device);
         Ok(true)
     }
 
     /// Forgets a single dead Live Activity follow without removing the device registration.
-    /// Verifies both that `device` is still the current registration and that the follow's
+    /// Verifies both that `device` still has the current relay identity and that the follow's
     /// generation matches, so a stale response from an earlier registration or follow cannot
     /// prune a replacement follow reusing the same token.
     fn forget_follow(&self, device: &Device, token: &str, generation: u64) -> Result<bool, String> {
         let devices = self.devices.lock();
-        if !devices.contains(device) {
+        if !devices.iter().any(|d| d.same_identity(device)) {
             return Ok(false);
         }
         let mut follows = self.follows.lock();
@@ -1145,6 +1431,97 @@ impl Store {
         }
         save_json(&self.follows_path, &*follows)?;
         Ok(true)
+    }
+
+    fn clear_pending_start(&self, device: &str, pane: PaneId, generation: u64) {
+        let mut pending = self.pending_starts.lock();
+        if pending
+            .get(&(device.to_owned(), pane))
+            .is_some_and(|ps| ps.generation == generation)
+        {
+            pending.remove(&(device.to_owned(), pane));
+        }
+    }
+
+    fn start_allowed(&self, device: &Device, push_start_gen: u64) -> bool {
+        self.devices.lock().iter().any(|d| {
+            d.same_identity(device) && d.rules.push_to_start && d.push_start_gen == push_start_gen
+        })
+    }
+
+    fn pending_start_active(&self, device: &str, pane: PaneId, generation: u64) -> bool {
+        let follows = self.follows.lock();
+        if follows.iter().any(|f| f.device == device && f.pane == pane) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        self.pending_starts
+            .lock()
+            .get(&(device.to_owned(), pane))
+            .is_some_and(|ps| {
+                ps.generation == generation && now.duration_since(ps.started_at) < PENDING_START_TTL
+            })
+    }
+
+    /// After a `/v1/activity` Push-to-Start post (`event: "start"`): an `ActivityGone` error
+    /// disables `push_to_start` on that device (if `push_start_gen` still matches) without
+    /// forgetting the device or its follows; a transient `Other` error clears only the matching
+    /// pending-start entry so the next transition can retry.
+    fn check_start(
+        &self,
+        device: &Device,
+        pane: PaneId,
+        generation: u64,
+        push_start_gen: u64,
+        result: Result<(), PostError>,
+    ) {
+        match result {
+            Ok(()) => {}
+            Err(PostError::ActivityGone) => {
+                let mut devices = self.devices.lock();
+                if let Some(idx) = devices
+                    .iter()
+                    .position(|d| d.same_identity(device) && d.push_start_gen == push_start_gen)
+                {
+                    if devices[idx].rules.push_to_start {
+                        let mut next = devices.clone();
+                        next[idx].rules.push_to_start = false;
+                        next[idx].push_start_gen = next[idx].push_start_gen.wrapping_add(1);
+                        if let Err(e) = self.save_devices(&next) {
+                            log::warn!(
+                                "disable push_to_start for {} after ActivityGone: {e}",
+                                device.name
+                            );
+                        } else {
+                            *devices = next;
+                        }
+                    }
+                    drop(devices);
+                    self.pending_starts
+                        .lock()
+                        .retain(|(dev, _), _| dev != &device.device);
+                    log::info!(
+                        "push-to-start to {}: no valid push-to-start token for {}; disabled push_to_start",
+                        device.relay,
+                        device.name
+                    );
+                } else {
+                    drop(devices);
+                    self.clear_pending_start(&device.device, pane, generation);
+                }
+            }
+            Err(PostError::Other(e)) => {
+                log::warn!(
+                    "push-to-start to {} for {}: {e}",
+                    device.relay,
+                    device.name
+                );
+                self.clear_pending_start(&device.device, pane, generation);
+            }
+            Err(PostError::Gone) => {
+                self.check(device, "live activity", Err(PostError::Gone));
+            }
+        }
     }
 
     /// After a `/v1/activity` post: an `ActivityGone` error prunes only that exact dead follow
@@ -1291,6 +1668,23 @@ pub fn activity_body(
         "pane": pane,
         "token": token,
         "event": if end { "end" } else { "update" },
+        "state": state,
+    })
+    .to_string()
+}
+
+/// The request body the relay gets to Push-to-Start a Live Activity (`event: "start"`).
+pub fn start_activity_body(device: &Device, pane: PaneId, state: &ActivityState) -> String {
+    serde_json::json!({
+        "device": device.device,
+        "host": device.host,
+        "pane": pane,
+        "event": "start",
+        "attributes-type": "AgentActivityAttributes",
+        "attributes": {
+            "host": device.host,
+            "pane": pane,
+        },
         "state": state,
     })
     .to_string()
@@ -1593,6 +1987,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         let n = |pane| Notice {
@@ -1676,6 +2071,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         let n = |pane| Notice {
@@ -1771,6 +2167,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         };
         let b: serde_json::Value = serde_json::from_str(&body(
             &d,
@@ -1834,6 +2231,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         };
         assert!(p.register(d.clone()).is_err());
         d.relay = "https://push.example.net".into();
@@ -1906,6 +2304,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "My iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         let asking = ActivityState {
@@ -1926,6 +2325,7 @@ mod tests {
             secret: "t".repeat(32),
             host: "work-mac".into(),
             name: "My-iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         p.follow("tailnet-2", 7, "bbbb".into(), Some(asking.clone()))
@@ -1974,6 +2374,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: name.into(),
+            ..Default::default()
         };
         p.register(device("d-ssh", "iPhone")).unwrap();
         p.register(device("d-tailnet", "iPhone")).unwrap();
@@ -2022,6 +2423,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: name.into(),
+            ..Default::default()
         };
         p.register(device("d1", "iPhone")).unwrap();
         // The write can't happen: a directory where its temporary file goes (which fails as
@@ -2090,6 +2492,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         let notice = |pane| Notice {
@@ -2147,6 +2550,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         let working = ActivityState {
@@ -2213,6 +2617,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: name.into(),
+                ..Default::default()
             })
             .unwrap();
         }
@@ -2278,6 +2683,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: "Nikola's iPhone".into(),
+                ..Default::default()
             },
             Device {
                 device: "d2".into(),
@@ -2285,6 +2691,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "laptop".into(),
                 name: "Nikola's iPhone".into(),
+                ..Default::default()
             },
             Device {
                 device: "d3".into(),
@@ -2292,6 +2699,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: "iPad".into(),
+                ..Default::default()
             },
             // Unrelated device whose device ID happens to match the revoked phone's name.
             Device {
@@ -2300,6 +2708,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: "Work Phone".into(),
+                ..Default::default()
             },
         ];
         save_json(&dir.join("push-devices.json"), &seeded).unwrap();
@@ -2363,6 +2772,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: id.into(),
+                ..Default::default()
             })
             .unwrap();
         }
@@ -2422,6 +2832,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         for pane in 1..=2 {
@@ -2460,6 +2871,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         };
         p.register(old.clone()).unwrap();
         let stored_old = p.devices.lock()[0].clone();
@@ -2521,6 +2933,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         let next = || -> serde_json::Value {
@@ -2635,6 +3048,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: "iPhone".into(),
+                ..Default::default()
             })
             .unwrap();
             let working = ActivityState {
@@ -2705,6 +3119,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         let working = ActivityState {
@@ -2779,6 +3194,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: "iPhone".into(),
+                ..Default::default()
             };
             p.register(dev1.clone()).unwrap();
             let working = ActivityState {
@@ -2847,6 +3263,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         p.notify(
@@ -2935,6 +3352,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         };
         p.register(d.clone()).unwrap();
         let working = ActivityState {
@@ -2972,6 +3390,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         let state = ActivityState {
@@ -3042,6 +3461,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "iPhone".into(),
+            ..Default::default()
         })
         .unwrap();
         p.notify(
@@ -3143,6 +3563,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "Keep".into(),
+            ..Default::default()
         })
         .unwrap();
         p.register(Device {
@@ -3151,6 +3572,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "Drop".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -3185,6 +3607,7 @@ mod tests {
             secret: "s".repeat(32),
             host: host.into(),
             name: "iPhone".into(),
+            ..Default::default()
         };
 
         let mut reads = Vec::new();
@@ -3216,6 +3639,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: format!("Phone {i}"),
+                ..Default::default()
             })
             .unwrap();
         }
@@ -3226,6 +3650,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: "Extra".into(),
+                ..Default::default()
             })
             .is_err()
         );
@@ -3236,6 +3661,7 @@ mod tests {
             secret: "n".repeat(32),
             host: "studio-2".into(),
             name: "Phone 0".into(),
+            ..Default::default()
         })
         .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3303,6 +3729,7 @@ mod tests {
             secret: "a".repeat(32),
             host: "studio".into(),
             name: "PhoneA".into(),
+            ..Default::default()
         })
         .unwrap();
         p.register(Device {
@@ -3311,6 +3738,7 @@ mod tests {
             secret: "b".repeat(32),
             host: "studio".into(),
             name: "PhoneB".into(),
+            ..Default::default()
         })
         .unwrap();
         assert!(p.has_active_devices());
@@ -3407,6 +3835,7 @@ mod tests {
             secret: "a".repeat(32),
             host: "studio".into(),
             name: "P1".into(),
+            ..Default::default()
         })
         .unwrap();
         let upper = relay.replacen("http://", "HTTP://", 1);
@@ -3416,6 +3845,7 @@ mod tests {
             secret: "b".repeat(32),
             host: "studio".into(),
             name: "P2".into(),
+            ..Default::default()
         })
         .unwrap();
         p.notify(
@@ -3454,6 +3884,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: format!("Phone {i}"),
+                ..Default::default()
             })
             .unwrap();
             relays.push(relay);
@@ -3467,6 +3898,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "Shared".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -3479,6 +3911,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: "Extra".into(),
+                ..Default::default()
             })
             .is_err()
         );
@@ -3508,6 +3941,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "Extra".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -3542,6 +3976,7 @@ mod tests {
             secret: "a".repeat(32),
             host: "studio".into(),
             name: "P1".into(),
+            ..Default::default()
         })
         .unwrap();
         p.register(Device {
@@ -3550,6 +3985,7 @@ mod tests {
             secret: "b".repeat(32),
             host: "studio".into(),
             name: "P2".into(),
+            ..Default::default()
         })
         .unwrap();
         p.notify(
@@ -3615,6 +4051,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "Slow".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -3628,6 +4065,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: format!("Phone {i}"),
+                ..Default::default()
             })
             .unwrap();
             relays.push(relay);
@@ -3661,6 +4099,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "Extra".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -3773,6 +4212,7 @@ mod tests {
                 secret: "s".repeat(32),
                 host: "studio".into(),
                 name: format!("Busy {i}"),
+                ..Default::default()
             })
             .unwrap();
             busy_relays.push(relay);
@@ -3815,6 +4255,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "Target".into(),
+            ..Default::default()
         })
         .unwrap();
         let asking = ActivityState {
@@ -4239,6 +4680,7 @@ mod tests {
             secret: secret.clone(),
             host: "studio".into(),
             name: "Phone".into(),
+            ..Default::default()
         })
         .unwrap();
 
@@ -4332,6 +4774,28 @@ mod tests {
         p.agent_changed(3, None, &[]);
         assert_req("/v1/activity", before, Some("end"));
 
+        p.set_rules(
+            "dev-1",
+            thurm_proto::PushRules {
+                push_to_start: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let before = now_secs();
+        p.agent_changed(
+            4,
+            Some(ActivityState {
+                agent: "Claude Code".into(),
+                status: "working".into(),
+                title: "thurm".into(),
+                since: before,
+                permission: None,
+            }),
+            &[],
+        );
+        assert_req("/v1/activity", before, Some("start"));
+
         p.settle();
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4353,6 +4817,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "Phone".into(),
+            ..Default::default()
         };
 
         // 1. POST /v1/push payload schema across all NoticeKind variants + None
@@ -4460,7 +4925,59 @@ mod tests {
             }
         }
 
-        // 3. POST /v1/read payload schema
+        // 3. POST /v1/activity payload schema for Push-to-Start (event: "start", no token, no state.request)
+        let expected_start_keys: BTreeSet<&str> = [
+            "attributes",
+            "attributes-type",
+            "device",
+            "event",
+            "host",
+            "pane",
+            "state",
+        ]
+        .into_iter()
+        .collect();
+        let expected_attr_keys: BTreeSet<&str> = ["host", "pane"].into_iter().collect();
+        for permission in [None, Some(7)] {
+            let raw = start_activity_body(
+                &device,
+                3,
+                &ActivityState {
+                    agent: "Claude Code".into(),
+                    status: if permission.is_some() {
+                        "permission".into()
+                    } else {
+                        "working".into()
+                    },
+                    title: "thurm".into(),
+                    since: 1_700_000_000,
+                    permission,
+                },
+            );
+            let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let obj = v.as_object().unwrap();
+            let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+            assert_eq!(keys, expected_start_keys);
+            assert_eq!(obj["device"].as_str(), Some("dev-1"));
+            assert_eq!(obj["host"].as_str(), Some("studio"));
+            assert_eq!(obj["pane"].as_u64(), Some(3));
+            assert_eq!(obj["event"].as_str(), Some("start"));
+            assert_eq!(
+                obj["attributes-type"].as_str(),
+                Some("AgentActivityAttributes")
+            );
+            let attr_obj = obj["attributes"].as_object().unwrap();
+            let attr_keys: BTreeSet<&str> = attr_obj.keys().map(String::as_str).collect();
+            assert_eq!(attr_keys, expected_attr_keys);
+            assert_eq!(attr_obj["host"].as_str(), Some("studio"));
+            assert_eq!(attr_obj["pane"].as_u64(), Some(3));
+            let state_obj = obj["state"].as_object().unwrap();
+            let state_keys: BTreeSet<&str> = state_obj.keys().map(String::as_str).collect();
+            assert_eq!(state_keys, expected_state_keys);
+            assert!(!state_obj.contains_key("request"));
+        }
+
+        // 4. POST /v1/read payload schema
         let expected_read_keys: BTreeSet<&str> =
             ["device", "host", "pane", "seq"].into_iter().collect();
         let raw = read_body(&device, 3, 41);
@@ -4511,6 +5028,7 @@ mod tests {
             secret: "s".repeat(32),
             host: "studio".into(),
             name: "Phone".into(),
+            ..Default::default()
         };
 
         // 404 & 410 with X-Thurm-Device: unknown (and uppercase UNKNOWN) -> Gone
@@ -4602,5 +5120,981 @@ mod tests {
             target_rx.recv_timeout(Duration::from_millis(250)).is_err(),
             "redirect target must receive zero connections"
         );
+    }
+
+    #[test]
+    fn push_rules_persistence_and_backward_compat() {
+        let dir = std::env::temp_dir().join(format!("thurm-push-rules-compat-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Legacy push-devices.json without `"rules"` field deserializes with defaults.
+        let legacy_json = serde_json::json!([{
+            "device": "dev-legacy",
+            "relay": "https://relay.example.com",
+            "secret": "s".repeat(32),
+            "host": "studio",
+            "name": "iPhone"
+        }]);
+        std::fs::write(
+            dir.join("push-devices.json"),
+            serde_json::to_vec(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let p = Pusher::new(&dir, true);
+        {
+            let devs = p.devices.lock();
+            assert_eq!(devs.len(), 1);
+            assert_eq!(devs[0].rules, thurm_proto::PushRules::default());
+        }
+
+        // Missing device is rejected cleanly.
+        let err = p
+            .set_rules("missing", thurm_proto::PushRules::default())
+            .unwrap_err();
+        assert_eq!(err, "register the device for push first");
+
+        // Disabled pusher rejects set_rules.
+        p.set_enabled(false);
+        assert!(
+            p.set_rules("dev-legacy", thurm_proto::PushRules::default())
+                .is_err()
+        );
+        p.set_enabled(true);
+
+        // Existing follows stay intact; custom rules persist across Pusher::new; disabling
+        // push_to_start clears pending_starts for that device.
+        let perm_state = ActivityState {
+            agent: "Claude Code".into(),
+            status: "permission".into(),
+            title: "Task".into(),
+            since: 1_700_000_000,
+            permission: Some(1),
+        };
+        p.follow("dev-legacy", 1, "aa11".into(), Some(perm_state))
+            .unwrap();
+        p.pending_starts.lock().insert(
+            ("dev-legacy".into(), 2),
+            PendingStart {
+                started_at: std::time::Instant::now(),
+                generation: 99,
+            },
+        );
+        let custom = thurm_proto::PushRules {
+            enabled: true,
+            permission: true,
+            needs_input: false,
+            done: false,
+            error: true,
+            push_to_start: true,
+        };
+        p.set_rules("dev-legacy", custom.clone()).unwrap();
+        assert!(p.pending_starts.lock().contains_key(&("dev-legacy".into(), 2)));
+        assert_eq!(p.follows.lock().len(), 1);
+
+        // No-op set_rules with push_to_start: false still clears pending_starts.
+        let off_pts = thurm_proto::PushRules {
+            push_to_start: false,
+            ..custom.clone()
+        };
+        p.set_rules("dev-legacy", off_pts.clone()).unwrap();
+        assert!(!p.pending_starts.lock().contains_key(&("dev-legacy".into(), 2)));
+        // Calling again with same off_pts and a synthetic pending_start clears it on no-op too.
+        p.pending_starts.lock().insert(
+            ("dev-legacy".into(), 2),
+            PendingStart {
+                started_at: std::time::Instant::now(),
+                generation: 100,
+            },
+        );
+        p.set_rules("dev-legacy", off_pts.clone()).unwrap();
+        assert!(!p.pending_starts.lock().contains_key(&("dev-legacy".into(), 2)));
+        assert_eq!(p.follows.lock().len(), 1);
+
+        drop(p);
+        let p2 = Pusher::new(&dir, true);
+        assert_eq!(p2.devices.lock()[0].rules, off_pts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_with_policy_and_store_use_identity_checks() {
+        let dir = std::env::temp_dir().join(format!("thurm-push-identity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = Pusher::new(&dir, true);
+
+        let d1 = Device {
+            device: "d1".into(),
+            relay: "https://relay-a.example.com".into(),
+            secret: "a".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        };
+        p.register(d1.clone()).unwrap();
+
+        let custom_rules = thurm_proto::PushRules {
+            enabled: true,
+            permission: true,
+            needs_input: false,
+            done: false,
+            error: true,
+            push_to_start: true,
+        };
+        let perm_state = ActivityState {
+            agent: "Claude Code".into(),
+            status: "permission".into(),
+            title: "Task".into(),
+            since: 1_700_000_000,
+            permission: Some(1),
+        };
+        p.set_rules("d1", custom_rules.clone()).unwrap();
+        let gen_after_rules = p.devices.lock()[0].push_start_gen;
+        assert!(gen_after_rules > 0);
+        p.follow("d1", 1, "aa11".into(), Some(perm_state.clone()))
+            .unwrap();
+        p.pending_starts.lock().insert(
+            ("d1".into(), 2),
+            PendingStart {
+                started_at: std::time::Instant::now(),
+                generation: 5,
+            },
+        );
+
+        // 1. Same registration (from RegisterPushDevice with default rules) preserves rules,
+        // push_start_gen, follows, and pending_starts.
+        p.register(d1.clone()).unwrap();
+        assert_eq!(p.devices.lock()[0].rules, custom_rules);
+        assert_eq!(p.devices.lock()[0].push_start_gen, gen_after_rules);
+        assert_eq!(p.follows.lock().len(), 1);
+        assert!(p.pending_starts.lock().contains_key(&("d1".into(), 2)));
+
+        // 2. Same identity (device, relay, secret) with updated host/name preserves rules,
+        // push_start_gen, follows, and pending_starts.
+        let renamed = Device {
+            host: "workstation".into(),
+            name: "Work iPhone".into(),
+            ..d1.clone()
+        };
+        p.register(renamed.clone()).unwrap();
+        assert_eq!(p.devices.lock()[0].host, "workstation");
+        assert_eq!(p.devices.lock()[0].name, "Work iPhone");
+        assert_eq!(p.devices.lock()[0].rules, custom_rules);
+        assert_eq!(p.devices.lock()[0].push_start_gen, gen_after_rules);
+        assert_eq!(p.follows.lock().len(), 1);
+        assert!(p.pending_starts.lock().contains_key(&("d1".into(), 2)));
+
+        // 3. Store::{registered, forget_follow, forget_registration} match by same_identity even if rules differ on snapshot.
+        let store = p.store();
+        assert!(store.registered(&d1));
+        assert!(store.forget_follow(&d1, "aa11", 1).unwrap());
+        assert!(p.follows.lock().is_empty());
+
+        // 4. Changed secret resets rules, resets push_start_gen, drops follows, clears pending_starts.
+        p.follow("d1", 1, "bb22".into(), Some(perm_state)).unwrap();
+        let rotated = Device {
+            secret: "b".repeat(32),
+            ..renamed
+        };
+        p.register(rotated.clone()).unwrap();
+        assert_eq!(p.devices.lock()[0].rules, thurm_proto::PushRules::default());
+        assert_eq!(p.devices.lock()[0].push_start_gen, 0);
+        assert!(p.follows.lock().is_empty());
+        assert!(p.pending_starts.lock().is_empty());
+
+        // Stale identity from d1 does not match rotated registration.
+        assert!(!store.registered(&d1));
+        assert!(!store.forget_registration(&d1).unwrap());
+        assert!(store.registered(&rotated));
+        assert!(store.forget_registration(&rotated).unwrap());
+        assert!(p.devices.lock().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notify_filters_by_rules_before_fresh_and_notified() {
+        let dir = std::env::temp_dir().join(format!("thurm-push-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (relay, rx) = start_capturing_http_server();
+        let p = Pusher::new(&dir, true);
+
+        for id in ["d-muted", "d-filtered", "d-all"] {
+            p.register(Device {
+                device: id.into(),
+                relay: relay.clone(),
+                secret: "s".repeat(32),
+                host: "studio".into(),
+                name: id.into(),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        p.set_rules(
+            "d-muted",
+            thurm_proto::PushRules {
+                enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        p.set_rules(
+            "d-filtered",
+            thurm_proto::PushRules {
+                enabled: true,
+                permission: false,
+                needs_input: true,
+                done: false,
+                error: true,
+                push_to_start: false,
+            },
+        )
+        .unwrap();
+
+        // Notice with Done muted on d-muted and d-filtered -> only d-all gets /v1/push.
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude".into(),
+                permission: None,
+                kind: Some(NoticeKind::Done),
+            },
+            &[],
+        );
+        let req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(req.path, "/v1/push");
+        let parsed: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+        assert_eq!(parsed["device"], "d-all");
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        assert_eq!(p.notified.lock().get(&1).unwrap().1, vec!["d-all"]);
+
+        // Read only sends /v1/read to d-all (never d-muted or d-filtered).
+        p.read(1, &[]);
+        let read_req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(read_req.path, "/v1/read");
+        let parsed_read: serde_json::Value = serde_json::from_str(&read_req.body).unwrap();
+        assert_eq!(parsed_read["device"], "d-all");
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+        // Now mute d-all for NeedsInput too, send NeedsInput on pane 2 when ONLY d-all is offline ->
+        // all offline devices mute it, so fresh() must NOT be consumed and seq must NOT advance.
+        let seq_before = p.next_seq.load(Ordering::Relaxed);
+        p.set_rules(
+            "d-all",
+            thurm_proto::PushRules {
+                enabled: true,
+                permission: true,
+                needs_input: false,
+                done: false,
+                error: true,
+                push_to_start: false,
+            },
+        )
+        .unwrap();
+        p.set_rules(
+            "d-filtered",
+            thurm_proto::PushRules {
+                enabled: true,
+                permission: false,
+                needs_input: false,
+                done: false,
+                error: true,
+                push_to_start: false,
+            },
+        )
+        .unwrap();
+        p.notify(
+            Notice {
+                pane: 2,
+                title: "Claude".into(),
+                permission: None,
+                kind: Some(NoticeKind::NeedsInput),
+            },
+            &[],
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        assert_eq!(p.next_seq.load(Ordering::Relaxed), seq_before);
+        assert!(!p.notified.lock().contains_key(&2));
+
+        // Immediately sending an unmuted Error notice on pane 2 succeeds (fresh() wasn't polluted!).
+        p.notify(
+            Notice {
+                pane: 2,
+                title: "Claude".into(),
+                permission: None,
+                kind: Some(NoticeKind::Error),
+            },
+            &[],
+        );
+        let mut got_devices = Vec::new();
+        for _ in 0..2 {
+            let r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(r.path, "/v1/push");
+            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+            got_devices.push(v["device"].as_str().unwrap().to_owned());
+        }
+        got_devices.sort();
+        assert_eq!(got_devices, vec!["d-all", "d-filtered"]);
+
+        // OSC 7501 permission notice with permission: None is gated by rules.permission.
+        p.read(2, &[]);
+        for _ in 0..2 {
+            let r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(r.path, "/v1/read");
+        }
+        p.notify(
+            Notice {
+                pane: 3,
+                title: "terraform".into(),
+                permission: None,
+                kind: Some(NoticeKind::Permission),
+            },
+            &[],
+        );
+        let perm_req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let perm_val: serde_json::Value = serde_json::from_str(&perm_req.body).unwrap();
+        assert_eq!(perm_val["device"], "d-all");
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+        p.settle();
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_to_start_lifecycle_dedup_cap_and_multi_pane() {
+        let dir = std::env::temp_dir().join(format!("thurm-push-start-life-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (relay, rx) = start_capturing_http_server();
+        let p = Pusher::new(&dir, true);
+
+        p.register(Device {
+            device: "d1".into(),
+            relay: relay.clone(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        p.set_rules(
+            "d1",
+            thurm_proto::PushRules {
+                push_to_start: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let state = |status: &str, since: u64, permission: Option<u64>| ActivityState {
+            agent: "Claude Code".into(),
+            status: status.into(),
+            title: "Task".into(),
+            since,
+            permission,
+        };
+
+        // Non-start statuses do not trigger start.
+        for s in ["done", "idle", "error"] {
+            p.agent_changed(1, Some(state(s, 1_000, None)), &[]);
+        }
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+        // Open device suppresses start.
+        p.agent_changed(1, Some(state("working", 1_000, None)), &["d1".into()]);
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+        // Closed device with old `since` still triggers start once, then deduplicates across
+        // working -> permission -> done -> working.
+        p.agent_changed(1, Some(state("working", 100, None)), &[]);
+        let r1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(r1.path, "/v1/activity");
+        let v1: serde_json::Value = serde_json::from_str(&r1.body).unwrap();
+        assert_eq!(v1["event"], "start");
+        assert_eq!(v1["pane"], 1);
+        assert_eq!(v1["state"]["since"], 100);
+        assert!(v1.get("token").is_none());
+
+        p.agent_changed(1, Some(state("permission", 105, Some(7))), &[]);
+        p.agent_changed(1, Some(state("done", 110, None)), &[]);
+        p.agent_changed(1, Some(state("working", 120, None)), &[]);
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+        // state == None clears pending_starts so a fresh agent on pane 1 can start again.
+        p.agent_changed(1, None, &[]);
+        assert!(!p.pending_starts.lock().contains_key(&("d1".into(), 1)));
+
+        // Fill 4 slots across panes 10, 11, 12, 13; pane 14 is blocked by MAX_DEVICE_ACTIVITIES=4.
+        p.follow("d1", 10, "aa10".into(), Some(state("working", 200, None)))
+            .unwrap();
+        let follow_req = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&follow_req.body).unwrap()["event"],
+            "update"
+        );
+        // Simultaneous multi-pane Push-to-Start (panes 11, 12, 13) must not evict one another!
+        p.agent_changed(11, Some(state("working", 201, None)), &[]);
+        p.agent_changed(12, Some(state("needs_input", 202, None)), &[]);
+        p.agent_changed(13, Some(state("permission", 203, Some(1))), &[]);
+        p.agent_changed(14, Some(state("working", 204, None)), &[]);
+
+        let mut started_panes = Vec::new();
+        for _ in 0..3 {
+            let r = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+            assert_eq!(v["event"], "start");
+            started_panes.push(v["pane"].as_u64().unwrap());
+        }
+        started_panes.sort();
+        assert_eq!(started_panes, vec![11, 12, 13]);
+        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+
+        // Unfollow pane 10 frees one slot -> pane 14 can now Push-to-Start.
+        p.unfollow("d1", 10).unwrap();
+        p.agent_changed(14, Some(state("working", 205, None)), &[]);
+        let r14 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let v14: serde_json::Value = serde_json::from_str(&r14.body).unwrap();
+        assert_eq!(v14["event"], "start");
+        assert_eq!(v14["pane"], 14);
+
+        // Expired pending_start is pruned and frees a slot too.
+        p.pending_starts
+            .lock()
+            .get_mut(&("d1".into(), 11))
+            .unwrap()
+            .started_at = std::time::Instant::now() - PENDING_START_TTL - Duration::from_secs(1);
+        p.agent_changed(15, Some(state("working", 206, None)), &[]);
+        let r15 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let v15: serde_json::Value = serde_json::from_str(&r15.body).unwrap();
+        assert_eq!(v15["event"], "start");
+        assert_eq!(v15["pane"], 15);
+
+        // queue_activity_with_active: non-start Follow supersedes a still-queued start on same pane,
+        // while concurrent start jobs for different panes do not evict one another.
+        {
+            use std::io::Write;
+            let hold_dir = std::env::temp_dir().join(format!(
+                "thurm-push-start-queue-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&hold_dir);
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let hold_relay = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let (accepted_tx, accepted_rx) = crossbeam_channel::bounded::<()>(1);
+            let (release_tx, release_rx) = crossbeam_channel::bounded::<()>(1);
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let _ = accepted_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                }
+            });
+
+            let qp = Pusher::new(&hold_dir, true);
+            let qdev = Device {
+                device: "qd1".into(),
+                relay: hold_relay.clone(),
+                secret: "s".repeat(32),
+                host: "studio".into(),
+                name: "iPhone".into(),
+                ..Default::default()
+            };
+            qp.register(qdev.clone()).unwrap();
+            // Pin the worker inside post() so subsequent queued activities remain in st.activities.
+            qp.notify(
+                Notice {
+                    pane: 99,
+                    title: "Hold".into(),
+                    permission: None,
+                    kind: None,
+                },
+                &[],
+            );
+            accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            qp.queue_activity_with_active(
+                ActivityJob {
+                    device: qdev.clone(),
+                    token: String::new(),
+                    pane: 20,
+                    generation: 1,
+                    push_start_gen: qdev.push_start_gen,
+                    state: state("working", 300, None),
+                    end: false,
+                    start: true,
+                },
+                None,
+            );
+            qp.queue_activity_with_active(
+                ActivityJob {
+                    device: qdev.clone(),
+                    token: String::new(),
+                    pane: 21,
+                    generation: 2,
+                    push_start_gen: qdev.push_start_gen,
+                    state: state("working", 301, None),
+                    end: false,
+                    start: true,
+                },
+                None,
+            );
+            let q = qp.ensure_worker(&hold_relay).0.unwrap();
+            assert_eq!(q.inner.lock().activities.len(), 2);
+
+            qp.queue_activity_with_active(
+                ActivityJob {
+                    device: qdev.clone(),
+                    token: "ff20".into(),
+                    pane: 20,
+                    generation: 3,
+                    push_start_gen: qdev.push_start_gen,
+                    state: state("working", 302, None),
+                    end: false,
+                    start: false,
+                },
+                None,
+            );
+            {
+                let st = q.inner.lock();
+                assert_eq!(st.activities.len(), 2);
+                assert!(st.activities.iter().any(|j| j.pane == 21 && j.start));
+                assert!(
+                    st.activities
+                        .iter()
+                        .any(|j| j.pane == 20 && !j.start && j.token == "ff20")
+                );
+            }
+            let _ = release_tx.send(());
+            qp.set_enabled(false);
+            drop(qp);
+            let _ = std::fs::remove_dir_all(&hold_dir);
+        }
+        p.settle();
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_to_start_handles_activity_gone_other_and_device_gone() {
+        let dir = std::env::temp_dir().join(format!("thurm-push-start-errs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = Pusher::new(&dir, true);
+
+        let dev = Device {
+            device: "d1".into(),
+            relay: "https://relay.example.com".into(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        };
+        p.register(dev.clone()).unwrap();
+        p.set_rules(
+            "d1",
+            thurm_proto::PushRules {
+                push_to_start: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        p.follow(
+            "d1",
+            1,
+            "aa11".into(),
+            Some(ActivityState {
+                agent: "Claude Code".into(),
+                status: "permission".into(),
+                title: "Task".into(),
+                since: 1_700_000_000,
+                permission: Some(1),
+            }),
+        )
+        .unwrap();
+
+        let store = p.store();
+        p.pending_starts.lock().insert(
+            ("d1".into(), 2),
+            PendingStart {
+                started_at: std::time::Instant::now(),
+                generation: 10,
+            },
+        );
+
+        // PostError::Other clears matching generation only.
+        let gen1 = p.devices.lock()[0].push_start_gen;
+        store.check_start(&dev, 2, 9, gen1, Err(PostError::Other("503".into())));
+        assert!(p.pending_starts.lock().contains_key(&("d1".into(), 2)));
+        store.check_start(&dev, 2, 10, gen1, Err(PostError::Other("503".into())));
+        assert!(!p.pending_starts.lock().contains_key(&("d1".into(), 2)));
+
+        // Stale push_start_gen check_start ignores ActivityGone without disabling push_to_start.
+        p.pending_starts.lock().insert(
+            ("d1".into(), 2),
+            PendingStart {
+                started_at: std::time::Instant::now(),
+                generation: 11,
+            },
+        );
+        store.check_start(&dev, 2, 11, 0, Err(PostError::ActivityGone));
+        assert!(p.devices.lock()[0].rules.push_to_start);
+        assert!(!p.pending_starts.lock().contains_key(&("d1".into(), 2)));
+
+        // PostError::ActivityGone with matching push_start_gen disables push_to_start on disk
+        // while keeping device and follows.
+        p.pending_starts.lock().insert(
+            ("d1".into(), 2),
+            PendingStart {
+                started_at: std::time::Instant::now(),
+                generation: 12,
+            },
+        );
+        store.check_start(&dev, 2, 12, gen1, Err(PostError::ActivityGone));
+        assert!(!p.devices.lock()[0].rules.push_to_start);
+        assert!(p.pending_starts.lock().is_empty());
+        assert_eq!(p.devices.lock().len(), 1);
+        assert_eq!(p.follows.lock().len(), 1);
+        // Re-loaded from disk still has push_to_start = false.
+        assert!(!Pusher::new(&dir, true).devices.lock()[0].rules.push_to_start);
+
+        // Stale identity check_start ignores ActivityGone if secret changed.
+        p.set_rules(
+            "d1",
+            thurm_proto::PushRules {
+                push_to_start: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let gen2 = p.devices.lock()[0].push_start_gen;
+        let stale = Device {
+            secret: "x".repeat(32),
+            ..dev.clone()
+        };
+        store.check_start(&stale, 2, 13, gen2, Err(PostError::ActivityGone));
+        assert!(p.devices.lock()[0].rules.push_to_start);
+
+        // PostError::Gone forgets device, follows, and pending_starts.
+        p.pending_starts.lock().insert(
+            ("d1".into(), 3),
+            PendingStart {
+                started_at: std::time::Instant::now(),
+                generation: 14,
+            },
+        );
+        store.check_start(&dev, 3, 14, gen2, Err(PostError::Gone));
+        assert!(p.devices.lock().is_empty());
+        assert!(p.follows.lock().is_empty());
+        assert!(p.pending_starts.lock().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct HeldHttpRequest {
+        body: String,
+        respond: crossbeam_channel::Sender<String>,
+    }
+
+    fn start_controllable_http_server() -> (String, crossbeam_channel::Receiver<HeldHttpRequest>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let (tx, rx) = crossbeam_channel::unbounded();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) <= 2 {
+                        break;
+                    }
+                    if let Some(v) = line.strip_prefix("Content-Length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    } else if let Some(v) = line.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut buf = vec![0u8; len];
+                let _ = reader.read_exact(&mut buf);
+                let body = String::from_utf8_lossy(&buf).into_owned();
+                let (resp_tx, resp_rx) = crossbeam_channel::bounded::<String>(1);
+                if tx
+                    .send(HeldHttpRequest {
+                        body,
+                        respond: resp_tx,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let resp = resp_rx
+                    .recv()
+                    .unwrap_or_else(|_| "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into());
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        (url, rx)
+    }
+
+    #[test]
+    fn follow_with_permission_prompt_cancels_queued_and_drained_start_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-push-follow-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (relay, rx) = start_controllable_http_server();
+        let p = Pusher::new(&dir, true);
+
+        p.register(Device {
+            device: "d1".into(),
+            relay: relay.clone(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        p.set_rules(
+            "d1",
+            thurm_proto::PushRules {
+                push_to_start: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let state = |status: &str, since: u64, permission: Option<u64>| ActivityState {
+            agent: "Claude Code".into(),
+            status: status.into(),
+            title: "Task".into(),
+            since,
+            permission,
+        };
+
+        // Pin worker inside post() for pane 1.
+        p.agent_changed(1, Some(state("working", 100, None)), &[]);
+        let h1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&h1.body).unwrap()["pane"],
+            1
+        );
+
+        // Queue start jobs for panes 2, 3, and 4 while pane 1 is pinned.
+        p.agent_changed(2, Some(state("working", 101, None)), &[]);
+        p.agent_changed(3, Some(state("working", 102, None)), &[]);
+        p.agent_changed(4, Some(state("working", 103, None)), &[]);
+        assert_eq!(p.queued_activities_len(&relay), 3);
+
+        // FollowAgent with active permission prompt (`post == false`) cancels queued start for pane 2.
+        p.follow("d1", 2, "aa22".into(), Some(state("permission", 104, Some(7))))
+            .unwrap();
+        assert_eq!(p.queued_activities_len(&relay), 2);
+
+        // Release pane 1 -> worker drains [start(3), start(4)] into its local Vec and pins on pane 3.
+        h1.respond
+            .send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into())
+            .unwrap();
+        let h3 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&h3.body).unwrap()["pane"],
+            3
+        );
+        assert_eq!(p.queued_activities_len(&relay), 0);
+
+        // FollowAgent with active permission prompt (`post == false`) while start(4) is ALREADY
+        // drained in the worker's local Vec must still suppress posting start for pane 4.
+        p.follow("d1", 4, "aa44".into(), Some(state("permission", 105, Some(8))))
+            .unwrap();
+
+        h3.respond
+            .send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into())
+            .unwrap();
+        p.settle();
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "neither queued pane 2 nor drained pane 4 may post event:start after FollowAgent"
+        );
+
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn close_pane_and_unfollow_cancel_queued_and_drained_start_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-push-close-unfollow-cancel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (relay, rx) = start_controllable_http_server();
+        let p = Pusher::new(&dir, true);
+
+        p.register(Device {
+            device: "d1".into(),
+            relay: relay.clone(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        p.set_rules(
+            "d1",
+            thurm_proto::PushRules {
+                push_to_start: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let working = |since: u64| ActivityState {
+            agent: "Claude Code".into(),
+            status: "working".into(),
+            title: "Task".into(),
+            since,
+            permission: None,
+        };
+
+        // Pin worker inside post() for pane 1.
+        p.agent_changed(1, Some(working(100)), &[]);
+        let h1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&h1.body).unwrap()["pane"],
+            1
+        );
+
+        // Queued ClosePane (`agent_changed(None)`) and queued `unfollow` purge `st.activities`.
+        p.agent_changed(2, Some(working(101)), &[]);
+        assert_eq!(p.queued_activities_len(&relay), 1);
+        p.agent_changed(2, None, &[]);
+        assert_eq!(p.queued_activities_len(&relay), 0);
+
+        p.agent_changed(5, Some(working(102)), &[]);
+        assert_eq!(p.queued_activities_len(&relay), 1);
+        p.unfollow("d1", 5).unwrap();
+        assert_eq!(p.queued_activities_len(&relay), 0);
+
+        // Queue panes 3, 4, 6; release pane 1 so worker drains [3, 4, 6] and pins on pane 3.
+        p.agent_changed(3, Some(working(103)), &[]);
+        p.agent_changed(4, Some(working(104)), &[]);
+        p.agent_changed(6, Some(working(105)), &[]);
+        h1.respond
+            .send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into())
+            .unwrap();
+
+        let h3 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&h3.body).unwrap()["pane"],
+            3
+        );
+        assert_eq!(p.queued_activities_len(&relay), 0);
+
+        // Cancel already-drained panes 4 (ClosePane) and 6 (unfollow) while pane 3 is pinned.
+        p.agent_changed(4, None, &[]);
+        p.unfollow("d1", 6).unwrap();
+
+        h3.respond
+            .send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into())
+            .unwrap();
+        p.settle();
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "closed/unfollowed panes 2, 4, 5, 6 must not post event:start"
+        );
+
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_set_push_rules_protects_against_stale_activity_gone() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-push-rules-gen-race-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (relay, rx) = start_controllable_http_server();
+        let p = Pusher::new(&dir, true);
+
+        p.register(Device {
+            device: "d1".into(),
+            relay: relay.clone(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        p.set_rules(
+            "d1",
+            thurm_proto::PushRules {
+                push_to_start: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let working = |since: u64| ActivityState {
+            agent: "Claude Code".into(),
+            status: "working".into(),
+            title: "Task".into(),
+            since,
+            permission: None,
+        };
+
+        // Start pane 1 and pin the worker inside post() before the relay responds.
+        p.agent_changed(1, Some(working(100)), &[]);
+        let h1 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let v1: serde_json::Value = serde_json::from_str(&h1.body).unwrap();
+        assert_eq!(v1["event"], "start");
+        assert_eq!(v1["pane"], 1);
+
+        // Concurrent SetPushRules(push_to_start: false -> true) while pane 1's start is in flight.
+        p.set_rules(
+            "d1",
+            thurm_proto::PushRules {
+                push_to_start: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        p.set_rules(
+            "d1",
+            thurm_proto::PushRules {
+                push_to_start: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // In-flight pane 1 post fails with 410 Gone + X-Thurm-Activity: unknown.
+        h1.respond
+            .send(
+                "HTTP/1.1 410 Gone\r\nX-Thurm-Activity: unknown\r\nContent-Length: 0\r\n\r\n"
+                    .into(),
+            )
+            .unwrap();
+        p.settle();
+
+        // Stale ActivityGone must NOT clobber the newly enabled push_to_start: true.
+        assert!(p.devices.lock()[0].rules.push_to_start);
+        assert!(Pusher::new(&dir, true).devices.lock()[0].rules.push_to_start);
+
+        // Subsequent agent_changed on pane 2 still triggers event: "start".
+        p.agent_changed(2, Some(working(200)), &[]);
+        let h2 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        h2.respond
+            .send("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".into())
+            .unwrap();
+        let v2: serde_json::Value = serde_json::from_str(&h2.body).unwrap();
+        assert_eq!(v2["event"], "start");
+        assert_eq!(v2["pane"], 2);
+        p.settle();
+
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -94,6 +94,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_STREAM,
     CAP_DELTA_ATTACH,
     CAP_CLIP_SPOOL,
+    CAP_PUSH_RULES,
+    CAP_PUSH_START,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -258,6 +260,14 @@ pub const CLIP_SPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const CLIP_TOOLS: &[&str] = &["pbcopy", "pbpaste", "xclip", "xsel", "wl-copy", "wl-paste"];
 /// Where `thurm remote doctor` links [`CLIP_TOOLS`] to `thurm`, under the home directory.
 pub const CLIP_SHIMS_DIR: &str = ".local/share/thurm/shims";
+
+/// The daemon accepts [`Request::SetPushRules`] to store per-device alert filters and
+/// Push-to-Start Live Activity opt-in for a registered push device.
+pub const CAP_PUSH_RULES: &str = "push-rules";
+
+/// The daemon triggers Push-to-Start Live Activities (`event: "start"`) when an unfollowed
+/// agent becomes active on a device that opted in via [`Request::SetPushRules`].
+pub const CAP_PUSH_START: &str = "push-start";
 /// Environment variable with that directory, in panes that have it first on `PATH`: the shell
 /// integration keeps it there.
 pub const ENV_CLIP_SHIMS: &str = "THURM_CLIP_SHIMS";
@@ -772,6 +782,12 @@ pub enum Request {
         offset: u64,
         max_bytes: u32,
     },
+    /// Set per-device alert notification filters and Push-to-Start Live Activity preference on
+    /// this host for an already-registered `device`. Requires [`CAP_PUSH_RULES`].
+    SetPushRules {
+        device: String,
+        rules: PushRules,
+    },
 }
 
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
@@ -806,6 +822,37 @@ pub struct DownloadInfo {
     pub version: Option<String>,
     /// `if_version` is the file's version: nothing to send.
     pub not_modified: bool,
+}
+
+/// Per-host alert notification and Push-to-Start preferences for one registered mobile device.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct PushRules {
+    /// Master switch: when `false`, no alert pushes (`/v1/push`) are sent to this device.
+    pub enabled: bool,
+    /// Send alert pushes for permission prompts.
+    pub permission: bool,
+    /// Send alert pushes when an agent waits for input.
+    pub needs_input: bool,
+    /// Send alert pushes when an agent finishes a turn.
+    pub done: bool,
+    /// Send alert pushes when an agent or program fails.
+    pub error: bool,
+    /// Allow Push-to-Start Live Activities (`event: "start"`) when the app is closed.
+    pub push_to_start: bool,
+}
+
+impl Default for PushRules {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            permission: true,
+            needs_input: true,
+            done: true,
+            error: true,
+            push_to_start: false,
+        }
+    }
 }
 
 impl Request {
