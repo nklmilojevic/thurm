@@ -211,6 +211,7 @@ extension SessionManager {
     func saveLayoutNow(force: Bool = false, blocking: Bool = false) {
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(debouncedSave), object: nil)
         guard sessionReady, !isReconcilingExternalLayout else { return }
+        saveRemoteLayoutsNow(force: force, blocking: blocking)
         if let hook = onLayoutSaveForTesting {
             guard let json = buildLayout().jsonString() else { return }
             if !force && json == lastLayoutJSON { return }
@@ -479,7 +480,11 @@ extension SessionManager {
         return created
     }
 
-    private func reconcileSidebarController(_ c: TerminalWindowController, with windowLayout: WindowLayout) {
+    func reconcileSidebarController(
+        _ c: TerminalWindowController,
+        with windowLayout: WindowLayout,
+        preserveExistingHandoff: Bool = false
+    ) {
         let oldTabs = c.tabs
         var usedOld = Set<Int>()
         var matches: [Int?] = Array(repeating: nil, count: windowLayout.tabs.count)
@@ -521,8 +526,12 @@ extension SessionManager {
         for (ni, newTab) in windowLayout.tabs.enumerated() {
             if let oi = matches[ni] {
                 let existing = oldTabs[oi]
+                let priorHandoff = existing.handoffID
                 existing.titleOverride = newTab.title
                 existing.adopt(newTab)
+                if preserveExistingHandoff && newTab.handoff == nil {
+                    existing.handoffID = priorHandoff
+                }
                 existing.content.applyLayout(newTab)
                 reconciled.append(existing)
             } else {
@@ -543,18 +552,97 @@ extension SessionManager {
         }
     }
 
-    private func reconcileNativeControllers(_ controllers: [TerminalWindowController], with windowLayout: WindowLayout) {
+    func reconcileNativeControllers(
+        _ controllers: [TerminalWindowController],
+        with windowLayout: WindowLayout,
+        preserveExistingHandoff: Bool = false
+    ) {
+        guard let anchor = controllers.first else { return }
         var used = Set<Int>()
-        for newTab in windowLayout.tabs {
+        var matches: [Int?] = Array(repeating: nil, count: windowLayout.tabs.count)
+        // First pass: exact pane-set match.
+        for (ni, newTab) in windowLayout.tabs.enumerated() {
             let newSet = Set(newTab.panes)
-            if let ci = controllers.indices.first(where: { !used.contains($0) && Set(controllers[$0].selectedTab.content.paneIds) == newSet })
-                ?? controllers.indices.first(where: { !used.contains($0) && !Set(controllers[$0].selectedTab.content.paneIds).isDisjoint(with: newSet) }) {
+            if let ci = controllers.indices.first(where: {
+                !used.contains($0) && Set(controllers[$0].selectedTab.content.paneIds) == newSet
+            }) {
                 used.insert(ci)
-                let tab = controllers[ci].selectedTab
-                tab.titleOverride = newTab.title
-                tab.adopt(newTab)
-                tab.content.applyLayout(newTab)
-                controllers[ci].updateTitle()
+                matches[ni] = ci
+            }
+        }
+        // Second pass: overlapping panes.
+        for (ni, newTab) in windowLayout.tabs.enumerated() where matches[ni] == nil {
+            let newSet = Set(newTab.panes)
+            let best = controllers.indices
+                .filter { !used.contains($0) }
+                .compactMap { ci -> (Int, Int)? in
+                    let overlap = Set(controllers[ci].selectedTab.content.paneIds).intersection(newSet).count
+                    return overlap > 0 ? (ci, overlap) : nil
+                }
+                .max { $0.1 < $1.1 }
+            if let best {
+                used.insert(best.0)
+                matches[ni] = best.0
+            }
+        }
+        // Detach removed tabs and panes leaving matched tabs before creating/expanding tabs.
+        for ci in controllers.indices where !used.contains(ci) {
+            controllers[ci].selectedTab.content.detachAll()
+        }
+        for (ni, newTab) in windowLayout.tabs.enumerated() {
+            if let ci = matches[ni] {
+                controllers[ci].selectedTab.content.detachRemovedPanes(keeping: Set(newTab.panes))
+            }
+        }
+        var reconciled: [TerminalWindowController] = []
+        reconciled.reserveCapacity(windowLayout.tabs.count)
+        let wsID = anchor.workspaceID
+        let previousSelectedWindow = anchor.window?.tabGroup?.selectedWindow ?? anchor.window
+        withWorkspaceSwitchBatch {
+            var previous = controllers.last ?? anchor
+            for (ni, newTab) in windowLayout.tabs.enumerated() {
+                if let ci = matches[ni] {
+                    let controller = controllers[ci]
+                    let tab = controller.selectedTab
+                    let priorHandoff = tab.handoffID
+                    tab.titleOverride = newTab.title
+                    tab.adopt(newTab)
+                    if preserveExistingHandoff && newTab.handoff == nil {
+                        tab.handoffID = priorHandoff
+                    }
+                    tab.content.applyLayout(newTab)
+                    controller.updateTitle()
+                    reconciled.append(controller)
+                    previous = controller
+                } else {
+                    let created = makeController(
+                        root: SplitNode(layout: newTab.root),
+                        focused: newTab.focusedKey,
+                        zoomed: newTab.zoomedKey,
+                        title: newTab.title,
+                        frame: nil,
+                        floating: newTab.floating,
+                        floatingHidden: newTab.floatingHidden
+                    )
+                    created.workspaceID = wsID
+                    created.adopt(newTab)
+                    attachAsTab(created, to: previous)
+                    created.updateTitle()
+                    reconciled.append(created)
+                    previous = created
+                }
+            }
+            if !reconciled.isEmpty {
+                for ci in controllers.indices where !used.contains(ci) {
+                    controllers[ci].closingWithoutConfirmation = true
+                    controllers[ci].window?.close()
+                }
+                let selIdx = min(max(0, windowLayout.selectedTab), reconciled.count - 1)
+                if let targetWindow = reconciled[selIdx].window,
+                   targetWindow !== previousSelectedWindow,
+                   targetWindow.tabGroup != nil {
+                    targetWindow.tabGroup?.selectedWindow = targetWindow
+                }
             }
         }
     }

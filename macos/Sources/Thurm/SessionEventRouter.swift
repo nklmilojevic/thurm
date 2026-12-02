@@ -23,6 +23,12 @@ extension SessionManager {
                 evictWarmPane(id)
                 Notifications.shared.withdraw(pane: id)
                 panes.removeValue(forKey: id)
+                if id.isRemote {
+                    pendingCreatedRemotePanes[id.host]?.remove(id)
+                    if pendingCreatedRemotePanes[id.host]?.isEmpty == true {
+                        pendingCreatedRemotePanes.removeValue(forKey: id.host)
+                    }
+                }
                 TerminalView.withoutDaemonFocusReporting {
                     removePaneFromUI(id)
                 }
@@ -90,7 +96,11 @@ extension SessionManager {
         case "Ui":
             handleUi(payload, host: host)
         case "LayoutChanged":
-            if host == localHost { handleExternalLayoutChanged() }
+            if host == localHost {
+                handleExternalLayoutChanged()
+            } else {
+                handleExternalRemoteLayoutChanged(host: host)
+            }
         case "Ext":
             // A remote daemon's plugins ask its own users.
             if host == localHost, let dict { Extensions.shared.handle(dict) }

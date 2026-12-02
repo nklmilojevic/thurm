@@ -47,15 +47,19 @@ final class Workspace {
     private var syncingHiddenTabs = false
     /// Whose panes it shows: this Mac's daemon, or a `[[remote]]` host's (a remote workspace).
     let host: HostId
+    /// The workspace ID on `host`'s daemon when `isRemote`, used to keep remote workspaces mapped
+    /// 1:1 across layout syncs without colliding with this Mac's local workspace IDs.
+    var remoteWorkspaceID: UInt64?
 
     init(id: UInt64, name: String, lastActive: Date = Date(), hiddenTabs: [TabLayout] = [],
-         hiddenSelectedTab: Int = 0, host: HostId = localHost) {
+         hiddenSelectedTab: Int = 0, host: HostId = localHost, remoteWorkspaceID: UInt64? = nil) {
         self.id = id
         self.name = name
         self.lastActive = lastActive
         self.hiddenTabs = hiddenTabs
         self.hiddenSelectedTab = hiddenSelectedTab
         self.host = host
+        self.remoteWorkspaceID = remoteWorkspaceID
     }
 
     convenience init(layout l: WorkspaceLayout) {

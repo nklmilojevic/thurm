@@ -357,6 +357,7 @@ final class Remotes {
             // A host added again under this name starts afresh (its pending retry does nothing).
             connectRetries[host] = nil
             connectFailures[host] = nil
+            SessionManager.shared.resetRemoteLayoutState(for: host)
             Core.shared.disconnect(host)
             Core.shared.clearRetained(host: host)
         }
@@ -432,6 +433,7 @@ final class Remotes {
     /// `host`'s connection dropped (the daemon went away or the tunnel did).
     func connectionLost(_ host: HostId) {
         SessionManager.shared.clipboardSpool.cancel(host: host)
+        SessionManager.shared.resetRemoteLayoutState(for: host)
         Core.shared.disconnect(host)
         SessionManager.shared.remotePortsUnknown(host)
         updateOverlays(host)
@@ -445,6 +447,7 @@ final class Remotes {
     /// be listed): try again after a growing delay, not straight away, which against a daemon
     /// this build cannot talk to would loop on the main thread.
     func connectFailed(_ host: HostId, _ why: String) {
+        SessionManager.shared.resetRemoteLayoutState(for: host)
         Core.shared.disconnect(host)
         SessionManager.shared.remotePortsUnknown(host)
         let failures = (connectFailures[host] ?? 0) + 1
@@ -845,28 +848,70 @@ extension SessionManager {
         Core.shared.isConnected(host) && Core.shared.connectionEpoch(for: host) == epoch
     }
 
-    /// `host` connected (again): its panes attach, vanished ones close with a notice, unknown
-    /// ones open as new tabs in its workspace, and the current agent state shows (no missed
-    /// notifications are replayed).
+    /// Joins the parallel `ListPanes` and `GetLayoutVersioned`/`GetLayout` connect queries.
+    @MainActor
+    private final class RemoteConnectBarrier {
+        var panesResp: Any?
+        var panesDone = false
+        var layoutResp: Any?
+        var layoutDone = false
+    }
+
+    /// `host` connected (again): its panes attach, its layout reconciles (splits, floating cards,
+    /// tabs, workspaces), vanished panes close with a notice, truly orphaned panes open as new
+    /// tabs in its workspace, and the current agent state shows (no missed notifications are replayed).
     func remoteConnected(_ host: HostId) {
         let epoch = Core.shared.connectionEpoch(for: host)
         guard isCurrentConnection(host, epoch: epoch) else { return }
         sendAppearance(to: host)
-        Core.shared.requestAsync(object: "ListPanes", host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
-            guard let self, self.isCurrentConnection(host, epoch: epoch) else { return }
-            guard let v = JSON.variant(resp), ["Panes", "PanesWithActivity"].contains(v.name),
+        resetRemoteLayoutState(for: host)
+        remoteLayoutStates[host] = RemoteLayoutSyncState(fetchInFlight: true)
+        let versioned = Core.shared.hasCapability(host, "layout-sync")
+        let barrier = RemoteConnectBarrier()
+
+        let maybeFinish: @MainActor () -> Void = { [weak self] in
+            guard let self, barrier.panesDone, barrier.layoutDone else { return }
+            guard self.isCurrentConnection(host, epoch: epoch) else {
+                self.remoteLayoutStates[host]?.fetchInFlight = false
+                self.remoteLayoutStates[host]?.pendingExternalSync = false
+                return
+            }
+            self.remoteLayoutStates[host]?.fetchInFlight = false
+            guard let v = JSON.variant(barrier.panesResp), ["Panes", "PanesWithActivity"].contains(v.name),
                   let list = v.payload as? [Any]
             else {
+                self.resetRemoteLayoutState(for: host)
                 Remotes.shared.connectFailed(host, "its panes could not be listed")
                 return
             }
             Remotes.shared.markConnected(host)
             let fetched = list.compactMap { PaneInfo(json: $0, host: host) }
-            self.finishRemoteConnected(host, epoch: epoch, fetched: fetched)
+            let remoteLayout = self.parseRemoteLayoutResponse(barrier.layoutResp, versioned: versioned)
+            self.finishRemoteConnected(host, epoch: epoch, fetched: fetched, remoteLayout: remoteLayout)
+        }
+
+        Core.shared.requestAsync(object: "ListPanes", host: host, timeout: Core.mainThreadTimeout) { resp in
+            barrier.panesResp = resp
+            barrier.panesDone = true
+            maybeFinish()
+        }
+        Core.shared.requestAsync(
+            object: versioned ? "GetLayoutVersioned" : "GetLayout",
+            host: host,
+            timeout: 5
+        ) { resp in
+            barrier.layoutResp = resp
+            barrier.layoutDone = true
+            maybeFinish()
         }
     }
 
-    private func finishRemoteConnected(_ host: HostId, epoch: Int, fetched: [PaneInfo]) {
+    private func finishRemoteConnected(
+        _ host: HostId,
+        epoch: Int,
+        fetched: [PaneInfo],
+        remoteLayout: (layout: Layout, rev: UInt64?)?
+    ) {
         guard isCurrentConnection(host, epoch: epoch) else { return }
         // Closes queued while it was away. They apply to the pane still running the process
         // it had, or restored from the daemon's session (same number, a new shell); any other
@@ -926,6 +971,12 @@ extension SessionManager {
             if panes[info.key] == nil { panes[info.key] = info }
             paneInfoUpdated(info)
         }
+        if let remoteLayout {
+            reconcileRemoteLayout(remoteLayout.layout, revision: remoteLayout.rev, host: host, livePanes: listed)
+            if !toClose.isEmpty {
+                remoteLayoutStates[host]?.lastLayoutJSON = nil
+            }
+        }
         for view in views(of: host) {
             view.setOffline(nil)
             view.resubscribe()
@@ -978,6 +1029,11 @@ extension SessionManager {
         refreshSidebars()
         updateDockBadge()
         for c in liveControllers { c.updateTitle() }
+        if remoteLayoutStates[host]?.pendingExternalSync == true,
+           remoteLayoutStates[host]?.saveInFlight != true {
+            remoteLayoutStates[host]?.pendingExternalSync = false
+            syncExternalRemoteLayout(host: host)
+        }
         scheduleLayoutSave()
     }
 
@@ -992,6 +1048,7 @@ extension SessionManager {
                   let body = v.payload as? [String: Any], let id = jsonUInt64(body["pane"])
             else { return }
             let key = PaneKey(host, id)
+            self.pendingCreatedRemotePanes[host, default: []].insert(key)
             self.adoptRemotePanes([key], host: host)
             self.refreshSidebars()
             self.updateDockBadge()
@@ -1012,7 +1069,7 @@ extension SessionManager {
     }
 
     /// Opens `keys` (all on `host`) as tabs of the host's workspace, shown or not.
-    private func adoptRemotePanes(_ keys: [PaneKey], host: HostId) {
+    func adoptRemotePanes(_ keys: [PaneKey], host: HostId) {
         let ws = workspaces.first { $0.host == host && isShown($0) }
             ?? workspaces.first { $0.host == host }
             ?? makeWorkspace(host: host)
