@@ -62,8 +62,14 @@ final class SessionManager: NSObject, CoreDelegate {
     var layoutFetchInFlight = false
     var pendingExternalLayoutSync = false
     var isReconcilingExternalLayout = false
+    /// Per-remote-host layout sync state (`GetLayoutVersioned` / `SetLayoutIfMatch` / `LayoutChanged`).
+    var remoteLayoutStates: [HostId: RemoteLayoutSyncState] = [:]
+    /// Remote panes created on this Mac whose layout save has not yet been confirmed by their host,
+    /// protecting them from being dropped by an intervening `Event::LayoutChanged` or CAS conflict.
+    var pendingCreatedRemotePanes: [HostId: Set<PaneKey>] = [:]
     var lastReportedUiWindow: Bool?
     var onLayoutSaveForTesting: ((String, Bool, Bool) -> Void)?
+    var onRemoteLayoutSaveForTesting: ((HostId, String, Bool) -> Void)?
     var onUiWindowReportedForTesting: ((Bool) -> Void)?
     var periodicTimer: Timer?
     var reconnectAttempt = 0
@@ -261,6 +267,9 @@ final class SessionManager: NSObject, CoreDelegate {
             return nil
         }
         let key = PaneKey(host, id)
+        if key.isRemote {
+            pendingCreatedRemotePanes[host, default: []].insert(key)
+        }
         if let info = fetchPaneInfo(key) { panes[key] = info }
         return key
     }
