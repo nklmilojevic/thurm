@@ -96,8 +96,8 @@ private final class PerfLogWriter: Sendable {
 final class Perf {
     nonisolated static let enabled = ProcessInfo.processInfo.environment["THURM_PERF"] == "1"
     static let shared = Perf()
-    /// `THURM_RENDER=tick`: the old scheduling (draw on display-link ticks, present on vsync),
-    /// for A/B comparisons.
+    /// `THURM_RENDER=tick`: draw on display-link ticks instead of waking immediately from
+    /// `frameArrived()`, for A/B comparisons.
     /// `THURM_PERF_IGNORE_OCCLUSION=1`: keep drawing while covered (measuring with the screen locked).
     nonisolated static let ignoreOcclusion = ProcessInfo.processInfo.environment["THURM_PERF_IGNORE_OCCLUSION"] == "1"
     nonisolated static let tickRendering = ProcessInfo.processInfo.environment["THURM_RENDER"] == "tick"

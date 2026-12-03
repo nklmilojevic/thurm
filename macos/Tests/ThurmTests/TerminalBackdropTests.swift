@@ -193,6 +193,7 @@ final class TerminalBackdropTests: XCTestCase {
         defer { content.detachAll() }
         let view = try XCTUnwrap(content.focusedView)
         let defaultLayer = try XCTUnwrap(view.layer as? CAMetalLayer)
+        XCTAssertTrue(defaultLayer.displaySyncEnabled, "CAMetalLayer must stay display-synced to avoid multi-pane compositor black flashes")
         XCTAssertFalse(defaultLayer.presentsWithTransaction, "steady-state default avoids main-thread transaction wait")
         XCTAssertFalse(defaultLayer.isOpaque, "translucent config keeps layer non-opaque")
 

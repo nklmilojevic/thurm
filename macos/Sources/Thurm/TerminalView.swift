@@ -266,6 +266,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         blinkTimer?.invalidate()
         resizeFrameTimeout?.cancel()
         resizeDebounceWork?.cancel()
+        deferredRenderWork?.cancel()
         transferRevealWork?.cancel()
         NotificationCenter.default.removeObserver(self)
         let state = teardown.take()
@@ -294,9 +295,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         layer.device = MetalContext.shared?.device
         layer.pixelFormat = .bgra8Unorm
         layer.framebufferOnly = true
-        // Present as soon as a frame is drawn instead of on the next vsync; pacing comes from
-        // `frameArrived`. `THURM_RENDER=tick` enables display-link sync for A/B comparison.
-        layer.displaySyncEnabled = Perf.tickRendering
+        // Keep VSync presentation enabled: disabling `displaySyncEnabled` lets async Metal
+        // presents race with Core Animation transactions in multi-pane tabs (CardChrome /
+        // PaneHeader / SplitBackdrop), stalling `nextDrawable()` and flashing panes black.
+        layer.displaySyncEnabled = true
         // Steady-state frames present asynchronously; transitions enable transaction presentation.
         layer.presentsWithTransaction = false
         let cfg = SessionManager.shared.config
@@ -534,6 +536,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         resizeFrameTimeout?.cancel()
         resizeFrameTimeout = nil
         cancelResizeDebounce()
+        cancelDeferredRender()
         lastDrawnStamp = nil
         resizeEndedNeedsTransaction = false
         if !holdGridSize {
@@ -724,6 +727,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             resizeFrameTimeout?.cancel()
             resizeFrameTimeout = nil
             cancelResizeDebounce()
+            cancelDeferredRender()
             if !holdGridSize {
                 waitingForResizeFrame = false
                 resizeTimedOut = false
@@ -922,6 +926,21 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
 
     private var lastRenderTime: CFTimeInterval = 0
     private var renderScheduled = false
+    private var deferredRenderGen: UInt64 = 0
+    private nonisolated(unsafe) var deferredRenderWork: DispatchWorkItem?
+    var renderClockForTesting: (() -> CFTimeInterval)?
+    var deferredRenderSchedulerForTesting: ((TimeInterval, @escaping @MainActor () -> Void) -> Void)?
+
+    private func currentRenderTime() -> CFTimeInterval {
+        renderClockForTesting?() ?? CACurrentMediaTime()
+    }
+
+    private func cancelDeferredRender() {
+        deferredRenderGen &+= 1
+        deferredRenderWork?.cancel()
+        deferredRenderWork = nil
+        renderScheduled = false
+    }
 
     /// A new frame arrived from the daemon. Draw it now if the last draw was at least one
     /// refresh interval ago, else at the end of that interval, so output shows up without
@@ -932,26 +951,42 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             wakeLink()
             return
         }
+        scheduleOrRenderArrival()
+    }
+
+    private func scheduleOrRenderArrival() {
         guard window != nil, subscribed, !isHiddenOrHasHiddenAncestor, !renderScheduled else { return }
+        guard Core.shared.isDirty(pane) || needsRender else { return }
         let fps = Double(window?.screen?.maximumFramesPerSecond ?? 60)
-        let wait = lastRenderTime + 1 / max(30, fps) - CACurrentMediaTime()
+        let wait = lastRenderTime + 1 / max(30, fps) - currentRenderTime()
         if wait <= 0.0005 {
-            if Core.shared.isDirty(pane) || needsRender { renderNow() }
+            renderNow()
             return
         }
         renderScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
-            MainActor.assumeIsolated {
-                guard let self else { return }
+        let gen = deferredRenderGen
+        if let scheduler = deferredRenderSchedulerForTesting {
+            scheduler(wait) { [weak self] in
+                guard let self, self.deferredRenderGen == gen else { return }
                 self.renderScheduled = false
-                guard self.window != nil, self.subscribed, !self.isHiddenOrHasHiddenAncestor else { return }
-                if Core.shared.isDirty(self.pane) || self.needsRender { self.renderNow() }
+                self.scheduleOrRenderArrival()
+            }
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.deferredRenderGen == gen else { return }
+                self.deferredRenderWork = nil
+                self.renderScheduled = false
+                self.scheduleOrRenderArrival()
             }
         }
+        deferredRenderWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     func renderNow() {
-        let now = CACurrentMediaTime()
+        let now = currentRenderTime()
         lastRenderTime = now
         let perfEnabled = Perf.enabled
         let perfStart = perfEnabled ? now : 0
