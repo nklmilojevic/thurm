@@ -4682,9 +4682,7 @@ mod tests {
         let overflow = pool.try_submit_if_available(move || {
             flag.store(true, Ordering::SeqCst);
         });
-        let job = overflow
-            .err()
-            .expect("saturated pool must return job for overflow");
+        let job = overflow.expect_err("saturated pool must return job for overflow");
         job();
         assert!(ran_overflow.load(Ordering::SeqCst));
         drop(release_tx);
