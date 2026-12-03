@@ -1827,9 +1827,13 @@ mod tests {
         codec,
     };
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("thurm-transfer-{name}-{}", std::process::id()));
+    fn temp_dir(_name: &str) -> PathBuf {
+        // Keep the directory name short and independent of `name` so Unix socket paths
+        // (`<dir>/mock.sock`, `<dir>/daemon.sock`) stay well under macOS's 104-byte
+        // `SUN_LEN` even when `std::env::temp_dir()` is a ~50-byte `/var/folders/.../T/` path.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("tt-{}-{seq}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -4158,6 +4162,17 @@ mod tests {
             thurm_proto::stream::StreamFrame::Close(StreamClose::Aborted)
         ));
         srv.join().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn temp_dir_keeps_socket_paths_under_sun_len_for_long_labels() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = temp_dir("pre-open-after-open-raw-and-during-hello-multi-file-very-long-label");
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).expect("socket path must stay under SUN_LEN");
+        drop(listener);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
