@@ -1,5 +1,39 @@
 # Changelog
 
+## v0.34.0 - 2026-12-03
+
+Thurm adds per-device push rules, opt-in mobile features, and Direct SSH login. It also fixes layout sync on macOS and display flashes in multi-pane tabs.
+
+### New features
+- Add per-device push rules. You choose which alerts each device gets: permission, needs input, done, or error.
+- Add push-to-start live activities. A device with `push_to_start` enabled gets a live activity when it is not connected.
+- Add opt-in mobile clipboard delivery. OSC 52 copies and clip-spool content reach mobile clients that opt in.
+- Add file transfers for mobile apps over SSH and tailnet connections. The app can upload and download files.
+- Add port forwarding for mobile apps. The app can open and close forwards to remote ports.
+- Add opt-in mobile extension UI and forwarding. Trusted mobile clients use these features only when they opt in.
+- Add Direct SSH password login and imported private keys. Key inspection shows the fingerprint before you connect.
+- Add `ssh_compression` for Direct targets. You control compression for each Direct connection.
+- Add Tailscale SSH login without a key. Check URLs open during sign-in, and you can cancel the sign-in.
+- Add `connect_fd` and `connect_stream` for SSH and Direct connections. Connections can use an existing stream socket.
+- Add scoped git diffs and commit history. Clients can show the working, staged, unstaged, or commit diff.
+- Keep pane shell titles for clients that opt in to `pane-titles`. The macOS app reads the shell title.
+- Add extended permission actions. You can allow for a session, deny, or deny with a reason.
+- Add `InterruptAgent`. Clients can stop a working agent in a pane.
+- Export `thurm_connection_id` in the C API. Callers can read the ID of a client connection.
+
+### Fixes
+- Passive UI monitors no longer change a remote layout. Only desktop windows that are open receive UI requests.
+- Remote host layouts sync both ways across splits and floating panes. Panes stay in their tab after a reconnect or restart.
+- Mobile connections no longer stall when a pane opens or replays. Keepalive runs on mobile connections.
+- Key input no longer waits for output from background panes. Multi-pane tabs stay responsive while output runs.
+- Multi-pane tabs no longer flash black after a command runs on macOS.
+- External layout updates no longer take size ownership from another connected client.
+
+### Other changes
+- Refine the compact sidebar rows and pane icon tiles on macOS. Selected titles keep a regular weight.
+- Log relay and DERP changes from the tailnet node to the daemon log. Routine messages are rate-limited.
+- Run async FFI requests on a worker pool. The library no longer starts a new thread for each request.
+
 ## v0.33.0 - 2026-12-01
 
 This release adds OpenCode support and faster remote reconnects. It also removes the upload approval window and lowers input and rendering delay.
