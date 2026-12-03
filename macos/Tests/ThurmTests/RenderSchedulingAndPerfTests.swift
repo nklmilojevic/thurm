@@ -1055,4 +1055,107 @@ final class RenderSchedulingAndPerfTests: XCTestCase {
         XCTAssertTrue(text.contains("key->presented"), "expected presentation timing in \(text)")
         XCTAssertTrue(text.contains("n=2)"), "expected both overlapping keys attributed in \(text)")
     }
+
+    // MARK: - 9. CAMetalLayer displaySyncEnabled and frameArrived pacing
+
+    func testBackingLayerKeepsDisplaySyncEnabledForOpaqueAndTranslucentPanes() throws {
+        _ = try requireMetal()
+        for opacity: CGFloat in [1.0, 0.85] {
+            SessionManager.shared.config.opacity = opacity
+            let view = TerminalView(pane: .local(200))
+            defer { view.detach() }
+            let layer = try XCTUnwrap(view.layer as? CAMetalLayer)
+            XCTAssertTrue(layer.displaySyncEnabled, "displaySyncEnabled must remain true at opacity \(opacity)")
+            XCTAssertEqual(layer.isOpaque, opacity >= 1.0)
+        }
+    }
+
+    func testFrameArrivedDeferredRenderRespectsInterveningRenderAndCancelOnHide() throws {
+        let ctx = try requireMetal()
+        let window = makeWindow()
+        let view = TerminalView(pane: .local(201))
+        view.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        let layer = try installLayer(on: view)
+        var now: CFTimeInterval = 100.0
+        var scheduled: [(wait: TimeInterval, run: @MainActor () -> Void)] = []
+        view.renderClockForTesting = { now }
+        view.deferredRenderSchedulerForTesting = { wait, run in
+            scheduled.append((wait, run))
+        }
+
+        window.contentView?.addSubview(view)
+        defer {
+            view.detach()
+            view.removeFromSuperview()
+        }
+        view.metricsChanged()
+        view.accessibilitySnapshot.show(lines: Array(repeating: "frame-0", count: view.rows), cols: view.cols)
+        view.renderNow()
+        ctx.waitForGPU()
+        let drawsAfterInitial = layer.nextDrawableCount
+        XCTAssertGreaterThan(drawsAfterInitial, 0)
+
+        let fps = Double(window.screen?.maximumFramesPerSecond ?? 60)
+        let interval = 1.0 / max(30.0, fps)
+
+        // Arrival inside the refresh interval defers instead of drawing immediately.
+        now += interval * 0.25
+        view.accessibilitySnapshot.show(lines: Array(repeating: "frame-1", count: view.rows), cols: view.cols)
+        view.needsRender = true
+        view.frameArrived()
+        XCTAssertEqual(layer.nextDrawableCount, drawsAfterInitial)
+        XCTAssertEqual(scheduled.count, 1)
+
+        // An intervening render (e.g. displayTick) draws frame-1 and advances lastRenderTime.
+        now += interval * 0.50 // t = 0.75 * interval
+        view.renderNow()
+        ctx.waitForGPU()
+        let drawsAfterIntervening = layer.nextDrawableCount
+        XCTAssertEqual(drawsAfterIntervening, drawsAfterInitial + 1)
+
+        // New output arrives right after the intervening render, then the original timer fires at t = 1.0 * interval.
+        // Because only 0.25 * interval elapsed since the intervening render, it must reschedule rather than double-draw.
+        now += interval * 0.25 // t = 1.00 * interval (0.25 since intervening render)
+        view.accessibilitySnapshot.show(lines: Array(repeating: "frame-2", count: view.rows), cols: view.cols)
+        view.needsRender = true
+        let firstDeferred = scheduled.removeFirst()
+        firstDeferred.run()
+        XCTAssertEqual(layer.nextDrawableCount, drawsAfterIntervening, "must not double-draw inside the same refresh interval")
+        XCTAssertEqual(scheduled.count, 1, "must reschedule for the remaining refresh interval")
+        XCTAssertGreaterThan(scheduled[0].wait, interval * 0.5)
+
+        // Once the remaining interval elapses, the rescheduled callback draws frame-2.
+        now += scheduled[0].wait + 0.001
+        let secondDeferred = scheduled.removeFirst()
+        secondDeferred.run()
+        ctx.waitForGPU()
+        XCTAssertEqual(layer.nextDrawableCount, drawsAfterIntervening + 1)
+        XCTAssertTrue(scheduled.isEmpty)
+
+        // Hiding cancels a pending deferred render so a stale callback cannot fire or block future arrivals.
+        now += interval * 0.25
+        view.accessibilitySnapshot.show(lines: Array(repeating: "frame-3", count: view.rows), cols: view.cols)
+        view.needsRender = true
+        view.frameArrived()
+        XCTAssertEqual(scheduled.count, 1)
+        let staleDeferred = scheduled.removeFirst()
+        view.isHidden = true
+        XCTAssertFalse(view.subscribed)
+
+        // Unhide after the interval, then fire the stale deferred callback: it must be ignored.
+        now += interval * 2.0
+        view.isHidden = false
+        ctx.waitForGPU()
+        let drawsAfterUnhide = layer.nextDrawableCount
+        now += interval * 2.0
+        view.accessibilitySnapshot.show(lines: Array(repeating: "frame-4", count: view.rows), cols: view.cols)
+        view.needsRender = true
+        staleDeferred.run()
+        XCTAssertEqual(layer.nextDrawableCount, drawsAfterUnhide, "cancelled deferred callback must not fire after unhide")
+
+        // New arrival after unhide is not blocked by stale renderScheduled state and renders immediately.
+        view.frameArrived()
+        ctx.waitForGPU()
+        XCTAssertEqual(layer.nextDrawableCount, drawsAfterUnhide + 1)
+    }
 }
