@@ -646,7 +646,7 @@ fn trusting(ca: &rustls::pki_types::CertificateDer<'static>) -> Arc<rustls::Clie
     roots.add(ca.clone()).unwrap();
     Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            rustls::crypto::aws_lc_rs::default_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -659,7 +659,7 @@ fn trusting(ca: &rustls::pki_types::CertificateDer<'static>) -> Arc<rustls::Clie
 /// upper-cased.
 fn tls_echo_server(rt: &Runtime, pki: &TestPki) -> std::net::SocketAddr {
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

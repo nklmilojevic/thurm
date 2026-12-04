@@ -362,6 +362,14 @@ fn http_agent() -> ureq::Agent {
         .max_redirects(0)
         // `post` reads the status and headers of an error itself.
         .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .build(),
+        )
         .build()
         .into()
 }
@@ -6096,5 +6104,48 @@ mod tests {
 
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_agent_initiates_tls_handshake_with_configured_provider() {
+        use std::io::{ErrorKind, Read as _};
+        use std::time::Instant;
+
+        let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        ln.set_nonblocking(true).unwrap();
+        let addr = ln.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut conn = loop {
+                match ln.accept() {
+                    Ok((conn, _)) => break conn,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for client TLS connection"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut header = [0u8; 2];
+            let n = conn.read(&mut header).unwrap_or(0);
+            (n, header)
+        });
+
+        let agent = http_agent();
+        let err = agent.get(&format!("https://{addr}/")).call().unwrap_err();
+        assert!(
+            !matches!(err, ureq::Error::Tls(_)),
+            "expected EOF/IO after ClientHello, not TLS config error: {err}"
+        );
+
+        let (n, header) = server.join().unwrap();
+        assert_eq!(n, 2, "client should have sent a TLS ClientHello");
+        // TLS record type 0x16 (Handshake), legacy record version 0x03 (TLS 1.x).
+        assert_eq!(header, [0x16, 0x03]);
     }
 }
