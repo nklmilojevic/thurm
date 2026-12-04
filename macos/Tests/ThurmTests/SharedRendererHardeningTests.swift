@@ -686,6 +686,128 @@ final class SharedRendererHardeningTests: XCTestCase {
         XCTAssertFalse(renderer.draw(layer: layer, params: oversized))
     }
 
+    func testBandScissorRectClampsSafelyAcrossOverflowNegativePaddingAndEmptyBands() {
+        let normal = TerminalRenderer.bandScissorRect(
+            viewportWidth: 400, viewportHeight: 300,
+            drawableWidth: 400, drawableHeight: 300,
+            padX: 10, padY: 12,
+            cellWidth: 8, cellHeight: 16,
+            leftCol: 2, rightCol: 12,
+            topRow: 1, bottomRow: 5
+        )
+        XCTAssertEqual(normal.x, 26)
+        XCTAssertEqual(normal.y, 28)
+        XCTAssertEqual(normal.width, 80)
+        XCTAssertEqual(normal.height, 64)
+
+        let cases: [(vw: Int, vh: Int, dw: Int, dh: Int, padX: Int, padY: Int, cw: Int, ch: Int, l: Int, r: Int, t: Int, b: Int)] = [
+            (400, 300, 120, 90, -20, -16, 10, 20, 0, 40, 0, 10),
+            (400, 300, 120, 90, 10, 10, 10, 20, 0, Int.max / 2, 0, Int.max / 2),
+            (400, 300, 120, 90, Int.max - 1, Int.max - 1, 10, 20, 1, 5, 1, 5),
+            (400, 300, 120, 90, 10, 10, 10, 20, 5, 5, 1, 4), // empty col band
+            (400, 300, 120, 90, 10, 10, 10, 20, 0, 5, 4, 4), // empty row band
+            (400, 300, 120, 90, 10, 10, 0, 20, 0, 5, 0, 4),  // zero cellWidth
+            (0, 0, 120, 90, 10, 10, 10, 20, 0, 5, 0, 4),     // zero viewport
+        ]
+        for c in cases {
+            let rect = TerminalRenderer.bandScissorRect(
+                viewportWidth: c.vw, viewportHeight: c.vh,
+                drawableWidth: c.dw, drawableHeight: c.dh,
+                padX: c.padX, padY: c.padY,
+                cellWidth: c.cw, cellHeight: c.ch,
+                leftCol: c.l, rightCol: c.r,
+                topRow: c.t, bottomRow: c.b
+            )
+            let maxW = max(0, min(c.vw, c.dw))
+            let maxH = max(0, min(c.vh, c.dh))
+            XCTAssertGreaterThanOrEqual(rect.x, 0, "case \(c)")
+            XCTAssertGreaterThanOrEqual(rect.y, 0, "case \(c)")
+            XCTAssertLessThanOrEqual(rect.x + rect.width, maxW, "case \(c)")
+            XCTAssertLessThanOrEqual(rect.y + rect.height, maxH, "case \(c)")
+        }
+
+        let empty = TerminalRenderer.bandScissorRect(
+            viewportWidth: 200, viewportHeight: 200,
+            drawableWidth: 200, drawableHeight: 200,
+            padX: 10, padY: 10,
+            cellWidth: 8, cellHeight: 16,
+            leftCol: 4, rightCol: 4,
+            topRow: 1, bottomRow: 5
+        )
+        XCTAssertEqual(empty.width, 0)
+        XCTAssertEqual(empty.height, 0)
+    }
+
+    func testBandScrollDrawShiftsInsideBandAndPreservesPixelsOutsideBand() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let lines = [
+            "HEADER ROW 00000",
+            "BAND ROW AAAAAAA",
+            "BAND ROW BBBBBBB",
+            "BAND ROW CCCCCCC",
+            "FOOTER ROW 99999",
+        ]
+        renderer.snapshot.show(lines: lines, cols: 16, fg: 0xFFFFFF, bg: 0x101010)
+
+        let padY = 8
+        let ch = shaper.cellHeight
+        let texW = 16 * shaper.cellWidth
+        let texH = padY * 2 + lines.count * ch
+
+        let layer = HardeningMetalLayer()
+        layer.device = ctx.device
+        layer.textureWidth = texW
+        layer.textureHeight = texH
+
+        func readPixels(_ texture: MTLTexture) -> [UInt8] {
+            var bytes = [UInt8](repeating: 0, count: texture.width * texture.height * 4)
+            texture.getBytes(&bytes, bytesPerRow: texture.width * 4,
+                             from: MTLRegionMake2D(0, 0, texture.width, texture.height), mipmapLevel: 0)
+            return bytes
+        }
+
+        let baselineParams = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH,
+                                        padY: padY)
+        XCTAssertTrue(renderer.draw(layer: layer, params: baselineParams))
+        ctx.waitForGPU()
+        let baselineTex = try XCTUnwrap(layer.lastDrawable?.texture)
+        let baselinePixels = readPixels(baselineTex)
+
+        var bandParams = baselineParams
+        bandParams.bandScroll = BandScrollParams(
+            topRow: 1, bottomRow: 4, leftCol: 0, rightCol: 16,
+            offsetY: Float(max(4, ch / 2))
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: bandParams))
+        ctx.waitForGPU()
+        let shiftedTex = try XCTUnwrap(layer.lastDrawable?.texture)
+        let shiftedPixels = readPixels(shiftedTex)
+
+        let rowStride = texW * 4
+        let bandStartY = padY + 1 * ch
+        let bandEndY = padY + 4 * ch
+
+        // Pixels outside the band (header row 0 and footer row 4) must match byte-for-byte.
+        XCTAssertEqual(
+            Array(baselinePixels[0..<(bandStartY * rowStride)]),
+            Array(shiftedPixels[0..<(bandStartY * rowStride)]),
+            "Pixels above bandScroll.topRow must stay identical to unshifted render"
+        )
+        XCTAssertEqual(
+            Array(baselinePixels[(bandEndY * rowStride)..<(texH * rowStride)]),
+            Array(shiftedPixels[(bandEndY * rowStride)..<(texH * rowStride)]),
+            "Pixels below bandScroll.bottomRow must stay identical to unshifted render"
+        )
+        // Pixels inside the band must differ because the band rows shifted vertically.
+        XCTAssertNotEqual(
+            Array(baselinePixels[(bandStartY * rowStride)..<(bandEndY * rowStride)]),
+            Array(shiftedPixels[(bandStartY * rowStride)..<(bandEndY * rowStride)]),
+            "Pixels inside the band must reflect the vertical bandScroll offset"
+        )
+    }
+
     // MARK: - 4. GlyphAtlas & GlyphCache transient failure handling
 
     func testGlyphCacheDoesNotCacheEmptyOnTransientReserveFailure() throws {

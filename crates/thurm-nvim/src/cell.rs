@@ -190,8 +190,6 @@ pub struct Cursor {
     pub blink: bool,
 }
 
-/// Everything a pane shows: `rows` lines of exactly `cols` cells, and the cursor if it is in
-/// this pane.
 /// Exact sub-region scroll hint emitted via private OSC 7502 for smooth GPU easing.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub struct ScrollHint {
@@ -203,6 +201,8 @@ pub struct ScrollHint {
     pub delta: i16,
 }
 
+/// Everything a pane shows: `rows` lines of exactly `cols` cells, and the cursor if it is in
+/// this pane.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Frame {
     pub cols: u16,

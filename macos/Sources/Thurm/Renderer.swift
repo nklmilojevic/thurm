@@ -515,15 +515,21 @@ final class GridSnapshot: MacOSMainActor {
     }
 
     /// Shows plain text rows, `cols` cells wide, in place of a daemon's grid (tests).
-    func show(lines: [String], cols: Int) {
+    func show(lines: [String], cols: Int, fg: UInt32 = 0, bg: UInt32 = 0) {
         var newInfo = thurm_grid_info()
         newInfo.cols = UInt16(cols)
         newInfo.rows = UInt16(lines.count)
+        newInfo.foreground = fg
+        newInfo.background = bg
         cells = lines.flatMap { line in
             let scalars = Array(line.unicodeScalars.prefix(cols))
             return (0..<cols).map { c in
                 var cell = thurm_cell()
                 cell.ch = c < scalars.count ? scalars[c].value : 32
+                cell.fg = fg
+                cell.bg = bg
+                cell.ul = kNoColor
+                if bg == newInfo.background { cell.flags |= CellFlag.defaultBackground }
                 return cell
             }
         }
