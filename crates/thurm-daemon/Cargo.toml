@@ -31,7 +31,8 @@ base64.workspace = true
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc"] }
 hmac = "0.13"
 sha2 = "0.11"
-ureq = { version = "3", default-features = false, features = ["rustls"] }
+rustls.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [dev-dependencies]
 thurm-ffi = { path = "../thurm-ffi" }
