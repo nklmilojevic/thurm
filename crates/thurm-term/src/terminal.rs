@@ -340,6 +340,8 @@ pub struct ClientView {
     peek_hash: u64,
     /// Client is in an active trackpad smooth-scroll gesture (needs peek row even at offset 0).
     pub smooth_scrolling: bool,
+    /// Sequence number of the last `ScrollHint` delivered to this client view.
+    last_scroll_hint_seq: u64,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -369,11 +371,28 @@ impl ClientView {
     }
 }
 
+/// Explicit sub-region scroll hint reported by a cooperative TUI (e.g. `thurm-nvim` via
+/// private OSC 7502) so GPU renderers can smooth-ease the exact viewport without heuristics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScrollHint {
+    pub seq: u64,
+    /// Half-open row band `[top, bottom)` in grid coordinates.
+    pub top: u16,
+    pub bottom: u16,
+    /// Half-open column band `[left, right)` in grid coordinates.
+    pub left: u16,
+    pub right: u16,
+    /// Signed row delta: positive = content moved down (scrolled up), negative = up.
+    pub delta: i16,
+}
+
 /// Result of [`Terminal::snapshot`].
 pub struct Snapshot {
     pub frame: Frame,
     /// Images referenced by the frame that the client hasn't received yet.
     pub new_images: Vec<Image>,
+    /// Optional explicit TUI scroll-region hint (OSC 7502) attached to this snapshot.
+    pub scroll_hint: Option<ScrollHint>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,6 +534,10 @@ pub struct Terminal {
     modify_other_keys_dirty: bool,
     /// Incomplete ESC/CSI tail across `advance()` calls so split `CSI > ... m` marks dirty.
     esc_tail: EscTail,
+    /// Latest explicit TUI scroll-region hint received via OSC 7502.
+    scroll_hint: Option<ScrollHint>,
+    /// Monotonic sequence number for `scroll_hint` (0 = none).
+    scroll_hint_seq: u64,
     #[cfg(test)]
     modify_other_keys_probes: usize,
 }
@@ -826,6 +849,8 @@ impl Terminal {
             modify_other_keys_2: false,
             modify_other_keys_dirty: false,
             esc_tail: EscTail::Ground,
+            scroll_hint: None,
+            scroll_hint_seq: 0,
             #[cfg(test)]
             modify_other_keys_probes: 0,
             cfg,
@@ -1097,6 +1122,7 @@ impl Terminal {
         if alt != self.alt_screen {
             // Selections and matches belong to the screen they were made on.
             self.alt_screen = alt;
+            self.scroll_hint = None;
             self.vt.set_selection(None);
             if let Some(s) = &mut self.search {
                 s.focused = None;
@@ -1216,6 +1242,7 @@ impl Terminal {
             return;
         }
         self.size = size;
+        self.scroll_hint = None;
         let cols = size.cols.max(2);
         let rows = size.rows.max(1);
         // libghostty-vt clears a prompt the shell redraws (OSC 133;A;redraw=1).
@@ -1408,6 +1435,10 @@ impl Terminal {
             self.handle_osc52(rest);
             return;
         }
+        if let Some(rest) = body.strip_prefix(b"7502;") {
+            self.handle_osc7502(rest);
+            return;
+        }
         let ev = self.osc.parse(body);
         if let Some(OscEvent::PromptStart { redraw: Some(r) }) = ev {
             self.shell_redraws = r;
@@ -1454,6 +1485,52 @@ impl Terminal {
             OscEvent::CommandFinished(code) => self.events.push(TermEvent::CommandFinished(code)),
             OscEvent::CommandLine(c) => self.events.push(TermEvent::CommandLine(c)),
         }
+    }
+
+    /// Parses private OSC 7502 scroll hints:
+    /// `scroll;<top>;<bottom>;<left>;<right>;<delta>[;<flags>]`
+    fn handle_osc7502(&mut self, rest: &[u8]) {
+        const MAX_OSC_7502: usize = 256;
+        if rest.len() > MAX_OSC_7502 {
+            return;
+        }
+        let Ok(text) = std::str::from_utf8(rest) else {
+            return;
+        };
+        let mut parts = text.split(';');
+        if parts.next() != Some("scroll") {
+            return;
+        }
+        let (Some(top), Some(bottom), Some(left), Some(right), Some(delta)) = (
+            parts.next().and_then(|s| s.parse::<u16>().ok()),
+            parts.next().and_then(|s| s.parse::<u16>().ok()),
+            parts.next().and_then(|s| s.parse::<u16>().ok()),
+            parts.next().and_then(|s| s.parse::<u16>().ok()),
+            parts.next().and_then(|s| s.parse::<i16>().ok()),
+        ) else {
+            return;
+        };
+        if delta == 0 {
+            return;
+        }
+        let max_cols = self.size.cols.max(2);
+        let max_rows = self.size.rows.max(1);
+        let top = top.min(max_rows);
+        let bottom = bottom.min(max_rows);
+        let left = left.min(max_cols);
+        let right = right.min(max_cols);
+        if top >= bottom || left >= right {
+            return;
+        }
+        self.scroll_hint_seq = self.scroll_hint_seq.wrapping_add(1).max(1);
+        self.scroll_hint = Some(ScrollHint {
+            seq: self.scroll_hint_seq,
+            top,
+            bottom,
+            left,
+            right,
+            delta,
+        });
     }
 
     fn program_status_changed(&mut self) {
@@ -1963,13 +2040,25 @@ impl Terminal {
             } else {
                 Vec::new()
             };
+        let scroll_hint = if !full {
+            self.scroll_hint
+                .filter(|h| h.seq != view.last_scroll_hint_seq)
+        } else {
+            // Full refreshes sync the view's baseline without triggering an animation.
+            view.last_scroll_hint_seq = self.scroll_hint_seq;
+            None
+        };
         if !full
             && lines.is_empty()
             && peek.is_none()
             && links.is_empty()
+            && scroll_hint.is_none()
             && view.last.as_ref() == Some(&meta)
         {
             return None;
+        }
+        if let Some(h) = scroll_hint {
+            view.last_scroll_hint_seq = h.seq;
         }
         view.last = Some(meta.clone());
         Some(Snapshot {
@@ -1992,6 +2081,7 @@ impl Terminal {
                 title: meta.title,
             },
             new_images,
+            scroll_hint,
         })
     }
 

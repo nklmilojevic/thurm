@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use rmpv::Value;
 
-use crate::cell::{Cell, CursorShape, Style, Styles, Text, Underline};
+use crate::cell::{Cell, CursorShape, ScrollHint, Style, Styles, Text, Underline};
 use crate::nvim::handle;
 
 /// The default grid: the editor itself (the anchor windows, which no pane shows).
@@ -138,9 +138,32 @@ pub struct Model {
     /// The message grid, and its row on the editor grid.
     pub msg_grid: Option<u64>,
     pub msg_row: i64,
+    /// Accumulated `grid_scroll` deltas per grid since the last `draw_all`.
+    pending_scrolls: HashMap<u64, ScrollHint>,
+    /// Last seen `topline` per grid from `win_viewport`.
+    viewport_topline: HashMap<u64, i64>,
+    /// Whether `win_viewport` reported an actual viewport scroll on this grid since the last draw.
+    viewport_scrolled: HashMap<u64, bool>,
 }
 
 impl Model {
+    /// Exact scroll hint accumulated for `grid` since the last draw, suppressing in-buffer line
+    /// edits that did not move the viewport (`win_viewport` `scroll_delta == 0`).
+    pub fn scroll_hint_for(&self, grid: u64) -> Option<ScrollHint> {
+        if self.viewport_scrolled.get(&grid) == Some(&false) {
+            return None;
+        }
+        self.pending_scrolls
+            .get(&grid)
+            .copied()
+            .filter(|h| h.delta != 0)
+    }
+
+    /// Clears per-flush scroll tracking after frames have been emitted.
+    pub fn clear_pending_scrolls(&mut self) {
+        self.pending_scrolls.clear();
+        self.viewport_scrolled.clear();
+    }
     /// Applies a `redraw` notification's batches; true when it ended with `flush`.
     pub fn apply_redraw(&mut self, params: &[Value]) -> bool {
         let mut flushed = false;
@@ -163,29 +186,85 @@ impl Model {
         let u = |i: usize| a.get(i).and_then(Value::as_u64).unwrap_or(0);
         let i = |i: usize| a.get(i).and_then(Value::as_i64).unwrap_or(0);
         match name {
-            "grid_resize" => self
-                .grids
-                .entry(u(0))
-                .or_default()
-                .resize(u(1) as u16, u(2) as u16),
+            "grid_resize" => {
+                let grid = u(0);
+                self.pending_scrolls.remove(&grid);
+                self.grids
+                    .entry(grid)
+                    .or_default()
+                    .resize(u(1) as u16, u(2) as u16);
+            }
             "grid_clear" => {
-                if let Some(g) = self.grids.get_mut(&u(0)) {
+                let grid = u(0);
+                self.pending_scrolls.remove(&grid);
+                if let Some(g) = self.grids.get_mut(&grid) {
                     g.clear();
                 }
             }
             "grid_line" => self.grid_line(u(0), u(1) as u16, u(2) as u16, a.get(3)),
             "grid_scroll" => {
-                if let Some(g) = self.grids.get_mut(&u(0)) {
-                    g.scroll(u(1) as u16, u(2) as u16, u(3) as u16, u(4) as u16, i(5));
+                let grid = u(0);
+                let (top, bot, left, right, n) =
+                    (u(1) as u16, u(2) as u16, u(3) as u16, u(4) as u16, i(5));
+                if let Some(g) = self.grids.get_mut(&grid) {
+                    g.scroll(top, bot, left, right, n);
+                    let clamped_bot = bot.min(g.rows);
+                    let clamped_right = right.min(g.cols);
+                    // Neovim `n > 0` moves rows up; Thurm's ScrollHint uses `delta < 0` for up.
+                    let delta = (-n).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                    if top < clamped_bot && left < clamped_right && delta != 0 {
+                        match self.pending_scrolls.get_mut(&grid) {
+                            Some(prev)
+                                if prev.top == top
+                                    && prev.bottom == clamped_bot
+                                    && prev.left == left
+                                    && prev.right == clamped_right =>
+                            {
+                                prev.delta = prev.delta.saturating_add(delta);
+                            }
+                            _ => {
+                                self.pending_scrolls.insert(
+                                    grid,
+                                    ScrollHint {
+                                        top,
+                                        bottom: clamped_bot,
+                                        left,
+                                        right: clamped_right,
+                                        delta,
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
+            }
+            "win_viewport" => {
+                let grid = u(0);
+                let topline = i(2);
+                let moved = if let Some(sd) = a.get(7).and_then(Value::as_i64) {
+                    sd != 0
+                } else {
+                    self.viewport_topline
+                        .get(&grid)
+                        .is_some_and(|&prev| prev != topline)
+                };
+                self.viewport_topline.insert(grid, topline);
+                self.viewport_scrolled
+                    .entry(grid)
+                    .and_modify(|v| *v = *v || moved)
+                    .or_insert(moved);
             }
             "grid_cursor_goto" => {
                 self.cursor_grid = u(0);
                 self.cursor = (u(1) as u16, u(2) as u16);
             }
             "grid_destroy" => {
-                self.grids.remove(&u(0));
-                self.wins.remove(&u(0));
+                let grid = u(0);
+                self.grids.remove(&grid);
+                self.wins.remove(&grid);
+                self.pending_scrolls.remove(&grid);
+                self.viewport_topline.remove(&grid);
+                self.viewport_scrolled.remove(&grid);
             }
             "win_pos" => self.set_win(u(0), a.get(1), WinKind::Ordinary),
             "win_external_pos" => self.set_win(u(0), a.get(1), WinKind::External),

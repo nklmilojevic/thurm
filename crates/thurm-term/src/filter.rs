@@ -17,6 +17,7 @@ const INTERCEPTED_OSC: &[u32] = &[
     3008, // context signalling (OSC 3008) – swallowed
     5522, // kitty clipboard protocol (libghostty-vt via Private; never forwarded)
     7501, // program status
+    7502, // explicit TUI scroll-region hint (forwarded to client copies, never to VT)
     7577, // program resume (daemon-only; never forwarded to clients or libghostty-vt)
 ];
 

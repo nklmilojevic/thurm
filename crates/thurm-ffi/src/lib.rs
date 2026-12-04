@@ -78,6 +78,12 @@ pub struct thurm_grid_info {
     pub link_count: usize,
     pub shift: i32,
     pub has_peek: bool,
+    pub scroll_hint_seq: u64,
+    pub scroll_hint_top: u16,
+    pub scroll_hint_bottom: u16,
+    pub scroll_hint_left: u16,
+    pub scroll_hint_right: u16,
+    pub scroll_hint_delta: i16,
 }
 
 #[repr(C)]
@@ -184,6 +190,12 @@ impl Grid {
             self.clusters.clear();
             self.info.dirty_rows = u64::MAX;
             self.info.shift = 0;
+            self.info.scroll_hint_seq = 0;
+            self.info.scroll_hint_top = 0;
+            self.info.scroll_hint_bottom = 0;
+            self.info.scroll_hint_left = 0;
+            self.info.scroll_hint_right = 0;
+            self.info.scroll_hint_delta = 0;
         }
         self.info.cols = f.cols;
         self.info.rows = f.rows;
@@ -262,6 +274,26 @@ impl Grid {
         i.image_count = self.images.len();
         i.link_count = self.links.len();
         self.has_frame = true;
+    }
+
+    fn apply_scroll_hint(&mut self, hint: Option<thurm_term::ScrollHint>, had_unconsumed: bool) {
+        let Some(h) = hint else { return };
+        let i = &mut self.info;
+        let same_band = i.scroll_hint_seq != 0
+            && i.scroll_hint_top == h.top
+            && i.scroll_hint_bottom == h.bottom
+            && i.scroll_hint_left == h.left
+            && i.scroll_hint_right == h.right;
+        i.scroll_hint_seq = h.seq;
+        i.scroll_hint_top = h.top;
+        i.scroll_hint_bottom = h.bottom;
+        i.scroll_hint_left = h.left;
+        i.scroll_hint_right = h.right;
+        i.scroll_hint_delta = if had_unconsumed && same_band {
+            i.scroll_hint_delta.saturating_add(h.delta)
+        } else {
+            h.delta
+        };
     }
 }
 
@@ -4057,7 +4089,9 @@ unsafe fn grid_lock_inner(
                 );
             }
             drop(images);
+            let had_unconsumed = guard.has_frame && guard.last_consumed_gen < guard.info.generation;
             guard.apply(snap.frame);
+            guard.apply_scroll_hint(snap.scroll_hint, had_unconsumed);
         }
     }
     if !guard.has_frame {

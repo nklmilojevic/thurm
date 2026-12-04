@@ -54,6 +54,18 @@ impl PaneRenderer {
                 draw_row(row, line, &mut emitted, out);
             }
         }
+        if !full
+            && let Some(h) = frame.scroll_hint
+            && h.delta != 0
+        {
+            out.extend_from_slice(
+                format!(
+                    "\x1b]7502;scroll;{};{};{};{};{}\x1b\\",
+                    h.top, h.bottom, h.left, h.right, h.delta
+                )
+                .as_bytes(),
+            );
+        }
         if let Some(cursor) = frame.cursor {
             draw_cursor(cursor, out);
         }
@@ -676,5 +688,27 @@ mod tests {
             "\x1b[0;1;2;3;5;7;8;9;53;38;2;1;2;3;48;2;255;0;0;58;2;0;0;255;4:3m"
         );
         assert_eq!(sgr(&Style::default()), "\x1b[0m");
+    }
+
+    #[test]
+    fn incremental_draw_emits_osc7502_scroll_hint_inside_sync_block() {
+        let mut r = PaneRenderer::new();
+        let mut f0 = Frame::blank(8, 4);
+        f0.put_str(0, 0, "line0", Style::default());
+        f0.scroll_hint = Some(crate::cell::ScrollHint {
+            top: 0,
+            bottom: 3,
+            left: 0,
+            right: 8,
+            delta: -2,
+        });
+        // First (full) frame does not emit a scroll hint.
+        let out0 = draw(&mut r, &f0);
+        assert!(!contains(&out0, b"\x1b]7502;"));
+
+        let mut f1 = f0.clone();
+        f1.put_str(0, 0, "line2", Style::default());
+        let out1 = draw(&mut r, &f1);
+        assert!(contains(&out1, b"\x1b]7502;scroll;0;3;0;8;-2\x1b\\"));
     }
 }
