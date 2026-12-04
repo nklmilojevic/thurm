@@ -207,6 +207,10 @@ struct ActivityJob {
 const MAX_DEVICE_ACTIVITIES: usize = 4;
 /// How long an un-adopted Push-to-Start attempt suppresses duplicate `"start"` posts.
 const PENDING_START_TTL: Duration = Duration::from_secs(45 * 60);
+/// How long a relay worker remembers that its relay rejected enriched `/v1/activity` fields with
+/// HTTP 400 and accepted the 5-field minimal payload, avoiding repeated 400 retries while still
+/// re-probing after relay upgrades.
+const STRICT_RELAY_TTL: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Clone, Copy, Debug)]
 struct PendingStart {
@@ -525,6 +529,7 @@ impl Pusher {
             .name(format!("thurm-push-{relay_key}"))
             .spawn(move || {
                 let agent = http_agent();
+                let mut strict_relay_until: Option<std::time::Instant> = None;
                 let still_active =
                     || on.load(Ordering::Acquire) && !queue.shutdown_flag.load(Ordering::Acquire);
                 let send = |path: &str,
@@ -588,6 +593,8 @@ impl Pusher {
                             }
                             continue;
                         }
+                        let use_minimal = strict_relay_until
+                            .is_some_and(|until| std::time::Instant::now() < until);
                         if job.start {
                             if !store.start_allowed(&job.device, job.push_start_gen)
                                 || !store.pending_start_active(
@@ -603,17 +610,30 @@ impl Pusher {
                                 );
                                 continue;
                             }
-                            let body = start_activity_body(&job.device, job.pane, &job.state);
+                            let first_state = if use_minimal {
+                                job.state.minimal()
+                            } else {
+                                job.state.clone()
+                            };
+                            let body = start_activity_body(&job.device, job.pane, &first_state);
                             let mut r = post(&agent, &job.device, "/v1/activity", &body);
-                            if matches!(r, Err(PostError::BadRequest(_)))
-                                && job.state.has_enrichment()
-                            {
-                                let fallback = start_activity_body(
-                                    &job.device,
-                                    job.pane,
-                                    &job.state.minimal(),
-                                );
-                                r = post(&agent, &job.device, "/v1/activity", &fallback);
+                            if !use_minimal {
+                                if r.is_ok() {
+                                    strict_relay_until = None;
+                                } else if matches!(r, Err(PostError::BadRequest(_)))
+                                    && job.state.has_enrichment()
+                                {
+                                    let fallback = start_activity_body(
+                                        &job.device,
+                                        job.pane,
+                                        &job.state.minimal(),
+                                    );
+                                    r = post(&agent, &job.device, "/v1/activity", &fallback);
+                                    if r.is_ok() {
+                                        strict_relay_until =
+                                            Some(std::time::Instant::now() + STRICT_RELAY_TTL);
+                                    }
+                                }
                             }
                             store.check_start(
                                 &job.device,
@@ -623,25 +643,38 @@ impl Pusher {
                                 r,
                             );
                         } else {
+                            let first_state = if use_minimal {
+                                job.state.minimal()
+                            } else {
+                                job.state.clone()
+                            };
                             let body = activity_body(
                                 &job.device,
                                 &job.token,
                                 job.pane,
-                                &job.state,
+                                &first_state,
                                 job.end,
                             );
                             let mut r = post(&agent, &job.device, "/v1/activity", &body);
-                            if matches!(r, Err(PostError::BadRequest(_)))
-                                && job.state.has_enrichment()
-                            {
-                                let fallback = activity_body(
-                                    &job.device,
-                                    &job.token,
-                                    job.pane,
-                                    &job.state.minimal(),
-                                    job.end,
-                                );
-                                r = post(&agent, &job.device, "/v1/activity", &fallback);
+                            if !use_minimal {
+                                if r.is_ok() {
+                                    strict_relay_until = None;
+                                } else if matches!(r, Err(PostError::BadRequest(_)))
+                                    && job.state.has_enrichment()
+                                {
+                                    let fallback = activity_body(
+                                        &job.device,
+                                        &job.token,
+                                        job.pane,
+                                        &job.state.minimal(),
+                                        job.end,
+                                    );
+                                    r = post(&agent, &job.device, "/v1/activity", &fallback);
+                                    if r.is_ok() {
+                                        strict_relay_until =
+                                            Some(std::time::Instant::now() + STRICT_RELAY_TTL);
+                                    }
+                                }
                             }
                             store.check_activity(&job.device, &job.token, job.generation, r);
                         }
@@ -1851,11 +1884,17 @@ pub fn activity_state(info: &thurm_proto::PaneInfo) -> Option<ActivityState> {
     } else {
         None
     };
-    let detail = agent
-        .message
-        .as_deref()
-        .map(|m| clean_activity_detail(m, &agent.name))
-        .filter(|d| !d.is_empty() && d != &title);
+    // Never forward permission prompt text through the relay; the iOS app reads verbatim
+    // permission requests directly from the daemon over SSH/Tailscale.
+    let detail = if status == "permission" {
+        None
+    } else {
+        agent
+            .message
+            .as_deref()
+            .map(|m| clean_activity_detail(m, &agent.name))
+            .filter(|d| !d.is_empty() && d != &title)
+    };
     Some(ActivityState {
         agent: agent.name.clone(),
         status: status.to_owned(),
@@ -6426,10 +6465,18 @@ mod tests {
         let waiting = activity_state(&info).unwrap();
         assert_eq!(waiting.status, "needs_input");
         assert_eq!(waiting.blocked_kind.as_deref(), Some("question"));
+
+        // Permission status never forwards agent.message as detail over the relay.
+        info.agent.as_mut().unwrap().permission = Some(42);
+        info.agent.as_mut().unwrap().message = Some("Bash: rm -rf /tmp/secret".into());
+        let perm = activity_state(&info).unwrap();
+        assert_eq!(perm.status, "permission");
+        assert_eq!(perm.permission, Some(42));
+        assert_eq!(perm.detail, None);
     }
 
     #[test]
-    fn activity_post_falls_back_to_minimal_payload_on_400_from_older_relay() {
+    fn activity_post_falls_back_to_minimal_payload_on_400_and_remembers_strict_relay() {
         use std::io::{Read as _, Write as _};
 
         let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6437,7 +6484,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
 
         let server = std::thread::spawn(move || {
-            for attempt in 0..2 {
+            for attempt in 0..3 {
                 let (mut conn, _) = ln.accept().unwrap();
                 let mut raw = Vec::new();
                 let mut buf = [0u8; 4096];
@@ -6506,11 +6553,21 @@ mod tests {
             progress_state: Some("normal".into()),
             ..Default::default()
         };
-        p.follow("d1", 1, "aa11".into(), Some(enriched)).unwrap();
+        p.follow("d1", 1, "aa11".into(), Some(enriched.clone()))
+            .unwrap();
 
         let first: serde_json::Value =
             serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
         let second: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+
+        // Subsequent enriched update skips the 400 probe and posts minimal() directly.
+        let mut next = enriched;
+        next.status = "done".into();
+        next.turn_seconds = Some(42);
+        p.agent_changed(1, Some(next), &[]);
+
+        let third: serde_json::Value =
             serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
         server.join().unwrap();
 
@@ -6520,6 +6577,9 @@ mod tests {
         assert!(second["state"].get("added").is_none());
         assert_eq!(second["state"]["agent"], "Claude Code");
         assert_eq!(second["state"]["status"], "working");
+        assert!(third["state"].get("branch").is_none());
+        assert!(third["state"].get("turn_seconds").is_none());
+        assert_eq!(third["state"]["status"], "done");
 
         p.settle();
         drop(p);
