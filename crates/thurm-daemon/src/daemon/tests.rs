@@ -5356,6 +5356,69 @@ fn hello_advertises_push_caps_and_tailnet_client_can_set_push_rules() {
 }
 
 #[test]
+fn push_enabled_by_default_without_configured_relay_and_opt_out_disables() {
+    let dir = std::env::temp_dir().join(format!("thurm-push-default-on-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let cfg = Config::default();
+    assert!(cfg.push.enabled);
+    assert!(cfg.push.relay.is_empty());
+
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+
+    // Default config allows an authenticated phone to register its HTTPS relay with no
+    // host-side `[push] relay` configuration.
+    let ok = daemon
+        .dispatch(
+            &client,
+            Request::RegisterPushDevice {
+                device: "dev-default".into(),
+                relay: "https://push.example.net".into(),
+                secret: "s".repeat(64),
+                host: "studio".into(),
+                name: "iPhone".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(ok, Response::Ok), "{ok:?}");
+
+    // Explicitly opting out (`[push] enabled = false`) refuses new registrations.
+    let mut disabled_cfg = Config::default();
+    disabled_cfg.push.enabled = false;
+    let disabled_daemon = Daemon::new(
+        disabled_cfg,
+        dir.join("s2.sock"),
+        dir.join("state2"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client2, _rx2) = disabled_daemon.add_client();
+    let err = disabled_daemon
+        .dispatch(
+            &client2,
+            Request::RegisterPushDevice {
+                device: "dev-off".into(),
+                relay: "https://push.example.net".into(),
+                secret: "s".repeat(64),
+                host: "studio".into(),
+                name: "iPhone".into(),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("push notifications are off") && err.contains("[push] enabled = false"),
+        "{err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn is_ssh_daemon_peer_matches_only_sshd_executables() {
     assert!(is_ssh_daemon_executable(Path::new("/usr/sbin/sshd")));
     assert!(is_ssh_daemon_executable(Path::new(

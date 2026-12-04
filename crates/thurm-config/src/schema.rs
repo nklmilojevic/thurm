@@ -602,16 +602,29 @@ impl AiConfig {
     }
 }
 
-/// Push notifications to the iOS app. The phone registers with `relay` (handed to it in the
-/// pairing code, with `code`) and gives each daemon its device id and secret; the daemon then
-/// posts agent notices there. Off while `relay` is empty.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+/// Push notifications to paired phones. While `enabled` is true, any authenticated paired
+/// phone may register its HTTPS push relay with the daemon (`RegisterPushDevice`); setting
+/// `relay` (and optional `code`) is only needed to advertise a custom relay in pairing codes
+/// or trust a local HTTP loopback relay.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct PushConfig {
-    /// Base URL of the push relay, e.g. `https://push.example.net`.
+    /// Allow paired phones to register for agent push notifications and Live Activity updates.
+    pub enabled: bool,
+    /// Optional custom push relay URL, e.g. `https://push.example.net`.
     pub relay: String,
-    /// Registration code the relay asks of new devices (put in the pairing code).
+    /// Optional registration code the custom relay asks of new devices (put in the pairing code).
     pub code: String,
+}
+
+impl Default for PushConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            relay: String::new(),
+            code: String::new(),
+        }
+    }
 }
 
 /// Serving the daemon over Tailscale through the `thurm-tailnet` helper: as an embedded node with
