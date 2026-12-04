@@ -92,7 +92,7 @@
             pname = "thurm-tailnet";
             inherit version;
             src = ./tailnet;
-            vendorHash = "sha256-sD2uEhvN31Af1mR8nWlSk+gGm28IKpptou1letvaRh0=";
+            vendorHash = "sha256-R4DhYfEhBNUHEP4zjUDIYY3NTPHSbHAWuQTlfRMIJ/A=";
             subPackages = [ "cmd/thurm-tailnet" ];
             env.CGO_ENABLED = 0;
             ldflags = [
