@@ -312,8 +312,8 @@ fn coalesce_reads(reads: &mut Vec<ReadJob>, pane: PaneId, seq: u64, devices: Vec
 /// - `Pusher::settle` clones queues under `workers`, drops `workers`, then locks `relay.sending`.
 /// - Never acquire `devices` or `workers` under `relay.inner`.
 pub struct Pusher {
-    /// `[push] relay` is set: off, nothing is registered or sent. The relay workers check it
-    /// before each post, so what was queued before push went off is dropped.
+    /// `[push] enabled` is true: while false, nothing is registered or sent. The relay workers
+    /// check it before each post, so what was queued before push went off is dropped.
     enabled: Arc<AtomicBool>,
     /// Number of currently registered devices (updated under `devices` lock).
     device_count: Arc<AtomicUsize>,
@@ -434,8 +434,8 @@ impl Pusher {
         self.device_count.load(Ordering::Acquire) > 0
     }
 
-    /// `[push] relay` is set. While it is empty, push is off: registrations are refused and
-    /// devices registered earlier get nothing.
+    /// `[push] enabled`. While false, push is off: registrations are refused and devices
+    /// registered earlier get nothing.
     pub fn set_enabled(&self, enabled: bool) {
         self.enabled.store(enabled, Ordering::Release);
         if !enabled {
@@ -670,7 +670,7 @@ impl Pusher {
         allow_local_http: bool,
     ) -> Result<(), String> {
         if !self.enabled() {
-            return Err("push notifications are off on this host ([push] relay is empty)".into());
+            return Err("push notifications are off on this host ([push] enabled = false)".into());
         }
         let configured = self.configured_relay.lock().clone();
         validate_relay_with(&device.relay, Some(&configured), allow_local_http)?;
@@ -736,7 +736,7 @@ impl Pusher {
     /// `device`.
     pub fn set_rules(&self, device: &str, rules: thurm_proto::PushRules) -> Result<(), String> {
         if !self.enabled() {
-            return Err("push notifications are off on this host ([push] relay is empty)".into());
+            return Err("push notifications are off on this host ([push] enabled = false)".into());
         }
         let mut devices = self.devices.lock();
         let Some(idx) = devices.iter().position(|d| d.device == device) else {
@@ -981,7 +981,7 @@ impl Pusher {
         state: Option<ActivityState>,
     ) -> Result<(), String> {
         if !self.enabled() {
-            return Err("push notifications are off on this host ([push] relay is empty)".into());
+            return Err("push notifications are off on this host ([push] enabled = false)".into());
         }
         if token.is_empty() || token.len() > 400 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
             return Err("bad activity token".into());

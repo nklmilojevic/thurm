@@ -399,6 +399,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("programs.detect", "Detect programs", Kind::Bool),
     ("programs.names", "Show program names", Kind::Bool),
     ("programs.define", "Custom programs", Kind::Table),
+    ("push.enabled", "Allow phone push notifications", Kind::Bool),
     ("push.relay", "Push relay", Kind::Text),
     ("push.code", "Push relay code", Kind::Text),
     ("tailscale.enabled", "Serve over Tailscale", Kind::Bool),
