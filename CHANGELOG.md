@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.34.1 - 2026-12-04
+
+This release gives thurm TLS connections a hybrid post-quantum key exchange. No action is needed to keep working.
+
+### Other changes
+
+- thurm now uses the `aws-lc-rs` crypto library for its TLS connections. The new library helps protect data against future quantum computers.
+
 ## v0.34.0 - 2026-12-03
 
 Thurm adds per-device push rules, opt-in mobile features, and Direct SSH login. It also fixes layout sync on macOS and display flashes in multi-pane tabs.
