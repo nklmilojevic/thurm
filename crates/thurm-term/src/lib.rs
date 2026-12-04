@@ -13,5 +13,6 @@ pub mod vt;
 
 pub use mode::TermMode;
 pub use terminal::{
-    AttachSnapshot, ClientView, EngineConfig, MouseOutcome, Snapshot, TermEvent, Terminal,
+    AttachSnapshot, ClientView, EngineConfig, MouseOutcome, ScrollHint, Snapshot, TermEvent,
+    Terminal,
 };

@@ -71,6 +71,17 @@ pub fn compose(model: &Model, p: &PaneView) -> Frame {
         cursor = cursor_at(model.cursor.0 as i32, model.cursor.1 as i32, text_rows);
     }
 
+    let mut scroll_hint = p
+        .grid
+        .and_then(|g| model.scroll_hint_for(g))
+        .and_then(|mut h| {
+            h.top = h.top.min(text_rows);
+            h.bottom = h.bottom.min(text_rows);
+            h.left = h.left.min(p.cols);
+            h.right = h.right.min(p.cols);
+            (h.top < h.bottom && h.left < h.right && h.delta != 0).then_some(h)
+        });
+
     // The message grid: rows from `msg_row` of the editor, which is this pane's size.
     if p.current
         && let Some(mg) = model.msg_grid
@@ -78,6 +89,13 @@ pub fn compose(model: &Model, p: &PaneView) -> Frame {
     {
         let top = model.msg_row.clamp(0, p.rows as i64) as i32;
         let visible = (p.rows as i32 - top).min(msg.rows as i32).max(0) as u16;
+        if visible > 0
+            && let Some(h) = scroll_hint
+            && top < h.bottom as i32
+            && (top + visible as i32) > h.top as i32
+        {
+            scroll_hint = None;
+        }
         blit(
             &mut frame,
             msg,
@@ -108,6 +126,13 @@ pub fn compose(model: &Model, p: &PaneView) -> Frame {
         if p.skip.contains(&fg) {
             continue;
         }
+        if let Some(h) = scroll_hint {
+            let overlaps_row = at.row < h.bottom as i32 && (at.row + g.rows as i32) > h.top as i32;
+            let overlaps_col = at.col < h.right as i32 && (at.col + g.cols as i32) > h.left as i32;
+            if overlaps_row && overlaps_col {
+                scroll_hint = None;
+            }
+        }
         blit(&mut frame, g, at.row, at.col, p.rows, &resolve, Some(()));
         if model.cursor_grid == fg {
             cursor = cursor_at(
@@ -118,6 +143,7 @@ pub fn compose(model: &Model, p: &PaneView) -> Frame {
         }
     }
 
+    frame.scroll_hint = scroll_hint;
     mend_wide(&mut frame);
     if !model.busy {
         let mode = model.mode_info();
@@ -542,5 +568,119 @@ mod tests {
         };
         let card = compose_card(&m, 3, 1, &group);
         assert_eq!(rows(&card), ["top"]);
+    }
+
+    #[test]
+    fn compose_emits_scroll_hint_clamped_to_text_rows_and_suppresses_over_floats_and_edits() {
+        use rmpv::Value;
+
+        let mut m = Model::default();
+        m.apply_redraw(&[Value::Array(vec![
+            Value::from("grid_resize"),
+            Value::Array(vec![Value::from(2), Value::from(10), Value::from(6)]),
+        ])]);
+        // Viewport scrolled down 3 lines (`grid_scroll` rows = +3 -> ScrollHint delta = -3).
+        m.apply_redraw(&[
+            Value::Array(vec![
+                Value::from("grid_scroll"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(0),
+                    Value::from(6),
+                    Value::from(0),
+                    Value::from(10),
+                    Value::from(3),
+                    Value::from(0),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_viewport"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(1000),
+                    Value::from(3),
+                    Value::from(9),
+                    Value::from(3),
+                    Value::from(0),
+                    Value::from(50),
+                    Value::from(3),
+                ]),
+            ]),
+        ]);
+
+        let status = vec![FrameCell::default(); 10];
+        let view = PaneView {
+            cols: 10,
+            rows: 6,
+            grid: Some(2),
+            current: true,
+            status: Some(&status),
+            skip: &[],
+        };
+        // text_rows = 6 - 2 = 4 (excludes statusline + message line).
+        let frame = compose(&m, &view);
+        assert_eq!(
+            frame.scroll_hint,
+            Some(crate::cell::ScrollHint {
+                top: 0,
+                bottom: 4,
+                left: 0,
+                right: 10,
+                delta: -3,
+            })
+        );
+
+        // An overlapping float suppresses the scroll hint so the float never shifts.
+        m.grids.insert(9, grid(&["pop"]));
+        m.wins.insert(
+            9,
+            Win {
+                win: 2000,
+                kind: WinKind::Float(FloatPos {
+                    anchor: "NW".into(),
+                    anchor_grid: 2,
+                    row: 1.0,
+                    col: 2.0,
+                    focusable: true,
+                    zindex: 50,
+                    compindex: 0,
+                    screen: None,
+                }),
+            },
+        );
+        assert_eq!(compose(&m, &view).scroll_hint, None);
+        m.wins.remove(&9);
+        m.grids.remove(&9);
+        m.clear_pending_scrolls();
+
+        // An in-buffer edit (`grid_scroll` with `win_viewport` `scroll_delta == 0`) suppresses hint.
+        m.apply_redraw(&[
+            Value::Array(vec![
+                Value::from("grid_scroll"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(1),
+                    Value::from(4),
+                    Value::from(0),
+                    Value::from(10),
+                    Value::from(1),
+                    Value::from(0),
+                ]),
+            ]),
+            Value::Array(vec![
+                Value::from("win_viewport"),
+                Value::Array(vec![
+                    Value::from(2),
+                    Value::from(1000),
+                    Value::from(3),
+                    Value::from(9),
+                    Value::from(4),
+                    Value::from(0),
+                    Value::from(49),
+                    Value::from(0),
+                ]),
+            ]),
+        ]);
+        assert_eq!(compose(&m, &view).scroll_hint, None);
     }
 }

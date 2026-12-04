@@ -3233,3 +3233,59 @@ fn attach_snapshot_roundtrips_rich_state_and_alt_screen() {
     copy_alt.advance(b"\x1b[?1049l");
     assert_eq!(copy_alt.cursor_point(), t.cursor_point());
 }
+
+#[test]
+fn osc7502_scroll_hint_parses_forwards_clamps_and_clears() {
+    let mut daemon = term(40, 20);
+    let mut copy = term(40, 20);
+    let mut view = ClientView::new();
+    let mut copy_view = ClientView::new();
+
+    // Prime initial full frame on both copies.
+    let fwd0 = daemon.advance_forward(b"\x1b[?1049hhello");
+    copy.advance(&fwd0);
+    assert!(daemon.snapshot(1, &mut view).unwrap().scroll_hint.is_none());
+    assert!(copy.snapshot(1, &mut copy_view).unwrap().scroll_hint.is_none());
+
+    // Valid scroll hint: parsed on daemon AND forwarded to copy.
+    let fwd1 = daemon.advance_forward(b"\x1b]7502;scroll;1;18;0;40;-3\x1b\\");
+    assert!(fwd1.windows(b"7502;".len()).any(|w| w == b"7502;"));
+    copy.advance(&fwd1);
+    let s1 = daemon.snapshot(1, &mut view).unwrap();
+    let cs1 = copy.snapshot(1, &mut copy_view).unwrap();
+    let expected = ScrollHint {
+        seq: 1,
+        top: 1,
+        bottom: 18,
+        left: 0,
+        right: 40,
+        delta: -3,
+    };
+    assert_eq!(s1.scroll_hint, Some(expected));
+    assert_eq!(cs1.scroll_hint, Some(expected));
+    // Re-taking snapshot with no new output must not re-emit the same hint.
+    assert!(daemon.snapshot(1, &mut view).is_none());
+
+    // Out-of-bounds hint clamps to screen dimensions; malformed / zero-delta / oversized ignored.
+    let fwd2 = daemon.advance_forward(
+        b"\x1b]7502;scroll;0;99;0;99;2\x1b\\\x1b]7502;scroll;0;10;0;10;0\x1b\\\x1b]7502;bogus\x07",
+    );
+    copy.advance(&fwd2);
+    let s2 = daemon.snapshot(1, &mut view).unwrap();
+    assert_eq!(
+        s2.scroll_hint,
+        Some(ScrollHint {
+            seq: 2,
+            top: 0,
+            bottom: 20,
+            left: 0,
+            right: 40,
+            delta: 2,
+        })
+    );
+
+    // Exiting alt screen clears pending hint; resizing also clears it.
+    daemon.advance(b"\x1b]7502;scroll;0;10;0;40;1\x1b\\\x1b[?1049l");
+    let s3 = daemon.snapshot(1, &mut view).unwrap();
+    assert!(s3.scroll_hint.is_none());
+}

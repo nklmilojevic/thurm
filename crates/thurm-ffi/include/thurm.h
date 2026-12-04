@@ -425,6 +425,13 @@ typedef struct {
     int32_t shift;
     /* A history line above the viewport is available (thurm_grid_peek). */
     bool has_peek;
+    /* Optional explicit TUI scroll-region hint (OSC 7502). `scroll_hint_seq` is 0 when none. */
+    uint64_t scroll_hint_seq;
+    uint16_t scroll_hint_top;
+    uint16_t scroll_hint_bottom;
+    uint16_t scroll_hint_left;
+    uint16_t scroll_hint_right;
+    int16_t scroll_hint_delta;
 } thurm_grid_info;
 
 enum {

@@ -192,12 +192,24 @@ pub struct Cursor {
 
 /// Everything a pane shows: `rows` lines of exactly `cols` cells, and the cursor if it is in
 /// this pane.
+/// Exact sub-region scroll hint emitted via private OSC 7502 for smooth GPU easing.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct ScrollHint {
+    pub top: u16,
+    pub bottom: u16,
+    pub left: u16,
+    pub right: u16,
+    /// Positive = content moved down (scrolled up); negative = content moved up (scrolled down).
+    pub delta: i16,
+}
+
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Frame {
     pub cols: u16,
     pub rows: u16,
     pub lines: Vec<Vec<FrameCell>>,
     pub cursor: Option<Cursor>,
+    pub scroll_hint: Option<ScrollHint>,
 }
 
 impl Frame {
@@ -218,6 +230,7 @@ impl Frame {
                 rows as usize
             ],
             cursor: None,
+            scroll_hint: None,
         }
     }
 

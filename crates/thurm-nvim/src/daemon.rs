@@ -1755,6 +1755,7 @@ impl Daemon {
                 let _ = self.tx.send(Msg::HelperGone(p.id));
             }
         }
+        self.model.clear_pending_scrolls();
     }
 }
 

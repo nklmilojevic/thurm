@@ -743,6 +743,31 @@ final class ColorAdjuster: MacOSMainActor {
 
 // MARK: - Renderer
 
+/// One vacated row captured from the previous snapshot to fill the exposed top/bottom edge
+/// while a TUI scroll band eases back to zero.
+struct BandScrollEdgeRow: Sendable {
+    /// Grid row index where this vacated row sits before applying `offsetY`
+    /// (`< topRow` when easing downward, `>= bottomRow` when easing upward).
+    var row: Int
+    var cells: [thurm_cell]
+    var clusters: [Int: String]
+}
+
+/// Clipped sub-region vertical pixel offset for smooth-easing TUI scrolls (used on iOS;
+/// `nil` on macOS so desktop rendering takes the unchanged single-pass path).
+struct BandScrollParams: Sendable {
+    /// Row range `[topRow, bottomRow)` shifted vertically by `offsetY` inside its clip rect.
+    var topRow: Int
+    var bottomRow: Int
+    /// Column range `[leftCol, rightCol)` shifted vertically (`0..<cols` for full width).
+    var leftCol: Int
+    var rightCol: Int
+    /// Vertical pixel offset applied to the band (`> 0` shifts downward, `< 0` upward).
+    var offsetY: Float
+    /// Vacated rows from the previous snapshot drawn into the exposed edge inside the clip rect.
+    var edgeRows: [BandScrollEdgeRow] = []
+}
+
 /// Everything besides the grid that affects a frame.
 struct RenderParams: MacOSMainActor {
     var pane: PaneKey
@@ -778,6 +803,8 @@ struct RenderParams: MacOSMainActor {
     var backgroundInLayer = false
     /// Optional cursor shape override (`CursorShapeCode.*`); nil uses the terminal's own shape.
     var cursorShapeOverride: UInt8? = nil
+    /// Optional clipped sub-region vertical scroll easing for TUI apps (iOS).
+    var bandScroll: BandScrollParams? = nil
     #if os(macOS)
     var onSubmit: (@MainActor (_ commands: MTLCommandBuffer, _ drawable: any CAMetalDrawable) -> Void)? = nil
     #else
@@ -785,10 +812,17 @@ struct RenderParams: MacOSMainActor {
     #endif
 }
 
+private enum DrawClip {
+    case full
+    case grid
+    case band
+}
+
 private struct DrawSegment {
     var start: Int
     var count: Int
     var texture: MTLTexture?
+    var clip: DrawClip = .grid
 }
 
 /// Process-shared Kitty image texture budget and cache shared across all `TerminalRenderer`s.
@@ -1289,6 +1323,11 @@ final class TerminalRenderer: MacOSMainActor {
     private var glyphQuads: [QuadInstance] = []
     private var decorations: [QuadInstance] = []
     private var cursorOver: [QuadInstance] = []
+    private var bandBackgrounds: [QuadInstance] = []
+    private var bandCursorUnder: [QuadInstance] = []
+    private var bandGlyphQuads: [QuadInstance] = []
+    private var bandDecorations: [QuadInstance] = []
+    private var bandCursorOver: [QuadInstance] = []
     private var overlay: [QuadInstance] = []
 
     private struct RowHoverSpan: Equatable {
@@ -1388,6 +1427,11 @@ final class TerminalRenderer: MacOSMainActor {
         glyphQuads.removeAll(keepingCapacity: true)
         decorations.removeAll(keepingCapacity: true)
         cursorOver.removeAll(keepingCapacity: true)
+        bandBackgrounds.removeAll(keepingCapacity: true)
+        bandCursorUnder.removeAll(keepingCapacity: true)
+        bandGlyphQuads.removeAll(keepingCapacity: true)
+        bandDecorations.removeAll(keepingCapacity: true)
+        bandCursorOver.removeAll(keepingCapacity: true)
         overlay.removeAll(keepingCapacity: true)
         allQuads.removeAll(keepingCapacity: true)
         segments.removeAll(keepingCapacity: true)
@@ -1446,6 +1490,50 @@ final class TerminalRenderer: MacOSMainActor {
         return (full, clip)
     }
 
+    /// Clamps a clipped TUI scroll-band scissor rect strictly inside
+    /// `(0...drawableWidth, 0...drawableHeight)` using overflow-safe arithmetic.
+    nonisolated static func bandScissorRect(viewportWidth: Int, viewportHeight: Int,
+                                            drawableWidth: Int, drawableHeight: Int,
+                                            padX: Int, padY: Int,
+                                            cellWidth: Int, cellHeight: Int,
+                                            leftCol: Int, rightCol: Int,
+                                            topRow: Int, bottomRow: Int) -> MTLScissorRect {
+        let dw = max(0, drawableWidth)
+        let dh = max(0, drawableHeight)
+        let maxW = min(max(0, viewportWidth), dw)
+        let maxH = min(max(0, viewportHeight), dh)
+        guard cellWidth > 0, cellHeight > 0, leftCol < rightCol, topRow < bottomRow else {
+            return MTLScissorRect(x: 0, y: 0, width: 0, height: 0)
+        }
+        func clampCoord(_ base: Int, _ idx: Int, _ step: Int, _ limit: Int) -> Int {
+            let prod = idx.multipliedReportingOverflow(by: step)
+            if prod.overflow { return idx >= 0 ? limit : 0 }
+            let sum = base.addingReportingOverflow(prod.partialValue)
+            if sum.overflow { return prod.partialValue >= 0 ? limit : 0 }
+            return max(0, min(sum.partialValue, limit))
+        }
+        let x0 = clampCoord(padX, leftCol, cellWidth, maxW)
+        let x1 = max(x0, clampCoord(padX, rightCol, cellWidth, maxW))
+        let y0 = clampCoord(padY, topRow, cellHeight, maxH)
+        let y1 = max(y0, clampCoord(padY, bottomRow, cellHeight, maxH))
+        return MTLScissorRect(x: x0, y: y0, width: x1 - x0, height: y1 - y0)
+    }
+
+    private func resolvedBandScroll(_ p: RenderParams) -> BandScrollParams? {
+        guard snapshot.valid, p.scrollY == 0, var band = p.bandScroll else { return nil }
+        let rounded = band.offsetY.rounded()
+        guard rounded != 0 else { return nil }
+        let cols = snapshot.cols
+        let rows = snapshot.rows
+        band.topRow = max(0, min(rows, band.topRow))
+        band.bottomRow = max(band.topRow, min(rows, band.bottomRow))
+        band.leftCol = max(0, min(cols, band.leftCol))
+        band.rightCol = max(band.leftCol, min(cols, band.rightCol))
+        guard band.topRow < band.bottomRow, band.leftCol < band.rightCol else { return nil }
+        band.offsetY = rounded
+        return band
+    }
+
     @discardableResult
     func draw(layer: CAMetalLayer, params p: RenderParams) -> Bool {
         guard let ctx = MetalContext.shared else { return false }
@@ -1494,21 +1582,31 @@ final class TerminalRenderer: MacOSMainActor {
         // Assemble all quads into one buffer, in paint order.
         allQuads.removeAll(keepingCapacity: true)
         segments.removeAll(keepingCapacity: true)
-        func append(_ quads: [QuadInstance], texture: MTLTexture? = nil) {
+        func append(_ quads: [QuadInstance], texture: MTLTexture? = nil, clip: DrawClip = .grid) {
             guard !quads.isEmpty else { return }
-            segments.append(DrawSegment(start: allQuads.count, count: quads.count, texture: texture))
+            segments.append(DrawSegment(start: allQuads.count, count: quads.count, texture: texture, clip: clip))
             allQuads.append(contentsOf: quads)
         }
-        append(backgrounds)
-        append(cursorUnder)
-        let (below, above) = imageQuads(p, device: ctx.device)
-        for (quad, tex) in below { append([quad], texture: tex) }
-        append(glyphQuads)
-        append(decorations)
-        for (quad, tex) in above { append([quad], texture: tex) }
-        append(cursorOver)
+        let activeBand = resolvedBandScroll(p)
+        append(backgrounds, clip: .grid)
+        append(cursorUnder, clip: .grid)
+        let imgs = imageQuads(p, device: ctx.device, activeBand: activeBand)
+        for (quad, tex) in imgs.below { append([quad], texture: tex, clip: .grid) }
+        append(glyphQuads, clip: .grid)
+        append(decorations, clip: .grid)
+        for (quad, tex) in imgs.above { append([quad], texture: tex, clip: .grid) }
+        append(cursorOver, clip: .grid)
+        if activeBand != nil {
+            append(bandBackgrounds, clip: .band)
+            append(bandCursorUnder, clip: .band)
+            for (quad, tex) in imgs.bandBelow { append([quad], texture: tex, clip: .band) }
+            append(bandGlyphQuads, clip: .band)
+            append(bandDecorations, clip: .band)
+            for (quad, tex) in imgs.bandAbove { append([quad], texture: tex, clip: .band) }
+            append(bandCursorOver, clip: .band)
+        }
         let overlayStart = segments.count
-        append(overlay)
+        append(overlay, clip: .full)
 
         encoder.setRenderPipelineState(ctx.pipeline)
         encoder.setViewport(MTLViewport(originX: 0, originY: 0,
@@ -1539,9 +1637,31 @@ final class TerminalRenderer: MacOSMainActor {
                                               padY: p.padY,
                                               scrollY: snapshot.valid ? p.scrollY : 0,
                                               gridHeight: snapshot.valid ? snapshot.rows * p.shaper.cellHeight : 0)
+                let bandRect: MTLScissorRect
+                if let band = activeBand {
+                    bandRect = Self.bandScissorRect(viewportWidth: p.viewportWidth,
+                                                    viewportHeight: p.viewportHeight,
+                                                    drawableWidth: drawableWidth,
+                                                    drawableHeight: drawableHeight,
+                                                    padX: p.padX,
+                                                    padY: p.padY,
+                                                    cellWidth: p.shaper.cellWidth,
+                                                    cellHeight: p.shaper.cellHeight,
+                                                    leftCol: band.leftCol,
+                                                    rightCol: band.rightCol,
+                                                    topRow: band.topRow,
+                                                    bottomRow: band.bottomRow)
+                } else {
+                    bandRect = rects.clip
+                }
                 for (i, seg) in segments.enumerated() {
                     if i == overlayStart { encoder.setRenderPipelineState(ctx.coverPipeline) }
-                    let scissor = i >= overlayStart ? rects.full : rects.clip
+                    let scissor: MTLScissorRect
+                    switch seg.clip {
+                    case .full: scissor = rects.full
+                    case .grid: scissor = rects.clip
+                    case .band: scissor = bandRect
+                    }
                     guard scissor.width > 0, scissor.height > 0 else { continue }
                     encoder.setScissorRect(scissor)
                     encoder.setVertexBufferOffset(seg.start * stride, index: 0)
@@ -1591,6 +1711,11 @@ final class TerminalRenderer: MacOSMainActor {
         glyphQuads.removeAll(keepingCapacity: true)
         decorations.removeAll(keepingCapacity: true)
         cursorOver.removeAll(keepingCapacity: true)
+        bandBackgrounds.removeAll(keepingCapacity: true)
+        bandCursorUnder.removeAll(keepingCapacity: true)
+        bandGlyphQuads.removeAll(keepingCapacity: true)
+        bandDecorations.removeAll(keepingCapacity: true)
+        bandCursorOver.removeAll(keepingCapacity: true)
         overlay.removeAll(keepingCapacity: true)
 
         let vw = Float(p.viewportWidth)
@@ -1973,24 +2098,102 @@ final class TerminalRenderer: MacOSMainActor {
             }
         }
 
+        let activeBand = resolvedBandScroll(p)
+
         if !fractionalScrollY {
-            for r in 0..<rows {
-                let rowY = padY + Float(r) * fch + scrollY
-                let row = cachedRows[r]
-                for var q in row.backgrounds {
-                    q.rect.y += rowY
-                    backgrounds.append(q)
+            if let band = activeBand {
+                let bandOffsetY = band.offsetY
+                let partialWidth = band.leftCol > 0 || band.rightCol < cols
+                if partialWidth {
+                    let bx = padX + Float(band.leftCol) * fcw
+                    let by = padY + Float(band.topRow) * fch
+                    let bw = Float(band.rightCol - band.leftCol) * fcw
+                    let bh = Float(band.bottomRow - band.topRow) * fch
+                    bandBackgrounds.append(QuadInstance(
+                        rect: SIMD4<Float>(bx, by, bw, bh),
+                        color: rgba(info.background, p.opacity),
+                        kind: QuadKind.solid
+                    ))
                 }
-                for var q in row.glyphs {
-                    q.rect.y += rowY
-                    glyphQuads.append(q)
+                for r in 0..<rows {
+                    let row = cachedRows[r]
+                    let inBand = r >= band.topRow && r < band.bottomRow
+                    if !inBand || partialWidth {
+                        let rowY = padY + Float(r) * fch
+                        for var q in row.backgrounds {
+                            q.rect.y += rowY
+                            backgrounds.append(q)
+                        }
+                        for var q in row.glyphs {
+                            q.rect.y += rowY
+                            glyphQuads.append(q)
+                        }
+                        for var q in row.decorations {
+                            q.rect.y += rowY
+                            decorations.append(q)
+                        }
+                    }
+                    if inBand {
+                        let shiftedY = padY + Float(r) * fch + bandOffsetY
+                        for var q in row.backgrounds {
+                            q.rect.y += shiftedY
+                            bandBackgrounds.append(q)
+                        }
+                        for var q in row.glyphs {
+                            q.rect.y += shiftedY
+                            bandGlyphQuads.append(q)
+                        }
+                        for var q in row.decorations {
+                            q.rect.y += shiftedY
+                            bandDecorations.append(q)
+                        }
+                    }
+                    if !row.valid {
+                        cachedRows[r].clear()
+                    }
                 }
-                for var q in row.decorations {
-                    q.rect.y += rowY
-                    decorations.append(q)
+                for edge in band.edgeRows where edge.cells.count == cols {
+                    let edgeY = padY + Float(edge.row) * fch + bandOffsetY
+                    edge.cells.withUnsafeBufferPointer { edgeCells in
+                        _ = buildRowQuads(
+                            row: edge.row,
+                            rowCells: edgeCells,
+                            clusters: edge.clusters,
+                            cols: cols,
+                            info: info,
+                            shaper: shaper,
+                            padX: padX,
+                            y: edgeY,
+                            blockCursor: false,
+                            cursorRow: -1,
+                            cursorCol: -1,
+                            hoverLink: 0,
+                            hoverSpan: nil,
+                            into: &bandBackgrounds,
+                            into: &bandGlyphQuads,
+                            into: &bandDecorations
+                        )
+                    }
                 }
-                if !row.valid {
-                    cachedRows[r].clear()
+            } else {
+                for r in 0..<rows {
+                    let rowY = padY + Float(r) * fch + scrollY
+                    let row = cachedRows[r]
+                    for var q in row.backgrounds {
+                        q.rect.y += rowY
+                        backgrounds.append(q)
+                    }
+                    for var q in row.glyphs {
+                        q.rect.y += rowY
+                        glyphQuads.append(q)
+                    }
+                    for var q in row.decorations {
+                        q.rect.y += rowY
+                        decorations.append(q)
+                    }
+                    if !row.valid {
+                        cachedRows[r].clear()
+                    }
                 }
             }
         }
@@ -2004,41 +2207,61 @@ final class TerminalRenderer: MacOSMainActor {
             let cursorRGB = (info.cursor_color & kNoColor) != 0 ? fallback : info.cursor_color
             let color = rgba(cursorRGB)
             let x = padX + Float(cursorCol) * fcw
-            let y = padY + Float(cursorRow) * fch + scrollY
+            let cursorInBand = activeBand.map {
+                cursorRow >= $0.topRow && cursorRow < $0.bottomRow
+                    && cursorCol >= $0.leftCol && cursorCol < $0.rightCol
+            } ?? false
+            let y = padY + Float(cursorRow) * fch + scrollY + (cursorInBand ? (activeBand?.offsetY ?? 0) : 0)
             let w = info.cursor_wide ? fcw * 2 : fcw
             let t = Float(max(1, p.cursorThickness))
             switch shape {
             case CursorShapeCode.block:
-                cursorUnder.append(QuadInstance(rect: SIMD4<Float>(x, y, w, fch), color: color, kind: QuadKind.solid))
+                let quad = QuadInstance(rect: SIMD4<Float>(x, y, w, fch), color: color, kind: QuadKind.solid)
+                if cursorInBand { bandCursorUnder.append(quad) } else { cursorUnder.append(quad) }
             case CursorShapeCode.beam:
-                cursorOver.append(QuadInstance(rect: SIMD4<Float>(x, y, t, fch), color: color, kind: QuadKind.solid))
+                let quad = QuadInstance(rect: SIMD4<Float>(x, y, t, fch), color: color, kind: QuadKind.solid)
+                if cursorInBand { bandCursorOver.append(quad) } else { cursorOver.append(quad) }
             case CursorShapeCode.underline:
-                cursorOver.append(QuadInstance(rect: SIMD4<Float>(x, y + fch - t, w, t), color: color,
-                                               kind: QuadKind.solid))
+                let quad = QuadInstance(rect: SIMD4<Float>(x, y + fch - t, w, t), color: color,
+                                        kind: QuadKind.solid)
+                if cursorInBand { bandCursorOver.append(quad) } else { cursorOver.append(quad) }
             default:
                 let b = max(1, (t / 2).rounded())
-                cursorOver.append(QuadInstance(rect: SIMD4<Float>(x, y, w, b), color: color, kind: QuadKind.solid))
-                cursorOver.append(QuadInstance(rect: SIMD4<Float>(x, y + fch - b, w, b), color: color,
-                                               kind: QuadKind.solid))
-                cursorOver.append(QuadInstance(rect: SIMD4<Float>(x, y, b, fch), color: color, kind: QuadKind.solid))
-                cursorOver.append(QuadInstance(rect: SIMD4<Float>(x + w - b, y, b, fch), color: color,
-                                               kind: QuadKind.solid))
+                let quads = [
+                    QuadInstance(rect: SIMD4<Float>(x, y, w, b), color: color, kind: QuadKind.solid),
+                    QuadInstance(rect: SIMD4<Float>(x, y + fch - b, w, b), color: color,
+                                 kind: QuadKind.solid),
+                    QuadInstance(rect: SIMD4<Float>(x, y, b, fch), color: color, kind: QuadKind.solid),
+                    QuadInstance(rect: SIMD4<Float>(x + w - b, y, b, fch), color: color,
+                                 kind: QuadKind.solid),
+                ]
+                if cursorInBand {
+                    bandCursorOver.append(contentsOf: quads)
+                } else {
+                    cursorOver.append(contentsOf: quads)
+                }
             }
         }
     }
 
     // MARK: Images
 
-    private func imageQuads(_ p: RenderParams, device: MTLDevice)
-        -> ([(QuadInstance, MTLTexture)], [(QuadInstance, MTLTexture)]) {
+    private struct ImageQuadBatches {
         var below: [(QuadInstance, MTLTexture)] = []
         var above: [(QuadInstance, MTLTexture)] = []
+        var bandBelow: [(QuadInstance, MTLTexture)] = []
+        var bandAbove: [(QuadInstance, MTLTexture)] = []
+    }
+
+    private func imageQuads(_ p: RenderParams, device: MTLDevice,
+                            activeBand: BandScrollParams?) -> ImageQuadBatches {
+        var batches = ImageQuadBatches()
         let now = nowProvider()
         defer {
             // Evict textures of images not shown for a while (only this renderer's).
             imageCache.prune(owner: ownerID, now: now, grace: Self.imageGrace)
         }
-        guard snapshot.valid, !snapshot.images.isEmpty else { return (below, above) }
+        guard snapshot.valid, !snapshot.images.isEmpty else { return batches }
         let cw = Float(p.shaper.cellWidth)
         let ch = Float(p.shaper.cellHeight)
         // Everything placed this draw is in use before any texture is admitted, so making room
@@ -2073,20 +2296,33 @@ final class TerminalRenderer: MacOSMainActor {
                 : placement.cols > 0 ? Float(placement.cols) * cw : srcW
             let dstH = placement.dst_h > 0 ? Float(placement.dst_h)
                 : placement.rows > 0 ? Float(placement.rows) * ch : srcH
+            let inBand = activeBand.map { band in
+                let row = Int(placement.row)
+                let col = Int(placement.col)
+                return row >= band.topRow && row < band.bottomRow
+                    && col >= band.leftCol && col < band.rightCol
+            } ?? false
             let x = Float(p.padX) + Float(placement.col) * cw + Float(placement.x_offset)
-            let y = Float(p.padY) + Float(placement.row) * ch + Float(placement.y_offset) + p.scrollY
+            let y = Float(p.padY) + Float(placement.row) * ch + Float(placement.y_offset)
+                + p.scrollY + (inBand ? (activeBand?.offsetY ?? 0) : 0)
             let u0 = Float(placement.src_x) * scaleX
             let v0 = Float(placement.src_y) * scaleY
             let quad = QuadInstance(rect: SIMD4<Float>(x, y, dstW, dstH),
                                     uv: SIMD4<Float>(u0, v0, u0 + srcW * scaleX, v0 + srcH * scaleY),
                                     color: SIMD4<Float>(1, 1, 1, 1), kind: QuadKind.image)
-            if placement.z < 0 {
-                below.append((quad, tex))
+            if inBand {
+                if placement.z < 0 {
+                    batches.bandBelow.append((quad, tex))
+                } else {
+                    batches.bandAbove.append((quad, tex))
+                }
+            } else if placement.z < 0 {
+                batches.below.append((quad, tex))
             } else {
-                above.append((quad, tex))
+                batches.above.append((quad, tex))
             }
         }
-        return (below, above)
+        return batches
     }
 
     internal func imageEntry(for image: UInt32, pane key: PaneKey, device: MTLDevice,
