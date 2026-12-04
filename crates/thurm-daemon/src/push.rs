@@ -6108,12 +6108,28 @@ mod tests {
 
     #[test]
     fn http_agent_initiates_tls_handshake_with_configured_provider() {
-        use std::io::Read as _;
+        use std::io::{ErrorKind, Read as _};
+        use std::time::Instant;
 
         let ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        ln.set_nonblocking(true).unwrap();
         let addr = ln.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            let (mut conn, _) = ln.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut conn = loop {
+                match ln.accept() {
+                    Ok((conn, _)) => break conn,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for client TLS connection"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("accept failed: {e}"),
+                }
+            };
+            conn.set_nonblocking(false).unwrap();
             let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
             let mut header = [0u8; 2];
             let n = conn.read(&mut header).unwrap_or(0);
