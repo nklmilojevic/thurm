@@ -5780,6 +5780,7 @@ fn passive_ui_and_windowless_ui_are_ignored_for_layout_routing_but_still_receive
             &caller,
             Request::CreatePane(CreatePane {
                 command: Some(vec!["cat".into()]),
+                hold: true,
                 ..Default::default()
             }),
         )
@@ -5953,6 +5954,7 @@ fn passive_ui_and_windowless_ui_are_ignored_for_layout_routing_but_still_receive
         );
     }
 
+    daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -5988,6 +5990,7 @@ fn versioned_layout_cas_and_self_echo_suppression() {
             &client_a,
             Request::CreatePane(CreatePane {
                 command: Some(vec!["cat".into()]),
+                hold: true,
                 ..Default::default()
             }),
         )
@@ -6151,6 +6154,7 @@ fn versioned_layout_cas_and_self_echo_suppression() {
     let restored: Layout = serde_json::from_str(&json.unwrap()).unwrap();
     assert_eq!(restored.windows[0].tabs[0].title.as_deref(), Some("three"));
 
+    daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
