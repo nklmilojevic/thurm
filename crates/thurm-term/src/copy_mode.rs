@@ -560,8 +560,10 @@ impl CopyMode {
         search_origin: Option<CopyPoint>,
         recompute_search: bool,
     ) {
-        self.cursor = cursor;
-        self.preferred_col = cursor.col;
+        if cursor != self.cursor {
+            self.cursor = cursor;
+            self.preferred_col = cursor.col;
+        }
         self.viewport_top_row = viewport_top_row;
         if drop_selection {
             self.selection = None;
@@ -2997,5 +2999,57 @@ mod tests {
             feed_term(&mut tc, &chars("ggv$y")),
             CopyOutcome::Yank("e\u{0301} 👍🏽 ok".to_owned())
         );
+    }
+
+    #[test]
+    fn vertical_resize_shrink_preserves_selection_and_zero_scrollback_eviction_updates_search() {
+        // 1. Vertical-only resize shrink (same cols) must NOT drop an untouched selection on row 0.
+        let mut t = term(20, 10);
+        t.advance(b"keep-me\r\nsecond");
+        t.enter_copy_mode();
+        feed_term(&mut t, &chars("gg0v3l"));
+        assert!(t.copy_mode().unwrap().selection_kind().is_some());
+        t.resize(thurm_proto::PaneSize {
+            cols: 20,
+            rows: 5,
+            cell_width: 10,
+            cell_height: 20,
+        });
+        assert!(
+            t.copy_mode().unwrap().selection_kind().is_some(),
+            "vertical-only shrink must keep untouched row-0 selection"
+        );
+        assert_eq!(
+            t.copy_mode_key(CopyKey::Char('y')),
+            CopyOutcome::Yank("keep".to_owned())
+        );
+
+        // 2. With scrollback: 0 and cursor anchored at row 0, evicting row 0 must still recompute
+        // active search matches so row 1's match shifts onto row 0 instead of staying stale.
+        let cfg = crate::EngineConfig {
+            scrollback: 0,
+            ..Default::default()
+        };
+        let mut t0 = crate::Terminal::new(
+            thurm_proto::PaneSize {
+                cols: 20,
+                rows: 3,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            cfg,
+        );
+        t0.advance(b"top\r\nbar-hit\r\nend");
+        t0.enter_copy_mode();
+        feed_term(&mut t0, &chars("/bar"));
+        assert_eq!(t0.copy_mode_key(CopyKey::Enter), CopyOutcome::Handled);
+        feed_term(&mut t0, &chars("gg0"));
+        assert_eq!(t0.copy_mode().unwrap().cursor(), CopyPoint::new(0, 0));
+        assert_eq!(t0.copy_mode_view().unwrap().visible_matches[0].start.row, 1);
+
+        t0.advance(b"\r\nnew");
+        let view = t0.copy_mode_view().unwrap();
+        assert_eq!(view.visible_matches.len(), 1);
+        assert_eq!(view.visible_matches[0].start.row, 0);
     }
 }

@@ -458,10 +458,12 @@ struct CopyModeSession {
     viewport_pin: Option<vt::Tracked>,
     anchor_pin: Option<vt::Tracked>,
     search_origin_pin: Option<vt::Tracked>,
-    /// Tracks the last row prior to a VT mutation so top-eviction count is known even when
-    /// libghostty-vt clamps pinned cells on row 0 (`scrollback: 0`).
+    /// Tracks a stable reference row prior to a VT mutation so top-eviction count is known even
+    /// when libghostty-vt clamps pinned cells on row 0 (`scrollback: 0`).
     ref_pin: Option<vt::Tracked>,
+    ref_row: Option<usize>,
     last_cols: usize,
+    last_rows: usize,
     last_total_rows: usize,
 }
 
@@ -1877,6 +1879,11 @@ impl Terminal {
                 }
             }
             let fm = cv.focused_match.map(conv);
+            if let Some(fm_val) = fm
+                && !m.contains(&fm_val)
+            {
+                m.push(fm_val);
+            }
             (None, m, fm, spans)
         } else {
             (
@@ -3249,16 +3256,24 @@ impl Terminal {
 
     fn build_copy_session(&self, mode: CopyMode) -> CopyModeSession {
         let total = self.total_rows();
-        let ref_pin = total
-            .checked_sub(1)
-            .and_then(|r| self.track_copy_point(CopyPoint::new(r, 0)));
+        let history = self.vt.history();
+        let ref_row = if history > 0 {
+            Some(history - 1)
+        } else if self.scroll_region.is_none() {
+            total.checked_sub(1)
+        } else {
+            None
+        };
+        let ref_pin = ref_row.and_then(|r| self.track_copy_point(CopyPoint::new(r, 0)));
         CopyModeSession {
             cursor_pin: self.track_copy_point(mode.cursor()),
             viewport_pin: self.track_copy_point(CopyPoint::new(mode.viewport_top_row(), 0)),
             anchor_pin: mode.selection_anchor().and_then(|a| self.track_copy_point(a)),
             search_origin_pin: mode.search_origin().and_then(|o| self.track_copy_point(o)),
             ref_pin,
+            ref_row,
             last_cols: self.cols,
+            last_rows: self.rows,
             last_total_rows: total,
             mode,
         }
@@ -3283,11 +3298,13 @@ impl Terminal {
         let old_top = session.mode.viewport_top_row();
         let old_anchor = session.mode.selection_anchor();
         let new_total = self.total_rows();
-        let evicted = if self.cols == session.last_cols && session.last_total_rows > 0 {
-            let old_ref = session.last_total_rows - 1;
+        let evicted = if self.cols == session.last_cols
+            && self.rows == session.last_rows
+            && let Some(old_ref) = session.ref_row
+        {
             match session.ref_pin.as_ref().and_then(|p| p.screen_point()) {
                 Some((_, y)) => old_ref.saturating_sub(y as usize),
-                None => session.last_total_rows,
+                None => old_ref + 1,
             }
         } else {
             0
@@ -3349,7 +3366,9 @@ impl Terminal {
         };
 
         let recompute_search = self.cols != session.last_cols
+            || self.rows != session.last_rows
             || new_total != session.last_total_rows
+            || evicted > 0
             || cursor_changed
             || top_changed
             || anchor_changed;
