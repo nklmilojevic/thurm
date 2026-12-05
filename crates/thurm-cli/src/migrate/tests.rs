@@ -1365,3 +1365,69 @@ fn auto_scan_detects_multiple_tools_without_env_mutation() {
     assert_eq!(cfg.colors.theme.as_deref(), Some("nord"));
     assert_eq!(cfg.terminal.scrollback, 12000);
 }
+
+#[test]
+fn wezterm_unclosed_long_string_utf8_and_paren_adjust_pane_size() {
+    let dir = TempDir::new("wezterm-long");
+    let src1 = dir.join("unclosed_utf8.lua");
+    std::fs::write(&src1, "config.term = [[éa").unwrap();
+    let out1 = dir.join("out1.toml");
+    let r1 = execute_migration_with_dirs(
+        &MigrateArgs {
+            from: FromTool::Wezterm,
+            path: Some(src1),
+            output: Some(out1),
+            apply: false,
+            dry_run: true,
+            overwrite: false,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!r1.settings.iter().any(|s| s.key == "terminal.term"));
+
+    let src2 = dir.join("unclosed_ascii.lua");
+    std::fs::write(&src2, "config.term = [[hello").unwrap();
+    let out2 = dir.join("out2.toml");
+    let r2 = execute_migration_with_dirs(
+        &MigrateArgs {
+            from: FromTool::Wezterm,
+            path: Some(src2),
+            output: Some(out2),
+            apply: false,
+            dry_run: true,
+            overwrite: false,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!r2.settings.iter().any(|s| s.key == "terminal.term"));
+
+    let src3 = dir.join("adjust.lua");
+    std::fs::write(
+        &src3,
+        "config.keys = { { key = 'h', mods = 'CMD|SHIFT', action = act.AdjustPaneSize({ 'Left', 5 }) } }\n",
+    )
+    .unwrap();
+    let out3 = dir.join("out3.toml");
+    let r3 = execute_migration_with_dirs(
+        &MigrateArgs {
+            from: FromTool::Wezterm,
+            path: Some(src3),
+            output: Some(out3),
+            apply: false,
+            dry_run: true,
+            overwrite: false,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        r3.keybindings
+            .iter()
+            .any(|k| k.chord == "cmd+shift+h" && k.action == "resize_left")
+    );
+}

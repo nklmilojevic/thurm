@@ -165,7 +165,12 @@ fn match_long_bracket(bytes: &[u8]) -> Option<(usize, usize)> {
     }
 }
 
-fn skip_long_bracket(src: &str, start: usize, eq_count: usize, header_len: usize) -> usize {
+fn find_long_bracket_end(
+    src: &str,
+    start: usize,
+    eq_count: usize,
+    header_len: usize,
+) -> Option<usize> {
     let bytes = src.as_bytes();
     let mut i = start + header_len;
     while i < bytes.len() {
@@ -174,11 +179,15 @@ fn skip_long_bracket(src: &str, start: usize, eq_count: usize, header_len: usize
             && bytes[i + 1..i + 1 + eq_count].iter().all(|&b| b == b'=')
             && bytes[i + 1 + eq_count] == b']'
         {
-            return i + 2 + eq_count;
+            return Some(i + 2 + eq_count);
         }
         i += 1;
     }
-    bytes.len()
+    None
+}
+
+fn skip_long_bracket(src: &str, start: usize, eq_count: usize, header_len: usize) -> usize {
+    find_long_bracket_end(src, start, eq_count, header_len).unwrap_or(src.len())
 }
 
 fn strip_lua_comments(src: &str) -> String {
@@ -530,7 +539,7 @@ fn parse_lua_string(expr: &str) -> Option<String> {
     let s = expr.trim();
     let bytes = s.as_bytes();
     if let Some((eq, hdr)) = match_long_bracket(bytes) {
-        let end = skip_long_bracket(s, 0, eq, hdr);
+        let end = find_long_bracket_end(s, 0, eq, hdr)?;
         if end == s.len() && end >= hdr + 2 + eq {
             let content = &s[hdr..end - (2 + eq)];
             return Some(content.strip_prefix('\n').unwrap_or(content).to_owned());
@@ -819,7 +828,7 @@ fn map_wezterm_action(expr: &str) -> Option<&'static str> {
             }
         }
         "AdjustPaneSize" => {
-            let inner = unwrap_lua_arg(arg_expr);
+            let inner = unwrap_lua_arg(unwrap_lua_arg(arg_expr));
             let first = split_top_level_delims(inner, b",;").into_iter().next()?;
             let dir = parse_lua_string(first)?;
             match dir.as_str() {

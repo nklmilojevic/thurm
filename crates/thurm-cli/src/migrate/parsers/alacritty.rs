@@ -65,10 +65,12 @@ pub fn parse(text: &str) -> Result<ParsedMigration, String> {
         if let Some(cursor) = colors.get("cursor").and_then(toml::Value::as_table) {
             if let Some(c) = cursor.get("cursor").and_then(toml::Value::as_str)
                 && c != "CellForeground"
+                && c != "CellBackground"
             {
                 out.set_color("colors.cursor", c);
             }
             if let Some(t) = cursor.get("text").and_then(toml::Value::as_str)
+                && t != "CellForeground"
                 && t != "CellBackground"
             {
                 out.set_color("colors.cursor_text", t);
