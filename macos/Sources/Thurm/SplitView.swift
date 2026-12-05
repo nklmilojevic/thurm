@@ -357,9 +357,15 @@ final class TabContentView: NSView {
         return super.hitTest(point)
     }
 
+    /// Safe-area insets of the destination host used while pre-sizing a detached
+    /// `TabContentView` right before `addSubview`, so terminals compute their exact
+    /// final grid size on `viewDidMoveToWindow()` instead of sending a spurious
+    /// titlebar-less resize first.
+    var preMountSafeAreaInsets: NSEdgeInsets?
+
     /// `bounds` minus the safe-area insets (the titlebar and tab bar sit on top of the rest).
     var paneArea: NSRect {
-        var inset = safeAreaInsets
+        var inset = window != nil ? safeAreaInsets : (preMountSafeAreaInsets ?? safeAreaInsets)
         if fullHeight { inset.top = 0 }
         return NSRect(x: bounds.minX + inset.left, y: bounds.minY + inset.top,
                       width: max(0, bounds.width - inset.left - inset.right),

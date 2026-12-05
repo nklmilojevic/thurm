@@ -766,6 +766,11 @@ final class SessionManager: NSObject, CoreDelegate {
             c.window?.makeKeyAndOrderFront(nil)
         }
         t.content.focus(id)
+        if activate {
+            for paneId in t.content.visiblePaneIds {
+                t.content.views[paneId]?.invalidatePresentedFrame()
+            }
+        }
         c.sidebar?.reload()
         if activate { NSApp.activate() }
     }
@@ -862,14 +867,22 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func appDidBecomeActive() {
         SecureInput.shared.setAppActive(true)
-        for c in liveControllers { c.content.focusedView?.reportFocus() }
+        for c in liveControllers {
+            c.content.focusedView?.reportFocus()
+            for paneId in c.content.visiblePaneIds {
+                c.content.views[paneId]?.invalidatePresentedFrame()
+            }
+        }
         focusChanged()
     }
 
     func appDidResignActive() {
         clipboardSpool.cancel()
         SecureInput.shared.setAppActive(false)
-        for c in liveControllers { c.content.focusedView?.reportFocus() }
+        for c in liveControllers {
+            c.content.focusedView?.reportFocus()
+            c.content.focusedView?.needsRender = true
+        }
         refreshLockBadges()
     }
 }

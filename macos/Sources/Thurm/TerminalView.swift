@@ -306,7 +306,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         // translucent panes clear transparent over `layer.backgroundColor`.
         layer.isOpaque = cfg.opacity >= 1.0
         layer.backgroundColor = colorFromRGB(cfg.theme.background, alpha: cfg.opacity).cgColor
-        layer.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+        layer.colorspace = CGColorSpace(name: cfg.displayP3 ? CGColorSpace.displayP3 : CGColorSpace.sRGB)
         layer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
         // On a size change (splits, window resize) keep the last frame unscaled at the top
         // left until the next one is drawn, instead of stretching it to the new bounds.
@@ -753,6 +753,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         }
     }
 
+    /// Forces the next render pass to present a fresh Metal drawable even if grid state is
+    /// unchanged (e.g. after app activation, Space transitions, or notification focus).
+    func invalidatePresentedFrame() {
+        lastDrawnStamp = nil
+        needsRender = true
+        wakeLink()
+    }
+
     @objc private func windowKeyStateChanged(_ note: Notification) {
         windowNotificationCount += 1
         reportFocus()
@@ -762,10 +770,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     @objc private func windowOcclusionChanged(_ note: Notification) {
         windowNotificationCount += 1
         // WindowServer can reclaim CAMetalLayer backing surfaces while a window is occluded
-        // (Space switch, minimize, display sleep). Clearing `lastDrawnStamp` ensures the pane
-        // presents a fresh drawable on return even if no new PTY output arrived.
-        if window?.occlusionState.contains(.visible) == false {
-            lastDrawnStamp = nil
+        // or across Space switches. Clearing `lastDrawnStamp` on occlusion transitions and
+        // marking dirty on becoming visible ensures a fresh drawable is presented even if
+        // no new PTY output arrived or the non-visible edge was coalesced.
+        lastDrawnStamp = nil
+        if window?.occlusionState.contains(.visible) == true {
+            needsRender = true
         }
         refreshSubscription()
     }
@@ -1169,13 +1179,21 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         if layer.presentsWithTransaction != needsTransaction {
             layer.presentsWithTransaction = needsTransaction
         }
+        // Configure `isOpaque` and `colorspace` BEFORE acquiring/presenting a drawable:
+        // `CAMetalLayer.nextDrawable()` allocates surfaces using the layer's current
+        // properties, and mutating `colorspace` *after* `drawable.present()` invalidates
+        // the drawable pool and can leave the pane blank until the next frame. Roll back
+        // if `draw()` fails (e.g. `nextDrawable()` returns nil) so layer state stays
+        // consistent with the previously presented drawable.
+        let previousOpaque = layer.isOpaque
+        let previousColorspace = layer.colorspace
+        if opaqueChanged {
+            layer.isOpaque = opaqueLayer
+        }
+        if colorspaceChanged {
+            layer.colorspace = CGColorSpace(name: space)
+        }
         if renderer.draw(layer: layer, params: params) {
-            if opaqueChanged {
-                layer.isOpaque = opaqueLayer
-            }
-            if colorspaceChanged {
-                layer.colorspace = CGColorSpace(name: space)
-            }
             if surfaceColorChanged {
                 // A submitted image can reach the compositor after its new bounds. This fill
                 // always covers those bounds, so an expanding pane never exposes the window's
@@ -1198,6 +1216,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
                 Perf.shared.rendered(pane: pane, start: perfStart, generation: generation)
             }
         } else {
+            if opaqueChanged {
+                layer.isOpaque = previousOpaque
+            }
+            if colorspaceChanged {
+                layer.colorspace = previousColorspace
+            }
             needsRender = true
         }
 
