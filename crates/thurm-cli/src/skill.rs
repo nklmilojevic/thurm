@@ -282,8 +282,9 @@ pub fn session_context(pane: PaneId, cli: Option<&Path>, name_session: bool) -> 
          ```text\nTHURM_PANE_ID={pane}\n```\n\n\
          `thurm` commands act on this pane by default; pass `--pane ID` for another. The user \
          may be looking at a different pane. Use `thurm` to open tabs and splits, run long \
-         commands in their own pane, read other panes' output, and wait for commands or other \
-         agents. The thurm skill has the guide; if it isn't installed, run `thurm skill show`.\n"
+         commands in their own pane, read other panes' output, wait for commands or other \
+         agents, and track multi-step plans in the live todo checklist (`thurm todo`). The \
+         thurm skill has the guide; if it isn't installed, run `thurm skill show`.\n"
     );
     if name_session {
         out.push_str(
@@ -445,6 +446,7 @@ mod tests {
         assert!(STUB.starts_with("---\nname: thurm\n"));
         assert!(STUB.contains("thurm-stub:"));
         assert!(STUB.contains("thurm skill show"));
+        assert!(STUB.contains("thurm todo"));
         assert!(GUIDE.starts_with("# Driving Thurm"));
     }
 
@@ -452,6 +454,7 @@ mod tests {
     fn session_context_names_the_pane() {
         let text = session_context(42, None, false);
         assert!(text.contains("THURM_PANE_ID=42"));
+        assert!(text.contains("thurm todo"));
         assert!(text.contains("thurm skill show"));
         assert!(!text.contains("thurm agent title"));
         assert!(!text.contains("isn't on PATH"));
