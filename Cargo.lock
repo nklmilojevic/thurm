@@ -2708,10 +2708,12 @@ dependencies = [
  "base64",
  "clap",
  "clap_complete",
+ "dirs",
  "futures-util",
  "libc",
  "parking_lot 0.13.0",
  "qrcode",
+ "serde",
  "serde_json",
  "signal-hook",
  "thurm-client",
@@ -2721,6 +2723,8 @@ dependencies = [
  "thurm-term",
  "tokio",
  "tokio-tungstenite",
+ "toml",
+ "toml_edit",
 ]
 
 [[package]]

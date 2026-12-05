@@ -13,6 +13,7 @@ mod events;
 mod ext;
 mod hook_pgrp;
 mod layouts;
+mod migrate;
 mod pair;
 mod remote;
 mod skill;
@@ -652,6 +653,9 @@ enum Cmd {
         #[arg(required = true, num_args = 2.., value_name = "SOURCE... DEST")]
         paths: Vec<String>,
     },
+    /// Migrate settings, colors, fonts, and keybindings from Ghostty, Alacritty, Kitty,
+    /// tmux, WezTerm, iTerm2, or Zellij into Thurm's config.toml.
+    Migrate(migrate::MigrateArgs),
 }
 
 fn main() -> ExitCode {
@@ -1070,6 +1074,7 @@ fn run(cli: Cli) -> R {
                 | Cmd::Theme { .. }
                 | Cmd::Set { .. }
                 | Cmd::Reload
+                | Cmd::Migrate(_)
         ) {
             return Err(
                 "--remote works with commands that talk to a daemon's panes \
@@ -1224,6 +1229,7 @@ fn run(cli: Cli) -> R {
         }
         Cmd::Hooks { action, agent } => hooks_cmd(&action, agent.as_deref(), json),
         Cmd::Skill { action } => skill::run(action, json),
+        Cmd::Migrate(args) => migrate::run(args, json),
         Cmd::Theme { spec: None } => {
             let cfg = thurm_config::Config::load()?;
             let current = cfg.theme_spec();
@@ -2505,6 +2511,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Skill { .. }
         | Cmd::Clip { .. }
         | Cmd::Cp { .. }
+        | Cmd::Migrate(_)
         | Cmd::Theme { spec: None } => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
