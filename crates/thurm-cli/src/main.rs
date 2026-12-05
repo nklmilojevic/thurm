@@ -14,6 +14,7 @@ mod ext;
 mod hook_pgrp;
 mod layouts;
 mod migrate;
+mod open;
 mod pair;
 mod remote;
 mod skill;
@@ -643,6 +644,20 @@ enum Cmd {
         #[command(subcommand)]
         action: clip::ClipCmd,
     },
+    /// Open a URL or file in the Thurm app showing this pane (also on a remote host, with
+    /// automatic `localhost` port forwarding). Run as `thurm-open`, thurm acts as a single-word
+    /// opener suitable for `$BROWSER=thurm-open`.
+    Open {
+        /// Pane to associate with the open (default: current `$THURM_PANE_ID`, except with `--remote`).
+        #[arg(short, long)]
+        pane: Option<PaneId>,
+        /// Prefer Leaf when available on the pane's host.
+        #[arg(long)]
+        leaf: bool,
+        /// URLs or file paths to open.
+        #[arg(required = true)]
+        targets: Vec<String>,
+    },
     /// Copy files between this machine and a remote host: a host's file is NAME:PATH (`~` and
     /// relative paths are under the home directory there). Several files go into a folder.
     Cp {
@@ -662,6 +677,9 @@ fn main() -> ExitCode {
     let mut args = std::env::args_os();
     if let Some(argv0) = args.next() {
         let rest: Vec<std::ffi::OsString> = args.collect();
+        if let Some(code) = open::run_as_tool(&argv0, &rest) {
+            return code;
+        }
         if let Some(code) = clip::run_as_tool(&argv0, rest) {
             return code;
         }
@@ -1718,6 +1736,11 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         Cmd::Agent { action } => return agent::run(c, action, json),
         Cmd::Action { action } => return ext::action(c, action, json),
         Cmd::Plugin { action } => return ext::plugin(c, action, json, remote),
+        Cmd::Open {
+            pane,
+            leaf,
+            targets,
+        } => return open::run(c, pane, leaf, &targets, json, remote.is_some()),
         Cmd::Todo(args) => return todo::run(c, args, json),
         Cmd::List => {
             let panes = list(c)?;

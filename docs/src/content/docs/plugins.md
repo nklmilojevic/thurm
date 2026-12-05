@@ -140,6 +140,7 @@ prints it and exits with 1.
 | `thurm.ui.toast(text, pane)` | A short message over a pane |
 | `thurm.ui.pick{title, placeholder, items, allow_other}` | The user picks an item (a string, or a table with `title`, `detail` and optional `search_text`); returns it and its index, or `(text, nil)` when `allow_other` is true and the user submitted typed text, or `nil` |
 | `thurm.ui.input{title, placeholder, value}`, `thurm.ui.confirm{title, body, ok, cancel}` | A line of text, or yes or no |
+| `thurm.ui.open(target, {pane, leaf})` | Opens a URL (`https://...`, `http://...`, `file://...`) or host file path in the calling Thurm app (including remote clients, with automatic `localhost` port forwarding); returns `true` when opened or `false` if cancelled |
 | `thurm.exec(argv, {cwd, env, stdin, timeout})` | Runs a program to its end through your login shell; `ok`, `code`, `stdout`, `stderr`, `timed_out`. A string runs with `sh -c` |
 | `thurm.after(s, fn)`, `thurm.every(s, fn)`, `thurm.sleep(s)` | Timers; the first two return a handle with `cancel()` (a plugin may have 4096 set at a time) |
 | `thurm.fail(message)` | Stops with a message for the user, without the file and line an error adds |
@@ -351,6 +352,7 @@ JSON.
 | `ui.toast` | `{text, pane}` | |
 | `ui.pick` | `{title, placeholder, items: [{id, title, detail, search_text}], allow_other}` | `{index, id}`, `{text}` (with `allow_other`), or null |
 | `ui.input`, `ui.confirm` | `{title, placeholder, value}`, `{title, body, ok, cancel}` | The text or null; true or false |
+| `ui.open` | `{target, pane?, leaf?}` | `{opened: true\|false}` |
 | `exec` | `{argv, cwd, env, stdin, timeout_ms}` | `{ok, code, signal, stdout, stderr, timed_out}` |
 | `log` | `{level, message}` | |
 | `plugins.list` | | `[{name, kind, state, version, path, error, actions}]` |

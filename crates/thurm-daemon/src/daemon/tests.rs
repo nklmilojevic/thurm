@@ -7159,12 +7159,130 @@ fn remote_ext_ui_cannot_invoke_local_desktop_app_actions() {
         thurm_proto::ext::method::ACTIONS_REGISTER,
         thurm_proto::ext::method::PLUGINS_DISABLE,
         thurm_proto::ext::method::PANES_OPEN,
+        thurm_proto::ext::method::UI_OPEN,
     ] {
         let e = daemon
             .ext_call(&remote_app, forbidden, serde_json::json!({}))
             .unwrap_err();
         assert!(e.contains("tailnet"), "{forbidden}: {e}");
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ui_open_routes_to_last_focused_remote_client_and_rejects_legacy_null_reply() {
+    let dir = std::env::temp_dir().join(format!("thurm-ui-open-routing-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Local desktop app and remote desktop app are both connected and both show pane 42.
+    let (local_app, rx_local) = daemon.add_client();
+    local_app.ui.store(true, Ordering::Relaxed);
+    local_app.ext.store(true, Ordering::Relaxed);
+    local_app.ext_ui.store(true, Ordering::Relaxed);
+    local_app.set_focus(42, true);
+
+    let (remote_app, rx_remote) = daemon.add_client();
+    remote_app.ui.store(true, Ordering::Relaxed);
+    remote_app.passive_ui.store(true, Ordering::Relaxed);
+    remote_app.ext.store(true, Ordering::Relaxed);
+    remote_app.remote_ext_ui.store(true, Ordering::Relaxed);
+    *remote_app.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        ..Default::default()
+    });
+    remote_app.set_focus(42, true);
+
+    // Remote desktop focused pane 42 most recently: `ui.open` for pane 42 must route to remote.
+    daemon.focus.lock().shown_by(local_app.id, 42);
+    daemon.focus.lock().shown_by(remote_app.id, 42);
+
+    let (cli, _rx_cli) = daemon.add_client();
+    cli.ext.store(true, Ordering::Relaxed);
+
+    assert_eq!(
+        daemon.open_ui_client(&cli, None, Some(42)).unwrap().id,
+        remote_app.id
+    );
+
+    // Full round-trip: `ui.open` delivers UiRequest::Open to remote_app and receives its reply.
+    let d1 = daemon.clone();
+    let cli1 = cli.clone();
+    let t1 = std::thread::spawn(move || {
+        d1.ext_call(
+            &cli1,
+            thurm_proto::ext::method::UI_OPEN,
+            serde_json::json!({
+                "target": "https://example.com/pr/1",
+                "pane": 42,
+                "leaf": true,
+            }),
+        )
+    });
+
+    let msg = rx_remote
+        .recv_timeout(Duration::from_secs(5))
+        .expect("remote app should receive ui.open");
+    assert!(
+        rx_local.try_recv().is_err(),
+        "local app must not receive ui.open when remote app last focused pane 42"
+    );
+    let ServerMessage::Event(Event::Ext { name, payload }) = msg else {
+        panic!("expected Ext event, got {msg:?}");
+    };
+    assert_eq!(name, thurm_proto::ext::notice::UI_REQUEST);
+    let req: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(req["kind"], "open");
+    assert_eq!(req["target"], "https://example.com/pr/1");
+    assert_eq!(req["pane"], 42);
+    assert_eq!(req["leaf"], true);
+
+    // Remote app answers via `ui.reply` (allowed over tailnet for remote_ext_ui).
+    daemon
+        .ext_call(
+            &remote_app,
+            thurm_proto::ext::method::UI_REPLY,
+            serde_json::json!({ "id": req["id"], "result": { "opened": true } }),
+        )
+        .unwrap();
+    assert_eq!(
+        t1.join().unwrap().unwrap(),
+        serde_json::json!({ "opened": true })
+    );
+
+    // Legacy app replying `null` (unknown UiRequest kind) surfaces a clear upgrade error.
+    let d2 = daemon.clone();
+    let cli2 = cli.clone();
+    let t2 = std::thread::spawn(move || {
+        d2.ext_call(
+            &cli2,
+            thurm_proto::ext::method::UI_OPEN,
+            serde_json::json!({ "target": "https://example.com", "pane": 42 }),
+        )
+    });
+    let msg2 = rx_remote
+        .recv_timeout(Duration::from_secs(5))
+        .expect("remote app should receive second ui.open");
+    let ServerMessage::Event(Event::Ext { payload, .. }) = msg2 else {
+        panic!("expected Ext event");
+    };
+    let req2: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    daemon
+        .ext_call(
+            &remote_app,
+            thurm_proto::ext::method::UI_REPLY,
+            serde_json::json!({ "id": req2["id"], "result": serde_json::Value::Null }),
+        )
+        .unwrap();
+    let err = t2.join().unwrap().unwrap_err();
+    assert!(err.contains("does not support ui.open"), "{err}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

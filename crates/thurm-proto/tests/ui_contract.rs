@@ -25,5 +25,6 @@ fn the_daemon_takes_the_replies_the_app_sends() {
     assert_eq!(replies[2].result.as_bool(), Some(true));
     assert!(replies[3].result.is_null());
     assert_eq!(replies[4].result["text"], "https://example.com");
+    assert_eq!(replies[5].result["opened"], true);
     assert!(replies.iter().all(|r| r.error.is_none()));
 }

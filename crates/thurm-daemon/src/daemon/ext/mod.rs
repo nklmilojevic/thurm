@@ -5,6 +5,8 @@
 pub mod registry;
 
 use std::collections::HashMap;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -31,6 +33,9 @@ const MAX_DEPTH: u32 = 16;
 
 /// How long a provider has to carry out an action, and the user to answer a picker.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Maximum byte length of a `ui.open` target URL or path.
+const MAX_OPEN_TARGET_BYTES: usize = 8192;
 
 /// A question to a client: who was asked, how deep an action it is (0 for one to the user),
 /// whether it is a port-forward request, and where the answer goes.
@@ -412,6 +417,30 @@ impl Daemon {
                 let answer =
                     self.ask_ui(client, invocation, |id| ext::UiRequest::Confirm { id, confirm })?;
                 Ok(Value::Bool(answer.as_bool().unwrap_or(false)))
+            }
+            method::UI_OPEN => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut open: ext::Open = params(p)?;
+                let pane = open.pane.or_else(|| self.focused_pane());
+                open.pane = pane;
+                open.target = self.normalize_open_target(&open.target, pane)?;
+                let app = self
+                    .open_ui_client(client, invocation, pane)
+                    .ok_or("no Thurm window is open to open it in (or the app is too old)")?;
+                let answer = self.ask(&app, client, false, |id| ext::UiRequest::Open {
+                    id,
+                    open: open.clone(),
+                })?;
+                match answer {
+                    Value::Null => Err(
+                        "the connected Thurm app does not support ui.open (update Thurm)".into(),
+                    ),
+                    Value::Bool(opened) => Ok(json!({ "opened": opened })),
+                    Value::Object(obj) if obj.get("opened").and_then(Value::as_bool).is_some() => {
+                        Ok(Value::Object(obj))
+                    }
+                    _ => Err("unexpected reply to ui.open from the Thurm app".into()),
+                }
             }
             method::EXEC => {
                 let exec: ext::Exec = params(p)?;
@@ -1615,6 +1644,50 @@ impl Daemon {
         self.ask(&app, caller, false, make)
     }
 
+    /// The app that opens a URL or file for `caller`: the app that invoked the current action
+    /// first, then the app that last focused `pane` (so a CLI command like `thurm open` in a
+    /// remote pane routes to the remote viewer even when a local app is also connected), then any
+    /// app currently showing `pane`, else [`Self::ui_client`].
+    pub(super) fn open_ui_client(
+        &self,
+        caller: &Client,
+        invocation: Option<u64>,
+        pane: Option<PaneId>,
+    ) -> Option<Arc<Client>> {
+        if let Some(origin) = self.ext_origin_ui_client(caller, invocation) {
+            return Some(origin);
+        }
+        let clients = self.ui_clients();
+        if let Some(p) = pane {
+            let last = self.focus.lock().last_client(p);
+            if let Some(id) = last
+                && let Some(c) = clients.iter().find(|c| c.id == id)
+            {
+                return Some(c.clone());
+            }
+            if let Some(target) = clients
+                .iter()
+                .filter(|c| c.active_panes.lock().focused == Some(p))
+                .min_by_key(|c| (Self::ui_client_rank(c), c.id))
+                .cloned()
+            {
+                return Some(target);
+            }
+        }
+        let focused = self.focus.lock().focused_clients();
+        Self::pick_ui_client(clients, &focused)
+    }
+
+    /// Validates `raw` and converts a host file path (no URI scheme) into a percent-encoded
+    /// `file://` URL, resolving relative paths against `pane`'s working directory.
+    fn normalize_open_target(&self, raw: &str, pane: Option<PaneId>) -> Result<String, String> {
+        let cwd = pane
+            .and_then(|pid| self.pane(pid))
+            .and_then(|p| p.state.lock().info.cwd.clone())
+            .filter(|c| !c.is_empty());
+        normalize_open_target_with(raw, cwd.as_deref())
+    }
+
     /// Sends `make(id)` to `app` and waits for its answer.
     fn ask(
         &self,
@@ -1774,6 +1847,100 @@ fn float_place(
     }
 }
 
+/// Whether `s` begins with a valid RFC 3986 URI scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`).
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Lexically normalizes an absolute path, dropping `.` segments and collapsing `..`.
+fn normalize_abs_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push("/"),
+            Component::CurDir => {}
+            Component::Normal(seg) => out.push(seg),
+            Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            Component::Prefix(p) => out.push(p.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+/// Formats an absolute Unix path as a `file://` URL with RFC 3986 percent-encoding.
+fn percent_encode_file_path(path: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = path.as_os_str().as_bytes();
+    let mut out = String::with_capacity(7 + bytes.len());
+    out.push_str("file://");
+    for &b in bytes {
+        if b == b'/' || b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn normalize_open_target_with(raw: &str, cwd: Option<&str>) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("missing target to open".into());
+    }
+    if raw.len() > MAX_OPEN_TARGET_BYTES {
+        return Err(format!(
+            "target exceeds maximum length of {MAX_OPEN_TARGET_BYTES} bytes"
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("target must not contain control characters".into());
+    }
+    if has_uri_scheme(raw) {
+        return Ok(raw.to_owned());
+    }
+    let expanded = thurm_config::expand_home(raw);
+    let abs = if expanded.is_absolute() {
+        expanded
+    } else {
+        let base = cwd.ok_or_else(|| {
+            format!("relative path {raw:?} needs a pane with a known working directory")
+        })?;
+        let base_path = Path::new(base);
+        if !base_path.is_absolute() {
+            return Err(format!("pane working directory {base:?} is not absolute"));
+        }
+        base_path.join(expanded)
+    };
+    let clean = normalize_abs_path(&abs);
+    if !clean.is_absolute() {
+        return Err(format!("cannot resolve {raw:?} to an absolute path"));
+    }
+    let url = percent_encode_file_path(&clean);
+    if url.len() > MAX_OPEN_TARGET_BYTES {
+        return Err(format!(
+            "encoded target exceeds maximum length of {MAX_OPEN_TARGET_BYTES} bytes"
+        ));
+    }
+    Ok(url)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1865,5 +2032,39 @@ mod tests {
         std::os::unix::fs::symlink(&real_a, &link_a).unwrap();
         assert!(canonical_paths_match(&link_a, &real_a));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_target_normalization_validates_urls_and_paths() {
+        assert_eq!(
+            normalize_open_target_with("https://example.com/a?b=1#c", None).unwrap(),
+            "https://example.com/a?b=1#c"
+        );
+        assert_eq!(
+            normalize_open_target_with("http://localhost:5173/app", None).unwrap(),
+            "http://localhost:5173/app"
+        );
+        assert_eq!(
+            normalize_open_target_with("mailto:user@example.com", None).unwrap(),
+            "mailto:user@example.com"
+        );
+        assert_eq!(
+            normalize_open_target_with("/tmp/a b#1%2.pdf", None).unwrap(),
+            "file:///tmp/a%20b%231%252.pdf"
+        );
+        assert_eq!(
+            normalize_open_target_with("src/../README.md", Some("/work/repo")).unwrap(),
+            "file:///work/repo/README.md"
+        );
+        assert_eq!(
+            normalize_open_target_with("src/main.rs:42", Some("/work/repo")).unwrap(),
+            "file:///work/repo/src/main.rs%3A42"
+        );
+        assert!(normalize_open_target_with("", None).is_err());
+        assert!(normalize_open_target_with("   ", None).is_err());
+        assert!(normalize_open_target_with("https://a\nb", None).is_err());
+        assert!(normalize_open_target_with("https://a\u{2028}b", None).is_err());
+        assert!(normalize_open_target_with(&"a".repeat(MAX_OPEN_TARGET_BYTES + 1), None).is_err());
+        assert!(normalize_open_target_with("notes.md", None).is_err());
     }
 }

@@ -354,6 +354,24 @@ function thurm.ui.confirm(opts)
   return call("ui.confirm", with_invocation(opts or {})) == true
 end
 
+function thurm.ui.open(target, opts)
+  check(type(target) == "string" and target ~= ""
+      and (opts == nil or type(opts) == "table"),
+    "usage: thurm.ui.open(\"https://...\", { pane = ctx.pane, leaf = false })")
+  opts = opts or {}
+  check(opts.pane == nil or (math.type(opts.pane) == "integer" and opts.pane >= 0),
+    "usage: thurm.ui.open(\"https://...\", { pane = ctx.pane, leaf = false })")
+  local r = call("ui.open", with_invocation({
+    target = target,
+    pane = opts.pane,
+    leaf = opts.leaf == true or nil,
+  }))
+  if type(r) == "table" then
+    return r.opened == true
+  end
+  return r == true
+end
+
 -- Programs and time ---------------------------------------------------------------------------
 
 function thurm.exec(argv, opts)
