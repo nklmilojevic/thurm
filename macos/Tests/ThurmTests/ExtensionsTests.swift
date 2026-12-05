@@ -849,7 +849,8 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(remoteAct.name, "leaf.open")
         XCTAssertEqual((JSON.decode(remoteAct.argsJSON) as? [String: String])?["target"], "docs/plan.md")
 
-        // GitHub PR and issue URLs route to leaf.pr; other http(s) URLs route to leaf.open.
+        // GitHub PR and issue URLs route to leaf.pr; websites prefer leaf.browser (website view)
+        // and fall back to leaf.open (reader view) when leaf.browser is unavailable.
         let prURL = try XCTUnwrap(URL(string: "https://github.com/org/repo/pull/123/files"))
         let prAct = try XCTUnwrap(LeafViewer.webLinkAction(url: prURL, hasAction: active))
         XCTAssertEqual(prAct.name, "leaf.pr")
@@ -858,16 +859,28 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(LeafViewer.webLinkAction(url: issueURL, hasAction: active)?.name, "leaf.pr")
 
         let repoURL = try XCTUnwrap(URL(string: "https://github.com/org/repo"))
-        XCTAssertEqual(LeafViewer.webLinkAction(url: repoURL, hasAction: active)?.name, "leaf.open")
+        let webAct = try XCTUnwrap(LeafViewer.webLinkAction(url: repoURL, hasAction: active))
+        XCTAssertEqual(webAct.name, "leaf.browser")
+        XCTAssertEqual((JSON.decode(webAct.argsJSON) as? [String: String])?["url"], "https://github.com/org/repo")
+
+        let readerOnly: (String) -> Bool = { $0 == "leaf.open" }
+        let fallbackAct = try XCTUnwrap(LeafViewer.webLinkAction(url: repoURL, hasAction: readerOnly))
+        XCTAssertEqual(fallbackAct.name, "leaf.open")
+        XCTAssertEqual((JSON.decode(fallbackAct.argsJSON) as? [String: String])?["target"], "https://github.com/org/repo")
 
         let browserAct = try XCTUnwrap(LeafViewer.browserAction(url: repoURL, hasAction: active))
         XCTAssertEqual(browserAct.name, "leaf.browser")
         XCTAssertEqual((JSON.decode(browserAct.argsJSON) as? [String: String])?["url"], "https://github.com/org/repo")
 
+        let readerAct = try XCTUnwrap(LeafViewer.readerAction(url: repoURL, hasAction: active))
+        XCTAssertEqual(readerAct.name, "leaf.open")
+        XCTAssertEqual((JSON.decode(readerAct.argsJSON) as? [String: String])?["target"], "https://github.com/org/repo")
+
         // Non-HTTP(S) schemes never route to Leaf web viewer; inactive hosts return nil.
         let mailto = try XCTUnwrap(URL(string: "mailto:user@example.com"))
         XCTAssertNil(LeafViewer.webLinkAction(url: mailto, hasAction: active))
         XCTAssertNil(LeafViewer.browserAction(url: mailto, hasAction: active))
+        XCTAssertNil(LeafViewer.readerAction(url: mailto, hasAction: active))
         XCTAssertNil(LeafViewer.fileAction(path: "/tmp/README.md", hasAction: inactive))
         XCTAssertNil(LeafViewer.webLinkAction(url: repoURL, hasAction: inactive))
     }
