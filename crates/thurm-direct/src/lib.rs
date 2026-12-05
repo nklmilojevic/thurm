@@ -500,6 +500,10 @@ fn serve_with_session(
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
         mosh_rt,
     });
     let server = inner.clone();
@@ -1603,6 +1607,7 @@ impl DirectIdempotencyCache {
         }
     }
 
+    #[cfg(test)]
     fn execute<F>(
         &self,
         key: String,
@@ -1612,9 +1617,24 @@ impl DirectIdempotencyCache {
     where
         F: FnOnce() -> Result<PaneId, String>,
     {
-        self.execute_at(key, fingerprint, Instant::now, create)
+        self.execute_live(key, fingerprint, |_| true, create)
     }
 
+    fn execute_live<F, L>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        is_live: L,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        L: Fn(PaneId) -> bool,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        self.execute_live_at(key, fingerprint, Instant::now, is_live, create)
+    }
+
+    #[cfg(test)]
     fn execute_at<C, F>(
         &self,
         key: String,
@@ -1626,20 +1646,61 @@ impl DirectIdempotencyCache {
         C: Fn() -> Instant,
         F: FnOnce() -> Result<PaneId, String>,
     {
-        match self.acquire_at(&key, &fingerprint, now_fn())? {
-            DirectAcquireOutcome::Cached(pane) => Ok(pane),
-            DirectAcquireOutcome::Waiter(slot) => slot.wait_timeout(self.wait_timeout),
-            DirectAcquireOutcome::Leader(slot) => {
-                let guard = DirectInFlightGuard {
-                    cache: self,
-                    key,
-                    fingerprint,
-                    slot,
-                    armed: true,
-                };
-                let result = create();
-                guard.complete(result, now_fn())
+        self.execute_live_at(key, fingerprint, now_fn, |_| true, create)
+    }
+
+    fn execute_live_at<C, F, L>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        now_fn: C,
+        is_live: L,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        C: Fn() -> Instant,
+        L: Fn(PaneId) -> bool,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        loop {
+            match self.acquire_at(&key, &fingerprint, now_fn())? {
+                DirectAcquireOutcome::Cached(pane) => {
+                    if is_live(pane) {
+                        return Ok(pane);
+                    }
+                    self.invalidate_if_pane(&key, pane);
+                }
+                DirectAcquireOutcome::Waiter(slot) => return slot.wait_timeout(self.wait_timeout),
+                DirectAcquireOutcome::Leader(slot) => {
+                    let guard = DirectInFlightGuard {
+                        cache: self,
+                        key,
+                        fingerprint,
+                        slot,
+                        armed: true,
+                    };
+                    let result = create();
+                    return guard.complete(result, now_fn());
+                }
             }
+        }
+    }
+
+    fn invalidate_pane(&self, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        inner.entries.retain(|_, entry| {
+            !matches!(entry, DirectCacheEntry::Completed { pane: p, .. } if *p == pane)
+        });
+    }
+
+    fn invalidate_if_pane(&self, key: &str, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        let matches = matches!(
+            inner.entries.get(key),
+            Some(DirectCacheEntry::Completed { pane: p, .. }) if *p == pane
+        );
+        if matches {
+            inner.entries.remove(key);
         }
     }
 
@@ -1761,6 +1822,7 @@ struct Inner {
     out: Mutex<UnixStream>,
     /// Generation-gated, bounded-concurrency state for hostname DNS lookups on `Direct::wake`.
     wake_dns: Mutex<WakeDnsState>,
+    idempotency: DirectIdempotencyCache,
     /// Always set; taken on drop.
     mosh_rt: Option<tokio::runtime::Runtime>,
 }
@@ -1916,7 +1978,6 @@ impl Inner {
 
     fn spawn_create_pane(
         self: &Arc<Self>,
-        idempotency: &Arc<DirectIdempotencyCache>,
         req_id: u64,
         req: CreatePane,
         idempotency_key: Option<String>,
@@ -1933,11 +1994,10 @@ impl Inner {
         // Starting mosh takes a few round trips: other requests go on meanwhile.
         *self.creating.lock() += 1;
         let server = self.clone();
-        let cache = idempotency.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("thurm-direct-create".into())
             .spawn(move || {
-                let result = server.create_with_idempotency(&cache, req, idempotency_key);
+                let result = server.create_with_idempotency(req, idempotency_key);
                 server.send(&ServerMessage::Response { id: req_id, result });
                 *server.creating.lock() -= 1;
                 server.created.notify_all();
@@ -1953,10 +2013,6 @@ impl Inner {
     }
 
     fn run(self: Arc<Self>, mut reader: UnixStream) {
-        let idempotency = Arc::new(DirectIdempotencyCache::new(
-            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
-            DIRECT_IDEMPOTENCY_TTL,
-        ));
         while let Ok(Some(frame)) = codec::read_frame(&mut reader) {
             let env: Envelope = match codec::decode(&frame) {
                 Ok(e) => e,
@@ -1967,14 +2023,14 @@ impl Inner {
             };
             match env.request {
                 Request::CreatePane(req) => {
-                    self.spawn_create_pane(&idempotency, env.id, req, None);
+                    self.spawn_create_pane(env.id, req, None);
                     continue;
                 }
                 Request::CreatePaneIdempotent {
                     pane,
                     idempotency_key,
                 } => {
-                    self.spawn_create_pane(&idempotency, env.id, pane, idempotency_key);
+                    self.spawn_create_pane(env.id, pane, idempotency_key);
                     continue;
                 }
                 other => {
@@ -2196,6 +2252,7 @@ impl Inner {
         let Some(pane) = self.panes.lock().remove(&id) else {
             return;
         };
+        self.idempotency.invalidate_pane(id);
         // Still starting: its worker sees the pane gone and ends what it started.
         let backend = std::mem::replace(&mut pane.lock().backend, Backend::Ended);
         if let Some((pid, origin_id)) = end_backend(backend) {
@@ -2220,7 +2277,6 @@ impl Inner {
 
     fn create_with_idempotency(
         self: &Arc<Self>,
-        cache: &DirectIdempotencyCache,
         req: CreatePane,
         idempotency_key: Option<String>,
     ) -> Result<Response, String> {
@@ -2231,8 +2287,13 @@ impl Inner {
             return Err(msg.into());
         }
         let fingerprint = DirectCreateFingerprint::from_request(&req);
-        cache
-            .execute(key, fingerprint, || self.create(req))
+        self.idempotency
+            .execute_live(
+                key,
+                fingerprint,
+                |pane| self.pane(pane).is_some(),
+                || self.create(req),
+            )
             .map(|pane| Response::PaneCreated { pane })
     }
 
@@ -2461,6 +2522,7 @@ impl Inner {
                     code: Some(code as i32),
                 });
                 self.panes.lock().remove(&id);
+                self.idempotency.invalidate_pane(id);
                 self.event(Event::PaneClosed { pane: id });
             }
             ShellEvent::Exit(None) => {
@@ -2556,6 +2618,7 @@ impl Inner {
                     code: None,
                 });
                 self.panes.lock().remove(&id);
+                self.idempotency.invalidate_pane(id);
                 self.event(Event::PaneClosed { pane: id });
             }
             MoshEvent::Status(s) => {
@@ -2640,6 +2703,10 @@ mod unit_tests {
             created: Condvar::new(),
             out: Mutex::new(theirs),
             wake_dns: Mutex::new(WakeDnsState::new()),
+            idempotency: DirectIdempotencyCache::new(
+                DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+                DIRECT_IDEMPOTENCY_TTL,
+            ),
             mosh_rt: None,
         });
         let _keep_ours = ours;
@@ -2834,6 +2901,21 @@ mod unit_tests {
         let waiter = std::thread::spawn(move || waiter_slot.wait_timeout(Duration::from_secs(5)));
         assert_eq!(guard.complete(Ok(106), t).unwrap(), 106);
         assert_eq!(waiter.join().unwrap().unwrap(), 106);
+
+        // Invalidation and defense-in-depth liveness check prevent closed-pane replay.
+        let k_live = cache
+            .execute("live-k".into(), fp.clone(), || Ok(201))
+            .unwrap();
+        assert_eq!(k_live, 201);
+        cache.invalidate_pane(201);
+        let k_recreated = cache
+            .execute("live-k".into(), fp.clone(), || Ok(202))
+            .unwrap();
+        assert_eq!(k_recreated, 202);
+        let k_stale_liveness = cache
+            .execute_live("live-k".into(), fp, |id| id != 202, || Ok(203))
+            .unwrap();
+        assert_eq!(k_stale_liveness, 203);
     }
 
     #[test]
@@ -2905,7 +2987,7 @@ mod unit_tests {
         assert_eq!(p1, p1_dup);
 
         // Reuse with different command fails explicitly.
-        let mut diff = pane_req;
+        let mut diff = pane_req.clone();
         diff.cwd = Some("/tmp".into());
         let err = client
             .request(Request::CreatePaneIdempotent {
@@ -2922,5 +3004,23 @@ mod unit_tests {
             panic!("expected Panes");
         };
         assert_eq!(panes.len(), 1);
+
+        // Closing the pane invalidates its idempotency entry so a retry creates a fresh pane.
+        let _ = client.request(Request::ClosePane { pane: p1 }).unwrap();
+        let Response::PaneCreated { pane: p2 } = client
+            .request(Request::CreatePaneIdempotent {
+                pane: pane_req,
+                idempotency_key: Some("direct-key-1".into()),
+            })
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_ne!(p2, p1);
+        let Response::Panes(panes_after) = client.request(Request::ListPanes).unwrap() else {
+            panic!("expected Panes");
+        };
+        assert_eq!(panes_after.len(), 1);
+        assert_eq!(panes_after[0].id, p2);
     }
 }

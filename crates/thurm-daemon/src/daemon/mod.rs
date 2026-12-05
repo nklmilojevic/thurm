@@ -856,6 +856,7 @@ pub(super) struct ClientSendQueue {
     non_output_msgs: Arc<AtomicUsize>,
     unflushed: Arc<AtomicUsize>,
     max_queued_events: Arc<AtomicUsize>,
+    supports_event_dropped: AtomicBool,
     #[cfg(test)]
     test_paused_flag: AtomicBool,
     #[cfg(test)]
@@ -871,6 +872,7 @@ impl ClientSendQueue {
             non_output_msgs: Arc::new(AtomicUsize::new(0)),
             unflushed: Arc::new(AtomicUsize::new(0)),
             max_queued_events: Arc::new(AtomicUsize::new(DEFAULT_MAX_QUEUED_EVENTS)),
+            supports_event_dropped: AtomicBool::new(false),
             #[cfg(test)]
             test_paused_flag: AtomicBool::new(false),
             #[cfg(test)]
@@ -880,6 +882,10 @@ impl ClientSendQueue {
 
     fn enqueue_dropped_locked(&self, lanes: &mut SendLanes) {
         if lanes.has_queued_event_dropped {
+            return;
+        }
+        if !self.supports_event_dropped.load(Ordering::Acquire) {
+            lanes.dropped_events = 0;
             return;
         }
         let count = std::mem::take(&mut lanes.dropped_events);
@@ -1317,6 +1323,12 @@ impl Client {
         self.max_total_bytes.store(bytes, Ordering::Relaxed);
     }
 
+    pub fn set_supports_event_dropped(&self, supported: bool) {
+        self.queue
+            .supports_event_dropped
+            .store(supported, Ordering::Release);
+    }
+
     #[cfg(test)]
     #[doc(hidden)]
     pub fn set_max_queued_events(&self, max: usize) {
@@ -1479,9 +1491,11 @@ impl Client {
                 && (lanes.queued_droppable_events >= max_events
                     || (lanes.dropped_events > 0 && lanes.queued_droppable_events > 0))
             {
-                lanes.dropped_events = lanes.dropped_events.saturating_add(1);
-                if lanes.queued_droppable_events == 0 && !lanes.has_queued_event_dropped {
-                    self.queue.cv.notify_one();
+                if self.queue.supports_event_dropped.load(Ordering::Acquire) {
+                    lanes.dropped_events = lanes.dropped_events.saturating_add(1);
+                    if lanes.queued_droppable_events == 0 && !lanes.has_queued_event_dropped {
+                        self.queue.cv.notify_one();
+                    }
                 }
                 None
             } else {

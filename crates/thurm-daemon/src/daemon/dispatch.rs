@@ -523,6 +523,9 @@ impl Daemon {
                 if has(thurm_proto::CAP_TODO) {
                     client.todo.store(true, Ordering::Relaxed);
                 }
+                if has(thurm_proto::CAP_IDEMPOTENCY) {
+                    client.set_supports_event_dropped(true);
+                }
                 let is_mobile = client.mobile.load(Ordering::Relaxed);
                 let mobile_clipboard = is_mobile
                     && has(thurm_proto::CAP_MOBILE_CLIPBOARD)
@@ -2090,9 +2093,12 @@ impl Daemon {
         let cache_key = idempotency::IdempotencyCacheKey::for_client(client, "create_pane", key);
         let fingerprint = idempotency::CreatePaneFingerprint::from_request(&req);
         self.idempotency
-            .execute(cache_key, fingerprint, || {
-                self.create_pane(req, None).map_err(|e| e.to_string())
-            })
+            .execute_live(
+                cache_key,
+                fingerprint,
+                |pane| self.panes.lock().contains_key(&pane),
+                || self.create_pane(req, None).map_err(|e| e.to_string()),
+            )
     }
 
     /// [`Request::Ext`]: a method of the extension API, its parameters and result as JSON text.

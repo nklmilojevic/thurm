@@ -1079,6 +1079,7 @@ impl Daemon {
         if hold {
         } else {
             self.panes.lock().remove(&pane.id);
+            self.idempotency.invalidate_pane(pane.id);
             pane.clip_spool.lock().clear();
             self.session_dirty.store(true, Ordering::Relaxed);
             self.broadcast(Event::PaneClosed { pane: pane.id }, false);
@@ -1108,6 +1109,7 @@ impl Daemon {
         let Some(pane) = self.panes.lock().remove(&id) else {
             return false;
         };
+        self.idempotency.invalidate_pane(id);
         self.just_exited.lock().retain(|(p, _)| p.id != id);
         self.resume_tickets.lock().retain(|t| t.pane != id);
         self.session_dirty.store(true, Ordering::Relaxed);

@@ -8341,6 +8341,7 @@ fn subscriber_queue_overflow_emits_event_dropped_without_stalling_broadcaster() 
 
     let (slow, slow_rx) = daemon.add_client();
     slow.ui.store(true, Ordering::Relaxed);
+    slow.set_supports_event_dropped(true);
     slow.set_max_queued_events(4);
 
     let (healthy, healthy_rx) = daemon.add_client();
@@ -8506,6 +8507,7 @@ fn droppable_event_allowlist_ordering_clamping_and_no_eviction_on_drop() {
 
     // 1. max_queued_events(0) clamps safely to >= 1 instead of wedging/dropping everything.
     let (clamped, clamped_rx) = daemon.add_client();
+    clamped.set_supports_event_dropped(true);
     clamped.set_max_queued_events(0);
     clamped.send(ServerMessage::Event(Event::Bell { pane: 1 }));
     clamped.send(ServerMessage::Event(Event::Bell { pane: 2 }));
@@ -8524,6 +8526,7 @@ fn droppable_event_allowlist_ordering_clamping_and_no_eviction_on_drop() {
     // 2. max_queued_events > CLIENT_HIGH_BURST_FRAMES (24 > 16): EventDropped arrives strictly
     // AFTER all 24 pre-drop Lane::High bells!
     let (burst, burst_rx) = daemon.add_client();
+    burst.set_supports_event_dropped(true);
     burst.set_max_queued_events(24);
     for i in 1..=30u64 {
         burst.send(ServerMessage::Event(Event::Bell { pane: i }));
@@ -8553,6 +8556,7 @@ fn droppable_event_allowlist_ordering_clamping_and_no_eviction_on_drop() {
     // dropped droppable events NEVER trigger slow-reader eviction, and queued EventDropped weight
     // is accounted for in `exceeded` when critical messages arrive.
     let (tight, tight_rx) = daemon.add_client();
+    tight.set_supports_event_dropped(true);
     tight.set_max_non_output_bytes(5 * 256);
     tight.set_max_queued_events(3);
     for i in 1..=10u64 {
@@ -8585,6 +8589,7 @@ fn droppable_event_allowlist_ordering_clamping_and_no_eviction_on_drop() {
     // headroom 3*256 fits 2 bells (512B) + dropped_events (256B) across arbitrarily many drops,
     // and then a 256B non-droppable message crosses 3*256 (512 + 256 + 256 > 768) cleanly.
     let (capped, _capped_rx) = daemon.add_client();
+    capped.set_supports_event_dropped(true);
     capped.set_max_non_output_bytes(3 * 256);
     capped.set_max_queued_events(2);
     for i in 1..=10u64 {
@@ -8659,5 +8664,177 @@ fn subscriber_overflow_delivers_event_dropped_over_unix_socket() {
 
     drop(client);
     srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idempotency_does_not_replay_closed_pane() {
+    let dir = test_dir("idempotency-closed-pane");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    let req = || CreatePane {
+        command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+        ..Default::default()
+    };
+
+    // 1. Explicit `close_pane` invalidates the idempotency entry so retry creates a new pane.
+    let Response::PaneCreated { pane: p1 } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: req(),
+                idempotency_key: Some("close-retry-key".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert!(daemon.close_pane(p1));
+    let Response::PaneCreated { pane: p2 } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: req(),
+                idempotency_key: Some("close-retry-key".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_ne!(p2, p1);
+    assert!(daemon.panes.lock().contains_key(&p2));
+
+    // 2. Natural exit (`pane_exited` when hold=false) invalidates the cache too.
+    let pane_arc = daemon.panes.lock().get(&p2).cloned().unwrap();
+    daemon.pane_exited(&pane_arc);
+    assert!(!daemon.panes.lock().contains_key(&p2));
+    let Response::PaneCreated { pane: p3 } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: req(),
+                idempotency_key: Some("close-retry-key".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_ne!(p3, p1);
+    assert_ne!(p3, p2);
+
+    // 3. Defense-in-depth: even if a pane is removed without explicit invalidation, the
+    // live-pane check on cache hit evicts the stale entry and spawns a fresh pane.
+    assert!(daemon.panes.lock().remove(&p3).is_some());
+    let Response::PaneCreated { pane: p4 } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: req(),
+                idempotency_key: Some("close-retry-key".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_ne!(p4, p3);
+    assert!(daemon.panes.lock().contains_key(&p4));
+
+    daemon.close_pane(p4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscriber_without_idempotency_cap_drops_silently_without_event_dropped() {
+    let dir = test_dir("event-dropped-cap-gate");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (legacy, legacy_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &legacy,
+            Request::Hello {
+                client: "legacy-ios".into(),
+                version: thurm_proto::PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.into()],
+            },
+        )
+        .unwrap();
+    legacy.set_max_queued_events(2);
+
+    let (modern, modern_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &modern,
+            Request::Hello {
+                client: "modern-ios".into(),
+                version: thurm_proto::PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_ACTIVE_SIZE.into(),
+                    thurm_proto::CAP_IDEMPOTENCY.into(),
+                ],
+            },
+        )
+        .unwrap();
+    modern.set_max_queued_events(2);
+
+    for i in 1..=6u64 {
+        daemon.broadcast(Event::Bell { pane: i }, false);
+    }
+
+    assert!(!legacy.evicted.load(Ordering::Acquire));
+    assert!(!modern.evicted.load(Ordering::Acquire));
+
+    let drain = |client: &Client, rx: &ClientReceiver| {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            client.mark_written(&msg);
+            if let ServerMessage::Event(ev) = msg {
+                out.push(ev);
+            }
+        }
+        out
+    };
+
+    // Legacy client drops excess events silently and NEVER receives unknown variant EventDropped.
+    let legacy_events = drain(&legacy, &legacy_rx);
+    assert_eq!(legacy_events.len(), 2, "{legacy_events:?}");
+    assert!(matches!(legacy_events[0], Event::Bell { pane: 1 }));
+    assert!(matches!(legacy_events[1], Event::Bell { pane: 2 }));
+    assert!(
+        !legacy_events
+            .iter()
+            .any(|e| matches!(e, Event::EventDropped { .. }))
+    );
+
+    // Modern client with CAP_IDEMPOTENCY receives its 2 queued bells + EventDropped { count: 4 }.
+    let modern_events = drain(&modern, &modern_rx);
+    assert_eq!(modern_events.len(), 3, "{modern_events:?}");
+    assert!(matches!(modern_events[0], Event::Bell { pane: 1 }));
+    assert!(matches!(modern_events[1], Event::Bell { pane: 2 }));
+    assert!(matches!(modern_events[2], Event::EventDropped { count: 4 }));
+
+    // After draining, legacy client immediately accepts new droppable events again.
+    daemon.broadcast(Event::Bell { pane: 7 }, false);
+    let legacy_next = drain(&legacy, &legacy_rx);
+    assert_eq!(legacy_next.len(), 1, "{legacy_next:?}");
+    assert!(matches!(legacy_next[0], Event::Bell { pane: 7 }));
+    assert_eq!(legacy.non_output_msgs.load(Ordering::Relaxed), 0);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

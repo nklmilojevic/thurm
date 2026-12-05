@@ -309,9 +309,7 @@ impl IdempotencyCache {
         self
     }
 
-    /// Executes `create` idempotently under `key` and `fingerprint`, without holding the cache
-    /// mutex across `create`. Duplicate in-flight callers wait for the leader's outcome; errors
-    /// are never cached so subsequent retries can succeed.
+    #[cfg(test)]
     pub(super) fn execute<F>(
         &self,
         key: IdempotencyCacheKey,
@@ -321,9 +319,29 @@ impl IdempotencyCache {
     where
         F: FnOnce() -> Result<PaneId, String>,
     {
-        self.execute_at(key, fingerprint, Instant::now, create)
+        self.execute_live(key, fingerprint, |_| true, create)
     }
 
+    /// Executes `create` idempotently under `key` and `fingerprint`, without holding the cache
+    /// mutex across `create`. Duplicate in-flight callers wait for the leader's outcome; errors
+    /// are never cached so subsequent retries can succeed. If a cached `PaneId` fails `is_live`
+    /// (for instance, the pane was already closed), the stale entry is evicted and `create` runs
+    /// fresh.
+    pub(super) fn execute_live<F, L>(
+        &self,
+        key: IdempotencyCacheKey,
+        fingerprint: CreatePaneFingerprint,
+        is_live: L,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        L: Fn(PaneId) -> bool,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        self.execute_live_at(key, fingerprint, Instant::now, is_live, create)
+    }
+
+    #[cfg(test)]
     pub(super) fn execute_at<C, F>(
         &self,
         key: IdempotencyCacheKey,
@@ -335,20 +353,63 @@ impl IdempotencyCache {
         C: Fn() -> Instant,
         F: FnOnce() -> Result<PaneId, String>,
     {
-        match self.acquire_at(&key, &fingerprint, now_fn())? {
-            AcquireOutcome::Cached(pane) => Ok(pane),
-            AcquireOutcome::Waiter(slot) => slot.wait_timeout(self.wait_timeout),
-            AcquireOutcome::Leader(slot) => {
-                let guard = InFlightGuard {
-                    cache: self,
-                    key,
-                    fingerprint,
-                    slot,
-                    armed: true,
-                };
-                let result = create();
-                guard.complete(result, now_fn())
+        self.execute_live_at(key, fingerprint, now_fn, |_| true, create)
+    }
+
+    pub(super) fn execute_live_at<C, F, L>(
+        &self,
+        key: IdempotencyCacheKey,
+        fingerprint: CreatePaneFingerprint,
+        now_fn: C,
+        is_live: L,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        C: Fn() -> Instant,
+        L: Fn(PaneId) -> bool,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        loop {
+            match self.acquire_at(&key, &fingerprint, now_fn())? {
+                AcquireOutcome::Cached(pane) => {
+                    if is_live(pane) {
+                        return Ok(pane);
+                    }
+                    self.invalidate_if_pane(&key, pane);
+                }
+                AcquireOutcome::Waiter(slot) => return slot.wait_timeout(self.wait_timeout),
+                AcquireOutcome::Leader(slot) => {
+                    let guard = InFlightGuard {
+                        cache: self,
+                        key,
+                        fingerprint,
+                        slot,
+                        armed: true,
+                    };
+                    let result = create();
+                    return guard.complete(result, now_fn());
+                }
             }
+        }
+    }
+
+    /// Removes any completed cache entries pointing to `pane` so retries create a fresh pane
+    /// instead of replaying an already-closed `PaneId`.
+    pub(super) fn invalidate_pane(&self, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        inner.entries.retain(|_, entry| {
+            !matches!(entry, CacheEntry::Completed { pane: p, .. } if *p == pane)
+        });
+    }
+
+    fn invalidate_if_pane(&self, key: &IdempotencyCacheKey, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        let matches = matches!(
+            inner.entries.get(key),
+            Some(CacheEntry::Completed { pane: p, .. }) if *p == pane
+        );
+        if matches {
+            inner.entries.remove(key);
         }
     }
 
@@ -799,6 +860,43 @@ mod tests {
 
         release_tx.send(()).unwrap();
         assert_eq!(leader.join().unwrap().unwrap(), 55);
+    }
+
+    #[test]
+    fn invalidate_pane_and_liveness_check_prevent_stale_closed_pane_replay() {
+        let cache = IdempotencyCache::new(8, 8, Duration::from_secs(120));
+        let k1 = key(IdempotencyScope::LocalUid(501), "k1");
+        let k2 = key(IdempotencyScope::LocalUid(501), "k2");
+
+        assert_eq!(cache.execute(k1.clone(), fp(None), || Ok(11)).unwrap(), 11);
+        assert_eq!(cache.execute(k2.clone(), fp(None), || Ok(22)).unwrap(), 22);
+
+        // Explicit invalidation on close removes k1 while preserving k2.
+        cache.invalidate_pane(11);
+        assert_eq!(cache.execute(k1, fp(None), || Ok(12)).unwrap(), 12);
+        assert_eq!(
+            cache
+                .execute(k2.clone(), fp(None), || panic!("k2 must stay cached"))
+                .unwrap(),
+            22
+        );
+
+        // Defense-in-depth liveness check evicts stale entry if pane disappeared directly.
+        let recreated = cache
+            .execute_live(k2.clone(), fp(None), |id| id != 22, || Ok(23))
+            .unwrap();
+        assert_eq!(recreated, 23);
+        assert_eq!(
+            cache
+                .execute_live(
+                    k2,
+                    fp(None),
+                    |id| id == 23,
+                    || panic!("new live pane must cache")
+                )
+                .unwrap(),
+            23
+        );
     }
 
     #[test]
