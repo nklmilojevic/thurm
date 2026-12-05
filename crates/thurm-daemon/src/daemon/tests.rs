@@ -7034,6 +7034,128 @@ fn legacy_mobile_without_opt_in_caps_gets_no_ext_ui_or_forwards() {
 }
 
 #[test]
+fn remote_ext_ui_fails_closed_for_untrusted_and_non_passive_peers() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-remote-ext-ui-trust-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Local non-SSH peer claiming CAP_REMOTE_EXT_UI without THURM_TRUST_UI_CLIENTS is denied.
+    let (local_fake, _rx) = daemon.add_client();
+    local_fake.ui.store(true, Ordering::Relaxed);
+    local_fake.passive_ui.store(true, Ordering::Relaxed);
+    *local_fake.peer_pid.lock() = Some(std::process::id());
+    *local_fake.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }),
+        display: "local".into(),
+        ..Default::default()
+    });
+    assert!(!local_fake.is_trusted_remote_desktop_ui_with(false, |_| false));
+    assert!(local_fake.is_trusted_remote_desktop_ui_with(true, |_| false));
+
+    // Tailscale peer with unknown peer_pid fails closed even if helper closure returns true.
+    let (ts_no_pid, _rx2) = daemon.add_client();
+    ts_no_pid.ui.store(true, Ordering::Relaxed);
+    ts_no_pid.passive_ui.store(true, Ordering::Relaxed);
+    *ts_no_pid.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        ..Default::default()
+    });
+    assert!(!ts_no_pid.is_trusted_remote_desktop_ui_with(false, |_| true));
+
+    // Tailscale peer with mismatched pid fails closed; matching helper pid is trusted.
+    *ts_no_pid.peer_pid.lock() = Some(9999);
+    assert!(!ts_no_pid.is_trusted_remote_desktop_ui_with(false, |pid| pid == 4242));
+    *ts_no_pid.peer_pid.lock() = Some(4242);
+    assert!(ts_no_pid.is_trusted_remote_desktop_ui_with(false, |pid| pid == 4242));
+
+    // Non-passive or mobile clients never qualify as remote desktop UI.
+    ts_no_pid.passive_ui.store(false, Ordering::Relaxed);
+    assert!(!ts_no_pid.is_trusted_remote_desktop_ui_with(true, |_| true));
+    ts_no_pid.passive_ui.store(true, Ordering::Relaxed);
+    ts_no_pid.mobile.store(true, Ordering::Relaxed);
+    assert!(!ts_no_pid.is_trusted_remote_desktop_ui_with(true, |_| true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn remote_ext_ui_cannot_invoke_local_desktop_app_actions() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-remote-ext-ui-no-app-action-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Local desktop app registers an app action.
+    let (local_app, _rx_app) = daemon.add_client();
+    *local_app.name.lock() = "Thurm.app".into();
+    local_app.ui.store(true, Ordering::Relaxed);
+    local_app.ext.store(true, Ordering::Relaxed);
+    local_app.ext_ui.store(true, Ordering::Relaxed);
+    daemon
+        .ext_call(
+            &local_app,
+            thurm_proto::ext::method::ACTIONS_REGISTER,
+            serde_json::json!({
+                "actions": [{ "name": "quit_app", "title": "Quit" }]
+            }),
+        )
+        .unwrap();
+
+    // Remote desktop UI over Tailscale can list actions, but cannot invoke local desktop actions
+    // or mutate plugins.
+    let (remote_app, _rx_remote) = daemon.add_client();
+    remote_app.ui.store(true, Ordering::Relaxed);
+    remote_app.passive_ui.store(true, Ordering::Relaxed);
+    remote_app.ext.store(true, Ordering::Relaxed);
+    remote_app.remote_ext_ui.store(true, Ordering::Relaxed);
+    *remote_app.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        ..Default::default()
+    });
+    let err = daemon
+        .ext_call(
+            &remote_app,
+            thurm_proto::ext::method::ACTIONS_RUN,
+            serde_json::json!({ "name": "quit_app" }),
+        )
+        .unwrap_err();
+    assert!(err.contains("cannot be run remotely"), "{err}");
+
+    for forbidden in [
+        thurm_proto::ext::method::EXEC,
+        thurm_proto::ext::method::SCRIPT_RUN,
+        thurm_proto::ext::method::ACTIONS_REGISTER,
+        thurm_proto::ext::method::PLUGINS_DISABLE,
+        thurm_proto::ext::method::PANES_OPEN,
+    ] {
+        let e = daemon
+            .ext_call(&remote_app, forbidden, serde_json::json!({}))
+            .unwrap_err();
+        assert!(e.contains("tailnet"), "{forbidden}: {e}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn ui_client_routes_deterministically_across_focus_and_pane_toast() {
     let dir = std::env::temp_dir().join(format!("thurm-ui-client-routing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

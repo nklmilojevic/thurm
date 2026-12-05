@@ -147,13 +147,20 @@ prints it and exits with 1.
 | `thurm.json.encode`, `thurm.json.decode`, `thurm.json.null`, `thurm.log(...)`, `thurm.warn(...)` | JSON (decode keeps nulls as `thurm.json.null`; in the API's results a null field is `nil` and a null in an array is `thurm.json.null`), and the plugin's log (`print` logs too) |
 | `thurm.plugin`, `thurm.dir`, `thurm.settings`, `thurm.args`, `thurm.pane` | The plugin's name, directory and settings; a script's arguments and pane |
 
-When the app runs an action (a key, the palette, the menu) in one of this
-Mac's panes, `ctx` also says what the person is looking at: `selection`, the
-text selected in the pane, and `file`, the file the mouse pointer is over, as
-the context menu's **Quick Look** finds it (a path as written there, so
-relative to the pane's directory unless it is absolute). In a remote host's
-pane, the action gets neither: `pane` is `nil` (this daemon's pane ids mean
-nothing there) and `remote` is the host's `[[remote]]` name.
+When the app runs an action (a key, the palette, the menu) on the focused
+pane's daemon — whether this Mac or a connected `[[remote]]` host — `ctx`
+includes `pane` (that daemon's pane id) along with `selection` (the text
+selected in the pane) and `file` (the file the mouse pointer is over, as the
+context menu's **Quick Look** finds it, relative to the pane's directory unless
+absolute). If a local-only action runs while a remote host's pane is focused,
+it runs on this Mac's daemon with `pane` set to `nil` (this daemon's pane ids
+mean nothing there) and `remote` set to the host's `[[remote]]` name.
+
+Plugins installed on a remote host run on that host's daemon: focusing one of
+its panes brings that host's actions and key bindings to the front of the
+command palette and **Shell > Commands** (while keeping unrelated local actions
+as fallbacks), and routes any `thurm.ui.*` prompts, toasts, splits, and
+floating panes triggered by the action back to the Thurm app that invoked it.
 
 A floating pane goes where new floating panes go, unless you place it: `frame
 = {x, y, width, height}` in fractions of the tab's area, from its top left
@@ -360,7 +367,11 @@ once it has started opens no browser, and the app closes again the forward it
 opened for it, unless someone else got that forward meanwhile (a plugin that
 waited, or you opening its link).
 
-A plugin's actions, keys and subscriptions go away when it stops. The API is
-for clients on the daemon's machine and its plugins: a caller over the tailnet
-may only read `actions.list` and `plugins.list`. The app's Secure Keyboard
+A plugin's actions, keys and subscriptions go away when it stops. Over the
+tailnet, plain callers may only read `actions.list` and `plugins.list`; a
+trusted remote Thurm desktop app (`CAP_REMOTE_EXT_UI`) may also run installed
+actions (`actions.run`, excluding the remote host's local desktop GUI actions)
+and answer `ui.reply`, while plugin mutations (`exec`, `script.run`,
+`actions.register`, `plugins.*`, `events.subscribe`, `panes.open`) remain
+restricted to this machine's own clients and plugins. The app's Secure Keyboard
 Entry switch is never offered as an action.

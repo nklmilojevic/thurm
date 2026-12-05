@@ -155,6 +155,8 @@ struct UserCommand: Equatable, Sendable {
     var args: String? = nil
     /// Extra search terms for the command palette (not shown in menus).
     var keywords: [String] = []
+    /// Daemon host that provides this action (`nil` means `localHost`).
+    var host: HostId? = nil
 
     var displayTitle: String { title.isEmpty ? name : title }
 

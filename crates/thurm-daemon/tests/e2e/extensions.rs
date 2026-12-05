@@ -3028,3 +3028,325 @@ fn desktop_retains_priority_over_mobile_for_ui_and_forwards_even_when_mobile_con
         5173
     );
 }
+
+#[test]
+fn remote_desktop_over_tailnet_runs_lua_plugin_and_receives_ui_and_layout() {
+    use thurm_proto::tailnet::write_ingress;
+    use thurm_proto::{
+        CAP_FLOATING, CAP_FLOATING_NEW, CAP_FLOATING_PLACE, CAP_PASSIVE_UI, CAP_REMOTE_EXT_UI,
+        CAP_UI_LAYOUT, Principal, PrincipalKind, UiCommand,
+    };
+
+    let env = Env::new("ext-remote-desktop-tailnet");
+    let plugin_dir = env.dir.join("config/plugins/remote-demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("init.lua"),
+        r#"
+thurm.action{
+  name = "demo.open",
+  title = "Open Demo",
+  category = "Demo",
+  run = function(ctx)
+    local picked = thurm.ui.pick{
+      title = "Pick doc",
+      items = { { title = "README.md", id = "readme" } },
+      allow_other = true,
+    }
+    if not picked then return nil end
+    local id = thurm.open{
+      command = { "/bin/sh", "-c", "sleep 60" },
+      target = ctx.pane,
+      float = true,
+      cells = { cols = 40, rows = 12, col = 0, row = 0 },
+    }
+    thurm.ui.toast("opened:" .. picked.title, ctx.pane)
+    thurm.focus(id)
+    return { pane = id, title = picked.title, target = ctx.pane }
+  end,
+}
+"#,
+    )
+    .unwrap();
+    let _d = env.start();
+
+    // Local desktop UI is also connected: remote action's UI prompts, toast, float open, and focus
+    // must route back to the remote caller rather than hijacking the local desktop.
+    let (local_ext_tx, local_ext_rx) = unbounded();
+    let (local_ui_tx, local_ui_rx) = unbounded();
+    let local_desktop = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "Thurm.app",
+            ui: true,
+        },
+        &[
+            CAP_EXT,
+            CAP_EXT_UI,
+            CAP_UI_LAYOUT,
+            CAP_FLOATING,
+            CAP_FLOATING_NEW,
+            CAP_FLOATING_PLACE,
+        ],
+        move |ev| match ev {
+            Event::Ext { name, payload } => {
+                let _ = local_ext_tx.send((name, serde_json::from_str(&payload).unwrap_or(Value::Null)));
+            }
+            Event::Ui(cmd) => {
+                let _ = local_ui_tx.send(cmd);
+            }
+            _ => {}
+        },
+        || {},
+    )
+    .unwrap();
+
+    // Wait for the Lua plugin's action to be registered.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let list = call(&local_desktop, method::ACTIONS_LIST, Value::Null).unwrap();
+        if list["actions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["name"] == "demo.open"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "demo.open did not register");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Create a target pane on the daemon.
+    let target_pane = match local_desktop
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            cwd: Some(env.dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+    {
+        Response::PaneCreated { pane } => pane,
+        other => panic!("{other:?}"),
+    };
+
+    // Connect a remote desktop UI over Tailscale with CAP_PASSIVE_UI + CAP_REMOTE_EXT_UI.
+    let stream = std::os::unix::net::UnixStream::connect(&env.socket).unwrap();
+    let mut s = stream.try_clone().unwrap();
+    write_ingress(
+        &mut s,
+        &Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "user@example.com".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (remote_ext_tx, remote_ext_rx) = unbounded();
+    let (remote_ui_tx, remote_ui_rx) = unbounded();
+    let remote_desktop = Client::from_stream(
+        stream,
+        "Thurm.app",
+        true,
+        &[
+            CAP_EXT,
+            CAP_PASSIVE_UI,
+            CAP_REMOTE_EXT_UI,
+            CAP_UI_LAYOUT,
+            CAP_FLOATING,
+            CAP_FLOATING_NEW,
+            CAP_FLOATING_PLACE,
+        ],
+        move |ev| match ev {
+            Event::Ext { name, payload } => {
+                let _ = remote_ext_tx
+                    .send((name, serde_json::from_str(&payload).unwrap_or(Value::Null)));
+            }
+            Event::Ui(cmd) => {
+                let _ = remote_ui_tx.send(cmd);
+            }
+            _ => {}
+        },
+        || {},
+    )
+    .unwrap();
+    assert!(remote_desktop.has_capability(CAP_REMOTE_EXT_UI));
+
+    // Remote desktop still cannot invoke arbitrary exec/script/plugin mutations over tailnet.
+    for forbidden in [
+        (method::EXEC, json!({ "argv": ["true"] })),
+        (method::SCRIPT_RUN, json!({ "source": "return 1" })),
+        (method::ACTIONS_REGISTER, json!({ "actions": [] })),
+        (method::PLUGINS_DISABLE, json!({ "name": "remote-demo" })),
+    ] {
+        let e = call(&remote_desktop, forbidden.0, forbidden.1).unwrap_err();
+        assert!(e.contains("tailnet"), "{}: {e}", forbidden.0);
+    }
+
+    // Remote desktop invokes demo.open for target_pane.
+    let running = std::thread::spawn({
+        let remote = remote_desktop.clone();
+        move || {
+            call(
+                &remote,
+                method::ACTIONS_RUN,
+                json!({ "name": "demo.open", "pane": target_pane }),
+            )
+        }
+    });
+
+    // Pick request arrives on remote_desktop (not local_desktop).
+    let pick_req = next(&remote_ext_rx, notice::UI_REQUEST);
+    assert_eq!(pick_req["kind"], "pick");
+    assert_eq!(pick_req["title"], "Pick doc");
+    assert!(local_ext_rx.try_iter().all(|(n, _)| n != notice::UI_REQUEST));
+
+    call(
+        &remote_desktop,
+        method::UI_REPLY,
+        json!({ "id": pick_req["id"], "result": { "index": 0, "id": 1 } }),
+    )
+    .unwrap();
+
+    // OpenFloatingAt, toast, and Focus all route to remote_desktop (not local_desktop).
+    let opened_cmd = remote_ui_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("remote desktop should receive OpenFloatingAt");
+    let opened_pane = match opened_cmd {
+        UiCommand::OpenFloatingAt { pane, target, .. } => {
+            assert_eq!(target, Some(target_pane));
+            pane
+        }
+        other => panic!("expected OpenFloatingAt, got {other:?}"),
+    };
+
+    let toast_req = next(&remote_ext_rx, notice::UI_REQUEST);
+    assert_eq!(toast_req["kind"], "toast");
+    assert_eq!(toast_req["text"], "opened:README.md");
+    assert_eq!(toast_req["pane"], target_pane);
+
+    let focus_cmd = remote_ui_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("remote desktop should receive Focus");
+    assert_eq!(focus_cmd, UiCommand::Focus { pane: opened_pane });
+
+    let result = running.join().unwrap().unwrap();
+    assert_eq!(result["pane"], opened_pane);
+    assert_eq!(result["title"], "README.md");
+    assert_eq!(result["target"], target_pane);
+
+    // Local desktop did not receive any of the remote action's UI prompts or layout commands.
+    assert!(local_ext_rx.try_iter().all(|(n, _)| n != notice::UI_REQUEST));
+    assert!(local_ui_rx.try_iter().next().is_none());
+}
+
+#[test]
+fn remote_desktop_runs_action_on_headless_daemon_without_local_window() {
+    use thurm_proto::{CAP_PASSIVE_UI, CAP_REMOTE_EXT_UI, CAP_UI_LAYOUT, SplitDir, UiCommand};
+
+    let env = Env::new("ext-remote-headless");
+    let plugin_dir = env.dir.join("config/plugins/headless-demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("init.lua"),
+        r#"
+thurm.action{
+  name = "headless.split",
+  title = "Split Right",
+  run = function(ctx)
+    local ok = thurm.ui.confirm{ title = "Open split?" }
+    if not ok then return "cancelled" end
+    local id = thurm.split("right", { command = { "/bin/sh", "-c", "sleep 60" }, target = ctx.pane })
+    return id
+  end,
+}
+"#,
+    )
+    .unwrap();
+    let _d = env.start();
+
+    // Only a remote desktop UI (CAP_PASSIVE_UI + CAP_REMOTE_EXT_UI) is connected — no local window.
+    let (ext_tx, ext_rx) = unbounded();
+    let (ui_tx, ui_rx) = unbounded();
+    let remote = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "Thurm.app",
+            ui: true,
+        },
+        &[CAP_EXT, CAP_PASSIVE_UI, CAP_REMOTE_EXT_UI, CAP_UI_LAYOUT],
+        move |ev| match ev {
+            Event::Ext { name, payload } => {
+                let _ = ext_tx.send((name, serde_json::from_str(&payload).unwrap_or(Value::Null)));
+            }
+            Event::Ui(cmd) => {
+                let _ = ui_tx.send(cmd);
+            }
+            _ => {}
+        },
+        || {},
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let list = call(&remote, method::ACTIONS_LIST, Value::Null).unwrap();
+        if list["actions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["name"] == "headless.split"))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "headless.split did not register");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let target_pane = match remote
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            cwd: Some(env.dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+    {
+        Response::PaneCreated { pane } => pane,
+        other => panic!("{other:?}"),
+    };
+
+    let running = std::thread::spawn({
+        let remote = remote.clone();
+        move || {
+            call(
+                &remote,
+                method::ACTIONS_RUN,
+                json!({ "name": "headless.split", "pane": target_pane }),
+            )
+        }
+    });
+
+    let req = next(&ext_rx, notice::UI_REQUEST);
+    assert_eq!(req["kind"], "confirm");
+    call(
+        &remote,
+        method::UI_REPLY,
+        json!({ "id": req["id"], "result": true }),
+    )
+    .unwrap();
+
+    let cmd = ui_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("remote desktop should receive Open split command");
+    let opened = match cmd {
+        UiCommand::Open {
+            pane,
+            split: Some(SplitDir::Right),
+            target,
+            ..
+        } => {
+            assert_eq!(target, Some(target_pane));
+            pane
+        }
+        other => panic!("expected Open split right, got {other:?}"),
+    };
+    assert_eq!(running.join().unwrap().unwrap(), json!(opened));
+}

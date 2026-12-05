@@ -917,31 +917,44 @@ extension SessionManager {
         applyConfigToUI()
     }
 
-    /// Asks this Mac's daemon to run the `[[commands]]` entry `name`, for the focused pane when
-    /// it is one of this Mac's (a remote pane's id means nothing to it). A failure to start shows
-    /// in the pane; one later comes as a notification.
-    func runUserCommand(_ name: String, args: String? = nil) {
+    /// Asks the target daemon (`explicitHost`, or the focused host when it provides `name`, else
+    /// this Mac's daemon) to run action `name`. When running on the focused pane's daemon, passes
+    /// that pane's id, selection, and pointed file; when running a local action while focused on a
+    /// remote host, passes `no_pane = true` and `remote = focused.host`.
+    func runUserCommand(_ name: String, args: String? = nil, host explicitHost: HostId? = nil) {
         let view = currentController?.content.focusedView
-        var pane: Any = NSNull()
-        if let focused = currentController?.focusedPane, focused.host == localHost { pane = focused.id }
-        if Extensions.shared.available {
-            let focused = currentController?.focusedPane
-            let remote = focused.map { $0.host != localHost } ?? false
-            // What the action learns of where it runs: another host's pane by its host's name;
-            // in one of this Mac's, the selection and the file under the pointer.
+        let focused = currentController?.focusedPane
+        let targetHost: HostId
+        if let explicitHost {
+            targetHost = explicitHost
+        } else if let focused, focused.host != localHost, Extensions.shared.hasAction(name, on: focused.host) {
+            targetHost = focused.host
+        } else {
+            targetHost = localHost
+        }
+        if Extensions.shared.isAvailable(for: targetHost) {
+            let sameHost = focused.map { $0.host == targetHost } ?? false
+            let paneId: UInt64? = sameHost ? focused?.id : nil
+            let remoteMismatch = focused.map { $0.host != targetHost } ?? false
             var context: [String: Any] = [:]
-            if remote, let host = focused?.host {
-                context["remote"] = host
-            } else if let view {
+            if sameHost, let view {
                 if let text = view.selectedText() { context["selection"] = text }
                 if let file = view.pointedFile() { context["file"] = file }
+            } else if targetHost == localHost, let host = focused?.host, host != localHost {
+                context["remote"] = host
             }
-            Extensions.shared.run(name, args: args, pane: pane as? UInt64, noPane: remote,
-                                  context: context) { error in
+            Extensions.shared.run(name, args: args, pane: paneId, noPane: remoteMismatch,
+                                  context: context, host: targetHost) { error in
                 if let error { view?.showToast("\(name): \(error)", duration: 5) }
             }
             return
         }
+        if targetHost != localHost {
+            view?.showToast("\(name): \(targetHost) does not support plugin actions or is disconnected", duration: 5)
+            return
+        }
+        var pane: Any = NSNull()
+        if let focused, focused.host == localHost { pane = focused.id }
         Core.shared.requestAsync(object: ["RunCommand": ["name": name, "pane": pane]], timeout: 10) { resp in
             let error = (resp as? [String: Any]).flatMap { jsonString($0["error"]) }
                 ?? (resp == nil ? "Thurm's daemon is not connected" : nil)

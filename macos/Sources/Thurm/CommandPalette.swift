@@ -70,9 +70,12 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
                       action != #selector(NSWindow.makeKeyAndOrderFront(_:))
                 else { continue }
                 let title = (path + [item.title]).joined(separator: ": ")
-                let extraSearch = (item.representedObject as? [String: String])?["search"] ?? ""
+                let meta = item.representedObject as? [String: String]
+                let extraSearch = meta?["search"] ?? ""
+                let remoteHost = meta?["host"].flatMap { $0 == localHost ? nil : $0 }
+                let detail = remoteHost.map { "\(top) · \($0)" } ?? top
                 let searchText = extraSearch.isEmpty ? title : "\(title) \(extraSearch)"
-                out.append(Item(title: title, detail: top, searchText: searchText, shortcut: shortcut(item)) { [weak item] in
+                out.append(Item(title: title, detail: detail, searchText: searchText, shortcut: shortcut(item)) { [weak item] in
                     guard let item else { return }
                     NSApp.sendAction(action, to: item.target, from: item)
                 })
