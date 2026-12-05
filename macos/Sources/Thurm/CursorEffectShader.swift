@@ -391,8 +391,7 @@ enum CursorShaderTranspiler {
             return .failure(.missingMainImage)
         }
 
-        let (topConstants, runnerBody) = extractTopLevelConstants(body)
-        let constantsBlock = topConstants.isEmpty ? "" : topConstants.joined(separator: "\n") + "\n"
+        let runnerBody = rewriteTopLevelConstants(body)
 
         let metal = """
         #include <metal_stdlib>
@@ -440,8 +439,9 @@ enum CursorShaderTranspiler {
 
         template<typename T>
         inline T thurm_pow(T x, T y) {
-            T safe_x = max(x, T(0.0));
-            return select(pow(safe_x, y), T(0.0), x <= T(0.0) && y <= T(0.0));
+            auto bad = (x <= T(0.0)) && (y <= T(0.0));
+            T safe_x = select(max(x, T(0.0)), T(1.0), bad);
+            return select(pow(safe_x, y), T(0.0), bad);
         }
 
         template<typename T>
@@ -498,7 +498,6 @@ enum CursorShaderTranspiler {
             return select(1.055 * pow(safe_p3, 1.0 / 2.4) - 0.055, safe_p3 * 12.92, safe_p3 <= 0.0031308);
         }
 
-        \(constantsBlock)
         struct ShadertoyRunner {
             CursorUniforms u;
 
@@ -534,7 +533,7 @@ enum CursorShaderTranspiler {
     static func joinLineContinuations(_ input: String) -> String {
         let normalized = input.replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
-        return normalized.replacingOccurrences(of: "\\\n", with: " ")
+        return normalized.replacingOccurrences(of: "\\\n", with: "")
     }
 
     private static func processDirectiveLine(_ trimmed: String) -> Result<String?, CursorShaderError> {
@@ -731,18 +730,13 @@ enum CursorShaderTranspiler {
         return regex.firstMatch(in: source, range: NSRange(location: 0, length: ns.length)) != nil
     }
 
-    private static func extractTopLevelConstants(_ source: String) -> (constants: [String], runnerBody: String) {
-        var constants: [String] = []
+    private static func rewriteTopLevelConstants(_ source: String) -> String {
         var bodyLines: [String] = []
         var braceDepth = 0
-        var ppDepth = 0
         for rawLine in source.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("#") {
-                let afterHash = trimmed.dropFirst().drop { $0 == " " || $0 == "\t" }
-                if afterHash.hasPrefix("if") { ppDepth += 1 }
-                else if afterHash.hasPrefix("endif") { ppDepth = max(0, ppDepth - 1) }
                 bodyLines.append(line)
                 continue
             }
@@ -758,9 +752,6 @@ enum CursorShaderTranspiler {
                             continue
                         }
                     }
-                } else if ppDepth == 0 {
-                    constants.append("constant \(withoutConst)")
-                    continue
                 } else {
                     bodyLines.append("static constant constexpr \(withoutConst)")
                     continue
@@ -772,7 +763,7 @@ enum CursorShaderTranspiler {
             }
             bodyLines.append(line)
         }
-        return (constants, bodyLines.joined(separator: "\n"))
+        return bodyLines.joined(separator: "\n")
     }
 }
 
@@ -1072,6 +1063,7 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
         self.device = device
     }
 
+    /// Purely in-memory fast path (zero disk I/O); custom shaders always resolve on `compileQueue`.
     func cachedPipeline(for source: CursorShaderSource) -> (hit: Bool, pipeline: MTLRenderPipelineState?) {
         switch source {
         case .none:
@@ -1082,18 +1074,7 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
             let cached = presetPipelines[preset]
             lock.unlock()
             return cached.map { (true, $0) } ?? (false, nil)
-        case .custom(let path):
-            guard let key = CursorShaderFileLoader.cacheKey(for: path) else {
-                return (true, nil)
-            }
-            lock.lock()
-            defer { lock.unlock() }
-            if var entry = customCache[key] {
-                lruCounter &+= 1
-                entry.lastUsed = lruCounter
-                customCache[key] = entry
-                return (true, entry.pipeline)
-            }
+        case .custom:
             return (false, nil)
         }
     }
@@ -1161,6 +1142,19 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
     }
 
     private func customPipeline(at path: String) -> MTLRenderPipelineState? {
+        if let key = CursorShaderFileLoader.cacheKey(for: path) {
+            lock.lock()
+            if var existing = customCache[key] {
+                lruCounter &+= 1
+                existing.lastUsed = lruCounter
+                customCache[key] = existing
+                let pipe = existing.pipeline
+                lock.unlock()
+                return pipe
+            }
+            lock.unlock()
+        }
+
         let loaded: (source: String, key: CustomShaderCacheKey)
         switch CursorShaderFileLoader.readCustomShader(at: path) {
         case .failure:

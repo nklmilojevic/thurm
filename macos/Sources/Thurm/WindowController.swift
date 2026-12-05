@@ -293,10 +293,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 MainActor.assumeIsolated { target?.content.needsLayout = true }
             }
         }
-        applyConfig()
         cursorEffectRouter.onPipelineAvailabilityChanged = { [weak self] in
             self?.syncCursorEffectOverlay()
         }
+        applyConfig()
         syncTabMetadata(selectedTab)
         updateTitle()
     }

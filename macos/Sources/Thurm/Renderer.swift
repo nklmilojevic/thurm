@@ -648,11 +648,13 @@ vertex RowStripVOut row_strip_vertex(uint vid [[vertex_id]],
 }
 
 fragment float4 row_strip_fragment(RowStripVOut in [[stage_in]],
-                                   texture2d<float> sceneTex [[texture(0)]]) {
+                                   texture2d<float> sceneTex [[texture(0)]],
+                                   constant ResizeUniforms &u [[buffer(0)]]) {
     constexpr sampler linearPx(coord::pixel, filter::linear, address::clamp_to_edge);
     float2 uv = float2(in.texCoord.x, clamp(in.texCoord.y, in.sourceBounds.x, in.sourceBounds.y));
     float4 c = sceneTex.sample(linearPx, uv);
-    return c * in.opacity;
+    float4 base = float4(u.fallbackClear.rgb * u.fallbackClear.a, u.fallbackClear.a);
+    return mix(base, c, in.opacity);
 }
 
 vertex ResizeVOut resize_transition_vertex(uint vid [[vertex_id]],
@@ -793,17 +795,16 @@ final class MetalContext: @unchecked Sendable {
         desc.fragmentFunction = ffn
         let att: MTLRenderPipelineColorAttachmentDescriptor = desc.colorAttachments[0]
         att.pixelFormat = .bgra8Unorm
-        att.isBlendingEnabled = true
-        att.rgbBlendOperation = .add
-        att.alphaBlendOperation = .add
-        att.sourceRGBBlendFactor = .one
-        att.sourceAlphaBlendFactor = .one
         if crossFadeDestination {
+            att.isBlendingEnabled = true
+            att.rgbBlendOperation = .add
+            att.alphaBlendOperation = .add
+            att.sourceRGBBlendFactor = .one
+            att.sourceAlphaBlendFactor = .one
             att.destinationRGBBlendFactor = .oneMinusBlendAlpha
             att.destinationAlphaBlendFactor = .oneMinusBlendAlpha
         } else {
-            att.destinationRGBBlendFactor = .oneMinusSourceAlpha
-            att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            att.isBlendingEnabled = false
         }
         return try device.makeRenderPipelineState(descriptor: desc)
     }
@@ -2587,8 +2588,12 @@ final class TerminalRenderer: MacOSMainActor {
         pass.colorAttachments[0].texture = targetTexture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
-        // Clear to transparent so full-coverage strips never double-blend translucent surfaces.
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.colorAttachments[0].clearColor = MTLClearColor(
+            red: Double(fallbackClear.x * fallbackClear.w),
+            green: Double(fallbackClear.y * fallbackClear.w),
+            blue: Double(fallbackClear.z * fallbackClear.w),
+            alpha: Double(fallbackClear.w)
+        )
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
         let clampedRect = MTLScissorRect(x: 0, y: 0, width: drawableWidth, height: drawableHeight)
         encoder.setViewport(MTLViewport(originX: 0, originY: 0,
@@ -2613,6 +2618,7 @@ final class TerminalRenderer: MacOSMainActor {
         if !stripInstances.isEmpty {
             encoder.setRenderPipelineState(ctx.rowStripPipeline)
             encoder.setVertexBytes(&resizeUniforms, length: MemoryLayout<ResizeUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&resizeUniforms, length: MemoryLayout<ResizeUniforms>.stride, index: 0)
             encoder.setFragmentTexture(sceneTex, index: 0)
             let byteCount = stripInstances.count * MemoryLayout<RowStripInstance>.stride
             if byteCount <= 4096 {

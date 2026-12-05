@@ -60,6 +60,12 @@ private struct SmoothPixelBuffer {
         return bytes[(y * width + x) * 4 + 3]
     }
 
+    func bgra(x: Int, y: Int) -> (b: UInt8, g: UInt8, r: UInt8, a: UInt8) {
+        precondition(x >= 0 && x < width && y >= 0 && y < height)
+        let base = (y * width + x) * 4
+        return (bytes[base], bytes[base + 1], bytes[base + 2], bytes[base + 3])
+    }
+
     func maxAlpha() -> UInt8 {
         var best: UInt8 = 0
         for i in stride(from: 3, to: bytes.count, by: 4) {
@@ -353,7 +359,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         layer.device = ctx.device
         layer.drawableSize = CGSize(width: 320, height: 180)
 
-        renderer.snapshot.show(lines: ["translucent row 1", "translucent row 2"], cols: 24, fg: 0xFFFFFF, bg: 0x0E1116)
+        renderer.snapshot.show(lines: ["r1", "r2"], cols: 20, fg: 0xFFFFFF, bg: 0x0E1116)
         var params = RenderParams(
             pane: .local(1),
             shaper: shaper,
@@ -380,12 +386,18 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         params.viewportWidth = 380
         params.viewportHeight = 220
         params.smoothResizeProgress = 0.35
-        renderer.snapshot.show(lines: ["new header", "translucent row 1", "translucent row 2"], cols: 28, fg: 0xFFFFFF, bg: 0x0E1116)
+        renderer.snapshot.show(lines: ["h0", "r1", "r2"], cols: 22, fg: 0xFFFFFF, bg: 0x0E1116)
         XCTAssertTrue(renderer.draw(layer: layer, params: params))
         let tex = try XCTUnwrap(layer.lastDrawable?.texture)
         let pixels = readTexture(tex)
+        let bgSampleX = min(310, 6 + shaper.cellWidth * 6)
+        let row0MidY = 6 + shaper.cellHeight / 2
+        // Unmatched row 0 (newly revealed, empty column): replace compositing preserves ~128 alpha.
+        let unmatchedRow0Alpha = pixels.alpha(x: bgSampleX, y: row0MidY)
+        XCTAssertGreaterThanOrEqual(unmatchedRow0Alpha, 122)
+        XCTAssertLessThanOrEqual(unmatchedRow0Alpha, 133)
         // Inside prevTex region (away from top text rows): matched background strip + prevTex = ~128.
-        let innerBgAlpha = pixels.alpha(x: 280, y: 150)
+        let innerBgAlpha = pixels.alpha(x: bgSampleX, y: 150)
         XCTAssertGreaterThanOrEqual(innerBgAlpha, 122)
         XCTAssertLessThanOrEqual(innerBgAlpha, 133)
         // Newly expanded right/bottom gutter outside prevTex: fallbackClear + sceneTex = ~128.
@@ -393,8 +405,37 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(gutterBgAlpha, 122)
         XCTAssertLessThanOrEqual(gutterBgAlpha, 133)
 
+        // 1b. Opaque light theme (0xFFFFFF): unmatched row 0 must stay pure white (255,255,255,255) with zero darkening.
+        let lightRenderer = TerminalRenderer()
+        let lightLayer = SmoothTestMetalLayer()
+        lightLayer.device = ctx.device
+        lightLayer.drawableSize = CGSize(width: 320, height: 180)
+        var lightParams = params
+        lightParams.opacity = 1.0
+        lightParams.themeBackground = 0xFFFFFF
+        lightParams.themeForeground = 0x111111
+        lightParams.backgroundInLayer = false
+        lightParams.smoothResizeProgress = -1
+        lightParams.viewportWidth = 320
+        lightParams.viewportHeight = 180
+        lightRenderer.snapshot.show(lines: ["l1", "l2"], cols: 20, fg: 0x111111, bg: 0xFFFFFF)
+        XCTAssertTrue(lightRenderer.draw(layer: lightLayer, params: lightParams))
+
+        lightLayer.drawableSize = CGSize(width: 380, height: 220)
+        lightParams.viewportWidth = 380
+        lightParams.viewportHeight = 220
+        lightParams.smoothResizeProgress = 0.25
+        lightRenderer.snapshot.show(lines: ["u0", "l1", "l2"], cols: 22, fg: 0x111111, bg: 0xFFFFFF)
+        XCTAssertTrue(lightRenderer.draw(layer: lightLayer, params: lightParams))
+        let lightPixels = readTexture(try XCTUnwrap(lightLayer.lastDrawable?.texture))
+        let lightRow0 = lightPixels.bgra(x: bgSampleX, y: row0MidY)
+        XCTAssertEqual(lightRow0.b, 255)
+        XCTAssertEqual(lightRow0.g, 255)
+        XCTAssertEqual(lightRow0.r, 255)
+        XCTAssertEqual(lightRow0.a, 255)
+
         // 2. When AppKit CALayer owns the background (`backgroundInLayer: true`), empty background
-        // areas must stay transparent (alpha == 0) across the smooth-resize transition.
+        // areas stay transparent AND sliding matched strips cleanly occlude overlapping unmatched glyphs.
         let clearLayerRenderer = TerminalRenderer()
         let layer2 = SmoothTestMetalLayer()
         layer2.device = ctx.device
@@ -414,6 +455,34 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertTrue(clearLayerRenderer.draw(layer: layer2, params: params))
         let texClear = try XCTUnwrap(layer2.lastDrawable?.texture)
         XCTAssertEqual(readTexture(texClear).maxAlpha(), 0)
+
+        let occludeRenderer = TerminalRenderer()
+        let occludeLayer = SmoothTestMetalLayer()
+        occludeLayer.device = ctx.device
+        occludeLayer.drawableSize = CGSize(width: 320, height: 180)
+        params.viewportWidth = 320
+        params.viewportHeight = 180
+        params.smoothResizeProgress = -1
+        // Old row 0 has spaces on the left (matching new row 1), so at progress = 0.85 (prevAlpha = 0)
+        // it slides over the bottom portion of unmatched row 0 ("MMMMMMMM") and must erase it cleanly.
+        occludeRenderer.snapshot.show(lines: ["        .", "alpha_one"], cols: 20, fg: 0xFFFFFF, bg: 0x0E1116)
+        XCTAssertTrue(occludeRenderer.draw(layer: occludeLayer, params: params))
+
+        occludeLayer.drawableSize = CGSize(width: 360, height: 200)
+        params.viewportWidth = 360
+        params.viewportHeight = 200
+        params.smoothResizeProgress = 0.85
+        occludeRenderer.snapshot.show(lines: ["MMMMMMMM", "        .", "alpha_one"], cols: 24, fg: 0xFFFFFF, bg: 0x0E1116)
+        XCTAssertTrue(occludeRenderer.draw(layer: occludeLayer, params: params))
+        let occludePixels = readTexture(try XCTUnwrap(occludeLayer.lastDrawable?.texture))
+        let cellH = shaper.cellHeight
+        // Below destTop (= padY + 0.85*cellH): transparent matched strip overwrites unmatched "M"s.
+        let occludedBottomY = 6 + Int((Float(cellH) * 0.92).rounded())
+        var maxOccludedAlpha: UInt8 = 0
+        for px in 6..<(6 + shaper.cellWidth * 4) {
+            maxOccludedAlpha = max(maxOccludedAlpha, occludePixels.alpha(x: px, y: occludedBottomY))
+        }
+        XCTAssertEqual(maxOccludedAlpha, 0, "unmatched glyphs must not bleed under overlapping matched strip")
     }
 
     func testSmoothResizePermitSafetyOnNilDrawableAndOversizedCap() throws {
@@ -532,11 +601,13 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         uniform vec4 iCurrentCursorColor;
         uniform sampler2D iChannel0;
 
+        #define BASE 0.45
+        const float HALF = BASE * 0.5;
         #define smoothstep_custom 1
         #ifdef GL_ES
-        const float DURATION = 0.45;
+        const float DURATION = BASE;
         #else
-        const float DURATION = 0.45;
+        const float DURATION = HALF * 2.0;
         #endif
 
         float sdSeg(in vec2 p, in vec2 a, in vec2 b) {
@@ -553,12 +624,13 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             vec2 b = vec2(iCurrentCursor.x + iCurrentCursor.z * 0.5, iCurrentCursor.y - iCurrentCursor.w * 0.5);
             float t = clamp((iTime - iTimeCursorChange) / DURATION, 0.0, 1.0);
             float d = sdSeg(fragCoord, a, b);
-            // Mixed scalar/vector overloads, reversed smoothstep, pow(0,0), normalize(0), and premul clamp.
+            // Mixed scalar/vector overloads, reversed smoothstep, vector pow(0,<=0), normalize(0), and premul clamp.
             vec2 mixedSmooth = smoothstep(0.0, 1.0, uv);
             vec2 mixedMod = mod(uv + 1.0, 1.0);
             vec2 zeroNorm = normalize(vec2(0.0));
+            vec2 vecPowSafe = pow(vec2(0.0), vec2(0.0)) + pow(vec2(0.0), vec2(-1.0));
             float edge = smoothstep(8.0, 0.0, d);
-            float safePow = pow(0.0, 0.0) + pow(-0.5, 2.0);
+            float safePow = pow(0.0, 0.0) + pow(-0.5, 2.0) + vecPowSafe.x;
             float fade = (1.0 - t) + (safePow + mixedSmooth.x + mixedMod.x + zeroNorm.x) * 0.0;
             float pulse = mod(t * 4.0, 1.0) * 0.0 + fade;
             fragColor = mix(bg, vec4(iCurrentCursorColor.rgb, 1.0), edge * pulse);
@@ -648,6 +720,9 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         try glsl.write(to: goodFile, atomically: true, encoding: .utf8)
         let cache = CursorShaderPipelineCache(device: ctx.device)
         XCTAssertNotNil(cache.pipeline(for: .custom(path: goodFile.path)))
+        let customFast = cache.cachedPipeline(for: .custom(path: goodFile.path))
+        XCTAssertFalse(customFast.hit, "custom shaders must never perform synchronous stat I/O on MainActor")
+        XCTAssertNil(customFast.pipeline)
 
         let symlinkFile = dir.appendingPathComponent("link.glsl")
         try FileManager.default.createSymbolicLink(at: symlinkFile, withDestinationURL: goodFile)
