@@ -841,6 +841,7 @@ final class ExtensionsTests: XCTestCase {
 
         let patch = try XCTUnwrap(LeafViewer.fileAction(path: "/tmp/fix.patch", hasAction: active))
         XCTAssertEqual(patch.name, "leaf.diff")
+        XCTAssertNil(LeafViewer.fileAction(path: "/tmp/some-dir/", hasAction: active))
 
         // Remote file preview requests strip diagnostic :line:col suffixes.
         let remoteReq = FilePreviewRequest(reference: .path("docs/plan.md:42:3"), cwd: "/srv/app", isRemote: true)

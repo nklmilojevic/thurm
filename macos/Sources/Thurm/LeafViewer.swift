@@ -15,7 +15,7 @@ enum LeafViewer {
         hasAction: (String) -> Bool
     ) -> Action? {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("\0") else { return nil }
+        guard !trimmed.isEmpty, !trimmed.contains("\0"), !trimmed.hasSuffix("/") else { return nil }
         let ext = URL(fileURLWithPath: trimmed).pathExtension.lowercased()
         let actionName: String
         if ext == "excalidraw", hasAction("leaf.board") {

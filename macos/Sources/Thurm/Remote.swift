@@ -1112,11 +1112,11 @@ extension SessionManager {
 
     // MARK: Links
 
-    /// Cmd-click on a link (`policy::link`): web and mail links open; other schemes ask; file://
     /// Opens a link clicked in `pane`. When `preferLeaf` is true and the Leaf plugin is active on
     /// `pane`'s host, HTTP(S) links and regular files open in Leaf (with GitHub PR/issue URLs
-    /// opening in `leaf.pr`); remote localhost links still open through a port forward, and
-    /// directories still reveal in Finder.
+    /// opening in `leaf.pr`); remote localhost links still open through a port forward, local
+    /// directories reveal in Finder, and remote directory paths ending with `/` keep the copy/
+    /// download dialog.
     func openLink(_ url: URL, from pane: PaneKey, in window: NSWindow?, preferLeaf: Bool = true) {
         var call: [String: Any] = ["op": "link", "url": url.absoluteString]
         if pane.isRemote { call["host"] = pane.host }
