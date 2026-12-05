@@ -126,18 +126,17 @@ fn remote_payload(host: &str, pane: u64, list: &RemoteList, initial: bool) -> Va
 pub use thurm_proto::ext::method_blocks as blocks;
 
 /// What a tailnet caller may ask of the extension API: reading action/plugin lists, plus
-/// `actions.run` and `ui.reply` when opted into [`thurm_proto::CAP_REMOTE_EXT_UI`], `ui.reply`
-/// when opted into [`thurm_proto::CAP_MOBILE_EXT_UI`], and `forwards.report` / `ports.report`
-/// when opted into [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`]. Running arbitrary programs (`exec`,
-/// `script.run`), registering actions/keys, hearing events and managing plugins remain for this
-/// machine's own clients and its plugins.
+/// `actions.run` and `ui.reply` when opted into [`thurm_proto::CAP_REMOTE_EXT_UI`] or
+/// [`thurm_proto::CAP_MOBILE_EXT_UI`], and `forwards.report` / `ports.report` when opted into
+/// [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`]. Running arbitrary programs (`exec`, `script.run`),
+/// registering actions/keys, hearing events and managing plugins remain for this machine's own
+/// clients and its plugins.
 fn over_tailnet(client: &Client, method: &str) -> bool {
     match method {
         method::ACTIONS_LIST | method::PLUGINS_LIST => true,
-        method::ACTIONS_RUN => client.remote_ext_ui.load(Ordering::Relaxed),
-        method::UI_REPLY => {
-            client.mobile_ext_ui.load(Ordering::Relaxed)
-                || client.remote_ext_ui.load(Ordering::Relaxed)
+        method::ACTIONS_RUN | method::UI_REPLY => {
+            client.remote_ext_ui.load(Ordering::Relaxed)
+                || client.mobile_ext_ui.load(Ordering::Relaxed)
         }
         method::FORWARDS_REPORT | method::PORTS_REPORT => {
             client.mobile_ext_forwards.load(Ordering::Relaxed)
@@ -272,22 +271,29 @@ impl Daemon {
                     );
                 }
                 let resp = if let Request::Ui(cmd) = req {
-                    if let Some(remote_app) = self
+                    let origin = self
                         .ext_origin_client(client, invocation)
-                        .filter(|c| {
-                            !c.gone.load(Ordering::Relaxed)
-                                && c.remote_ext_ui.load(Ordering::Relaxed)
-                        })
+                        .filter(|c| !c.gone.load(Ordering::Relaxed));
+                    if let Some(remote_app) = origin
+                        .as_ref()
+                        .filter(|c| c.remote_ext_ui.load(Ordering::Relaxed))
                     {
                         if matches!(cmd, thurm_proto::UiCommand::OpenLayout { .. }) {
                             return Err("use ApplyLayout to wait for desktop confirmation".into());
                         }
                         if cmd.needs_ui_layout() {
-                            self.send_layout_ui_to(&remote_app, cmd)?
+                            self.send_layout_ui_to(remote_app, cmd)?
                         } else {
                             remote_app.send(ServerMessage::Event(Event::Ui(cmd)));
                             Response::Ok
                         }
+                    } else if origin.as_ref().is_some_and(|c| {
+                        c.mobile_ext_ui.load(Ordering::Relaxed)
+                            && !c.ext_ui.load(Ordering::Relaxed)
+                    }) {
+                        // Mobile callers manage their own viewport instead of mutating a desktop
+                        // window on this host.
+                        Response::Ok
                     } else {
                         self.answer(client, Request::Ui(cmd))?
                     }
@@ -1022,8 +1028,10 @@ impl Daemon {
                     .get(&id)
                     .cloned()
                     .ok_or_else(|| format!("{} is gone", entry.info.source))?;
-                // Remote apps must never invoke this host's local desktop GUI menu actions.
-                if (caller.remote_ext_ui.load(Ordering::Relaxed) || client_is_tailnet(caller))
+                // Remote and mobile apps must never invoke this host's local desktop GUI actions.
+                if (caller.remote_ext_ui.load(Ordering::Relaxed)
+                    || caller.mobile_ext_ui.load(Ordering::Relaxed)
+                    || client_is_tailnet(caller))
                     && client.ext_ui.load(Ordering::Relaxed)
                 {
                     return Err(format!(
@@ -1427,8 +1435,17 @@ impl Daemon {
         };
         let target = open.target.or_else(|| self.focused_pane());
         let place = float_place(&open, target, |p| self.pane(p).is_some())?;
-        let origin_remote_ui = self.ext_origin_client(caller, invocation).filter(|c| {
-            !c.gone.load(Ordering::Relaxed) && c.remote_ext_ui.load(Ordering::Relaxed)
+        let origin = self
+            .ext_origin_client(caller, invocation)
+            .filter(|c| !c.gone.load(Ordering::Relaxed));
+        let origin_remote_ui = origin
+            .as_ref()
+            .filter(|c| c.remote_ext_ui.load(Ordering::Relaxed))
+            .cloned();
+        let origin_mobile_ui = origin.as_ref().is_some_and(|c| {
+            c.mobile_ext_ui.load(Ordering::Relaxed)
+                && !c.ext_ui.load(Ordering::Relaxed)
+                && !c.remote_ext_ui.load(Ordering::Relaxed)
         });
         let pane = self
             .create_pane(
@@ -1444,7 +1461,7 @@ impl Daemon {
                 None,
             )
             .map_err(|e| e.to_string())?;
-        if open.detached {
+        if open.detached || origin_mobile_ui {
             return Ok(json!({ "pane": pane, "shown": false }));
         }
         let send_ui = |cmd: UiCommand| match &origin_remote_ui {

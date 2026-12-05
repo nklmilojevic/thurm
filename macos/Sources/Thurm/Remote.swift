@@ -1113,29 +1113,56 @@ extension SessionManager {
 
     // MARK: Links
 
-    /// Cmd-click on a link (`policy::link`): web and mail links open; other schemes ask; file://
-    /// paths are revealed in Finder for this Mac's panes, and offered for copying for a remote
-    /// pane (they are the host's), never opened. A remote pane's link to its own localhost opens
-    /// through a forward of that port.
-    func openLink(_ url: URL, from pane: PaneKey, in window: NSWindow?) {
+    /// Opens a link clicked in `pane`. When `preferLeaf` is true and the Leaf plugin is active on
+    /// `pane`'s host, HTTP(S) links and local regular files open in Leaf (with GitHub PR/issue
+    /// URLs opening in `leaf.pr`); remote localhost links still open through a port forward, local
+    /// directories reveal in Finder, explicit trailing-`/` remote directory links keep the copy/
+    /// download dialog, and other remote `file://` links are handed to `leaf.open` (which opens
+    /// Leaf's document picker when the target is a directory on the remote host).
+    func openLink(_ url: URL, from pane: PaneKey, in window: NSWindow?, preferLeaf: Bool = true) {
         var call: [String: Any] = ["op": "link", "url": url.absoluteString]
         if pane.isRemote { call["host"] = pane.host }
+        let hasLeafAction: (String) -> Bool = { Extensions.shared.hasAction($0, on: pane.host) }
         switch LinkAction(json: Core.shared.remoteCall(call)) {
         case .open:
-            NSWorkspace.shared.open(url)
+            if preferLeaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+            } else {
+                NSWorkspace.shared.open(url)
+            }
         case .forward:
             openForwarded(host: pane.host, url: url.absoluteString, from: view(for: pane))
         case .reveal(let path):
-            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path ?? url.path)])
+            let filePath = path ?? url.path
+            let fileURL = URL(fileURLWithPath: filePath)
+            let isRegularFile = (try? fileURL.resolvingSymlinksInPath()
+                .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+            if preferLeaf, isRegularFile,
+               let action = LeafViewer.fileAction(path: filePath, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([fileURL])
+            }
         case .ask:
             let alert = NSAlert()
             alert.messageText = pane.isRemote ? "Open this link from \(pane.host)?" : "Open this link?"
             alert.informativeText = url.absoluteString
             alert.addButton(withTitle: "Open")
             alert.addButton(withTitle: "Cancel")
-            if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(url) }
+            if alert.runModal() == .alertFirstButtonReturn {
+                if preferLeaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeafAction) {
+                    runLeafAction(action, on: pane)
+                } else {
+                    NSWorkspace.shared.open(url)
+                }
+            }
         case .copyPath(let path):
             let path = path ?? url.path
+            if preferLeaf, !url.hasDirectoryPath,
+               let action = LeafViewer.fileAction(path: path, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+                return
+            }
             let transfers = Core.shared.canTransfer(pane.host)
             let alert = NSAlert()
             alert.messageText = "This is a file on \(pane.host)"
@@ -1160,6 +1187,15 @@ extension SessionManager {
             }
         case .ignore:
             break
+        }
+    }
+
+    /// Runs a Leaf plugin action directly on `pane`'s daemon host.
+    func runLeafAction(_ action: LeafViewer.Action, on pane: PaneKey) {
+        let targetView = view(for: pane) ?? currentController?.content.focusedView
+        Extensions.shared.run(action.name, args: action.argsJSON, pane: pane.id, noPane: false,
+                              host: pane.host) { error in
+            if let error { targetView?.showToast("\(action.name): \(error)", duration: 5) }
         }
     }
 

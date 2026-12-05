@@ -25,8 +25,16 @@ pub const SCRIPT: &str = "script";
 pub enum PluginKind {
     /// Lua, run inside the daemon: its main file.
     Lua { main: PathBuf },
+    /// Lua compiled into the daemon binary (e.g. built-in plugins).
+    BundledLua { source: &'static str },
     /// A program the daemon starts and talks to over its standard input and output.
     Process { exec: Vec<String> },
+}
+
+impl PluginKind {
+    pub fn is_lua(&self) -> bool {
+        matches!(self, Self::Lua { .. } | Self::BundledLua { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

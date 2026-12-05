@@ -823,6 +823,54 @@ final class ExtensionsTests: XCTestCase {
         answer?(.alertFirstButtonReturn)
         XCTAssertEqual(replies.count, 1)
     }
+
+    func testLeafViewerRoutesFilesAndLinksWhenLeafIsActive() throws {
+        let active: (String) -> Bool = { ["leaf.open", "leaf.board", "leaf.diff", "leaf.pr", "leaf.browser"].contains($0) }
+        let inactive: (String) -> Bool = { _ in false }
+
+        // Files route by extension: .excalidraw -> leaf.board, .diff/.patch -> leaf.diff, others -> leaf.open.
+        let md = try XCTUnwrap(LeafViewer.fileAction(path: "/tmp/README.md", hasAction: active))
+        XCTAssertEqual(md.name, "leaf.open")
+        XCTAssertEqual((JSON.decode(md.argsJSON) as? [String: String])?["target"], "/tmp/README.md")
+
+        let pdf = try XCTUnwrap(LeafViewer.fileAction(path: "/tmp/spec.PDF", hasAction: active))
+        XCTAssertEqual(pdf.name, "leaf.open")
+
+        let board = try XCTUnwrap(LeafViewer.fileAction(path: "/tmp/arch.excalidraw", hasAction: active))
+        XCTAssertEqual(board.name, "leaf.board")
+
+        let patch = try XCTUnwrap(LeafViewer.fileAction(path: "/tmp/fix.patch", hasAction: active))
+        XCTAssertEqual(patch.name, "leaf.diff")
+        XCTAssertNil(LeafViewer.fileAction(path: "/tmp/some-dir/", hasAction: active))
+
+        // Remote file preview requests strip diagnostic :line:col suffixes.
+        let remoteReq = FilePreviewRequest(reference: .path("docs/plan.md:42:3"), cwd: "/srv/app", isRemote: true)
+        let remoteAct = try XCTUnwrap(LeafViewer.fileAction(for: remoteReq, hasAction: active))
+        XCTAssertEqual(remoteAct.name, "leaf.open")
+        XCTAssertEqual((JSON.decode(remoteAct.argsJSON) as? [String: String])?["target"], "docs/plan.md")
+
+        // GitHub PR and issue URLs route to leaf.pr; other http(s) URLs route to leaf.open.
+        let prURL = try XCTUnwrap(URL(string: "https://github.com/org/repo/pull/123/files"))
+        let prAct = try XCTUnwrap(LeafViewer.webLinkAction(url: prURL, hasAction: active))
+        XCTAssertEqual(prAct.name, "leaf.pr")
+
+        let issueURL = try XCTUnwrap(URL(string: "https://github.com/org/repo/issues/45"))
+        XCTAssertEqual(LeafViewer.webLinkAction(url: issueURL, hasAction: active)?.name, "leaf.pr")
+
+        let repoURL = try XCTUnwrap(URL(string: "https://github.com/org/repo"))
+        XCTAssertEqual(LeafViewer.webLinkAction(url: repoURL, hasAction: active)?.name, "leaf.open")
+
+        let browserAct = try XCTUnwrap(LeafViewer.browserAction(url: repoURL, hasAction: active))
+        XCTAssertEqual(browserAct.name, "leaf.browser")
+        XCTAssertEqual((JSON.decode(browserAct.argsJSON) as? [String: String])?["url"], "https://github.com/org/repo")
+
+        // Non-HTTP(S) schemes never route to Leaf web viewer; inactive hosts return nil.
+        let mailto = try XCTUnwrap(URL(string: "mailto:user@example.com"))
+        XCTAssertNil(LeafViewer.webLinkAction(url: mailto, hasAction: active))
+        XCTAssertNil(LeafViewer.browserAction(url: mailto, hasAction: active))
+        XCTAssertNil(LeafViewer.fileAction(path: "/tmp/README.md", hasAction: inactive))
+        XCTAssertNil(LeafViewer.webLinkAction(url: repoURL, hasAction: inactive))
+    }
 }
 
 private final class PaneActionView: NSView {

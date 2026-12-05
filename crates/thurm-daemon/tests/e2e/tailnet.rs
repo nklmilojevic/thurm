@@ -79,8 +79,17 @@ fn a_preamble_after_the_first_frame_ends_the_connection() {
     let mut s = UnixStream::connect(&env.socket).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     hello(&mut s);
-    write_ingress(&mut s, &Principal::default()).unwrap();
-    // Read as a frame, the magic is too long: the daemon drops the connection.
+    // Read as a frame, the magic is too long: the daemon may drop the connection immediately upon
+    // reading the 4-byte magic, before the remaining preamble bytes finish writing.
+    if let Err(err) = write_ingress(&mut s, &Principal::default()) {
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+            ),
+            "unexpected write_ingress error: {err}"
+        );
+    }
     let mut buf = [0u8; 1];
     let n = s.read(&mut buf).unwrap_or(0);
     assert_eq!(n, 0, "connection still open");

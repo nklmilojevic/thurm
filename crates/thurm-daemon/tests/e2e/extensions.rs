@@ -66,7 +66,7 @@ fn a_client_provides_an_action_another_runs() {
     let env = Env::new("ext-actions");
     std::fs::write(
         env.dir.join("config/config.toml"),
-        "[terminal]\nshell = [\"/bin/sh\"]\n\n[[commands]]\nname = \"Deploy\"\nexec = [\"true\"]\nkey = \"cmd+shift+d\"\n",
+        "[terminal]\nshell = [\"/bin/sh\"]\n\n[plugins]\ndisabled = [\"leaf\"]\n\n[[commands]]\nname = \"Deploy\"\nexec = [\"true\"]\nkey = \"cmd+shift+d\"\n",
     )
     .unwrap();
     let _d = env.start();
@@ -552,6 +552,11 @@ fn an_invocation_named_sets_the_depth() {
 #[test]
 fn init_lua_provides_actions_and_scripts_run() {
     let env = Env::new("ext-lua");
+    std::fs::write(
+        env.dir.join("config/config.toml"),
+        "[terminal]\nshell = [\"/bin/sh\"]\n[session]\nsnapshot_interval_secs = 1\n[plugins]\ndisabled = [\"leaf\"]\n",
+    )
+    .unwrap();
     let init = env.dir.join("config/init.lua");
     std::fs::write(
         &init,
@@ -2709,8 +2714,8 @@ fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
     .unwrap();
     assert_eq!(closing.join().unwrap().unwrap()["id"], 11);
 
-    // Tailnet boundary: privileged extension methods remain blocked over Tailscale, while local
-    // Peer callers can still run actions.
+    // Tailnet boundary: plugin mutations remain blocked over Tailscale, while trusted
+    // CAP_MOBILE_EXT_UI clients can run installed plugin actions (without mutating desktop layout).
     call(
         &plugin,
         method::ACTIONS_REGISTER,
@@ -2718,7 +2723,6 @@ fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
     )
     .unwrap();
     for (m, p) in [
-        (method::ACTIONS_RUN, json!({ "name": "test.ping" })),
         (method::ACTIONS_REGISTER, json!({ "actions": [] })),
         (method::EVENTS_SUBSCRIBE, json!({ "names": ["bell"] })),
         (method::EXEC, json!({ "argv": ["true"] })),
@@ -2735,7 +2739,30 @@ fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
     }
     assert!(call(&mobile, method::ACTIONS_LIST, Value::Null).is_ok());
 
-    // Local/SSH Peer caller can run registered actions.
+    // Trusted mobile client over Tailscale can run installed plugin actions.
+    let mobile_running = std::thread::spawn({
+        let mobile = mobile.clone();
+        move || {
+            call(
+                &mobile,
+                method::ACTIONS_RUN,
+                json!({ "name": "test.ping" }),
+            )
+        }
+    });
+    let invoke = next(&plugin_rx, notice::ACTION_INVOKE);
+    call(
+        &plugin,
+        method::ACTIONS_RESULT,
+        json!({ "id": invoke["id"], "result": { "pong": "mobile" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        mobile_running.join().unwrap().unwrap(),
+        json!({ "pong": "mobile" })
+    );
+
+    // Local/SSH Peer caller can also run registered actions.
     let (local_caller, _) = ext_client(&env, "local-caller");
     let running = std::thread::spawn(move || {
         call(
@@ -3349,4 +3376,208 @@ thurm.action{
         other => panic!("expected Open split right, got {other:?}"),
     };
     assert_eq!(running.join().unwrap().unwrap(), json!(opened));
+}
+
+#[test]
+fn bundled_leaf_plugin_auto_activates_can_be_disabled_and_overridden() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. With a fake `leaf` executable (and nothing in config/plugins/), the bundled
+    //    `leaf` plugin starts automatically, reads `[plugins.settings.leaf]`, and registers its
+    //    actions.
+    let env = Env::new("ext-bundled-leaf");
+    let bin_dir = env.dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_leaf = bin_dir.join("leaf");
+    std::fs::write(
+        &fake_leaf,
+        "#!/bin/sh\nif [ \"$1\" = \"ui\" ]; then echo dither; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        env.dir.join("config/config.toml"),
+        format!(
+            "[terminal]\nshell = [\"/bin/sh\"]\n[session]\nsnapshot_interval_secs = 1\n[plugins.settings.leaf]\nbin = {:?}\n",
+            fake_leaf.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let _d = env.start();
+    let (c, _rx) = ext_client(&env, "e2e");
+
+    let list = until_plugins(&c, "bundled leaf running", |l| {
+        l.as_array().unwrap().iter().any(|p| {
+            p["name"] == "leaf"
+                && p["state"] == "running"
+                && p["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "leaf.open")
+        })
+    });
+    assert_eq!(plugin(&list, "leaf")["path"], "bundled:leaf");
+    assert_eq!(plugin(&list, "leaf")["kind"], "lua");
+    let actions = call(&c, method::ACTIONS_LIST, Value::Null).unwrap();
+    let ui_action = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "leaf.ui")
+        .expect("leaf.ui registered");
+    assert_eq!(ui_action["title"], "Dither UI ✓");
+
+    // 2. Disabling `leaf` stops it and removes its actions; enabling brings it back.
+    call(&c, method::PLUGINS_DISABLE, json!({ "name": "leaf" })).unwrap();
+    until_plugins(&c, "bundled leaf disabled", |l| {
+        plugin(l, "leaf")["state"] == "disabled"
+    });
+    assert!(!action_names(&c).contains(&"leaf.open".to_owned()));
+
+    call(&c, method::PLUGINS_ENABLE, json!({ "name": "leaf" })).unwrap();
+    until_plugins(&c, "bundled leaf re-enabled", |l| {
+        plugin(l, "leaf")["state"] == "running"
+            && plugin(l, "leaf")["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "leaf.open")
+    });
+
+    // 3. A user plugin at `config/plugins/leaf/` overrides the bundled copy on reload.
+    let user_leaf = env.dir.join("config/plugins/leaf");
+    std::fs::create_dir_all(&user_leaf).unwrap();
+    std::fs::write(
+        user_leaf.join("init.lua"),
+        "thurm.action{ name = 'leaf.custom', title = 'Custom Leaf', run = function() return 'ok' end }\n",
+    )
+    .unwrap();
+    call(&c, method::PLUGINS_RELOAD, json!({ "name": "leaf" })).unwrap();
+    let list = until_plugins(&c, "user override loaded", |l| {
+        plugin(l, "leaf")["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "leaf.custom")
+    });
+    assert_ne!(plugin(&list, "leaf")["path"], "bundled:leaf");
+    assert!(!action_names(&c).contains(&"leaf.open".to_owned()));
+
+    // 4. When `leaf` is not installed, the bundled plugin stays quiet (zero actions).
+    let quiet_env = Env::new("ext-bundled-leaf-missing");
+    let missing_leaf = quiet_env.dir.join("does-not-exist/leaf");
+    std::fs::write(
+        quiet_env.dir.join("config/config.toml"),
+        format!(
+            "[terminal]\nshell = [\"/bin/sh\"]\n[session]\nsnapshot_interval_secs = 1\n[plugins.settings.leaf]\nbin = {:?}\n",
+            missing_leaf.display().to_string()
+        ),
+    )
+    .unwrap();
+    let _qd = quiet_env.start();
+    let (qc, _qrx) = ext_client(&quiet_env, "e2e");
+    let qlist = until_plugins(&qc, "bundled leaf present", |l| {
+        l.as_array().unwrap().iter().any(|p| p["name"] == "leaf")
+    });
+    assert_eq!(plugin(&qlist, "leaf")["path"], "bundled:leaf");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        action_names(&qc).is_empty(),
+        "missing leaf binary should register no actions: {:?}",
+        action_names(&qc)
+    );
+}
+
+#[test]
+fn trusted_mobile_action_opens_pane_without_hijacking_desktop_layout() {
+    use thurm_proto::{CAP_FLOATING, CAP_FLOATING_NEW, CAP_FLOATING_PLACE, CAP_UI_LAYOUT};
+
+    let env = Env::new("ext-mobile-open-pane");
+    let plugin_dir = env.dir.join("config/plugins/mobile-demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("init.lua"),
+        r#"
+thurm.action{
+  name = "mobile.open",
+  title = "Open From Mobile",
+  run = function(ctx)
+    local id = thurm.open{
+      command = { "/bin/sh", "-c", "sleep 60" },
+      target = ctx.pane,
+      float = true,
+    }
+    thurm.focus(id)
+    return { pane = id }
+  end,
+}
+"#,
+    )
+    .unwrap();
+    let _d = env.start();
+
+    let (desktop_ui_tx, desktop_ui_rx) = unbounded();
+    let desktop = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "Thurm.app",
+            ui: true,
+        },
+        &[
+            CAP_EXT,
+            CAP_EXT_UI,
+            CAP_UI_LAYOUT,
+            CAP_FLOATING,
+            CAP_FLOATING_NEW,
+            CAP_FLOATING_PLACE,
+        ],
+        move |ev| {
+            if let Event::Ui(cmd) = ev {
+                let _ = desktop_ui_tx.send(cmd);
+            }
+        },
+        || {},
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if action_names(&desktop).contains(&"mobile.open".to_owned()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mobile.open did not register");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let target_pane = match desktop
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            cwd: Some(env.dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+    {
+        Response::PaneCreated { pane } => pane,
+        other => panic!("{other:?}"),
+    };
+
+    let (mobile, _) = tailnet_mobile_ext(&env, &[CAP_EXT, CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    let res = call(
+        &mobile,
+        method::ACTIONS_RUN,
+        json!({ "name": "mobile.open", "pane": target_pane }),
+    )
+    .unwrap();
+    let opened_pane = res["pane"].as_u64().expect("mobile.open returned pane id");
+    assert_ne!(opened_pane, target_pane);
+
+    // Desktop UI must not receive layout or focus commands from a mobile-initiated action.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        desktop_ui_rx.try_iter().next().is_none(),
+        "desktop UI must not be hijacked by mobile action"
+    );
 }

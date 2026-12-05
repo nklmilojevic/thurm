@@ -1,10 +1,9 @@
 -- leaf: read documents, review diffs and PRs, sketch on a whiteboard, and open a
 -- Kitty-graphics WebKit browser with Leaf (https://github.com/DeepanshuMishraa/leaf).
 --
--- Install: link this directory into your plugins directory, then reload.
---
---   ln -s "$PWD/examples/plugins/leaf" ~/.config/thurm/plugins/leaf
---   thurm reload
+-- Bundled natively with Thurm: activates automatically whenever `leaf` is installed on
+-- the host. Disable with `thurm plugin disable leaf`, or override by placing your own
+-- plugin at `~/.config/thurm/plugins/leaf`.
 --
 -- Settings, in config.toml:
 --
@@ -500,13 +499,26 @@ local function sync_dynamic_actions()
   set_reading_actions(has_doc)
 end
 
--- Dither UI toggle ----------------------------------------------------------------------------
+-- Dither UI toggle & binary detection ---------------------------------------------------------
 
 local dither_on = false
+local activated = false
 
-local function query_dither()
+local function probe_leaf()
   local ok, r = pcall(thurm.exec, argv("ui"), exec_opts(5))
-  return ok and r and r.ok and trim(r.stdout) == "dither"
+  if not ok or type(r) ~= "table" or r.timed_out then
+    return false, false
+  end
+  if r.ok then
+    return true, trim(r.stdout) == "dither"
+  end
+  -- Exit code 127 (or ENOENT) means the `leaf` binary is not installed; any other non-zero
+  -- exit means `leaf` exists (for example an older release without `leaf ui`).
+  local err = trim(r.stderr):lower()
+  if r.code == 127 or err:find("not found", 1, true) or err:find("no such file", 1, true) then
+    return false, false
+  end
+  return true, false
 end
 
 local function register_ui_toggle()
@@ -530,8 +542,45 @@ local function register_ui_toggle()
   }
 end
 
+local function resolve_local_path(target, cwd)
+  if type(target) ~= "string" or target == "" or target:match("^[%a][%w+.-]*://") then
+    return nil
+  end
+  if target == "~" then
+    return os.getenv("HOME")
+  end
+  if target:sub(1, 2) == "~/" then
+    local home = os.getenv("HOME")
+    return home and (home .. target:sub(2)) or nil
+  end
+  if target:sub(1, 1) == "/" then
+    return target
+  end
+  if type(cwd) == "string" and cwd ~= "" then
+    return cwd:gsub("/$", "") .. "/" .. target
+  end
+  return target
+end
+
+local function is_directory(path)
+  if type(path) ~= "string" or path == "" then
+    return false
+  end
+  local f, why = io.open(path, "r")
+  if f then
+    f:close()
+    return false
+  end
+  if tostring(why or ""):find("not a regular file", 1, true) then
+    local r = thurm.exec({ "test", "-d", path }, exec_opts(5))
+    return r.ok == true
+  end
+  return false
+end
+
 -- Static actions ------------------------------------------------------------------------------
 
+local function register_static_actions()
 thurm.action{
   name = "leaf.open",
   title = "Open Document…",
@@ -546,13 +595,26 @@ thurm.action{
   },
   run = function(ctx, args)
     local target = type(args) == "table" and args.target or ""
+    local pane, info = local_pane(ctx)
+    local cwd = pane_cwd(info)
     if target == "" then
-      local _, info = local_pane(ctx)
-      local picked, fallback = pick_document(pane_cwd(info) or "/")
+      local picked, fallback = pick_document(cwd or "/")
       if picked == nil and not fallback then
         return nil
       end
       target = picked or ""
+    else
+      local resolved = resolve_local_path(target, cwd)
+      if resolved and is_directory(resolved) then
+        local picked, fallback = pick_document(resolved)
+        if picked == nil and not fallback then
+          return nil
+        end
+        target = picked or ""
+        if target == "" then
+          return { pane = open_beside(pane, resolved, argv("open")) }
+        end
+      end
     end
     if target == "" then
       return { pane = place(ctx, "open") }
@@ -586,10 +648,20 @@ thurm.action{
 thurm.action{
   name = "leaf.board",
   title = "Open Whiteboard",
-  description = "Start a new whiteboard in this pane's directory.",
+  description = "Start a new whiteboard or open an Excalidraw file in this pane's directory.",
   category = "Leaf",
   keywords = "leaf whiteboard board excalidraw sketch draw diagram canvas",
-  run = function(ctx)
+  args = {
+    type = "object",
+    properties = {
+      target = { type = "string", description = "Optional .excalidraw file path" },
+    },
+  },
+  run = function(ctx, args)
+    local target = type(args) == "table" and args.target or nil
+    if target and target ~= "" then
+      return { pane = place(ctx, "board", target), target = target }
+    end
     return { pane = place(ctx, "board") }
   end,
 }
@@ -755,17 +827,40 @@ thurm.action{
     end
   end,
 }
+end
 
 -- Startup & event wiring ----------------------------------------------------------------------
 
-dither_on = query_dither()
-register_ui_toggle()
+local function activate(initial_dither)
+  if activated then
+    return
+  end
+  activated = true
+  register_static_actions()
+  dither_on = initial_dither == true
+  register_ui_toggle()
+  if type(settings.keys) == "table" then
+    for short, key in pairs(settings.keys) do
+      if type(key) == "string" and key ~= "" then
+        thurm.bind(key, "leaf." .. short)
+      end
+    end
+  end
+end
+
+local available, initial_dither = probe_leaf()
+if available then
+  activate(initial_dither)
+end
 
 local ok_panes, initial_panes = pcall(thurm.panes)
 if ok_panes and type(initial_panes) == "table" then
   for _, info in ipairs(initial_panes) do
     local kind = pane_leaf_kind(info)
     if kind then
+      if not activated then
+        activate(false)
+      end
       tracked[info.id] = kind
     end
   end
@@ -778,6 +873,10 @@ thurm.on("pane_changed", function(ev)
     return
   end
   local kind = pane_leaf_kind(info)
+  if kind and not activated then
+    local ok, dither = probe_leaf()
+    activate(ok and dither or false)
+  end
   if tracked[info.id] ~= kind then
     tracked[info.id] = kind
     sync_dynamic_actions()
@@ -798,11 +897,3 @@ thurm.on("pane_exited", function(ev)
     sync_dynamic_actions()
   end
 end)
-
-if type(settings.keys) == "table" then
-  for short, key in pairs(settings.keys) do
-    if type(key) == "string" and key ~= "" then
-      thurm.bind(key, "leaf." .. short)
-    end
-  end
-end

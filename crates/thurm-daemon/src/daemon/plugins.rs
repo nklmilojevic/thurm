@@ -304,6 +304,21 @@ fn init_plugin() -> Option<FoundPlugin> {
     })
 }
 
+/// Plugins shipped directly inside `thurmd`. A user plugin with the same name in
+/// `~/.config/thurm/plugins/` overrides the bundled copy, and `plugins.disabled` disables it.
+fn bundled_plugins() -> Vec<FoundPlugin> {
+    vec![FoundPlugin {
+        name: "leaf".into(),
+        version: "0.1.0".into(),
+        description: "Read PDFs, Markdown, diffs, PRs and web pages with Leaf".into(),
+        path: PathBuf::from("bundled:leaf"),
+        dir: PathBuf::new(),
+        kind: PluginKind::BundledLua {
+            source: include_str!("../../../../examples/plugins/leaf/init.lua"),
+        },
+    }]
+}
+
 impl Daemon {
     /// Finds the plugins and starts them.
     pub fn start_plugins(self: &Arc<Self>) {
@@ -359,14 +374,20 @@ impl Daemon {
     /// they are.
     fn sync_plugins_in(self: &Arc<Self>, restart_all: bool, only: Option<&str>) {
         let cfg = self.config.read().plugins.clone();
-        let (found, warnings) = thurm_config::plugins::discover(&thurm_config::plugins_dir());
+        let (mut discovered, warnings) = thurm_config::plugins::discover(&thurm_config::plugins_dir());
         for w in &warnings {
             log::warn!("plugins: {w}");
         }
         *self.plugins.broken.lock() = warnings;
+        for builtin in bundled_plugins() {
+            if !discovered.iter().any(|f| f.name == builtin.name) {
+                discovered.push(builtin);
+            }
+        }
+        discovered.sort_by(|a, b| a.name.cmp(&b.name));
         let found: Vec<FoundPlugin> = init_plugin()
             .into_iter()
-            .chain(found)
+            .chain(discovered)
             .filter(|f| only.is_none_or(|n| f.name == n))
             .collect();
         let settings = |name: &str| {
@@ -410,7 +431,7 @@ impl Daemon {
                 // A plugin that failed is started again: its files may be fixed now.
                 let running = record.state == "running";
                 let changed = record.found != plugin || record.settings != settings;
-                let lua = matches!(plugin.kind, PluginKind::Lua { .. });
+                let lua = plugin.kind.is_lua();
                 record.found = plugin;
                 record.settings = settings;
                 if disabled {
@@ -450,7 +471,7 @@ impl Daemon {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let waiting = self.plugins.records.lock().get(name).is_some_and(|r| {
-                r.instance.is_some() && !r.settled && matches!(r.found.kind, PluginKind::Lua { .. })
+                r.instance.is_some() && !r.settled && r.found.kind.is_lua()
             });
             if !waiting {
                 return true;
@@ -471,7 +492,7 @@ impl Daemon {
             r.instance?;
             match &r.found.kind {
                 PluginKind::Lua { main } => main.clone(),
-                PluginKind::Process { .. } => return None,
+                PluginKind::BundledLua { .. } | PluginKind::Process { .. } => return None,
             }
         };
         let source = match std::fs::read_to_string(&main) {
@@ -507,6 +528,9 @@ impl Daemon {
         };
         let started = match &found.kind {
             PluginKind::Lua { main } => self.start_lua(&found, main, settings, generation),
+            PluginKind::BundledLua { source } => {
+                self.start_bundled_lua(&found, source, settings, generation)
+            }
             PluginKind::Process { exec } => self.start_process(&found, exec, settings, generation),
         };
         if let Err(e) = started {
@@ -527,6 +551,17 @@ impl Daemon {
         }
     }
 
+    fn start_bundled_lua(
+        self: &Arc<Self>,
+        found: &FoundPlugin,
+        source: &'static str,
+        settings: Value,
+        generation: u64,
+    ) -> Result<(), String> {
+        let label = PathBuf::from(format!("bundled:{}.lua", found.name));
+        self.start_lua_source(found, &label, None, settings, generation, source.to_owned(), None)
+    }
+
     fn start_lua(
         self: &Arc<Self>,
         found: &FoundPlugin,
@@ -543,15 +578,25 @@ impl Daemon {
             .get(&found.name)
             .and_then(|r| r.last_good.clone())
             .filter(|good| *good != source);
-        self.start_lua_source(found, main, settings, generation, source, fallback)
+        self.start_lua_source(
+            found,
+            main,
+            Some(found.dir.clone()),
+            settings,
+            generation,
+            source,
+            fallback,
+        )
     }
 
     /// Runs `source` as Lua plugin `found`. When its main chunk fails and `fallback` (the code
     /// that last worked) is given, that runs again instead.
+    #[allow(clippy::too_many_arguments)]
     fn start_lua_source(
         self: &Arc<Self>,
         found: &FoundPlugin,
         main: &std::path::Path,
+        dir: Option<PathBuf>,
         settings: Value,
         generation: u64,
         source: String,
@@ -565,7 +610,7 @@ impl Daemon {
             name: found.name.clone(),
             source: source.clone(),
             file: main.display().to_string(),
-            dir: Some(found.dir.clone()),
+            dir: dir.clone(),
             modules: Default::default(),
             settings: settings.clone(),
             args: Vec::new(),
@@ -605,9 +650,9 @@ impl Daemon {
                         drop(records);
                         d.plugin_error(&found.name, &format!("{e}; the code that worked runs"));
                         d.end_instance(instance);
-                        if let Err(e) =
-                            d.start_lua_source(&found, &main, settings, generation, previous, None)
-                        {
+                        if let Err(e) = d.start_lua_source(
+                            &found, &main, dir, settings, generation, previous, None,
+                        ) {
                             d.plugin_error(&found.name, &e);
                         }
                     }
@@ -1150,7 +1195,7 @@ impl Daemon {
                     version: r.found.version.clone(),
                     description: r.found.description.clone(),
                     kind: match r.found.kind {
-                        PluginKind::Lua { .. } => "lua".into(),
+                        PluginKind::Lua { .. } | PluginKind::BundledLua { .. } => "lua".into(),
                         PluginKind::Process { .. } => "process".into(),
                     },
                     path: r.found.path.display().to_string(),
