@@ -23,6 +23,8 @@ pub enum Kind {
     LayoutChanged,
     #[value(name = "TodoChanged", alias = "todo_changed")]
     TodoChanged,
+    #[value(name = "EventDropped", alias = "event_dropped")]
+    EventDropped,
 }
 
 /// Events not yet written: at most this many, besides one `PaneInfo` per pane.
@@ -130,6 +132,7 @@ fn selected(event: &Event, pane: Option<PaneId>, kinds: &[Kind]) -> bool {
             };
             (Kind::TodoChanged, pane_id)
         }
+        Event::EventDropped { .. } => (Kind::EventDropped, None),
         _ => return false,
     };
     let pane_ok = match (pane, id) {
@@ -229,6 +232,7 @@ mod tests {
             (Kind::PaneClosed, Event::PaneClosed { pane: 1 }),
             (Kind::ConfigReloaded, Event::ConfigReloaded),
             (Kind::LayoutChanged, Event::LayoutChanged),
+            (Kind::EventDropped, Event::EventDropped { count: 3 }),
         ] {
             let json: serde_json::Value =
                 serde_json::from_str(&thurm_proto::to_json(&event)).unwrap();
@@ -241,7 +245,13 @@ mod tests {
             assert_eq!(name.get_name(), tag);
             assert!(name.matches(&tag.to_lowercase(), true));
         }
-        for alias in ["pane_info", "layout_changed", "panecLOSED"] {
+        for alias in [
+            "pane_info",
+            "layout_changed",
+            "panecLOSED",
+            "event_dropped",
+            "EventDropped",
+        ] {
             assert!(Kind::from_str(alias, true).is_ok(), "{alias}");
         }
         assert!(Kind::from_str("Output", true).is_err());

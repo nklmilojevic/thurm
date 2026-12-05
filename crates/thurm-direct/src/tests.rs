@@ -1117,6 +1117,10 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
         mosh_rt: Some(mosh_rt),
     });
     let _keep = ours;
@@ -1272,6 +1276,10 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
         mosh_rt: Some(mosh_rt),
     });
     let _keep = ours;
@@ -1515,6 +1523,10 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
         mosh_rt: Some(mosh_rt),
     });
     let _keep = ours;

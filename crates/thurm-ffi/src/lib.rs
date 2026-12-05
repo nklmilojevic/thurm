@@ -3074,6 +3074,13 @@ fn handle_event(
             let json = serde_json::json!({ "Notify": obj }).to_string();
             emit_json(on_event, ctx, &json);
         }
+        Event::EventDropped { count } => {
+            log::warn!("daemon dropped {count} outbound event(s)");
+            match serde_json::to_string(&Event::EventDropped { count }) {
+                Ok(json) => emit_json(on_event, ctx, &json),
+                Err(e) => log::warn!("cannot encode event: {e}"),
+            }
+        }
         other => {
             if let Event::PaneClosed { pane } = &other {
                 shared.subs.lock().remove_pane(*pane);
@@ -3148,12 +3155,11 @@ pub unsafe extern "C" fn thurm_request(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return into_c(error_json("null client"));
     };
-    let Some(json) = (unsafe { opt_str(json) }) else {
-        return into_c(error_json("invalid string"));
-    };
-    let req: Request = match serde_json::from_str(json) {
+    let req = match unsafe {
+        parse_request(json, c.client.has_capability(thurm_proto::CAP_IDEMPOTENCY))
+    } {
         Ok(r) => r,
-        Err(e) => return into_c(error_json(format!("bad request: {e}"))),
+        Err(e) => return into_c(e),
     };
     let req = match c.local_request(req) {
         Ok(resp) => return into_c(serde_json::to_string(&resp).unwrap_or_else(error_json)),
@@ -3176,7 +3182,9 @@ pub unsafe extern "C" fn thurm_request_timeout(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return into_c(error_json("null client"));
     };
-    let req = match unsafe { parse_request(json) } {
+    let req = match unsafe {
+        parse_request(json, c.client.has_capability(thurm_proto::CAP_IDEMPOTENCY))
+    } {
         Ok(r) => r,
         Err(e) => return into_c(e),
     };
@@ -3211,7 +3219,9 @@ pub unsafe extern "C" fn thurm_request_async(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return reply(ctx, error_json("null client"));
     };
-    let req = match unsafe { parse_request(json) } {
+    let req = match unsafe {
+        parse_request(json, c.client.has_capability(thurm_proto::CAP_IDEMPOTENCY))
+    } {
         Ok(r) => r,
         Err(e) => return reply(ctx, e),
     };
@@ -3246,9 +3256,63 @@ pub unsafe extern "C" fn thurm_request_async(
     }
 }
 
-unsafe fn parse_request(json: *const c_char) -> Result<Request, String> {
+fn parse_request_str(json: &str, supports_idempotency: bool) -> Result<Request, String> {
+    let req: Request = serde_json::from_str(json).map_err(|e| format!("bad request: {e}"))?;
+    match req {
+        Request::CreatePane(pane) => {
+            if let Ok(serde_json::Value::Object(mut root)) =
+                serde_json::from_str::<serde_json::Value>(json)
+                && let Some(serde_json::Value::Object(mut inner)) = root.remove("CreatePane")
+                && let Some(key_val) = inner.remove("idempotency_key")
+            {
+                return match key_val {
+                    serde_json::Value::Null => Ok(Request::CreatePane(pane)),
+                    serde_json::Value::String(key) => {
+                        thurm_proto::validate_idempotency_key(&key)
+                            .map_err(|e| format!("bad request: {e}"))?;
+                        if supports_idempotency {
+                            Ok(Request::CreatePaneIdempotent {
+                                pane,
+                                idempotency_key: Some(key),
+                            })
+                        } else {
+                            Ok(Request::CreatePane(pane))
+                        }
+                    }
+                    _ => Err(
+                        "bad request: CreatePane.idempotency_key must be a string or null".into(),
+                    ),
+                };
+            }
+            Ok(Request::CreatePane(pane))
+        }
+        Request::CreatePaneIdempotent {
+            pane,
+            idempotency_key,
+        } => {
+            if let Some(ref key) = idempotency_key {
+                thurm_proto::validate_idempotency_key(key)
+                    .map_err(|e| format!("bad request: {e}"))?;
+            }
+            if supports_idempotency {
+                Ok(Request::CreatePaneIdempotent {
+                    pane,
+                    idempotency_key,
+                })
+            } else {
+                Ok(Request::CreatePane(pane))
+            }
+        }
+        other => Ok(other),
+    }
+}
+
+unsafe fn parse_request(
+    json: *const c_char,
+    supports_idempotency: bool,
+) -> Result<Request, String> {
     let json = unsafe { opt_str(json) }.ok_or_else(|| error_json("invalid string"))?;
-    serde_json::from_str(json).map_err(|e| error_json(format!("bad request: {e}")))
+    parse_request_str(json, supports_idempotency).map_err(error_json)
 }
 
 /// Whether `c` is a host without Thurm (`thurm_direct_connect`), whose daemon is in the app.
@@ -3283,13 +3347,13 @@ pub unsafe extern "C" fn thurm_send(client: *mut thurm_client, json: *const c_ch
     let Some(json) = (unsafe { opt_str(json) }) else {
         return;
     };
-    match serde_json::from_str::<Request>(json) {
+    match parse_request_str(json, c.client.has_capability(thurm_proto::CAP_IDEMPOTENCY)) {
         Ok(req) => {
             if let Err(req) = c.local_request(req) {
                 send_checked(&c.client, req);
             }
         }
-        Err(e) => log::warn!("thurm_send: bad request: {e}"),
+        Err(e) => log::warn!("thurm_send: {e}"),
     }
 }
 
@@ -5060,9 +5124,53 @@ mod tests {
             r#"{"Shutdown":{"kill_panes":true}}"#,
             r#"{"SetAppearance":{"dark":false}}"#,
             r#"{"SetTheme":{"spec":"light:catppuccin-latte,dark:catppuccin-mocha"}}"#,
+            r#"{"CreatePaneIdempotent":{"pane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false},"idempotency_key":"req-1"}}"#,
         ] {
             serde_json::from_str::<Request>(s).unwrap_or_else(|e| panic!("{s}: {e}"));
         }
+        assert!(matches!(
+            parse_request_str(
+                r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"k-123"}}"#,
+                true,
+            ),
+            Ok(Request::CreatePaneIdempotent {
+                idempotency_key: Some(k),
+                ..
+            }) if k == "k-123"
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"k-123"}}"#,
+                false,
+            ),
+            Ok(Request::CreatePane(_))
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"CreatePaneIdempotent":{"pane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false},"idempotency_key":"k-123"}}"#,
+                false,
+            ),
+            Ok(Request::CreatePane(_))
+        ));
+        assert!(parse_request_str(
+            r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"   "}}"#,
+            true,
+        ).is_err());
+        assert!(parse_request_str(
+            r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"   "}}"#,
+            false,
+        ).is_err());
+        assert!(matches!(
+            parse_request_str(
+                r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":null}}"#,
+                true,
+            ),
+            Ok(Request::CreatePane(_))
+        ));
+        assert!(parse_request_str(
+            r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":42}}"#,
+            true,
+        ).is_err());
         let ev = serde_json::to_string(&Event::ConfigReloaded).unwrap();
         assert_eq!(ev, r#""ConfigReloaded""#);
         let ev = serde_json::to_string(&Event::ClipboardQuery {
@@ -6046,6 +6154,19 @@ mod tests {
         let v1: serde_json::Value = serde_json::from_str(&got[1]).unwrap();
         assert_eq!(v1["Notify"]["pane"], 5);
         assert!(v1["Notify"].get("request").is_none());
+
+        handle_event(
+            &shared,
+            Event::EventDropped { count: 12 },
+            Some(on_ev),
+            None,
+            &ctx,
+        );
+        let got_after = events.lock().clone();
+        assert_eq!(got_after.len(), 3);
+        let v2: serde_json::Value = serde_json::from_str(&got_after[2]).unwrap();
+        assert_eq!(v2["EventDropped"]["count"], 12);
+
         drop(ctx);
         unsafe { drop(Arc::from_raw(raw as *const Mutex<Vec<String>>)) };
     }

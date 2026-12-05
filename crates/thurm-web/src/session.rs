@@ -284,6 +284,10 @@ impl Session {
                     }
                 }
             }
+            Event::EventDropped { count } => {
+                self.events
+                    .push(json!({"kind": "event", "event": {"EventDropped": {"count": count}}}));
+            }
             other => {
                 if let Event::PaneClosed { pane } = &other {
                     self.panes.remove(pane);
@@ -938,5 +942,19 @@ mod tests {
         assert!(s.pending_attach_chunks.contains_key(&3));
         s.unsubscribe(3);
         assert!(!s.pending_attach_chunks.contains_key(&3));
+    }
+
+    #[test]
+    fn event_dropped_is_forwarded_to_page_events() {
+        let mut s = Session::new(true);
+        let _ = s.take_outgoing();
+        s.receive(&server(&ServerMessage::Event(Event::EventDropped {
+            count: 9,
+        })))
+        .unwrap();
+        let events = s.take_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "event");
+        assert_eq!(events[0]["event"]["EventDropped"]["count"], 9);
     }
 }

@@ -21,8 +21,9 @@ use parking_lot::{Condvar, Mutex};
 use thurm_mosh::bootstrap::{self, BootstrapError};
 use thurm_mosh::{MoshEvent, MoshSession, Status};
 use thurm_proto::{
-    CAP_ACTIVE_SIZE, CreatePane, Envelope, Event, LAYOUT_NO_WINDOW, PaneId, PaneInfo, PaneSize,
-    ProgramMatch, Request, Response, ServerMessage, codec,
+    CAP_ACTIVE_SIZE, CAP_IDEMPOTENCY, CreatePane, Envelope, Event, LAYOUT_NO_WINDOW, PaneId,
+    PaneInfo, PaneSize, ProgramMatch, Request, Response, ServerMessage, codec,
+    validate_idempotency_key,
 };
 pub use thurm_ssh::{
     AuthCallback, AuthOptions, CancelToken, DirectAuth, PromptItem, PromptKind, PromptOutcome,
@@ -499,6 +500,10 @@ fn serve_with_session(
         created: Condvar::new(),
         out: Mutex::new(theirs),
         wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
         mosh_rt,
     });
     let server = inner.clone();
@@ -1421,6 +1426,385 @@ impl WakeDnsState {
     }
 }
 
+const DIRECT_IDEMPOTENCY_MAX_ENTRIES: usize = 512;
+const DIRECT_IDEMPOTENCY_TTL: Duration = Duration::from_secs(120);
+const DIRECT_IDEMPOTENCY_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirectCreateFingerprint {
+    command: Option<Vec<String>>,
+    cwd: Option<String>,
+    env: Vec<(String, String)>,
+    agent_preset: Option<String>,
+    inherit_cwd_from: Option<PaneId>,
+    hold: bool,
+    fork_from: Option<PaneId>,
+}
+
+impl DirectCreateFingerprint {
+    fn from_request(req: &CreatePane) -> Self {
+        let mut env = req.env.clone();
+        env.sort();
+        Self {
+            command: req.command.clone(),
+            cwd: req.cwd.clone(),
+            env,
+            agent_preset: req.agent_preset.clone(),
+            inherit_cwd_from: req.inherit_cwd_from,
+            hold: req.hold,
+            fork_from: req.fork_from,
+        }
+    }
+}
+
+struct DirectInFlightSlot {
+    done: Mutex<Option<Result<PaneId, String>>>,
+    cv: Condvar,
+}
+
+impl DirectInFlightSlot {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn resolve(&self, result: Result<PaneId, String>) {
+        let mut guard = self.done.lock();
+        *guard = Some(result);
+        self.cv.notify_all();
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> Result<PaneId, String> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.done.lock();
+        while guard.is_none() {
+            if self.cv.wait_until(&mut guard, deadline).timed_out() && guard.is_none() {
+                return Err("timed out waiting for in-flight idempotent pane creation".into());
+            }
+        }
+        guard
+            .as_ref()
+            .cloned()
+            .expect("slot resolved before notify")
+    }
+}
+
+enum DirectCacheEntry {
+    InFlight {
+        slot: Arc<DirectInFlightSlot>,
+        fingerprint: DirectCreateFingerprint,
+    },
+    Completed {
+        pane: PaneId,
+        fingerprint: DirectCreateFingerprint,
+        expires_at: Instant,
+        last_used_seq: u64,
+    },
+}
+
+struct DirectCacheInner {
+    entries: HashMap<String, DirectCacheEntry>,
+    next_seq: u64,
+}
+
+impl DirectCacheInner {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_seq: 1,
+        }
+    }
+
+    fn sweep_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| match entry {
+            DirectCacheEntry::InFlight { .. } => true,
+            DirectCacheEntry::Completed { expires_at, .. } => *expires_at > now,
+        });
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        seq
+    }
+
+    fn evict_one_completed(&mut self) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .filter_map(|(k, v)| match v {
+                DirectCacheEntry::Completed { last_used_seq, .. } => Some((*last_used_seq, k.clone())),
+                DirectCacheEntry::InFlight { .. } => None,
+            })
+            .min_by_key(|(seq, _)| *seq)
+            .map(|(_, k)| k);
+        if let Some(k) = oldest {
+            self.entries.remove(&k);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+enum DirectAcquireOutcome {
+    Cached(PaneId),
+    Waiter(Arc<DirectInFlightSlot>),
+    Leader(Arc<DirectInFlightSlot>),
+}
+
+struct DirectInFlightGuard<'a> {
+    cache: &'a DirectIdempotencyCache,
+    key: String,
+    fingerprint: DirectCreateFingerprint,
+    slot: Arc<DirectInFlightSlot>,
+    armed: bool,
+}
+
+impl DirectInFlightGuard<'_> {
+    fn complete(mut self, result: Result<PaneId, String>, now: Instant) -> Result<PaneId, String> {
+        match &result {
+            Ok(pane) => {
+                self.cache
+                    .complete_success(&self.key, &self.slot, &self.fingerprint, *pane, now);
+            }
+            Err(_) => {
+                self.cache.clear_inflight(&self.key, &self.slot);
+            }
+        }
+        self.slot.resolve(result.clone());
+        self.armed = false;
+        result
+    }
+}
+
+impl Drop for DirectInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cache.clear_inflight(&self.key, &self.slot);
+            self.slot
+                .resolve(Err("direct host hit an internal error".into()));
+        }
+    }
+}
+
+struct DirectIdempotencyCache {
+    inner: Mutex<DirectCacheInner>,
+    max_entries: usize,
+    ttl: Duration,
+    wait_timeout: Duration,
+}
+
+impl DirectIdempotencyCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(DirectCacheInner::new()),
+            max_entries: max_entries.max(1),
+            ttl,
+            wait_timeout: DIRECT_IDEMPOTENCY_WAIT_TIMEOUT,
+        }
+    }
+
+    #[cfg(test)]
+    fn execute<F>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        self.execute_live(key, fingerprint, |_| true, create)
+    }
+
+    fn execute_live<F, L>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        is_live: L,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        L: Fn(PaneId) -> bool,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        self.execute_live_at(key, fingerprint, Instant::now, is_live, create)
+    }
+
+    #[cfg(test)]
+    fn execute_at<C, F>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        now_fn: C,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        C: Fn() -> Instant,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        self.execute_live_at(key, fingerprint, now_fn, |_| true, create)
+    }
+
+    fn execute_live_at<C, F, L>(
+        &self,
+        key: String,
+        fingerprint: DirectCreateFingerprint,
+        now_fn: C,
+        is_live: L,
+        create: F,
+    ) -> Result<PaneId, String>
+    where
+        C: Fn() -> Instant,
+        L: Fn(PaneId) -> bool,
+        F: FnOnce() -> Result<PaneId, String>,
+    {
+        loop {
+            match self.acquire_at(&key, &fingerprint, now_fn())? {
+                DirectAcquireOutcome::Cached(pane) => {
+                    if is_live(pane) {
+                        return Ok(pane);
+                    }
+                    self.invalidate_if_pane(&key, pane);
+                }
+                DirectAcquireOutcome::Waiter(slot) => return slot.wait_timeout(self.wait_timeout),
+                DirectAcquireOutcome::Leader(slot) => {
+                    let guard = DirectInFlightGuard {
+                        cache: self,
+                        key,
+                        fingerprint,
+                        slot,
+                        armed: true,
+                    };
+                    let result = create();
+                    return guard.complete(result, now_fn());
+                }
+            }
+        }
+    }
+
+    fn invalidate_pane(&self, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        inner.entries.retain(|_, entry| {
+            !matches!(entry, DirectCacheEntry::Completed { pane: p, .. } if *p == pane)
+        });
+    }
+
+    fn invalidate_if_pane(&self, key: &str, pane: PaneId) {
+        let mut inner = self.inner.lock();
+        let matches = matches!(
+            inner.entries.get(key),
+            Some(DirectCacheEntry::Completed { pane: p, .. }) if *p == pane
+        );
+        if matches {
+            inner.entries.remove(key);
+        }
+    }
+
+    fn acquire_at(
+        &self,
+        key: &str,
+        fingerprint: &DirectCreateFingerprint,
+        now: Instant,
+    ) -> Result<DirectAcquireOutcome, String> {
+        let mut inner = self.inner.lock();
+        inner.sweep_expired(now);
+        let hit_seq = inner.bump_seq();
+        if let Some(entry) = inner.entries.get_mut(key) {
+            return match entry {
+                DirectCacheEntry::Completed {
+                    pane,
+                    fingerprint: existing_fp,
+                    last_used_seq,
+                    ..
+                } => {
+                    if existing_fp != fingerprint {
+                        return Err(
+                            "idempotency_key was already used with different CreatePane parameters"
+                                .into(),
+                        );
+                    }
+                    *last_used_seq = hit_seq;
+                    Ok(DirectAcquireOutcome::Cached(*pane))
+                }
+                DirectCacheEntry::InFlight {
+                    slot,
+                    fingerprint: existing_fp,
+                } => {
+                    if existing_fp != fingerprint {
+                        return Err(
+                            "idempotency_key was already used with different CreatePane parameters"
+                                .into(),
+                        );
+                    }
+                    Ok(DirectAcquireOutcome::Waiter(Arc::clone(slot)))
+                }
+            };
+        }
+        while inner.entries.len() >= self.max_entries {
+            if !inner.evict_one_completed() {
+                return Err("too many concurrent idempotent pane creations in flight".into());
+            }
+        }
+        let slot = DirectInFlightSlot::new();
+        inner.entries.insert(
+            key.to_owned(),
+            DirectCacheEntry::InFlight {
+                slot: Arc::clone(&slot),
+                fingerprint: fingerprint.clone(),
+            },
+        );
+        Ok(DirectAcquireOutcome::Leader(slot))
+    }
+
+    fn complete_success(
+        &self,
+        key: &str,
+        slot: &Arc<DirectInFlightSlot>,
+        fingerprint: &DirectCreateFingerprint,
+        pane: PaneId,
+        now: Instant,
+    ) {
+        let mut inner = self.inner.lock();
+        let still_ours = matches!(
+            inner.entries.get(key),
+            Some(DirectCacheEntry::InFlight { slot: current, .. }) if Arc::ptr_eq(current, slot)
+        );
+        if !still_ours {
+            return;
+        }
+        inner.sweep_expired(now);
+        let seq = inner.bump_seq();
+        if let Some(expires_at) = now.checked_add(self.ttl) {
+            inner.entries.insert(
+                key.to_owned(),
+                DirectCacheEntry::Completed {
+                    pane,
+                    fingerprint: fingerprint.clone(),
+                    expires_at,
+                    last_used_seq: seq,
+                },
+            );
+        } else {
+            inner.entries.remove(key);
+        }
+    }
+
+    fn clear_inflight(&self, key: &str, slot: &Arc<DirectInFlightSlot>) {
+        let mut inner = self.inner.lock();
+        let is_ours = matches!(
+            inner.entries.get(key),
+            Some(DirectCacheEntry::InFlight { slot: current, .. }) if Arc::ptr_eq(current, slot)
+        );
+        if is_ours {
+            inner.entries.remove(key);
+        }
+    }
+}
+
 struct Inner {
     target: DirectTarget,
     auth: DirectAuth,
@@ -1438,6 +1822,7 @@ struct Inner {
     out: Mutex<UnixStream>,
     /// Generation-gated, bounded-concurrency state for hostname DNS lookups on `Direct::wake`.
     wake_dns: Mutex<WakeDnsState>,
+    idempotency: DirectIdempotencyCache,
     /// Always set; taken on drop.
     mosh_rt: Option<tokio::runtime::Runtime>,
 }
@@ -1591,6 +1976,42 @@ impl Inner {
         }
     }
 
+    fn spawn_create_pane(
+        self: &Arc<Self>,
+        req_id: u64,
+        req: CreatePane,
+        idempotency_key: Option<String>,
+    ) {
+        if let Some(key) = &idempotency_key
+            && let Err(msg) = validate_idempotency_key(key)
+        {
+            self.send(&ServerMessage::Response {
+                id: req_id,
+                result: Err(msg.into()),
+            });
+            return;
+        }
+        // Starting mosh takes a few round trips: other requests go on meanwhile.
+        *self.creating.lock() += 1;
+        let server = self.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("thurm-direct-create".into())
+            .spawn(move || {
+                let result = server.create_with_idempotency(req, idempotency_key);
+                server.send(&ServerMessage::Response { id: req_id, result });
+                *server.creating.lock() -= 1;
+                server.created.notify_all();
+            })
+        {
+            *self.creating.lock() -= 1;
+            self.created.notify_all();
+            self.send(&ServerMessage::Response {
+                id: req_id,
+                result: Err(format!("cannot spawn pane creation worker: {e}")),
+            });
+        }
+    }
+
     fn run(self: Arc<Self>, mut reader: UnixStream) {
         while let Ok(Some(frame)) = codec::read_frame(&mut reader) {
             let env: Envelope = match codec::decode(&frame) {
@@ -1600,20 +2021,23 @@ impl Inner {
                     continue;
                 }
             };
-            if let Request::CreatePane(req) = env.request {
-                // Starting mosh takes a few round trips: other requests go on meanwhile.
-                *self.creating.lock() += 1;
-                let server = self.clone();
-                std::thread::spawn(move || {
-                    let result = server.create(req);
-                    server.send(&ServerMessage::Response { id: env.id, result });
-                    *server.creating.lock() -= 1;
-                    server.created.notify_all();
-                });
-                continue;
+            match env.request {
+                Request::CreatePane(req) => {
+                    self.spawn_create_pane(env.id, req, None);
+                    continue;
+                }
+                Request::CreatePaneIdempotent {
+                    pane,
+                    idempotency_key,
+                } => {
+                    self.spawn_create_pane(env.id, pane, idempotency_key);
+                    continue;
+                }
+                other => {
+                    let result = self.handle(other);
+                    self.send(&ServerMessage::Response { id: env.id, result });
+                }
             }
-            let result = self.handle(env.request);
-            self.send(&ServerMessage::Response { id: env.id, result });
         }
         self.shutdown();
     }
@@ -1700,7 +2124,11 @@ impl Inner {
                 daemon_pid: std::process::id(),
                 restored: false,
                 build: thurm_proto::BUILD.into(),
-                capabilities: vec!["hello-capabilities".into(), CAP_ACTIVE_SIZE.into()],
+                capabilities: vec![
+                    "hello-capabilities".into(),
+                    CAP_ACTIVE_SIZE.into(),
+                    CAP_IDEMPOTENCY.into(),
+                ],
             }),
             Request::Ping => Ok(Response::Ok),
             Request::ListPanes => {
@@ -1824,6 +2252,7 @@ impl Inner {
         let Some(pane) = self.panes.lock().remove(&id) else {
             return;
         };
+        self.idempotency.invalidate_pane(id);
         // Still starting: its worker sees the pane gone and ends what it started.
         let backend = std::mem::replace(&mut pane.lock().backend, Backend::Ended);
         if let Some((pid, origin_id)) = end_backend(backend) {
@@ -1846,7 +2275,29 @@ impl Inner {
         self.event(Event::PaneClosed { pane: id });
     }
 
-    fn create(self: &Arc<Self>, req: CreatePane) -> Result<Response, String> {
+    fn create_with_idempotency(
+        self: &Arc<Self>,
+        req: CreatePane,
+        idempotency_key: Option<String>,
+    ) -> Result<Response, String> {
+        let Some(key) = idempotency_key else {
+            return self.create(req).map(|pane| Response::PaneCreated { pane });
+        };
+        if let Err(msg) = validate_idempotency_key(&key) {
+            return Err(msg.into());
+        }
+        let fingerprint = DirectCreateFingerprint::from_request(&req);
+        self.idempotency
+            .execute_live(
+                key,
+                fingerprint,
+                |pane| self.pane(pane).is_some(),
+                || self.create(req),
+            )
+            .map(|pane| Response::PaneCreated { pane })
+    }
+
+    fn create(self: &Arc<Self>, req: CreatePane) -> Result<PaneId, String> {
         if self.closed.load(Ordering::SeqCst) {
             return Err("the connection is closing".into());
         }
@@ -1905,7 +2356,7 @@ impl Inner {
         }
         let info = pane.lock().info(&self.title());
         self.event(Event::PaneInfo(info));
-        Ok(Response::PaneCreated { pane: id })
+        Ok(id)
     }
 
     fn start_ssh(
@@ -2071,6 +2522,7 @@ impl Inner {
                     code: Some(code as i32),
                 });
                 self.panes.lock().remove(&id);
+                self.idempotency.invalidate_pane(id);
                 self.event(Event::PaneClosed { pane: id });
             }
             ShellEvent::Exit(None) => {
@@ -2166,6 +2618,7 @@ impl Inner {
                     code: None,
                 });
                 self.panes.lock().remove(&id);
+                self.idempotency.invalidate_pane(id);
                 self.event(Event::PaneClosed { pane: id });
             }
             MoshEvent::Status(s) => {
@@ -2250,6 +2703,10 @@ mod unit_tests {
             created: Condvar::new(),
             out: Mutex::new(theirs),
             wake_dns: Mutex::new(WakeDnsState::new()),
+            idempotency: DirectIdempotencyCache::new(
+                DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+                DIRECT_IDEMPOTENCY_TTL,
+            ),
             mosh_rt: None,
         });
         let _keep_ours = ours;
@@ -2319,5 +2776,251 @@ mod unit_tests {
         };
         assert!(single_cancel.sign(b"after-drop").is_err());
         assert_eq!(signs.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn direct_idempotency_dedup_fingerprint_error_ttl_and_concurrent_waiters() {
+        let cache = DirectIdempotencyCache::new(2, Duration::from_secs(10));
+        let req = CreatePane {
+            command: Some(vec!["sh".into()]),
+            size: PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            ..Default::default()
+        };
+        let fp = DirectCreateFingerprint::from_request(&req);
+        let calls = Arc::new(AtomicU64::new(0));
+        let now = Mutex::new(Instant::now());
+
+        let c = calls.clone();
+        let p1 = cache
+            .execute_at("k1".into(), fp.clone(), || *now.lock(), move || {
+                c.fetch_add(1, Ordering::SeqCst);
+                Ok(101)
+            })
+            .unwrap();
+        assert_eq!(p1, 101);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Size-only change on retry still hits cache.
+        let mut rotated = req.clone();
+        rotated.size = PaneSize {
+            cols: 40,
+            rows: 50,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let c = calls.clone();
+        let p1_dup = cache
+            .execute_at(
+                "k1".into(),
+                DirectCreateFingerprint::from_request(&rotated),
+                || *now.lock(),
+                move || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(999)
+                },
+            )
+            .unwrap();
+        assert_eq!(p1_dup, 101);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Different semantic parameters must fail explicitly.
+        let mut changed = req.clone();
+        changed.cwd = Some("/tmp".into());
+        let err = cache
+            .execute_at(
+                "k1".into(),
+                DirectCreateFingerprint::from_request(&changed),
+                || *now.lock(),
+                || Ok(202),
+            )
+            .unwrap_err();
+        assert!(err.contains("different CreatePane parameters"), "{err}");
+
+        // Errors are never cached so retry succeeds.
+        let err = cache
+            .execute_at("retry".into(), fp.clone(), || *now.lock(), || {
+                Err("transient ssh error".into())
+            })
+            .unwrap_err();
+        assert_eq!(err, "transient ssh error");
+        let ok = cache
+            .execute_at("retry".into(), fp.clone(), || *now.lock(), || Ok(102))
+            .unwrap();
+        assert_eq!(ok, 102);
+
+        // LRU eviction at max_entries=2: k1 is still cached and touched -> retry is oldest and evicted by k3.
+        let k1_cached = cache
+            .execute_at("k1".into(), fp.clone(), || *now.lock(), || {
+                panic!("k1 must still be cached at capacity")
+            })
+            .unwrap();
+        assert_eq!(k1_cached, 101);
+        let p3 = cache
+            .execute_at("k3".into(), fp.clone(), || *now.lock(), || Ok(103))
+            .unwrap();
+        assert_eq!(p3, 103);
+        let k1_still_cached = cache
+            .execute_at("k1".into(), fp.clone(), || *now.lock(), || {
+                panic!("k1 must survive k3 eviction after being touched")
+            })
+            .unwrap();
+        assert_eq!(k1_still_cached, 101);
+        let retry_new = cache
+            .execute_at("retry".into(), fp.clone(), || *now.lock(), || Ok(104))
+            .unwrap();
+        assert_eq!(retry_new, 104);
+
+        // TTL expiry allows clean recreation.
+        *now.lock() += Duration::from_secs(11);
+        let p3_after_ttl = cache
+            .execute_at("k3".into(), fp.clone(), || *now.lock(), || Ok(105))
+            .unwrap();
+        assert_eq!(p3_after_ttl, 105);
+
+        // Concurrent duplicate acquires Waiter synchronously before spawning.
+        let t = *now.lock();
+        let DirectAcquireOutcome::Leader(slot) = cache.acquire_at("conc", &fp, t).unwrap() else {
+            panic!("expected Leader");
+        };
+        let guard = DirectInFlightGuard {
+            cache: &cache,
+            key: "conc".into(),
+            fingerprint: fp.clone(),
+            slot: slot.clone(),
+            armed: true,
+        };
+        let DirectAcquireOutcome::Waiter(waiter_slot) = cache.acquire_at("conc", &fp, t).unwrap()
+        else {
+            panic!("expected Waiter");
+        };
+        let waiter = std::thread::spawn(move || waiter_slot.wait_timeout(Duration::from_secs(5)));
+        assert_eq!(guard.complete(Ok(106), t).unwrap(), 106);
+        assert_eq!(waiter.join().unwrap().unwrap(), 106);
+
+        // Invalidation and defense-in-depth liveness check prevent closed-pane replay.
+        let k_live = cache
+            .execute("live-k".into(), fp.clone(), || Ok(201))
+            .unwrap();
+        assert_eq!(k_live, 201);
+        cache.invalidate_pane(201);
+        let k_recreated = cache
+            .execute("live-k".into(), fp.clone(), || Ok(202))
+            .unwrap();
+        assert_eq!(k_recreated, 202);
+        let k_stale_liveness = cache
+            .execute_live("live-k".into(), fp, |id| id != 202, || Ok(203))
+            .unwrap();
+        assert_eq!(k_stale_liveness, 203);
+    }
+
+    #[test]
+    fn direct_serve_supports_create_pane_idempotent_over_wire() {
+        let key = thurm_ssh::testing::TestKey::new(10);
+        let server = thurm_ssh::testing::serve(&key);
+        let t = thurm_ssh::testing::target(&server);
+        let direct_target = DirectTarget {
+            host: t.host,
+            port: t.port,
+            user: t.user,
+            host_keys: t.host_keys,
+            mode: Mode::Ssh,
+            mosh_server: None,
+            mosh_ports: None,
+            allow_tailscale_ssh: false,
+            ssh_compression: None,
+        };
+        let (stream, _direct) = crate::serve(direct_target, key).unwrap();
+        let client = thurm_client::Client::from_stream(
+            stream,
+            "ios-direct-test",
+            false,
+            &[thurm_proto::CAP_MOBILE, thurm_proto::CAP_IDEMPOTENCY],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        assert!(client.has_capability(CAP_IDEMPOTENCY));
+
+        let pane_req = CreatePane {
+            size: PaneSize {
+                cols: 80,
+                rows: 24,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            ..Default::default()
+        };
+
+        // Invalid key rejected immediately.
+        let err = client
+            .request(Request::CreatePaneIdempotent {
+                pane: pane_req.clone(),
+                idempotency_key: Some("   ".into()),
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("idempotency_key"), "{err}");
+
+        // Valid idempotency_key creates once and replays the exact PaneId.
+        let Response::PaneCreated { pane: p1 } = client
+            .request(Request::CreatePaneIdempotent {
+                pane: pane_req.clone(),
+                idempotency_key: Some("direct-key-1".into()),
+            })
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        let Response::PaneCreated { pane: p1_dup } = client
+            .request(Request::CreatePaneIdempotent {
+                pane: pane_req.clone(),
+                idempotency_key: Some("direct-key-1".into()),
+            })
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_eq!(p1, p1_dup);
+
+        // Reuse with different command fails explicitly.
+        let mut diff = pane_req.clone();
+        diff.cwd = Some("/tmp".into());
+        let err = client
+            .request(Request::CreatePaneIdempotent {
+                pane: diff,
+                idempotency_key: Some("direct-key-1".into()),
+            })
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("different CreatePane parameters"),
+            "{err}"
+        );
+
+        let Response::Panes(panes) = client.request(Request::ListPanes).unwrap() else {
+            panic!("expected Panes");
+        };
+        assert_eq!(panes.len(), 1);
+
+        // Closing the pane invalidates its idempotency entry so a retry creates a fresh pane.
+        let _ = client.request(Request::ClosePane { pane: p1 }).unwrap();
+        let Response::PaneCreated { pane: p2 } = client
+            .request(Request::CreatePaneIdempotent {
+                pane: pane_req,
+                idempotency_key: Some("direct-key-1".into()),
+            })
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        assert_ne!(p2, p1);
+        let Response::Panes(panes_after) = client.request(Request::ListPanes).unwrap() else {
+            panic!("expected Panes");
+        };
+        assert_eq!(panes_after.len(), 1);
+        assert_eq!(panes_after[0].id, p2);
     }
 }

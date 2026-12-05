@@ -523,6 +523,9 @@ impl Daemon {
                 if has(thurm_proto::CAP_TODO) {
                     client.todo.store(true, Ordering::Relaxed);
                 }
+                if has(thurm_proto::CAP_IDEMPOTENCY) {
+                    client.set_supports_event_dropped(true);
+                }
                 let is_mobile = client.mobile.load(Ordering::Relaxed);
                 let mobile_clipboard = is_mobile
                     && has(thurm_proto::CAP_MOBILE_CLIPBOARD)
@@ -647,6 +650,12 @@ impl Daemon {
                 .create_pane(req, None)
                 .map(|pane| Response::PaneCreated { pane })
                 .map_err(|e| e.to_string()),
+            Request::CreatePaneIdempotent {
+                pane,
+                idempotency_key,
+            } => self
+                .create_pane_idempotent(client, pane, idempotency_key)
+                .map(|pane| Response::PaneCreated { pane }),
             Request::ClosePane { pane } => {
                 if self.close_pane(pane) {
                     Ok(Response::Ok)
@@ -2067,6 +2076,29 @@ impl Daemon {
                 Ok(Response::AgentStream(snap))
             }
         }
+    }
+
+    /// Creates a pane idempotently when `idempotency_key` is `Some`, validating the key and
+    /// scoping cache entries to the caller's verified identity.
+    pub(super) fn create_pane_idempotent(
+        self: &Arc<Self>,
+        client: &Client,
+        req: CreatePane,
+        idempotency_key: Option<String>,
+    ) -> Result<PaneId, String> {
+        let Some(key) = idempotency_key else {
+            return self.create_pane(req, None).map_err(|e| e.to_string());
+        };
+        thurm_proto::validate_idempotency_key(&key).map_err(str::to_owned)?;
+        let cache_key = idempotency::IdempotencyCacheKey::for_client(client, "create_pane", key);
+        let fingerprint = idempotency::CreatePaneFingerprint::from_request(&req);
+        self.idempotency
+            .execute_live(
+                cache_key,
+                fingerprint,
+                |pane| self.panes.lock().contains_key(&pane),
+                || self.create_pane(req, None).map_err(|e| e.to_string()),
+            )
     }
 
     /// [`Request::Ext`]: a method of the extension API, its parameters and result as JSON text.

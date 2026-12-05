@@ -108,6 +108,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_PERMISSION_ACTIONS,
     CAP_AGENT_INTERRUPT,
     CAP_TODO,
+    CAP_IDEMPOTENCY,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -166,6 +167,33 @@ pub const CAP_AGENT_INTERRUPT: &str = "agent-interrupt";
 /// [`Request::TodoSet`], [`Request::TodoMutate`], [`Request::TodoClear`],
 /// [`Event::TodoChanged`], and [`UiCommand::TodoInspector`].
 pub const CAP_TODO: &str = "todo";
+
+/// The daemon answers [`Request::CreatePaneIdempotent`] with caller-scoped idempotency
+/// deduplication and emits [`Event::EventDropped`] on bounded outbound queue overflow.
+pub const CAP_IDEMPOTENCY: &str = "idempotency";
+
+/// Maximum byte length of a caller-supplied [`Request::CreatePaneIdempotent::idempotency_key`].
+pub const IDEMPOTENCY_KEY_MAX_BYTES: usize = 128;
+
+/// Validates a caller-supplied idempotency key.
+///
+/// Rejects empty or whitespace-only keys, keys exceeding [`IDEMPOTENCY_KEY_MAX_BYTES`] bytes,
+/// and keys containing control characters or Unicode line/paragraph separators.
+pub fn validate_idempotency_key(key: &str) -> Result<(), &'static str> {
+    if key.trim().is_empty() {
+        return Err("idempotency_key must not be empty or whitespace-only");
+    }
+    if key.len() > IDEMPOTENCY_KEY_MAX_BYTES {
+        return Err("idempotency_key must not exceed 128 bytes");
+    }
+    if key
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("idempotency_key must not contain control characters");
+    }
+    Ok(())
+}
 
 /// The daemon answers [`Request::SubscribeAgent`], [`Request::UnsubscribeAgent`] and
 /// [`Request::AgentStreamPage`], and pushes [`Event::AgentStream`] deltas for subscribed panes.
@@ -927,6 +955,16 @@ pub enum Request {
     TodoClear {
         list: TodoListKey,
     },
+    /// Create a pane idempotently using an optional caller-supplied `idempotency_key`
+    /// ([`CAP_IDEMPOTENCY`]). Answers [`Response::PaneCreated`].
+    ///
+    /// Note: [`CreatePane`] keeps its fixed 8-field postcard wire layout so older clients and
+    /// daemons remain wire-compatible across the protocol window.
+    CreatePaneIdempotent {
+        pane: CreatePane,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1462,6 +1500,11 @@ pub enum Event {
     TodoChanged {
         list: TodoListKey,
         state: Option<TodoList>,
+    },
+    /// The daemon dropped `count` queued outbound events for this client because its bounded
+    /// event queue was full. Clients maintaining cached state should refresh as needed.
+    EventDropped {
+        count: u64,
     },
 }
 
@@ -3237,5 +3280,110 @@ mod tests {
             let back: Envelope = postcard::from_bytes(&bytes).expect("decodes");
             assert_eq!(to_json(&back.request), *expected_json);
         }
+    }
+
+    #[test]
+    fn idempotency_and_event_dropped_postcard_and_json() {
+        assert_eq!(CAP_IDEMPOTENCY, "idempotency");
+        assert!(CAPABILITIES.contains(&CAP_IDEMPOTENCY));
+
+        // Legacy CreatePane wire layout stays frozen (variant index 1, 8 fields).
+        let legacy_req = Request::CreatePane(CreatePane::default());
+        let legacy_bytes = postcard::to_allocvec(&legacy_req).expect("encodes");
+        assert_eq!(legacy_bytes[0], 1);
+        let decoded_legacy: Request = postcard::from_bytes(&legacy_bytes).expect("decodes");
+        assert!(matches!(decoded_legacy, Request::CreatePane(_)));
+
+        // CreatePaneIdempotent appends after TodoClear (104) at index 105.
+        assert_eq!(
+            postcard::to_allocvec(&Request::TodoClear {
+                list: TodoListKey::Pane(1)
+            })
+            .unwrap()[0],
+            104
+        );
+        let req_with_key = Request::CreatePaneIdempotent {
+            pane: CreatePane {
+                cwd: Some("/tmp".into()),
+                hold: true,
+                ..Default::default()
+            },
+            idempotency_key: Some("req-abc-123".into()),
+        };
+        let bytes = postcard::to_allocvec(&Envelope {
+            id: 42,
+            request: req_with_key,
+        })
+        .expect("encodes");
+        assert_eq!(bytes[1], 105);
+        let back: Envelope = postcard::from_bytes(&bytes).expect("decodes");
+        assert!(matches!(
+            back.request,
+            Request::CreatePaneIdempotent {
+                ref pane,
+                idempotency_key: Some(ref k),
+            } if pane.cwd.as_deref() == Some("/tmp") && pane.hold && k == "req-abc-123"
+        ));
+
+        // JSON compatibility: omitted idempotency_key defaults to None.
+        let json_omitted: Request = serde_json::from_str(
+            r#"{"CreatePaneIdempotent":{"pane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"fork_from":null}}}"#,
+        )
+        .expect("decodes omitted key");
+        assert!(matches!(
+            json_omitted,
+            Request::CreatePaneIdempotent {
+                idempotency_key: None,
+                ..
+            }
+        ));
+        let bin_omitted = postcard::to_allocvec(&json_omitted).expect("encodes");
+        let bin_back: Request = postcard::from_bytes(&bin_omitted).expect("decodes");
+        assert!(matches!(
+            bin_back,
+            Request::CreatePaneIdempotent {
+                idempotency_key: None,
+                ..
+            }
+        ));
+
+        // Event::TodoChanged remains index 28; Event::EventDropped appends at index 29.
+        assert_eq!(
+            postcard::to_allocvec(&Event::TodoChanged {
+                list: TodoListKey::Pane(1),
+                state: None,
+            })
+            .unwrap()[0],
+            28
+        );
+        let ev = ServerMessage::Event(Event::EventDropped { count: 17 });
+        let ev_bytes = postcard::to_allocvec(&ev).expect("encodes");
+        assert_eq!(ev_bytes[1], 29);
+        let ev_back: ServerMessage = postcard::from_bytes(&ev_bytes).expect("decodes");
+        assert!(matches!(
+            ev_back,
+            ServerMessage::Event(Event::EventDropped { count: 17 })
+        ));
+        let ev_json = serde_json::to_string(&ev).expect("json");
+        assert_eq!(ev_json, r#"{"Event":{"EventDropped":{"count":17}}}"#);
+        let ev_json_back: ServerMessage = serde_json::from_str(&ev_json).expect("decodes json");
+        assert!(matches!(
+            ev_json_back,
+            ServerMessage::Event(Event::EventDropped { count: 17 })
+        ));
+    }
+
+    #[test]
+    fn idempotency_key_validation() {
+        assert!(validate_idempotency_key("abc-123_XYZ").is_ok());
+        assert!(validate_idempotency_key(&"x".repeat(128)).is_ok());
+        assert!(validate_idempotency_key("").is_err());
+        assert!(validate_idempotency_key("   \t ").is_err());
+        assert!(validate_idempotency_key(&"x".repeat(129)).is_err());
+        assert!(validate_idempotency_key("bad\nkey").is_err());
+        assert!(validate_idempotency_key("bad\rkey").is_err());
+        assert!(validate_idempotency_key("bad\0key").is_err());
+        assert!(validate_idempotency_key("bad\x1bkey").is_err());
+        assert!(validate_idempotency_key("bad\u{2028}key").is_err());
     }
 }

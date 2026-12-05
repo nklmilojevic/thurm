@@ -5458,4 +5458,70 @@ mod tests {
         );
         assert!(matches!(received[4], Request::Input { ref data, .. } if data == b"tail"));
     }
+
+    #[test]
+    fn event_dropped_is_delivered_to_on_event_without_dropping_connection() {
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Event(Event::EventDropped { count: 19 }),
+            )
+            .unwrap();
+            let req: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            assert!(matches!(req.request, Request::CreatePaneIdempotent { .. }));
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: req.id,
+                    result: Ok(Response::PaneCreated { pane: 77 }),
+                },
+            )
+            .unwrap();
+        });
+
+        let (ev_tx, ev_rx) = crossbeam_channel::bounded(4);
+        let client = Client::from_stream(
+            client_stream,
+            "test",
+            false,
+            &[],
+            move |ev| {
+                let _ = ev_tx.send(ev);
+            },
+            || {},
+        )
+        .unwrap();
+        assert!(client.has_capability(thurm_proto::CAP_IDEMPOTENCY));
+        let ev = ev_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(matches!(ev, Event::EventDropped { count: 19 }));
+
+        let resp = client
+            .request(Request::CreatePaneIdempotent {
+                pane: thurm_proto::CreatePane::default(),
+                idempotency_key: Some("client-key".into()),
+            })
+            .unwrap();
+        assert!(matches!(resp, Response::PaneCreated { pane: 77 }));
+        drop(client);
+        server.join().unwrap();
+    }
 }
