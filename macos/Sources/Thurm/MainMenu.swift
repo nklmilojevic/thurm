@@ -36,13 +36,23 @@ enum MainMenu {
         var warnings: [String] = []
         if let main {
             for (spec, action) in bindings.sorted(by: { $0.key < $1.key }) {
+                let name = action.trimmingCharacters(in: .whitespaces)
+                if spec.contains(">") {
+                    guard KeySequenceParser.parse(spec) != nil else {
+                        warnings.append("keybindings: cannot read \"\(spec)\"")
+                        continue
+                    }
+                    if name != "none", !name.hasPrefix("mode:"), actionItem(name, in: main) == nil {
+                        warnings.append("keybindings: unknown action \"\(name)\"")
+                    }
+                    continue
+                }
                 guard let (key, mods) = keyEquivalent(spec) else {
                     warnings.append("keybindings: cannot read \"\(spec)\"")
                     continue
                 }
-                let name = action.trimmingCharacters(in: .whitespaces)
                 var target: NSMenuItem?
-                if name != "none" {
+                if name != "none", !name.hasPrefix("mode:") {
                     // A typo, or a blank, leaves the combination's default alone.
                     guard let found = actionItem(name, in: main) else {
                         warnings.append("keybindings: unknown action \"\(name)\"")
@@ -109,6 +119,76 @@ enum MainMenu {
     /// The main menu's item of a `[keybindings]` action name.
     static func item(forAction name: String, in main: NSMenu? = NSApp.mainMenu) -> NSMenuItem? {
         main.flatMap { actionItem(name, in: $0) }
+    }
+
+    /// Collects every visible menu action with its original built-in shortcut (undoing `applyKeys`
+    /// overrides via `changed`), for the 3-layer Settings inspector.
+    static func defaultBindings(in main: NSMenu? = NSApp.mainMenu) -> [(action: String, title: String, category: String, spec: String)] {
+        guard let main else { return [] }
+        var out: [(action: String, title: String, category: String, spec: String)] = []
+        var seen = Set<String>()
+
+        func walk(_ menu: NSMenu, category: String) {
+            for item in menu.items {
+                if let sub = item.submenu, sub !== commandsMenu {
+                    walk(sub, category: category.isEmpty ? item.title : category)
+                    continue
+                }
+                guard !item.isHidden,
+                      let name = actionName(item.identifier),
+                      seen.insert(name).inserted
+                else { continue }
+                let orig = changed.first(where: { $0.item === item })
+                let key = orig?.key ?? item.keyEquivalent
+                let mods = orig?.mods ?? item.keyEquivalentModifierMask
+                let spec = specString(key: key, mods: mods) ?? ""
+                out.append((action: name, title: item.title, category: category, spec: spec))
+            }
+        }
+
+        for top in main.items {
+            if let sub = top.submenu {
+                walk(sub, category: top.title.isEmpty ? "Thurm" : top.title)
+            }
+        }
+        return out
+    }
+
+    /// Converts an AppKit `(keyEquivalent, modifierMask)` back into a canonical `[keybindings]` chord.
+    static func specString(key: String, mods: NSEvent.ModifierFlags) -> String? {
+        guard !key.isEmpty else { return nil }
+        var km = KeyModifiers(flags: mods)
+        let lowerKey: String
+        if key.count == 1, key != key.lowercased() {
+            km.insert(.shift)
+            lowerKey = key.lowercased()
+        } else {
+            lowerKey = key
+        }
+        let reverseNamed: [String: String] = [
+            "+": "plus", "-": "minus", "=": "equal", ",": "comma", ".": "period", "/": "slash",
+            "\\": "backslash", ";": "semicolon", "'": "quote", "`": "grave",
+            "[": "left_bracket", "]": "right_bracket", "\r": "enter", "\u{1b}": "esc",
+            " ": "space", "\t": "tab", "\u{8}": "backspace",
+            String(UnicodeScalar(NSDeleteFunctionKey)!): "delete",
+            leftArrow: "left", rightArrow: "right", upArrow: "up", downArrow: "down",
+            String(UnicodeScalar(NSPageUpFunctionKey)!): "page_up",
+            String(UnicodeScalar(NSPageDownFunctionKey)!): "page_down",
+            String(UnicodeScalar(NSHomeFunctionKey)!): "home",
+            String(UnicodeScalar(NSEndFunctionKey)!): "end",
+        ]
+        let keyName: String
+        if let mapped = reverseNamed[lowerKey] {
+            keyName = mapped
+        } else if let scalar = lowerKey.unicodeScalars.first,
+                  lowerKey.unicodeScalars.count == 1,
+                  Int(scalar.value) >= NSF1FunctionKey,
+                  Int(scalar.value) < NSF1FunctionKey + 35 {
+            keyName = "f\(Int(scalar.value) - NSF1FunctionKey + 1)"
+        } else {
+            keyName = lowerKey
+        }
+        return KeyChord(mods: km, key: keyName).canonical
     }
 
     /// The identifier of a `[keybindings]` action's item. Namespaced: AppKit names an item

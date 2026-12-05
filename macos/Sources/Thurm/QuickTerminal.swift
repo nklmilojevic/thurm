@@ -30,11 +30,18 @@ final class QuickTerminalWindow: NSPanel {
             makeKeyAndOrderFront(nil)
             return
         }
+        if event.type == .keyDown,
+           (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event) == true {
+            return
+        }
         super.sendEvent(event)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
+        if (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
     }
 
     /// There is no close button, which makes AppKit's performClose beep: Close Tab (⌘⇧W).

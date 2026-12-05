@@ -588,6 +588,11 @@ char *thurm_settings_json(void);
  * it was refused. Free the result. Reload the config afterwards. */
 char *thurm_settings_set(const char *key, const char *json);
 
+/* Sets or clears one [keybindings] entry (`chord` -> `action`) in settings.toml; an `action`
+ * of NULL removes the override from settings.toml. Returns NULL, or why it was refused. Free
+ * the result. Reload the config afterwards. */
+char *thurm_settings_set_keybinding(const char *chord, const char *action);
+
 /* Path of settings.toml, created with a header when it does not exist. Free the result. */
 char *thurm_settings_overlay_path(void);
 

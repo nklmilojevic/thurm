@@ -4687,6 +4687,21 @@ pub unsafe extern "C" fn thurm_settings_set(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_settings_set_keybinding(
+    chord: *const c_char,
+    action: *const c_char,
+) -> *mut c_char {
+    let Some(chord) = (unsafe { opt_str(chord) }) else {
+        return into_c("no key chord given".into());
+    };
+    let action = unsafe { opt_str(action) };
+    match thurm_config::settings::set_keybinding(chord, action) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => into_c(e),
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn thurm_settings_overlay_path() -> *mut c_char {
     into_c(
         thurm_config::settings::open_overlay()

@@ -131,20 +131,111 @@ function thurm.actions()
   return call("actions.list")
 end
 
+local function register_key_fn(label, fn)
+  local name = P.plugin .. ".key." .. P.next_id()
+  call("actions.register", { actions = { { name = name, title = label, hidden = true } } })
+  P.set_action(name, fn)
+  return name
+end
+
 function thurm.bind(key, target, args)
   check(type(key) == "string" and (type(target) == "string" or type(target) == "function"),
     "usage: thurm.bind(\"cmd+shift+g\", \"action.name\" or function(ctx) ... end)")
   local name = target
   if type(target) == "function" then
-    name = P.plugin .. ".key." .. P.next_id()
-    call("actions.register", { actions = { { name = name, title = key, hidden = true } } })
-    P.set_action(name, target)
+    name = register_key_fn(key, target)
   end
   call("keys.bind", { key = key, action = name, args = args })
 end
 
 function thurm.unbind(key)
   call("keys.unbind", { key = key })
+end
+
+function thurm.mode(name_or_spec, spec)
+  local name
+  if type(name_or_spec) == "table" and spec == nil then
+    spec = name_or_spec
+    name = spec.name
+  else
+    name = name_or_spec
+  end
+  check(type(name) == "string" and type(spec) == "table",
+    "usage: thurm.mode(\"resize\", { h = \"resize_left\", ... })")
+
+  local mode_option_keys = {
+    name = true, title = true, sticky = true, exclusive = true, timeout_ms = true, bindings = true,
+  }
+  local raw_bindings = type(spec.bindings) == "table" and spec.bindings or spec
+  local keys = {}
+  for k in pairs(raw_bindings) do
+    if type(spec.bindings) == "table" or not mode_option_keys[k] then
+      check(type(k) == "string", "usage: mode binding keys must be strings")
+      keys[#keys + 1] = k
+    end
+  end
+  table.sort(keys)
+
+  local bindings = {}
+  local registered = {}
+  local function add_fn(label, fn)
+    local act = register_key_fn(label, fn)
+    registered[#registered + 1] = act
+    return act
+  end
+  for _, k in ipairs(keys) do
+    local v = raw_bindings[k]
+    if type(v) == "string" then
+      bindings[#bindings + 1] = { key = k, action = v }
+    elseif type(v) == "function" then
+      bindings[#bindings + 1] = { key = k, action = add_fn(k, v) }
+    elseif type(v) == "table" then
+      local target = v.action or v[1]
+      local title = v.title
+      if type(v.run) == "function" then
+        target = add_fn(title or k, v.run)
+      elseif type(target) == "function" then
+        target = add_fn(title or k, target)
+      end
+      check(type(target) == "string",
+        "usage: mode binding value must be an action name, function, or { action/run, title?, args? }")
+      bindings[#bindings + 1] = { key = k, action = target, args = v.args, title = title }
+    else
+      check(false, "usage: mode binding value must be an action name, function, or table")
+    end
+  end
+
+  local ok, err = pcall(call, "modes.define", {
+    name = name,
+    title = spec.title,
+    sticky = spec.sticky ~= false,
+    exclusive = spec.exclusive ~= false,
+    timeout_ms = spec.timeout_ms,
+    bindings = bindings,
+  })
+  if not ok then
+    if #registered > 0 then
+      pcall(call, "actions.unregister", { names = registered })
+      for _, act in ipairs(registered) do
+        P.remove_action(act)
+      end
+    end
+    error(err, 2)
+  end
+end
+
+function thurm.unmode(name)
+  check(type(name) == "string", "usage: thurm.unmode(\"resize\")")
+  call("modes.remove", { name = name })
+end
+
+function thurm.enter_mode(name)
+  check(type(name) == "string", "usage: thurm.enter_mode(\"resize\")")
+  call("modes.enter", { name = name })
+end
+
+function thurm.exit_mode()
+  call("modes.exit", {})
 end
 
 -- Events --------------------------------------------------------------------------------------

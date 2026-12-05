@@ -969,7 +969,9 @@ extension SessionManager {
     @discardableResult
     func applyKeys() -> [String] {
         let (keys, commands) = Extensions.shared.menuInput(keybindings: config.keybindings, commands: config.commands)
-        return MainMenu.applyKeys(keys, commands: commands)
+        let warnings = MainMenu.applyKeys(keys, commands: commands)
+        KeySequenceRegistry.shared.reload(configKeybindings: config.keybindings, commands: config.commands)
+        return warnings
     }
 
     func openConfigFile() {

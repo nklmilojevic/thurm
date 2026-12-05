@@ -560,6 +560,7 @@ pub fn view_at(config: &Path) -> Json {
         Err(e) => (defaults.clone(), vec![], Some(e.message)),
     };
     let base: Table = toml::from_str(&base_text).unwrap_or_default();
+    let overlay_table: Table = toml::from_str(&overlay_text).unwrap_or_default();
     let applied = overlay::merge(&base_text, &overlay_text)
         .map(|merged| merged.applied)
         .unwrap_or_default();
@@ -623,6 +624,11 @@ pub fn view_at(config: &Path) -> Json {
                 if item["doc"].as_str() == Some("") {
                     item["doc"] = json!(doc_for(&docs, "notifications.working"));
                 }
+            }
+            if s.key == "keybindings" {
+                item["overlay_value"] = lookup_toml(&overlay_table, &path)
+                    .and_then(|v| serde_json::to_value(v).ok())
+                    .unwrap_or(Json::Null);
             }
             item
         })
@@ -708,6 +714,85 @@ fn set_notice(config: &Path, key: &str, state: &str, value: &Json) -> Result<(),
 /// [`set_at`] for the config file of this user.
 pub fn set(key: &str, value: &Json) -> Result<(), String> {
     set_at(&config_path(), key, value)
+}
+
+/// Sets or clears one `[keybindings]` entry (`chord` -> `action`) in `settings.toml` beside
+/// `config`, without splitting `chord` on `.`. `None` removes the override from `settings.toml`.
+pub fn set_keybinding_at(config: &Path, chord: &str, action: Option<&str>) -> Result<(), String> {
+    let normalized = crate::normalize_key_sequence(chord)?;
+    let file = overlay::path_beside(config);
+    let text = overlay::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+
+    match action {
+        Some(act) => {
+            let trimmed = act.trim();
+            if trimmed.is_empty() {
+                return Err("keybinding action cannot be empty".into());
+            }
+            if trimmed.contains('\0') {
+                return Err("keybinding action must not contain NUL bytes".into());
+            }
+            let table = doc
+                .entry("keybindings")
+                .or_insert_with(toml_edit::table)
+                .as_table_like_mut()
+                .ok_or_else(|| "[keybindings] is not a table".to_owned())?;
+            for k in matching_keybinding_keys(table, chord, &normalized) {
+                table.remove(&k);
+            }
+            table.insert(&normalized, toml_edit::value(trimmed));
+        }
+        None => {
+            if let Some(table) = doc
+                .get_mut("keybindings")
+                .and_then(toml_edit::Item::as_table_like_mut)
+            {
+                for k in matching_keybinding_keys(table, chord, &normalized) {
+                    table.remove(&k);
+                }
+                if table.is_empty() {
+                    doc.remove("keybindings");
+                }
+            }
+        }
+    }
+
+    let out = doc.to_string();
+    let base = overlay::read(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let warnings = overlay::merge(&base, &out)?.warnings;
+    if let Some(w) = warnings
+        .iter()
+        .find(|w| w.starts_with("settings.toml: keybindings"))
+    {
+        return Err(w.clone());
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    crate::replace_file(&file, out.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// [`set_keybinding_at`] for the config file of this user.
+pub fn set_keybinding(chord: &str, action: Option<&str>) -> Result<(), String> {
+    set_keybinding_at(&config_path(), chord, action)
+}
+
+fn matching_keybinding_keys(
+    table: &dyn toml_edit::TableLike,
+    chord: &str,
+    normalized: &str,
+) -> Vec<String> {
+    table
+        .iter()
+        .filter(|&(k, _)| {
+            k == chord
+                || crate::normalize_key_sequence(k)
+                    .ok()
+                    .is_some_and(|n| n == normalized)
+        })
+        .map(|(k, _)| k.to_owned())
+        .collect()
 }
 
 /// The settings overlay of this user, created (with a short header) if it does not exist.
@@ -1247,5 +1332,39 @@ mod tests {
         );
         assert!(doc_for(&docs, "notifications.working").starts_with("What an agent does"));
         assert!(doc_for(&docs, "remote").starts_with("Remote workspaces"));
+    }
+
+    #[test]
+    fn keybindings_are_written_and_cleared_in_overlay() {
+        let config = temp_config("keybindings", "[keybindings]\n\"cmd+t\" = \"split_right\"\n");
+        set_keybinding_at(&config, "Ctrl+A > C", Some("new_tab")).unwrap();
+        set_keybinding_at(&config, "cmd+.", Some("open_config")).unwrap();
+        let (cfg, warnings) = Config::load_with_warnings_from(&config).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.keybindings.get("cmd+t").map(String::as_str), Some("split_right"));
+        assert_eq!(cfg.keybindings.get("ctrl+a>c").map(String::as_str), Some("new_tab"));
+        assert_eq!(cfg.keybindings.get("cmd+period").map(String::as_str), Some("open_config"));
+
+        let view = view_at(&config);
+        let kb = view["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["key"] == "keybindings")
+            .unwrap();
+        assert_eq!(kb["overlay_value"]["ctrl+a>c"], "new_tab");
+        assert_eq!(kb["file_value"]["cmd+t"], "split_right");
+
+        assert!(set_keybinding_at(&config, "ctrl+a>", Some("new_tab")).is_err());
+        assert!(set_keybinding_at(&config, "ctrl+a>c", Some("")).is_err());
+
+        set_keybinding_at(&config, "ctrl+a>c", None).unwrap();
+        set_keybinding_at(&config, "cmd+period", None).unwrap();
+        let (cfg, _) = Config::load_with_warnings_from(&config).unwrap();
+        assert!(!cfg.keybindings.contains_key("ctrl+a>c"));
+        assert!(!cfg.keybindings.contains_key("cmd+period"));
+        let overlay_text = std::fs::read_to_string(overlay::path_beside(&config)).unwrap();
+        assert!(!overlay_text.contains("keybindings"));
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 }

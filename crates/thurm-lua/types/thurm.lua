@@ -139,7 +139,7 @@ function thurm.run(name, args, pane) end
 ---@return { actions: table[], bindings: table[] }
 function thurm.actions() end
 
---- Binds a key (written like a `[keybindings]` chord: "cmd+shift+g") to an action or a function.
+--- Binds a key or sequence (`"cmd+shift+g"`, `"ctrl+a>c"`) to an action or a function.
 ---@param key string
 ---@param action string|fun(ctx: thurm.Context): any
 ---@param args any?
@@ -147,6 +147,33 @@ function thurm.bind(key, action, args) end
 
 ---@param key string
 function thurm.unbind(key) end
+
+---@class thurm.ModeBindingSpec
+---@field action string?
+---@field run (fun(ctx: thurm.Context): any)?
+---@field title string?
+---@field args any?
+
+---@class thurm.ModeSpec
+---@field name string?
+---@field title string?
+---@field sticky boolean?
+---@field exclusive boolean?
+---@field timeout_ms integer?
+---@field bindings table<string, string|fun(ctx: thurm.Context): any|thurm.ModeBindingSpec>?
+
+--- Defines a named modal keymap (`thurm.mode("resize", { h = "resize_left", ... })`).
+---@param name_or_spec string|thurm.ModeSpec
+---@param spec (thurm.ModeSpec|table<string, string|fun(ctx: thurm.Context): any|thurm.ModeBindingSpec>)?
+function thurm.mode(name_or_spec, spec) end
+
+---@param name string
+function thurm.unmode(name) end
+
+---@param name string
+function thurm.enter_mode(name) end
+
+function thurm.exit_mode() end
 
 --- Runs `fn` on an event: agent_working, agent_waiting, agent_blocked, agent_finished,
 --- agent_failed, agent_idle, command_finished, pane_exited, pane_created, pane_closed,

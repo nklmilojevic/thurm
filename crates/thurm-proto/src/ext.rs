@@ -44,6 +44,14 @@ pub mod method {
     pub const KEYS_BIND: &str = "keys.bind";
     /// `{key}`: drops the caller's binding of the key.
     pub const KEYS_UNBIND: &str = "keys.unbind";
+    /// [`super::ModeInfo`]: defines or updates a named modal keymap.
+    pub const MODES_DEFINE: &str = "modes.define";
+    /// `{name}`: removes a modal keymap defined by the caller.
+    pub const MODES_REMOVE: &str = "modes.remove";
+    /// `{name}`: asks the app to enter the named modal keymap.
+    pub const MODES_ENTER: &str = "modes.enter";
+    /// `{}`: asks the app to leave any active modal keymap.
+    pub const MODES_EXIT: &str = "modes.exit";
     /// `{names}`: the caller hears these events ([`super::notice::EVENT`]); `"*"` is all.
     pub const EVENTS_SUBSCRIBE: &str = "events.subscribe";
     /// `{names}`: stops them; no names stops all.
@@ -131,6 +139,8 @@ pub mod notice {
     pub const SCRIPT_LOG: &str = "script.log";
     /// The plugins changed (started, stopped, failed).
     pub const PLUGINS_CHANGED: &str = "plugins.changed";
+    /// `{mode: string | null}`: asks the app to enter or exit a modal keymap.
+    pub const MODE_CHANGE: &str = "keys.mode";
 }
 
 /// Events of the daemon's own that [`method::EVENTS_SUBSCRIBE`] takes. Each payload has
@@ -210,7 +220,8 @@ impl ActionInfo {
     }
 }
 
-/// A key that runs an action, written like a `[keybindings]` chord (`cmd+shift+l`).
+/// A key that runs an action, written like a `[keybindings]` chord (`cmd+shift+l`) or
+/// sequence (`ctrl+a>c`).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Binding {
@@ -222,12 +233,67 @@ pub struct Binding {
     pub source: String,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// One key binding inside a [`ModeInfo`] modal keymap.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ModeBinding {
+    pub key: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub args: Value,
+    /// Optional human-readable label for the Pending-Key HUD.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+}
+
+/// A named modal keymap registered via `thurm.mode` / [`method::MODES_DEFINE`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct ModeInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// Stay in mode across matched bindings until Escape or explicit exit (default `true`).
+    #[serde(default = "default_true")]
+    pub sticky: bool,
+    /// Consume unmatched keys instead of forwarding them to the terminal (default `true`).
+    #[serde(default = "default_true")]
+    pub exclusive: bool,
+    /// Optional auto-exit timeout in milliseconds (`None` = stay until Escape or exit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    pub bindings: Vec<ModeBinding>,
+    /// Who defined it, as [`ActionInfo::source`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+}
+
+impl Default for ModeInfo {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            title: String::new(),
+            sticky: true,
+            exclusive: true,
+            timeout_ms: None,
+            bindings: Vec::new(),
+            source: String::new(),
+        }
+    }
+}
+
 /// The answer to [`method::ACTIONS_LIST`].
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Actions {
     pub actions: Vec<ActionInfo>,
     pub bindings: Vec<Binding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modes: Vec<ModeInfo>,
 }
 
 /// Parameters of [`method::ACTIONS_RUN`].
@@ -603,6 +669,12 @@ pub fn valid_plugin_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Whether `name` can name a modal keymap: 1 to 48 ASCII letters, digits, `-` and `_`, starting
+/// with a letter or digit, and not the reserved `"exit"` keyword (`"mode:exit"`).
+pub fn valid_mode_name(name: &str) -> bool {
+    !name.eq_ignore_ascii_case("exit") && valid_plugin_name(name)
 }
 
 #[cfg(test)]

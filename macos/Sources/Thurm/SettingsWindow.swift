@@ -80,6 +80,12 @@ final class SettingsStore: ObservableObject {
         let text = raw.map { String(cString: $0) } ?? ""
         if let raw { thurm_string_free(raw) }
         doc = SettingsDocument(json: text)
+        if let overlayMap = doc?.settings.first(where: { $0.key == "keybindings" })?.overlayValue as? [String: String] {
+            let cfg = SessionManager.shared.config
+            KeySequenceRegistry.shared.reload(configKeybindings: cfg.keybindings,
+                                              commands: cfg.commands,
+                                              overlayKeybindings: overlayMap)
+        }
         let ids = sections.map(\.id)
         if !query.isEmpty {
             if sectionBeforeSearch.map(ids.contains) != true { sectionBeforeSearch = ids.first }
@@ -104,6 +110,32 @@ final class SettingsStore: ObservableObject {
         if let failure {
             let alert = NSAlert()
             alert.messageText = "The setting was not saved"
+            alert.informativeText = failure
+            if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
+            reload()
+            return
+        }
+        SessionManager.shared.reloadConfig(notifyDaemon: true)
+        reload()
+    }
+
+    /// Saves or clears a single `[keybindings]` entry (`chord` -> `action`, or `nil` to remove
+    /// from `settings.toml`) and reloads the config.
+    func commitKeybinding(chord: String, action: String?) {
+        let raw: UnsafeMutablePointer<CChar>?
+        if let action {
+            raw = thurm_settings_set_keybinding(chord, action)
+        } else {
+            raw = thurm_settings_set_keybinding(chord, nil)
+        }
+        var failure: String?
+        if let raw {
+            failure = String(cString: raw)
+            thurm_string_free(raw)
+        }
+        if let failure {
+            let alert = NSAlert()
+            alert.messageText = "The keybinding was not saved"
             alert.informativeText = failure
             if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
             reload()
