@@ -3472,7 +3472,7 @@ mod tests {
             assert_eq!(to_json(&back.request), expected_json);
         }
 
-        // Response::TodoMutated remains index 45; Response::UndoRestored appends at index 46.
+        // Response::TodoMutated remains index 40; Response::UndoRestored appends at index 41.
         let todo_mut_idx = postcard::to_allocvec(&Response::TodoMutated {
             list: TodoList {
                 list: TodoListKey::Pane(1),
@@ -3481,6 +3481,7 @@ mod tests {
             added_id: None,
         })
         .unwrap()[0];
+        assert_eq!(todo_mut_idx, 40);
         let info = PaneInfo {
             id: 7,
             title: "zsh".into(),
@@ -3495,7 +3496,7 @@ mod tests {
         };
         let resp_bytes = postcard::to_allocvec(&resp).expect("encodes");
         let undo_idx = postcard::to_allocvec(&Response::UndoRestored { panes: vec![info] }).unwrap()[0];
-        assert_eq!(undo_idx, todo_mut_idx + 1);
+        assert_eq!(undo_idx, 41);
         let resp_back: ServerMessage = postcard::from_bytes(&resp_bytes).expect("decodes");
         assert_eq!(to_json(&resp_back), to_json(&resp));
         let resp_json = serde_json::to_string(&resp).expect("json");

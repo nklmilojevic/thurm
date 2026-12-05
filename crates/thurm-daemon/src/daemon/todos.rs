@@ -157,12 +157,31 @@ fn now_ms() -> u64 {
 }
 
 impl Daemon {
+    fn ensure_todo_key_not_quarantined(&self, list: &TodoListKey) -> Result<(), String> {
+        if let TodoListKey::Pane(id) = list
+            && self.undo_quarantine.contains_pane(*id)
+        {
+            return Err(format!("no such pane: {id}"));
+        }
+        Ok(())
+    }
+
     pub(super) fn todo_list_all(&self) -> Vec<TodoList> {
-        self.todos.lock().list_all()
+        let quarantined = self.undo_quarantine.quarantined_pane_ids();
+        self.todos
+            .lock()
+            .list_all()
+            .into_iter()
+            .filter(|list| match list.list {
+                TodoListKey::Pane(id) => !quarantined.contains(&id),
+                TodoListKey::Named(_) => true,
+            })
+            .collect()
     }
 
     pub(super) fn todo_get(&self, list: &TodoListKey) -> Result<Option<TodoList>, String> {
         list.validate()?;
+        self.ensure_todo_key_not_quarantined(list)?;
         Ok(self.todos.lock().get(list))
     }
 
@@ -172,6 +191,8 @@ impl Daemon {
         groups: Vec<TodoGroup>,
         next_id: Option<u64>,
     ) -> Result<Option<TodoList>, String> {
+        list.validate()?;
+        self.ensure_todo_key_not_quarantined(&list)?;
         let state = self.todos.lock().set(list.clone(), groups, next_id)?;
         self.schedule_todo_save();
         self.broadcast_todo_changed(list, state.clone());
@@ -183,6 +204,8 @@ impl Daemon {
         list: TodoListKey,
         op: TodoOp,
     ) -> Result<(TodoList, Option<u64>), String> {
+        list.validate()?;
+        self.ensure_todo_key_not_quarantined(&list)?;
         let (updated, added_id) = self.todos.lock().mutate(list.clone(), op)?;
         self.schedule_todo_save();
         let broadcast_state = (!updated.is_empty()).then(|| updated.clone());
@@ -191,6 +214,8 @@ impl Daemon {
     }
 
     pub(super) fn todo_clear(self: &Arc<Self>, list: TodoListKey) -> Result<(), String> {
+        list.validate()?;
+        self.ensure_todo_key_not_quarantined(&list)?;
         let removed = self.todos.lock().clear(&list)?;
         if removed {
             self.schedule_todo_save();

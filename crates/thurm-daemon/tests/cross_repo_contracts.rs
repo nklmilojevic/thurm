@@ -1672,7 +1672,7 @@ fn idempotency_and_event_dropped_wire_and_json_contract() {
 
 #[test]
 fn undo_close_wire_and_json_contract() {
-    use thurm_proto::{CAP_UNDO_CLOSE, CreatePane, PaneInfo};
+    use thurm_proto::{CAP_UNDO_CLOSE, CreatePane, PaneInfo, TodoList, TodoListKey};
 
     assert_eq!(CAP_UNDO_CLOSE, "undo_close");
     assert!(CAPABILITIES.contains(&CAP_UNDO_CLOSE));
@@ -1726,12 +1726,13 @@ fn undo_close_wire_and_json_contract() {
         serde_json::to_string(&back_resp).unwrap(),
         serde_json::to_string(&ServerMessage::Response {
             id: 1,
-            result: Ok(resp),
+            result: Ok(resp.clone()),
         })
         .unwrap()
     );
 
-    // Frozen v18 indices stay intact; new Request variants append at 106, 107, 108.
+    // Frozen v18 indices stay intact; new Request variants append at 106, 107, 108,
+    // and Response::TodoMutated (40) -> Response::UndoRestored (41).
     assert_eq!(
         codec::encode(&Request::CreatePaneIdempotent {
             pane: CreatePane::default(),
@@ -1743,4 +1744,16 @@ fn undo_close_wire_and_json_contract() {
     assert_eq!(codec::encode(&req_single).unwrap()[4], 106);
     assert_eq!(codec::encode(&req_group).unwrap()[4], 107);
     assert_eq!(codec::encode(&req_undo).unwrap()[4], 108);
+    assert_eq!(
+        codec::encode(&Response::TodoMutated {
+            list: TodoList {
+                list: TodoListKey::Pane(1),
+                ..Default::default()
+            },
+            added_id: None,
+        })
+        .unwrap()[4],
+        40
+    );
+    assert_eq!(codec::encode(&resp).unwrap()[4], 41);
 }

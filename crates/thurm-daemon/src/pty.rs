@@ -406,6 +406,54 @@ impl Pty {
         self.hangup_with_delay(Duration::from_secs(3));
     }
 
+    /// Synchronously terminates the child process group (SIGHUP, waiting up to `grace`, then
+    /// SIGKILL and waiting up to `kill_wait`) and reaps it cleanly before in-place `exec`.
+    pub fn terminate_and_reap_sync(&mut self, grace: Duration, kill_wait: Duration) {
+        let pid = {
+            let mut state = self.child.lock();
+            if state.reaped || try_wait_locked(&mut state, self.pid).is_some() {
+                return;
+            }
+            if self.pid <= 0 || birth_mismatches(self.pid as u32, state.birth) {
+                return;
+            }
+            unsafe {
+                libc::kill(-self.pid, libc::SIGHUP);
+                libc::kill(self.pid, libc::SIGHUP);
+            }
+            state.escalating = true;
+            self.pid
+        };
+        let wait_until = |deadline: Instant| -> bool {
+            loop {
+                {
+                    let mut guard = self.child.lock();
+                    if guard.reaped || try_wait_locked(&mut guard, pid).is_some() {
+                        return true;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        if wait_until(Instant::now() + grace) {
+            return;
+        }
+        {
+            let guard = self.child.lock();
+            if guard.reaped || birth_mismatches(pid as u32, guard.birth) {
+                return;
+            }
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        let _ = wait_until(Instant::now() + kill_wait);
+    }
+
     fn hangup_with_delay(&mut self, delay: Duration) {
         let mut state = self.child.lock();
         if state.reaped || try_wait_locked(&mut state, self.pid).is_some() {

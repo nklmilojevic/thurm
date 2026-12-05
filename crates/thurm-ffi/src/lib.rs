@@ -9630,14 +9630,11 @@ mod tests {
             let rec_clone = received.clone();
             let server = std::thread::spawn(move || {
                 let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
-                let mut caps: Vec<String> = thurm_proto::CAPABILITIES
+                let caps: Vec<String> = thurm_proto::CAPABILITIES
                     .iter()
                     .filter(|&&c| with_undo_cap || c != thurm_proto::CAP_UNDO_CLOSE)
                     .map(|c| (*c).to_owned())
                     .collect();
-                if !with_undo_cap {
-                    caps.retain(|c| c != thurm_proto::CAP_UNDO_CLOSE);
-                }
                 codec::write_message(
                     &mut peer,
                     &ServerMessage::Response {

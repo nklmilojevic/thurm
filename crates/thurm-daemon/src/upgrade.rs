@@ -348,6 +348,7 @@ pub fn perform(
         log::warn!("upgrade aborted: cannot write {}: {e}", path.display());
         return;
     }
+    daemon.drain_and_reap_undo_quarantine_for_upgrade();
     // From here to the exec no process may start: it would inherit the fds made inheritable
     // below, the key's among them.
     let _spawning = pty::SPAWN_LOCK.lock();

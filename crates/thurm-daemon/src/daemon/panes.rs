@@ -304,6 +304,8 @@ impl Daemon {
                 hold: p.hold,
                 closed: false,
                 quarantined: false,
+                restoring: false,
+                quarantine_gen: 0,
                 subscribers: HashMap::new(),
                 agent_subscribers: HashSet::new(),
                 terminal_attachment: None,
@@ -587,27 +589,28 @@ impl Daemon {
     /// `group` is the foreground process group when `bytes` were read.
     pub(super) fn parse_output(&self, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
         for slice in bytes.chunks(PARSE_SLICE) {
-            let (events, pending_attach, quarantined) = {
+            let (events, pending_attach, quiet) = {
                 let mut st = pane.state.lock();
                 st.output_pgrp = group;
+                let quiet = st.closed || st.quarantined || st.restoring;
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
                 update_carry(&mut st.forwarded_carry, &data);
                 st.ring.push_output(&data);
-                let pending_attach = if !st.subscribers.is_empty() && !st.quarantined {
+                let pending_attach = if !quiet && !st.subscribers.is_empty() {
                     self.forward_output(pane, &mut st, data)
                 } else {
                     None
                 };
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
-                (st.term.drain_events(), pending_attach, st.quarantined)
+                (st.term.drain_events(), pending_attach, quiet)
             };
             if let Some(pending) = pending_attach {
                 pending.commit();
             }
             pane.pipe.finish_slice(slice.len());
-            if !slice.is_empty() && !quarantined {
+            if !slice.is_empty() && !quiet {
                 self.state_notify.notify();
             }
             self.handle_term_events(pane, events);
@@ -789,12 +792,16 @@ impl Daemon {
         let mut resume_changed = false;
         let mut outgoing: Vec<TermBroadcast> = Vec::new();
         let mut direct_events: Vec<(Arc<Client>, Event)> = Vec::new();
-        let quarantined = {
+        let quiet = {
             let mut st = pane.state.lock();
-            let quarantined = st.quarantined;
+            let quiet = st.closed || st.quarantined || st.restoring;
             for ev in events {
                 match ev {
-                    TermEvent::PtyWrite(b) => pane.write(b),
+                    TermEvent::PtyWrite(b) => {
+                        if !st.closed {
+                            pane.write(b);
+                        }
+                    }
                     TermEvent::Title(_) => {
                         let next_shell = raw_shell_title(&st);
                         if next_shell != st.shell_title {
@@ -810,19 +817,19 @@ impl Daemon {
                         }
                     }
                     TermEvent::Bell => {
-                        if !quarantined {
+                        if !quiet {
                             outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
                                 Event::Bell { pane: pane.id },
                             ))));
                         }
                     }
                     TermEvent::ClipboardStore(text) => {
-                        if !quarantined {
+                        if !quiet {
                             outgoing.push(TermBroadcast::ClipboardCopy(text));
                         }
                     }
                     TermEvent::ClipboardLoad => {
-                        if quarantined {
+                        if quiet {
                             st.pending_osc52_read = None;
                             st.term.clear_clipboard_load();
                         } else {
@@ -841,7 +848,7 @@ impl Daemon {
                     }
                     TermEvent::Notify { title, body } => {
                         st.agent.flag_attention();
-                        if !quarantined && cfg.enabled && cfg.program_notifications {
+                        if !quiet && cfg.enabled && cfg.program_notifications {
                             let title = if title.is_empty() {
                                 st.agent
                                     .state()
@@ -895,7 +902,7 @@ impl Daemon {
                         }
                     }
                     TermEvent::CommandStart => {
-                        if !quarantined {
+                        if !quiet {
                             self.ports.poke();
                         }
                         st.info.at_prompt = false;
@@ -904,13 +911,13 @@ impl Daemon {
                     }
                     TermEvent::CommandLine(c) => st.command_line = Some(c),
                     TermEvent::CommandFinished(code) => {
-                        if !quarantined {
+                        if !quiet {
                             self.ports.poke();
                         }
                         st.info.last_exit_status = code;
                         info_changed = true;
                         let started = st.command_started.take();
-                        if !quarantined {
+                        if !quiet {
                             if let Some(start) = started {
                                 let secs = cfg.command_finished_secs;
                                 if cfg.enabled
@@ -964,7 +971,7 @@ impl Daemon {
                     TermEvent::ProgramStatus(records) => {
                         // Whose report: the group in the foreground when its bytes were read.
                         st.programs_pgrp = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
-                        if quarantined {
+                        if quiet {
                             self.apply_programs(&mut st, records);
                         } else {
                             outgoing.extend(
@@ -987,7 +994,7 @@ impl Daemon {
                                 configured_shell.as_deref(),
                             ),
                         };
-                        if st.resume.handle_report(&body, total_len, &ctx) {
+                        if !st.closed && st.resume.handle_report(&body, total_len, &ctx) && !quiet {
                             resume_changed = true;
                         }
                     }
@@ -995,7 +1002,7 @@ impl Daemon {
                     TermEvent::ImageFreed(_) => {}
                 }
             }
-            if !quarantined {
+            if !quiet {
                 if info_changed {
                     outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_info(&mut st))));
                 } else if shell_title_changed
@@ -1019,20 +1026,21 @@ impl Daemon {
                     }
                 }
             }
-            quarantined
+            quiet
         };
-        for (ui, ev) in direct_events {
-            ui.send(ServerMessage::Event(ev));
-        }
-        if resume_changed
-            && self.config.read().session.resume_programs != thurm_config::ResumeProgramsMode::Off
-        {
-            // Spec SHOULD: save each resume record and each removal when it happens. The
-            // monitor does it within a tick, so this thread never waits on the disk.
-            self.session_dirty.store(true, Ordering::Relaxed);
-            self.resume_save_due.store(true, Ordering::Relaxed);
-        }
-        if !quarantined {
+        if !quiet {
+            for (ui, ev) in direct_events {
+                ui.send(ServerMessage::Event(ev));
+            }
+            if resume_changed
+                && self.config.read().session.resume_programs
+                    != thurm_config::ResumeProgramsMode::Off
+            {
+                // Spec SHOULD: save each resume record and each removal when it happens. The
+                // monitor does it within a tick, so this thread never waits on the disk.
+                self.session_dirty.store(true, Ordering::Relaxed);
+                self.resume_save_due.store(true, Ordering::Relaxed);
+            }
             self.state_notify.notify();
         }
     }
@@ -1052,13 +1060,13 @@ impl Daemon {
             log::info!("pane {} ended with the daemon", pane.id);
             return;
         }
-        let (hold, info, closed, quarantined) = {
+        let (hold, info, closed, quarantined, restoring) = {
             let mut st = pane.state.lock();
             st.info.alive = false;
             st.info.exit_code = code;
-            let quiet = st.closed || st.quarantined;
-            // Closed or quarantined: a PaneInfo or notification now would bring the pane back to
-            // clients that already dropped it.
+            let quiet = st.closed || st.quarantined || st.restoring;
+            // Closed, quarantined, or mid-restore: a PaneInfo or notification now would bring the
+            // pane back to clients that already dropped it or race with restore finalization.
             if st.term.program_exited() {
                 let records = st.term.program_status();
                 if quiet {
@@ -1091,7 +1099,7 @@ impl Daemon {
                     self.broadcast_pane_info(&mut st, false);
                 }
             }
-            (st.hold, info, st.closed, st.quarantined)
+            (st.hold, info, st.closed, st.quarantined, st.restoring)
         };
         if quarantined {
             if !hold && let Some(p) = self.undo_quarantine.remove_pane(pane.id) {
@@ -1099,9 +1107,10 @@ impl Daemon {
             }
             return;
         }
-        // A close that took the pane out of the map may not have taken its lock yet.
-        if closed || self.pane(pane.id).is_none() {
-            // Closed explicitly; ClosePane already notified clients.
+        // A close that took the pane out of the map may not have taken its lock yet, or `undo_close`
+        // is mid-restore (Step 3 will detect `!alive && !hold` and finalize cleanly).
+        if closed || restoring || self.pane(pane.id).is_none() {
+            // Closed explicitly or mid-restore; ClosePane/undo_close handles teardown.
             return;
         }
         log::info!("pane {} exited ({code:?})", pane.id);

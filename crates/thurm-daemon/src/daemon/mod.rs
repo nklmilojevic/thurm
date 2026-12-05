@@ -2760,6 +2760,10 @@ pub struct PaneState {
     pub closed: bool,
     /// Detached from `self.panes` into bounded TTL undo quarantine while its PTY remains live.
     pub(super) quarantined: bool,
+    /// Transitioning out of quarantine back into `self.panes` during `undo_close_at`.
+    pub(super) restoring: bool,
+    /// Monotonic generation incremented on every quarantine entry to detect concurrent re-quarantine.
+    pub(super) quarantine_gen: u64,
     pub subscribers: HashMap<u64, Subscriber>,
     /// Clients subscribed to structured agent transcript deltas (`Request::SubscribeAgent`).
     pub agent_subscribers: HashSet<u64>,
@@ -3756,6 +3760,9 @@ impl Daemon {
     ) -> Result<T, String> {
         let pane = self.pane(id).ok_or_else(|| format!("no such pane: {id}"))?;
         let mut st = pane.state.lock();
+        if st.closed || st.quarantined {
+            return Err(format!("no such pane: {id}"));
+        }
         Ok(f(&pane, &mut st))
     }
 
@@ -3866,7 +3873,7 @@ impl crate::ports::Host for Daemon {
             .iter()
             .filter_map(|p| {
                 let st = p.state.lock();
-                if st.info.alive && !st.closed && !st.quarantined {
+                if st.info.alive && !st.closed && !st.quarantined && !st.restoring {
                     Some((p.id, st.info.pid?))
                 } else {
                     None

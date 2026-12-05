@@ -129,6 +129,9 @@ impl Daemon {
             };
             {
                 let mut st = pane.state.lock();
+                if st.closed || st.quarantined {
+                    return Ok(AgentPromptOutcome::Exited);
+                }
                 self.flush_pending_meta(&pane, &mut st);
                 if st.terminal_attachment.is_some() {
                     return Err("pane input belongs to an attached terminal".into());

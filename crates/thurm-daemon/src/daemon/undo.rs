@@ -30,12 +30,14 @@ pub(super) struct UndoEntry<P = Arc<Pane>> {
 
 struct QuarantineInner<P> {
     entries: VecDeque<UndoEntry<P>>,
+    closed: bool,
 }
 
 impl<P> QuarantineInner<P> {
     fn new() -> Self {
         Self {
             entries: VecDeque::new(),
+            closed: false,
         }
     }
 
@@ -108,6 +110,11 @@ impl<P> UndoQuarantine<P> {
             return evicted;
         }
         let mut inner = self.inner.lock();
+        if inner.closed {
+            let mut evicted = inner.sweep_expired(now);
+            evicted.extend(panes);
+            return evicted;
+        }
         let mut evicted = inner.sweep_expired(now);
         while inner.scope_count(&scope) >= self.max_per_scope {
             if let Some(old) = inner.evict_oldest_in_scope(&scope) {
@@ -140,6 +147,9 @@ impl<P> UndoQuarantine<P> {
         now: Instant,
     ) -> (Option<UndoEntry<P>>, Vec<P>) {
         let mut inner = self.inner.lock();
+        if inner.closed {
+            return (None, Vec::new());
+        }
         let expired = inner.sweep_expired(now);
         let entry = inner
             .entries
@@ -187,8 +197,20 @@ impl<P> UndoQuarantine<P> {
         evicted
     }
 
-    /// Drains every quarantined entry (used on daemon shutdown).
+    /// Drains every quarantined entry and marks the quarantine closed (used on daemon shutdown).
     pub(super) fn drain_all(&self) -> Vec<P> {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        inner
+            .entries
+            .drain(..)
+            .flat_map(|e| e.panes.into_iter())
+            .collect()
+    }
+
+    /// Drains every quarantined entry without permanently closing the quarantine (used before `exec`
+    /// in an in-place upgrade so an aborted upgrade leaves the daemon operational).
+    pub(super) fn drain_for_upgrade(&self) -> Vec<P> {
         let mut inner = self.inner.lock();
         inner
             .entries
@@ -214,6 +236,23 @@ impl UndoQuarantine<Arc<Pane>> {
     /// if no panes remain in it.
     pub(super) fn remove_pane(&self, pane_id: PaneId) -> Option<Arc<Pane>> {
         self.remove_pane_where(|p| p.id == pane_id)
+    }
+
+    pub(super) fn contains_pane(&self, pane_id: PaneId) -> bool {
+        self.inner
+            .lock()
+            .entries
+            .iter()
+            .any(|e| e.panes.iter().any(|p| p.id == pane_id))
+    }
+
+    pub(super) fn quarantined_pane_ids(&self) -> HashSet<PaneId> {
+        self.inner
+            .lock()
+            .entries
+            .iter()
+            .flat_map(|e| e.panes.iter().map(|p| p.id))
+            .collect()
     }
 }
 
@@ -270,8 +309,10 @@ impl Daemon {
         let mut st = pane.state.lock();
         st.closed = true;
         st.quarantined = false;
+        st.restoring = false;
         st.pty.hangup();
         drop(st);
+        let _ = pane.take_pending_meta();
         pane.clip_spool.lock().clear();
         self.broadcast(thurm_proto::Event::PaneClosed { pane: id }, false);
         if !self.shutting_down.load(Ordering::Acquire) && !self.stopping.load(Ordering::Relaxed) {
@@ -300,8 +341,10 @@ impl Daemon {
             let mut st = pane.state.lock();
             st.closed = true;
             st.quarantined = false;
+            st.restoring = false;
             st.pty.hangup();
         }
+        let _ = pane.take_pending_meta();
         pane.clip_spool.lock().clear();
         if !self.shutting_down.load(Ordering::Acquire) && !self.stopping.load(Ordering::Relaxed) {
             self.remove_pane_todo(id);
@@ -349,14 +392,16 @@ impl Daemon {
                     false
                 } else {
                     st.quarantined = true;
+                    st.restoring = false;
+                    st.quarantine_gen = st.quarantine_gen.wrapping_add(1);
                     st.last_broadcast_shell_title = None;
                     st.subscribers.clear();
                     st.agent_subscribers.clear();
                     st.terminal_attachment = None;
-                    st.attachment_owner_atomic.store(0, Ordering::Relaxed);
+                    st.attachment_owner_atomic.store(0, Ordering::Release);
                     st.wanted.clear();
                     st.size_owner = None;
-                    st.size_owner_atomic.store(0, Ordering::Relaxed);
+                    st.size_owner_atomic.store(0, Ordering::Release);
                     st.size_held_by = None;
                     st.size_claimed_by = None;
                     st.size_requested_by.clear();
@@ -369,8 +414,11 @@ impl Daemon {
                 self.finish_immediate_close(pane);
                 continue;
             }
+            let _ = pane.take_pending_meta();
+            pane.clip_spool.lock().clear();
             self.idempotency.invalidate_pane(id);
             self.just_exited.lock().retain(|(p, _)| p.id != id);
+            self.resume_tickets.lock().retain(|t| t.pane != id);
             self.session_dirty.store(true, Ordering::Relaxed);
             self.broadcast(thurm_proto::Event::PaneClosed { pane: id }, false);
             self.state_notify.notify();
@@ -378,13 +426,28 @@ impl Daemon {
         }
         if !quarantined.is_empty() {
             let scope = IdempotencyScope::from_client(client);
+            let post_check: Vec<Arc<Pane>> = quarantined.iter().map(Arc::clone).collect();
             let evicted = self.undo_quarantine.push_at(
-                scope,
+                scope.clone(),
                 quarantined,
                 Duration::from_secs(u64::from(secs)),
                 now,
             );
             self.finalize_quarantined_panes(evicted);
+            if matches!(scope, IdempotencyScope::Connection(_))
+                && client.gone.load(Ordering::SeqCst)
+            {
+                self.evict_undo_for_connection(client.id);
+            }
+            for pane in post_check {
+                let dead_non_held = {
+                    let st = pane.state.lock();
+                    st.closed || (!st.info.alive && !st.hold)
+                };
+                if dead_non_held && let Some(p) = self.undo_quarantine.remove_pane(pane.id) {
+                    self.finalize_quarantined_pane(p);
+                }
+            }
         } else {
             self.sweep_expired_undo_quarantine_at(now);
         }
@@ -413,43 +476,85 @@ impl Daemon {
             let engine = self.engine.read().clone();
             let session_titles = self.config.read().agents.session_titles;
 
-            let mut candidates = Vec::with_capacity(entry.panes.len());
+            // Step 1: Prepare candidates before inserting into `self.panes`: skip/finalize dead
+            // non-held panes, apply config, reset git probes, snapshot `quarantine_gen`, and
+            // switch `quarantined = false; restoring = true`.
+            let mut prepared: Vec<(Arc<Pane>, u64)> = Vec::with_capacity(entry.panes.len());
             let mut dead = Vec::new();
             for pane in entry.panes {
-                let alive_or_held = {
-                    let st = pane.state.lock();
-                    !st.closed && (st.info.alive || st.hold)
-                };
-                if alive_or_held {
-                    candidates.push(pane);
-                } else {
-                    dead.push(pane);
-                }
-            }
-            self.finalize_quarantined_panes(dead);
-            if candidates.is_empty() {
-                continue;
-            }
-
-            {
-                let mut panes = self.panes.lock();
-                for pane in &candidates {
-                    panes.insert(pane.id, Arc::clone(pane));
-                }
-            }
-
-            let mut restored_infos = Vec::with_capacity(candidates.len());
-            for pane in candidates {
                 let mut st = pane.state.lock();
                 if st.closed || (!st.info.alive && !st.hold) {
                     drop(st);
-                    self.panes.lock().remove(&pane.id);
-                    self.finalize_quarantined_pane(pane);
+                    dead.push(pane);
                     continue;
                 }
-                st.quarantined = false;
                 st.term.set_config(engine.clone());
                 st.agent.titles = session_titles;
+                st.info.idle_ms = st
+                    .term
+                    .last_output
+                    .elapsed()
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
+                st.info.title = pane_title(&st, st.info.foreground.as_ref());
+                st.git_pending = false;
+                st.git_probe = None;
+                let expected_gen = st.quarantine_gen;
+                st.quarantined = false;
+                st.restoring = true;
+                drop(st);
+                prepared.push((pane, expected_gen));
+            }
+            self.finalize_quarantined_panes(dead);
+            if prepared.is_empty() {
+                continue;
+            }
+
+            // Step 2: Check shutdown, insert into `self.panes`, then re-check shutdown so a
+            // concurrent shutdown cannot leave restored panes un-drained.
+            if self.shutting_down.load(Ordering::Acquire) || self.stopping.load(Ordering::Relaxed) {
+                for (pane, _) in prepared {
+                    self.finalize_quarantined_pane(pane);
+                }
+                return Err("daemon is shutting down".into());
+            }
+            {
+                let mut panes = self.panes.lock();
+                for (pane, _) in &prepared {
+                    panes.insert(pane.id, Arc::clone(pane));
+                }
+            }
+            if self.shutting_down.load(Ordering::Acquire) || self.stopping.load(Ordering::Relaxed) {
+                {
+                    let mut panes = self.panes.lock();
+                    for (pane, _) in &prepared {
+                        panes.remove(&pane.id);
+                    }
+                }
+                for (pane, _) in prepared {
+                    self.finalize_quarantined_pane(pane);
+                }
+                return Err("daemon is shutting down".into());
+            }
+
+            // Step 3: Clear `restoring`, guard against concurrent close/re-quarantine/exit, and
+            // broadcast `PaneInfo`.
+            let mut restored_infos = Vec::with_capacity(prepared.len());
+            for (pane, expected_gen) in prepared {
+                let mut st = pane.state.lock();
+                if st.closed || st.quarantined || st.quarantine_gen != expected_gen {
+                    continue;
+                }
+                if !st.info.alive && !st.hold {
+                    st.restoring = false;
+                    drop(st);
+                    let removed = { self.panes.lock().remove(&pane.id) };
+                    if let Some(p) = removed {
+                        self.finish_immediate_close(p);
+                    }
+                    continue;
+                }
+                st.restoring = false;
                 st.info.idle_ms = st
                     .term
                     .last_output
@@ -465,6 +570,12 @@ impl Daemon {
 
             if restored_infos.is_empty() {
                 continue;
+            }
+            for info in &restored_infos {
+                let key = thurm_proto::TodoListKey::Pane(info.id);
+                if let Some(list) = self.todos.lock().get(&key) {
+                    self.broadcast_todo_changed(key, Some(list));
+                }
             }
             self.session_dirty.store(true, Ordering::Relaxed);
             self.ports.poke();
@@ -486,6 +597,28 @@ impl Daemon {
     pub(super) fn drain_undo_quarantine(&self) {
         let drained = self.undo_quarantine.drain_all();
         self.finalize_quarantined_panes(drained);
+    }
+
+    /// Drains and synchronously terminates + reaps all quarantined PTYs prior to in-place `exec`
+    /// so no orphaned child processes or zombies cross the upgrade boundary.
+    pub(crate) fn drain_and_reap_undo_quarantine_for_upgrade(&self) {
+        let drained = self.undo_quarantine.drain_for_upgrade();
+        for pane in drained {
+            let id = pane.id;
+            self.resume_tickets.lock().retain(|t| t.pane != id);
+            {
+                let mut st = pane.state.lock();
+                st.closed = true;
+                st.quarantined = false;
+                st.restoring = false;
+                st.pty
+                    .terminate_and_reap_sync(Duration::from_millis(200), Duration::from_secs(1));
+            }
+            let _ = pane.take_pending_meta();
+            pane.clip_spool.lock().clear();
+            self.remove_pane_todo(id);
+            self.resume_save_due.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -572,8 +705,20 @@ mod tests {
         assert!(q.is_empty());
 
         // Duration overflow via checked_add never panics and never stores an immortal entry.
-        let overflowed = q.push_at(scope, vec![99], Duration::MAX, base);
+        let overflowed = q.push_at(scope.clone(), vec![99], Duration::MAX, base);
         assert_eq!(overflowed, vec![99]);
         assert!(q.is_empty());
+
+        // After drain_all(), quarantine is marked closed and refuses late pushes.
+        assert!(
+            q.push_at(scope.clone(), vec![55], Duration::from_secs(60), base)
+                .is_empty()
+        );
+        assert_eq!(q.drain_all(), vec![55]);
+        assert_eq!(
+            q.push_at(scope.clone(), vec![56], Duration::from_secs(60), base),
+            vec![56]
+        );
+        assert!(q.pop_latest_for_scope_at(&scope, base).0.is_none());
     }
 }

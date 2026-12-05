@@ -19,6 +19,9 @@ impl Daemon {
             let info = crate::git::probe(&cwd);
             let Some(pane) = self.pane(id) else { continue };
             let mut st = pane.state.lock();
+            if st.closed || st.quarantined {
+                continue;
+            }
             st.git_pending = false;
             if st.info.git != info {
                 st.info.git = info;
@@ -195,6 +198,9 @@ impl Daemon {
     ) {
         let Some(p) = self.pane(pane) else { return };
         let mut st = p.state.lock();
+        if st.closed || st.quarantined {
+            return;
+        }
         self.flush_pending_meta(&p, &mut st);
         let events = f(&mut st);
         if let Some(new) = st.agent.refresh() {

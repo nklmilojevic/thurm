@@ -48,6 +48,9 @@ impl Daemon {
                 let mut events: Vec<Outgoing> = Vec::new();
                 let (poll_agent_stream, transcript_poll, should_notify, recover_attach) = {
                     let mut st = pane.state.lock();
+                    if st.closed || st.quarantined {
+                        continue;
+                    }
                     self.flush_pending_meta(&pane, &mut st);
                     // Before skipping dead panes: a held pane's records expire too.
                     if !daemon_stopping && st.resume.poll_liveness(resume_now_ms) {
