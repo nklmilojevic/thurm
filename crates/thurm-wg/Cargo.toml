@@ -1,0 +1,24 @@
+[package]
+name = "thurm-wg"
+description = "In-process userspace WireGuard client transport (boringtun + smoltcp) for desktop and iOS"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+boringtun = "0.7"
+log.workspace = true
+mio = { version = "1", features = ["os-poll", "net"] }
+parking_lot.workspace = true
+rand = "0.10"
+smoltcp = { version = "0.12", default-features = false, features = [
+  "std",
+  "log",
+  "medium-ip",
+  "proto-ipv4",
+  "proto-ipv6",
+  "socket-tcp",
+] }
+zeroize = "1.9"
