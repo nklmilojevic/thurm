@@ -1173,7 +1173,9 @@ enum DebugInfoFormatter {
                 }
             }
 
-            while effectiveRange.length > 1 && (raw.hasSuffix(".") || (raw.hasSuffix(":") && !raw.hasSuffix("::"))) {
+            while effectiveRange.length > 1
+                && (raw.hasSuffix(".") || (raw.hasSuffix(":") && (!raw.hasSuffix("::") || raw.hasSuffix(":::"))))
+            {
                 raw.removeLast()
                 effectiveRange.length -= 1
             }

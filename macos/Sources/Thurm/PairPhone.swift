@@ -269,22 +269,25 @@ enum PhonePairing {
 
         private let file: URL
         private let lock = NSLock()
+        private let cacheLock = NSLock()
         private var cachedCount: Int?
+        private var hydrationAttempted = false
         private var asyncRefreshInFlight = false
 
         init(file: URL) { self.file = file }
 
         var path: String { file.path }
 
-        /// Non-blocking cached count of pending push revokes (never performs disk I/O on the caller thread).
+        /// Non-blocking cached count of pending push revokes (never performs disk I/O or waits on
+        /// the file-I/O lock on the caller thread).
         var cachedPendingCount: Int {
-            lock.lock()
+            cacheLock.lock()
             let count = cachedCount
-            let shouldRefresh = count == nil && !asyncRefreshInFlight
+            let shouldRefresh = count == nil && !hydrationAttempted && !asyncRefreshInFlight
             if shouldRefresh {
                 asyncRefreshInFlight = true
             }
-            lock.unlock()
+            cacheLock.unlock()
             if shouldRefresh {
                 DispatchQueue.global(qos: .utility).async { [weak self] in
                     self?.hydrateCacheIfNeeded()
@@ -295,16 +298,27 @@ enum PhonePairing {
 
         private func hydrateCacheIfNeeded() {
             lock.lock()
-            defer {
-                asyncRefreshInFlight = false
-                lock.unlock()
+            let alreadyPopulated: Bool = {
+                cacheLock.lock()
+                defer { cacheLock.unlock() }
+                return cachedCount != nil
+            }()
+            if !alreadyPopulated {
+                _ = try? load()
             }
-            guard cachedCount == nil else { return }
-            _ = try? load()
+            lock.unlock()
+            cacheLock.lock()
+            hydrationAttempted = true
+            asyncRefreshInFlight = false
+            cacheLock.unlock()
         }
 
         private func updateCachedCount(_ byHost: [HostId: Set<String>]) {
-            cachedCount = byHost.values.reduce(0) { $0 + $1.count }
+            let total = byHost.values.reduce(0) { $0 + $1.count }
+            cacheLock.lock()
+            cachedCount = total
+            hydrationAttempted = true
+            cacheLock.unlock()
         }
 
         /// Only a missing record is empty. One that can't be read or decoded (or is a symlink) is
