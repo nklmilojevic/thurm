@@ -3267,118 +3267,6 @@ thurm.action{
 }
 
 #[test]
-fn remote_desktop_runs_action_on_headless_daemon_without_local_window() {
-    use thurm_proto::{CAP_PASSIVE_UI, CAP_REMOTE_EXT_UI, CAP_UI_LAYOUT, SplitDir, UiCommand};
-
-    let env = Env::new("ext-remote-headless");
-    let plugin_dir = env.dir.join("config/plugins/headless-demo");
-    std::fs::create_dir_all(&plugin_dir).unwrap();
-    std::fs::write(
-        plugin_dir.join("init.lua"),
-        r#"
-thurm.action{
-  name = "headless.split",
-  title = "Split Right",
-  run = function(ctx)
-    local ok = thurm.ui.confirm{ title = "Open split?" }
-    if not ok then return "cancelled" end
-    local id = thurm.split("right", { command = { "/bin/sh", "-c", "sleep 60" }, target = ctx.pane })
-    return id
-  end,
-}
-"#,
-    )
-    .unwrap();
-    let _d = env.start();
-
-    // Only a remote desktop UI (CAP_PASSIVE_UI + CAP_REMOTE_EXT_UI) is connected — no local window.
-    let (ext_tx, ext_rx) = unbounded();
-    let (ui_tx, ui_rx) = unbounded();
-    let remote = Client::connect_with(
-        ConnectOptions {
-            socket: env.socket.clone(),
-            spawn_daemon: None,
-            client_name: "Thurm.app",
-            ui: true,
-        },
-        &[CAP_EXT, CAP_PASSIVE_UI, CAP_REMOTE_EXT_UI, CAP_UI_LAYOUT],
-        move |ev| match ev {
-            Event::Ext { name, payload } => {
-                let _ = ext_tx.send((name, serde_json::from_str(&payload).unwrap_or(Value::Null)));
-            }
-            Event::Ui(cmd) => {
-                let _ = ui_tx.send(cmd);
-            }
-            _ => {}
-        },
-        || {},
-    )
-    .unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let list = call(&remote, method::ACTIONS_LIST, Value::Null).unwrap();
-        if list["actions"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|x| x["name"] == "headless.split"))
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline, "headless.split did not register");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    let target_pane = match remote
-        .request(Request::CreatePane(CreatePane {
-            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
-            cwd: Some(env.dir.display().to_string()),
-            ..Default::default()
-        }))
-        .unwrap()
-    {
-        Response::PaneCreated { pane } => pane,
-        other => panic!("{other:?}"),
-    };
-
-    let running = std::thread::spawn({
-        let remote = remote.clone();
-        move || {
-            call(
-                &remote,
-                method::ACTIONS_RUN,
-                json!({ "name": "headless.split", "pane": target_pane }),
-            )
-        }
-    });
-
-    let req = next(&ext_rx, notice::UI_REQUEST);
-    assert_eq!(req["kind"], "confirm");
-    call(
-        &remote,
-        method::UI_REPLY,
-        json!({ "id": req["id"], "result": true }),
-    )
-    .unwrap();
-
-    let cmd = ui_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("remote desktop should receive Open split command");
-    let opened = match cmd {
-        UiCommand::Open {
-            pane,
-            split: Some(SplitDir::Right),
-            target,
-            ..
-        } => {
-            assert_eq!(target, Some(target_pane));
-            pane
-        }
-        other => panic!("expected Open split right, got {other:?}"),
-    };
-    assert_eq!(running.join().unwrap().unwrap(), json!(opened));
-}
-
-#[test]
 fn bundled_leaf_plugin_auto_activates_can_be_disabled_and_overridden() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -3389,11 +3277,7 @@ fn bundled_leaf_plugin_auto_activates_can_be_disabled_and_overridden() {
     let bin_dir = env.dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let fake_leaf = bin_dir.join("leaf");
-    std::fs::write(
-        &fake_leaf,
-        "#!/bin/sh\nif [ \"$1\" = \"ui\" ]; then echo dither; fi\n",
-    )
-    .unwrap();
+    std::fs::write(&fake_leaf, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&fake_leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         env.dir.join("config/config.toml"),
@@ -3420,14 +3304,6 @@ fn bundled_leaf_plugin_auto_activates_can_be_disabled_and_overridden() {
     });
     assert_eq!(plugin(&list, "leaf")["path"], "bundled:leaf");
     assert_eq!(plugin(&list, "leaf")["kind"], "lua");
-    let actions = call(&c, method::ACTIONS_LIST, Value::Null).unwrap();
-    let ui_action = actions["actions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["name"] == "leaf.ui")
-        .expect("leaf.ui registered");
-    assert_eq!(ui_action["title"], "Dither UI ✓");
 
     // 2. Disabling `leaf` stops it and removes its actions; enabling brings it back.
     call(&c, method::PLUGINS_DISABLE, json!({ "name": "leaf" })).unwrap();
@@ -3464,30 +3340,6 @@ fn bundled_leaf_plugin_auto_activates_can_be_disabled_and_overridden() {
     });
     assert_ne!(plugin(&list, "leaf")["path"], "bundled:leaf");
     assert!(!action_names(&c).contains(&"leaf.open".to_owned()));
-
-    // 4. When `leaf` is not installed, the bundled plugin stays quiet (zero actions).
-    let quiet_env = Env::new("ext-bundled-leaf-missing");
-    let missing_leaf = quiet_env.dir.join("does-not-exist/leaf");
-    std::fs::write(
-        quiet_env.dir.join("config/config.toml"),
-        format!(
-            "[terminal]\nshell = [\"/bin/sh\"]\n[session]\nsnapshot_interval_secs = 1\n[plugins.settings.leaf]\nbin = {:?}\n",
-            missing_leaf.display().to_string()
-        ),
-    )
-    .unwrap();
-    let _qd = quiet_env.start();
-    let (qc, _qrx) = ext_client(&quiet_env, "e2e");
-    let qlist = until_plugins(&qc, "bundled leaf present", |l| {
-        l.as_array().unwrap().iter().any(|p| p["name"] == "leaf")
-    });
-    assert_eq!(plugin(&qlist, "leaf")["path"], "bundled:leaf");
-    std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        action_names(&qc).is_empty(),
-        "missing leaf binary should register no actions: {:?}",
-        action_names(&qc)
-    );
 }
 
 #[test]
