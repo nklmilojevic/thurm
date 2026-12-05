@@ -100,4 +100,30 @@ final class TodoTests: XCTestCase {
         store.applyEvent(["list": ["pane": 9], "state": NSNull()], host: host)
         XCTAssertNil(store.summary(for: paneKey))
     }
+
+    @MainActor
+    func testTodoStoreIgnoresStaleRevisionUpdates() {
+        let store = TodoStore.shared
+        let host = "test-host-todo-rev"
+        defer { store.clearHost(host) }
+
+        let newer = TodoList(
+            list: .pane(11),
+            groups: [TodoGroup(title: "Plan", progress: nil, items: [TodoItem(id: 1, text: "Newer", status: .done)])],
+            nextID: 2,
+            rev: 5,
+            updatedAtMs: 200
+        )
+        let stale = TodoList(
+            list: .pane(11),
+            groups: [TodoGroup(title: "Plan", progress: nil, items: [TodoItem(id: 1, text: "Stale", status: .pending)])],
+            nextID: 2,
+            rev: 4,
+            updatedAtMs: 100
+        )
+        store.applyUpdatedList(newer, host: host)
+        store.applyUpdatedList(stale, host: host)
+        XCTAssertEqual(store.list(host: host, key: .pane(11))?.rev, 5)
+        XCTAssertEqual(store.list(host: host, key: .pane(11))?.groups.first?.items.first?.text, "Newer")
+    }
 }

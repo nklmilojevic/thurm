@@ -257,6 +257,7 @@ fn main() {
     } else if !args.no_restore {
         daemon.restore_session();
     }
+    daemon.prune_orphan_pane_todos();
     daemon.start_tailnet(tailnet);
     daemon.start_plugins();
     transfer::raise_fd_limit();

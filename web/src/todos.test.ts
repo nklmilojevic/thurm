@@ -70,4 +70,14 @@ describe("todos", () => {
     store.applyChanged({ pane: 7 }, null);
     expect(store.summaryForPanes([7])).toBeNull();
   });
+
+  test("store ignores stale rev updates", () => {
+    const store = new TodoClientStore();
+    const newer: TodoList = { ...sampleList, rev: 5 };
+    const stale: TodoList = { ...sampleList, rev: 4, groups: [{ title: "Old", items: [] }] };
+    store.applyChanged(newer.list, newer);
+    store.applyChanged(stale.list, stale);
+    expect(store.get(newer.list)?.rev).toBe(5);
+    expect(store.get(newer.list)?.groups[0].title).toBe("Build");
+  });
 });

@@ -250,12 +250,23 @@ final class TodoStore: ObservableObject {
     func applyEvent(_ payload: Any?, host: HostId) {
         guard let d = payload as? [String: Any],
               let key = TodoListKey.decode(d["list"]) else { return }
-        var hostMap = listsByHost[host] ?? [:]
         if let state = TodoList.decode(d["state"]), !state.isEmpty {
-            hostMap[key] = state
+            applyUpdatedList(state, host: host)
         } else {
+            var hostMap = listsByHost[host] ?? [:]
             hostMap.removeValue(forKey: key)
+            listsByHost[host] = hostMap
+            notifyChrome()
         }
+    }
+
+    /// Store an incoming non-empty list unless the existing entry already has a strictly higher `rev`.
+    func applyUpdatedList(_ updated: TodoList, host: HostId) {
+        var hostMap = listsByHost[host] ?? [:]
+        if let existing = hostMap[updated.list], existing.rev > updated.rev {
+            return
+        }
+        hostMap[updated.list] = updated
         listsByHost[host] = hostMap
         notifyChrome()
     }
@@ -325,14 +336,14 @@ final class TodoStore: ObservableObject {
                   let v = JSON.variant(resp), v.name == "TodoMutated",
                   let d = v.payload as? [String: Any],
                   let updated = TodoList.decode(d["list"]) else { return }
-            var hostMap = self.listsByHost[host] ?? [:]
             if updated.isEmpty {
+                var hostMap = self.listsByHost[host] ?? [:]
                 hostMap.removeValue(forKey: list)
+                self.listsByHost[host] = hostMap
+                self.notifyChrome()
             } else {
-                hostMap[list] = updated
+                self.applyUpdatedList(updated, host: host)
             }
-            self.listsByHost[host] = hostMap
-            self.notifyChrome()
         }
     }
 

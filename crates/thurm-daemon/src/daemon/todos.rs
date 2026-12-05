@@ -130,6 +130,17 @@ impl TodoStore {
         self.lists.remove(&TodoListKey::Pane(pane)).is_some()
     }
 
+    /// Drop any `TodoListKey::Pane(id)` whose pane is not in `live_panes`, preserving all
+    /// `TodoListKey::Named` lists. Returns the number of pruned entries.
+    pub(super) fn prune_orphan_panes(&mut self, live_panes: &std::collections::HashSet<PaneId>) -> usize {
+        let before = self.lists.len();
+        self.lists.retain(|key, _| match key {
+            TodoListKey::Pane(id) => live_panes.contains(id),
+            TodoListKey::Named(_) => true,
+        });
+        before - self.lists.len()
+    }
+
     pub(super) fn snapshot(&self) -> Result<(PathBuf, Vec<u8>), String> {
         let payload = PersistedTodos {
             lists: self.lists.values().cloned().collect(),
@@ -196,6 +207,17 @@ impl Daemon {
         self.broadcast_todo_changed(TodoListKey::Pane(pane), None);
     }
 
+    /// Prune persisted `TodoListKey::Pane(id)` lists whose panes did not survive startup/restore
+    /// or adopt, so old checklists cannot attach to newly created panes that reuse those IDs.
+    /// Acquires `panes` and drops it before locking `todos` to respect lock ordering.
+    pub fn prune_orphan_pane_todos(self: &Arc<Self>) {
+        let live: std::collections::HashSet<PaneId> = self.panes.lock().keys().copied().collect();
+        let pruned = self.todos.lock().prune_orphan_panes(&live);
+        if pruned > 0 {
+            self.schedule_todo_save();
+        }
+    }
+
     pub(super) fn schedule_todo_save(self: &Arc<Self>) {
         self.todo_save_pending.store(true, Ordering::Release);
         if self.todo_save_scheduled.swap(true, Ordering::AcqRel) {
@@ -225,10 +247,13 @@ impl Daemon {
     fn drain_todo_saves(&self) {
         loop {
             while self.todo_save_pending.swap(false, Ordering::AcqRel) {
+                // Hold `todo_save_lock` across snapshot + write_atomic (releasing `todos` before
+                // disk I/O) so concurrent callers (save_pool vs flush_todos) can never write an
+                // older snapshot over a newer one.
+                let _guard = self.todo_save_lock.lock();
                 let snap = self.todos.lock().snapshot();
                 match snap {
                     Ok((path, bytes)) => {
-                        let _guard = self.todo_save_lock.lock();
                         if let Some(parent) = path.parent() {
                             let _ = std::fs::create_dir_all(parent);
                         }
@@ -354,6 +379,37 @@ mod tests {
         let cleared = store.set(TodoListKey::Pane(5), vec![], None).unwrap();
         assert!(cleared.is_none());
         assert!(store.get(&TodoListKey::Pane(5)).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_orphan_panes_drops_dead_panes_and_keeps_live_and_named() {
+        let dir = std::env::temp_dir().join(format!("thurm-todos-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut store = TodoStore::load(&dir);
+        let group = vec![TodoGroup {
+            title: "Work".into(),
+            progress: None,
+            items: vec![TodoItem {
+                id: 1,
+                text: "Task".into(),
+                status: TodoStatus::Pending,
+            }],
+        }];
+        store.set(TodoListKey::Pane(1), group.clone(), None).unwrap();
+        store.set(TodoListKey::Pane(2), group.clone(), None).unwrap();
+        store
+            .set(TodoListKey::Named("shared".into()), group, None)
+            .unwrap();
+
+        let live: std::collections::HashSet<PaneId> = [2].into_iter().collect();
+        assert_eq!(store.prune_orphan_panes(&live), 1);
+        assert!(store.get(&TodoListKey::Pane(1)).is_none());
+        assert!(store.get(&TodoListKey::Pane(2)).is_some());
+        assert!(store.get(&TodoListKey::Named("shared".into())).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

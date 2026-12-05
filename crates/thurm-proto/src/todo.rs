@@ -117,7 +117,7 @@ pub struct TodoGroup {
     #[serde(default)]
     pub title: String,
     /// Optional 0.0..=1.0 override for the group's progress ring (`None` = auto from items).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub progress: Option<f32>,
     #[serde(default)]
     pub items: Vec<TodoItem>,
@@ -172,7 +172,7 @@ pub struct TodoSummary {
     pub active: u32,
     pub total: u32,
     pub progress: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub active_text: Option<String>,
 }
 
@@ -652,7 +652,9 @@ pub enum TodoOp {
     },
 }
 
-/// Parse a rexpad-compatible Markdown checklist into `(groups, next_id)`.
+/// Parse a rexpad-compatible Markdown checklist into [`TodoGroup`]s.
+///
+/// Missing or duplicate item IDs are assigned later by [`TodoList::normalize_and_validate`].
 ///
 /// Format:
 /// ```markdown

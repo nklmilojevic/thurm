@@ -1214,26 +1214,53 @@ mod tests {
 
         let list = TodoList {
             list: TodoListKey::Named("sprint".into()),
-            groups: vec![TodoGroup {
-                title: "Ship".into(),
-                progress: Some(0.5),
-                items: vec![
-                    TodoItem {
-                        id: 1,
-                        text: "Build daemon".into(),
-                        status: TodoStatus::Done,
-                    },
-                    TodoItem {
-                        id: 2,
-                        text: "Build UI".into(),
-                        status: TodoStatus::Active,
-                    },
-                ],
-            }],
-            next_id: 3,
+            groups: vec![
+                TodoGroup {
+                    title: "Ship".into(),
+                    progress: Some(0.5),
+                    items: vec![
+                        TodoItem {
+                            id: 1,
+                            text: "Build daemon".into(),
+                            status: TodoStatus::Done,
+                        },
+                        TodoItem {
+                            id: 2,
+                            text: "Build UI".into(),
+                            status: TodoStatus::Active,
+                        },
+                    ],
+                },
+                TodoGroup {
+                    title: "Auto".into(),
+                    progress: None,
+                    items: vec![TodoItem {
+                        id: 3,
+                        text: "Default auto progress group".into(),
+                        status: TodoStatus::Pending,
+                    }],
+                },
+            ],
+            next_id: 4,
             rev: 4,
             updated_at_ms: 1_700_000_000_000,
         };
+
+        // Postcard roundtrip of TodoSummary with both None and Some active_text.
+        for summary in [
+            list.summary(),
+            TodoSummary {
+                done: 1,
+                active: 0,
+                total: 1,
+                progress: 1.0,
+                active_text: None,
+            },
+        ] {
+            let bin = postcard::to_stdvec(&summary).unwrap();
+            let got: TodoSummary = postcard::from_bytes(&bin).unwrap();
+            assert_eq!(got, summary);
+        }
 
         for req in [
             Request::TodoListAll,

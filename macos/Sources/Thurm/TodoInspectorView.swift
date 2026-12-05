@@ -85,6 +85,7 @@ struct TodoInspectorView: View {
     @State private var editingText: String = ""
     @State private var showNewGroupSheet: Bool = false
     @State private var newGroupTitle: String = ""
+    @State private var showClearConfirm: Bool = false
     @State private var hoveredItemID: UInt64? = nil
     @FocusState private var searchFocused: Bool
     @FocusState private var addFocused: Bool
@@ -127,6 +128,25 @@ struct TodoInspectorView: View {
         .background(Color(nsColor: chrome.surface))
         .foregroundStyle(Color(nsColor: chrome.contentPrimary))
         .frame(minWidth: 250, maxWidth: .infinity, maxHeight: .infinity)
+        .onChange(of: store.listsByHost) { _, _ in
+            if let pinned = state.pinnedList,
+               case .named = pinned.key,
+               store.list(host: pinned.host, key: pinned.key) == nil {
+                state.pinnedList = nil
+            }
+        }
+        .confirmationDialog(
+            "Clear \"\(headerTitle)\"?",
+            isPresented: $showClearConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Clear Checklist", role: .destructive) {
+                store.clearList(host: state.activeHost, list: state.activeListKey)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes every item in this checklist and cannot be undone.")
+        }
     }
 
     private var headerBar: some View {
@@ -176,7 +196,7 @@ struct TodoInspectorView: View {
                 }
                 if activeList != nil {
                     Button(role: .destructive) {
-                        store.clearList(host: state.activeHost, list: state.activeListKey)
+                        showClearConfirm = true
                     } label: {
                         Label("Clear Checklist", systemImage: "trash")
                     }
@@ -709,16 +729,18 @@ struct TodoProgressRing: View {
 struct TodoWorkingDots: View {
     let color: Color
     @State private var phase: Int = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         HStack(spacing: 2.5) {
             ForEach(0..<3, id: \.self) { idx in
                 Circle()
-                    .fill(color.opacity(phase == idx ? 1.0 : 0.3))
+                    .fill(color.opacity(reduceMotion ? 0.75 : (phase == idx ? 1.0 : 0.3)))
                     .frame(width: 3.5, height: 3.5)
             }
         }
-        .task {
+        .task(id: reduceMotion) {
+            guard !reduceMotion else { return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(380))
                 phase = (phase + 1) % 3

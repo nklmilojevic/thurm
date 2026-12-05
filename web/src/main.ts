@@ -287,6 +287,9 @@ async function loadTodos() {
 }
 
 function activeTodoListKey(): TodoListKey | null {
+  if (todoPinnedList && !todoStore.get(todoPinnedList)) {
+    todoPinnedList = null;
+  }
   if (todoPinnedList) return todoPinnedList;
   if (focusedPane !== null) return { pane: focusedPane };
   return null;
@@ -390,10 +393,31 @@ function renderHighlighted(text: string, matched: Set<number>): DocumentFragment
 function renderTodoDrawer() {
   const drawer = document.getElementById("todo-drawer");
   if (!drawer || !todoDrawerOpen) return;
-  const focusedId = document.activeElement?.id;
+  const activeEl = document.activeElement as HTMLElement | null;
+  const prevScrollTop = drawer.querySelector<HTMLElement>(".todo-body")?.scrollTop ?? 0;
+  const focusRestore:
+    | { kind: "id"; id: string }
+    | { kind: "select" }
+    | { kind: "checkbox"; itemId: string }
+    | { kind: "row-btn"; itemId: string; action: string }
+    | null =
+    activeEl && drawer.contains(activeEl)
+      ? activeEl.id === "todo-filter-input" || activeEl.id === "todo-add-input"
+        ? { kind: "id", id: activeEl.id }
+        : activeEl.classList.contains("todo-select")
+          ? { kind: "select" }
+          : activeEl.classList.contains("todo-checkbox") && activeEl.dataset.itemId
+            ? { kind: "checkbox", itemId: activeEl.dataset.itemId }
+            : activeEl.classList.contains("todo-row-btn") && activeEl.dataset.itemId && activeEl.dataset.action
+              ? { kind: "row-btn", itemId: activeEl.dataset.itemId, action: activeEl.dataset.action }
+              : null
+      : null;
   const prevAddVal = (document.getElementById("todo-add-input") as HTMLInputElement | null)?.value ?? "";
   drawer.replaceChildren();
 
+  if (todoPinnedList && !todoStore.get(todoPinnedList)) {
+    todoPinnedList = null;
+  }
   const key = activeTodoListKey();
   const list = key ? todoStore.get(key) : undefined;
   const sum = todoSummary(list);
@@ -506,6 +530,7 @@ function renderTodoDrawer() {
         const cb = document.createElement("input");
         cb.type = "checkbox";
         cb.className = "todo-checkbox";
+        cb.dataset.itemId = String(item.id);
         cb.checked = item.status === "done";
         cb.onchange = () => {
           if (key) mutateTodo(key, { toggle_item: { id: item.id } });
@@ -522,6 +547,8 @@ function renderTodoDrawer() {
           const startBtn = document.createElement("button");
           startBtn.type = "button";
           startBtn.className = "todo-row-btn";
+          startBtn.dataset.itemId = String(item.id);
+          startBtn.dataset.action = "start";
           startBtn.textContent = "▶";
           startBtn.title = "Start task";
           startBtn.onclick = () => mutateTodo(key, { set_status: { ids: [item.id], status: "active" } });
@@ -531,6 +558,8 @@ function renderTodoDrawer() {
           const rmBtn = document.createElement("button");
           rmBtn.type = "button";
           rmBtn.className = "todo-row-btn";
+          rmBtn.dataset.itemId = String(item.id);
+          rmBtn.dataset.action = "remove";
           rmBtn.textContent = "×";
           rmBtn.title = "Remove task";
           rmBtn.onclick = () => mutateTodo(key, { remove_items: { ids: [item.id] } });
@@ -550,6 +579,7 @@ function renderTodoDrawer() {
     }
   }
   drawer.append(body);
+  body.scrollTop = prevScrollTop;
 
   // Footer add form + Next button
   if (key) {
@@ -581,11 +611,25 @@ function renderTodoDrawer() {
     drawer.append(form);
   }
 
-  if (focusedId === "todo-filter-input" || focusedId === "todo-add-input") {
-    const restore = document.getElementById(focusedId) as HTMLInputElement | null;
-    if (restore) {
-      restore.focus();
-      restore.setSelectionRange(restore.value.length, restore.value.length);
+  if (focusRestore) {
+    if (focusRestore.kind === "id") {
+      const restore = document.getElementById(focusRestore.id) as HTMLInputElement | null;
+      if (restore) {
+        restore.focus();
+        restore.setSelectionRange(restore.value.length, restore.value.length);
+      }
+    } else if (focusRestore.kind === "select") {
+      drawer.querySelector<HTMLElement>(".todo-select")?.focus();
+    } else if (focusRestore.kind === "checkbox") {
+      drawer
+        .querySelector<HTMLElement>(`.todo-checkbox[data-item-id="${CSS.escape(focusRestore.itemId)}"]`)
+        ?.focus();
+    } else if (focusRestore.kind === "row-btn") {
+      drawer
+        .querySelector<HTMLElement>(
+          `.todo-row-btn[data-item-id="${CSS.escape(focusRestore.itemId)}"][data-action="${CSS.escape(focusRestore.action)}"]`,
+        )
+        ?.focus();
     }
   }
 }

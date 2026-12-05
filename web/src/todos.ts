@@ -120,8 +120,13 @@ export class TodoClientStore {
 
   applyChanged(list: TodoListKey, state: TodoList | null | undefined) {
     const k = todoStorageKey(list);
-    if (state && state.groups.length > 0) this.map.set(k, state);
-    else this.map.delete(k);
+    if (state && state.groups.length > 0) {
+      const existing = this.map.get(k);
+      if (existing && existing.rev > state.rev) return;
+      this.map.set(k, state);
+    } else {
+      this.map.delete(k);
+    }
   }
 
   get(key: TodoListKey): TodoList | undefined {
