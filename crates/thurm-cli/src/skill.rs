@@ -276,16 +276,42 @@ fn hooks_missing() -> bool {
 
 /// What an agent is told when its session starts in a Thurm pane (the SessionStart hook's
 /// output, which supported agents add to the session's context).
-pub fn session_context(pane: PaneId, cli: Option<&Path>, name_session: bool) -> String {
+pub fn session_context(
+    pane: PaneId,
+    cli: Option<&Path>,
+    name_session: bool,
+    auto_todo: bool,
+) -> String {
     let mut out = format!(
         "You're running in a Thurm terminal pane.\n\n\
          ```text\nTHURM_PANE_ID={pane}\n```\n\n\
          `thurm` commands act on this pane by default; pass `--pane ID` for another. The user \
          may be looking at a different pane. Use `thurm` to open tabs and splits, run long \
-         commands in their own pane, read other panes' output, wait for commands or other \
-         agents, and track multi-step plans in the live todo checklist (`thurm todo`). The \
-         thurm skill has the guide; if it isn't installed, run `thurm skill show`.\n"
+         commands in their own pane, read other panes' output, and wait for commands or other \
+         agents. The thurm skill has the full guide; if it isn't installed, run `thurm skill show`.\n"
     );
+    if auto_todo {
+        out.push_str(
+            "\nFor multi-step tasks (3+ distinct steps, or whenever the user asks to see your \
+             plan or progress), automatically track your plan in Thurm's live todo checklist \
+             with `thurm todo` instead of relying only on your built-in todo/steps/plan tool — \
+             only `thurm todo` appears in Thurm's native inspector (macOS, iOS, web), where \
+             the user can follow progress across panes and devices and edit items. Skip it for \
+             one-shot edits, quick lookups, or simple questions, and defer if project \
+             instructions mandate another task tracker. Run it directly without loading the \
+             full skill first:\n\n\
+             ```sh\n\
+             thurm todo set <<'EOF'\n\
+             # Group\n\
+             - [~] Current step\n\
+             - [ ] Next step\n\
+             EOF\n\
+             thurm todo next          # finish active item and start the next pending one\n\
+             thurm todo done [ID...]  # mark active item (or IDs) done\n\
+             thurm todo get           # read back items, IDs, and any edits from the user\n\
+             ```\n",
+        );
+    }
     if name_session {
         out.push_str(
             "\nName this session once the user's first request identifies the work: run \
@@ -444,26 +470,34 @@ mod tests {
     #[test]
     fn the_stub_points_at_the_guide() {
         assert!(STUB.starts_with("---\nname: thurm\n"));
-        assert!(STUB.contains("thurm-stub:"));
+        assert!(STUB.contains("thurm-stub: \"3\""));
         assert!(STUB.contains("thurm skill show"));
-        assert!(STUB.contains("thurm todo"));
+        assert!(STUB.contains("thurm todo set"));
         assert!(GUIDE.starts_with("# Driving Thurm"));
     }
 
     #[test]
     fn session_context_names_the_pane() {
-        let text = session_context(42, None, false);
+        let text = session_context(42, None, false, true);
         assert!(text.contains("THURM_PANE_ID=42"));
-        assert!(text.contains("thurm todo"));
+        assert!(text.contains("thurm todo set"));
+        assert!(text.contains("thurm todo next"));
+        assert!(text.contains("built-in todo/steps/plan tool"));
         assert!(text.contains("thurm skill show"));
         assert!(!text.contains("thurm agent title"));
         assert!(!text.contains("isn't on PATH"));
-        let named = session_context(42, None, true);
+
+        let subagent = session_context(42, None, false, false);
+        assert!(subagent.contains("THURM_PANE_ID=42"));
+        assert!(!subagent.contains("thurm todo set"));
+
+        let named = session_context(42, None, true, true);
         assert!(named.contains("thurm agent title"));
         let text = session_context(
             42,
             Some(Path::new("/opt/Thurm.app/Contents/Helpers/thurm")),
             false,
+            true,
         );
         assert!(text.contains("`/opt/Thurm.app/Contents/Helpers/thurm`"));
     }

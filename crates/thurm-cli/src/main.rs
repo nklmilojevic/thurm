@@ -716,15 +716,6 @@ fn prepare_agent_hook(
         || raw_event.to_ascii_lowercase(),
         |a| a.hook_event(&raw_event, payload),
     );
-    let session_output = (event == "session-start").then(|| {
-        let name_session = session_titles() && def.is_none_or(|a| !a.native_titles);
-        let off_path = cli_off_path();
-        let context = skill::session_context(pane, off_path.as_deref(), name_session);
-        match def {
-            Some(a) => a.session_output(&context),
-            None => context,
-        }
-    });
     let session_id = field("session_id")
         .or_else(|| field("conversationId"))
         .or_else(|| field("conversation_id"))
@@ -754,6 +745,16 @@ fn prepare_agent_hook(
                 transcript_path.as_deref(),
             ),
         };
+    let session_output = (event == "session-start").then(|| {
+        let name_session = !suppress && session_titles() && def.is_none_or(|a| !a.native_titles);
+        let auto_todo = !suppress;
+        let off_path = cli_off_path();
+        let context = skill::session_context(pane, off_path.as_deref(), name_session, auto_todo);
+        match def {
+            Some(a) => a.session_output(&context),
+            None => context,
+        }
+    });
     let request = (!suppress).then_some(Request::AgentHook {
         pane,
         agent,
@@ -3133,6 +3134,10 @@ mod tests {
         assert!(out.contains("injectSteps"), "{out}");
         assert!(out.contains("143"), "{out}");
         assert!(
+            !out.contains("thurm todo set"),
+            "subagent SessionStart should not tell subagent to overwrite parent pane checklist: {out}"
+        );
+        assert!(
             sub.request.is_none(),
             "subagent Request::AgentHook should be suppressed"
         );
@@ -3153,6 +3158,10 @@ mod tests {
         let out = root.session_output.expect("root SessionStart output");
         assert!(out.contains("injectSteps"), "{out}");
         assert!(out.contains("143"), "{out}");
+        assert!(
+            out.contains("thurm todo set"),
+            "root SessionStart should include inline thurm todo directive: {out}"
+        );
         assert!(matches!(
             root.request,
             Some(Request::AgentHook {

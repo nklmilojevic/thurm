@@ -248,9 +248,13 @@ it through `thurm remote forward`, in a pane of its own (it stays in the foregro
 
 ## Live todo checklist
 
-For multi-step tasks (3+ steps, or when the user asks to see your plan or progress), write your
-plan to Thurm's native todo inspector and keep it updated as you work. Each pane gets its own
-list automatically (`$THURM_PANE_ID`), or pass `--list NAME` to share one across panes/subagents.
+For multi-step tasks (3+ distinct steps, or when the user asks to see your plan or progress),
+write your plan to Thurm's native todo inspector (`thurm todo`) instead of relying only on your
+built-in todo/steps/plan tool, and keep it updated as you work — only `thurm todo` appears in
+the macOS, iOS, and web inspectors where the user can follow progress across panes/devices and
+edit items. Skip it for one-shot edits, quick lookups, or simple questions, and defer if project
+instructions mandate another task tracker. Each pane gets its own list automatically
+(`$THURM_PANE_ID`), or pass `--list NAME` to share one across panes/subagents.
 
 ```sh
 thurm todo set <<'EOF'               # write the plan; prints it back with {#ID} markers
