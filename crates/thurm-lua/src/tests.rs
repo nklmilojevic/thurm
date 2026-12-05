@@ -1652,3 +1652,112 @@ fn leaf_plugin_stays_quiet_when_leaf_binary_is_missing_and_activates_lazily() {
     assert!(saw_open, "expected lazy activation to register leaf.open");
     assert!(saw_ask_bind, "expected lazy activation to bind leaf.ask");
 }
+
+#[test]
+fn leaf_open_opens_picker_when_target_is_directory() {
+    struct DirLeafHost {
+        dir: String,
+        picked_file: String,
+        opened_commands: Mutex<Vec<Value>>,
+        listed_dirs: Mutex<Vec<String>>,
+        results: crossbeam_channel::Sender<Value>,
+    }
+
+    impl Host for DirLeafHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            match method {
+                "exec" => {
+                    let argv = params["argv"].as_array().cloned().unwrap_or_default();
+                    let args: Vec<&str> = argv.iter().filter_map(|v| v.as_str()).collect();
+                    match args.as_slice() {
+                        ["leaf", "version"] => Ok(json!({
+                            "ok": true, "code": 0, "stdout": "leaf 1.0\n", "stderr": "", "timed_out": false
+                        })),
+                        ["test", "-d", path] => Ok(json!({
+                            "ok": *path == self.dir, "code": 0, "stdout": "", "stderr": "", "timed_out": false
+                        })),
+                        ["leaf", "open", "--list", path, "--recent"] => {
+                            self.listed_dirs.lock().unwrap().push((*path).to_owned());
+                            let listing = json!({
+                                "title": path,
+                                "dir": path,
+                                "items": [{ "id": format!("open:{}", self.picked_file), "title": "guide.md" }]
+                            });
+                            Ok(json!({
+                                "ok": true, "code": 0, "stdout": listing.to_string(), "stderr": "", "timed_out": false
+                            }))
+                        }
+                        _ => Ok(json!({
+                            "ok": false, "code": 1, "stdout": "", "stderr": "unexpected exec", "timed_out": false
+                        })),
+                    }
+                }
+                "ui.pick" => Ok(json!({ "id": format!("open:{}", self.picked_file), "index": 0 })),
+                "panes.open" => {
+                    self.opened_commands
+                        .lock()
+                        .unwrap()
+                        .push(params["command"].clone());
+                    Ok(json!({ "pane": 55 }))
+                }
+                "actions.result" => {
+                    let _ = self.results.send(params);
+                    Ok(Value::Null)
+                }
+                "request" if params["request"] == json!("ListPanes") => Ok(json!({ "Panes": [] })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("thurm-leaf-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let dir = tmp.to_string_lossy().into_owned();
+    let picked_file = tmp.join("guide.md").to_string_lossy().into_owned();
+    std::fs::write(&picked_file, "# Guide\n").unwrap();
+
+    let (res_tx, res_rx) = unbounded();
+    let host = Arc::new(DirLeafHost {
+        dir: dir.clone(),
+        picked_file: picked_file.clone(),
+        opened_commands: Mutex::new(Vec::new()),
+        listed_dirs: Mutex::new(Vec::new()),
+        results: res_tx,
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 62,
+        name: "leaf".into(),
+        source: include_str!("../../../examples/plugins/leaf/init.lua").into(),
+        file: "bundled:leaf.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Value::Null));
+
+    rt.notice(
+        62,
+        notice::ACTION_INVOKE,
+        json!({ "id": 70, "name": "leaf.open", "args": { "target": dir }, "ctx": {} }),
+    );
+    let result = res_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert_eq!(result["id"], json!(70));
+    assert_eq!(result["result"]["pane"], json!(55));
+    assert_eq!(result["result"]["target"], json!(picked_file));
+    assert_eq!(host.listed_dirs.lock().unwrap().as_slice(), &[dir]);
+    assert_eq!(
+        host.opened_commands.lock().unwrap().as_slice(),
+        &[json!(["leaf", "open", picked_file])]
+    );
+}

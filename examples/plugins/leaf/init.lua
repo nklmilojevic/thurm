@@ -542,6 +542,42 @@ local function register_ui_toggle()
   }
 end
 
+local function resolve_local_path(target, cwd)
+  if type(target) ~= "string" or target == "" or target:match("^[%a][%w+.-]*://") then
+    return nil
+  end
+  if target == "~" then
+    return os.getenv("HOME")
+  end
+  if target:sub(1, 2) == "~/" then
+    local home = os.getenv("HOME")
+    return home and (home .. target:sub(2)) or nil
+  end
+  if target:sub(1, 1) == "/" then
+    return target
+  end
+  if type(cwd) == "string" and cwd ~= "" then
+    return cwd:gsub("/$", "") .. "/" .. target
+  end
+  return target
+end
+
+local function is_directory(path)
+  if type(path) ~= "string" or path == "" then
+    return false
+  end
+  local f, why = io.open(path, "r")
+  if f then
+    f:close()
+    return false
+  end
+  if tostring(why or ""):find("not a regular file", 1, true) then
+    local r = thurm.exec({ "test", "-d", path }, exec_opts(5))
+    return r.ok == true
+  end
+  return false
+end
+
 -- Static actions ------------------------------------------------------------------------------
 
 local function register_static_actions()
@@ -559,13 +595,26 @@ thurm.action{
   },
   run = function(ctx, args)
     local target = type(args) == "table" and args.target or ""
+    local pane, info = local_pane(ctx)
+    local cwd = pane_cwd(info)
     if target == "" then
-      local _, info = local_pane(ctx)
-      local picked, fallback = pick_document(pane_cwd(info) or "/")
+      local picked, fallback = pick_document(cwd or "/")
       if picked == nil and not fallback then
         return nil
       end
       target = picked or ""
+    else
+      local resolved = resolve_local_path(target, cwd)
+      if resolved and is_directory(resolved) then
+        local picked, fallback = pick_document(resolved)
+        if picked == nil and not fallback then
+          return nil
+        end
+        target = picked or ""
+        if target == "" then
+          return { pane = open_beside(pane, resolved, argv("open")) }
+        end
+      end
     end
     if target == "" then
       return { pane = place(ctx, "open") }

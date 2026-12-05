@@ -1113,10 +1113,11 @@ extension SessionManager {
     // MARK: Links
 
     /// Opens a link clicked in `pane`. When `preferLeaf` is true and the Leaf plugin is active on
-    /// `pane`'s host, HTTP(S) links and regular files open in Leaf (with GitHub PR/issue URLs
-    /// opening in `leaf.pr`); remote localhost links still open through a port forward, local
-    /// directories reveal in Finder, and remote directory paths ending with `/` keep the copy/
-    /// download dialog.
+    /// `pane`'s host, HTTP(S) links and local regular files open in Leaf (with GitHub PR/issue
+    /// URLs opening in `leaf.pr`); remote localhost links still open through a port forward, local
+    /// directories reveal in Finder, explicit trailing-`/` remote directory links keep the copy/
+    /// download dialog, and other remote `file://` links are handed to `leaf.open` (which opens
+    /// Leaf's document picker when the target is a directory on the remote host).
     func openLink(_ url: URL, from pane: PaneKey, in window: NSWindow?, preferLeaf: Bool = true) {
         var call: [String: Any] = ["op": "link", "url": url.absoluteString]
         if pane.isRemote { call["host"] = pane.host }
@@ -1156,7 +1157,8 @@ extension SessionManager {
             }
         case .copyPath(let path):
             let path = path ?? url.path
-            if preferLeaf, let action = LeafViewer.fileAction(path: path, hasAction: hasLeafAction) {
+            if preferLeaf, !url.hasDirectoryPath,
+               let action = LeafViewer.fileAction(path: path, hasAction: hasLeafAction) {
                 runLeafAction(action, on: pane)
                 return
             }
