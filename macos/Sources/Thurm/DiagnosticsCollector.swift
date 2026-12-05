@@ -134,8 +134,7 @@ enum TransportKind: String, CaseIterable, Sendable {
 struct NetworkSample: Equatable, Sendable {
     let timestamp: Date
     let rttMs: Double?
-    let rxBytes: UInt64
-    let txBytes: UInt64
+    let isError: Bool
     let state: ConnectionHealthState
 }
 
@@ -145,8 +144,8 @@ struct HostNetworkTimeline: Identifiable, Equatable, Sendable {
     var transport: TransportKind
     var state: ConnectionHealthState
     var reconnectCount: Int
-    var totalRxBytes: UInt64
-    var totalTxBytes: UInt64
+    var probeCount: Int
+    var errorCount: Int
     var lastUpdated: Date
     var samples: RingBuffer<NetworkSample>
 
@@ -154,8 +153,7 @@ struct HostNetworkTimeline: Identifiable, Equatable, Sendable {
         transport: TransportKind?,
         state newState: ConnectionHealthState?,
         rttMs: Double?,
-        rxBytesDelta: UInt64,
-        txBytesDelta: UInt64,
+        isError: Bool,
         incrementReconnect: Bool,
         timestamp: Date
     ) {
@@ -168,14 +166,17 @@ struct HostNetworkTimeline: Identifiable, Equatable, Sendable {
         if incrementReconnect {
             self.reconnectCount += 1
         }
-        self.totalRxBytes &+= rxBytesDelta
-        self.totalTxBytes &+= txBytesDelta
+        if rttMs != nil || isError {
+            self.probeCount += 1
+        }
+        if isError {
+            self.errorCount += 1
+        }
         self.lastUpdated = timestamp
         self.samples.append(NetworkSample(
             timestamp: timestamp,
             rttMs: rttMs,
-            rxBytes: rxBytesDelta,
-            txBytes: txBytesDelta,
+            isError: isError,
             state: self.state
         ))
     }
@@ -185,8 +186,8 @@ struct HostNetworkTimeline: Identifiable, Equatable, Sendable {
             lhs.transport == rhs.transport &&
             lhs.state == rhs.state &&
             lhs.reconnectCount == rhs.reconnectCount &&
-            lhs.totalRxBytes == rhs.totalRxBytes &&
-            lhs.totalTxBytes == rhs.totalTxBytes &&
+            lhs.probeCount == rhs.probeCount &&
+            lhs.errorCount == rhs.errorCount &&
             lhs.lastUpdated == rhs.lastUpdated &&
             lhs.samples.elements == rhs.samples.elements
     }
@@ -382,8 +383,7 @@ final class DiagnosticsCollector: Sendable {
         transport: TransportKind? = nil,
         state newState: ConnectionHealthState? = nil,
         rttMs: Double? = nil,
-        rxBytesDelta: UInt64 = 0,
-        txBytesDelta: UInt64 = 0,
+        isError: Bool = false,
         incrementReconnect: Bool = false,
         timestamp: Date = Date()
     ) {
@@ -409,8 +409,8 @@ final class DiagnosticsCollector: Sendable {
                     transport: transport ?? defaultTransport,
                     state: newState ?? .disconnected,
                     reconnectCount: 0,
-                    totalRxBytes: 0,
-                    totalTxBytes: 0,
+                    probeCount: 0,
+                    errorCount: 0,
                     lastUpdated: timestamp,
                     samples: RingBuffer<NetworkSample>(capacity: sampleLimit)
                 )
@@ -421,8 +421,7 @@ final class DiagnosticsCollector: Sendable {
                 transport: transport,
                 state: newState,
                 rttMs: rttMs,
-                rxBytesDelta: rxBytesDelta,
-                txBytesDelta: txBytesDelta,
+                isError: isError,
                 incrementReconnect: incrementReconnect,
                 timestamp: timestamp
             )
@@ -869,7 +868,7 @@ enum DebugInfoFormatter {
                 } else {
                     rttText = "rtt=n/a"
                 }
-                lines.append("- `\(label)` (\(tl.transport.label), \(tl.state.rawValue)): \(rttText), rx=\(tl.totalRxBytes) B, tx=\(tl.totalTxBytes) B, reconnects=\(tl.reconnectCount)")
+                lines.append("- `\(label)` (\(tl.transport.label), \(tl.state.rawValue)): \(rttText), probes=\(tl.probeCount), errors=\(tl.errorCount), reconnects=\(tl.reconnectCount)")
             }
         }
 
@@ -882,13 +881,31 @@ enum DebugInfoFormatter {
             for ev in errors {
                 let hostLabel = alias(for: ev.host)
                 let dur = ev.durationMs.map { String(format: " (%.1f ms)", $0) } ?? ""
-                let msg = ev.summary.isEmpty ? "" : ": \(ev.summary)"
+                let sanitizedSummary = redactForcedHostnames(ev.summary, hosts: allPrivateHosts)
+                let msg = sanitizedSummary.isEmpty ? "" : ": \(sanitizedSummary)"
                 lines.append("- [\(ev.direction.label)] `\(hostLabel)` \(ev.kind)\(dur)\(msg)")
             }
         }
 
         let raw = lines.joined(separator: "\n")
         return sanitize(raw, privateHostnames: allPrivateHosts)
+    }
+
+    /// Redacts configured/known private hostnames regardless of `stopWords` (e.g., a remote named
+    /// `"direct"` or `"ssh"`), for free-text runtime fields before template interpolation.
+    static func redactForcedHostnames(_ input: String, hosts: [String]) -> String {
+        var text = input
+        let normalized = normalizePrivateHostnames(hosts, applyStopWords: false)
+        for host in normalized {
+            let escaped = NSRegularExpression.escapedPattern(for: host)
+            text = replacingRegex(
+                "(?<![A-Za-z0-9_-])\(escaped)(?![A-Za-z0-9_-])",
+                in: text,
+                with: "<redacted-host>",
+                options: [.caseInsensitive]
+            )
+        }
+        return text
     }
 
     /// Deterministically redacts private hostnames, `.ts.net`/`.local` domains, non-loopback
@@ -1034,7 +1051,7 @@ enum DebugInfoFormatter {
         return text
     }
 
-    private static func normalizePrivateHostnames(_ rawList: [String]) -> [String] {
+    private static func normalizePrivateHostnames(_ rawList: [String], applyStopWords: Bool = true) -> [String] {
         var expanded: Set<String> = []
         for raw in rawList {
             var item = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1064,10 +1081,17 @@ enum DebugInfoFormatter {
         }
         return expanded
             .filter { host in
-                host.count >= 2 &&
-                    !stopWords.contains(host.lowercased()) &&
-                    host != "127.0.0.1" &&
-                    host != "::1"
+                let lower = host.lowercased()
+                guard host.count >= 2,
+                      lower != "local",
+                      lower != "localhost",
+                      host != "127.0.0.1",
+                      host != "::1"
+                else { return false }
+                if applyStopWords && stopWords.contains(lower) {
+                    return false
+                }
+                return true
             }
             .sorted { $0.count > $1.count }
     }

@@ -144,8 +144,7 @@ final class DiagnosticsTests: XCTestCase {
                             transport: worker == 0 ? .unix : .tailnet,
                             state: .connected,
                             rttMs: 1.5 + Double(iter % 10),
-                            rxBytesDelta: 32,
-                            txBytesDelta: 16
+                            isError: iter % 17 == 0
                         )
                         collector.recordGPUSample(frameTimeMs: nil, fps: 120.0, allocatedBytes: 1024)
                         if iter % 50 == 0 {
@@ -300,8 +299,7 @@ final class DiagnosticsTests: XCTestCase {
             transport: .tailnet,
             state: .reconnecting,
             rttMs: 42.3,
-            rxBytesDelta: 128,
-            txBytesDelta: 64,
+            isError: true,
             incrementReconnect: true
         )
         collector.recordGPUSample(frameTimeMs: nil, fps: 120.0, allocatedBytes: 16 * 1024 * 1024)
@@ -384,6 +382,68 @@ final class DiagnosticsTests: XCTestCase {
         }
         XCTAssertEqual(written, exported)
         XCTAssertFalse(exported.contains("unlisted-private-box"))
+    }
+
+    func testStopWordRemoteHostnameIsRedactedInFreeTextWhileTemplateLabelPreserved() {
+        let collector = DiagnosticsCollector()
+        collector.recordEvent(
+            direction: .response,
+            host: "direct",
+            kind: "ConnectRemote",
+            durationMs: 15.0,
+            isError: true,
+            summary: "connect to direct failed"
+        )
+        collector.recordNetworkSample(
+            host: "direct",
+            transport: .direct,
+            state: .reconnecting,
+            rttMs: 15.0,
+            isError: true
+        )
+        collector.updateSyncStatus(SyncStatusSnapshot(
+            updatedAt: Date(),
+            hosts: [
+                HostSyncState(
+                    host: "direct",
+                    isLocal: false,
+                    connectionState: .reconnecting,
+                    transport: .direct,
+                    phaseLabel: "reconnecting",
+                    protocolVersion: "12",
+                    buildId: "0.12.1+830",
+                    capabilitiesCount: 4,
+                    paneCount: 1,
+                    layoutRevision: 2,
+                    lastSyncAt: Date()
+                ),
+            ],
+            tailscaleState: "Off",
+            tailscaleHTTPS: "unavailable",
+            tailscaleDetail: nil,
+            pushRelayConfigured: false,
+            pendingPushRevokesCount: 0,
+            pairedDevicesCount: nil,
+            activeForwardsCount: 0,
+            handoffsCount: 0
+        ))
+
+        let report = DebugInfoFormatter.format(
+            snapshot: collector.snapshot(),
+            appVersion: "0.12.1",
+            buildId: "0.12.1+830",
+            osVersion: "Version 15.4",
+            cpuArch: "arm64",
+            screenSummary: "1 (2.0x)",
+            activeWindowCount: 1,
+            activePaneCount: 1,
+            privateHostnames: ["direct"]
+        )
+
+        XCTAssertTrue(report.contains("reconnecting (Direct)"))
+        XCTAssertTrue(report.contains("- `remote-1` (Direct, reconnecting): rtt avg=15.0ms p95=15.0ms max=15.0ms, probes=1, errors=1, reconnects=0"))
+        XCTAssertTrue(report.contains("connect to <redacted-host> failed"))
+        XCTAssertFalse(report.contains("connect to direct failed"))
     }
 
     // MARK: - P1: Non-Blocking PendingPushRevokesStore Cache

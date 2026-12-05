@@ -203,7 +203,7 @@ final class SessionManager: NSObject, CoreDelegate {
                                             isError: false, summary: "\(list.count) panes")
         DiagnosticsCollector.shared.recordNetworkSample(
             host: host, transport: host == localHost ? .unix : nil, state: .connected,
-            rttMs: elapsedMs, txBytesDelta: 11)
+            rttMs: elapsedMs)
         return list.compactMap { PaneInfo(json: $0, host: host) }
     }
 

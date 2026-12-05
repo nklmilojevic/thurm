@@ -228,7 +228,6 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
                     host: host,
                     method: "Ping",
                     durationMs: elapsedMs,
-                    rxBytes: ok ? 4 : 0,
                     isError: !ok,
                     summary: ok ? "ok" : (stillSameEpoch ? "timeout/error" : "disconnected")
                 )
@@ -238,8 +237,7 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
                         transport: transport,
                         state: ok ? .connected : .reconnecting,
                         rttMs: ok ? elapsedMs : nil,
-                        rxBytesDelta: ok ? 4 : 0,
-                        txBytesDelta: 6
+                        isError: !ok
                     )
                 }
             }
@@ -515,7 +513,7 @@ private struct NetworkTabView: View {
             ContentUnavailableView(
                 "No Network Samples Yet",
                 systemImage: "network",
-                description: Text("Latency and traffic samples appear for local and remote daemons while connected.")
+                description: Text("Probe and RPC latency samples appear for local and remote daemons while connected.")
             )
         } else {
             ScrollView {
@@ -559,11 +557,11 @@ private struct NetworkHostCard: View {
 
             let samples = timeline.samples.elements
             let rttValues = samples.compactMap(\.rttMs)
-            let trafficValues = samples.map { Double($0.rxBytes &+ $0.txBytes) }
+            let activitySamples = samples.filter { $0.rttMs != nil || $0.isError }
 
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("RTT Timeline (ms)")
+                    Text("Probe & RPC Latency (ms)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     SparklineCanvas(values: rttValues, color: .blue, unit: "ms")
@@ -571,10 +569,10 @@ private struct NetworkHostCard: View {
                 }
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Traffic Activity (bytes/sample)")
+                    Text("RPC Activity (OK / Error)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    SparklineCanvas(values: trafficValues, color: .teal, unit: "B")
+                    ProbeActivityCanvas(samples: activitySamples)
                         .frame(height: 58)
                 }
             }
@@ -586,8 +584,8 @@ private struct NetworkHostCard: View {
                 } else {
                     StatLabel(title: "RTT", value: "No samples")
                 }
-                StatLabel(title: "RX", value: formatBytes(timeline.totalRxBytes))
-                StatLabel(title: "TX", value: formatBytes(timeline.totalTxBytes))
+                StatLabel(title: "Probes", value: "\(timeline.probeCount)")
+                StatLabel(title: "Errors", value: "\(timeline.errorCount)")
                 StatLabel(title: "Reconnects", value: "\(timeline.reconnectCount)")
                 Spacer()
             }
@@ -819,6 +817,53 @@ private struct StatLabel: View {
                 .font(.callout.monospacedDigit())
                 .lineLimit(1)
         }
+    }
+}
+
+@MainActor
+private struct ProbeActivityCanvas: View {
+    let samples: [NetworkSample]
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(.quaternary.opacity(0.35))
+
+            if samples.isEmpty {
+                Text("Waiting for probes")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            } else {
+                Canvas { context, size in
+                    let pad: CGFloat = 6
+                    let w = max(1, size.width - pad * 2)
+                    let h = max(1, size.height - pad * 2)
+                    let count = samples.count
+                    let slotW = w / CGFloat(max(1, count))
+                    let barW = max(1.5, min(6.0, slotW * 0.72))
+                    let maxRtt = max(samples.compactMap(\.rttMs).max() ?? 1.0, 1.0)
+
+                    for (index, sample) in samples.enumerated() {
+                        let x = pad + CGFloat(index) * slotW + (slotW - barW) / 2
+                        let barH: CGFloat
+                        let color: Color
+                        if sample.isError {
+                            barH = h * 0.85
+                            color = .red
+                        } else if let rtt = sample.rttMs {
+                            barH = max(4, h * CGFloat(min(1.0, max(0.15, rtt / maxRtt))))
+                            color = .teal
+                        } else {
+                            barH = h * 0.35
+                            color = .teal
+                        }
+                        let rect = CGRect(x: x, y: pad + h - barH, width: barW, height: barH)
+                        context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(color.opacity(0.85)))
+                    }
+                }
+            }
+        }
+        .accessibilityLabel("RPC activity chart")
     }
 }
 

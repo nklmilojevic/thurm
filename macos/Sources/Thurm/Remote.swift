@@ -311,7 +311,7 @@ final class Remotes {
                 let ok = resp != nil && (resp as? [String: Any])?["error"] == nil
                 DiagnosticsCollector.shared.recordRPC(
                     host: host, method: "Ping", durationMs: elapsedMs,
-                    rxBytes: ok ? 4 : 0, isError: !ok,
+                    isError: !ok,
                     summary: ok ? "sleep-check ok" : "sleep-check failed"
                 )
                 guard Core.shared.isConnected(host),
@@ -319,7 +319,7 @@ final class Remotes {
                 else { return }
                 DiagnosticsCollector.shared.recordNetworkSample(
                     host: host, state: ok ? .connected : .reconnecting,
-                    rttMs: ok ? elapsedMs : nil, rxBytesDelta: ok ? 4 : 0, txBytesDelta: 6
+                    rttMs: ok ? elapsedMs : nil, isError: !ok
                 )
                 if resp == nil {
                     Remotes.shared.connectionLost(host)
@@ -956,7 +956,7 @@ extension SessionManager {
             )
             DiagnosticsCollector.shared.recordNetworkSample(
                 host: host, state: ok ? .connected : .reconnecting,
-                rttMs: ok ? elapsedMs : nil, txBytesDelta: 11
+                rttMs: ok ? elapsedMs : nil, isError: !ok
             )
             barrier.panesResp = resp
             barrier.panesDone = true
