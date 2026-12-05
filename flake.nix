@@ -113,6 +113,8 @@
                 ./completions
                 # crates/thurm-cli/src/skill.rs includes skills/thurm/SKILL.md.
                 ./skills
+                # crates/thurm-daemon/src/daemon/plugins.rs includes examples/plugins/leaf/init.lua.
+                ./examples/plugins/leaf/init.lua
               ];
             };
             strictDeps = true;

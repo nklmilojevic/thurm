@@ -797,12 +797,21 @@ fn the_dev_server_example_opens_only_new_servers() {
     ports(Some("flaky"), 9, &[7000], true, false);
     // A forward that fails, then its server stops and starts again before the try again: the
     // restart opens it, and the earlier try does not open it a second time.
+    let wait_flag = |flag: &std::sync::atomic::AtomicUsize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while flag.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(Instant::now() < deadline, "timed out waiting for flaky forward attempt");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
     ports(Some("flaky2"), 10, &[7100], true, false);
+    wait_flag(&f.host.flaky2);
     ports(Some("flaky2"), 10, &[], true, false);
     ports(Some("flaky2"), 10, &[7100], true, false);
     // A forward that fails, then the app loses the host and connects again, the server running
     // already: the earlier try does not open it.
     ports(Some("flaky3"), 11, &[7200], true, false);
+    wait_flag(&f.host.flaky3);
     event(
         json!({ "event": "ports_changed", "host": "flaky3", "id": 11, "ports": [],
                   "complete": false, "gone": true }),

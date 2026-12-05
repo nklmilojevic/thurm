@@ -59,7 +59,7 @@ jobs:
             fi >> "$GITHUB_OUTPUT"
           }
           # Everything the crates build, embed or test with, and this workflow.
-          rust='crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|shell-integration/|completions/|skills/|licenses/|config\.example\.toml$|macos/Resources/fonts/|scripts/third-party-licenses\.py$|\.github/workflows/ci\.yml$'
+          rust='crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|shell-integration/|completions/|skills/|examples/plugins/leaf/init\.lua$|licenses/|config\.example\.toml$|macos/Resources/fonts/|scripts/third-party-licenses\.py$|\.github/workflows/ci\.yml$'
           area rust "^($rust)"
           area macos '^(macos/(Sources/|Tests/|Package\.(swift|resolved)$)|crates/thurm-ffi/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
           area release-scripts '^(macos/build\.sh$|macos/compile-icon\.sh$|macos/package-dmg\.sh$|macos/release/|\.github/workflows/ci\.yml$)'

@@ -2301,7 +2301,29 @@ fn subscribe_agent_and_page_broadcast_sync_deltas_and_order_snapshot_before_live
     drop(guard);
     pusher.join().unwrap();
 
-    // Append line 5 after both had a chance to run and push again.
+    // Wait for SubscribeAgent's snapshot response first (asserting no live delta raced ahead of it),
+    // so appending line 5 below is guaranteed to run after `sub3` is registered as a subscriber.
+    let mut saw_snap = false;
+    let mut saw_delta_after_snap = false;
+    let snap_deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < snap_deadline && !saw_snap {
+        match rx3.recv_timeout(Duration::from_millis(200)) {
+            Ok(ServerMessage::Response {
+                id: 99,
+                result: Ok(Response::AgentStream(_)),
+            }) => {
+                saw_snap = true;
+            }
+            Ok(ServerMessage::Event(Event::AgentStream(_))) => {
+                panic!("received Event::AgentStream before Response::AgentStream snapshot");
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(saw_snap, "timed out waiting for SubscribeAgent snapshot");
+
+    // Append line 5 after SubscribeAgent has registered `sub3` and push again.
     {
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -2315,22 +2337,10 @@ fn subscribe_agent_and_page_broadcast_sync_deltas_and_order_snapshot_before_live
     }
     daemon.push_agent_stream_delta(&p, false);
 
-    let mut saw_snap = false;
-    let mut saw_delta_after_snap = false;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline && !saw_delta_after_snap {
         match rx3.recv_timeout(Duration::from_millis(200)) {
-            Ok(ServerMessage::Response {
-                id: 99,
-                result: Ok(Response::AgentStream(_)),
-            }) => {
-                saw_snap = true;
-            }
             Ok(ServerMessage::Event(Event::AgentStream(_))) => {
-                assert!(
-                    saw_snap,
-                    "received Event::AgentStream before Response::AgentStream snapshot"
-                );
                 saw_delta_after_snap = true;
             }
             Ok(_) => {}
