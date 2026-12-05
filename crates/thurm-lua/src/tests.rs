@@ -1555,3 +1555,100 @@ fn the_leaf_example_manages_dynamic_actions_and_pickers() {
     let res = next_ev("actions.result");
     assert_eq!(res["result"], json!("dither"));
 }
+
+#[test]
+fn leaf_plugin_stays_quiet_when_leaf_binary_is_missing_and_activates_lazily() {
+    struct MissingLeafHost {
+        calls: Mutex<Vec<(String, Value)>>,
+        events: crossbeam_channel::Sender<(String, Value)>,
+    }
+
+    impl Host for MissingLeafHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            let _ = self.events.send((method.to_owned(), params.clone()));
+            match method {
+                "exec" => Ok(json!({
+                    "ok": false,
+                    "code": 127,
+                    "stdout": "",
+                    "stderr": "sh: leaf: command not found\n",
+                    "timed_out": false,
+                })),
+                "request" if params["request"] == json!("ListPanes") => Ok(json!({ "Panes": [] })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let (ev_tx, ev_rx) = unbounded();
+    let host = Arc::new(MissingLeafHost {
+        calls: Mutex::new(Vec::new()),
+        events: ev_tx,
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 61,
+        name: "leaf".into(),
+        source: include_str!("../../../examples/plugins/leaf/init.lua").into(),
+        file: "bundled:leaf.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({ "keys": { "open": "cmd+shift+o" } }),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Value::Null));
+
+    // When `leaf` is not installed, zero actions or bindings are registered.
+    {
+        let calls = host.calls.lock().unwrap();
+        assert!(
+            calls.iter().all(|(m, _)| m != "actions.register"),
+            "missing leaf should register no actions: {calls:?}"
+        );
+        assert!(
+            calls.iter().all(|(m, _)| m != "keys.bind"),
+            "missing leaf should bind no keys: {calls:?}"
+        );
+    }
+
+    // If the user later launches Leaf in a pane, OSC 7501 activates the plugin lazily.
+    rt.notice(
+        61,
+        notice::EVENT,
+        json!({
+            "event": "pane_changed",
+            "pane": {
+                "id": 9, "alive": true,
+                "foreground": { "pid": 90, "name": "leaf", "argv": ["leaf"] },
+                "programs": [{ "id": "leaf/reader", "state": "idle", "app": "leaf" }]
+            }
+        }),
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_open = false;
+    let mut saw_ask_bind = false;
+    while Instant::now() < deadline && !(saw_open && saw_ask_bind) {
+        if let Ok((m, p)) = ev_rx.recv_timeout(Duration::from_millis(200)) {
+            if m == "actions.register" && p["actions"][0]["name"] == json!("leaf.open") {
+                saw_open = true;
+            }
+            if m == "keys.bind" && p["action"] == json!("leaf.ask") {
+                saw_ask_bind = true;
+            }
+        }
+    }
+    assert!(saw_open, "expected lazy activation to register leaf.open");
+    assert!(saw_ask_bind, "expected lazy activation to bind leaf.ask");
+}

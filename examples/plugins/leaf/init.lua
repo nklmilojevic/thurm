@@ -1,10 +1,9 @@
 -- leaf: read documents, review diffs and PRs, sketch on a whiteboard, and open a
 -- Kitty-graphics WebKit browser with Leaf (https://github.com/DeepanshuMishraa/leaf).
 --
--- Install: link this directory into your plugins directory, then reload.
---
---   ln -s "$PWD/examples/plugins/leaf" ~/.config/thurm/plugins/leaf
---   thurm reload
+-- Bundled natively with Thurm: activates automatically whenever `leaf` is installed on
+-- the host. Disable with `thurm plugin disable leaf`, or override by placing your own
+-- plugin at `~/.config/thurm/plugins/leaf`.
 --
 -- Settings, in config.toml:
 --
@@ -500,13 +499,26 @@ local function sync_dynamic_actions()
   set_reading_actions(has_doc)
 end
 
--- Dither UI toggle ----------------------------------------------------------------------------
+-- Dither UI toggle & binary detection ---------------------------------------------------------
 
 local dither_on = false
+local activated = false
 
-local function query_dither()
+local function probe_leaf()
   local ok, r = pcall(thurm.exec, argv("ui"), exec_opts(5))
-  return ok and r and r.ok and trim(r.stdout) == "dither"
+  if not ok or type(r) ~= "table" or r.timed_out then
+    return false, false
+  end
+  if r.ok then
+    return true, trim(r.stdout) == "dither"
+  end
+  -- Exit code 127 (or ENOENT) means the `leaf` binary is not installed; any other non-zero
+  -- exit means `leaf` exists (for example an older release without `leaf ui`).
+  local err = trim(r.stderr):lower()
+  if r.code == 127 or err:find("not found", 1, true) or err:find("no such file", 1, true) then
+    return false, false
+  end
+  return true, false
 end
 
 local function register_ui_toggle()
@@ -532,6 +544,7 @@ end
 
 -- Static actions ------------------------------------------------------------------------------
 
+local function register_static_actions()
 thurm.action{
   name = "leaf.open",
   title = "Open Document…",
@@ -755,17 +768,40 @@ thurm.action{
     end
   end,
 }
+end
 
 -- Startup & event wiring ----------------------------------------------------------------------
 
-dither_on = query_dither()
-register_ui_toggle()
+local function activate(initial_dither)
+  if activated then
+    return
+  end
+  activated = true
+  register_static_actions()
+  dither_on = initial_dither == true
+  register_ui_toggle()
+  if type(settings.keys) == "table" then
+    for short, key in pairs(settings.keys) do
+      if type(key) == "string" and key ~= "" then
+        thurm.bind(key, "leaf." .. short)
+      end
+    end
+  end
+end
+
+local available, initial_dither = probe_leaf()
+if available then
+  activate(initial_dither)
+end
 
 local ok_panes, initial_panes = pcall(thurm.panes)
 if ok_panes and type(initial_panes) == "table" then
   for _, info in ipairs(initial_panes) do
     local kind = pane_leaf_kind(info)
     if kind then
+      if not activated then
+        activate(false)
+      end
       tracked[info.id] = kind
     end
   end
@@ -778,6 +814,10 @@ thurm.on("pane_changed", function(ev)
     return
   end
   local kind = pane_leaf_kind(info)
+  if kind and not activated then
+    local ok, dither = probe_leaf()
+    activate(ok and dither or false)
+  end
   if tracked[info.id] ~= kind then
     tracked[info.id] = kind
     sync_dynamic_actions()
@@ -798,11 +838,3 @@ thurm.on("pane_exited", function(ev)
     sync_dynamic_actions()
   end
 end)
-
-if type(settings.keys) == "table" then
-  for short, key in pairs(settings.keys) do
-    if type(key) == "string" and key ~= "" then
-      thurm.bind(key, "leaf." .. short)
-    end
-  end
-end
