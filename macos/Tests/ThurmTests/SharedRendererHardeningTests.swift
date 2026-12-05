@@ -1085,4 +1085,25 @@ final class SharedRendererHardeningTests: XCTestCase {
             XCTAssertEqual(info?.git?.removed, c.expectedRemoved)
         }
     }
+
+    func testGlyphCacheStrokeWidthCalculationClampsAndScalesMonotonically() {
+        XCTAssertEqual(GlyphCache.strokeWidthFraction(forThicken: -1), 0.008, accuracy: 1e-6)
+        XCTAssertEqual(GlyphCache.strokeWidthFraction(forThicken: 0), 0.008, accuracy: 1e-6)
+        XCTAssertEqual(GlyphCache.strokeWidthFraction(forThicken: 0.5), 0.018, accuracy: 1e-6)
+        XCTAssertEqual(GlyphCache.strokeWidthFraction(forThicken: 1), 0.028, accuracy: 1e-6)
+        XCTAssertEqual(GlyphCache.strokeWidthFraction(forThicken: 5), 0.028, accuracy: 1e-6)
+        XCTAssertEqual(GlyphCache.strokeWidthFraction(forThicken: .nan), 0.008, accuracy: 1e-6)
+        XCTAssertEqual(GlyphCache.strokeWidthFraction(forThicken: .infinity), 0.028, accuracy: 1e-6)
+        XCTAssertEqual(GlyphCache.strokeWidthFraction(forThicken: -.infinity), 0.008, accuracy: 1e-6)
+
+        let font24 = CTFontCreateWithName("Menlo-Regular" as CFString, 24, nil)
+        let font36 = CTFontCreateWithName("Menlo-Regular" as CFString, 36, nil)
+        XCTAssertEqual(GlyphCache.strokeWidthPixels(for: font36, thicken: nil), 0)
+        XCTAssertEqual(GlyphCache.strokeWidthPixels(for: font36, thicken: .nan), 0)
+        XCTAssertEqual(GlyphCache.strokeWidthPixels(for: font36, thicken: 0.5), 36 * 0.018, accuracy: 1e-6)
+        XCTAssertGreaterThan(
+            GlyphCache.strokeWidthPixels(for: font36, thicken: 0.5),
+            GlyphCache.strokeWidthPixels(for: font24, thicken: 0.5)
+        )
+    }
 }
