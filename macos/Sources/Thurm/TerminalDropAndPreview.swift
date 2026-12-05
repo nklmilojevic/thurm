@@ -1008,33 +1008,26 @@ extension TerminalView {
             menu.addItem(NSMenuItem.separator())
         }
         if let link {
-            if let leafAction = LeafViewer.webLinkAction(url: link, hasAction: {
-                Extensions.shared.hasAction($0, on: pane.host)
-            }) {
+            let host = pane.host
+            let hasLeaf: (String) -> Bool = { Extensions.shared.hasAction($0, on: host) }
+            let openItem = menu.addItem(withTitle: "Open Link", action: #selector(openLinkFromMenu(_:)),
+                                        keyEquivalent: "")
+            openItem.target = self
+            openItem.representedObject = link
+            if let leafAction = LeafViewer.webLinkAction(url: link, hasAction: hasLeaf) {
                 let leafItem = menu.addItem(withTitle: "Open in Leaf",
                                             action: #selector(openInLeafFromMenu(_:)),
                                             keyEquivalent: "")
                 leafItem.target = self
                 leafItem.representedObject = leafAction
-                if let browserAction = LeafViewer.browserAction(url: link, hasAction: {
-                    Extensions.shared.hasAction($0, on: pane.host)
-                }) {
-                    let browserItem = menu.addItem(withTitle: "Open in Leaf Browser",
-                                                   action: #selector(openInLeafFromMenu(_:)),
-                                                   keyEquivalent: "")
-                    browserItem.target = self
-                    browserItem.representedObject = browserAction
+                if let readerAction = LeafViewer.readerAction(url: link, hasAction: hasLeaf),
+                   readerAction != leafAction {
+                    let readerItem = menu.addItem(withTitle: "Open in Leaf Reader",
+                                                  action: #selector(openInLeafFromMenu(_:)),
+                                                  keyEquivalent: "")
+                    readerItem.target = self
+                    readerItem.representedObject = readerAction
                 }
-                let sysItem = menu.addItem(withTitle: "Open in Default Browser",
-                                           action: #selector(openLinkInSystemBrowserFromMenu(_:)),
-                                           keyEquivalent: "")
-                sysItem.target = self
-                sysItem.representedObject = link
-            } else {
-                let openItem = menu.addItem(withTitle: "Open Link", action: #selector(openLinkFromMenu(_:)),
-                                            keyEquivalent: "")
-                openItem.target = self
-                openItem.representedObject = link
             }
             let copyLinkItem = menu.addItem(withTitle: "Copy Link", action: #selector(copyLinkFromMenu(_:)),
                                             keyEquivalent: "")
@@ -1085,11 +1078,6 @@ extension TerminalView {
     @objc func openInLeafFromMenu(_ sender: NSMenuItem) {
         guard let action = sender.representedObject as? LeafViewer.Action else { return }
         SessionManager.shared.runLeafAction(action, on: pane)
-    }
-
-    @objc func openLinkInSystemBrowserFromMenu(_ sender: NSMenuItem) {
-        guard let url = sender.representedObject as? URL else { return }
-        SessionManager.shared.openLink(url, from: pane, in: window, preferLeaf: false)
     }
 
     @objc func quickLookFile(_ sender: NSMenuItem) {

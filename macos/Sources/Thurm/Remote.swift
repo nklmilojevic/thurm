@@ -1113,13 +1113,15 @@ extension SessionManager {
 
     // MARK: Links
 
-    /// Opens a link clicked in `pane`. When `preferLeaf` is true and the Leaf plugin is active on
-    /// `pane`'s host, HTTP(S) links and local regular files open in Leaf (with GitHub PR/issue
-    /// URLs opening in `leaf.pr`); remote localhost links still open through a port forward, local
-    /// directories reveal in Finder, explicit trailing-`/` remote directory links keep the copy/
-    /// download dialog, and other remote `file://` links are handed to `leaf.open` (which opens
-    /// Leaf's document picker when the target is a directory on the remote host).
-    func openLink(_ url: URL, from pane: PaneKey, in window: NSWindow?, preferLeaf: Bool = true) {
+    /// Opens a link clicked in `pane`. By default (`preferLeaf == false`, `Cmd+click`), HTTP(S)
+    /// links open in the default browser (remote localhost links via a port forward) and local
+    /// `file://` links reveal in Finder. When `preferLeaf == true` (`Cmd+Option+click` or
+    /// "Open in Leaf") and Leaf is active on `pane`'s host, web links open in Leaf's website view
+    /// (`leaf.browser`, or `leaf.pr` for GitHub PRs/issues, falling back to `leaf.open`), local
+    /// regular files open in Leaf, local directories reveal in Finder, explicit trailing-`/` remote
+    /// directory links keep the copy/download dialog, and other remote `file://` links are handed
+    /// to `leaf.open`.
+    func openLink(_ url: URL, from pane: PaneKey, in window: NSWindow?, preferLeaf: Bool = false) {
         var call: [String: Any] = ["op": "link", "url": url.absoluteString]
         if pane.isRemote { call["host"] = pane.host }
         let hasLeafAction: (String) -> Bool = { Extensions.shared.hasAction($0, on: pane.host) }
@@ -1131,7 +1133,11 @@ extension SessionManager {
                 NSWorkspace.shared.open(url)
             }
         case .forward:
-            openForwarded(host: pane.host, url: url.absoluteString, from: view(for: pane))
+            if preferLeaf, let action = LeafViewer.browserAction(url: url, hasAction: hasLeafAction) {
+                runLeafAction(action, on: pane)
+            } else {
+                openForwarded(host: pane.host, url: url.absoluteString, from: view(for: pane))
+            }
         case .reveal(let path):
             let filePath = path ?? url.path
             let fileURL = URL(fileURLWithPath: filePath)

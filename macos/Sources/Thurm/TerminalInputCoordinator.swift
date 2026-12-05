@@ -587,17 +587,22 @@ extension TerminalView {
             let dragged = container.isFloating(pane)
                 ? container.trackCardDrag(pane, from: event, preferEdges: true)
                 : container.trackPaneDrag(pane, from: event)
-            // A click without a drag previews the file under the pointer (in Leaf when available,
-            // else macOS Quick Look).
-            if !dragged, let file = fileReference(at: point) {
-                previewFile(filePreviewRequest(file))
+            // A click without a drag opens web links in Leaf (website view / PR view) or previews
+            // the file under the pointer (in Leaf when available, else macOS Quick Look).
+            if !dragged {
+                let p = cellPosition(point)
+                if p.inGrid, let url = linkURL(col: p.col, row: p.row), !url.isFileURL {
+                    SessionManager.shared.openLink(url, from: pane, in: window, preferLeaf: true)
+                } else if let file = fileReference(at: point) {
+                    previewFile(filePreviewRequest(file))
+                }
             }
             return
         }
         if event.modifierFlags.contains(.command) {
             let p = cellPosition(point)
             if let url = linkURL(col: p.col, row: p.row) {
-                SessionManager.shared.openLink(url, from: pane, in: window)
+                SessionManager.shared.openLink(url, from: pane, in: window, preferLeaf: false)
                 return
             }
         }

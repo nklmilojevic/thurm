@@ -56,6 +56,9 @@ enum LeafViewer {
 
     /// Returns the Leaf action to open an `http` / `https` URL on the target host, or `nil` when
     /// the URL is not HTTP(S) or Leaf is not active on that host.
+    ///
+    /// GitHub PR/issue URLs route to `leaf.pr`; websites prefer Leaf's WebKit website view
+    /// (`leaf.browser`), falling back to `leaf.open` (reader mode) on hosts without `leaf.browser`.
     static func webLinkAction(
         url: URL,
         hasAction: (String) -> Bool
@@ -67,11 +70,15 @@ enum LeafViewer {
         if isGitHubPROrIssue(url), hasAction("leaf.pr") {
             return Action(name: "leaf.pr", argsJSON: JSON.encode(["target": raw]))
         }
+        if hasAction("leaf.browser") {
+            return Action(name: "leaf.browser", argsJSON: JSON.encode(["url": raw]))
+        }
         guard hasAction("leaf.open") else { return nil }
         return Action(name: "leaf.open", argsJSON: JSON.encode(["target": raw]))
     }
 
-    /// Returns `leaf.browser` for an `http` / `https` URL when available on the target host.
+    /// Returns `leaf.browser` (website view) for an `http` / `https` URL when available on the
+    /// target host.
     static func browserAction(
         url: URL,
         hasAction: (String) -> Bool
@@ -80,6 +87,18 @@ enum LeafViewer {
               hasAction("leaf.browser")
         else { return nil }
         return Action(name: "leaf.browser", argsJSON: JSON.encode(["url": url.absoluteString]))
+    }
+
+    /// Returns `leaf.open` (reader view) for an `http` / `https` URL when available on the target
+    /// host.
+    static func readerAction(
+        url: URL,
+        hasAction: (String) -> Bool
+    ) -> Action? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              hasAction("leaf.open")
+        else { return nil }
+        return Action(name: "leaf.open", argsJSON: JSON.encode(["target": url.absoluteString]))
     }
 
     /// Matches `https://github.com/<owner>/<repo>/pull/<number>` and `/issues/<number>`.
