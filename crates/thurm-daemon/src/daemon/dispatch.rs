@@ -663,6 +663,21 @@ impl Daemon {
                     Err(format!("no such pane: {pane}"))
                 }
             }
+            Request::ClosePaneUndoable {
+                pane,
+                undoable_for_secs,
+            } => self
+                .quarantine_panes(client, vec![pane], undoable_for_secs)
+                .map(|()| Response::Ok),
+            Request::ClosePanesUndoable {
+                panes,
+                undoable_for_secs,
+            } => self
+                .quarantine_panes(client, panes, undoable_for_secs)
+                .map(|()| Response::Ok),
+            Request::UndoClose => self
+                .undo_close(client)
+                .map(|panes| Response::UndoRestored { panes }),
             Request::SearchPaths { pane, query } => {
                 let (cwd, pid, foreground, alive) = self.with_pane(pane, |_, st| {
                     (
@@ -1370,6 +1385,7 @@ impl Daemon {
                 log::info!("shutdown requested (kill panes: {kill_panes})");
                 let _ = self.save_session();
                 self.shutting_down.store(true, Ordering::Release);
+                self.drain_undo_quarantine();
                 self.flush_todos();
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();

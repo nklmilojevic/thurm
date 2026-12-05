@@ -1669,3 +1669,78 @@ fn idempotency_and_event_dropped_wire_and_json_contract() {
         29
     );
 }
+
+#[test]
+fn undo_close_wire_and_json_contract() {
+    use thurm_proto::{CAP_UNDO_CLOSE, CreatePane, PaneInfo};
+
+    assert_eq!(CAP_UNDO_CLOSE, "undo_close");
+    assert!(CAPABILITIES.contains(&CAP_UNDO_CLOSE));
+
+    let req_single = Request::ClosePaneUndoable {
+        pane: 7,
+        undoable_for_secs: 60,
+    };
+    let req_single_val = serde_json::to_value(&req_single).unwrap();
+    let req_single_inner =
+        assert_variant(&req_single_val, "ClosePaneUndoable", "Request::ClosePaneUndoable");
+    assert_keys(
+        req_single_inner,
+        &["pane", "undoable_for_secs"],
+        "ClosePaneUndoable",
+    );
+
+    let req_group = Request::ClosePanesUndoable {
+        panes: vec![7, 8],
+        undoable_for_secs: 120,
+    };
+    let req_group_val = serde_json::to_value(&req_group).unwrap();
+    let req_group_inner =
+        assert_variant(&req_group_val, "ClosePanesUndoable", "Request::ClosePanesUndoable");
+    assert_keys(
+        req_group_inner,
+        &["panes", "undoable_for_secs"],
+        "ClosePanesUndoable",
+    );
+
+    let req_undo = Request::UndoClose;
+    assert_eq!(serde_json::to_value(&req_undo).unwrap(), serde_json::json!("UndoClose"));
+
+    let resp = Response::UndoRestored {
+        panes: vec![PaneInfo {
+            id: 7,
+            title: "zsh".into(),
+            alive: true,
+            ..Default::default()
+        }],
+    };
+    let resp_val = serde_json::to_value(&resp).unwrap();
+    let resp_inner = assert_variant(&resp_val, "UndoRestored", "Response::UndoRestored");
+    assert_keys(resp_inner, &["panes"], "UndoRestored");
+
+    let back_resp = postcard_roundtrip(&ServerMessage::Response {
+        id: 1,
+        result: Ok(resp.clone()),
+    });
+    assert_eq!(
+        serde_json::to_string(&back_resp).unwrap(),
+        serde_json::to_string(&ServerMessage::Response {
+            id: 1,
+            result: Ok(resp),
+        })
+        .unwrap()
+    );
+
+    // Frozen v18 indices stay intact; new Request variants append at 106, 107, 108.
+    assert_eq!(
+        codec::encode(&Request::CreatePaneIdempotent {
+            pane: CreatePane::default(),
+            idempotency_key: None,
+        })
+        .unwrap()[4],
+        105
+    );
+    assert_eq!(codec::encode(&req_single).unwrap()[4], 106);
+    assert_eq!(codec::encode(&req_group).unwrap()[4], 107);
+    assert_eq!(codec::encode(&req_undo).unwrap()[4], 108);
+}

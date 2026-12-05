@@ -3155,9 +3155,7 @@ pub unsafe extern "C" fn thurm_request(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return into_c(error_json("null client"));
     };
-    let req = match unsafe {
-        parse_request(json, c.client.has_capability(thurm_proto::CAP_IDEMPOTENCY))
-    } {
+    let req = match unsafe { parse_request(json, RequestCaps::from_client(&c.client)) } {
         Ok(r) => r,
         Err(e) => return into_c(e),
     };
@@ -3182,9 +3180,7 @@ pub unsafe extern "C" fn thurm_request_timeout(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return into_c(error_json("null client"));
     };
-    let req = match unsafe {
-        parse_request(json, c.client.has_capability(thurm_proto::CAP_IDEMPOTENCY))
-    } {
+    let req = match unsafe { parse_request(json, RequestCaps::from_client(&c.client)) } {
         Ok(r) => r,
         Err(e) => return into_c(e),
     };
@@ -3219,9 +3215,7 @@ pub unsafe extern "C" fn thurm_request_async(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return reply(ctx, error_json("null client"));
     };
-    let req = match unsafe {
-        parse_request(json, c.client.has_capability(thurm_proto::CAP_IDEMPOTENCY))
-    } {
+    let req = match unsafe { parse_request(json, RequestCaps::from_client(&c.client)) } {
         Ok(r) => r,
         Err(e) => return reply(ctx, e),
     };
@@ -3256,7 +3250,22 @@ pub unsafe extern "C" fn thurm_request_async(
     }
 }
 
-fn parse_request_str(json: &str, supports_idempotency: bool) -> Result<Request, String> {
+#[derive(Clone, Copy)]
+struct RequestCaps {
+    idempotency: bool,
+    undo_close: bool,
+}
+
+impl RequestCaps {
+    fn from_client(client: &Client) -> Self {
+        Self {
+            idempotency: client.has_capability(thurm_proto::CAP_IDEMPOTENCY),
+            undo_close: client.has_capability(thurm_proto::CAP_UNDO_CLOSE),
+        }
+    }
+}
+
+fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
     let req: Request = serde_json::from_str(json).map_err(|e| format!("bad request: {e}"))?;
     match req {
         Request::CreatePane(pane) => {
@@ -3270,7 +3279,7 @@ fn parse_request_str(json: &str, supports_idempotency: bool) -> Result<Request, 
                     serde_json::Value::String(key) => {
                         thurm_proto::validate_idempotency_key(&key)
                             .map_err(|e| format!("bad request: {e}"))?;
-                        if supports_idempotency {
+                        if caps.idempotency {
                             Ok(Request::CreatePaneIdempotent {
                                 pane,
                                 idempotency_key: Some(key),
@@ -3294,7 +3303,7 @@ fn parse_request_str(json: &str, supports_idempotency: bool) -> Result<Request, 
                 thurm_proto::validate_idempotency_key(key)
                     .map_err(|e| format!("bad request: {e}"))?;
             }
-            if supports_idempotency {
+            if caps.idempotency {
                 Ok(Request::CreatePaneIdempotent {
                     pane,
                     idempotency_key,
@@ -3303,16 +3312,46 @@ fn parse_request_str(json: &str, supports_idempotency: bool) -> Result<Request, 
                 Ok(Request::CreatePane(pane))
             }
         }
+        Request::ClosePaneUndoable {
+            pane,
+            undoable_for_secs,
+        } => {
+            if caps.undo_close {
+                Ok(Request::ClosePaneUndoable {
+                    pane,
+                    undoable_for_secs,
+                })
+            } else {
+                Ok(Request::ClosePane { pane })
+            }
+        }
+        Request::ClosePanesUndoable {
+            panes,
+            undoable_for_secs,
+        } => {
+            if caps.undo_close {
+                Ok(Request::ClosePanesUndoable {
+                    panes,
+                    undoable_for_secs,
+                })
+            } else {
+                Err("this daemon does not support undo_close".into())
+            }
+        }
+        Request::UndoClose => {
+            if caps.undo_close {
+                Ok(Request::UndoClose)
+            } else {
+                Err("this daemon does not support undo_close".into())
+            }
+        }
         other => Ok(other),
     }
 }
 
-unsafe fn parse_request(
-    json: *const c_char,
-    supports_idempotency: bool,
-) -> Result<Request, String> {
+unsafe fn parse_request(json: *const c_char, caps: RequestCaps) -> Result<Request, String> {
     let json = unsafe { opt_str(json) }.ok_or_else(|| error_json("invalid string"))?;
-    parse_request_str(json, supports_idempotency).map_err(error_json)
+    parse_request_str(json, caps).map_err(error_json)
 }
 
 /// Whether `c` is a host without Thurm (`thurm_direct_connect`), whose daemon is in the app.
@@ -3347,7 +3386,7 @@ pub unsafe extern "C" fn thurm_send(client: *mut thurm_client, json: *const c_ch
     let Some(json) = (unsafe { opt_str(json) }) else {
         return;
     };
-    match parse_request_str(json, c.client.has_capability(thurm_proto::CAP_IDEMPOTENCY)) {
+    match parse_request_str(json, RequestCaps::from_client(&c.client)) {
         Ok(req) => {
             if let Err(req) = c.local_request(req) {
                 send_checked(&c.client, req);
@@ -5125,13 +5164,24 @@ mod tests {
             r#"{"SetAppearance":{"dark":false}}"#,
             r#"{"SetTheme":{"spec":"light:catppuccin-latte,dark:catppuccin-mocha"}}"#,
             r#"{"CreatePaneIdempotent":{"pane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false},"idempotency_key":"req-1"}}"#,
+            r#"{"ClosePaneUndoable":{"pane":3,"undoable_for_secs":60}}"#,
+            r#"{"ClosePanesUndoable":{"panes":[3,4],"undoable_for_secs":120}}"#,
+            r#""UndoClose""#,
         ] {
             serde_json::from_str::<Request>(s).unwrap_or_else(|e| panic!("{s}: {e}"));
         }
+        let caps_all = RequestCaps {
+            idempotency: true,
+            undo_close: true,
+        };
+        let caps_none = RequestCaps {
+            idempotency: false,
+            undo_close: false,
+        };
         assert!(matches!(
             parse_request_str(
                 r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"k-123"}}"#,
-                true,
+                caps_all,
             ),
             Ok(Request::CreatePaneIdempotent {
                 idempotency_key: Some(k),
@@ -5141,36 +5191,72 @@ mod tests {
         assert!(matches!(
             parse_request_str(
                 r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"k-123"}}"#,
-                false,
+                caps_none,
             ),
             Ok(Request::CreatePane(_))
         ));
         assert!(matches!(
             parse_request_str(
                 r#"{"CreatePaneIdempotent":{"pane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false},"idempotency_key":"k-123"}}"#,
-                false,
+                caps_none,
             ),
             Ok(Request::CreatePane(_))
         ));
         assert!(parse_request_str(
             r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"   "}}"#,
-            true,
+            caps_all,
         ).is_err());
         assert!(parse_request_str(
             r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"   "}}"#,
-            false,
+            caps_none,
         ).is_err());
         assert!(matches!(
             parse_request_str(
                 r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":null}}"#,
-                true,
+                caps_all,
             ),
             Ok(Request::CreatePane(_))
         ));
         assert!(parse_request_str(
             r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":42}}"#,
-            true,
+            caps_all,
         ).is_err());
+        assert!(matches!(
+            parse_request_str(
+                r#"{"ClosePaneUndoable":{"pane":9,"undoable_for_secs":45}}"#,
+                caps_all,
+            ),
+            Ok(Request::ClosePaneUndoable {
+                pane: 9,
+                undoable_for_secs: 45,
+            })
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"ClosePaneUndoable":{"pane":9,"undoable_for_secs":45}}"#,
+                caps_none,
+            ),
+            Ok(Request::ClosePane { pane: 9 })
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"ClosePanesUndoable":{"panes":[9,10],"undoable_for_secs":45}}"#,
+                caps_all,
+            ),
+            Ok(Request::ClosePanesUndoable {
+                ref panes,
+                undoable_for_secs: 45,
+            }) if panes == &[9, 10]
+        ));
+        assert!(parse_request_str(
+            r#"{"ClosePanesUndoable":{"panes":[9,10],"undoable_for_secs":45}}"#,
+            caps_none,
+        ).is_err());
+        assert!(matches!(
+            parse_request_str(r#""UndoClose""#, caps_all),
+            Ok(Request::UndoClose)
+        ));
+        assert!(parse_request_str(r#""UndoClose""#, caps_none).is_err());
         let ev = serde_json::to_string(&Event::ConfigReloaded).unwrap();
         assert_eq!(ev, r#""ConfigReloaded""#);
         let ev = serde_json::to_string(&Event::ClipboardQuery {
@@ -9531,5 +9617,118 @@ mod tests {
         }
 
         assert_eq!(d.read_row0(7), Some((40, 5, "hello-after-sync".into())));
+    }
+
+    #[test]
+    fn ffi_close_pane_undoable_degrades_without_capability() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, PaneInfo, ServerMessage, codec};
+
+        let spawn_mock = |with_undo_cap: bool| {
+            let (client_stream, mut peer) = UnixStream::pair().unwrap();
+            let received = Arc::new(Mutex::new(Vec::<Request>::new()));
+            let rec_clone = received.clone();
+            let server = std::thread::spawn(move || {
+                let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+                let mut caps: Vec<String> = thurm_proto::CAPABILITIES
+                    .iter()
+                    .filter(|&&c| with_undo_cap || c != thurm_proto::CAP_UNDO_CLOSE)
+                    .map(|c| (*c).to_owned())
+                    .collect();
+                if !with_undo_cap {
+                    caps.retain(|c| c != thurm_proto::CAP_UNDO_CLOSE);
+                }
+                codec::write_message(
+                    &mut peer,
+                    &ServerMessage::Response {
+                        id: hello.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: caps,
+                        }),
+                    },
+                )
+                .unwrap();
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                    rec_clone.lock().push(env.request.clone());
+                    let resp = match env.request {
+                        Request::UndoClose => Ok(Response::UndoRestored {
+                            panes: vec![PaneInfo {
+                                id: 9,
+                                title: "zsh".into(),
+                                alive: true,
+                                ..Default::default()
+                            }],
+                        }),
+                        _ => Ok(Response::Ok),
+                    };
+                    let _ = codec::write_message(
+                        &mut peer,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: resp,
+                        },
+                    );
+                }
+            });
+            let c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                    .map(|c| (c, None))
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap();
+            (c, received, server)
+        };
+
+        // Older daemon without CAP_UNDO_CLOSE: ClosePaneUndoable degrades to ClosePane.
+        let (legacy_c, legacy_reqs, legacy_srv) = spawn_mock(false);
+        let req = std::ffi::CString::new(r#"{"ClosePaneUndoable":{"pane":9,"undoable_for_secs":60}}"#).unwrap();
+        let resp_ptr = unsafe { thurm_request(legacy_c, req.as_ptr()) };
+        let resp_str = unsafe { std::ffi::CStr::from_ptr(resp_ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(resp_ptr) };
+        assert_eq!(resp_str, r#""Ok""#);
+
+        let undo_req = std::ffi::CString::new(r#""UndoClose""#).unwrap();
+        let undo_ptr = unsafe { thurm_request(legacy_c, undo_req.as_ptr()) };
+        let undo_str = unsafe { std::ffi::CStr::from_ptr(undo_ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(undo_ptr) };
+        assert!(undo_str.contains("error"), "{undo_str}");
+
+        unsafe { thurm_disconnect(legacy_c) };
+        legacy_srv.join().unwrap();
+        let reqs = legacy_reqs.lock();
+        assert_eq!(reqs.len(), 1);
+        assert!(matches!(reqs[0], Request::ClosePane { pane: 9 }));
+
+        // Modern daemon with CAP_UNDO_CLOSE: sends ClosePaneUndoable, ClosePanesUndoable, and UndoClose.
+        let (modern_c, modern_reqs, modern_srv) = spawn_mock(true);
+        for raw in [
+            r#"{"ClosePaneUndoable":{"pane":9,"undoable_for_secs":60}}"#,
+            r#"{"ClosePanesUndoable":{"panes":[9,10],"undoable_for_secs":60}}"#,
+            r#""UndoClose""#,
+        ] {
+            let cs = std::ffi::CString::new(raw).unwrap();
+            let ptr = unsafe { thurm_request(modern_c, cs.as_ptr()) };
+            let out = unsafe { std::ffi::CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            assert!(!out.contains("\"error\""), "unexpected error for {raw}: {out}");
+            if raw == r#""UndoClose""# {
+                assert!(out.contains("\"UndoRestored\""), "{out}");
+            }
+        }
+        unsafe { thurm_disconnect(modern_c) };
+        modern_srv.join().unwrap();
+        let reqs = modern_reqs.lock();
+        assert!(matches!(
+            reqs.as_slice(),
+            [
+                Request::ClosePaneUndoable { pane: 9, undoable_for_secs: 60 },
+                Request::ClosePanesUndoable { panes, undoable_for_secs: 60 },
+                Request::UndoClose,
+            ] if panes == &[9, 10]
+        ));
     }
 }

@@ -26,6 +26,10 @@
 //!   drops `clients` before calling `cancel_pending_layouts_for`.
 //! - `pending_clips`: acquired around `pending_clips` map edits only (never held while locking
 //!   `pane.state`, `clients`, or `focus`).
+//! - `undo_quarantine`: acquired around quarantine stack edits only (never held while locking
+//!   `panes`, `pane.state`, `clients`, `resume_tickets`, or `todos`); expired/evicted `Arc<Pane>`
+//!   handles are collected under `undo_quarantine`, the guard is dropped, and then each pane is
+//!   finalized outside `undo_quarantine`.
 //! - Never hold `panes` while locking `pane.state`: always clone `Arc<Pane>` handles via
 //!   `Daemon::pane` / `Daemon::all_panes` and drop `panes` before locking `pane.state`.
 //! - Never hold `clients` or `resume_tickets` while locking `pane.state`: `remove_client` and
@@ -87,6 +91,7 @@ mod persistence;
 mod plugins;
 mod terminal_attach;
 mod todos;
+mod undo;
 #[cfg(test)]
 mod tests;
 
@@ -557,7 +562,7 @@ impl PendingAttach {
             let mut state = current.snap.serialize();
             state.extend_from_slice(&current.carry);
             let mut st = current.pane.state.lock();
-            if st.closed {
+            if st.closed || st.quarantined {
                 return;
             }
             let last = current.targets.len().saturating_sub(1);
@@ -1884,6 +1889,7 @@ fn classify_outbound(
                         | Response::Panes(_)
                         | Response::PanesWithActivity(_)
                         | Response::PanesWithTitles(_)
+                        | Response::UndoRestored { .. }
                         | Response::Text(_)
                 )
             {
@@ -2176,6 +2182,9 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     lists.iter().map(todo_list_weight).sum::<usize>().max(256)
                 }
                 Response::TodoMutated { list, .. } => todo_list_weight(list),
+                Response::UndoRestored { panes } => {
+                    panes.iter().map(pane_info_weight).sum::<usize>().max(256)
+                }
             };
             (false, w)
         }
@@ -2749,6 +2758,8 @@ pub struct PaneState {
     /// `close_pane` took the pane away and told clients so: its exit says nothing more. Set
     /// under this lock, where `pane_exited` decides, so no PaneInfo can follow PaneClosed.
     pub closed: bool,
+    /// Detached from `self.panes` into bounded TTL undo quarantine while its PTY remains live.
+    pub(super) quarantined: bool,
     pub subscribers: HashMap<u64, Subscriber>,
     /// Clients subscribed to structured agent transcript deltas (`Request::SubscribeAgent`).
     pub agent_subscribers: HashSet<u64>,
@@ -2837,7 +2848,7 @@ impl PaneState {
         pane: &Arc<Pane>,
         targets: Vec<(Arc<Client>, bool)>,
     ) -> Option<PendingAttach> {
-        if self.closed || targets.is_empty() {
+        if self.closed || self.quarantined || targets.is_empty() {
             return None;
         }
         let mut attach_targets = Vec::with_capacity(targets.len());
@@ -3125,6 +3136,8 @@ pub struct Daemon {
     pub(super) spool_bytes: Arc<AtomicUsize>,
     /// Bounded, caller-scoped TTL cache for idempotent pane creation requests.
     idempotency: idempotency::IdempotencyCache,
+    /// Bounded, caller-scoped TTL quarantine for undoable pane closes.
+    undo_quarantine: undo::UndoQuarantine,
 }
 
 impl Drop for Daemon {
@@ -3241,6 +3254,11 @@ impl Daemon {
                 idempotency::IDEMPOTENCY_MAX_ENTRIES_PER_SCOPE,
                 idempotency::IDEMPOTENCY_TTL,
             ),
+            undo_quarantine: undo::UndoQuarantine::new(
+                undo::MAX_UNDO_PER_SCOPE,
+                undo::MAX_UNDO_GLOBAL,
+                undo::MAX_UNDO_PANES_GLOBAL,
+            ),
         });
         daemon.ext_config_applied();
         daemon
@@ -3259,6 +3277,7 @@ impl Daemon {
     pub fn notify_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutting_down.store(true, Ordering::Release);
+        self.drain_undo_quarantine();
         self.wake_shutdown_waiters();
         self.state_notify.notify();
     }
@@ -3713,6 +3732,7 @@ impl Daemon {
         self.ext_client_gone(id);
         self.plugins_owner_gone(id);
         self.streams.client_gone(id);
+        self.evict_undo_for_connection(id);
         for p in self.all_panes() {
             let mut st = p.state.lock();
             self.flush_pending_meta(&p, &mut st);
@@ -3846,7 +3866,7 @@ impl crate::ports::Host for Daemon {
             .iter()
             .filter_map(|p| {
                 let st = p.state.lock();
-                if st.info.alive && !st.closed {
+                if st.info.alive && !st.closed && !st.quarantined {
                     Some((p.id, st.info.pid?))
                 } else {
                     None
