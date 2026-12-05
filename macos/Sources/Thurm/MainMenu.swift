@@ -64,10 +64,11 @@ enum MainMenu {
             if !key.isEmpty, let main { displace(chord(key, mods), in: main) }
             let entry = item(command.displayTitle, #selector(AppDelegate.runUserCommand(_:)), key, mods)
             let searchExtras = command.searchExtras
-            if command.args != nil || !searchExtras.isEmpty {
+            if command.args != nil || !searchExtras.isEmpty || command.host != nil {
                 var meta: [String: String] = ["name": command.name]
                 if let args = command.args { meta["args"] = args }
                 if !searchExtras.isEmpty { meta["search"] = searchExtras }
+                if let targetHost = command.host { meta["host"] = targetHost }
                 entry.representedObject = meta
             } else {
                 entry.representedObject = command.name

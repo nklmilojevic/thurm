@@ -224,10 +224,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.reloadConfig(notifyDaemon: true)
     }
 
-    /// A Commands menu item: the `[[commands]]` entry it names.
+    /// A Commands menu item: the `[[commands]]` or plugin action it names.
     @objc func runUserCommand(_ sender: NSMenuItem) {
         if let entry = sender.representedObject as? [String: String], let name = entry["name"] {
-            SessionManager.shared.runUserCommand(name, args: entry["args"])
+            SessionManager.shared.runUserCommand(name, args: entry["args"], host: entry["host"])
         } else if let name = sender.representedObject as? String {
             SessionManager.shared.runUserCommand(name)
         }

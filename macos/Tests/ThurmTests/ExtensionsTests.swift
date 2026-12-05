@@ -687,6 +687,142 @@ final class ExtensionsTests: XCTestCase {
         let exact = CommandPalette.filterItems(items, query: "README.md", onSubmitText: submit)
         XCTAssertEqual(exact.map(\.title), ["README.md"])
     }
+
+    /// Focusing a remote host surfaces that host's plugin actions and bindings first, suppresses
+    /// local actions from the same named plugin (so dynamic local actions like `leaf.ask` do not
+    /// leak onto a remote host), keeps unrelated local fallback actions (yielding colliding chords
+    /// to the remote host), and strips remote `Thurm.app` menu actions.
+    func testRemoteHostActionsLeadAndShadowSamePluginWhileKeepingLocalFallbacks() {
+        let ext = Extensions()
+        ext.load(host: localHost, actions: [
+            .init(name: "leaf.open", title: "Open Document", category: "Leaf", source: "plugin:leaf", hidden: false),
+            .init(name: "leaf.ask", title: "Ask Agent", category: "Leaf", source: "plugin:leaf", hidden: false),
+            .init(name: "notes.new", title: "New Note", category: "Notes", source: "plugin:notes", hidden: false),
+            .init(name: "Deploy", title: "Deploy Local", category: "Commands", source: "config", hidden: false),
+            .init(name: "split_down", title: "Split Down", category: "Shell", source: "Thurm.app", hidden: false),
+        ], bindings: [
+            .init(key: "cmd+shift+o", action: "leaf.open"),
+            .init(key: "cmd+shift+a", action: "leaf.ask"),
+            .init(key: "cmd+shift+n", action: "notes.new"),
+            .init(key: "cmd+shift+d", action: "Deploy"),
+            .init(key: "cmd+shift+j", action: "split_down"),
+        ], appActions: ["split_down"])
+
+        ext.load(host: "devbox", actions: [
+            .init(name: "leaf.open", title: "Open Document", category: "Leaf", source: "plugin:leaf", hidden: false,
+                  keywords: ["pdf"]),
+            .init(name: "leaf.diff", title: "Review Diff", category: "Leaf", source: "plugin:leaf", hidden: false),
+            .init(name: "remote_gui_action", title: "Remote Quit", category: "Thurm", source: "Thurm.app", hidden: false),
+        ], bindings: [
+            .init(key: "cmd+shift+o", action: "leaf.open"),
+            .init(key: "cmd+shift+d", action: "leaf.diff"),
+            .init(key: "cmd+q", action: "remote_gui_action"),
+        ])
+
+        ext.setActiveHost("devbox")
+        let (keys, entries) = ext.menuInput(keybindings: ["cmd+k": "new_tab"], commands: [])
+
+        // Local [keybindings] and local app action bindings stay active; remote Thurm.app actions are ignored.
+        XCTAssertEqual(keys, ["cmd+k": "new_tab", "cmd+shift+j": "split_down"])
+        XCTAssertFalse(entries.contains { $0.name == "remote_gui_action" })
+
+        // Remote leaf actions target devbox with their bindings.
+        let remoteOpen = entries.first { $0.name == "leaf.open" }
+        XCTAssertEqual(remoteOpen?.host, "devbox")
+        XCTAssertEqual(remoteOpen?.key, "cmd+shift+o")
+        let remoteDiff = entries.first { $0.name == "leaf.diff" }
+        XCTAssertEqual(remoteDiff?.host, "devbox")
+        XCTAssertEqual(remoteDiff?.key, "cmd+shift+d")
+
+        // Local plugin:leaf dynamic action (leaf.ask) is suppressed while devbox owns plugin:leaf.
+        XCTAssertFalse(entries.contains { $0.name == "leaf.ask" })
+
+        // Unrelated local plugin stays available as a local fallback.
+        let localNote = entries.first { $0.name == "notes.new" }
+        XCTAssertEqual(localNote?.host, localHost)
+        XCTAssertEqual(localNote?.key, "cmd+shift+n")
+
+        // Local Deploy stays available, but loses its colliding cmd+shift+d chord to devbox's leaf.diff.
+        let localDeploy = entries.first { $0.name == "Deploy" }
+        XCTAssertEqual(localDeploy?.host, localHost)
+        XCTAssertEqual(localDeploy?.key, "")
+
+        // MainMenu + CommandPalette annotate remote entries with host metadata and detail.
+        let shell = NSMenu(title: "Shell")
+        let commandsHolder = NSMenuItem(title: "Commands", action: nil, keyEquivalent: "")
+        commandsHolder.submenu = MainMenu.commandsMenu
+        shell.addItem(commandsHolder)
+        let shellHolder = NSMenuItem(title: "Shell", action: nil, keyEquivalent: "")
+        shellHolder.submenu = shell
+        let main = NSMenu(title: "Main")
+        main.addItem(NSMenuItem(title: "App", action: nil, keyEquivalent: ""))
+        main.addItem(shellHolder)
+
+        MainMenu.applyKeys([:], commands: entries, in: main)
+        let target = CommandActionTarget()
+        func attachTarget(_ menu: NSMenu) {
+            for item in menu.items {
+                if let sub = item.submenu { attachTarget(sub) } else { item.target = target }
+            }
+        }
+        attachTarget(MainMenu.commandsMenu)
+        let paletteItems = CommandPalette.menuCommands(main)
+        let leafPalette = paletteItems.first { $0.title == "Commands: Leaf: Open Document" }
+        XCTAssertEqual(leafPalette?.detail, "Shell · devbox")
+        let notePalette = paletteItems.first { $0.title == "Commands: Notes: New Note" }
+        XCTAssertEqual(notePalette?.detail, "Shell")
+        MainMenu.commandsMenu.removeAllItems()
+
+        // Disconnecting devbox removes its actions and falls back to local.
+        ext.disconnected(host: "devbox")
+        XCTAssertFalse(ext.isAvailable(for: "devbox"))
+        let (_, fallbackEntries) = ext.menuInput(keybindings: [:], commands: [])
+        XCTAssertTrue(fallbackEntries.contains { $0.name == "leaf.ask" })
+        XCTAssertTrue(fallbackEntries.allSatisfy { $0.host == nil })
+    }
+
+    /// UI prompts from a remote host reply back to that host, ignore `ui.cancel` from a different
+    /// host with the same request id, and dismiss cleanly when that remote host disconnects.
+    func testRemoteUiRequestRoutesReplyAndCancelPerHost() {
+        let ext = Extensions()
+        ext.isAppActive = { true }
+        var replies: [(HostId, [String: Any])] = []
+        ext.uiHostReplies = { host, payload in replies.append((host, payload)) }
+        var answer: ((NSApplication.ModalResponse) -> Void)?
+        var aborted = 0
+        var activeAlertWindow: NSWindow?
+        ext.presentAlert = { alert, _, done in
+            activeAlertWindow = alert.window
+            answer = done
+        }
+        ext.modalWindow = { activeAlertWindow }
+        ext.abortModal = { aborted += 1 }
+
+        let reqJSON = JSON.encode(["kind": "confirm", "id": 7, "title": "Run on devbox?"])
+        ext.handle(["name": "ui.request", "payload": reqJSON], host: "devbox")
+        XCTAssertNotNil(answer)
+
+        // A ui.cancel for id 7 from localHost must not cancel devbox's prompt.
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 7])], host: localHost)
+        XCTAssertEqual(aborted, 0)
+
+        // Answering sends ui.reply to devbox.
+        answer?(.alertFirstButtonReturn)
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(replies[0].0, "devbox")
+        XCTAssertEqual(jsonUInt64(replies[0].1["id"]), 7)
+        XCTAssertEqual(jsonBool(replies[0].1["result"]), true)
+
+        // A second prompt from devbox is dismissed when devbox disconnects, with no stale reply.
+        answer = nil
+        let req2JSON = JSON.encode(["kind": "confirm", "id": 8, "title": "Still there?"])
+        ext.handle(["name": "ui.request", "payload": req2JSON], host: "devbox")
+        XCTAssertNotNil(answer)
+        ext.disconnected(host: "devbox")
+        XCTAssertEqual(aborted, 1)
+        answer?(.alertFirstButtonReturn)
+        XCTAssertEqual(replies.count, 1)
+    }
 }
 
 private final class PaneActionView: NSView {

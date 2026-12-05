@@ -38,6 +38,9 @@ struct Pending {
     to: u64,
     depth: u32,
     is_forward: bool,
+    /// Client that initiated the root action invocation (so UI prompts and pane placement
+    /// triggered while executing an action route back to the calling remote or local UI).
+    origin_client: Option<u64>,
     tx: Sender<ext::Reply>,
 }
 
@@ -123,14 +126,19 @@ fn remote_payload(host: &str, pane: u64, list: &RemoteList, initial: bool) -> Va
 pub use thurm_proto::ext::method_blocks as blocks;
 
 /// What a tailnet caller may ask of the extension API: reading action/plugin lists, plus
-/// `ui.reply` when opted into [`thurm_proto::CAP_MOBILE_EXT_UI`] and `forwards.report` /
-/// `ports.report` when opted into [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`]. Running actions and
-/// programs, providing actions, hearing events and managing plugins remain for this machine's own
-/// clients and its plugins.
+/// `actions.run` and `ui.reply` when opted into [`thurm_proto::CAP_REMOTE_EXT_UI`], `ui.reply`
+/// when opted into [`thurm_proto::CAP_MOBILE_EXT_UI`], and `forwards.report` / `ports.report`
+/// when opted into [`thurm_proto::CAP_MOBILE_EXT_FORWARDS`]. Running arbitrary programs (`exec`,
+/// `script.run`), registering actions/keys, hearing events and managing plugins remain for this
+/// machine's own clients and its plugins.
 fn over_tailnet(client: &Client, method: &str) -> bool {
     match method {
         method::ACTIONS_LIST | method::PLUGINS_LIST => true,
-        method::UI_REPLY => client.mobile_ext_ui.load(Ordering::Relaxed),
+        method::ACTIONS_RUN => client.remote_ext_ui.load(Ordering::Relaxed),
+        method::UI_REPLY => {
+            client.mobile_ext_ui.load(Ordering::Relaxed)
+                || client.remote_ext_ui.load(Ordering::Relaxed)
+        }
         method::FORWARDS_REPORT | method::PORTS_REPORT => {
             client.mobile_ext_forwards.load(Ordering::Relaxed)
         }
@@ -248,6 +256,7 @@ impl Daemon {
         }
         match method {
             method::REQUEST => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let req: Request =
                     serde_json::from_value(p.get("request").cloned().ok_or("missing \"request\"")?)
                         .map_err(|e| format!("bad request: {e}"))?;
@@ -262,7 +271,29 @@ impl Daemon {
                             .into(),
                     );
                 }
-                let resp = self.answer(client, req)?;
+                let resp = if let Request::Ui(cmd) = req {
+                    if let Some(remote_app) = self
+                        .ext_origin_client(client, invocation)
+                        .filter(|c| {
+                            !c.gone.load(Ordering::Relaxed)
+                                && c.remote_ext_ui.load(Ordering::Relaxed)
+                        })
+                    {
+                        if matches!(cmd, thurm_proto::UiCommand::OpenLayout { .. }) {
+                            return Err("use ApplyLayout to wait for desktop confirmation".into());
+                        }
+                        if cmd.needs_ui_layout() {
+                            self.send_layout_ui_to(&remote_app, cmd)?
+                        } else {
+                            remote_app.send(ServerMessage::Event(Event::Ui(cmd)));
+                            Response::Ok
+                        }
+                    } else {
+                        self.answer(client, Request::Ui(cmd))?
+                    }
+                } else {
+                    self.answer(client, req)?
+                };
                 serde_json::to_value(resp).map_err(|e| e.to_string())
             }
             method::ACTIONS_LIST => {
@@ -344,29 +375,36 @@ impl Daemon {
                 Ok(Value::Null)
             }
             method::PANES_OPEN => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let open: ext::OpenPane = params(p)?;
-                self.open_pane(open)
+                self.open_pane(client, invocation, open)
             }
             method::UI_TOAST => {
                 let text = str_param(&p, "text")?.to_owned();
                 let pane = p.get("pane").and_then(Value::as_u64);
-                self.toast(text, pane);
+                let invocation = opt_u64(&p, "invocation")?;
+                let origin = self.ext_origin_ui_client(client, invocation);
+                self.toast_for(text, pane, origin);
                 Ok(Value::Null)
             }
             method::UI_PICK => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let pick: ext::Pick = params(p)?;
                 if pick.items.is_empty() && !pick.allow_other {
                     return Ok(Value::Null);
                 }
-                self.ask_ui(client, |id| ext::UiRequest::Pick { id, pick })
+                self.ask_ui(client, invocation, |id| ext::UiRequest::Pick { id, pick })
             }
             method::UI_INPUT => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let input: ext::Input = params(p)?;
-                self.ask_ui(client, |id| ext::UiRequest::Input { id, input })
+                self.ask_ui(client, invocation, |id| ext::UiRequest::Input { id, input })
             }
             method::UI_CONFIRM => {
+                let invocation = opt_u64(&p, "invocation")?;
                 let confirm: ext::Confirm = params(p)?;
-                let answer = self.ask_ui(client, |id| ext::UiRequest::Confirm { id, confirm })?;
+                let answer =
+                    self.ask_ui(client, invocation, |id| ext::UiRequest::Confirm { id, confirm })?;
                 Ok(Value::Bool(answer.as_bool().unwrap_or(false)))
             }
             method::EXEC => {
@@ -984,7 +1022,19 @@ impl Daemon {
                     .get(&id)
                     .cloned()
                     .ok_or_else(|| format!("{} is gone", entry.info.source))?;
-                let (qid, rx) = self.ext_question(id, depth + 1, false);
+                // Remote apps must never invoke this host's local desktop GUI menu actions.
+                if (caller.remote_ext_ui.load(Ordering::Relaxed) || client_is_tailnet(caller))
+                    && client.ext_ui.load(Ordering::Relaxed)
+                {
+                    return Err(format!(
+                        "{:?} is a desktop app action on this host and cannot be run remotely",
+                        run.name
+                    ));
+                }
+                let origin_client = self
+                    .ext_origin_of(caller, run.invocation)
+                    .or(Some(caller.id));
+                let (qid, rx) = self.ext_question(id, depth + 1, false, origin_client);
                 // A provider that left before the question was there to be dropped with it.
                 if client.gone.load(Ordering::SeqCst) {
                     self.ext.pending.lock().remove(&qid);
@@ -1015,7 +1065,13 @@ impl Daemon {
     }
 
     /// A new question to client `to`: its id, and where the answer comes.
-    fn ext_question(&self, to: u64, depth: u32, is_forward: bool) -> (u64, Receiver<ext::Reply>) {
+    fn ext_question(
+        &self,
+        to: u64,
+        depth: u32,
+        is_forward: bool,
+        origin_client: Option<u64>,
+    ) -> (u64, Receiver<ext::Reply>) {
         let id = self.ext.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = bounded(1);
         self.ext.pending.lock().insert(
@@ -1024,6 +1080,7 @@ impl Daemon {
                 to,
                 depth,
                 is_forward,
+                origin_client,
                 tx,
             },
         );
@@ -1086,6 +1143,43 @@ impl Daemon {
             .map(|p| p.depth)
             .max()
             .unwrap_or(0)
+    }
+
+    /// Client id that originated the action invocation `client` is currently carrying out.
+    /// Uses `from` when given, else succeeds when every active invocation on `client` shares one
+    /// origin (so process plugins that do not pass `invocation` still route unambiguously).
+    fn ext_origin_of(&self, client: &Client, from: Option<u64>) -> Option<u64> {
+        let pending = self.ext.pending.lock();
+        if let Some(id) = from {
+            return pending
+                .get(&id)
+                .filter(|p| p.to == client.id)
+                .and_then(|p| p.origin_client);
+        }
+        let mut found: Option<u64> = None;
+        for p in pending.values().filter(|p| p.to == client.id) {
+            let origin = p.origin_client?;
+            match found {
+                None => found = Some(origin),
+                Some(prev) if prev == origin => {}
+                Some(_) => return None,
+            }
+        }
+        found
+    }
+
+    fn ext_origin_client(&self, client: &Client, from: Option<u64>) -> Option<Arc<Client>> {
+        let id = self.ext_origin_of(client, from)?;
+        self.clients.lock().get(&id).cloned()
+    }
+
+    fn ext_origin_ui_client(&self, client: &Client, from: Option<u64>) -> Option<Arc<Client>> {
+        self.ext_origin_client(client, from).filter(|c| {
+            !c.gone.load(Ordering::Relaxed)
+                && (c.ext_ui.load(Ordering::Relaxed)
+                    || c.remote_ext_ui.load(Ordering::Relaxed)
+                    || c.mobile_ext_ui.load(Ordering::Relaxed))
+        })
     }
 
     /// An answer from client `from` to one of its questions; answers to someone else's are
@@ -1314,7 +1408,12 @@ impl Daemon {
     }
 
     /// `panes.open`: a new pane, shown as asked.
-    fn open_pane(self: &Arc<Self>, open: ext::OpenPane) -> Result<Value, String> {
+    fn open_pane(
+        self: &Arc<Self>,
+        caller: &Client,
+        invocation: Option<u64>,
+        open: ext::OpenPane,
+    ) -> Result<Value, String> {
         use thurm_proto::{SplitDir, UiCommand};
         let split = match open.split.as_deref() {
             None => None,
@@ -1328,6 +1427,9 @@ impl Daemon {
         };
         let target = open.target.or_else(|| self.focused_pane());
         let place = float_place(&open, target, |p| self.pane(p).is_some())?;
+        let origin_remote_ui = self.ext_origin_client(caller, invocation).filter(|c| {
+            !c.gone.load(Ordering::Relaxed) && c.remote_ext_ui.load(Ordering::Relaxed)
+        });
         let pane = self
             .create_pane(
                 CreatePane {
@@ -1345,6 +1447,10 @@ impl Daemon {
         if open.detached {
             return Ok(json!({ "pane": pane, "shown": false }));
         }
+        let send_ui = |cmd: UiCommand| match &origin_remote_ui {
+            Some(remote_app) => self.send_layout_ui_to(remote_app, cmd),
+            None => self.layout_ui(cmd),
+        };
         let floating = UiCommand::OpenFloating {
             pane,
             target,
@@ -1358,8 +1464,8 @@ impl Daemon {
                 background: open.background,
             };
             // An app from before `OpenFloatingAt` floats it where new floating panes go.
-            let shown = match self.layout_ui(at) {
-                Err(e) if e == thurm_proto::UI_TOO_OLD => self.layout_ui(floating),
+            let shown = match send_ui(at) {
+                Err(e) if e == thurm_proto::UI_TOO_OLD => send_ui(floating),
                 other => other,
             }
             .is_ok();
@@ -1377,11 +1483,15 @@ impl Daemon {
                 background: open.background,
             }
         };
-        let shown = match self.layout_ui(cmd) {
+        let shown = match send_ui(cmd) {
             Ok(_) => true,
             // An app from before `Open` shows a split or a tab with the plain commands; a
             // floating pane it cannot show, and stays unshown rather than misplaced.
-            Err(e) if e == thurm_proto::UI_TOO_OLD && !open.float && self.has_ui_clients() => {
+            Err(e)
+                if e == thurm_proto::UI_TOO_OLD
+                    && !open.float
+                    && (origin_remote_ui.is_some() || self.has_ui_clients()) =>
+            {
                 let plain = match split {
                     Some(dir) => UiCommand::Split { target, pane, dir },
                     None => UiCommand::NewTab {
@@ -1389,12 +1499,26 @@ impl Daemon {
                         new_window: open.window,
                     },
                 };
-                self.broadcast(Event::Ui(plain), true);
+                if let Some(remote_app) = &origin_remote_ui {
+                    remote_app.send(ServerMessage::Event(Event::Ui(plain)));
+                } else {
+                    self.broadcast(Event::Ui(plain), true);
+                }
                 true
             }
             Err(_) => false,
         };
         Ok(json!({ "pane": pane, "shown": shown }))
+    }
+
+    fn ui_client_rank(c: &Client) -> u8 {
+        if c.ext_ui.load(Ordering::Relaxed) {
+            0
+        } else if c.remote_ext_ui.load(Ordering::Relaxed) {
+            1
+        } else {
+            2
+        }
     }
 
     fn ui_clients(&self) -> Vec<Arc<Client>> {
@@ -1403,7 +1527,9 @@ impl Daemon {
             .values()
             .filter(|c| {
                 !c.gone.load(Ordering::Relaxed)
-                    && (c.ext_ui.load(Ordering::Relaxed) || c.mobile_ext_ui.load(Ordering::Relaxed))
+                    && (c.ext_ui.load(Ordering::Relaxed)
+                        || c.remote_ext_ui.load(Ordering::Relaxed)
+                        || c.mobile_ext_ui.load(Ordering::Relaxed))
             })
             .cloned()
             .collect()
@@ -1411,20 +1537,13 @@ impl Daemon {
 
     fn pick_ui_client(clients: Vec<Arc<Client>>, focused: &[u64]) -> Option<Arc<Client>> {
         clients.into_iter().min_by_key(|c| {
-            let is_desktop = c.ext_ui.load(Ordering::Relaxed);
             let is_focused = focused.contains(&c.id);
-            let tier = match (is_desktop, is_focused) {
-                (true, true) => 0u8,
-                (false, true) => 1,
-                (true, false) => 2,
-                (false, false) => 3,
-            };
-            (tier, c.id)
+            (!is_focused, Self::ui_client_rank(c), c.id)
         })
     }
 
-    /// The app that shows plugins' UI: desktop over mobile and focused over unfocused, tie-broken
-    /// deterministically by client id.
+    /// The app that shows plugins' UI: focused over unfocused, then local desktop over remote
+    /// desktop over mobile, tie-broken deterministically by client id.
     pub(super) fn ui_client(&self) -> Option<Arc<Client>> {
         let clients = self.ui_clients();
         let focused = self.focus.lock().focused_clients();
@@ -1432,14 +1551,15 @@ impl Daemon {
     }
 
     /// The app that shows a toast over `pane`, preferring an eligible client whose active pane is
-    /// `pane` (desktop before mobile, lowest client id), else falling back to [`Self::ui_client`].
+    /// `pane` (local desktop before remote desktop before mobile, lowest client id), else falling
+    /// back to [`Self::ui_client`].
     fn toast_client(&self, pane: Option<PaneId>) -> Option<Arc<Client>> {
         let clients = self.ui_clients();
         if let Some(p) = pane
             && let Some(target) = clients
                 .iter()
                 .filter(|c| c.active_panes.lock().focused == Some(p))
-                .min_by_key(|c| (!c.ext_ui.load(Ordering::Relaxed), c.id))
+                .min_by_key(|c| (Self::ui_client_rank(c), c.id))
                 .cloned()
         {
             return Some(target);
@@ -1450,7 +1570,11 @@ impl Daemon {
 
     /// A short message over `pane` (the focused one), or in the log without an app to show it.
     pub(super) fn toast(&self, text: String, pane: Option<PaneId>) {
-        match self.toast_client(pane) {
+        self.toast_for(text, pane, None);
+    }
+
+    fn toast_for(&self, text: String, pane: Option<PaneId>, origin: Option<Arc<Client>>) {
+        match origin.or_else(|| self.toast_client(pane)) {
             Some(c) => {
                 let id = self.ext.next.fetch_add(1, Ordering::Relaxed) + 1;
                 let req = ext::UiRequest::Toast { id, text, pane };
@@ -1464,10 +1588,12 @@ impl Daemon {
     fn ask_ui(
         &self,
         caller: &Client,
+        invocation: Option<u64>,
         make: impl FnOnce(u64) -> ext::UiRequest,
     ) -> Result<Value, String> {
         let app = self
-            .ui_client()
+            .ext_origin_ui_client(caller, invocation)
+            .or_else(|| self.ui_client())
             .ok_or("no Thurm window is open to ask in (or the app is too old)")?;
         self.ask(&app, caller, false, make)
     }
@@ -1484,7 +1610,7 @@ impl Daemon {
         if caller.gone.load(Ordering::SeqCst) {
             return Err("the caller went away".into());
         }
-        let (id, rx) = self.ext_question(app.id, 0, is_forward);
+        let (id, rx) = self.ext_question(app.id, 0, is_forward, None);
         if app.gone.load(Ordering::SeqCst) {
             self.ext.pending.lock().remove(&id);
             return Err("the app went away".into());

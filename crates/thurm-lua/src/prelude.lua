@@ -31,8 +31,23 @@ end
 
 thurm.call = call
 
+local function with_invocation(tbl)
+  local inv = P.invocation()
+  if inv == nil then
+    return tbl
+  end
+  local out = {}
+  if type(tbl) == "table" then
+    for k, v in pairs(tbl) do
+      out[k] = v
+    end
+  end
+  out.invocation = inv
+  return out
+end
+
 function thurm.request(request)
-  return call("request", { request = request })
+  return call("request", with_invocation({ request = request }))
 end
 
 local function request(request)
@@ -169,7 +184,7 @@ function thurm.focused()
 end
 
 function thurm.open(opts)
-  return call("panes.open", opts or {}).pane
+  return call("panes.open", with_invocation(opts or {})).pane
 end
 
 function thurm.split(dir, opts)
@@ -283,7 +298,7 @@ end
 thurm.ui = {}
 
 function thurm.ui.toast(text, pane)
-  call("ui.toast", { text = tostring(text), pane = pane })
+  call("ui.toast", with_invocation({ text = tostring(text), pane = pane }))
 end
 
 function thurm.ui.pick(opts)
@@ -307,12 +322,12 @@ function thurm.ui.pick(opts)
   if #items == 0 and not allow_other then
     return nil
   end
-  local r = call("ui.pick", {
+  local r = call("ui.pick", with_invocation({
     title = opts.title,
     placeholder = opts.placeholder,
     items = #items > 0 and items or nil,
     allow_other = allow_other or nil,
-  })
+  }))
   if r == nil then
     return nil
   end
@@ -329,14 +344,14 @@ function thurm.ui.input(opts)
   if type(opts) == "string" then
     opts = { title = opts }
   end
-  return call("ui.input", opts or {})
+  return call("ui.input", with_invocation(opts or {}))
 end
 
 function thurm.ui.confirm(opts)
   if type(opts) == "string" then
     opts = { title = opts }
   end
-  return call("ui.confirm", opts or {}) == true
+  return call("ui.confirm", with_invocation(opts or {})) == true
 end
 
 -- Programs and time ---------------------------------------------------------------------------

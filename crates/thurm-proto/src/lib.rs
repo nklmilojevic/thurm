@@ -191,6 +191,13 @@ pub const CAP_MOBILE_EXT_UI: &str = "mobile-ext-ui";
 /// desktop [`CAP_EXT_FORWARDS`] app is connected. Intentionally omitted from [`CAPABILITIES`].
 pub const CAP_MOBILE_EXT_FORWARDS: &str = "mobile-ext-forwards";
 
+/// Sent only by a trusted remote desktop UI client (`Hello.ui = true`, [`CAP_PASSIVE_UI`]) that
+/// opts in to running installed actions ([`ext::method::ACTIONS_RUN`]), receiving
+/// [`ext::UiRequest::{Toast, Pick, Input, Confirm}`] and [`ext::notice::UI_CANCEL`], replying via
+/// [`ext::method::UI_REPLY`], and receiving [`Event::Ui`] placement commands for panes opened by
+/// actions it invoked. Intentionally omitted from [`CAPABILITIES`].
+pub const CAP_REMOTE_EXT_UI: &str = "remote-ext-ui";
+
 /// The pane takes the size of the client that used it last (see the daemon's `active_size`)
 /// instead of the last `Resize`.
 pub const CAP_ACTIVE_SIZE: &str = "active-size";

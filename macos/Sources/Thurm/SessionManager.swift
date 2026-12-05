@@ -790,6 +790,7 @@ final class SessionManager: NSObject, CoreDelegate {
         withdrawNotificationsOnScreen()
         updateDockBadge()
         refreshSidebars()
+        Extensions.shared.setActiveHost(currentController?.focusedPane.host ?? currentController?.host ?? localHost)
     }
 
     /// On screen in the active window's tab counts as read, as for the Dock badge: those

@@ -582,6 +582,14 @@ impl Daemon {
                     client.mobile_ext_forwards.store(true, Ordering::Relaxed);
                     self.ext_forwarding_app_came(client.id, false);
                 }
+                if ui
+                    && !is_mobile
+                    && client.passive_ui.load(Ordering::Relaxed)
+                    && has(thurm_proto::CAP_REMOTE_EXT_UI)
+                    && self.is_trusted_remote_desktop_ui(client)
+                {
+                    client.remote_ext_ui.store(true, Ordering::Relaxed);
+                }
                 log::info!(
                     "client {} hello: {name} (protocol {version}{}{}{}{}{})",
                     client.id,
@@ -625,6 +633,7 @@ impl Daemon {
                             thurm_proto::CAP_MOBILE_CLIPBOARD,
                             thurm_proto::CAP_MOBILE_EXT_UI,
                             thurm_proto::CAP_MOBILE_EXT_FORWARDS,
+                            thurm_proto::CAP_REMOTE_EXT_UI,
                             thurm_proto::CAP_PANE_TITLES,
                         ])
                         .map(str::to_owned)

@@ -1067,6 +1067,9 @@ pub struct Client {
     pub ext_ui: AtomicBool,
     /// Opens forwards for plugins and reports its own ([`thurm_proto::CAP_EXT_FORWARDS`]).
     pub ext_forwards: AtomicBool,
+    /// Trusted remote desktop UI opted into remote extension actions and UI prompts
+    /// ([`thurm_proto::CAP_REMOTE_EXT_UI`]).
+    pub remote_ext_ui: AtomicBool,
     /// Trusted mobile client opted into UI prompts and replies
     /// ([`thurm_proto::CAP_MOBILE_EXT_UI`]).
     pub mobile_ext_ui: AtomicBool,
@@ -1158,6 +1161,7 @@ impl Client {
             ext: AtomicBool::new(false),
             ext_ui: AtomicBool::new(false),
             ext_forwards: AtomicBool::new(false),
+            remote_ext_ui: AtomicBool::new(false),
             mobile_ext_ui: AtomicBool::new(false),
             mobile_ext_forwards: AtomicBool::new(false),
             port_events: AtomicBool::new(false),
@@ -1436,6 +1440,55 @@ impl Client {
             .is_some_and(|p| p.kind == thurm_proto::PrincipalKind::Tailscale);
         let pid = *self.peer_pid.lock();
         tailscale && pid.is_some_and(is_tailnet_helper)
+    }
+
+    /// Whether this client is a trusted remote desktop UI connection (`ui = true`,
+    /// `!mobile`, [`thurm_proto::CAP_PASSIVE_UI`]) rather than an arbitrary local process
+    /// claiming [`thurm_proto::CAP_REMOTE_EXT_UI`].
+    ///
+    /// Trusted when at least one of:
+    /// - admitted over the Tailscale gateway (`PrincipalKind::Tailscale`) through this daemon's
+    ///   `thurm-tailnet` helper (or `THURM_TRUST_UI_CLIENTS=1` outside an app bundle),
+    /// - a same-user local peer whose process is an OpenSSH daemon (`sshd` / `sshd-session`), or
+    /// - `THURM_TRUST_UI_CLIENTS=1` is set for local same-user peers (e.g. test harnesses).
+    pub(super) fn is_trusted_remote_desktop_ui_with(
+        &self,
+        unverified_allowed: bool,
+        is_tailnet_helper: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        if !self.ui.load(Ordering::Relaxed)
+            || self.mobile.load(Ordering::Relaxed)
+            || !self.passive_ui.load(Ordering::Relaxed)
+        {
+            return false;
+        }
+        let kind = self.principal.lock().as_ref().map(|p| (p.kind, p.uid));
+        match kind {
+            Some((thurm_proto::PrincipalKind::Tailscale, _)) => (*self.peer_pid.lock())
+                .is_some_and(|pid| {
+                    is_tailnet_helper(pid) || (!ext::verifies_its_app() && unverified_allowed)
+                }),
+            Some((thurm_proto::PrincipalKind::Peer, uid))
+                if uid == Some(unsafe { libc::getuid() }) =>
+            {
+                is_ssh_daemon_peer(*self.peer_pid.lock()) || unverified_allowed
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn supports_layout_cmd(&self, cmd: &thurm_proto::UiCommand) -> bool {
+        let wall = cmd.needs_agent_wall();
+        let floating = cmd.needs_floating();
+        let floating_new = cmd.needs_floating_new();
+        let floating_place = cmd.needs_floating_place();
+        let floating_minimize = cmd.needs_floating_minimize();
+        self.ui_layout.load(Ordering::Relaxed)
+            && (!wall || self.agent_wall.load(Ordering::Relaxed))
+            && (!floating || self.floating.load(Ordering::Relaxed))
+            && (!floating_new || self.floating_new.load(Ordering::Relaxed))
+            && (!floating_place || self.floating_place.load(Ordering::Relaxed))
+            && (!floating_minimize || self.floating_minimize.load(Ordering::Relaxed))
     }
 
     /// Whether this mobile client is a trusted remote/UI connection rather than an arbitrary local
@@ -3164,6 +3217,12 @@ impl Daemon {
         })
     }
 
+    pub(super) fn is_trusted_remote_desktop_ui(&self, client: &Client) -> bool {
+        client.is_trusted_remote_desktop_ui_with(ext::unverified_ui_allowed(), |pid| {
+            self.tailnet.is_helper_pid(pid)
+        })
+    }
+
     pub(super) fn came_through_tailnet_helper(&self, client: &Client) -> bool {
         client.came_through_tailnet_helper_with(|pid| self.tailnet.is_helper_pid(pid))
     }
@@ -3280,6 +3339,21 @@ impl Daemon {
     /// A [`thurm_proto::CAP_UI_LAYOUT`] command, to the desktop UIs that carry it out. Refused
     /// when none does, or when an older one shows a pane it changes: that UI would leave the
     /// pane as it is.
+    pub(super) fn send_layout_ui_to(
+        &self,
+        client: &Client,
+        cmd: thurm_proto::UiCommand,
+    ) -> Result<Response, String> {
+        if client.gone.load(Ordering::Relaxed) {
+            return Err("no Thurm window is open".into());
+        }
+        if !client.supports_layout_cmd(&cmd) {
+            return Err(thurm_proto::UI_TOO_OLD.into());
+        }
+        client.send(ServerMessage::Event(Event::Ui(cmd)));
+        Ok(Response::Ok)
+    }
+
     pub(super) fn layout_ui(&self, cmd: thurm_proto::UiCommand) -> Result<Response, String> {
         let desktops: Vec<Arc<Client>> = self
             .clients
@@ -3288,19 +3362,9 @@ impl Daemon {
             .filter(|c| c.is_layout_ui())
             .cloned()
             .collect();
-        let wall = cmd.needs_agent_wall();
-        let floating = cmd.needs_floating();
-        let floating_new = cmd.needs_floating_new();
-        let floating_place = cmd.needs_floating_place();
-        let floating_minimize = cmd.needs_floating_minimize();
-        let (capable, older): (Vec<_>, Vec<_>) = desktops.into_iter().partition(|c| {
-            c.ui_layout.load(Ordering::Relaxed)
-                && (!wall || c.agent_wall.load(Ordering::Relaxed))
-                && (!floating || c.floating.load(Ordering::Relaxed))
-                && (!floating_new || c.floating_new.load(Ordering::Relaxed))
-                && (!floating_place || c.floating_place.load(Ordering::Relaxed))
-                && (!floating_minimize || c.floating_minimize.load(Ordering::Relaxed))
-        });
+        let (capable, older): (Vec<_>, Vec<_>) = desktops
+            .into_iter()
+            .partition(|c| c.supports_layout_cmd(&cmd));
         let shown_by_older = cmd.layout_panes().into_iter().any(|p| {
             self.pane(p).is_some_and(|p| {
                 let st = p.state.lock();

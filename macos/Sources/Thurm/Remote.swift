@@ -863,6 +863,7 @@ extension SessionManager {
     func remoteConnected(_ host: HostId) {
         let epoch = Core.shared.connectionEpoch(for: host)
         guard isCurrentConnection(host, epoch: epoch) else { return }
+        Extensions.shared.connected(host: host)
         sendAppearance(to: host)
         resetRemoteLayoutState(for: host)
         remoteLayoutStates[host] = RemoteLayoutSyncState(fetchInFlight: true)

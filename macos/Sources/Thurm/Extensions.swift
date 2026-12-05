@@ -1,8 +1,9 @@
 import AppKit
 
-/// The extension API of this Mac's daemon: the actions and key bindings that plugins, init.lua
-/// and `[[commands]]` provide (the Commands menu and the palette show them), the app's own
-/// actions offered to them, and what plugins ask the user.
+/// The extension API of this Mac's daemon and connected remote daemons: the actions and key
+/// bindings that plugins, init.lua and `[[commands]]` provide (the Commands menu and the palette
+/// show them for the active host), the app's own actions offered to this Mac's daemon, and what
+/// plugins ask the user.
 @MainActor
 final class Extensions {
     static let shared = Extensions()
@@ -24,35 +25,64 @@ final class Extensions {
         var args: String? = nil
     }
 
+    private struct HostState {
+        var available = false
+        var actions: [Action] = []
+        var bindings: [Binding] = []
+        /// Bumped with every connection to this host's daemon: an answer to a question of an
+        /// earlier one is not sent (its ids may name another plugin's question now).
+        var connection = 0
+        var refreshQueued = false
+        /// Reads of the actions that failed in a row, for a bounded retry.
+        var refreshFailures = 0
+    }
+
+    private var hosts: [HostId: HostState] = [:]
+    /// The host whose pane currently holds focus; drives which host's actions/bindings populate
+    /// the Commands menu and palette.
+    private(set) var activeHost: HostId = localHost
+
     /// This Mac's daemon answers the extension API (an older one does not: the Commands menu
     /// then comes from `[[commands]]` in the config file).
-    private(set) var available = false
-    private(set) var actions: [Action] = []
-    private(set) var bindings: [Binding] = []
+    var available: Bool { hosts[localHost]?.available ?? false }
+    var actions: [Action] { hosts[localHost]?.actions ?? [] }
+    var bindings: [Binding] { hosts[localHost]?.bindings ?? [] }
+
+    func isAvailable(for host: HostId) -> Bool { hosts[host]?.available ?? false }
+    func actions(for host: HostId) -> [Action] { hosts[host]?.actions ?? [] }
+    func bindings(for host: HostId) -> [Binding] { hosts[host]?.bindings ?? [] }
+
+    func hasAction(_ name: String, on host: HostId) -> Bool {
+        hosts[host]?.actions.contains { $0.name == name && $0.source != "Thurm.app" } ?? false
+    }
+
+    /// Switches the active host whose plugin actions and bindings lead the menus.
+    func setActiveHost(_ host: HostId) {
+        guard host != activeHost else { return }
+        activeHost = host
+        if self === Extensions.shared {
+            SessionManager.shared.applyKeys()
+        }
+    }
+
     /// The names of the app's own actions: menu items with a `[keybindings]` name, which the
-    /// daemon lists as the app's (a name the config or a plugin has is theirs).
+    /// local daemon lists as the app's (a name the config or a plugin has is theirs).
     private(set) var appActions: Set<String> = []
     /// Every name the app could offer: those not offered because they were taken are offered
     /// once they are free again.
     private var menuActions: Set<String> = []
     /// An offer of the app's actions is under way (or being retried).
     private var registering = false
-    /// The question a plugin asked that shows now: how to answer it (nothing, when it is
-    /// taken down for another) and how to take it down; `pick` for the palette, which goes
-    /// with the app's focus.
-    private var shown: (id: UInt64, pick: Bool, cancel: () -> Void, dismiss: () -> Void)?
-    /// Bumped with every connection to the daemon: an answer to a question of an earlier one
-    /// is not sent (its ids may name another plugin's question now).
-    private var connection = 0
+    /// The question a plugin asked that shows now: which host asked it, how to answer it
+    /// (nothing, when it is taken down for another), and how to take it down; `pick` for the
+    /// palette, which goes with the app's focus.
+    private var shown: (host: HostId, id: UInt64, pick: Bool, cancel: () -> Void, dismiss: () -> Void)?
     private var resignObserver: NSObjectProtocol?
-    private var refreshQueued = false
-    /// Reads of the actions that failed in a row, for a bounded retry.
-    private var refreshFailures = 0
     /// App actions that only a person at the Mac may take: never offered to plugins or the CLI.
     static let personalActions: Set<String> = ["secure_keyboard_entry"]
     /// A question that came while the app was in the background: it shows once the user
     /// brings the app forward (the Dock icon bounces for it), not before.
-    private var pending: [String: Any]?
+    private var pending: (host: HostId, req: [String: Any])?
     private var activeObserver: NSObjectProtocol?
     /// Forwards being opened or closed for plugins, and who has which.
     private var forwardRequests = ForwardRequests()
@@ -74,6 +104,8 @@ final class Extensions {
     var forwardRequestDone: ((UInt64) -> Void)?
     /// Takes `ui.reply` payloads in place of the daemon (tests).
     var uiReplies: (([String: Any]) -> Void)?
+    /// Host-aware `ui.reply` sink for multi-host tests.
+    var uiHostReplies: ((HostId, [String: Any]) -> Void)?
     /// Whether the app is treated as active when presenting plugin UI requests (tests).
     var isAppActive: () -> Bool = { NSApp.isActive }
     /// Overrides alert presentation (`beginSheetModal` / `runModal`) in tests.
@@ -83,35 +115,58 @@ final class Extensions {
     /// Aborts the current application modal session (tests).
     var abortModal: () -> Void = { NSApp.abortModal() }
 
+    private func hostConnection(_ host: HostId) -> Int {
+        hosts[host]?.connection ?? 0
+    }
+
+    private func sendUiReply(_ host: HostId, _ payload: [String: Any]) {
+        if let uiHostReplies {
+            uiHostReplies(host, payload)
+        } else if let uiReplies {
+            uiReplies(payload)
+        } else {
+            call("ui.reply", payload, host: host)
+        }
+    }
+
     // MARK: Calling the daemon
 
-    /// Calls `method` with `params`; `completion` gets the result, or the error.
-    func call(_ method: String, _ params: Any? = nil, timeout: TimeInterval = 10,
-              completion: ((Any?, String?) -> Void)? = nil) {
+    /// Calls `method` with `params` on `host`; `completion` gets the result, or the error.
+    func call(_ method: String, _ params: Any? = nil, host: HostId = localHost,
+              timeout: TimeInterval = 10, completion: ((Any?, String?) -> Void)? = nil) {
         let text = params.map { JSON.encode($0) } ?? ""
-        Core.shared.requestAsync(object: ["Ext": ["method": method, "params": text]], timeout: timeout) { resp in
+        Core.shared.requestAsync(object: ["Ext": ["method": method, "params": text]],
+                                 host: host, timeout: timeout) { resp in
             let dict = resp as? [String: Any]
             if let e = dict.flatMap({ jsonString($0["error"]) }) {
                 completion?(nil, e)
             } else if let result = dict.flatMap({ jsonString($0["Text"]) }) {
                 completion?(JSON.decode(result), nil)
             } else {
-                completion?(nil, resp == nil ? "Thurm's daemon is not connected" : "unexpected answer")
+                let offline = host == localHost
+                    ? "Thurm's daemon is not connected"
+                    : "Thurm's daemon on \(host) is not connected"
+                completion?(nil, resp == nil ? offline : "unexpected answer")
             }
         }
     }
 
-    /// After (re)connecting to this Mac's daemon: offer it the app's actions, read its own.
-    func connected() {
-        invalidateQuestions()
-        registering = false
-        registerAppActions()
-        refresh()
-        // Only a list read: one that failed would say this app has no forwards.
-        if let list = Extensions.forwardList(Core.shared.remoteCall(["op": "forward_list"])) {
-            reportForwards(list, change: nil)
+    /// After (re)connecting to `host`'s daemon: read its actions (and, for this Mac's daemon,
+    /// offer the app's actions and replay forwards/ports).
+    func connected(host: HostId = localHost) {
+        invalidateQuestions(for: host)
+        if host == localHost {
+            registering = false
+            registerAppActions()
+            refresh(host: localHost)
+            // Only a list read: one that failed would say this app has no forwards.
+            if let list = Extensions.forwardList(Core.shared.remoteCall(["op": "forward_list"])) {
+                reportForwards(list, change: nil)
+            }
+            sendRemotePortsAgain()
+        } else {
+            refresh(host: host)
         }
-        sendRemotePortsAgain()
     }
 
     /// Sends every remote list kept to the daemon just connected to: one it had already as
@@ -123,55 +178,76 @@ final class Extensions {
         }
     }
 
-    /// The connection to this Mac's daemon is gone: its questions go, unanswered, and so do
-    /// its actions and keys: the menus fall back on the file's [[commands]] until a daemon says
-    /// what it has (an older one says nothing).
-    func disconnected() {
-        invalidateQuestions()
-        refreshFailures = 0
-        let had = available || !actions.isEmpty || !bindings.isEmpty
-        available = false
-        actions = []
-        bindings = []
-        appActions = []
-        if had { SessionManager.shared.applyKeys() }
+    /// The connection to `host`'s daemon is gone: its questions go, unanswered, and so do
+    /// its actions and keys.
+    func disconnected(host: HostId = localHost) {
+        invalidateQuestions(for: host)
+        let prev = hosts[host]
+        let had = prev.map { $0.available || !$0.actions.isEmpty || !$0.bindings.isEmpty } ?? false
+        var state = prev ?? HostState()
+        state.available = false
+        state.actions = []
+        state.bindings = []
+        state.refreshQueued = false
+        state.refreshFailures = 0
+        hosts[host] = state
+        if host == localHost {
+            appActions = []
+        }
+        if had && (host == localHost || host == activeHost) && self === Extensions.shared {
+            SessionManager.shared.applyKeys()
+        }
     }
 
-    private func invalidateQuestions() {
-        connection += 1
-        pending = nil
-        forwardRequests.cancelAll()
-        if let s = shown {
+    private func invalidateQuestions(for host: HostId) {
+        hosts[host, default: HostState()].connection += 1
+        if pending?.host == host {
+            pending = nil
+        }
+        if host == localHost {
+            forwardRequests.cancelAll()
+        }
+        if let s = shown, s.host == host {
             shown = nil
             s.dismiss()
         }
     }
 
-    /// Reads the actions and key bindings again, and applies them to the menus.
-    func refresh() {
-        let asked = connection
-        call("actions.list") { value, error in
+    /// Reads `host`'s actions and key bindings again, and applies them to the menus when relevant.
+    func refresh(host: HostId = localHost) {
+        let asked = hostConnection(host)
+        call("actions.list", host: host) { value, error in
             // An answer from an earlier connection says nothing of the daemon there is now.
-            guard self.connection == asked else { return }
+            guard self.hostConnection(host) == asked else { return }
             guard error == nil, let list = value as? [String: Any] else {
                 // A daemon without the API: the Commands menu comes from the file. Any other
                 // failure (a timeout, a reconnect) keeps what the menus have, and tries again.
-                let unsupported = error.map { $0.contains("no actions or plugins") || $0.contains("unknown") } ?? false
+                let unsupported = error.map {
+                    $0.contains("no actions or plugins") || $0.contains("unknown")
+                } ?? false
                 if unsupported {
-                    self.refreshFailures = 0
-                    if self.available {
-                        self.available = false
-                        SessionManager.shared.applyKeys()
+                    self.hosts[host, default: HostState()].refreshFailures = 0
+                    if self.hosts[host]?.available == true {
+                        self.hosts[host]?.available = false
+                        if (host == localHost || host == self.activeHost) && self === Extensions.shared {
+                            SessionManager.shared.applyKeys()
+                        }
                     }
-                } else if self.refreshFailures < 5 {
-                    self.refreshFailures += 1
-                    DispatchQueue.main.asyncAfter(deadline: .now() + Double(self.refreshFailures)) {
-                        MainActor.assumeIsolated { self.refresh() }
+                } else {
+                    let failures = (self.hosts[host]?.refreshFailures ?? 0) + 1
+                    if failures <= 5 {
+                        self.hosts[host, default: HostState()].refreshFailures = failures
+                        DispatchQueue.main.asyncAfter(deadline: .now() + Double(failures)) {
+                            MainActor.assumeIsolated {
+                                guard self.hostConnection(host) == asked else { return }
+                                self.refresh(host: host)
+                            }
+                        }
                     }
                 }
                 return
             }
-            self.refreshFailures = 0
+            self.hosts[host, default: HostState()].refreshFailures = 0
             let actions = (list["actions"] as? [[String: Any]] ?? []).compactMap { a -> Action? in
                 guard let name = jsonString(a["name"]) else { return nil }
                 let keywords = (a["keywords"] as? [Any] ?? []).compactMap(jsonString)
@@ -186,32 +262,43 @@ final class Extensions {
                 let args = b["args"].flatMap { $0 is NSNull ? nil : JSON.encode($0) }
                 return Binding(key: key, action: action, args: args)
             }
-            // The app's actions are those the daemon lists as the app's: a config reload or a
-            // plugin can take a name over, and where a key goes follows.
-            let owned = Set(actions.filter { $0.source == "Thurm.app" }.map(\.name))
-            let changed = !self.available || actions != self.actions || bindings != self.bindings
-                || owned != self.appActions
-            self.load(actions: actions, bindings: bindings, appActions: owned)
-            if changed { SessionManager.shared.applyKeys() }
-            // Names of the app's that were taken and are free again (a plugin that had one
-            // left): offer them now.
-            let listed = Set(actions.map(\.name))
-            if !self.registering, !self.menuActions.subtracting(listed).isEmpty {
-                self.registerAppActions()
+            let prev = self.hosts[host] ?? HostState()
+            if host == localHost {
+                // The app's actions are those the local daemon lists as the app's: a config reload
+                // or a plugin can take a name over, and where a key goes follows.
+                let owned = Set(actions.filter { $0.source == "Thurm.app" }.map(\.name))
+                let changed = !prev.available || actions != prev.actions || bindings != prev.bindings
+                    || owned != self.appActions
+                self.load(host: localHost, actions: actions, bindings: bindings, appActions: owned)
+                if changed && self === Extensions.shared { SessionManager.shared.applyKeys() }
+                // Names of the app's that were taken and are free again (a plugin that had one
+                // left): offer them now.
+                let listed = Set(actions.map(\.name))
+                if !self.registering, !self.menuActions.subtracting(listed).isEmpty {
+                    self.registerAppActions()
+                }
+            } else {
+                let changed = !prev.available || actions != prev.actions || bindings != prev.bindings
+                self.load(host: host, actions: actions, bindings: bindings)
+                if changed && host == self.activeHost && self === Extensions.shared {
+                    SessionManager.shared.applyKeys()
+                }
             }
         }
     }
 
-    /// Takes the daemon's actions and bindings (and, for tests, the app's action names).
-    func load(actions: [Action], bindings: [Binding], appActions: Set<String>? = nil) {
-        available = true
-        self.actions = actions
-        self.bindings = bindings
-        if let appActions { self.appActions = appActions }
+    /// Takes a host daemon's actions and bindings (and, for tests, the local app's action names).
+    func load(host: HostId = localHost, actions: [Action], bindings: [Binding], appActions: Set<String>? = nil) {
+        var state = hosts[host] ?? HostState()
+        state.available = true
+        state.actions = actions
+        state.bindings = bindings
+        hosts[host] = state
+        if host == localHost, let appActions { self.appActions = appActions }
     }
 
-    /// Offers the main menu's named items to the daemon, so plugins, scripts and `thurm action
-    /// run` can use them (`split_down`, `new_tab`...).
+    /// Offers the main menu's named items to this Mac's daemon, so plugins, scripts and
+    /// `thurm action run` can use them (`split_down`, `new_tab`...).
     private func registerAppActions(attempt: Int = 0) {
         let (seen, list) = NSApp.mainMenu.map(Extensions.offers(in:)) ?? ([], [])
         menuActions = seen
@@ -222,15 +309,15 @@ final class Extensions {
         registering = true
         // A name the config or a plugin uses already stays theirs: the others are offered
         // (the daemon refuses a whole list with a taken name in it).
-        let asked = connection
-        call("actions.list") { value, error in
-            guard self.connection == asked else { return }
+        let asked = hostConnection(localHost)
+        call("actions.list", host: localHost) { value, error in
+            guard self.hostConnection(localHost) == asked else { return }
             // Without the list, which names are free is unknown: try again a little later.
             guard error == nil, value is [String: Any] else {
                 if attempt < 5 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + Double(attempt + 1)) {
                         MainActor.assumeIsolated {
-                            guard self.connection == asked else { return }
+                            guard self.hostConnection(localHost) == asked else { return }
                             self.registerAppActions(attempt: attempt + 1)
                         }
                     }
@@ -249,15 +336,15 @@ final class Extensions {
                 tlog("app action \(name) not offered: the name is taken")
             }
             let offered = seen.subtracting(taken)
-            self.call("actions.register", ["actions": free]) { _, error in
-                guard self.connection == asked else { return }
+            self.call("actions.register", ["actions": free], host: localHost) { _, error in
+                guard self.hostConnection(localHost) == asked else { return }
                 // The app's names are those the daemon took: until then (or if it refused
                 // them) a key bound to one is not routed to the app.
                 let now: Set<String> = error == nil ? offered : []
                 if now != self.appActions {
                     self.appActions = now
                     // Which names are the app's decides where a key goes: build the menus again.
-                    if self.available { SessionManager.shared.applyKeys() }
+                    if self.available && self === Extensions.shared { SessionManager.shared.applyKeys() }
                 }
                 guard let error else {
                     self.registering = false
@@ -266,7 +353,7 @@ final class Extensions {
                 if attempt < 5 {
                     DispatchQueue.main.asyncAfter(deadline: .now() + Double(attempt + 1)) {
                         MainActor.assumeIsolated {
-                            guard self.connection == asked else { return }
+                            guard self.hostConnection(localHost) == asked else { return }
                             self.registerAppActions(attempt: attempt + 1)
                         }
                     }
@@ -301,9 +388,68 @@ final class Extensions {
         return (seen, list)
     }
 
-    /// What the menus are built from: `[keybindings]` with the daemon's bindings of the app's
-    /// own actions added, and the Commands menu's entries with their keys.
-    func menuInput(keybindings: [String: String], commands: [UserCommand]) -> ([String: String], [UserCommand]) {
+    /// What the menus are built from: `[keybindings]` with this Mac's daemon bindings of the app's
+    /// own actions added, and the Commands menu's entries with their keys for `host` (defaulting
+    /// to `activeHost`). When `host` is a connected remote host that supports extensions, its
+    /// actions and bindings lead, and non-shadowed local actions remain available as fallbacks.
+    func menuInput(keybindings: [String: String], commands: [UserCommand],
+                   host: HostId? = nil) -> ([String: String], [UserCommand]) {
+        let targetHost = host ?? activeHost
+        let (keys, localEntries) = localMenuInput(keybindings: keybindings, commands: commands)
+        guard targetHost != localHost, let remote = hosts[targetHost], remote.available else {
+            return (keys, localEntries)
+        }
+        let remoteActions = remote.actions.filter { $0.source != "Thurm.app" }
+        let remoteKnown = Dictionary(remoteActions.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
+        var remoteShownKey: [String: String] = [:]
+        var remoteExtra: [UserCommand] = []
+        for b in remote.bindings {
+            guard let action = remoteKnown[b.action] else { continue }
+            if b.args == nil, remoteShownKey[b.action] == nil, !action.hidden {
+                remoteShownKey[b.action] = b.key
+            } else {
+                remoteExtra.append(UserCommand(name: b.action, key: b.key, title: action.title,
+                                               hidden: true, args: b.args, host: targetHost))
+            }
+        }
+        let remoteVisible = remoteActions
+            .filter { !$0.hidden }
+            .map { UserCommand(name: $0.name, key: remoteShownKey[$0.name] ?? "", title: $0.title,
+                               description: $0.description, category: $0.category,
+                               keywords: $0.keywords, host: targetHost) }
+        let remoteEntries = remoteVisible + remoteExtra
+
+        let remoteNames = Set(remoteActions.map(\.name))
+        let remotePluginSources = Set(remoteActions.map(\.source).filter {
+            $0.hasPrefix("plugin:") && $0 != "plugin:init"
+        })
+        let localSourceByName = Dictionary(
+            (hosts[localHost]?.actions ?? []).map { ($0.name, $0.source) },
+            uniquingKeysWith: { a, _ in a }
+        )
+        let remoteChords = Set(remoteEntries.compactMap { MainMenu.normalizedChord($0.key) })
+        var keptLocal: [UserCommand] = []
+        for var entry in localEntries {
+            if remoteNames.contains(entry.name) { continue }
+            if let src = localSourceByName[entry.name], remotePluginSources.contains(src) {
+                continue
+            }
+            if let chord = MainMenu.normalizedChord(entry.key), remoteChords.contains(chord) {
+                if entry.hidden { continue }
+                entry = UserCommand(name: entry.name, key: "", title: entry.title,
+                                    description: entry.description, category: entry.category,
+                                    hidden: false, args: entry.args, keywords: entry.keywords,
+                                    host: localHost)
+            } else {
+                entry.host = localHost
+            }
+            keptLocal.append(entry)
+        }
+        return (keys, remoteEntries + keptLocal)
+    }
+
+    private func localMenuInput(keybindings: [String: String],
+                                commands: [UserCommand]) -> ([String: String], [UserCommand]) {
         guard available else { return (keybindings, commands) }
         var keys = keybindings
         // An action's visible entry takes its first key without arguments; every other key
@@ -341,58 +487,66 @@ final class Extensions {
         return (keys, entries + extra)
     }
 
-    /// Runs action `name` for the focused pane, with `args` (JSON) when a key gives some;
-    /// `completion` gets the error, if any.
-    /// `noPane`: the focus is on no pane of this Mac's daemon (another host's), so the action
-    /// gets none rather than the daemon's own focused one.
+    /// Runs action `name` on `host` for the focused pane, with `args` (JSON) when a key gives
+    /// some; `completion` gets the error, if any.
+    /// `noPane`: the focus is on no pane of `host`'s daemon, so the action gets none rather than
+    /// the daemon's own focused one.
     /// `context`: what the action learns of where it runs (`remote`, `selection`, `file`).
     func run(_ name: String, args: String? = nil, pane: UInt64?, noPane: Bool = false,
-             context: [String: Any] = [:], completion: @escaping (String?) -> Void) {
+             context: [String: Any] = [:], host: HostId = localHost,
+             completion: @escaping (String?) -> Void) {
         var params: [String: Any] = ["name": name, "pane": pane.map { $0 as Any } ?? NSNull()]
         if noPane { params["no_pane"] = true }
         params.merge(context) { mine, _ in mine }
         if let args, let value = JSON.decode(args) { params["args"] = value }
         // An action may ask the user, or run a while: the answer can take long.
-        call("actions.run", params, timeout: 30 * 60) { _, e in
+        call("actions.run", params, host: host, timeout: 30 * 60) { _, e in
             completion(e)
         }
     }
 
     // MARK: What the daemon says
 
-    /// An `Ext` event from this Mac's daemon: `{name, payload}` with the payload as JSON text.
-    func handle(_ event: [String: Any]) {
+    /// An `Ext` event from `host`'s daemon: `{name, payload}` with the payload as JSON text.
+    func handle(_ event: [String: Any], host: HostId = localHost) {
         guard let name = jsonString(event["name"]) else { return }
         let payload = jsonString(event["payload"]).flatMap { JSON.decode($0) } as? [String: Any] ?? [:]
         switch name {
         case "actions.changed":
             // They come in bursts, one per action a plugin adds.
-            guard !refreshQueued else { return }
-            refreshQueued = true
+            guard hosts[host]?.refreshQueued != true else { return }
+            hosts[host, default: HostState()].refreshQueued = true
+            let asked = hostConnection(host)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 MainActor.assumeIsolated {
-                    self.refreshQueued = false
-                    self.refresh()
+                    guard self.hostConnection(host) == asked else { return }
+                    self.hosts[host]?.refreshQueued = false
+                    self.refresh(host: host)
                 }
             }
         case "action.invoke":
+            // Only this Mac's daemon holds the app's own menu actions.
+            guard host == localHost else { return }
             invoke(payload)
         case "ui.request":
             if jsonString(payload["kind"])?.hasPrefix("forward_") == true {
+                guard host == localHost else { return }
                 forwardRequest(payload)
             } else {
-                show(payload)
+                show(payload, host: host)
             }
         case "ui.cancel":
-            if let id = jsonUInt64(payload["id"]), let s = shown, s.id == id {
+            if let id = jsonUInt64(payload["id"]), let s = shown, s.host == host, s.id == id {
                 shown = nil
                 s.dismiss()
             }
-            if let id = jsonUInt64(payload["id"]), let p = pending, jsonUInt64(p["id"]) == id {
+            if let id = jsonUInt64(payload["id"]), let p = pending, p.host == host,
+               jsonUInt64(p.req["id"]) == id {
                 pending = nil
             }
-            if let id = jsonUInt64(payload["id"]) {
-                forwardRequests.cancel(.init(connection: connection, id: id))
+            if host == localHost, let id = jsonUInt64(payload["id"]) {
+                let conn = hosts[localHost]?.connection ?? 0
+                forwardRequests.cancel(.init(connection: conn, id: id))
             }
         default:
             break
@@ -497,10 +651,12 @@ final class Extensions {
     /// Takes the `ports.report`s in place of the daemon (tests): whether plugins heard it.
     var portsReported: (([String: Any]) -> Bool)?
 
-    /// The connection to `host` is gone: what it listed is no longer known.
+    /// The connection to `host` is gone: what it listed is no longer known, and its remote
+    /// actions and open UI prompts go too.
     func remoteHostDisconnected(_ host: HostId) {
         remotePorts.disconnected(host)
         call("ports.report", ["host": host, "gone": true])
+        disconnected(host: host)
     }
 
     /// The user opens a forward of `host` (a link, Forward Port…).
@@ -536,10 +692,10 @@ final class Extensions {
     /// browser too when the plugin said `browse`.
     private func forwardRequest(_ req: [String: Any]) {
         guard let id = jsonUInt64(req["id"]) else { return }
-        let asked = connection
+        let asked = hostConnection(localHost)
         let key = ForwardRequests.Key(connection: asked, id: id)
         let answer: @MainActor @Sendable (Any, String?) -> Void = { [weak self] result, error in
-            guard let self, self.connection == asked else { return }
+            guard let self, self.hostConnection(localHost) == asked else { return }
             var reply: [String: Any] = ["id": id, "result": result]
             if let error { reply["error"] = error }
             if let replies = self.forwardReplies {
@@ -666,19 +822,19 @@ final class Extensions {
         return nil
     }
 
-    /// Shows what a plugin asks for: a toast, a list to pick from, a line to type, or a yes/no.
-    private func show(_ req: [String: Any]) {
+    /// Shows what a plugin on `host` asks for: a toast, a list to pick from, a line to type, or a yes/no.
+    private func show(_ req: [String: Any], host: HostId = localHost) {
         guard let q = UIQuestion(req) else { return }
         let id = q.id
         let kind = q.kind
-        let pane = q.pane.map { PaneKey(localHost, $0) }
+        let pane = q.pane.map { PaneKey(host, $0) }
         if kind == "toast" {
             // Over the pane it names, if the app shows it; over the focused one when it names
             // none. Never over another pane than the one named.
             let view: TerminalView?
             if let pane {
                 view = SessionManager.shared.view(for: pane)
-                if view == nil { tlog("toast for pane \(pane.id), which this app doesn't show") }
+                if view == nil { tlog("toast for pane \(pane.host)#\(pane.id), which this app doesn't show") }
             } else {
                 view = SessionManager.shared.currentController?.content.focusedView
             }
@@ -688,23 +844,19 @@ final class Extensions {
         // The app in the background: the question waits until the user comes, rather than
         // taking the focus from what they are doing. One waits at a time.
         if !isAppActive() {
-            if let old = pending.flatMap(UIQuestion.init) {
-                if let uiReplies {
-                    uiReplies(old.reply(NSNull()))
-                } else {
-                    call("ui.reply", old.reply(NSNull()))
-                }
+            if let oldPending = pending, let old = UIQuestion(oldPending.req) {
+                sendUiReply(oldPending.host, old.reply(NSNull()))
             }
-            pending = req
+            pending = (host, req)
             NSApp.requestUserAttention(.informationalRequest)
             if activeObserver == nil {
                 activeObserver = NotificationCenter.default.addObserver(
                     forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
                 ) { [weak self] _ in
                     MainActor.assumeIsolated {
-                        guard let self, let req = self.pending else { return }
+                        guard let self, let p = self.pending else { return }
                         self.pending = nil
-                        self.show(req)
+                        self.show(p.req, host: p.host)
                     }
                 }
             }
@@ -718,19 +870,14 @@ final class Extensions {
         }
         var answered = false
         var cancelled = false
-        let asked = connection
+        let asked = hostConnection(host)
         let reply: (Any) -> Void = { [weak self] value in
             guard !answered && !cancelled else { return }
             answered = true
-            if self?.shown?.id == id { self?.shown = nil }
+            if let s = self?.shown, s.host == host, s.id == id { self?.shown = nil }
             // Not to a daemon that came since: the id may be another plugin's question there.
-            guard let self, self.connection == asked else { return }
-            let payload = q.reply(value)
-            if let uiReplies = self.uiReplies {
-                uiReplies(payload)
-            } else {
-                self.call("ui.reply", payload)
-            }
+            guard let self, self.hostConnection(host) == asked else { return }
+            self.sendUiReply(host, q.reply(value))
         }
         let window = Extensions.questionWindow()
         let title = q.title
@@ -742,7 +889,7 @@ final class Extensions {
                 }
             }
             let placeholder = q.placeholder.isEmpty ? (title.isEmpty ? "Pick one…" : title) : q.placeholder
-            shown = (id, true, { reply(NSNull()) }, {
+            shown = (host, id, true, { reply(NSNull()) }, {
                 cancelled = true
                 CommandPalette.shared.close()
             })
@@ -771,7 +918,7 @@ final class Extensions {
             let alert = NSAlert()
             alert.messageText = title
             // Before it shows: a modal alert answers before `present` returns.
-            shown = (id, false, { reply(NSNull()) }, { [weak self, weak alert] in
+            shown = (host, id, false, { reply(NSNull()) }, { [weak self, weak alert] in
                 cancelled = true
                 guard let self, let alert else { return }
                 if let parent = alert.window.sheetParent {

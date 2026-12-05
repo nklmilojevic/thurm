@@ -102,8 +102,7 @@ extension SessionManager {
                 handleExternalRemoteLayoutChanged(host: host)
             }
         case "Ext":
-            // A remote daemon's plugins ask its own users.
-            if host == localHost, let dict { Extensions.shared.handle(dict) }
+            if let dict { Extensions.shared.handle(dict, host: host) }
         case "ConfigReloaded":
             // A remote daemon's config is its own business.
             if host == localHost { reloadConfig(notifyDaemon: false) }

@@ -11,7 +11,8 @@ use thurm_proto::{
     AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
     CAP_AGENT_ACTIVITY, CAP_AGENT_INTERRUPT, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF,
     CAP_GIT_DIFF_SCOPES, CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PANE_TITLES,
-    CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS, CAP_PUSH_RULES, CAP_PUSH_START, CAPABILITIES,
+    CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS, CAP_PUSH_RULES, CAP_PUSH_START, CAP_REMOTE_EXT_UI,
+    CAPABILITIES,
     Envelope, Event, GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, GitInfo,
     PaneActivity, PaneInfo, PaneSize, PaneTitles, PermissionAction, ProcessInfo, ProgramMatch,
     ProgramRecord, ProgramState, Progress, ProgressState, PushRules, Request, Response,
@@ -1224,8 +1225,10 @@ fn layout_sync_and_ui_window_wire_and_json_contract() {
 fn mobile_ext_ui_and_forwards_wire_and_capability_contract() {
     assert_eq!(CAP_MOBILE_EXT_UI, "mobile-ext-ui");
     assert_eq!(CAP_MOBILE_EXT_FORWARDS, "mobile-ext-forwards");
+    assert_eq!(CAP_REMOTE_EXT_UI, "remote-ext-ui");
     assert!(!CAPABILITIES.contains(&CAP_MOBILE_EXT_UI));
     assert!(!CAPABILITIES.contains(&CAP_MOBILE_EXT_FORWARDS));
+    assert!(!CAPABILITIES.contains(&CAP_REMOTE_EXT_UI));
 
     let toast = ext::UiRequest::Toast {
         id: 1,
