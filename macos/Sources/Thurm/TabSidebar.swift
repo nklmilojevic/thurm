@@ -283,6 +283,7 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
 
     override func viewDidDisappear() {
         super.viewDidDisappear()
+        usage.dismissCard()
         syncAgeTimer()
     }
 
@@ -321,6 +322,9 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
     }
 
     func syncAgeTimer() {
+        let hidden = !isViewLoaded || observedWindowIsClosing || view.window?.isVisible != true
+            || view.isHiddenOrHasHiddenAncestor || (parent as? TabSplitViewController)?.sidebarCollapsed == true
+        if hidden { usage.dismissCard() }
         let shouldRun = TabSidebarModel.shouldRunAgeTimer(
             viewLoaded: isViewLoaded,
             windowClosing: observedWindowIsClosing,

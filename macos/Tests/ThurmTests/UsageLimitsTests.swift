@@ -98,10 +98,11 @@ final class UsageLimitsTests: XCTestCase {
         XCTAssertEqual(rows.map(\.provider), [.claude, .codex])
         XCTAssertEqual(rows.map(\.gauges), [[], []])
         XCTAssertTrue(rows[0].stale)
-        XCTAssertTrue(rows[0].tooltip.contains("No Claude Code sign-in found"))
-        XCTAssertTrue(rows[0].tooltip.hasSuffix("Click to refresh"))
+        XCTAssertNil(rows[0].tightestLeft)
+        XCTAssertEqual(rows[0].problem, "No Claude Code sign-in found")
         XCTAssertFalse(rows[1].stale, "not read yet")
-        XCTAssertTrue(rows[1].tooltip.contains("No usage known yet"))
+        XCTAssertTrue(rows[1].windows.isEmpty)
+        XCTAssertNil(rows[1].problem)
         let codexOnly = UsagePanel.models(selected: [.codex], reports: [.claude: signedOut], now: now)
         XCTAssertEqual(codexOnly.map(\.provider), [.codex])
         XCTAssertTrue(UsagePanel.models(selected: [], reports: [.claude: signedOut], now: now).isEmpty)
@@ -115,10 +116,17 @@ final class UsageLimitsTests: XCTestCase {
                                  updated: now, problem: "Anthropic answered 500")
         let m = UsageRowModel(provider: .claude, report: report, now: now)
         XCTAssertEqual(m.gauges, [.init(label: "5h", left: 37), .init(label: "wk", left: 82)])
+        XCTAssertEqual(m.tightestLeft, 37)
+        XCTAssertEqual(m.updatedText, "just now")
+        XCTAssertEqual(m.windows.count, 2)
+        XCTAssertEqual(m.windows[0].title, "5-hour")
+        XCTAssertEqual(m.windows[0].left, 37)
+        XCTAssertEqual(m.windows[0].resetText, "resets in 1h")
+        XCTAssertEqual(m.windows[1].title, "Weekly")
+        XCTAssertEqual(m.windows[1].left, 82)
+        XCTAssertNil(m.windows[1].resetText)
         XCTAssertTrue(m.stale)
-        XCTAssertTrue(m.tooltip.hasPrefix("Claude\n5-hour: 37% left, resets "))
-        XCTAssertTrue(m.tooltip.contains("Weekly: 82% left"))
-        XCTAssertTrue(m.tooltip.contains("Anthropic answered 500"))
+        XCTAssertEqual(m.problem, "Anthropic answered 500")
     }
 
     func testEmptyConfigDirAndCodexHomeFallBackToHomeDefaults() {
@@ -208,11 +216,18 @@ final class UsageLimitsTests: XCTestCase {
         let report = UsageReport(windows: parsed.windows, groups: parsed.groups, updated: now, problem: nil)
         let row = UsageRowModel(provider: .agy, report: report, now: now)
         XCTAssertEqual(row.gauges, [.init(label: "5h", left: 75), .init(label: "wk", left: 48)])
-        XCTAssertTrue(row.tooltip.hasPrefix("Antigravity\n"))
-        XCTAssertTrue(row.tooltip.contains("Gemini Models — 5-hour: 91% left"))
-        XCTAssertTrue(row.tooltip.contains("Gemini Models — Weekly: 48% left"))
-        XCTAssertTrue(row.tooltip.contains("Claude and GPT models — 5-hour: 75% left"))
-        XCTAssertTrue(row.tooltip.contains("Claude and GPT models — Weekly: 100% left"))
+        XCTAssertEqual(row.tightestLeft, 48)
+        XCTAssertEqual(row.groups.count, 2)
+        XCTAssertEqual(row.groups[0].name, "Gemini Models")
+        XCTAssertEqual(row.groups[0].windows.map(\.title), ["5-hour", "Weekly"])
+        XCTAssertEqual(row.groups[0].windows.map(\.left), [91, 48])
+        XCTAssertNotNil(row.groups[0].windows[0].resetText)
+        XCTAssertNotNil(row.groups[0].windows[1].resetText)
+        XCTAssertEqual(row.groups[1].name, "Claude and GPT models")
+        XCTAssertEqual(row.groups[1].windows.map(\.title), ["5-hour", "Weekly"])
+        XCTAssertEqual(row.groups[1].windows.map(\.left), [75, 100])
+        XCTAssertNotNil(row.groups[1].windows[0].resetText)
+        XCTAssertNil(row.groups[1].windows[1].resetText)
     }
 
     func testAgyUsageRejectsErrorsAndMalformedPayloads() {
@@ -271,5 +286,184 @@ final class UsageLimitsTests: XCTestCase {
     func testUsagePanelHasNoSeparatorBox() {
         let panel = UsagePanel()
         XCTAssertFalse(panel.subviews.contains { $0 is NSBox })
+    }
+
+    func testResetAndUpdatedFormatting() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertNil(UsageRowModel.formatReset(at: now.addingTimeInterval(-1), now: now))
+        XCTAssertNil(UsageRowModel.formatReset(at: now, now: now))
+        XCTAssertEqual(UsageRowModel.formatReset(at: now.addingTimeInterval(30), now: now), "resets soon")
+        XCTAssertEqual(UsageRowModel.formatReset(at: now.addingTimeInterval(45 * 60), now: now), "resets in 45m")
+        XCTAssertEqual(UsageRowModel.formatReset(at: now.addingTimeInterval(2 * 3600), now: now), "resets in 2h")
+        XCTAssertEqual(UsageRowModel.formatReset(at: now.addingTimeInterval(2 * 3600 + 15 * 60), now: now), "resets in 2h 15m")
+        XCTAssertEqual(UsageRowModel.formatReset(at: now.addingTimeInterval(3 * 86400), now: now), "resets in 3d")
+        XCTAssertEqual(UsageRowModel.formatReset(at: now.addingTimeInterval(3 * 86400 + 8 * 3600), now: now), "resets in 3d 8h")
+
+        XCTAssertEqual(UsageRowModel.formatUpdated(at: now.addingTimeInterval(-10), now: now), "just now")
+        XCTAssertEqual(UsageRowModel.formatUpdated(at: now.addingTimeInterval(-5 * 60), now: now), "5m ago")
+        XCTAssertEqual(UsageRowModel.formatUpdated(at: now.addingTimeInterval(-2 * 3600), now: now), "2h ago")
+        XCTAssertEqual(UsageRowModel.formatUpdated(at: now.addingTimeInterval(-3 * 86400), now: now), "3d ago")
+    }
+
+    func testFoldedUsagePanelShowsCompactBadgesWithoutInlineLabels() {
+        let now = Date()
+        let models = [
+            UsageRowModel(provider: .claude,
+                          report: UsageReport(windows: [UsageWindow(minutes: 300, usedPercent: 5),
+                                                        UsageWindow(minutes: 10080, usedPercent: 6)],
+                                              updated: now),
+                          now: now),
+            UsageRowModel(provider: .agy,
+                          report: UsageReport(windows: [UsageWindow(minutes: 300, usedPercent: 6),
+                                                        UsageWindow(minutes: 10080, usedPercent: 56)],
+                                              updated: now),
+                          now: now),
+        ]
+        let config = AppConfig()
+        let panel = UsagePanel()
+        XCTAssertTrue(panel.isHidden)
+        XCTAssertEqual(panel.badgeCount, 0)
+
+        panel.apply(models: models, theme: config.theme, chrome: config.chrome, sidebarColor: config.sidebarColor)
+        XCTAssertFalse(panel.isHidden)
+        XCTAssertEqual(panel.badgeCount, 2)
+
+        func textFields(in view: NSView) -> [NSTextField] {
+            var found: [NSTextField] = []
+            if let field = view as? NSTextField { found.append(field) }
+            for sub in view.subviews { found += textFields(in: sub) }
+            return found
+        }
+        XCTAssertTrue(textFields(in: panel).isEmpty, "folded strip must not show inline percentage text")
+        XCTAssertEqual(panel.triggerView.accessibilityLabel(), "Usage limits: Claude 94% left, Antigravity 44% left")
+
+        panel.apply(models: [], theme: config.theme, chrome: config.chrome, sidebarColor: config.sidebarColor)
+        XCTAssertTrue(panel.isHidden)
+        XCTAssertEqual(panel.badgeCount, 0)
+    }
+
+    func testUsageCardPlacementPrefersAboveAndClampsToScreen() {
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let cardSize = NSSize(width: 280, height: 220)
+
+        // Normal bottom-left sidebar footer: sits directly above the pill, leading-aligned.
+        let bottomLeft = NSRect(x: 10, y: 12, width: 62, height: 30)
+        let above = UsageHoverCard.placement(anchor: bottomLeft, cardSize: cardSize, visibleFrame: visible)
+        XCTAssertEqual(above.minX, 10)
+        XCTAssertEqual(above.minY, bottomLeft.maxY + UsageHoverCard.spacing)
+
+        // Near right edge of screen: clamped horizontally within visibleFrame.
+        let rightEdge = NSRect(x: 1350, y: 12, width: 62, height: 30)
+        let clampedX = UsageHoverCard.placement(anchor: rightEdge, cardSize: cardSize, visibleFrame: visible)
+        XCTAssertEqual(clampedX.maxX, visible.maxX - 4)
+        XCTAssertEqual(clampedX.minY, rightEdge.maxY + UsageHoverCard.spacing)
+
+        // Near top edge of screen: falls back below the pill.
+        let nearTop = NSRect(x: 10, y: 800, width: 62, height: 30)
+        let below = UsageHoverCard.placement(anchor: nearTop, cardSize: cardSize, visibleFrame: visible)
+        XCTAssertEqual(below.maxY, nearTop.minY - UsageHoverCard.spacing)
+
+        // Too tall to fit above or below: falls back to the right of the pill.
+        let tightVisible = NSRect(x: 0, y: 0, width: 1440, height: 300)
+        let midAnchor = NSRect(x: 10, y: 130, width: 62, height: 30)
+        let beside = UsageHoverCard.placement(anchor: midAnchor, cardSize: cardSize, visibleFrame: tightVisible)
+        XCTAssertEqual(beside.minX, midAnchor.maxX + UsageHoverCard.spacing)
+        XCTAssertGreaterThanOrEqual(beside.minY, tightVisible.minY + 4)
+        XCTAssertLessThanOrEqual(beside.maxY, tightVisible.maxY - 4)
+    }
+
+    func testUsageHoverCardHoverPinAndToggleLifecycle() {
+        let now = Date()
+        let healthy = UsageRowModel(provider: .claude,
+                                    report: UsageReport(windows: [UsageWindow(minutes: 300, usedPercent: 10)],
+                                                        updated: now),
+                                    now: now)
+        let stale = UsageRowModel(provider: .codex,
+                                  report: UsageReport(windows: [], updated: nil, problem: "No Codex session yet"),
+                                  now: now)
+        XCTAssertFalse(UsageHoverCard.shouldRefreshOnPin([healthy]))
+        XCTAssertTrue(UsageHoverCard.shouldRefreshOnPin([healthy, stale]))
+
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 400, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let panel = UsagePanel()
+        let config = AppConfig()
+        panel.apply(models: [healthy, stale], theme: config.theme, chrome: config.chrome,
+                    sidebarColor: config.sidebarColor)
+        window.contentView?.addSubview(panel)
+        panel.frame = NSRect(x: 0, y: 8, width: 220, height: 34)
+        panel.layoutSubtreeIfNeeded()
+        let pill = panel.triggerView as! UsageTriggerPill
+
+        var refreshCount = 0
+        let card = UsageHoverCard(modelsProvider: { [healthy, stale] }, refreshAction: { refreshCount += 1 })
+        defer { card.dismiss() }
+
+        XCTAssertEqual(card.mode, .hidden)
+        XCTAssertFalse(card.isVisible)
+
+        // Hover preview shows card without triggering refresh.
+        card.showHoverPreview(for: pill)
+        XCTAssertEqual(card.mode, .hovering)
+        XCTAssertTrue(card.isVisible)
+        XCTAssertEqual(pill.cardMode, .hovering)
+        XCTAssertEqual(refreshCount, 0)
+
+        // Clicking while hovering upgrades to pinned and refreshes stale provider.
+        card.togglePin(pill)
+        XCTAssertEqual(card.mode, .pinned)
+        XCTAssertTrue(card.isVisible)
+        XCTAssertEqual(pill.cardMode, .pinned)
+        XCTAssertEqual(refreshCount, 1)
+
+        // Hover exit and hover-only dismiss do not close a pinned card.
+        card.hoverExit(pill)
+        card.dismissIfHovering()
+        XCTAssertEqual(card.mode, .pinned)
+        XCTAssertTrue(card.isVisible)
+
+        // Clicking again unpins and suppresses immediate hover reopen until pointer exits.
+        card.togglePin(pill)
+        XCTAssertEqual(card.mode, .hidden)
+        XCTAssertFalse(card.isVisible)
+        XCTAssertEqual(pill.cardMode, .hidden)
+        XCTAssertTrue(pill.suppressHoverUntilExit)
+
+        // Dismissing hover preview via dismissIfHovering closes it.
+        card.showHoverPreview(for: pill)
+        XCTAssertEqual(card.mode, .hovering)
+        card.dismissIfHovering()
+        XCTAssertEqual(card.mode, .hidden)
+        XCTAssertFalse(card.isVisible)
+    }
+
+    func testUsageCardViewRespectsWidthAndMaxHeightCap() {
+        let now = Date()
+        let groups = (1...6).map { i in
+            UsageGroup(name: "Model Group \(i)", windows: [
+                UsageWindow(minutes: 300, usedPercent: Double(i * 10), resetsAt: now.addingTimeInterval(3600)),
+                UsageWindow(minutes: 10080, usedPercent: Double(i * 12), resetsAt: now.addingTimeInterval(86400 * 3)),
+            ])
+        }
+        let models = [
+            UsageRowModel(provider: .claude,
+                          report: UsageReport(windows: [UsageWindow(minutes: 300, usedPercent: 5)], updated: now),
+                          now: now),
+            UsageRowModel(provider: .agy,
+                          report: UsageReport(windows: groups[0].windows, groups: groups, updated: now),
+                          now: now),
+            UsageRowModel(provider: .codex,
+                          report: UsageReport(windows: [], updated: nil, problem: "No Codex session yet"),
+                          now: now),
+        ]
+        let cardView = UsageCardView()
+        let chrome = AppConfig().chrome
+        let uncapped = cardView.show(models, chrome: chrome, maxHeight: 1200, preserveScroll: false)
+        XCTAssertEqual(uncapped.width, UsageCardView.width)
+        XCTAssertGreaterThan(uncapped.height, 260)
+
+        let capped = cardView.show(models, chrome: chrome, maxHeight: 240, preserveScroll: false)
+        XCTAssertEqual(capped.width, UsageCardView.width)
+        XCTAssertLessThanOrEqual(capped.height, 240)
     }
 }

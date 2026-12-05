@@ -159,6 +159,7 @@ final class UsageLimits {
         }
         lastTick = now
         if crossed { SessionManager.shared.refreshSidebars() }
+        UsageHoverCard.shared.refresh()
         let on = enabled
         if on.contains(.codex), !codexInFlight {
             codexInFlight = true
@@ -222,7 +223,7 @@ final class UsageLimits {
         case .notInstalled:
             agyNext = Date().addingTimeInterval(Self.agyBackoff)
             set(.agy, UsageReport(windows: [], updated: nil, problem:
-                "Antigravity CLI (`agy`) was not found on this Mac; install `agy`, then click to check again"))
+                "Antigravity CLI (`agy`) was not found on this Mac; install `agy`, then click Refresh to check again"))
         case .parsed(let windows, let groups):
             set(.agy, UsageReport(windows: windows, groups: groups, updated: Date(), problem: nil))
         case .failed(let problem, let backOff):
@@ -239,7 +240,7 @@ final class UsageLimits {
         case .signedOut:
             claudeNext = Date().addingTimeInterval(Self.claudeSignedOutInterval)
             set(.claude, UsageReport(windows: [], updated: nil, problem:
-                "No Claude Code sign-in found on this Mac; sign in with `claude`, then click to check again"))
+                "No Claude Code sign-in found on this Mac; sign in with `claude`, then click Refresh to check again"))
         case .windows(let windows):
             set(.claude, UsageReport(windows: windows, updated: Date(), problem: nil))
         case .failed(let problem, let backOff):
@@ -645,200 +646,5 @@ private extension Data {
             i = j
         }
         self.init(bytes)
-    }
-}
-
-// MARK: - Sidebar
-
-/// The bottom of the sidebar: a row per provider, a ring and what is left for each window.
-@MainActor
-final class UsagePanel: NSView {
-    private let stack = NSStackView()
-    private var shown: [UsageRowModel] = []
-    private var themed: Theme?
-    /// Holds the panel at no height while it is hidden.
-    private var collapsed: NSLayoutConstraint!
-
-    init() {
-        super.init(frame: .zero)
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 4
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
-        // Below the collapsed height, which wins while the panel is hidden.
-        let bottom = stack.bottomAnchor.constraint(equalTo: bottomAnchor)
-        bottom.priority = .defaultHigh
-        collapsed = heightAnchor.constraint(equalToConstant: 0)
-        NSLayoutConstraint.activate([
-            bottom,
-            collapsed,
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
-        ])
-        let click = NSClickGestureRecognizer(target: self, action: #selector(clicked))
-        addGestureRecognizer(click)
-        isHidden = true
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    @objc private func clicked() {
-        UsageLimits.shared.refreshNow()
-    }
-
-    func reload() {
-        let config = SessionManager.shared.config
-        let now = Date()
-        let models = Self.models(selected: config.sidebarUsage, reports: UsageLimits.shared.reports, now: now)
-        guard models != shown || config.theme != themed else { return }
-        shown = models
-        themed = config.theme
-        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for m in models {
-            stack.addArrangedSubview(UsageRow(m, chrome: config.chrome))
-        }
-        isHidden = models.isEmpty
-        collapsed.isActive = models.isEmpty
-    }
-
-    /// A row for every chosen provider, also before its first read and when it has nothing to
-    /// show, so there is a row to explain why and to click.
-    static func models(selected: Set<UsageProvider>, reports: [UsageProvider: UsageReport],
-                       now: Date) -> [UsageRowModel] {
-        UsageProvider.allCases.filter(selected.contains).map { p in
-            UsageRowModel(provider: p, report: reports[p] ?? UsageReport(windows: [], updated: nil), now: now)
-        }
-    }
-}
-
-/// What one row shows, compared to skip rebuilding a row that would look the same.
-struct UsageRowModel: Equatable, Sendable {
-    struct Gauge: Equatable, Sendable {
-        var label: String
-        var left: Int
-    }
-
-    var provider: UsageProvider
-    var gauges: [Gauge]
-    var stale: Bool
-    var tooltip: String
-
-    init(provider: UsageProvider, report: UsageReport, now: Date) {
-        self.provider = provider
-        gauges = report.windows.map { Gauge(label: $0.label, left: Int($0.leftPercent(at: now).rounded(.down))) }
-        stale = report.problem != nil
-        var lines = [provider.name]
-        let time = DateFormatter()
-        time.doesRelativeDateFormatting = true
-        time.dateStyle = .short
-        time.timeStyle = .short
-        if report.groups.count > 1 {
-            for group in report.groups where !group.windows.isEmpty {
-                let prefix = group.name.isEmpty ? "" : "\(group.name) — "
-                for w in group.windows {
-                    var line = "\(prefix)\(w.title): \(Int(w.leftPercent(at: now).rounded(.down)))% left"
-                    if let r = w.resetsAt, r > now { line += ", resets \(time.string(from: r))" }
-                    lines.append(line)
-                }
-            }
-        } else {
-            for w in report.windows {
-                var line = "\(w.title): \(Int(w.leftPercent(at: now).rounded(.down)))% left"
-                if let r = w.resetsAt, r > now { line += ", resets \(time.string(from: r))" }
-                lines.append(line)
-            }
-        }
-        if report.windows.isEmpty { lines.append("No usage known yet") }
-        if let updated = report.updated { lines.append("Updated \(time.string(from: updated))") }
-        if let problem = report.problem { lines.append(problem) }
-        lines.append("Click to refresh")
-        tooltip = lines.joined(separator: "\n")
-    }
-}
-
-@MainActor
-private final class UsageRow: NSStackView {
-    init(_ model: UsageRowModel, chrome: ChromePalette) {
-        super.init(frame: .zero)
-        orientation = .horizontal
-        spacing = 4
-        toolTip = model.tooltip
-        let logo = NSImageView(image: model.provider.icon.glyph(size: 12))
-        logo.contentTintColor = model.stale ? chrome.contentDisabled : chrome.contentSecondary
-        logo.setAccessibilityLabel(model.provider.name)
-        addArrangedSubview(logo)
-        setCustomSpacing(8, after: logo)
-        if model.gauges.isEmpty {
-            addArrangedSubview(Self.text("—", color: chrome.contentTertiary))
-        }
-        for (i, g) in model.gauges.enumerated() {
-            let color = model.stale ? chrome.contentDisabled : Self.color(left: g.left, chrome: chrome)
-            let ring = UsageRing(left: CGFloat(g.left) / 100, color: color, track: chrome.divider)
-            addArrangedSubview(ring)
-            let label = Self.text("\(g.label) \(g.left)%", color: model.stale ? chrome.contentDisabled
-                                    : g.left < 25 ? color : chrome.contentSecondary)
-            label.setAccessibilityLabel("\(model.provider.name) \(g.label): \(g.left)% left")
-            addArrangedSubview(label)
-            if i < model.gauges.count - 1 { setCustomSpacing(10, after: label) }
-        }
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    static func color(left: Int, chrome: ChromePalette) -> NSColor {
-        left < 10 ? chrome.danger : left < 25 ? chrome.warning : chrome.contentSecondary
-    }
-
-    private static func text(_ s: String, color: NSColor) -> NSTextField {
-        let label = NSTextField(labelWithString: s)
-        label.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
-        label.textColor = color
-        return label
-    }
-}
-
-/// A ring filled clockwise from the top by what is left.
-@MainActor
-final class UsageRing: NSView {
-    let left: CGFloat
-    private let color: NSColor
-    private let track: NSColor
-
-    init(left: CGFloat, color: NSColor, track: NSColor) {
-        self.left = min(1, max(0, left))
-        self.color = color
-        self.track = track
-        super.init(frame: NSRect(x: 0, y: 0, width: 11, height: 11))
-        setAccessibilityElement(false)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
-
-    override var intrinsicContentSize: NSSize { NSSize(width: 11, height: 11) }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let width: CGFloat = 2
-        let rect = bounds.insetBy(dx: width / 2, dy: width / 2)
-        let center = NSPoint(x: rect.midX, y: rect.midY)
-        let radius = rect.width / 2
-        track.setStroke()
-        let full = NSBezierPath(ovalIn: rect)
-        full.lineWidth = width
-        full.stroke()
-        guard left > 0 else { return }
-        let arc = NSBezierPath()
-        arc.appendArc(withCenter: center, radius: radius, startAngle: 90, endAngle: 90 - 360 * left, clockwise: true)
-        arc.lineWidth = width
-        arc.lineCapStyle = .round
-        color.setStroke()
-        arc.stroke()
     }
 }

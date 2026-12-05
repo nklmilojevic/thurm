@@ -579,6 +579,7 @@ final class TabHoverCard {
     }
 
     private func show() {
+        UsageHoverCard.shared.dismissIfHovering()
         guard let anchor, let window = anchor.window, let tab, !tab.isClosed,
               tab.windowController?.isClosed == false,
               let screen = window.screen ?? NSScreen.main else {
