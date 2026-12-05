@@ -268,9 +268,12 @@ by a small script that ships with it.
 hears `ports_changed` and opens a dev server in the browser when it starts
 listening, forwarding a remote host's port to this Mac first.
 [`examples/plugins/leaf`](https://github.com/nklmilojevic/thurm/tree/main/examples/plugins/leaf)
-integrates [Leaf](https://github.com/DeepanshuMishraa/leaf) into the command
-palette using dynamic OSC 7501 reader detection, `thurm.unaction`, and
-`allow_other` document picking.
+is **bundled natively** with Thurm and activates automatically whenever
+[Leaf](https://github.com/DeepanshuMishraa/leaf) is installed on the host
+(locally or on a connected remote host), using dynamic OSC 7501 reader
+detection, `thurm.unaction`, and `allow_other` document picking. Configure it
+under `[plugins.settings.leaf]`, disable it with `thurm plugin disable leaf`,
+or override it with your own copy in `~/.config/thurm/plugins/leaf`.
 
 `install` clones the repository into the plugins directory (the name drops a
 `thurm-` prefix; `--name` picks another). `disable` and `enable` change

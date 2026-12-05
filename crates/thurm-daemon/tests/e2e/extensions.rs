@@ -66,7 +66,7 @@ fn a_client_provides_an_action_another_runs() {
     let env = Env::new("ext-actions");
     std::fs::write(
         env.dir.join("config/config.toml"),
-        "[terminal]\nshell = [\"/bin/sh\"]\n\n[[commands]]\nname = \"Deploy\"\nexec = [\"true\"]\nkey = \"cmd+shift+d\"\n",
+        "[terminal]\nshell = [\"/bin/sh\"]\n\n[plugins]\ndisabled = [\"leaf\"]\n\n[[commands]]\nname = \"Deploy\"\nexec = [\"true\"]\nkey = \"cmd+shift+d\"\n",
     )
     .unwrap();
     let _d = env.start();
@@ -552,6 +552,11 @@ fn an_invocation_named_sets_the_depth() {
 #[test]
 fn init_lua_provides_actions_and_scripts_run() {
     let env = Env::new("ext-lua");
+    std::fs::write(
+        env.dir.join("config/config.toml"),
+        "[terminal]\nshell = [\"/bin/sh\"]\n[session]\nsnapshot_interval_secs = 1\n[plugins]\ndisabled = [\"leaf\"]\n",
+    )
+    .unwrap();
     let init = env.dir.join("config/init.lua");
     std::fs::write(
         &init,
@@ -3349,4 +3354,116 @@ thurm.action{
         other => panic!("expected Open split right, got {other:?}"),
     };
     assert_eq!(running.join().unwrap().unwrap(), json!(opened));
+}
+
+#[test]
+fn bundled_leaf_plugin_auto_activates_can_be_disabled_and_overridden() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. With a fake `leaf` executable (and nothing in config/plugins/), the bundled
+    //    `leaf` plugin starts automatically, reads `[plugins.settings.leaf]`, and registers its
+    //    actions.
+    let env = Env::new("ext-bundled-leaf");
+    let bin_dir = env.dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let fake_leaf = bin_dir.join("leaf");
+    std::fs::write(
+        &fake_leaf,
+        "#!/bin/sh\nif [ \"$1\" = \"ui\" ]; then echo dither; fi\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_leaf, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        env.dir.join("config/config.toml"),
+        format!(
+            "[terminal]\nshell = [\"/bin/sh\"]\n[session]\nsnapshot_interval_secs = 1\n[plugins.settings.leaf]\nbin = {:?}\n",
+            fake_leaf.display().to_string()
+        ),
+    )
+    .unwrap();
+
+    let _d = env.start();
+    let (c, _rx) = ext_client(&env, "e2e");
+
+    let list = until_plugins(&c, "bundled leaf running", |l| {
+        l.as_array().unwrap().iter().any(|p| {
+            p["name"] == "leaf"
+                && p["state"] == "running"
+                && p["actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == "leaf.open")
+        })
+    });
+    assert_eq!(plugin(&list, "leaf")["path"], "bundled:leaf");
+    assert_eq!(plugin(&list, "leaf")["kind"], "lua");
+    let actions = call(&c, method::ACTIONS_LIST, Value::Null).unwrap();
+    let ui_action = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "leaf.ui")
+        .expect("leaf.ui registered");
+    assert_eq!(ui_action["title"], "Dither UI ✓");
+
+    // 2. Disabling `leaf` stops it and removes its actions; enabling brings it back.
+    call(&c, method::PLUGINS_DISABLE, json!({ "name": "leaf" })).unwrap();
+    until_plugins(&c, "bundled leaf disabled", |l| {
+        plugin(l, "leaf")["state"] == "disabled"
+    });
+    assert!(!action_names(&c).contains(&"leaf.open".to_owned()));
+
+    call(&c, method::PLUGINS_ENABLE, json!({ "name": "leaf" })).unwrap();
+    until_plugins(&c, "bundled leaf re-enabled", |l| {
+        plugin(l, "leaf")["state"] == "running"
+            && plugin(l, "leaf")["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a == "leaf.open")
+    });
+
+    // 3. A user plugin at `config/plugins/leaf/` overrides the bundled copy on reload.
+    let user_leaf = env.dir.join("config/plugins/leaf");
+    std::fs::create_dir_all(&user_leaf).unwrap();
+    std::fs::write(
+        user_leaf.join("init.lua"),
+        "thurm.action{ name = 'leaf.custom', title = 'Custom Leaf', run = function() return 'ok' end }\n",
+    )
+    .unwrap();
+    call(&c, method::PLUGINS_RELOAD, json!({ "name": "leaf" })).unwrap();
+    let list = until_plugins(&c, "user override loaded", |l| {
+        plugin(l, "leaf")["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a == "leaf.custom")
+    });
+    assert_ne!(plugin(&list, "leaf")["path"], "bundled:leaf");
+    assert!(!action_names(&c).contains(&"leaf.open".to_owned()));
+
+    // 4. When `leaf` is not installed, the bundled plugin stays quiet (zero actions).
+    let quiet_env = Env::new("ext-bundled-leaf-missing");
+    let missing_leaf = quiet_env.dir.join("does-not-exist/leaf");
+    std::fs::write(
+        quiet_env.dir.join("config/config.toml"),
+        format!(
+            "[terminal]\nshell = [\"/bin/sh\"]\n[session]\nsnapshot_interval_secs = 1\n[plugins.settings.leaf]\nbin = {:?}\n",
+            missing_leaf.display().to_string()
+        ),
+    )
+    .unwrap();
+    let _qd = quiet_env.start();
+    let (qc, _qrx) = ext_client(&quiet_env, "e2e");
+    let qlist = until_plugins(&qc, "bundled leaf present", |l| {
+        l.as_array().unwrap().iter().any(|p| p["name"] == "leaf")
+    });
+    assert_eq!(plugin(&qlist, "leaf")["path"], "bundled:leaf");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        action_names(&qc).is_empty(),
+        "missing leaf binary should register no actions: {:?}",
+        action_names(&qc)
+    );
 }
