@@ -2714,8 +2714,8 @@ fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
     .unwrap();
     assert_eq!(closing.join().unwrap().unwrap()["id"], 11);
 
-    // Tailnet boundary: privileged extension methods remain blocked over Tailscale, while local
-    // Peer callers can still run actions.
+    // Tailnet boundary: plugin mutations remain blocked over Tailscale, while trusted
+    // CAP_MOBILE_EXT_UI clients can run installed plugin actions (without mutating desktop layout).
     call(
         &plugin,
         method::ACTIONS_REGISTER,
@@ -2723,7 +2723,6 @@ fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
     )
     .unwrap();
     for (m, p) in [
-        (method::ACTIONS_RUN, json!({ "name": "test.ping" })),
         (method::ACTIONS_REGISTER, json!({ "actions": [] })),
         (method::EVENTS_SUBSCRIBE, json!({ "names": ["bell"] })),
         (method::EXEC, json!({ "argv": ["true"] })),
@@ -2740,7 +2739,30 @@ fn trusted_mobile_receives_ui_requests_and_replies_over_tailnet() {
     }
     assert!(call(&mobile, method::ACTIONS_LIST, Value::Null).is_ok());
 
-    // Local/SSH Peer caller can run registered actions.
+    // Trusted mobile client over Tailscale can run installed plugin actions.
+    let mobile_running = std::thread::spawn({
+        let mobile = mobile.clone();
+        move || {
+            call(
+                &mobile,
+                method::ACTIONS_RUN,
+                json!({ "name": "test.ping" }),
+            )
+        }
+    });
+    let invoke = next(&plugin_rx, notice::ACTION_INVOKE);
+    call(
+        &plugin,
+        method::ACTIONS_RESULT,
+        json!({ "id": invoke["id"], "result": { "pong": "mobile" } }),
+    )
+    .unwrap();
+    assert_eq!(
+        mobile_running.join().unwrap().unwrap(),
+        json!({ "pong": "mobile" })
+    );
+
+    // Local/SSH Peer caller can also run registered actions.
     let (local_caller, _) = ext_client(&env, "local-caller");
     let running = std::thread::spawn(move || {
         call(
@@ -3465,5 +3487,97 @@ fn bundled_leaf_plugin_auto_activates_can_be_disabled_and_overridden() {
         action_names(&qc).is_empty(),
         "missing leaf binary should register no actions: {:?}",
         action_names(&qc)
+    );
+}
+
+#[test]
+fn trusted_mobile_action_opens_pane_without_hijacking_desktop_layout() {
+    use thurm_proto::{CAP_FLOATING, CAP_FLOATING_NEW, CAP_FLOATING_PLACE, CAP_UI_LAYOUT};
+
+    let env = Env::new("ext-mobile-open-pane");
+    let plugin_dir = env.dir.join("config/plugins/mobile-demo");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    std::fs::write(
+        plugin_dir.join("init.lua"),
+        r#"
+thurm.action{
+  name = "mobile.open",
+  title = "Open From Mobile",
+  run = function(ctx)
+    local id = thurm.open{
+      command = { "/bin/sh", "-c", "sleep 60" },
+      target = ctx.pane,
+      float = true,
+    }
+    thurm.focus(id)
+    return { pane = id }
+  end,
+}
+"#,
+    )
+    .unwrap();
+    let _d = env.start();
+
+    let (desktop_ui_tx, desktop_ui_rx) = unbounded();
+    let desktop = Client::connect_with(
+        ConnectOptions {
+            socket: env.socket.clone(),
+            spawn_daemon: None,
+            client_name: "Thurm.app",
+            ui: true,
+        },
+        &[
+            CAP_EXT,
+            CAP_EXT_UI,
+            CAP_UI_LAYOUT,
+            CAP_FLOATING,
+            CAP_FLOATING_NEW,
+            CAP_FLOATING_PLACE,
+        ],
+        move |ev| {
+            if let Event::Ui(cmd) = ev {
+                let _ = desktop_ui_tx.send(cmd);
+            }
+        },
+        || {},
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if action_names(&desktop).contains(&"mobile.open".to_owned()) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "mobile.open did not register");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let target_pane = match desktop
+        .request(Request::CreatePane(CreatePane {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            cwd: Some(env.dir.display().to_string()),
+            ..Default::default()
+        }))
+        .unwrap()
+    {
+        Response::PaneCreated { pane } => pane,
+        other => panic!("{other:?}"),
+    };
+
+    let (mobile, _) = tailnet_mobile_ext(&env, &[CAP_EXT, CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    let res = call(
+        &mobile,
+        method::ACTIONS_RUN,
+        json!({ "name": "mobile.open", "pane": target_pane }),
+    )
+    .unwrap();
+    let opened_pane = res["pane"].as_u64().expect("mobile.open returned pane id");
+    assert_ne!(opened_pane, target_pane);
+
+    // Desktop UI must not receive layout or focus commands from a mobile-initiated action.
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        desktop_ui_rx.try_iter().next().is_none(),
+        "desktop UI must not be hijacked by mobile action"
     );
 }

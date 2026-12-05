@@ -271,7 +271,12 @@ listening, forwarding a remote host's port to this Mac first.
 is **bundled natively** with Thurm and activates automatically whenever
 [Leaf](https://github.com/DeepanshuMishraa/leaf) is installed on the host
 (locally or on a connected remote host), using dynamic OSC 7501 reader
-detection, `thurm.unaction`, and `allow_other` document picking. Configure it
+detection, `thurm.unaction`, and `allow_other` document picking. When Leaf is
+active on a pane's host, it also serves as the default viewer for clicked
+HTTP(S) links (with GitHub PR/issue URLs routed to `leaf.pr`, while remote
+`localhost` links still port-forward) and file previews (`.md`, `.pdf`,
+`.excalidraw`, `.diff`/`.patch`, and other regular files, with Quick Look and
+the default system browser still available in the context menu). Configure it
 under `[plugins.settings.leaf]`, disable it with `thurm plugin disable leaf`,
 or override it with your own copy in `~/.config/thurm/plugins/leaf`.
 

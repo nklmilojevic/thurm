@@ -599,10 +599,20 @@ thurm.action{
 thurm.action{
   name = "leaf.board",
   title = "Open Whiteboard",
-  description = "Start a new whiteboard in this pane's directory.",
+  description = "Start a new whiteboard or open an Excalidraw file in this pane's directory.",
   category = "Leaf",
   keywords = "leaf whiteboard board excalidraw sketch draw diagram canvas",
-  run = function(ctx)
+  args = {
+    type = "object",
+    properties = {
+      target = { type = "string", description = "Optional .excalidraw file path" },
+    },
+  },
+  run = function(ctx, args)
+    local target = type(args) == "table" and args.target or nil
+    if target and target ~= "" then
+      return { pane = place(ctx, "board", target), target = target }
+    end
     return { pane = place(ctx, "board") }
   end,
 }

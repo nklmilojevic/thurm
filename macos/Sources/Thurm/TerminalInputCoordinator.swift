@@ -587,9 +587,10 @@ extension TerminalView {
             let dragged = container.isFloating(pane)
                 ? container.trackCardDrag(pane, from: event, preferEdges: true)
                 : container.trackPaneDrag(pane, from: event)
-            // A click without a drag previews the file under the pointer.
+            // A click without a drag previews the file under the pointer (in Leaf when available,
+            // else macOS Quick Look).
             if !dragged, let file = fileReference(at: point) {
-                quickLook(filePreviewRequest(file))
+                previewFile(filePreviewRequest(file))
             }
             return
         }
