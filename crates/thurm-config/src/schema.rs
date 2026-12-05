@@ -310,6 +310,23 @@ pub enum CursorStyle {
     Underline,
 }
 
+/// Built-in cursor trail shader preset (`[cursor] shader`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CursorShader {
+    #[default]
+    None,
+    Warp,
+    Sweep,
+    Comet,
+    Blaze,
+    BlazeTapered,
+    BlazeNoTrail,
+    Rainbow,
+    Gradient,
+    Frozen,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct CursorConfig {
@@ -317,6 +334,12 @@ pub struct CursorConfig {
     pub blink: bool,
     /// Beam / underline thickness in points.
     pub thickness: f64,
+    /// Built-in cursor trail shader preset (`"none"`, `"warp"`, `"sweep"`, `"comet"`,
+    /// `"blaze"`, `"blaze_tapered"`, `"blaze_no_trail"`, `"rainbow"`, `"gradient"`, `"frozen"`).
+    pub shader: CursorShader,
+    /// Optional path to a custom Shadertoy-compatible GLSL fragment shader (overrides `shader`
+    /// when non-empty and valid; falls back to `"none"` on read or compile errors).
+    pub shader_custom_path: String,
 }
 
 impl Default for CursorConfig {
@@ -325,6 +348,8 @@ impl Default for CursorConfig {
             style: CursorStyle::Block,
             blink: false,
             thickness: 2.0,
+            shader: CursorShader::None,
+            shader_custom_path: String::new(),
         }
     }
 }
@@ -423,6 +448,8 @@ pub struct TerminalConfig {
     pub scroll_multiplier: f64,
     /// Trackpad scrolling moves the scrollback by fractions of a line.
     pub smooth_scroll: bool,
+    /// Smoothly animate reflowed rows and cross-fade from the previous frame during resize.
+    pub smooth_resize: bool,
     /// Tab at a shell prompt shows Thurm's completion menu (commands, flags with descriptions,
     /// paths); Tab goes to the shell when there is nothing to offer.
     pub tab_completion: bool,
@@ -446,6 +473,7 @@ impl Default for TerminalConfig {
             copy_pulse: true,
             scroll_multiplier: 3.0,
             smooth_scroll: true,
+            smooth_resize: true,
             tab_completion: true,
         }
     }

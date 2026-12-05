@@ -82,6 +82,7 @@ private struct RenderStateStamp: Equatable {
     let selectionCornerRadius: Float
     let copyPulseProgress: Float
     let copyPulseIntensity: Float
+    let smoothResizeProgress: Float
 }
 
 /// One terminal pane: a CAMetalLayer backed view that renders the daemon's grid and forwards
@@ -121,6 +122,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private var lastResizeSentAt: CFTimeInterval = 0
     private(set) var pendingResizeSize: TerminalGridSize?
     var liveResizeOverrideForTesting: Bool?
+    var reduceMotionOverrideForTesting: Bool?
     private var resizeEndedNeedsRedraw = false
     private var lastDrawnStamp: RenderStateStamp?
     /// Counts delivered window notifications (used by tests to guard against duplicate observers).
@@ -216,6 +218,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private var lastBlinkOn = true
     private var flashStart: CFTimeInterval = 0
     private var copyPulseStart: CFTimeInterval = 0
+    private var smoothResizeStart: CFTimeInterval = 0
+    nonisolated private static let smoothResizeDuration: TimeInterval = 0.14
     /// The unfocused-split dim, eased in and out as focus moves between the panes of a tab.
     private var dimTween = Tween(0)
     private(set) var dimDrawn: Float = 0
@@ -440,6 +444,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         frameLink?.invalidate()
         frameLink = nil
         guard let window = window else {
+            smoothResizeStart = 0
+            renderer.clearResizeTransition()
             removeWindowObservers()
             invalidateWakeTimer()
             lastDrawnStamp = nil
@@ -461,6 +467,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
 
     override func viewDidHide() {
         super.viewDidHide()
+        smoothResizeStart = 0
+        renderer.clearResizeTransition()
         lastDrawnStamp = nil
         updateSubscription()
         updateLinkState()
@@ -505,6 +513,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         resizeDebounceWork?.cancel()
         resizeDebounceWork = nil
         pendingResizeSize = nil
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let changed = newOrigin != frame.origin
+        super.setFrameOrigin(newOrigin)
+        if changed, window != nil, isKeyFocused {
+            (window?.windowController as? TerminalWindowController)?.cursorEffectRouter.resetForTabSwitch()
+        }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -555,6 +571,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     func detach() {
         isDetached = true
         copyPulseStart = 0
+        smoothResizeStart = 0
+        renderer.clearResizeTransition()
         pendingFallbackTab = nil
         closeCompletion()
         if smoothScroll.active {
@@ -773,6 +791,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             }
         } else if !visible && subscribed {
             subscribed = false
+            smoothResizeStart = 0
+            renderer.clearResizeTransition()
             Core.shared.unsubscribe(pane)
             resizeFrameTimeout?.cancel()
             resizeFrameTimeout = nil
@@ -900,7 +920,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     /// True while the next refresh has work: a pending draw, scroll, animation, or due retry.
     private var wantsTick: Bool {
         needsRender || wheelState.pending != nil || smoothScroll.active || flashStart > 0
-            || copyPulseStart > 0 || renderer.wantsAnotherFrame
+            || copyPulseStart > 0 || smoothResizeStart > 0 || renderer.wantsAnotherFrame
             || !dimTween.isFinished(at: CACurrentMediaTime())
     }
 
@@ -986,6 +1006,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         }
         if flashStart > 0 { render = true }
         if copyPulseStart > 0 { render = true }
+        if smoothResizeStart > 0 { render = true }
         if dimValue(at: now) != dimDrawn { render = true }
         if renderer.wantsAnotherFrame { render = true }
         if render { renderNow() }
@@ -1072,9 +1093,29 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         if shaper == nil { updateScale() }
         guard let s = shaper else { return }
         let oldCursor = (renderer.snapshot.info.cursor_col, renderer.snapshot.info.cursor_row)
+        let prevGridValid = renderer.snapshot.valid
+        let prevGridCols = renderer.snapshot.cols
+        let prevGridRows = renderer.snapshot.rows
+        let prevGridModes = renderer.snapshot.info.modes
         let perfGrid = perfEnabled ? CACurrentMediaTime() : 0
         _ = Core.shared.consumeDirty(pane)
         if renderer.snapshot.update(pane: pane) { accessibilityGridChanged() }
+        let frameNow = CACurrentMediaTime()
+        let reduceMotion = reduceMotionOverrideForTesting ?? Motion.reduced
+        if prevGridValid && renderer.snapshot.valid
+            && (prevGridCols != renderer.snapshot.cols || prevGridRows != renderer.snapshot.rows) {
+            let resizeDuration = reduceMotion ? 0 : Self.smoothResizeDuration * config.animationSpeed.scale
+            if hasDrawn && RowReflowPlanner.shouldAnimate(oldModes: prevGridModes,
+                                                          newModes: renderer.snapshot.info.modes,
+                                                          smoothResize: config.smoothResize,
+                                                          reduceMotion: reduceMotion,
+                                                          duration: resizeDuration,
+                                                          scrollY: smoothScrollY) {
+                smoothResizeStart = frameNow
+            } else {
+                smoothResizeStart = 0
+            }
+        }
         // A previous resize can still be in flight when another layout change occurs. A held
         // grid draws whatever snapshot it has: its drawable keeps the size that snapshot had.
         let sized = renderer.snapshot.cols == cols && renderer.snapshot.rows == rows
@@ -1111,7 +1152,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         }
         let perfDraw = perfEnabled ? CACurrentMediaTime() : 0
 
-        let frameNow = CACurrentMediaTime()
         var flash: Float = 0
         if flashStart > 0 {
             let t = (frameNow - flashStart) / 0.25
@@ -1134,6 +1174,22 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             }
         }
         let copyPulseIntensity: Float = copyPulseProgress >= 0 ? 1 : 0
+        var smoothResizeProgress: Float = -1
+        if smoothResizeStart > 0 {
+            let resizeDuration = reduceMotion ? 0 : Self.smoothResizeDuration * config.animationSpeed.scale
+            let isAltScreen = (renderer.snapshot.info.modes & TermMode.altScreen) != 0
+            if !config.smoothResize || reduceMotion || resizeDuration <= 0 || isAltScreen || smoothScrollY != 0 {
+                smoothResizeStart = 0
+            } else {
+                let elapsed = max(0, frameNow - smoothResizeStart)
+                if elapsed >= resizeDuration {
+                    smoothResizeStart = 0
+                } else {
+                    let u = min(1, max(0, elapsed / resizeDuration))
+                    smoothResizeProgress = Float(1 - pow(1 - u, 3))
+                }
+            }
+        }
         let dim = dimValue(at: frameNow)
         let opacity = Float((window?.windowController as? TerminalWindowController)?.opacity ?? config.opacity)
         let opaqueLayer = opacity >= 1.0
@@ -1179,7 +1235,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             linearBlending: linearBlending,
             selectionCornerRadius: selectionCornerRadius,
             copyPulseProgress: copyPulseProgress,
-            copyPulseIntensity: copyPulseIntensity
+            copyPulseIntensity: copyPulseIntensity,
+            smoothResizeProgress: smoothResizeProgress
         )
         if hasDrawn, !renderer.wantsAnotherFrame, !resizeSettled, !resizeEndedNeedsRedraw, stamp == lastDrawnStamp {
             if perfEnabled {
@@ -1226,6 +1283,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                                   selectionCornerRadius: selectionCornerRadius,
                                   copyPulseProgress: copyPulseProgress,
                                   copyPulseIntensity: copyPulseIntensity,
+                                  smoothResizeProgress: smoothResizeProgress,
                                   backgroundInLayer: backgroundInLayer,
                                   onSubmit: submitHandler)
         let surfaceVec = renderer.surfaceColor(params: params)
@@ -1261,6 +1319,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             layer.colorspace = CGColorSpace(name: space)
         }
         if renderer.draw(layer: layer, params: params) {
+            if smoothResizeStart > 0 && !renderer.isResizeTransitionActive {
+                smoothResizeStart = 0
+            }
             if surfaceColorChanged || headerColorChanged {
                 // A submitted image can reach the compositor after its new bounds. This fill
                 // always covers those bounds, so an expanding pane never exposes the window's
@@ -1286,6 +1347,47 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             if perfEnabled {
                 Perf.shared.split(pane: pane, update: perfDraw - perfGrid, draw: CACurrentMediaTime() - perfDraw)
                 Perf.shared.rendered(pane: pane, start: perfStart, generation: generation)
+            }
+            if let wc = window?.windowController as? TerminalWindowController {
+                if resizeSettled || (prevGridValid && (prevGridCols != renderer.snapshot.cols || prevGridRows != renderer.snapshot.rows)) {
+                    wc.cursorEffectRouter.resetForTabSwitch()
+                } else if isKeyFocused, smoothResizeStart == 0, renderer.snapshot.valid {
+                    let info = renderer.snapshot.info
+                    let cursorRow = Int(info.cursor_row)
+                    let cursorCol = Int(info.cursor_col)
+                    let shape = info.cursor_shape
+                    let cursorVisible = (info.modes & TermMode.showCursor) != 0
+                        && shape != CursorShapeCode.hidden
+                        && info.display_offset == 0
+                        && cursorRow < renderer.snapshot.rows
+                        && cursorCol < renderer.snapshot.cols
+                    if cursorVisible {
+                        let scale = backingScale
+                        let fcw = CGFloat(s.cellWidth) / scale
+                        let fch = CGFloat(s.cellHeight) / scale
+                        let x = CGFloat(padXPixels) / scale + CGFloat(cursorCol) * fcw
+                        let y = CGFloat(padYPixels) / scale + CGFloat(cursorRow) * fch + CGFloat(scrollY) / scale
+                        let w = info.cursor_wide ? fcw * 2 : fcw
+                        let t = max(1 / scale, config.cursorThickness)
+                        let rect: CGRect
+                        switch shape {
+                        case CursorShapeCode.beam:
+                            rect = CGRect(x: x, y: y, width: t, height: fch)
+                        case CursorShapeCode.underline:
+                            rect = CGRect(x: x, y: y + fch - t, width: w, height: t)
+                        default:
+                            rect = CGRect(x: x, y: y, width: w, height: fch)
+                        }
+                        let fallback = renderer.snapshot.cell(col: cursorCol, row: cursorRow)?.fg ?? info.foreground
+                        let cursorRGB = (info.cursor_color & kNoColor) != 0 ? fallback : info.cursor_color
+                        wc.cursorEffectRouter.reportCursor(from: self,
+                                                           pane: pane,
+                                                           tab: container?.tab,
+                                                           localRect: rect,
+                                                           color: rgba(cursorRGB),
+                                                           now: frameNow)
+                    }
+                }
             }
         } else {
             if opaqueChanged {

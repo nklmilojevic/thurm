@@ -60,6 +60,294 @@ struct ShaderUniforms {
     var linearBlending: UInt32 = 0
 }
 
+/// One instanced horizontal row strip for animated row-reflow smooth resize (16 bytes).
+struct RowStripInstance: Sendable {
+    var sourceTop: Float
+    var destTop: Float
+    var height: Float
+    var opacity: Float
+}
+
+/// Uniforms shared by row-strip reflow and frozen-frame transition passes (48 bytes).
+struct ResizeUniforms: Sendable {
+    var viewport: SIMD2<Float> = .zero
+    var prevSize: SIMD2<Float> = .zero
+    var prevOffset: SIMD2<Float> = .zero
+    var prevAlpha: Float = 0
+    var _pad: Float = 0
+    var fallbackClear: SIMD4<Float> = .zero
+}
+
+/// Lightweight content signature for matching rows across resize reflows.
+struct RowSignature: Equatable, Sendable {
+    let isBlank: Bool
+    let fullHash: UInt64
+    let prefixHash: UInt64
+    let prefixLen: Int
+}
+
+/// Planned horizontal strip produced by `RowReflowPlanner`.
+struct RowReflowStrip: Equatable, Sendable {
+    var sourceTop: Float
+    var destTop: Float
+    var height: Float
+    var opacity: Float
+    var isMatched: Bool
+}
+
+/// Deterministic, pure-Swift planner that matches rows across previous and new snapshots
+/// and computes sliding/fading horizontal strips for smooth resize transitions.
+enum RowReflowPlanner {
+    static func shouldAnimate(oldModes: UInt32,
+                              newModes: UInt32,
+                              smoothResize: Bool,
+                              reduceMotion: Bool,
+                              duration: TimeInterval,
+                              scrollY: Float = 0) -> Bool {
+        guard smoothResize, !reduceMotion, duration > 0, scrollY == 0 else { return false }
+        guard (oldModes & TermMode.altScreen) == 0,
+              (newModes & TermMode.altScreen) == 0 else { return false }
+        return true
+    }
+
+    static func signatures(cells: [thurm_cell],
+                           rowClusters: [[Int: String]],
+                           cols: Int,
+                           rows: Int) -> [RowSignature] {
+        guard cols > 0, rows > 0, cells.count >= cols * rows else { return [] }
+        var result: [RowSignature] = []
+        result.reserveCapacity(rows)
+        for r in 0..<rows {
+            let base = r * cols
+            let clusters = r < rowClusters.count ? rowClusters[r] : [:]
+            var lastActive = -1
+            for c in stride(from: cols - 1, through: 0, by: -1) {
+                let cell = cells[base + c]
+                if (cell.flags & CellFlag.wideSpacer) != 0 { continue }
+                let hidden = (cell.flags & CellFlag.hidden) != 0
+                let hasChar = !hidden && (cell.ch > 32 || clusters[c] != nil)
+                let hasCustomBg = (cell.flags & CellFlag.defaultBackground) == 0
+                if hasChar || hasCustomBg {
+                    lastActive = c
+                    break
+                }
+            }
+            if lastActive < 0 {
+                result.append(RowSignature(isBlank: true, fullHash: 0, prefixHash: 0, prefixLen: 0))
+                continue
+            }
+            var full: UInt64 = 14_695_981_039_346_656_037
+            var prefix: UInt64 = 14_695_981_039_346_656_037
+            var nonSpaceCount = 0
+            @inline(__always)
+            func mixByte(_ h: inout UInt64, _ b: UInt8) {
+                h ^= UInt64(b)
+                h &*= 1_099_511_628_211
+            }
+            @inline(__always)
+            func mixUInt32(_ h: inout UInt64, _ v: UInt32) {
+                mixByte(&h, UInt8(truncatingIfNeeded: v))
+                mixByte(&h, UInt8(truncatingIfNeeded: v >> 8))
+                mixByte(&h, UInt8(truncatingIfNeeded: v >> 16))
+                mixByte(&h, UInt8(truncatingIfNeeded: v >> 24))
+            }
+            for c in 0...lastActive {
+                let cell = cells[base + c]
+                if (cell.flags & CellFlag.wideSpacer) != 0 { continue }
+                let hidden = (cell.flags & CellFlag.hidden) != 0
+                if !hidden, let cluster = clusters[c] {
+                    for b in cluster.utf8 {
+                        mixByte(&full, b)
+                        if nonSpaceCount < 16 { mixByte(&prefix, b) }
+                    }
+                    nonSpaceCount += 1
+                } else {
+                    let ch: UInt32 = hidden ? 32 : (cell.ch == 0 ? 32 : cell.ch)
+                    mixUInt32(&full, ch)
+                    if ch > 32 && nonSpaceCount < 16 {
+                        mixUInt32(&prefix, ch)
+                        nonSpaceCount += 1
+                    }
+                }
+                if (cell.flags & CellFlag.defaultBackground) == 0 {
+                    mixUInt32(&full, cell.bg)
+                }
+            }
+            result.append(RowSignature(isBlank: false,
+                                       fullHash: full,
+                                       prefixHash: nonSpaceCount >= 8 ? prefix : 0,
+                                       prefixLen: nonSpaceCount))
+        }
+        return result
+    }
+
+    static func matchRows(old: [RowSignature],
+                          new: [RowSignature],
+                          oldCols: Int,
+                          newCols: Int) -> [Int?] {
+        let m = old.count
+        let n = new.count
+        guard m > 0, n > 0 else { return Array(repeating: nil, count: n) }
+
+        @inline(__always)
+        func score(_ oi: Int, _ ni: Int) -> Int64 {
+            let a = old[oi]
+            let b = new[ni]
+            guard !a.isBlank, !b.isBlank else { return 0 }
+            let distPenalty = Int64(min(999, abs(oi - ni)))
+            if a.fullHash == b.fullHash {
+                return 1_000_000 - distPenalty
+            }
+            if oldCols != newCols,
+               a.prefixLen >= 8, b.prefixLen >= 8,
+               a.prefixHash == b.prefixHash {
+                return 200_000 - distPenalty
+            }
+            return 0
+        }
+
+        var matched = [Int?](repeating: nil, count: n)
+        if m <= 256 && n <= 256 {
+            let rowStride = n + 1
+            var dp = [Int64](repeating: 0, count: (m + 1) * rowStride)
+            for oi in stride(from: m - 1, through: 0, by: -1) {
+                for ni in stride(from: n - 1, through: 0, by: -1) {
+                    var best = max(dp[(oi + 1) * rowStride + ni], dp[oi * rowStride + (ni + 1)])
+                    let s = score(oi, ni)
+                    if s > 0 {
+                        let cand = s + dp[(oi + 1) * rowStride + (ni + 1)]
+                        if cand > best { best = cand }
+                    }
+                    dp[oi * rowStride + ni] = best
+                }
+            }
+            var oi = 0
+            var ni = 0
+            while oi < m && ni < n {
+                let cur = dp[oi * rowStride + ni]
+                let s = score(oi, ni)
+                if s > 0 && cur == s + dp[(oi + 1) * rowStride + (ni + 1)] {
+                    matched[ni] = oi
+                    oi += 1
+                    ni += 1
+                } else if dp[(oi + 1) * rowStride + ni] >= dp[oi * rowStride + (ni + 1)] {
+                    oi += 1
+                } else {
+                    ni += 1
+                }
+            }
+            return matched
+        }
+
+        // Bounded greedy fallback for unusually tall grids (> 256 rows).
+        var minOld = 0
+        for ni in 0..<n {
+            var bestOld: Int? = nil
+            var bestScore: Int64 = 0
+            let upper = min(m, minOld + 64)
+            for oi in minOld..<upper {
+                let s = score(oi, ni)
+                if s > bestScore {
+                    bestScore = s
+                    bestOld = oi
+                }
+            }
+            if let bestOld {
+                matched[ni] = bestOld
+                minOld = bestOld + 1
+            }
+        }
+        return matched
+    }
+
+    static func plan(oldRows: [RowSignature],
+                     newRows: [RowSignature],
+                     oldCols: Int,
+                     newCols: Int,
+                     oldCellHeight: Float,
+                     newCellHeight: Float,
+                     oldPadY: Float,
+                     newPadY: Float,
+                     viewportHeight: Float,
+                     progress: Float) -> [RowReflowStrip] {
+        let matched = matchRows(old: oldRows, new: newRows, oldCols: oldCols, newCols: newCols)
+        return plan(oldRows: oldRows,
+                    newRows: newRows,
+                    matched: matched,
+                    oldCellHeight: oldCellHeight,
+                    newCellHeight: newCellHeight,
+                    oldPadY: oldPadY,
+                    newPadY: newPadY,
+                    viewportHeight: viewportHeight,
+                    progress: progress)
+    }
+
+    static func plan(oldRows: [RowSignature],
+                     newRows: [RowSignature],
+                     matched: [Int?],
+                     oldCellHeight: Float,
+                     newCellHeight: Float,
+                     oldPadY: Float,
+                     newPadY: Float,
+                     viewportHeight: Float,
+                     progress: Float) -> [RowReflowStrip] {
+        guard !newRows.isEmpty, newCellHeight > 0, viewportHeight > 0 else { return [] }
+        let t = min(1, max(0, progress))
+        let revealOpacity = t * t * (3 - 2 * t)
+        var unmatchedStrips: [RowReflowStrip] = []
+        var matchedStrips: [RowReflowStrip] = []
+        unmatchedStrips.reserveCapacity(newRows.count + 2)
+        matchedStrips.reserveCapacity(newRows.count)
+
+        if newPadY > 0 {
+            unmatchedStrips.append(RowReflowStrip(
+                sourceTop: 0,
+                destTop: 0,
+                height: min(newPadY, viewportHeight),
+                opacity: 1,
+                isMatched: false
+            ))
+        }
+
+        for r in 0..<newRows.count {
+            let newTop = newPadY + Float(r) * newCellHeight
+            let oldIdx = r < matched.count ? matched[r] : nil
+            if let oldIdx, oldCellHeight > 0 {
+                let oldTop = oldPadY + Float(oldIdx) * oldCellHeight
+                let destTop = oldTop + (newTop - oldTop) * t
+                matchedStrips.append(RowReflowStrip(
+                    sourceTop: newTop,
+                    destTop: destTop,
+                    height: newCellHeight,
+                    opacity: 1,
+                    isMatched: true
+                ))
+            } else {
+                unmatchedStrips.append(RowReflowStrip(
+                    sourceTop: newTop,
+                    destTop: newTop,
+                    height: newCellHeight,
+                    opacity: revealOpacity,
+                    isMatched: false
+                ))
+            }
+        }
+
+        let gridBottom = newPadY + Float(newRows.count) * newCellHeight
+        if gridBottom < viewportHeight {
+            unmatchedStrips.append(RowReflowStrip(
+                sourceTop: max(0, gridBottom),
+                destTop: max(0, gridBottom),
+                height: viewportHeight - max(0, gridBottom),
+                opacity: 1,
+                isMatched: false
+            ))
+        }
+
+        return unmatchedStrips + matchedStrips
+    }
+}
+
 /// Converts 0xRRGGBB to a float color.
 @inline(__always)
 func rgba(_ rgb: UInt32, _ alpha: Float = 1) -> SIMD4<Float> {
@@ -309,6 +597,90 @@ fragment float4 fs_main(VOut in [[stage_in]],
         return float4(0.0);
     }
 }
+
+struct RowStrip {
+    float sourceTop;
+    float destTop;
+    float height;
+    float opacity;
+};
+
+struct ResizeUniforms {
+    float2 viewport;
+    float2 prevSize;
+    float2 prevOffset;
+    float prevAlpha;
+    float _pad;
+    float4 fallbackClear;
+};
+
+struct RowStripVOut {
+    float4 position [[position]];
+    float2 texCoord;
+    float2 sourceBounds [[flat]];
+    float opacity [[flat]];
+};
+
+struct ResizeVOut {
+    float4 position [[position]];
+    float2 prevCoord;
+};
+
+vertex RowStripVOut row_strip_vertex(uint vid [[vertex_id]],
+                                     uint iid [[instance_id]],
+                                     const device RowStrip *strips [[buffer(0)]],
+                                     constant ResizeUniforms &u [[buffer(1)]]) {
+    RowStrip s = strips[iid];
+    float2 corner = float2(float(vid & 1u), float(vid >> 1u));
+    float vw = max(u.viewport.x, 1.0);
+    float vh = max(u.viewport.y, 1.0);
+    float x = corner.x * vw;
+    float y = s.destTop + corner.y * s.height;
+    float srcY = s.sourceTop + corner.y * s.height;
+    float minSrcY = s.sourceTop + 0.5;
+    float maxSrcY = max(minSrcY, s.sourceTop + s.height - 0.5);
+    RowStripVOut o;
+    o.position = float4(x / vw * 2.0 - 1.0, 1.0 - y / vh * 2.0, 0.0, 1.0);
+    o.texCoord = float2(x, srcY);
+    o.sourceBounds = float2(minSrcY, maxSrcY);
+    o.opacity = clamp(s.opacity, 0.0, 1.0);
+    return o;
+}
+
+fragment float4 row_strip_fragment(RowStripVOut in [[stage_in]],
+                                   texture2d<float> sceneTex [[texture(0)]],
+                                   constant ResizeUniforms &u [[buffer(0)]]) {
+    constexpr sampler linearPx(coord::pixel, filter::linear, address::clamp_to_edge);
+    float2 uv = float2(in.texCoord.x, clamp(in.texCoord.y, in.sourceBounds.x, in.sourceBounds.y));
+    float4 c = sceneTex.sample(linearPx, uv);
+    float4 base = float4(u.fallbackClear.rgb * u.fallbackClear.a, u.fallbackClear.a);
+    return mix(base, c, in.opacity);
+}
+
+vertex ResizeVOut resize_transition_vertex(uint vid [[vertex_id]],
+                                           constant ResizeUniforms &u [[buffer(0)]]) {
+    float2 corner = float2(float(vid & 1u), float(vid >> 1u));
+    float vw = max(u.viewport.x, 1.0);
+    float vh = max(u.viewport.y, 1.0);
+    float2 pos = corner * float2(vw, vh);
+    ResizeVOut o;
+    o.position = float4(corner.x * 2.0 - 1.0, 1.0 - corner.y * 2.0, 0.0, 1.0);
+    o.prevCoord = pos - u.prevOffset;
+    return o;
+}
+
+fragment float4 resize_transition_fragment(ResizeVOut in [[stage_in]],
+                                           texture2d<float> prevTex [[texture(0)]],
+                                           constant ResizeUniforms &u [[buffer(0)]]) {
+    constexpr sampler linearPx(coord::pixel, filter::linear, address::clamp_to_edge);
+    float alpha = clamp(u.prevAlpha, 0.0, 1.0);
+    if (in.prevCoord.x < 0.0 || in.prevCoord.y < 0.0 ||
+        in.prevCoord.x >= u.prevSize.x || in.prevCoord.y >= u.prevSize.y) {
+        return float4(u.fallbackClear.rgb * u.fallbackClear.a, u.fallbackClear.a) * alpha;
+    }
+    float4 c = prevTex.sample(linearPx, in.prevCoord);
+    return c * alpha;
+}
 """
 
 // MARK: - Shared Metal state
@@ -323,6 +695,8 @@ final class MetalContext: @unchecked Sendable {
     /// For the dim and flash covers: shades the color under them in proportion to its alpha
     /// and keeps that alpha, so a translucent pane stays as translucent as its gutters.
     let coverPipeline: MTLRenderPipelineState
+    let rowStripPipeline: MTLRenderPipelineState
+    let resizeTransitionPipeline: MTLRenderPipelineState
     /// 1×1 transparent texture bound when a slot has nothing to show.
     let emptyTexture: MTLTexture
 
@@ -406,6 +780,35 @@ final class MetalContext: @unchecked Sendable {
         return try device.makeRenderPipelineState(descriptor: desc)
     }
 
+    private static func makeResizePipeline(device: MTLDevice, library: MTLLibrary,
+                                           vertexName: String, fragmentName: String,
+                                           crossFadeDestination: Bool,
+                                           label: String) throws -> MTLRenderPipelineState {
+        guard let vfn = library.makeFunction(name: vertexName),
+              let ffn = library.makeFunction(name: fragmentName) else {
+            throw NSError(domain: "ThurmMetal", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "\(vertexName)/\(fragmentName) missing"])
+        }
+        let desc = MTLRenderPipelineDescriptor()
+        desc.label = label
+        desc.vertexFunction = vfn
+        desc.fragmentFunction = ffn
+        let att: MTLRenderPipelineColorAttachmentDescriptor = desc.colorAttachments[0]
+        att.pixelFormat = .bgra8Unorm
+        if crossFadeDestination {
+            att.isBlendingEnabled = true
+            att.rgbBlendOperation = .add
+            att.alphaBlendOperation = .add
+            att.sourceRGBBlendFactor = .one
+            att.sourceAlphaBlendFactor = .one
+            att.destinationRGBBlendFactor = .oneMinusBlendAlpha
+            att.destinationAlphaBlendFactor = .oneMinusBlendAlpha
+        } else {
+            att.isBlendingEnabled = false
+        }
+        return try device.makeRenderPipelineState(descriptor: desc)
+    }
+
     private let commitLock = NSLock()
     /// The most recently committed in-flight frame (all panes share this serial queue). Released
     /// automatically when the GPU completes it so idle views do not retain command buffers.
@@ -485,6 +888,16 @@ final class MetalContext: @unchecked Sendable {
             coverPipeline = try Self.makeQuadPipeline(device: device, library: library,
                                                       label: "Thurm covers",
                                                       pulseEnabled: false, cover: true)
+            rowStripPipeline = try Self.makeResizePipeline(device: device, library: library,
+                                                             vertexName: "row_strip_vertex",
+                                                             fragmentName: "row_strip_fragment",
+                                                             crossFadeDestination: false,
+                                                             label: "Thurm row-strip reflow")
+            resizeTransitionPipeline = try Self.makeResizePipeline(device: device, library: library,
+                                                                     vertexName: "resize_transition_vertex",
+                                                                     fragmentName: "resize_transition_fragment",
+                                                                     crossFadeDestination: true,
+                                                                     label: "Thurm resize transition")
         } catch {
             tlog("could not build the Metal pipeline: \(error)")
             return nil
@@ -497,6 +910,15 @@ final class MetalContext: @unchecked Sendable {
         empty.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zero, bytesPerRow: 4)
         emptyTexture = empty
     }
+}
+
+/// Snapshot copy saved right before a grid dimension change for smooth-resize reflow.
+struct ResizeGridSnapshotData {
+    var info: thurm_grid_info
+    var cells: [thurm_cell]
+    var rowClusters: [[Int: String]]
+    var links: [String]
+    var images: [thurm_image_placement]
 }
 
 // MARK: - Grid snapshot
@@ -518,6 +940,7 @@ final class GridSnapshot: MacOSMainActor {
     private var pendingFullRebuild = true
     private var pendingShift = 0
     private var pendingDirtyRows: UInt64 = UInt64.max
+    private var pendingPreviousGrid: ResizeGridSnapshotData?
     /// Set across reconnects so a new FFI connection whose generation restarts at 1 never
     /// collides with the previous connection's last generation while keeping old cells visible.
     private var forceNextUpdate = false
@@ -583,6 +1006,15 @@ final class GridSnapshot: MacOSMainActor {
         let rows = Int(newInfo.rows)
         let count = cols * rows
         let sizeChanged = !valid || forceNextUpdate || newInfo.cols != info.cols || newInfo.rows != info.rows
+        if pendingPreviousGrid == nil && valid && !forceNextUpdate && (newInfo.cols != info.cols || newInfo.rows != info.rows) {
+            pendingPreviousGrid = ResizeGridSnapshotData(
+                info: info,
+                cells: cells,
+                rowClusters: rowClusters,
+                links: links,
+                images: images
+            )
+        }
 
         if cells.count != count {
             cells = [thurm_cell](repeating: thurm_cell(), count: count)
@@ -693,6 +1125,26 @@ final class GridSnapshot: MacOSMainActor {
 
     internal var isGenerationInvalidatedForTesting: Bool { forceNextUpdate }
 
+    fileprivate func consumePendingPreviousGrid() -> ResizeGridSnapshotData? {
+        let out = pendingPreviousGrid
+        pendingPreviousGrid = nil
+        return out
+    }
+
+    fileprivate func markFullRebuildForResize() {
+        pendingFullRebuild = true
+        pendingShift = 0
+        pendingDirtyRows = UInt64.max
+    }
+
+    fileprivate func swapResizeData(_ other: inout ResizeGridSnapshotData) {
+        swap(&info, &other.info)
+        swap(&cells, &other.cells)
+        swap(&rowClusters, &other.rowClusters)
+        swap(&links, &other.links)
+        swap(&images, &other.images)
+    }
+
     /// Applies a full synthetic frame with explicit `dirty_rows` / `shift` metadata (tests).
     internal func applyTestFrame(info newInfo: thurm_grid_info,
                                  cells newCells: [thurm_cell],
@@ -701,6 +1153,15 @@ final class GridSnapshot: MacOSMainActor {
                                  peekClusters newPeekClusters: [Int: String] = [:]) {
         let rows = Int(newInfo.rows)
         let sizeChanged = !valid || newInfo.cols != info.cols || newInfo.rows != info.rows
+        if pendingPreviousGrid == nil && valid && (newInfo.cols != info.cols || newInfo.rows != info.rows) {
+            pendingPreviousGrid = ResizeGridSnapshotData(
+                info: info,
+                cells: cells,
+                rowClusters: rowClusters,
+                links: links,
+                images: images
+            )
+        }
         cells = newCells
         if let newClusters {
             rowClusters = newClusters
@@ -731,6 +1192,7 @@ final class GridSnapshot: MacOSMainActor {
         pendingFullRebuild = true
         pendingShift = 0
         pendingDirtyRows = UInt64.max
+        pendingPreviousGrid = nil
     }
 
     /// Shows plain text rows, `cols` cells wide, in place of a daemon's grid (tests).
@@ -740,6 +1202,15 @@ final class GridSnapshot: MacOSMainActor {
         newInfo.rows = UInt16(lines.count)
         newInfo.foreground = fg
         newInfo.background = bg
+        if pendingPreviousGrid == nil && valid && (newInfo.cols != info.cols || newInfo.rows != info.rows) {
+            pendingPreviousGrid = ResizeGridSnapshotData(
+                info: info,
+                cells: cells,
+                rowClusters: rowClusters,
+                links: links,
+                images: images
+            )
+        }
         cells = lines.flatMap { line in
             let scalars = Array(line.unicodeScalars.prefix(cols))
             return (0..<cols).map { c in
@@ -1033,6 +1504,8 @@ struct RenderParams: MacOSMainActor {
     var copyPulseProgress: Float = -1
     /// Copy pulse intensity (`1` when active, `0` when disabled or Reduce Motion is on).
     var copyPulseIntensity: Float = 0
+    /// Normalized smooth-resize reflow progress (`0..<1` while transitioning, `< 0` when idle).
+    var smoothResizeProgress: Float = -1
     /// The macOS layer supplies the base background, including outside a resizing drawable.
     /// Leave the Metal clear transparent there; iOS keeps drawing its background in Metal.
     var backgroundInLayer = false
@@ -1655,6 +2128,38 @@ final class TerminalRenderer: MacOSMainActor {
         retryAt = at
     }
 
+    private struct ResizeTransitionState {
+        var oldSignatures: [RowSignature]
+        var oldCols: Int
+        var oldCellHeight: Float
+        var oldPadX: Int
+        var oldPadY: Int
+        var prevWidth: Int
+        var prevHeight: Int
+        var cachedNewRevision: UInt64 = 0
+        var cachedNewSignatures: [RowSignature] = []
+        var cachedMatchedRows: [Int?] = []
+    }
+
+    nonisolated static let maxResizeTextureBytes = 64 * 1024 * 1024
+
+    private var sceneTexture: MTLTexture?
+    private var previousTexture: MTLTexture?
+    private var resizeState: ResizeTransitionState?
+    private var lastDrawParams: RenderParams?
+
+    var isResizeTransitionActive: Bool { resizeState != nil }
+
+    var hasActiveResizeTexturesForTesting: Bool {
+        sceneTexture != nil || previousTexture != nil
+    }
+
+    func clearResizeTransition() {
+        sceneTexture = nil
+        previousTexture = nil
+        resizeState = nil
+    }
+
     private let searchMatchBg: UInt32 = 0xD7BA5A
     private let searchFocusBg: UInt32 = 0xF0883E
     private let searchFg: UInt32 = 0x1B1B1B
@@ -1691,14 +2196,17 @@ final class TerminalRenderer: MacOSMainActor {
         dirtyRowFlags.removeAll(keepingCapacity: true)
         cachedConfig = nil
         lastRebuiltRowCount = 0
+        lastDrawParams = nil
+        clearResizeTransition()
     }
 
-    /// Drops all uploaded Kitty image textures immediately (e.g. under iOS memory pressure).
+    /// Drops all uploaded Kitty image textures and transient resize textures immediately.
     func purgeImageTextures() {
         imageCache.removeAll(owner: ownerID)
         // The last frame's segments hold the textures they drew; drop them too so an idle pane
         // releases its images now rather than at the next draw.
         segments.removeAll(keepingCapacity: true)
+        clearResizeTransition()
     }
 
     /// The base surface after the same dim and bell covers used by `buildQuads`.
@@ -1866,50 +2374,60 @@ final class TerminalRenderer: MacOSMainActor {
         return band
     }
 
-    @discardableResult
-    func draw(layer: CAMetalLayer, params p: RenderParams) -> Bool {
-        guard let ctx = MetalContext.shared else { return false }
-        guard p.viewportWidth > 0, p.viewportHeight > 0 else { return false }
-        immediateFrame = false
-        let retrying = retryAt != nil
-        retryAt = nil
-        defer {
-            // Failing again after a retry backs off further; a draw without failures resets.
-            if retryAt == nil {
-                retryDelay = Self.minRetryDelay
-            } else if retrying {
-                retryDelay = min(retryDelay * 2, Self.maxRetryDelay)
-            }
+    private func reuseOrMakeRenderTarget(_ existing: inout MTLTexture?,
+                                         device: MTLDevice,
+                                         width: Int,
+                                         height: Int,
+                                         label: String) -> MTLTexture? {
+        guard width > 0, height > 0, width <= maxImageDim, height <= maxImageDim,
+              !Self.textureBytesExceed(width, height, maxBytes: Self.maxResizeTextureBytes) else {
+            existing = nil
+            return nil
         }
-        // Shared by both `buildQuads` passes below: the bound is per draw.
-        downsampleBudgetLeft = downsamplePixelsPerDraw
-        // Rasterizing a glyph can wipe a full atlas; quads built before that point to stale
-        // texels, so build again against the fresh atlas.
+        if let tex = existing, tex.width == width, tex.height == height {
+            return tex
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .private
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            existing = nil
+            return nil
+        }
+        tex.label = label
+        existing = tex
+        return tex
+    }
+
+    private func buildQuadsWithAtlasRetry(_ p: RenderParams, device: MTLDevice) {
         let epochs = (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color?.epoch ?? 0)
-        buildQuads(p, device: ctx.device)
+        buildQuads(p, device: device)
         if epochs != (p.shaper.glyphs.gray.epoch, p.shaper.glyphs.color?.epoch ?? 0) {
             retryAt = nil
-            buildQuads(p, device: ctx.device)
+            buildQuads(p, device: device)
         }
+    }
 
-        guard let drawable = layer.nextDrawable() else { return false }
-        let drawableWidth = drawable.texture.width
-        let drawableHeight = drawable.texture.height
-        guard drawableWidth > 0, drawableHeight > 0 else { return false }
-
-        let bgColor = snapshot.valid ? snapshot.info.background : p.themeBackground
-        let clear = p.backgroundInLayer ? SIMD4<Float>.zero : rgba(bgColor, p.opacity)
+    private func encodeQuadsPass(into targetTexture: MTLTexture,
+                                 targetWidth: Int,
+                                 targetHeight: Int,
+                                 params p: RenderParams,
+                                 clear: SIMD4<Float>,
+                                 commands: MTLCommandBuffer,
+                                 ctx: MetalContext,
+                                 useRingBuffer: Bool,
+                                 acquiredRingPermit: inout Bool) -> Bool {
         let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].texture = targetTexture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColor(red: Double(clear.x * clear.w),
                                                             green: Double(clear.y * clear.w),
                                                             blue: Double(clear.z * clear.w),
                                                             alpha: Double(clear.w))
-        guard let commands = ctx.queue.makeCommandBuffer(),
-              let encoder = commands.makeRenderCommandEncoder(descriptor: pass)
-        else { return false }
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
 
         // Assemble all quads into one buffer, in paint order.
         allQuads.removeAll(keepingCapacity: true)
@@ -1947,12 +2465,12 @@ final class TerminalRenderer: MacOSMainActor {
 
         encoder.setRenderPipelineState(ctx.pipeline)
         encoder.setViewport(MTLViewport(originX: 0, originY: 0,
-                                        width: Double(drawableWidth), height: Double(drawableHeight),
+                                        width: Double(targetWidth), height: Double(targetHeight),
                                         znear: 0, zfar: 1))
         let rects = Self.scissorRects(viewportWidth: p.viewportWidth,
                                       viewportHeight: p.viewportHeight,
-                                      drawableWidth: drawableWidth,
-                                      drawableHeight: drawableHeight,
+                                      drawableWidth: targetWidth,
+                                      drawableHeight: targetHeight,
                                       padY: p.padY,
                                       scrollY: snapshot.valid ? p.scrollY : 0,
                                       gridHeight: snapshot.valid ? snapshot.rows * p.shaper.cellHeight : 0)
@@ -1960,8 +2478,8 @@ final class TerminalRenderer: MacOSMainActor {
         if let band = activeBand {
             bandRect = Self.bandScissorRect(viewportWidth: p.viewportWidth,
                                             viewportHeight: p.viewportHeight,
-                                            drawableWidth: drawableWidth,
-                                            drawableHeight: drawableHeight,
+                                            drawableWidth: targetWidth,
+                                            drawableHeight: targetHeight,
                                             padX: p.padX,
                                             padY: p.padY,
                                             cellWidth: p.shaper.cellWidth,
@@ -1981,7 +2499,7 @@ final class TerminalRenderer: MacOSMainActor {
             ? (ctx.selectionPulsePipeline() ?? ctx.pipeline)
             : ctx.pipeline
         var uniforms = ShaderUniforms(
-            viewport: SIMD2<Float>(Float(drawableWidth), Float(drawableHeight)),
+            viewport: SIMD2<Float>(Float(targetWidth), Float(targetHeight)),
             cellSize: SIMD2<Float>(Float(p.shaper.cellWidth), Float(p.shaper.cellHeight)),
             cursorRect: nonBandCursorRect,
             cursorTextColor: activeCursorTextColor,
@@ -1999,12 +2517,19 @@ final class TerminalRenderer: MacOSMainActor {
 
         if !allQuads.isEmpty {
             let stride = MemoryLayout<QuadInstance>.stride
-            if let buffer = nextQuadBuffer(device: ctx.device, length: allQuads.count * stride) {
+            let buffer: MTLBuffer?
+            if useRingBuffer {
+                buffer = nextQuadBuffer(device: ctx.device, length: allQuads.count * stride)
+                if buffer != nil {
+                    acquiredRingPermit = true
+                }
+            } else {
+                buffer = ctx.device.makeBuffer(length: max(64, allQuads.count * stride), options: [.storageModeShared])
+            }
+            if let buffer {
                 allQuads.withUnsafeBytes { raw in
                     if let base = raw.baseAddress { buffer.contents().copyMemory(from: base, byteCount: raw.count) }
                 }
-                let inFlight = self.inFlight
-                commands.addCompletedHandler { _ in inFlight.signal() }
                 encoder.setVertexBuffer(buffer, offset: 0, index: 0)
                 var activePipeline: MTLRenderPipelineState = ctx.pipeline
                 var uniformsInBand = false
@@ -2045,7 +2570,299 @@ final class TerminalRenderer: MacOSMainActor {
             }
         }
         encoder.endEncoding()
+        return true
+    }
+
+    private func encodeCompositeResizePass(into targetTexture: MTLTexture,
+                                           drawableWidth: Int,
+                                           drawableHeight: Int,
+                                           sceneTex: MTLTexture,
+                                           prevTex: MTLTexture,
+                                           strips: [RowReflowStrip],
+                                           prevOffset: SIMD2<Float>,
+                                           progress: Float,
+                                           fallbackClear: SIMD4<Float>,
+                                           commands: MTLCommandBuffer,
+                                           ctx: MetalContext) -> Bool {
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = targetTexture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(
+            red: Double(fallbackClear.x * fallbackClear.w),
+            green: Double(fallbackClear.y * fallbackClear.w),
+            blue: Double(fallbackClear.z * fallbackClear.w),
+            alpha: Double(fallbackClear.w)
+        )
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        let clampedRect = MTLScissorRect(x: 0, y: 0, width: drawableWidth, height: drawableHeight)
+        encoder.setViewport(MTLViewport(originX: 0, originY: 0,
+                                        width: Double(drawableWidth), height: Double(drawableHeight),
+                                        znear: 0, zfar: 1))
+        encoder.setScissorRect(clampedRect)
+
+        let u = min(1, max(0, progress / 0.85))
+        let prevAlpha = max(0, 1 - u * u * (3 - 2 * u))
+        var resizeUniforms = ResizeUniforms(
+            viewport: SIMD2<Float>(Float(drawableWidth), Float(drawableHeight)),
+            prevSize: SIMD2<Float>(Float(prevTex.width), Float(prevTex.height)),
+            prevOffset: prevOffset,
+            prevAlpha: prevAlpha,
+            fallbackClear: fallbackClear
+        )
+
+        let stripInstances = strips.map {
+            RowStripInstance(sourceTop: $0.sourceTop, destTop: $0.destTop,
+                             height: $0.height, opacity: $0.opacity)
+        }
+        if !stripInstances.isEmpty {
+            encoder.setRenderPipelineState(ctx.rowStripPipeline)
+            encoder.setVertexBytes(&resizeUniforms, length: MemoryLayout<ResizeUniforms>.stride, index: 1)
+            encoder.setFragmentBytes(&resizeUniforms, length: MemoryLayout<ResizeUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(sceneTex, index: 0)
+            let byteCount = stripInstances.count * MemoryLayout<RowStripInstance>.stride
+            if byteCount <= 4096 {
+                stripInstances.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        encoder.setVertexBytes(base, length: raw.count, index: 0)
+                    }
+                }
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
+                                       instanceCount: stripInstances.count)
+            } else if let stripBuf = ctx.device.makeBuffer(length: byteCount, options: [.storageModeShared]) {
+                stripInstances.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress {
+                        stripBuf.contents().copyMemory(from: base, byteCount: raw.count)
+                    }
+                }
+                encoder.setVertexBuffer(stripBuf, offset: 0, index: 0)
+                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4,
+                                       instanceCount: stripInstances.count)
+            }
+        }
+
+        if prevAlpha > 0.001 {
+            encoder.setRenderPipelineState(ctx.resizeTransitionPipeline)
+            encoder.setBlendColor(red: 0, green: 0, blue: 0, alpha: prevAlpha)
+            encoder.setVertexBytes(&resizeUniforms, length: MemoryLayout<ResizeUniforms>.stride, index: 0)
+            encoder.setFragmentBytes(&resizeUniforms, length: MemoryLayout<ResizeUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(prevTex, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+
+        encoder.endEncoding()
+        return true
+    }
+
+    @discardableResult
+    func draw(layer: CAMetalLayer, params p: RenderParams) -> Bool {
+        guard let ctx = MetalContext.shared else { return false }
+        guard p.viewportWidth > 0, p.viewportHeight > 0 else { return false }
+        immediateFrame = false
+        let retrying = retryAt != nil
+        retryAt = nil
+        defer {
+            // Failing again after a retry backs off further; a draw without failures resets.
+            if retryAt == nil {
+                retryDelay = Self.minRetryDelay
+            } else if retrying {
+                retryDelay = min(retryDelay * 2, Self.maxRetryDelay)
+            }
+        }
+        var acquiredRingPermit = false
+        defer {
+            if acquiredRingPermit {
+                inFlight.signal()
+            }
+        }
+
+        // Shared by both `buildQuads` passes below: the bound is per draw.
+        downsampleBudgetLeft = downsamplePixelsPerDraw
+
+        let transitionRequested = p.smoothResizeProgress >= 0 && p.smoothResizeProgress < 1
+            && p.scrollY == 0
+            && snapshot.valid && (snapshot.info.modes & TermMode.altScreen) == 0
+
+        if !transitionRequested {
+            _ = snapshot.consumePendingPreviousGrid()
+            clearResizeTransition()
+            buildQuadsWithAtlasRetry(p, device: ctx.device)
+            guard let drawable = layer.nextDrawable() else { return false }
+            let drawableWidth = drawable.texture.width
+            let drawableHeight = drawable.texture.height
+            guard drawableWidth > 0, drawableHeight > 0 else { return false }
+            let bgColor = snapshot.valid ? snapshot.info.background : p.themeBackground
+            let clear = p.backgroundInLayer ? SIMD4<Float>.zero : rgba(bgColor, p.opacity)
+            guard let commands = ctx.queue.makeCommandBuffer(),
+                  encodeQuadsPass(into: drawable.texture, targetWidth: drawableWidth, targetHeight: drawableHeight,
+                                  params: p, clear: clear, commands: commands, ctx: ctx,
+                                  useRingBuffer: true, acquiredRingPermit: &acquiredRingPermit)
+            else { return false }
+            if acquiredRingPermit {
+                let sem = self.inFlight
+                commands.addCompletedHandler { _ in sem.signal() }
+                acquiredRingPermit = false
+            }
+            p.onSubmit?(commands, drawable)
+            presentAndCommit(commands: commands, drawable: drawable, layer: layer, ctx: ctx)
+            saveLastDrawParams(p)
+            return true
+        }
+
+        guard let drawable = layer.nextDrawable() else { return false }
+        let drawableWidth = drawable.texture.width
+        let drawableHeight = drawable.texture.height
+        guard drawableWidth > 0, drawableHeight > 0 else { return false }
+        guard let commands = ctx.queue.makeCommandBuffer() else { return false }
+        let pendingPrev = snapshot.consumePendingPreviousGrid()
+
+        if var prevGrid = pendingPrev,
+           (prevGrid.info.modes & TermMode.altScreen) == 0,
+           var prevParams = lastDrawParams,
+           prevParams.viewportWidth > 0, prevParams.viewportHeight > 0,
+           let prevTex = reuseOrMakeRenderTarget(&previousTexture, device: ctx.device,
+                                                 width: prevParams.viewportWidth,
+                                                 height: prevParams.viewportHeight,
+                                                 label: "Thurm resize previous frame") {
+            let oldBg = prevGrid.info.background
+            let oldCols = Int(prevGrid.info.cols)
+            let oldRows = Int(prevGrid.info.rows)
+            prevParams.viewportWidth = prevTex.width
+            prevParams.viewportHeight = prevTex.height
+            let oldSigs = RowReflowPlanner.signatures(cells: prevGrid.cells,
+                                                      rowClusters: prevGrid.rowClusters,
+                                                      cols: oldCols,
+                                                      rows: oldRows)
+            snapshot.swapResizeData(&prevGrid)
+            cachedConfig = nil
+            snapshot.markFullRebuildForResize()
+            buildQuadsWithAtlasRetry(prevParams, device: ctx.device)
+            let prevClear = prevParams.backgroundInLayer
+                ? SIMD4<Float>.zero
+                : rgba(oldBg, prevParams.opacity)
+            var unusedPermit = false
+            let okPrev = encodeQuadsPass(into: prevTex, targetWidth: prevTex.width, targetHeight: prevTex.height,
+                                         params: prevParams, clear: prevClear, commands: commands,
+                                         ctx: ctx, useRingBuffer: false, acquiredRingPermit: &unusedPermit)
+            snapshot.swapResizeData(&prevGrid)
+            cachedConfig = nil
+            snapshot.markFullRebuildForResize()
+            if okPrev {
+                resizeState = ResizeTransitionState(
+                    oldSignatures: oldSigs,
+                    oldCols: oldCols,
+                    oldCellHeight: Float(prevParams.shaper.cellHeight),
+                    oldPadX: prevParams.padX,
+                    oldPadY: prevParams.padY,
+                    prevWidth: prevTex.width,
+                    prevHeight: prevTex.height
+                )
+            } else {
+                clearResizeTransition()
+            }
+        }
+
+        // Fall back to direct draw if no valid previous texture/state is available.
+        guard var state = resizeState,
+              let prevTex = previousTexture,
+              let sceneTex = reuseOrMakeRenderTarget(&sceneTexture, device: ctx.device,
+                                                     width: drawableWidth,
+                                                     height: drawableHeight,
+                                                     label: "Thurm resize scene frame") else {
+            clearResizeTransition()
+            buildQuadsWithAtlasRetry(p, device: ctx.device)
+            let bgColor = snapshot.valid ? snapshot.info.background : p.themeBackground
+            let clear = p.backgroundInLayer ? SIMD4<Float>.zero : rgba(bgColor, p.opacity)
+            guard encodeQuadsPass(into: drawable.texture, targetWidth: drawableWidth, targetHeight: drawableHeight,
+                                  params: p, clear: clear, commands: commands, ctx: ctx,
+                                  useRingBuffer: true, acquiredRingPermit: &acquiredRingPermit)
+            else { return false }
+            if acquiredRingPermit {
+                let sem = self.inFlight
+                commands.addCompletedHandler { _ in sem.signal() }
+                acquiredRingPermit = false
+            }
+            p.onSubmit?(commands, drawable)
+            presentAndCommit(commands: commands, drawable: drawable, layer: layer, ctx: ctx)
+            saveLastDrawParams(p)
+            return true
+        }
+
+        buildQuadsWithAtlasRetry(p, device: ctx.device)
+        let bgColor = snapshot.valid ? snapshot.info.background : p.themeBackground
+        let clear = p.backgroundInLayer ? SIMD4<Float>.zero : rgba(bgColor, p.opacity)
+        guard encodeQuadsPass(into: sceneTex, targetWidth: sceneTex.width, targetHeight: sceneTex.height,
+                              params: p, clear: clear, commands: commands, ctx: ctx,
+                              useRingBuffer: true, acquiredRingPermit: &acquiredRingPermit) else {
+            return false
+        }
+
+        if state.cachedNewRevision != snapshot.revision || state.cachedNewSignatures.isEmpty {
+            let newSigs = RowReflowPlanner.signatures(
+                cells: snapshot.cells,
+                rowClusters: snapshot.rowClusters,
+                cols: snapshot.cols,
+                rows: snapshot.rows
+            )
+            state.cachedNewSignatures = newSigs
+            state.cachedMatchedRows = RowReflowPlanner.matchRows(
+                old: state.oldSignatures,
+                new: newSigs,
+                oldCols: state.oldCols,
+                newCols: snapshot.cols
+            )
+            state.cachedNewRevision = snapshot.revision
+            resizeState = state
+        }
+
+        let strips = RowReflowPlanner.plan(
+            oldRows: state.oldSignatures,
+            newRows: state.cachedNewSignatures,
+            matched: state.cachedMatchedRows,
+            oldCellHeight: state.oldCellHeight,
+            newCellHeight: Float(p.shaper.cellHeight),
+            oldPadY: Float(state.oldPadY),
+            newPadY: Float(p.padY),
+            viewportHeight: Float(drawableHeight),
+            progress: p.smoothResizeProgress
+        )
+        let prevOffset = SIMD2<Float>(Float(p.padX - state.oldPadX), Float(p.padY - state.oldPadY))
+        guard encodeCompositeResizePass(into: drawable.texture,
+                                        drawableWidth: drawableWidth,
+                                        drawableHeight: drawableHeight,
+                                        sceneTex: sceneTex,
+                                        prevTex: prevTex,
+                                        strips: strips,
+                                        prevOffset: prevOffset,
+                                        progress: p.smoothResizeProgress,
+                                        fallbackClear: clear,
+                                        commands: commands,
+                                        ctx: ctx) else {
+            return false
+        }
+        if acquiredRingPermit {
+            let sem = self.inFlight
+            commands.addCompletedHandler { _ in sem.signal() }
+            acquiredRingPermit = false
+        }
         p.onSubmit?(commands, drawable)
+        presentAndCommit(commands: commands, drawable: drawable, layer: layer, ctx: ctx)
+        saveLastDrawParams(p)
+        return true
+    }
+
+    private func saveLastDrawParams(_ p: RenderParams) {
+        var saved = p
+        saved.onSubmit = nil
+        saved.bandScroll = nil
+        saved.smoothResizeProgress = -1
+        lastDrawParams = saved
+    }
+
+    private func presentAndCommit(commands: MTLCommandBuffer,
+                                  drawable: any CAMetalDrawable,
+                                  layer: CAMetalLayer,
+                                  ctx: MetalContext) {
         if layer.presentsWithTransaction {
             // AppKit's layout and backdrop updates must land with this image. Apple's
             // transaction presentation contract requires presenting the drawable directly
@@ -2057,7 +2874,6 @@ final class TerminalRenderer: MacOSMainActor {
             commands.present(drawable)
             ctx.commit(commands)
         }
-        return true
     }
 
     /// The next quad buffer, at least `length` bytes. Waits while the GPU still reads every

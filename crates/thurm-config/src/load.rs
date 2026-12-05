@@ -248,6 +248,9 @@ impl Config {
                 return Err(format!("{key} = {value} is out of range (at most {hi})"));
             }
         }
+        if self.cursor.shader_custom_path.contains('\0') {
+            return Err("cursor.shader_custom_path must not contain NUL bytes".to_owned());
+        }
         let mut seen = std::collections::HashSet::new();
         for r in &self.remote {
             validate_remote_name(&r.name)?;
