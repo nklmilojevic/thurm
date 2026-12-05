@@ -104,6 +104,8 @@ sidebar_compact = false
 sidebar_usage_claude = false
 # Codex: read from its latest session log.
 sidebar_usage_codex = false
+# Antigravity: read via `agy usage --json`.
+sidebar_usage_agy = false
 # The mouse's back and forward buttons go back and forward through the tabs visited, as
 # Window > Back / Forward do, even while a program uses the mouse. Off, the program gets them.
 mouse_navigation_buttons = true

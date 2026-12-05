@@ -232,12 +232,19 @@ mod tests {
         assert_eq!(window.sidebar_host, "dev\"box\\x\u{1}");
         let window = Config::parse(&out).unwrap().window;
         assert!(
-            !window.sidebar_usage_claude && !window.sidebar_usage_codex,
+            !window.sidebar_usage_claude
+                && !window.sidebar_usage_codex
+                && !window.sidebar_usage_agy,
             "opt-in"
         );
         let out = with_setting(&out, "window.sidebar_usage_codex", "true").unwrap();
+        let out = with_setting(&out, "window.sidebar_usage_agy", "true").unwrap();
         let window = Config::parse(&out).unwrap().window;
-        assert!(!window.sidebar_usage_claude && window.sidebar_usage_codex);
+        assert!(
+            !window.sidebar_usage_claude
+                && window.sidebar_usage_codex
+                && window.sidebar_usage_agy
+        );
         assert!(with_setting(&out, "window.tab_style", "\"diagonal\"").is_err());
         assert!(with_setting(&out, "window.nope", "1").is_err());
         assert!(with_setting(&out, "tab_style", "1").is_err());

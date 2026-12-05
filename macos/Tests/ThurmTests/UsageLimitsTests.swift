@@ -146,4 +146,130 @@ final class UsageLimitsTests: XCTestCase {
         let ok = UsageLimits.runProcessOutput(executable: "/bin/echo", arguments: ["hello"], timeout: 2)
         XCTAssertEqual(ok, Data("hello\n".utf8))
     }
+
+    func testAgyUsageParsesGroupsAndSelectsTightestWindows() throws {
+        let json = """
+        {
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "window": "weekly",
+                      "remaining_fraction": 0.484978944,
+                      "reset_time": "2026-12-08T08:56:45Z"
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "window": "5h",
+                      "remaining_fraction": 0.919702053,
+                      "reset_time": "2026-12-05T14:08:10Z"
+                    }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {
+                      "id": "3p-weekly",
+                      "window": "weekly",
+                      "remaining_fraction": 1,
+                      "reset_time": "1970-01-01T00:00:00Z"
+                    },
+                    {
+                      "id": "3p-5h",
+                      "window": "5h",
+                      "remaining_fraction": 0.75,
+                      "reset_time": "2026-12-05T15:00:00Z"
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """
+        let now = Date(timeIntervalSince1970: 1_796_472_000) // 2026-12-05T12:00:00Z
+        let parsed = try XCTUnwrap(UsageLimits.parseAgyUsage(Data(json.utf8), now: now))
+        // Tightest 5h is Claude/GPT (75% left), tightest weekly is Gemini (48.498% left).
+        XCTAssertEqual(parsed.windows.map(\.label), ["5h", "wk"])
+        XCTAssertEqual(parsed.windows[0].leftPercent(at: now), 75, accuracy: 0.01)
+        XCTAssertEqual(parsed.windows[1].leftPercent(at: now), 48.498, accuracy: 0.01)
+        XCTAssertEqual(parsed.groups.count, 2)
+        // Epoch 0 reset_time is treated as nil (no active window reset).
+        XCTAssertNil(parsed.groups[1].windows[1].resetsAt)
+        XCTAssertNotNil(parsed.groups[0].windows[0].resetsAt)
+
+        let report = UsageReport(windows: parsed.windows, groups: parsed.groups, updated: now, problem: nil)
+        let row = UsageRowModel(provider: .agy, report: report, now: now)
+        XCTAssertEqual(row.gauges, [.init(label: "5h", left: 75), .init(label: "wk", left: 48)])
+        XCTAssertTrue(row.tooltip.hasPrefix("Antigravity\n"))
+        XCTAssertTrue(row.tooltip.contains("Gemini Models — 5-hour: 91% left"))
+        XCTAssertTrue(row.tooltip.contains("Gemini Models — Weekly: 48% left"))
+        XCTAssertTrue(row.tooltip.contains("Claude and GPT models — 5-hour: 75% left"))
+        XCTAssertTrue(row.tooltip.contains("Claude and GPT models — Weekly: 100% left"))
+    }
+
+    func testAgyUsageRejectsErrorsAndMalformedPayloads() {
+        XCTAssertNil(UsageLimits.parseAgyUsage(Data(#"{"status":"ERROR","command":{"data":{"groups":[]}}}"#.utf8)))
+        XCTAssertNil(UsageLimits.parseAgyUsage(Data(#"{"status":"SUCCESS","command":{"data":{"groups":[]}}}"#.utf8)))
+        XCTAssertNil(UsageLimits.parseAgyUsage(Data(
+            #"{"status":"SUCCESS","command":{"data":{"groups":[{"name":"G","buckets":[{"window":"5h","remaining_fraction":true}]}]}}}"#.utf8
+        )))
+        XCTAssertEqual(UsageLimits.parseAgyError(Data(#"{"error":"not signed in"}"#.utf8)), "not signed in")
+        XCTAssertNil(UsageLimits.parseAgyError(Data("not json".utf8)))
+    }
+
+    func testAgyWindowMinutes() {
+        XCTAssertEqual(UsageLimits.parseAgyWindowMinutes("5h"), 300)
+        XCTAssertEqual(UsageLimits.parseAgyWindowMinutes("weekly"), 10080)
+        XCTAssertEqual(UsageLimits.parseAgyWindowMinutes("daily"), 1440)
+        XCTAssertEqual(UsageLimits.parseAgyWindowMinutes("3d"), 4320)
+        XCTAssertEqual(UsageLimits.parseAgyWindowMinutes("45m"), 45)
+        XCTAssertEqual(UsageLimits.parseAgyWindowMinutes("2w"), 20160)
+        XCTAssertNil(UsageLimits.parseAgyWindowMinutes("0h"))
+        XCTAssertNil(UsageLimits.parseAgyWindowMinutes("soon"))
+    }
+
+    func testFindExecutableSearchesPathAndCommonDirs() {
+        let home = URL(fileURLWithPath: "/Users/testuser")
+        let foundInNix = UsageLimits.findExecutable(
+            named: "agy",
+            environment: ["PATH": "/usr/bin:/bin:."],
+            home: home,
+            isExecutable: { $0 == "/Users/testuser/.nix-profile/bin/agy" }
+        )
+        XCTAssertEqual(foundInNix, "/Users/testuser/.nix-profile/bin/agy")
+
+        // Relative PATH entries must never be searched.
+        let skippedRelative = UsageLimits.findExecutable(
+            named: "agy",
+            environment: ["PATH": ".:relative/bin"],
+            home: home,
+            isExecutable: { $0.contains("relative") || $0.hasPrefix("./") }
+        )
+        XCTAssertNil(skippedRelative)
+
+        // PATH takes precedence over fallback dirs.
+        let pathWins = UsageLimits.findExecutable(
+            named: "agy",
+            environment: ["PATH": "/custom/bin:/usr/bin"],
+            home: home,
+            isExecutable: { $0 == "/custom/bin/agy" || $0 == "/opt/homebrew/bin/agy" }
+        )
+        XCTAssertEqual(pathWins, "/custom/bin/agy")
+
+        // Reject names containing path separators.
+        XCTAssertNil(UsageLimits.findExecutable(named: "../agy", environment: ["PATH": "/usr/bin"], home: home, isExecutable: { _ in true }))
+    }
+
+    func testUsagePanelHasNoSeparatorBox() {
+        let panel = UsagePanel()
+        XCTAssertFalse(panel.subviews.contains { $0 is NSBox })
+    }
 }

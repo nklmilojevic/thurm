@@ -243,6 +243,8 @@ pub struct WindowConfig {
     pub sidebar_usage_claude: bool,
     /// Show what is left of the Codex subscription limits at the bottom of the sidebar.
     pub sidebar_usage_codex: bool,
+    /// Show what is left of the Antigravity (`agy`) subscription limits at the bottom of the sidebar.
+    pub sidebar_usage_agy: bool,
     pub mouse_navigation_buttons: bool,
 }
 
@@ -277,6 +279,7 @@ impl Default for WindowConfig {
             sidebar_agent_rows: 5,
             sidebar_usage_claude: false,
             sidebar_usage_codex: false,
+            sidebar_usage_agy: false,
             mouse_navigation_buttons: true,
         }
     }

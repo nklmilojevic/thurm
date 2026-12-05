@@ -17,6 +17,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     private static let sidebarItem = NSToolbarItem.Identifier("thurmSidebar")
     private static let newTabItem = NSToolbarItem.Identifier("thurmNewTab")
     private static let activeOnlyItem = NSToolbarItem.Identifier("thurmActiveOnly")
+    static let sidebarSeparatorItem = NSToolbarItem.Identifier("thurmSidebarSeparator")
+
+    /// Split view whose divider index 0 the toolbar's `NSTrackingSeparatorToolbarItem` tracks.
+    weak var sidebarSplitView: NSSplitView?
 
     /// A collapsed sidebar leaves just its toggle and New Tab beside the traffic lights.
     var sidebarCollapsed = false {
@@ -102,7 +106,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         for item in toolbar.items where item.itemIdentifier == Self.activeOnlyItem {
             styleActiveOnlyItem(item)
         }
-        let separator = toolbar.items.firstIndex { $0.itemIdentifier == .sidebarTrackingSeparator }
+        let separator = toolbar.items.firstIndex { $0.itemIdentifier == Self.sidebarSeparatorItem }
         let leading = [Self.sidebarItem, Self.activeOnlyItem]
         let expanded: [NSToolbarItem.Identifier] = [.flexibleSpace, Self.newTabItem]
         if !suppressTabBar {
@@ -124,7 +128,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
                 }
             }
         } else {
-            let items = leading + (sidebarCollapsed ? [] : expanded) + [.sidebarTrackingSeparator]
+            let items = leading + (sidebarCollapsed ? [] : expanded) + [Self.sidebarSeparatorItem]
             for (i, id) in items.enumerated() {
                 toolbar.insertItem(withItemIdentifier: id, at: i)
             }
@@ -575,7 +579,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     // MARK: NSToolbarDelegate
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        [Self.titleItem, Self.sidebarItem, Self.activeOnlyItem, Self.newTabItem, .sidebarTrackingSeparator,
+        [Self.titleItem, Self.sidebarItem, Self.activeOnlyItem, Self.newTabItem, Self.sidebarSeparatorItem,
          .flexibleSpace]
     }
 
@@ -585,6 +589,9 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if id == Self.sidebarSeparatorItem, let splitView = sidebarSplitView {
+            return NSTrackingSeparatorToolbarItem(identifier: id, splitView: splitView, dividerIndex: 0)
+        }
         let item = NSToolbarItem(itemIdentifier: id)
         if id == Self.sidebarItem {
             item.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: "Toggle Sidebar")

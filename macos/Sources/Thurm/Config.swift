@@ -230,7 +230,7 @@ final class AppConfig {
     /// `window.sidebar_compact`: single-line rows in the sidebar (icon and title only).
     var sidebarCompact = false
     var mouseNavigationButtons = true
-    /// `window.sidebar_usage_claude` / `_codex`: whose subscription limits show below the tabs.
+    /// `window.sidebar_usage_claude` / `_codex` / `_agy`: whose subscription limits show below the tabs.
     var sidebarUsage: Set<UsageProvider> = []
 
     // [cursor]
