@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 /// Owns the connection lifecycle, every window/tab/split, pane metadata and layout
 /// persistence. All methods run on the main thread.
@@ -188,34 +189,71 @@ final class SessionManager: NSObject, CoreDelegate {
 
     /// `host`'s panes; nil when it did not answer.
     func fetchPanes(host: HostId = localHost) -> [PaneInfo]? {
-        guard let v = JSON.variant(Core.shared.request("\"ListPanes\"", host: host)), ["Panes", "PanesWithActivity"].contains(v.name),
+        let start = CACurrentMediaTime()
+        let resp = Core.shared.request("\"ListPanes\"", host: host)
+        let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
+        guard let v = JSON.variant(resp), ["Panes", "PanesWithActivity"].contains(v.name),
               let list = v.payload as? [Any]
-        else { return nil }
+        else {
+            DiagnosticsCollector.shared.recordRPC(host: host, method: "ListPanes", durationMs: elapsedMs,
+                                                isError: true, summary: "failed")
+            return nil
+        }
+        DiagnosticsCollector.shared.recordRPC(host: host, method: "ListPanes", durationMs: elapsedMs,
+                                            isError: false, summary: "\(list.count) panes")
+        DiagnosticsCollector.shared.recordNetworkSample(
+            host: host, transport: host == localHost ? .unix : nil, state: .connected,
+            rttMs: elapsedMs)
         return list.compactMap { PaneInfo(json: $0, host: host) }
     }
 
     func fetchPaneInfo(_ key: PaneKey) -> PaneInfo? {
-        guard let v = JSON.variant(Core.shared.request(object: ["PaneInfo": ["pane": key.number]], host: key.host)),
-              ["PaneInfo", "PaneActivity"].contains(v.name)
-        else { return nil }
+        let start = CACurrentMediaTime()
+        let resp = Core.shared.request(object: ["PaneInfo": ["pane": key.number]], host: key.host)
+        let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
+        guard let v = JSON.variant(resp), ["PaneInfo", "PaneActivity"].contains(v.name) else {
+            DiagnosticsCollector.shared.recordRPC(host: key.host, method: "PaneInfo", durationMs: elapsedMs,
+                                                isError: true, summary: "pane \(key.number)")
+            return nil
+        }
+        DiagnosticsCollector.shared.recordRPC(host: key.host, method: "PaneInfo", durationMs: elapsedMs,
+                                            isError: false, summary: "pane \(key.number)")
         return PaneInfo(json: v.payload, host: key.host)
     }
 
     /// nil when the daemon did not answer (or its layout does not parse); an empty layout when
     /// it has none saved.
     func fetchLayout() -> Layout? {
-        guard let v = JSON.variant(Core.shared.request("\"GetLayout\"")), v.name == "Layout" else { return nil }
+        let start = CACurrentMediaTime()
+        let resp = Core.shared.request("\"GetLayout\"")
+        let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
+        guard let v = JSON.variant(resp), v.name == "Layout" else {
+            DiagnosticsCollector.shared.recordRPC(host: localHost, method: "GetLayout", durationMs: elapsedMs,
+                                                isError: true, summary: "failed")
+            return nil
+        }
+        DiagnosticsCollector.shared.recordRPC(host: localHost, method: "GetLayout", durationMs: elapsedMs,
+                                            isError: false, summary: "ok")
         guard let json = v.payload as? String else { return v.payload is NSNull ? Layout(windows: []) : nil }
         return Layout.from(json: json)
     }
 
     func fetchLayoutVersioned() -> (layout: Layout, rev: UInt64)? {
         if Core.shared.hasCapability(localHost, "layout-sync") {
-            guard let v = JSON.variant(Core.shared.request("\"GetLayoutVersioned\"")),
+            let start = CACurrentMediaTime()
+            let resp = Core.shared.request("\"GetLayoutVersioned\"")
+            let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
+            guard let v = JSON.variant(resp),
                   v.name == "LayoutVersioned",
                   let d = v.payload as? [String: Any]
-            else { return nil }
+            else {
+                DiagnosticsCollector.shared.recordRPC(host: localHost, method: "GetLayoutVersioned",
+                                                    durationMs: elapsedMs, isError: true, summary: "failed")
+                return nil
+            }
             let rev = jsonUInt64(d["rev"]) ?? 0
+            DiagnosticsCollector.shared.recordRPC(host: localHost, method: "GetLayoutVersioned",
+                                                durationMs: elapsedMs, isError: false, summary: "rev=\(rev)")
             if let json = jsonString(d["json"]) {
                 guard let layout = Layout.from(json: json) else { return nil }
                 return (layout, rev)
@@ -243,6 +281,8 @@ final class SessionManager: NSObject, CoreDelegate {
         if !force && lastReportedUiWindow == hasOpenWindow { return }
         lastReportedUiWindow = hasOpenWindow
         Core.shared.send(object: ["SetUiWindow": ["open": hasOpenWindow]], host: localHost)
+        DiagnosticsCollector.shared.recordEvent(direction: .request, host: localHost, kind: "SetUiWindow",
+                                              summary: "open=\(hasOpenWindow)")
     }
 
     /// Creates a pane in `host`'s daemon (default: the host of the pane it inherits from).
@@ -259,14 +299,20 @@ final class SessionManager: NSObject, CoreDelegate {
         // Only a pane of the same daemon can pass on its directory or session.
         let request = createPanePayload(cols: cols, rows: rows, inheritFrom: inheritFrom, preset: preset,
                                         forkFrom: forkFrom, host: host, cwd: cwd, command: command, hold: hold)
+        let start = CACurrentMediaTime()
         let resp = Core.shared.request(object: request, host: host)
+        let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
         guard let v = JSON.variant(resp), v.name == "PaneCreated",
               let payload = v.payload as? [String: Any], let id = jsonUInt64(payload["pane"])
         else {
+            DiagnosticsCollector.shared.recordRPC(host: host, method: "CreatePane", durationMs: elapsedMs,
+                                                isError: true, summary: "failed")
             showError(forkFrom != nil ? "Could not fork the agent session" : "Could not start a new shell",
                       response: resp)
             return nil
         }
+        DiagnosticsCollector.shared.recordRPC(host: host, method: "CreatePane", durationMs: elapsedMs,
+                                            isError: false, summary: "pane \(id)")
         let key = PaneKey(host, id)
         if key.isRemote {
             pendingCreatedRemotePanes[host, default: []].insert(key)
@@ -659,9 +705,13 @@ final class SessionManager: NSObject, CoreDelegate {
         evictWarmPane(id)
         if Core.shared.isConnected(id.host) {
             Core.shared.send(object: ["ClosePane": ["pane": id.number]], host: id.host)
+            DiagnosticsCollector.shared.recordEvent(direction: .request, host: id.host, kind: "ClosePane",
+                                                  summary: "pane \(id.number)")
         } else {
             // Its host is offline: close it there once it is back.
             Remotes.shared.pendingCloses[id.host, default: [:]][id.id] = panes[id]?.pid ?? 0
+            DiagnosticsCollector.shared.recordEvent(direction: .event, host: id.host, kind: "ClosePaneQueued",
+                                                  summary: "pane \(id.number) offline")
         }
         panes.removeValue(forKey: id)
     }

@@ -1,6 +1,7 @@
 import AppKit
 import ImageIO
 import Network
+import QuartzCore
 import CThurm
 
 // Remote workspaces (specs/remote-workspaces.md): `thurmd` on other machines, reached through
@@ -304,10 +305,22 @@ final class Remotes {
         thurm_remote_kick(nil, true)
         for host in Core.shared.connectedRemotes {
             let epoch = Core.shared.connectionEpoch(for: host)
+            let start = CACurrentMediaTime()
             Core.shared.requestAsync(object: "Ping", host: host, timeout: 4) { resp in
+                let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
+                let ok = resp != nil && (resp as? [String: Any])?["error"] == nil
+                DiagnosticsCollector.shared.recordRPC(
+                    host: host, method: "Ping", durationMs: elapsedMs,
+                    isError: !ok,
+                    summary: ok ? "sleep-check ok" : "sleep-check failed"
+                )
                 guard Core.shared.isConnected(host),
                       Core.shared.connectionEpoch(for: host) == epoch
                 else { return }
+                DiagnosticsCollector.shared.recordNetworkSample(
+                    host: host, state: ok ? .connected : .reconnecting,
+                    rttMs: ok ? elapsedMs : nil, isError: !ok
+                )
                 if resp == nil {
                     Remotes.shared.connectionLost(host)
                 }
@@ -383,10 +396,34 @@ final class Remotes {
         let before = statuses[s.name]
         statuses[s.name] = s
         let host = s.name
+        let transport: TransportKind
+        switch s.transport {
+        case "tailnet": transport = .tailnet
+        case "ssh": transport = .ssh
+        case "direct": transport = .direct
+        default: transport = .unknown
+        }
+        let healthState: ConnectionHealthState = s.phase == "connected"
+            ? .connected
+            : ((s.phase == "connecting" || s.phase == "reconnecting") ? .reconnecting : .disconnected)
+        if before?.phase != s.phase {
+            let phaseErr = ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase)
+            DiagnosticsCollector.shared.recordEvent(
+                direction: .event, host: host, kind: "RemoteStatus",
+                isError: phaseErr, summary: "phase=\(s.phase) transport=\(s.transport)"
+            )
+            DiagnosticsCollector.shared.recordNetworkSample(host: host, transport: transport, state: healthState)
+        }
         if s.phase == "connected" {
             if !Core.shared.isConnected(host), connectRetries[host] == nil {
                 let targetSocket = s.socket
+                let connectStart = CACurrentMediaTime()
                 Core.shared.connectRemoteAsync(host, socket: targetSocket) { err in
+                    let elapsedMs = max(0, (CACurrentMediaTime() - connectStart) * 1000)
+                    DiagnosticsCollector.shared.recordRPC(
+                        host: host, method: "ConnectRemote", durationMs: elapsedMs,
+                        isError: err != nil, summary: err == nil ? "connected" : "failed"
+                    )
                     let remotes = Remotes.shared
                     guard remotes.statuses[host]?.phase == "connected",
                           remotes.statuses[host]?.socket == targetSocket,
@@ -395,6 +432,9 @@ final class Remotes {
                     if let err {
                         remotes.connectFailed(host, err)
                     } else {
+                        DiagnosticsCollector.shared.recordNetworkSample(
+                            host: host, transport: transport, state: .connected, rttMs: elapsedMs
+                        )
                         SessionManager.shared.remoteConnected(host)
                         remotes.updateOverlays(host)
                         remotes.syncCountdown()
@@ -432,6 +472,13 @@ final class Remotes {
 
     /// `host`'s connection dropped (the daemon went away or the tunnel did).
     func connectionLost(_ host: HostId) {
+        DiagnosticsCollector.shared.recordEvent(
+            direction: .event, host: host, kind: "Disconnected",
+            isError: true, summary: "connection lost"
+        )
+        DiagnosticsCollector.shared.recordNetworkSample(
+            host: host, state: .reconnecting, incrementReconnect: true
+        )
         SessionManager.shared.clipboardSpool.cancel(host: host)
         SessionManager.shared.resetRemoteLayoutState(for: host)
         Core.shared.disconnect(host)
@@ -447,6 +494,13 @@ final class Remotes {
     /// be listed): try again after a growing delay, not straight away, which against a daemon
     /// this build cannot talk to would loop on the main thread.
     func connectFailed(_ host: HostId, _ why: String) {
+        DiagnosticsCollector.shared.recordEvent(
+            direction: .event, host: host, kind: "ConnectFailed",
+            isError: true, summary: "retry scheduled"
+        )
+        DiagnosticsCollector.shared.recordNetworkSample(
+            host: host, state: .reconnecting, incrementReconnect: true
+        )
         SessionManager.shared.resetRemoteLayoutState(for: host)
         Core.shared.disconnect(host)
         SessionManager.shared.remotePortsUnknown(host)
@@ -892,16 +946,35 @@ extension SessionManager {
             self.finishRemoteConnected(host, epoch: epoch, fetched: fetched, remoteLayout: remoteLayout)
         }
 
+        let panesStart = CACurrentMediaTime()
         Core.shared.requestAsync(object: "ListPanes", host: host, timeout: Core.mainThreadTimeout) { resp in
+            let elapsedMs = max(0, (CACurrentMediaTime() - panesStart) * 1000)
+            let ok = JSON.variant(resp).map { ["Panes", "PanesWithActivity"].contains($0.name) } ?? false
+            DiagnosticsCollector.shared.recordRPC(
+                host: host, method: "ListPanes", durationMs: elapsedMs,
+                isError: !ok, summary: ok ? "ok" : "failed"
+            )
+            DiagnosticsCollector.shared.recordNetworkSample(
+                host: host, state: ok ? .connected : .reconnecting,
+                rttMs: ok ? elapsedMs : nil, isError: !ok
+            )
             barrier.panesResp = resp
             barrier.panesDone = true
             maybeFinish()
         }
+        let layoutMethod = versioned ? "GetLayoutVersioned" : "GetLayout"
+        let layoutStart = CACurrentMediaTime()
         Core.shared.requestAsync(
-            object: versioned ? "GetLayoutVersioned" : "GetLayout",
+            object: layoutMethod,
             host: host,
             timeout: 5
         ) { resp in
+            let elapsedMs = max(0, (CACurrentMediaTime() - layoutStart) * 1000)
+            let ok = resp != nil && (resp as? [String: Any])?["error"] == nil
+            DiagnosticsCollector.shared.recordRPC(
+                host: host, method: layoutMethod, durationMs: elapsedMs,
+                isError: !ok, summary: ok ? "ok" : "failed"
+            )
             barrier.layoutResp = resp
             barrier.layoutDone = true
             maybeFinish()

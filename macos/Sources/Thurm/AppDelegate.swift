@@ -144,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DiagnosticsWindowController.shared.stopTimersForTermination()
         SecureInput.shared.releaseAll()
     }
 
@@ -218,6 +219,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc func showSettings(_ sender: Any?) {
         SettingsWindow.shared.show()
+    }
+
+    @objc func showDiagnostics(_ sender: Any?) {
+        DiagnosticsWindowController.shared.show()
+    }
+
+    @objc func copyDebugInfo(_ sender: Any?) {
+        _ = DebugInfoExporter.copyDebugInfo()
+        SessionManager.shared.currentController?.content.focusedView?.showToast(
+            "Copied sanitized debug info", duration: 2.5)
     }
 
     @objc func reloadConfig(_ sender: Any?) {

@@ -269,24 +269,77 @@ enum PhonePairing {
 
         private let file: URL
         private let lock = NSLock()
+        private let cacheLock = NSLock()
+        private var cachedCount: Int?
+        private var hydrationAttempted = false
+        private var asyncRefreshInFlight = false
 
         init(file: URL) { self.file = file }
 
         var path: String { file.path }
 
+        /// Non-blocking cached count of pending push revokes (never performs disk I/O or waits on
+        /// the file-I/O lock on the caller thread).
+        var cachedPendingCount: Int {
+            cacheLock.lock()
+            let count = cachedCount
+            let shouldRefresh = count == nil && !hydrationAttempted && !asyncRefreshInFlight
+            if shouldRefresh {
+                asyncRefreshInFlight = true
+            }
+            cacheLock.unlock()
+            if shouldRefresh {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    self?.hydrateCacheIfNeeded()
+                }
+            }
+            return count ?? 0
+        }
+
+        private func hydrateCacheIfNeeded() {
+            lock.lock()
+            let alreadyPopulated: Bool = {
+                cacheLock.lock()
+                defer { cacheLock.unlock() }
+                return cachedCount != nil
+            }()
+            if !alreadyPopulated {
+                _ = try? load()
+            }
+            lock.unlock()
+            cacheLock.lock()
+            hydrationAttempted = true
+            asyncRefreshInFlight = false
+            cacheLock.unlock()
+        }
+
+        private func updateCachedCount(_ byHost: [HostId: Set<String>]) {
+            let total = byHost.values.reduce(0) { $0 + $1.count }
+            cacheLock.lock()
+            cachedCount = total
+            hydrationAttempted = true
+            cacheLock.unlock()
+        }
+
         /// Only a missing record is empty. One that can't be read or decoded (or is a symlink) is
         /// an error: it may hold other phones' cleanups, so it is neither guessed at nor written over.
         private func load() throws -> [HostId: Set<String>] {
-            guard let data = try PhonePairing.readRegularFileData(file) else { return [:] }
+            guard let data = try PhonePairing.readRegularFileData(file) else {
+                updateCachedCount([:])
+                return [:]
+            }
             if let byHost = try? JSONDecoder().decode([String: [String]].self, from: data) {
                 var out: [HostId: Set<String>] = [:]
                 for (host, names) in byHost where !names.isEmpty {
                     out[host] = Set(names)
                 }
+                updateCachedCount(out)
                 return out
             }
             let legacy = try JSONDecoder().decode([String].self, from: data)
-            return legacy.isEmpty ? [:] : [localHost: Set(legacy)]
+            let out = legacy.isEmpty ? [:] : [localHost: Set(legacy)]
+            updateCachedCount(out)
+            return out
         }
 
         private func save(_ byHost: [HostId: Set<String>]) throws {
@@ -298,6 +351,7 @@ enum PhonePairing {
             encoder.outputFormatting = [.sortedKeys]
             let data = try encoder.encode(encoded)
             try PhonePairing.writeAtomicSecure(data, to: file)
+            updateCachedCount(byHost)
         }
 
         func contains(_ device: String, host: HostId = localHost) throws -> Bool {
