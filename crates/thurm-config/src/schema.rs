@@ -183,11 +183,25 @@ pub enum OptionAsAlt {
     Both,
 }
 
+/// Whether edge cells' background colors extend into window padding.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PaddingExtend {
+    Off,
+    #[default]
+    Automatic,
+    Always,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct WindowConfig {
     pub padding_x: f64,
     pub padding_y: f64,
+    /// Extend edge-cell backgrounds into padding (`off`, `automatic` in alt-screen, or `always`).
+    pub padding_extend: PaddingExtend,
+    /// Tint split pane headers to match the top-edge program background while padding extends.
+    pub program_header_color: bool,
     /// Background opacity (0..1).
     pub opacity: f64,
     /// Background blur radius (requires opacity < 1).
@@ -253,6 +267,8 @@ impl Default for WindowConfig {
         Self {
             padding_x: 8.0,
             padding_y: 6.0,
+            padding_extend: PaddingExtend::Automatic,
+            program_header_color: false,
             opacity: 1.0,
             blur: 0,
             material: WindowMaterial::Theme,
@@ -337,6 +353,8 @@ pub struct ColorConfig {
     pub blend_backgrounds: bool,
     /// Read theme and program colors as Display P3 instead of sRGB.
     pub display_p3: bool,
+    /// Blend text glyphs in linear color space with perceptual luminance correction.
+    pub linear_blending: bool,
     /// Theme neutral terminal and process icon tiles to match the active color theme.
     pub theme_icons: bool,
 }
@@ -357,6 +375,7 @@ impl Default for ColorConfig {
             theme_palette: false,
             blend_backgrounds: false,
             display_p3: false,
+            linear_blending: false,
             theme_icons: true,
         }
     }
@@ -395,6 +414,10 @@ pub struct TerminalConfig {
     pub word_separators: String,
     /// Copy to the clipboard as soon as a selection is made.
     pub copy_on_select: bool,
+    /// Corner radius in points for text selection highlights (0 = square).
+    pub selection_corner_radius: f64,
+    /// Briefly sweep a specular highlight across selected text when copied.
+    pub copy_pulse: bool,
     /// Lines scrolled per line of wheel/trackpad movement (1 for mouse-reporting and
     /// alternate-screen apps).
     pub scroll_multiplier: f64,
@@ -419,6 +442,8 @@ impl Default for TerminalConfig {
             image_memory_mib: if cfg!(target_os = "ios") { 64 } else { 320 },
             word_separators: ",│`|:\"' ()[]{}<>\t".into(),
             copy_on_select: false,
+            selection_corner_radius: 3.0,
+            copy_pulse: true,
             scroll_multiplier: 3.0,
             smooth_scroll: true,
             tab_completion: true,

@@ -76,6 +76,12 @@ private struct RenderStateStamp: Equatable {
     let displayP3: Bool
     let cursorShapeOverride: UInt8?
     let backgroundInLayer: Bool
+    let paddingExtend: PaddingExtendMode
+    let programHeaderColor: Bool
+    let linearBlending: Bool
+    let selectionCornerRadius: Float
+    let copyPulseProgress: Float
+    let copyPulseIntensity: Float
 }
 
 /// One terminal pane: a CAMetalLayer backed view that renders the daemon's grid and forwards
@@ -209,6 +215,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private var blinkEpoch = CACurrentMediaTime()
     private var lastBlinkOn = true
     private var flashStart: CFTimeInterval = 0
+    private var copyPulseStart: CFTimeInterval = 0
     /// The unfocused-split dim, eased in and out as focus moves between the panes of a tab.
     private var dimTween = Tween(0)
     private(set) var dimDrawn: Float = 0
@@ -216,6 +223,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     /// change in the same Core Animation transaction as the Metal image.
     var onSurfaceDrawn: (() -> Void)?
     private(set) var surfaceColorDrawn: NSColor?
+    private(set) var programHeaderColorDrawn: (rgb: UInt32, color: NSColor)?
 
     // Overlays & transfers.
     var lockBadge: NSImageView?
@@ -546,6 +554,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     /// Stops rendering and unsubscribes (pane closed or tab closing).
     func detach() {
         isDetached = true
+        copyPulseStart = 0
         pendingFallbackTab = nil
         closeCompletion()
         if smoothScroll.active {
@@ -891,7 +900,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     /// True while the next refresh has work: a pending draw, scroll, animation, or due retry.
     private var wantsTick: Bool {
         needsRender || wheelState.pending != nil || smoothScroll.active || flashStart > 0
-            || renderer.wantsAnotherFrame || !dimTween.isFinished(at: CACurrentMediaTime())
+            || copyPulseStart > 0 || renderer.wantsAnotherFrame
+            || !dimTween.isFinished(at: CACurrentMediaTime())
     }
 
     /// Pauses the display link when nothing animates, so an idle pane costs no wakeups. New
@@ -975,6 +985,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             render = true
         }
         if flashStart > 0 { render = true }
+        if copyPulseStart > 0 { render = true }
         if dimValue(at: now) != dimDrawn { render = true }
         if renderer.wantsAnotherFrame { render = true }
         if render { renderNow() }
@@ -1110,6 +1121,19 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                 flash = Float(max(0, 1 - Motion.curve.value(at: t)))
             }
         }
+        var copyPulseProgress: Float = -1
+        if copyPulseStart > 0 {
+            let pulseDuration = Motion.duration(TerminalRenderer.copyPulseDuration * config.animationSpeed.scale)
+            if !config.copyPulse || Motion.reduced || !hasActiveSelection || pulseDuration <= 0 {
+                copyPulseStart = 0
+            } else if let p = TerminalRenderer.copyPulseProgress(elapsed: frameNow - copyPulseStart,
+                                                                 duration: pulseDuration) {
+                copyPulseProgress = p
+            } else {
+                copyPulseStart = 0
+            }
+        }
+        let copyPulseIntensity: Float = copyPulseProgress >= 0 ? 1 : 0
         let dim = dimValue(at: frameNow)
         let opacity = Float((window?.windowController as? TerminalWindowController)?.opacity ?? config.opacity)
         let opaqueLayer = opacity >= 1.0
@@ -1118,6 +1142,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         let dimFill = ChromePalette.dimFill(dim: config.unfocusedSplitDim, isDark: config.theme.isDark)
         let scrollY = smoothScrollY
         let colors = config.colorAdjustments
+        let paddingExtend = config.paddingExtend
+        let programHeaderColor = config.programHeaderColor
+        let linearBlending = config.linearBlending
+        let selectionCornerRadius = config.selectionCornerRadius * Float(backingScale)
         let stamp = RenderStateStamp(
             snapshotValid: renderer.snapshot.valid,
             generation: renderer.snapshot.info.generation,
@@ -1145,7 +1173,13 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             colors: colors,
             displayP3: config.displayP3,
             cursorShapeOverride: nil,
-            backgroundInLayer: backgroundInLayer
+            backgroundInLayer: backgroundInLayer,
+            paddingExtend: paddingExtend,
+            programHeaderColor: programHeaderColor,
+            linearBlending: linearBlending,
+            selectionCornerRadius: selectionCornerRadius,
+            copyPulseProgress: copyPulseProgress,
+            copyPulseIntensity: copyPulseIntensity
         )
         if hasDrawn, !renderer.wantsAnotherFrame, !resizeSettled, !resizeEndedNeedsRedraw, stamp == lastDrawnStamp {
             if perfEnabled {
@@ -1187,13 +1221,28 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                                   hoverSpan: hoverSpan,
                                   scrollY: scrollY,
                                   colors: colors,
+                                  paddingExtend: paddingExtend,
+                                  linearBlending: linearBlending,
+                                  selectionCornerRadius: selectionCornerRadius,
+                                  copyPulseProgress: copyPulseProgress,
+                                  copyPulseIntensity: copyPulseIntensity,
                                   backgroundInLayer: backgroundInLayer,
                                   onSubmit: submitHandler)
         let surfaceVec = renderer.surfaceColor(params: params)
         let components = [CGFloat(surfaceVec.x), CGFloat(surfaceVec.y), CGFloat(surfaceVec.z), CGFloat(surfaceVec.w)]
-        let background = NSColor(colorSpace: config.displayP3 ? .displayP3 : .sRGB,
-                                 components: components, count: 4)
+        let colorSpace: NSColorSpace = config.displayP3 ? .displayP3 : .sRGB
+        let background = NSColor(colorSpace: colorSpace, components: components, count: 4)
         let surfaceColorChanged = surfaceColorDrawn != background
+        let nextHeader: (rgb: UInt32, color: NSColor)?
+        if programHeaderColor, let topEdge = renderer.topEdgeBackgroundColor(params: params) {
+            let hc = [CGFloat(topEdge.color.x), CGFloat(topEdge.color.y),
+                      CGFloat(topEdge.color.z), CGFloat(topEdge.color.w)]
+            nextHeader = (topEdge.rgb, NSColor(colorSpace: colorSpace, components: hc, count: 4))
+        } else {
+            nextHeader = nil
+        }
+        let headerColorChanged = programHeaderColorDrawn?.rgb != nextHeader?.rgb
+            || programHeaderColorDrawn?.color != nextHeader?.color
         if !layer.presentsWithTransaction {
             layer.presentsWithTransaction = true
         }
@@ -1212,15 +1261,20 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             layer.colorspace = CGColorSpace(name: space)
         }
         if renderer.draw(layer: layer, params: params) {
-            if surfaceColorChanged {
+            if surfaceColorChanged || headerColorChanged {
                 // A submitted image can reach the compositor after its new bounds. This fill
                 // always covers those bounds, so an expanding pane never exposes the window's
                 // different background. When opacity < 1, transparent Metal clear avoids double opacity.
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
-                layer.backgroundColor = background.cgColor
-                CATransaction.commit()
-                surfaceColorDrawn = background
+                if surfaceColorChanged {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    layer.backgroundColor = background.cgColor
+                    CATransaction.commit()
+                    surfaceColorDrawn = background
+                }
+                if headerColorChanged {
+                    programHeaderColorDrawn = nextHeader
+                }
                 onSurfaceDrawn?()
             }
             if renderer.snapshot.valid {
@@ -1254,6 +1308,23 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         flashStart = CACurrentMediaTime()
         wakeLink()
     }
+
+    private var hasActiveSelection: Bool {
+        renderer.snapshot.valid && renderer.snapshot.cells.contains {
+            ($0.flags & CellFlag.selected) != 0
+                && ($0.flags & (CellFlag.searchFocus | CellFlag.searchMatch)) == 0
+        }
+    }
+
+    /// Brief glossy specular highlight sweep across the active selection on copy.
+    func triggerCopyPulse(at now: CFTimeInterval = CACurrentMediaTime()) {
+        guard !isDetached, config.copyPulse, !Motion.reduced, hasActiveSelection else { return }
+        copyPulseStart = now
+        needsRender = true
+        wakeLink()
+    }
+
+    var isCopyPulseActiveForTesting: Bool { copyPulseStart > 0 }
 
     /// The curve overshoots, so the eased dim can leave 0...1 for a moment.
     private func dimValue(at time: CFTimeInterval) -> Float {

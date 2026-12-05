@@ -382,3 +382,91 @@ fn the_dev_server_example_settings_load() {
     assert!(s.get("commands").is_some(), "{s}");
     assert!(s.get("retry_seconds").is_some(), "{s}");
 }
+
+#[test]
+fn renderer_polish_settings_defaults_parse_and_roundtrip() {
+    let def = Config::default();
+    assert_eq!(def.window.padding_extend, PaddingExtend::Automatic);
+    assert!(!def.window.program_header_color);
+    assert!(!def.colors.linear_blending);
+    assert_eq!(def.terminal.selection_corner_radius, 3.0);
+    assert!(def.terminal.copy_pulse);
+
+    let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
+    assert_eq!(Config { config_version: 0, ..shipped }, def);
+
+    for (raw, expected) in [
+        ("off", PaddingExtend::Off),
+        ("automatic", PaddingExtend::Automatic),
+        ("always", PaddingExtend::Always),
+    ] {
+        let cfg = Config::parse(&format!("[window]\npadding_extend = \"{raw}\"\n")).unwrap();
+        assert_eq!(cfg.window.padding_extend, expected);
+    }
+    assert!(Config::parse("[window]\npadding_extend = \"invalid\"\n").is_err());
+
+    let parsed = Config::parse(
+        "[window]\npadding_extend = \"always\"\nprogram_header_color = true\n\
+         [colors]\nlinear_blending = true\n\
+         [terminal]\nselection_corner_radius = 6.5\ncopy_pulse = false\n",
+    )
+    .unwrap();
+    assert_eq!(parsed.window.padding_extend, PaddingExtend::Always);
+    assert!(parsed.window.program_header_color);
+    assert!(parsed.colors.linear_blending);
+    assert_eq!(parsed.terminal.selection_corner_radius, 6.5);
+    assert!(!parsed.terminal.copy_pulse);
+
+    for bad in [
+        "[terminal]\nselection_corner_radius = -0.1\n",
+        "[terminal]\nselection_corner_radius = 33.0\n",
+        "[terminal]\nselection_corner_radius = nan\n",
+    ] {
+        assert!(Config::parse(bad).is_err(), "{bad}");
+    }
+
+    let dir = std::env::temp_dir().join(format!("thurm-renderer-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    settings::set_at(&cfg_path, "window.padding_extend", &serde_json::json!("off")).unwrap();
+    settings::set_at(
+        &cfg_path,
+        "window.program_header_color",
+        &serde_json::json!(true),
+    )
+    .unwrap();
+    settings::set_at(&cfg_path, "colors.linear_blending", &serde_json::json!(true)).unwrap();
+    settings::set_at(
+        &cfg_path,
+        "terminal.selection_corner_radius",
+        &serde_json::json!(5.25),
+    )
+    .unwrap();
+    settings::set_at(&cfg_path, "terminal.copy_pulse", &serde_json::json!(false)).unwrap();
+
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reloaded.window.padding_extend, PaddingExtend::Off);
+    assert!(reloaded.window.program_header_color);
+    assert!(reloaded.colors.linear_blending);
+    assert_eq!(reloaded.terminal.selection_corner_radius, 5.25);
+    assert!(!reloaded.terminal.copy_pulse);
+
+    let view = settings::view_at(&cfg_path);
+    let items = view["settings"].as_array().unwrap();
+    for key in [
+        "window.padding_extend",
+        "window.program_header_color",
+        "colors.linear_blending",
+        "terminal.selection_corner_radius",
+        "terminal.copy_pulse",
+    ] {
+        let item = items.iter().find(|s| s["key"] == key).unwrap();
+        assert_eq!(item["source"], "overlay", "{key}");
+        assert!(!item["doc"].as_str().unwrap().is_empty(), "{key}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

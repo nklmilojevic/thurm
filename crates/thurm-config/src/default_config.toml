@@ -42,6 +42,11 @@ nerd_font_symbols = true
 padding_x = 8.0
 # Space above and below the cells, in points.
 padding_y = 6.0
+# Extend edge cells' background colors into the padding: "automatic" (in full-screen
+# programs on the alternate screen), "always", or "off".
+padding_extend = "automatic"
+# Tint a split pane's header to match the top-edge program background when padding extends.
+program_header_color = false
 # Background opacity (0 to 1).
 opacity = 1.0
 # Blur what is behind the window when opacity < 1 (any value > 0 turns it on).
@@ -150,6 +155,8 @@ theme_palette = false
 blend_backgrounds = false
 # Read theme and program colors as wide-gamut Display P3 instead of sRGB (macOS).
 display_p3 = false
+# Blend text glyphs in linear color space with perceptual luminance correction.
+linear_blending = false
 # Theme neutral terminal and process icon tiles to match the active color theme.
 theme_icons = true
 
@@ -174,6 +181,10 @@ image_memory_mib = 320
 word_separators = ",│`|:\"' ()[]{}<>\t"
 # Copy to the clipboard as soon as a selection is made.
 copy_on_select = false
+# Corner radius in points for text selection highlights (0 = square).
+selection_corner_radius = 3.0
+# Briefly sweep a specular highlight across selected text when copied.
+copy_pulse = true
 # Lines scrolled per line of wheel/trackpad movement.
 scroll_multiplier = 3.0
 # Trackpad scrolling moves by fractions of a line (primary screen, no mouse reporting).

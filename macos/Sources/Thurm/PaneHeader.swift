@@ -38,6 +38,14 @@ final class PaneHeader: NSView {
     private var iconKind: PaneIcon?
     private lazy var iconLeading = icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.leading)
 
+    struct ProgramBackground: Equatable {
+        let rgb: UInt32
+        let color: NSColor
+    }
+
+    /// Top-edge program background tint when `window.program_header_color` is active.
+    var programBackground: ProgramBackground? = nil
+
     static let leading: CGFloat = 10
 
     /// Where the icon starts: past the titlebar's controls when they overlap the header.
@@ -153,9 +161,38 @@ final class PaneHeader: NSView {
             toolTip = (toolTip ?? "") + "\nHold Command + Option and drag inside the pane to move it."
         }
 
-        let fg = colorFromRGB(cfg.theme.foreground)
-        title.textColor = focused ? cfg.chrome.contentPrimary : cfg.chrome.contentSecondary
-        statusLabel.textColor = info?.blockedKind == .permission ? cfg.chrome.warning : cfg.chrome.contentTertiary
+        let prog = cfg.programHeaderColor ? programBackground : nil
+        let fg: NSColor
+        if let prog {
+            let contrastedRGB = ColorAdjuster.contrasted(cfg.theme.foreground, over: prog.rgb,
+                                                         minimum: 4.5, p3: cfg.displayP3)
+            fg = colorFromRGB(contrastedRGB)
+            title.textColor = fg.withAlphaComponent(focused ? 0.92 : 0.65)
+            statusLabel.textColor = info?.blockedKind == .permission ? cfg.chrome.warning : fg.withAlphaComponent(0.55)
+        } else {
+            fg = colorFromRGB(cfg.theme.foreground)
+            title.textColor = focused ? cfg.chrome.contentPrimary : cfg.chrome.contentSecondary
+            statusLabel.textColor = info?.blockedKind == .permission ? cfg.chrome.warning : cfg.chrome.contentTertiary
+        }
+        let floats = content?.isFloating(pane) ?? false
+        if let prog, floats {
+            if !wantsLayer { wantsLayer = true }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.cornerRadius = TabContentView.cardRadius - 1
+            layer?.cornerCurve = .continuous
+            layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+            layer?.masksToBounds = true
+            layer?.backgroundColor = prog.color.withAlphaComponent(1).cgColor
+            CATransaction.commit()
+        } else if layer?.backgroundColor != nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.backgroundColor = nil
+            layer?.cornerRadius = 0
+            layer?.masksToBounds = false
+            CATransaction.commit()
+        }
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
         for case let b as HeaderButton in buttons.arrangedSubviews {
             b.tint = fg.withAlphaComponent(focused ? 0.45 : 0.3)
@@ -186,7 +223,6 @@ final class PaneHeader: NSView {
             todoButton.isHidden = true
         }
         // A floating pane docks rather than splits; the splits' only pane cannot float.
-        let floats = content?.isFloating(pane) ?? false
         for b in splitButtons where b.isHidden != floats { b.isHidden = floats }
         if let b = minimizeButton, b.isHidden == floats { b.isHidden = !floats }
         if let b = floatButton {

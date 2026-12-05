@@ -66,9 +66,13 @@ extension SessionManager {
             }
         case "ClipboardStore":
             // The user's own selection always; a program's OSC 52 write per the Mac's policy.
+            let isUser = jsonBool(dict?["user"]) == true
             if let text = jsonString(dict?["text"]),
-               jsonBool(dict?["user"]) == true || Remotes.shared.clipboardWriteAllowed(host) {
+               isUser || Remotes.shared.clipboardWriteAllowed(host) {
                 PasteboardCache.shared.writeString(text)
+                if isUser, let id = key {
+                    view(for: id)?.triggerCopyPulse()
+                }
             }
         case "ClipboardSpoolReady":
             if let id = key,

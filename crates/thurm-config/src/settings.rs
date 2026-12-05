@@ -98,6 +98,7 @@ const NOTICE_FIELDS: &[(&str, &str, Kind)] = &[
 ];
 
 const WINDOW_MATERIAL: &[&str] = &["theme", "system", "blend", "modern"];
+const PADDING_EXTEND: &[&str] = &["off", "automatic", "always"];
 const OPTION_AS_ALT: &[&str] = &["none", "left", "right", "both"];
 const TAB_STYLE: &[&str] = &["native", "sidebar"];
 const ANIMATION_SPEED: &[&str] = &["normal", "slow", "slower"];
@@ -147,6 +148,16 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "window.padding_y",
         "Vertical padding",
         Kind::Float(Some((0.0, 200.0))),
+    ),
+    (
+        "window.padding_extend",
+        "Extend padding colors",
+        Kind::Enum(PADDING_EXTEND),
+    ),
+    (
+        "window.program_header_color",
+        "Tint pane headers from program",
+        Kind::Bool,
     ),
     ("window.opacity", "Opacity", Kind::Float(Some((0.0, 1.0)))),
     (
@@ -279,6 +290,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         Kind::Bool,
     ),
     (
+        "colors.linear_blending",
+        "Linear glyph blending",
+        Kind::Bool,
+    ),
+    (
         "colors.theme_icons",
         "Theme terminal and process icons",
         Kind::Bool,
@@ -314,6 +330,12 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ),
     ("terminal.word_separators", "Word separators", Kind::Text),
     ("terminal.copy_on_select", "Copy on select", Kind::Bool),
+    (
+        "terminal.selection_corner_radius",
+        "Selection corner radius",
+        Kind::Float(Some((0.0, 32.0))),
+    ),
+    ("terminal.copy_pulse", "Pulse selection on copy", Kind::Bool),
     (
         "terminal.scroll_multiplier",
         "Lines per wheel step",
