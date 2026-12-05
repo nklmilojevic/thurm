@@ -123,7 +123,8 @@ prints it and exits with 1.
 
 | Function | Does |
 | --- | --- |
-| `thurm.action{name, title, description, category, hidden, args, run}` | Adds an action; `run(ctx, args)` returns its result. `ctx` has `pane`, `origin` and `depth`, and more when the app runs it (below) |
+| `thurm.action{name, title, description, category, hidden, keywords, args, run}` | Adds an action; `run(ctx, args)` returns its result. `keywords` (a string or list of words) is indexed by the command palette. `ctx` has `pane`, `origin` and `depth`, and more when the app runs it (below) |
+| `thurm.unaction(name or names)` | Removes one or more actions this plugin registered |
 | `thurm.run(name, args, pane)` | Runs any action and returns its result |
 | `thurm.actions()` | Every action and binding |
 | `thurm.bind(key, action or fn, args)`, `thurm.unbind(key)` | Binds a key |
@@ -137,7 +138,7 @@ prints it and exits with 1.
 | `thurm.ports(pane)` | The ports the pane's programs listen on (`port`, `address`, `pid`, `command`), and whether all its processes could be read; without a pane, every pane's as `{pane, ports, complete}`. This Mac's panes only: a remote host's pane is known by its `ports_changed` (its `id` is that host's, with `host`) |
 | `thurm.forward.open(host, port, {browse})`, `thurm.forward.close(id)`, `thurm.forward.list()` | Opens a remote host's port on this Mac through the app (or finds the forward that has it), closes one, lists them; a forward has `id`, `host`, `remote_port`, `local_port` and `url` (the link it was last opened for, on its local port), and `browse` opens the URL too. A listed forward also has `connections`, the number it carries now, when the app counts them. A forward that closed (its port went away), or moved to another local port, before the app could use it is an error, and nothing is opened |
 | `thurm.ui.toast(text, pane)` | A short message over a pane |
-| `thurm.ui.pick{title, placeholder, items}` | The user picks an item (a string, or a table with `title` and `detail`); returns it and its index, or `nil` |
+| `thurm.ui.pick{title, placeholder, items, allow_other}` | The user picks an item (a string, or a table with `title`, `detail` and optional `search_text`); returns it and its index, or `(text, nil)` when `allow_other` is true and the user submitted typed text, or `nil` |
 | `thurm.ui.input{title, placeholder, value}`, `thurm.ui.confirm{title, body, ok, cancel}` | A line of text, or yes or no |
 | `thurm.exec(argv, {cwd, env, stdin, timeout})` | Runs a program to its end through your login shell; `ok`, `code`, `stdout`, `stderr`, `timed_out`. A string runs with `sh -c` |
 | `thurm.after(s, fn)`, `thurm.every(s, fn)`, `thurm.sleep(s)` | Timers; the first two return a handle with `cancel()` (a plugin may have 4096 set at a time) |
@@ -259,6 +260,10 @@ by a small script that ships with it.
 [`examples/plugins/dev-server`](https://github.com/nklmilojevic/thurm/tree/main/examples/plugins/dev-server)
 hears `ports_changed` and opens a dev server in the browser when it starts
 listening, forwarding a remote host's port to this Mac first.
+[`examples/plugins/leaf`](https://github.com/nklmilojevic/thurm/tree/main/examples/plugins/leaf)
+integrates [Leaf](https://github.com/DeepanshuMishraa/leaf) into the command
+palette using dynamic OSC 7501 reader detection, `thurm.unaction`, and
+`allow_other` document picking.
 
 `install` clones the repository into the plugins directory (the name drops a
 `thurm-` prefix; `--name` picks another). `disable` and `enable` change
@@ -321,7 +326,7 @@ JSON.
 | --- | --- | --- |
 | `request` | `{request}`: any daemon request, as `thurm --json` would send it, but `Hello`, `Ext`, and the clipboard requests `ClipboardGet`, `ClipboardSet`, `ClipboardClear` and `ClipboardAnswer` (send those as requests of their own) | Its response |
 | `actions.list` | | `{actions, bindings}` |
-| `actions.register` | `{actions: [{name, title, description, category, hidden, args}]}` | |
+| `actions.register` | `{actions: [{name, title, description, category, hidden, keywords, args}]}` | |
 | `actions.unregister` | `{names}` | |
 | `actions.run` | `{name, args, pane, no_pane, remote, selection, file}`; without `pane` the focused one, unless `no_pane`; the rest reach the action's `ctx` | The action's result |
 | `keys.bind`, `keys.unbind` | `{key, action, args}`, `{key}` | |
@@ -329,7 +334,7 @@ JSON.
 | `events.emit` | `{name, payload}`; the name has a dot | |
 | `panes.open` | As `thurm.open` | `{pane, shown}` |
 | `ui.toast` | `{text, pane}` | |
-| `ui.pick` | `{title, placeholder, items: [{id, title, detail}]}` | `{index, id}` or null |
+| `ui.pick` | `{title, placeholder, items: [{id, title, detail, search_text}], allow_other}` | `{index, id}`, `{text}` (with `allow_other`), or null |
 | `ui.input`, `ui.confirm` | `{title, placeholder, value}`, `{title, body, ok, cancel}` | The text or null; true or false |
 | `exec` | `{argv, cwd, env, stdin, timeout_ms}` | `{ok, code, signal, stdout, stderr, timed_out}` |
 | `log` | `{level, message}` | |

@@ -63,7 +63,15 @@ enum MainMenu {
             let (key, mods) = keyEquivalent(command.key) ?? ("", [])
             if !key.isEmpty, let main { displace(chord(key, mods), in: main) }
             let entry = item(command.displayTitle, #selector(AppDelegate.runUserCommand(_:)), key, mods)
-            entry.representedObject = command.args.map { ["name": command.name, "args": $0] } ?? command.name
+            let searchExtras = command.searchExtras
+            if command.args != nil || !searchExtras.isEmpty {
+                var meta: [String: String] = ["name": command.name]
+                if let args = command.args { meta["args"] = args }
+                if !searchExtras.isEmpty { meta["search"] = searchExtras }
+                entry.representedObject = meta
+            } else {
+                entry.representedObject = command.name
+            }
             if command.hidden {
                 entry.isHidden = true
                 entry.allowsKeyEquivalentWhenHidden = true

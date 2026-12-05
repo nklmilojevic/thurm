@@ -1250,7 +1250,9 @@ fn mobile_ext_ui_and_forwards_wire_and_capability_contract() {
                 id: serde_json::json!("main"),
                 title: "main".into(),
                 detail: "default".into(),
+                ..Default::default()
             }],
+            ..Default::default()
         },
     };
     let pick_v = serde_json::to_value(&pick).unwrap();
@@ -1261,6 +1263,28 @@ fn mobile_ext_ui_and_forwards_wire_and_capability_contract() {
     );
     assert_eq!(pick_v["kind"], "pick");
     assert_eq!(json_roundtrip(&pick), pick);
+
+    let pick_other = ext::UiRequest::Pick {
+        id: 20,
+        pick: ext::Pick {
+            title: "Open".into(),
+            placeholder: "Path or URL".into(),
+            allow_other: true,
+            items: vec![ext::PickItem {
+                id: serde_json::json!("open:/a.pdf"),
+                title: "a.pdf".into(),
+                detail: "10%".into(),
+                search_text: "/a.pdf".into(),
+            }],
+        },
+    };
+    let pick_other_v = serde_json::to_value(&pick_other).unwrap();
+    assert_keys(
+        &pick_other_v,
+        &["kind", "id", "title", "placeholder", "items", "allow_other"],
+        "UiRequest::Pick(allow_other)",
+    );
+    assert_eq!(json_roundtrip(&pick_other), pick_other);
 
     let input = ext::UiRequest::Input {
         id: 3,

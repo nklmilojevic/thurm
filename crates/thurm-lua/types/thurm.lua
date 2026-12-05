@@ -29,6 +29,7 @@
 ---@field description string?
 ---@field category string? Groups it in the menu, prefixes it in the palette.
 ---@field hidden boolean? Left out of the palette and the menu.
+---@field keywords string|string[]? Extra search terms for the command palette.
 ---@field args table? A JSON Schema of what it takes.
 ---@field run fun(ctx: thurm.Context, args: any): any
 
@@ -122,6 +123,10 @@ function thurm.request(request) end
 --- Adds an action: the command palette lists it, keys and `thurm action run` run it.
 ---@param spec thurm.ActionSpec
 function thurm.action(spec) end
+
+--- Removes one or more actions this plugin registered.
+---@param names string|string[]
+function thurm.unaction(names) end
 
 --- Runs an action (any plugin's, the app's, a `[[commands]]` entry) and returns its result.
 ---@param name string
@@ -239,10 +244,11 @@ thurm.ui = {}
 ---@param pane integer?
 function thurm.ui.toast(text, pane) end
 
---- The user picks an item; returns it and its index, or nil when cancelled.
+--- The user picks an item; returns it and its index, or `(text, nil)` when `allow_other` is
+--- true and the user submitted typed text, or `nil` when cancelled.
 ---@generic T
----@param opts { title: string?, placeholder: string?, items: T[] }
----@return T?, integer?
+---@param opts { title: string?, placeholder: string?, items: T[]?, allow_other: boolean? }
+---@return T|string|nil, integer?
 function thurm.ui.pick(opts) end
 
 --- The user types a line; nil when cancelled.

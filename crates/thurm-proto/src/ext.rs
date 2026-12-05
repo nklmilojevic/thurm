@@ -56,7 +56,8 @@ pub mod method {
     /// `{text, pane?}`: a short message over a pane (the focused one).
     pub const UI_TOAST: &str = "ui.toast";
     /// [`super::Pick`]: the user picks from a list. The result is `{index, id}` (`index` from
-    /// 0) or null when the user cancels.
+    /// 0), `{text}` when `allow_other` is set and the user submitted typed text, or null when
+    /// the user cancels.
     pub const UI_PICK: &str = "ui.pick";
     /// [`super::Input`]: the user types a line. The result is the text or null.
     pub const UI_INPUT: &str = "ui.input";
@@ -188,6 +189,9 @@ pub struct ActionInfo {
     pub source: String,
     /// Left out of the palette and the menu (a function bound to a key).
     pub hidden: bool,
+    /// Extra search terms for the command palette (not shown in menus).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keywords: Vec<String>,
     /// What it takes, as a JSON Schema object; null when it takes nothing or does not say.
     #[serde(skip_serializing_if = "Value::is_null")]
     pub args: Value,
@@ -428,6 +432,10 @@ pub struct Pick {
     pub title: String,
     pub placeholder: String,
     pub items: Vec<PickItem>,
+    /// Accept arbitrary typed text when the user submits it instead of picking an item.
+    /// Returned as `{text}` (and allows an empty `items` list).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_other: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -437,6 +445,9 @@ pub struct PickItem {
     pub id: Value,
     pub title: String,
     pub detail: String,
+    /// Extra searchable text for filtering (not shown in the row).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub search_text: String,
 }
 
 /// Parameters of [`method::UI_INPUT`].
@@ -579,7 +590,39 @@ mod tests {
         assert_eq!(a.name, "x");
         assert_eq!(a.title(), "x");
         assert!(a.args.is_null());
-        assert!(!serde_json::to_string(&a).unwrap().contains("args"));
+        assert!(a.keywords.is_empty());
+        let encoded = serde_json::to_string(&a).unwrap();
+        assert!(!encoded.contains("args"));
+        assert!(!encoded.contains("keywords"));
+    }
+
+    #[test]
+    fn action_keywords_and_pick_extensions_round_trip() {
+        let a = ActionInfo {
+            name: "leaf.open".into(),
+            title: "Open Document".into(),
+            keywords: vec!["pdf".into(), "markdown".into()],
+            ..Default::default()
+        };
+        let encoded = serde_json::to_value(&a).unwrap();
+        assert_eq!(encoded["keywords"], serde_json::json!(["pdf", "markdown"]));
+        assert_eq!(serde_json::from_value::<ActionInfo>(encoded).unwrap(), a);
+
+        let p = Pick {
+            title: "Open".into(),
+            placeholder: "Filter or type path".into(),
+            allow_other: true,
+            items: vec![PickItem {
+                id: serde_json::json!("open:/tmp/a.pdf"),
+                title: "a.pdf".into(),
+                detail: "42%".into(),
+                search_text: "/tmp/a.pdf".into(),
+            }],
+        };
+        let encoded = serde_json::to_value(&p).unwrap();
+        assert_eq!(encoded["allow_other"], true);
+        assert_eq!(encoded["items"][0]["search_text"], "/tmp/a.pdf");
+        assert_eq!(serde_json::from_value::<Pick>(encoded).unwrap(), p);
     }
 
     #[test]
