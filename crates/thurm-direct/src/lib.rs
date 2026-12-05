@@ -1716,21 +1716,20 @@ impl DirectIdempotencyCache {
             return;
         }
         inner.sweep_expired(now);
-        while inner.entries.len() >= self.max_entries {
-            if !inner.evict_one_completed() {
-                break;
-            }
-        }
         let seq = inner.bump_seq();
-        inner.entries.insert(
-            key.to_owned(),
-            DirectCacheEntry::Completed {
-                pane,
-                fingerprint: fingerprint.clone(),
-                expires_at: now + self.ttl,
-                last_used_seq: seq,
-            },
-        );
+        if let Some(expires_at) = now.checked_add(self.ttl) {
+            inner.entries.insert(
+                key.to_owned(),
+                DirectCacheEntry::Completed {
+                    pane,
+                    fingerprint: fingerprint.clone(),
+                    expires_at,
+                    last_used_seq: seq,
+                },
+            );
+        } else {
+            inner.entries.remove(key);
+        }
     }
 
     fn clear_inflight(&self, key: &str, slot: &Arc<DirectInFlightSlot>) {
@@ -2787,14 +2786,23 @@ mod unit_tests {
             .unwrap();
         assert_eq!(ok, 102);
 
-        // LRU eviction at max_entries=2: k1 touched -> retry is oldest and evicted by k3.
-        let _ = cache
-            .execute_at("k1".into(), fp.clone(), || *now.lock(), || Ok(999))
+        // LRU eviction at max_entries=2: k1 is still cached and touched -> retry is oldest and evicted by k3.
+        let k1_cached = cache
+            .execute_at("k1".into(), fp.clone(), || *now.lock(), || {
+                panic!("k1 must still be cached at capacity")
+            })
             .unwrap();
+        assert_eq!(k1_cached, 101);
         let p3 = cache
             .execute_at("k3".into(), fp.clone(), || *now.lock(), || Ok(103))
             .unwrap();
         assert_eq!(p3, 103);
+        let k1_still_cached = cache
+            .execute_at("k1".into(), fp.clone(), || *now.lock(), || {
+                panic!("k1 must survive k3 eviction after being touched")
+            })
+            .unwrap();
+        assert_eq!(k1_still_cached, 101);
         let retry_new = cache
             .execute_at("retry".into(), fp.clone(), || *now.lock(), || Ok(104))
             .unwrap();
