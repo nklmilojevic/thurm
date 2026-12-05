@@ -379,6 +379,7 @@ impl Daemon {
         if secs == 0
             || self.shutting_down.load(Ordering::Acquire)
             || self.stopping.load(Ordering::Relaxed)
+            || self.handing_over.load(Ordering::Acquire)
         {
             return self.close_panes_immediate(&ids);
         }
@@ -573,7 +574,8 @@ impl Daemon {
             }
             for info in &restored_infos {
                 let key = thurm_proto::TodoListKey::Pane(info.id);
-                if let Some(list) = self.todos.lock().get(&key) {
+                let list = self.todos.lock().get(&key);
+                if let Some(list) = list {
                     self.broadcast_todo_changed(key, Some(list));
                 }
             }
@@ -603,6 +605,7 @@ impl Daemon {
     /// so no orphaned child processes or zombies cross the upgrade boundary.
     pub(crate) fn drain_and_reap_undo_quarantine_for_upgrade(&self) {
         let drained = self.undo_quarantine.drain_for_upgrade();
+        let mut handles = Vec::with_capacity(drained.len());
         for pane in drained {
             let id = pane.id;
             self.resume_tickets.lock().retain(|t| t.pane != id);
@@ -611,14 +614,20 @@ impl Daemon {
                 st.closed = true;
                 st.quarantined = false;
                 st.restoring = false;
-                st.pty
-                    .terminate_and_reap_sync(Duration::from_millis(200), Duration::from_secs(1));
+                if let Some(handle) = st.pty.begin_terminate_sync() {
+                    handles.push(handle);
+                }
             }
             let _ = pane.take_pending_meta();
             pane.clip_spool.lock().clear();
             self.remove_pane_todo(id);
             self.resume_save_due.store(true, Ordering::Relaxed);
         }
+        crate::pty::Pty::reap_handles_sync(
+            handles,
+            Duration::from_millis(200),
+            Duration::from_secs(1),
+        );
     }
 }
 

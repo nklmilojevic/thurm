@@ -129,7 +129,7 @@ impl Daemon {
             };
             {
                 let mut st = pane.state.lock();
-                if st.closed || st.quarantined {
+                if st.is_hidden() {
                     return Ok(AgentPromptOutcome::Exited);
                 }
                 self.flush_pending_meta(&pane, &mut st);

@@ -146,8 +146,7 @@ impl Daemon {
         };
         for pane in saving {
             let mut st = pane.state.lock();
-            if st.closed
-                || st.quarantined
+            if st.is_hidden()
                 || (!st.info.alive && !teardown.iter().any(|p| p.id == pane.id))
             {
                 continue;

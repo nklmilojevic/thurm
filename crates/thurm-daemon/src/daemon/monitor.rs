@@ -48,7 +48,7 @@ impl Daemon {
                 let mut events: Vec<Outgoing> = Vec::new();
                 let (poll_agent_stream, transcript_poll, should_notify, recover_attach) = {
                     let mut st = pane.state.lock();
-                    if st.closed || st.quarantined {
+                    if st.is_hidden() {
                         continue;
                     }
                     self.flush_pending_meta(&pane, &mut st);

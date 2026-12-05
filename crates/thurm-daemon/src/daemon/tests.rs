@@ -9760,48 +9760,111 @@ fn undo_close_finalized_late_output_guards_and_upgrade_reap() {
             .is_err()
     );
     {
-        pane2.state.lock().quarantined = false;
+        let mut st = pane2.state.lock();
+        st.quarantined = false;
+        st.restoring = true;
+        assert!(st.is_hidden());
+    }
+    assert!(daemon.with_pane(p2, |_, _| ()).is_err());
+    assert!(daemon.prepare_subscribe(&client, p2, None).is_err());
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::Input {
+                    pane: p2,
+                    data: b"x".to_vec(),
+                }
+            )
+            .is_err()
+    );
+    {
+        let mut st = pane2.state.lock();
+        assert!(st.prepare_attach(&pane2, vec![(client.clone(), false)]).is_none());
+        st.restoring = false;
+        assert!(!st.is_hidden());
     }
 
-    // Connection disconnect race: client.gone == true before quarantine_panes_at finishes.
-    let (anon, _anon_rx) = daemon.add_client();
-    anon.gone.store(true, Ordering::SeqCst);
-    daemon.quarantine_panes_at(&anon, vec![p2], 60, base).unwrap();
+    // handing_over bypasses quarantine and performs immediate close.
+    daemon.set_handing_over(true);
+    daemon
+        .dispatch(
+            &client,
+            Request::ClosePaneUndoable {
+                pane: p2,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
     assert!(pane2.state.lock().closed);
+    assert!(daemon.dispatch(&client, Request::UndoClose).is_err());
+    daemon.set_handing_over(false);
 
-    // 3. Upgrade drain synchronously kills & reaps even SIGHUP-ignoring children.
-    let p3 = daemon
+    // Connection disconnect race: client.gone == true before quarantine_panes_at finishes.
+    let p2_conn = daemon
         .create_pane(
             CreatePane {
-                command: Some(vec![
-                    "sh".into(),
-                    "-c".into(),
-                    "trap '' HUP; sleep 30".into(),
-                ]),
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
                 ..Default::default()
             },
             None,
         )
         .unwrap();
-    let pane3 = daemon.pane(p3).unwrap();
-    let pid3 = pane3.state.lock().pty.pid() as libc::pid_t;
+    let pane2_conn = daemon.pane(p2_conn).unwrap();
+    let (anon, _anon_rx) = daemon.add_client();
+    anon.gone.store(true, Ordering::SeqCst);
     daemon
-        .dispatch(
-            &client,
-            Request::ClosePaneUndoable {
-                pane: p3,
-                undoable_for_secs: 60,
-            },
-        )
+        .quarantine_panes_at(&anon, vec![p2_conn], 60, base)
         .unwrap();
+    assert!(pane2_conn.state.lock().closed);
+
+    // 3. Upgrade drain synchronously kills & reaps multiple SIGHUP-ignoring children concurrently.
+    let mut upgrade_panes = Vec::new();
+    let mut upgrade_pids = Vec::new();
+    for _ in 0..3 {
+        let id = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec![
+                        "sh".into(),
+                        "-c".into(),
+                        "trap '' HUP; sleep 30".into(),
+                    ]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let arc = daemon.pane(id).unwrap();
+        upgrade_pids.push(arc.state.lock().pty.pid() as libc::pid_t);
+        upgrade_panes.push((id, arc));
+    }
+    for &(id, _) in &upgrade_panes {
+        daemon
+            .dispatch(
+                &client,
+                Request::ClosePaneUndoable {
+                    pane: id,
+                    undoable_for_secs: 60,
+                },
+            )
+            .unwrap();
+    }
     assert!(!daemon.resumes_pending());
+    let reap_started = Instant::now();
     daemon.drain_and_reap_undo_quarantine_for_upgrade();
-    assert!(pane3.state.lock().closed);
-    assert_eq!(
-        unsafe { libc::kill(pid3, 0) },
-        -1,
-        "upgrade drain must synchronously kill and reap quarantined child"
+    assert!(
+        reap_started.elapsed() < Duration::from_secs(2),
+        "upgrade drain should reap all quarantined panes concurrently in <= ~1.2s"
     );
+    for ((_, arc), pid) in upgrade_panes.iter().zip(upgrade_pids) {
+        assert!(arc.state.lock().closed);
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "upgrade drain must synchronously kill and reap quarantined child {pid}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

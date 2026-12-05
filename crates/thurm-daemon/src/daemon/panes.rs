@@ -592,7 +592,7 @@ impl Daemon {
             let (events, pending_attach, quiet) = {
                 let mut st = pane.state.lock();
                 st.output_pgrp = group;
-                let quiet = st.closed || st.quarantined || st.restoring;
+                let quiet = st.is_hidden();
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
                 update_carry(&mut st.forwarded_carry, &data);
@@ -794,7 +794,7 @@ impl Daemon {
         let mut direct_events: Vec<(Arc<Client>, Event)> = Vec::new();
         let quiet = {
             let mut st = pane.state.lock();
-            let quiet = st.closed || st.quarantined || st.restoring;
+            let quiet = st.is_hidden();
             for ev in events {
                 match ev {
                     TermEvent::PtyWrite(b) => {
@@ -1064,7 +1064,7 @@ impl Daemon {
             let mut st = pane.state.lock();
             st.info.alive = false;
             st.info.exit_code = code;
-            let quiet = st.closed || st.quarantined || st.restoring;
+            let quiet = st.is_hidden();
             // Closed, quarantined, or mid-restore: a PaneInfo or notification now would bring the
             // pane back to clients that already dropped it or race with restore finalization.
             if st.term.program_exited() {

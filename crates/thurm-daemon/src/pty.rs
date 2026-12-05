@@ -39,6 +39,13 @@ pub struct Pty {
     slave_rdev: Option<u64>,
 }
 
+/// Handle returned by [`Pty::begin_terminate_sync`] so callers can reap many PTYs
+/// concurrently without holding `pane.state` locks.
+pub struct TerminateHandle {
+    pid: libc::pid_t,
+    child: Arc<Mutex<ChildState>>,
+}
+
 fn winsize(size: PaneSize) -> libc::winsize {
     libc::winsize {
         ws_row: size.rows,
@@ -406,52 +413,75 @@ impl Pty {
         self.hangup_with_delay(Duration::from_secs(3));
     }
 
-    /// Synchronously terminates the child process group (SIGHUP, waiting up to `grace`, then
-    /// SIGKILL and waiting up to `kill_wait`) and reaps it cleanly before in-place `exec`.
-    pub fn terminate_and_reap_sync(&mut self, grace: Duration, kill_wait: Duration) {
-        let pid = {
-            let mut state = self.child.lock();
-            if state.reaped || try_wait_locked(&mut state, self.pid).is_some() {
-                return;
-            }
-            if self.pid <= 0 || birth_mismatches(self.pid as u32, state.birth) {
-                return;
-            }
-            unsafe {
-                libc::kill(-self.pid, libc::SIGHUP);
-                libc::kill(self.pid, libc::SIGHUP);
-            }
-            state.escalating = true;
-            self.pid
+    /// Phase 1 of synchronous termination: checks liveness/birth under `self.child`, sends
+    /// `SIGHUP` to the process group and leader, marks `escalating`, and returns a
+    /// [`TerminateHandle`] if the child still needs waiting/SIGKILL/reaping.
+    pub fn begin_terminate_sync(&mut self) -> Option<TerminateHandle> {
+        let mut state = self.child.lock();
+        if state.reaped || try_wait_locked(&mut state, self.pid).is_some() {
+            return None;
+        }
+        if self.pid <= 0 || birth_mismatches(self.pid as u32, state.birth) {
+            return None;
+        }
+        unsafe {
+            libc::kill(-self.pid, libc::SIGHUP);
+            libc::kill(self.pid, libc::SIGHUP);
+        }
+        state.escalating = true;
+        Some(TerminateHandle {
+            pid: self.pid,
+            child: Arc::clone(&self.child),
+        })
+    }
+
+    /// Phase 2 of synchronous termination: waits up to `grace` for all `handles` to exit after
+    /// `SIGHUP`, then sends `SIGKILL` to any remaining live processes (re-checking `reaped` and
+    /// `try_wait_locked` immediately before `SIGKILL` so PIDs cannot be reused), and reaps them
+    /// concurrently within `kill_wait`.
+    pub fn reap_handles_sync(
+        mut handles: Vec<TerminateHandle>,
+        grace: Duration,
+        kill_wait: Duration,
+    ) {
+        if handles.is_empty() {
+            return;
+        }
+        let reap_done = |h: &TerminateHandle| -> bool {
+            let mut guard = h.child.lock();
+            guard.reaped || try_wait_locked(&mut guard, h.pid).is_some()
         };
-        let wait_until = |deadline: Instant| -> bool {
+        let wait_all = |pending: &mut Vec<TerminateHandle>, deadline: Instant| {
             loop {
-                {
-                    let mut guard = self.child.lock();
-                    if guard.reaped || try_wait_locked(&mut guard, pid).is_some() {
-                        return true;
-                    }
-                }
-                if Instant::now() >= deadline {
-                    return false;
+                pending.retain(|h| !reap_done(h));
+                if pending.is_empty() || Instant::now() >= deadline {
+                    break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        if wait_until(Instant::now() + grace) {
+        let now = Instant::now();
+        let grace_deadline = now.checked_add(grace).unwrap_or(now);
+        wait_all(&mut handles, grace_deadline);
+        if handles.is_empty() {
             return;
         }
-        {
-            let guard = self.child.lock();
-            if guard.reaped || birth_mismatches(pid as u32, guard.birth) {
-                return;
+        for h in &handles {
+            let mut guard = h.child.lock();
+            if guard.reaped || try_wait_locked(&mut guard, h.pid).is_some() {
+                continue;
+            }
+            if h.pid <= 0 || birth_mismatches(h.pid as u32, guard.birth) {
+                continue;
             }
             unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-                libc::kill(pid, libc::SIGKILL);
+                libc::kill(-h.pid, libc::SIGKILL);
+                libc::kill(h.pid, libc::SIGKILL);
             }
         }
-        let _ = wait_until(Instant::now() + kill_wait);
+        let kill_now = Instant::now();
+        let kill_deadline = kill_now.checked_add(kill_wait).unwrap_or(kill_now);
+        wait_all(&mut handles, kill_deadline);
     }
 
     fn hangup_with_delay(&mut self, delay: Duration) {

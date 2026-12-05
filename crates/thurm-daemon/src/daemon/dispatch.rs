@@ -24,7 +24,7 @@ impl Daemon {
     }
 
     pub(super) fn flush_pending_meta(&self, pane: &Arc<Pane>, st: &mut PaneState) {
-        if st.closed || st.quarantined {
+        if st.is_hidden() {
             let _ = pane.take_pending_meta();
             return;
         }
@@ -851,7 +851,7 @@ impl Daemon {
                     self.state_notify.notify();
                 }
                 if let Some(mut st) = p.state.try_lock() {
-                    if st.closed || st.quarantined {
+                    if st.is_hidden() {
                         let _ = p.take_pending_meta();
                         return Err(format!("no such pane: {pane}"));
                     }

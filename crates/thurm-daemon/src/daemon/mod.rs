@@ -562,7 +562,7 @@ impl PendingAttach {
             let mut state = current.snap.serialize();
             state.extend_from_slice(&current.carry);
             let mut st = current.pane.state.lock();
-            if st.closed || st.quarantined {
+            if st.is_hidden() {
                 return;
             }
             let last = current.targets.len().saturating_sub(1);
@@ -2831,6 +2831,10 @@ pub struct PaneState {
 }
 
 impl PaneState {
+    pub(super) fn is_hidden(&self) -> bool {
+        self.closed || self.quarantined || self.restoring
+    }
+
     pub(super) fn next_gen(&mut self) -> u64 {
         self.next_attach_gen = self.next_attach_gen.wrapping_add(1).max(1);
         self.next_attach_gen
@@ -2852,7 +2856,7 @@ impl PaneState {
         pane: &Arc<Pane>,
         targets: Vec<(Arc<Client>, bool)>,
     ) -> Option<PendingAttach> {
-        if self.closed || self.quarantined || targets.is_empty() {
+        if self.is_hidden() || targets.is_empty() {
             return None;
         }
         let mut attach_targets = Vec::with_capacity(targets.len());
@@ -3760,7 +3764,7 @@ impl Daemon {
     ) -> Result<T, String> {
         let pane = self.pane(id).ok_or_else(|| format!("no such pane: {id}"))?;
         let mut st = pane.state.lock();
-        if st.closed || st.quarantined {
+        if st.is_hidden() {
             return Err(format!("no such pane: {id}"));
         }
         Ok(f(&pane, &mut st))
@@ -3873,7 +3877,7 @@ impl crate::ports::Host for Daemon {
             .iter()
             .filter_map(|p| {
                 let st = p.state.lock();
-                if st.info.alive && !st.closed && !st.quarantined && !st.restoring {
+                if st.info.alive && !st.is_hidden() {
                     Some((p.id, st.info.pid?))
                 } else {
                     None
