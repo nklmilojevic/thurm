@@ -1431,3 +1431,77 @@ fn wezterm_unclosed_long_string_utf8_and_paren_adjust_pane_size() {
             .any(|k| k.chord == "cmd+shift+h" && k.action == "resize_left")
     );
 }
+
+#[test]
+fn kritika_regressions_ghostty_scrollback_alacritty_osc52_and_kitty_continuations() {
+    let dir = TempDir::new("kritika-reg");
+
+    // 1. Ghostty byte-sized scrollback (> 100_000 bytes) is converted to approx lines + warned.
+    let g_src = dir.join("ghostty.conf");
+    std::fs::write(&g_src, "scrollback-limit = 10000000\n").unwrap();
+    let g_out = dir.join("g.toml");
+    let gr = execute_migration_with_dirs(
+        &MigrateArgs {
+            from: FromTool::Ghostty,
+            path: Some(g_src),
+            output: Some(g_out.clone()),
+            apply: true,
+            dry_run: false,
+            overwrite: false,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(gr.warnings.iter().any(|w| w.contains("bytes")));
+    assert_eq!(parse_clean(&g_out).terminal.scrollback, 100_000);
+
+    // 2. Alacritty unknown osc52 warns instead of silently dropping.
+    let a_src = dir.join("alacritty.toml");
+    std::fs::write(&a_src, "[terminal]\nosc52 = \"FutureMode\"\n").unwrap();
+    let ar = execute_migration_with_dirs(
+        &MigrateArgs {
+            from: FromTool::Alacritty,
+            path: Some(a_src),
+            output: Some(dir.join("a.toml")),
+            apply: false,
+            dry_run: true,
+            overwrite: false,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(ar.warnings.iter().any(|w| w.contains("unknown osc52 mode")));
+
+    // 3. Kitty leading-backslash continuations join cleanly; trailing backslashes do not.
+    let k_src = dir.join("kitty.conf");
+    std::fs::write(
+        &k_src,
+        "map cmd+t\n\\ new_tab\nfont_family Foo\\\nfont_size 15\n",
+    )
+    .unwrap();
+    let kr = execute_migration_with_dirs(
+        &MigrateArgs {
+            from: FromTool::Kitty,
+            path: Some(k_src),
+            output: Some(dir.join("k.toml")),
+            apply: false,
+            dry_run: true,
+            overwrite: false,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(
+        kr.keybindings
+            .iter()
+            .any(|k| k.chord == "cmd+t" && k.action == "new_tab")
+    );
+    assert!(
+        kr.settings
+            .iter()
+            .any(|s| s.key == "font.size" && s.value.as_f64() == Some(15.0))
+    );
+}

@@ -197,7 +197,7 @@ pub fn parse(text: &str) -> Result<ParsedMigration, String> {
                 "onlycopy" => out.set_str("terminal.osc52", "copy"),
                 "onlypaste" => out.set_str("terminal.osc52", "paste"),
                 "copypaste" => out.set_str("terminal.osc52", "copy-paste"),
-                _ => {}
+                _ => out.warn(format!("alacritty: unknown osc52 mode {osc52:?}")),
             }
         }
     } else if let Some(shell) = root.get("shell") {

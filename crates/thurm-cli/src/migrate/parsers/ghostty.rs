@@ -170,13 +170,14 @@ pub fn parse(text: &str) -> ParsedMigration {
                 Ok(n) if n < 0 => {
                     out.warn(format!("ghostty: negative scrollback-limit {n} skipped"));
                 }
+                Ok(n) if n > 100_000 => {
+                    let approx_lines = (n / 100).clamp(1, 10_000_000);
+                    out.warn(format!(
+                        "ghostty: scrollback-limit is measured in bytes ({n}); approximated as {approx_lines} lines in Thurm"
+                    ));
+                    out.set_i64("terminal.scrollback", approx_lines);
+                }
                 Ok(n) => {
-                    if n > 100_000 {
-                        out.warn(
-                            "ghostty: scrollback-limit is measured in bytes in Ghostty and lines in Thurm"
-                                .to_owned(),
-                        );
-                    }
                     out.set_i64("terminal.scrollback", n.clamp(0, 10_000_000));
                 }
                 Err(_) => out.warn(format!("ghostty: invalid scrollback-limit {val:?}")),

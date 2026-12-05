@@ -191,24 +191,22 @@ pub fn parse(text: &str) -> ParsedMigration {
 }
 
 fn join_continuations(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut buf = String::new();
+    // Kitty continues a logical line when the *next* line starts with `\`
+    // (after optional leading whitespace), not with a trailing `\`.
+    let mut lines: Vec<String> = Vec::new();
     for raw in text.lines() {
-        if buf.is_empty() && raw.trim_start().starts_with('#') {
-            lines.push(raw.to_owned());
+        let trimmed_start = raw.trim_start();
+        if let Some(rest) = trimmed_start.strip_prefix('\\')
+            && let Some(prev) = lines.last_mut()
+            && !prev.trim_start().starts_with('#')
+        {
+            if !prev.ends_with(char::is_whitespace) && !rest.starts_with(char::is_whitespace) {
+                prev.push(' ');
+            }
+            prev.push_str(rest);
             continue;
         }
-        let trimmed_end = raw.trim_end();
-        if let Some(prefix) = trimmed_end.strip_suffix('\\') {
-            buf.push_str(prefix);
-            buf.push(' ');
-        } else {
-            buf.push_str(raw);
-            lines.push(std::mem::take(&mut buf));
-        }
-    }
-    if !buf.is_empty() {
-        lines.push(buf);
+        lines.push(raw.to_owned());
     }
     lines
 }
