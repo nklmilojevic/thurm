@@ -238,6 +238,11 @@ fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
 }
 
 #[cfg(test)]
+pub(crate) fn serve_one_for_test(daemon: Arc<Daemon>, stream: UnixStream) {
+    handle_client(daemon, stream);
+}
+
+#[cfg(test)]
 fn handle_client_with_timeout(daemon: Arc<Daemon>, stream: UnixStream, timeout: Duration) {
     handle_client_with_timeouts(
         daemon,

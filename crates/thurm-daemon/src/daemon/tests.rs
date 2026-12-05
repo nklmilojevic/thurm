@@ -7907,3 +7907,515 @@ fn todo_requests_events_and_capability_gating() {
     daemon.flush_todos();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn idempotency_create_pane_dedup_invalid_keys_and_error_recovery() {
+    let dir = test_dir("idempotency-dedup");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(1000),
+        display: "uid 1000".into(),
+        ..Default::default()
+    });
+
+    let base_req = || CreatePane {
+        command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+        ..Default::default()
+    };
+
+    // 1. Invalid keys are rejected before creating any pane.
+    for bad_key in [
+        "",
+        "   \t ",
+        &"a".repeat(129),
+        "bad\nkey",
+        "bad\rkey",
+        "bad\0key",
+        "bad\x1bkey",
+        "bad\u{2028}key",
+    ] {
+        let err = daemon
+            .dispatch(
+                &client,
+                Request::CreatePaneIdempotent {
+                    pane: base_req(),
+                    idempotency_key: Some(bad_key.into()),
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("idempotency_key"),
+            "expected clear idempotency_key error for {bad_key:?}, got {err}"
+        );
+    }
+    assert!(daemon.all_panes().is_empty());
+
+    // 2. Failed creation does NOT poison the idempotency cache.
+    let fail_req = CreatePane {
+        fork_from: Some(999_999),
+        ..base_req()
+    };
+    let err = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: fail_req,
+                idempotency_key: Some("retry-after-err".into()),
+            },
+        )
+        .unwrap_err();
+    assert!(err.contains("no such pane"), "unexpected error: {err}");
+    assert!(daemon.all_panes().is_empty());
+
+    // Retry with the same key succeeds now and caches the PaneId.
+    let Response::PaneCreated { pane: p1 } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: base_req(),
+                idempotency_key: Some("retry-after-err".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_eq!(daemon.all_panes().len(), 1);
+
+    // 3. Duplicate key returns identical PaneId without spawning a second PTY.
+    let Response::PaneCreated { pane: p1_dup } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: base_req(),
+                idempotency_key: Some("retry-after-err".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_eq!(p1_dup, p1);
+    assert_eq!(daemon.all_panes().len(), 1);
+
+    // 4. Different key creates a distinct pane.
+    let Response::PaneCreated { pane: p2 } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: base_req(),
+                idempotency_key: Some("distinct-key".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_ne!(p2, p1);
+    assert_eq!(daemon.all_panes().len(), 2);
+
+    // 5. Omitted key (None) always creates a new pane.
+    let Response::PaneCreated { pane: p3 } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: base_req(),
+                idempotency_key: None,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_ne!(p3, p1);
+    assert_ne!(p3, p2);
+    assert_eq!(daemon.all_panes().len(), 3);
+
+    for id in [p1, p2, p3] {
+        daemon.close_pane(id);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idempotency_isolates_principals_and_handles_concurrent_duplicates() {
+    let dir = test_dir("idempotency-isolation");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let base_req = || CreatePane {
+        command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+        ..Default::default()
+    };
+
+    // 1. Different local UIDs with the same key cannot replay each other's pane.
+    let (u1, _rx1) = daemon.add_client();
+    *u1.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+    let (u2, _rx2) = daemon.add_client();
+    *u2.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(502),
+        ..Default::default()
+    });
+
+    // 2. Different tailnet users with the same key cannot replay each other's pane.
+    let (ts1, _rx3) = daemon.add_client();
+    *ts1.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        user_id: Some(10),
+        node: Some("iphone".into()),
+        ..Default::default()
+    });
+    let (ts2, _rx4) = daemon.add_client();
+    *ts2.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        user_id: Some(20),
+        node: Some("iphone".into()),
+        ..Default::default()
+    });
+
+    // 3. Different mobile devices under the same UID are isolated.
+    let (mob1, _rx5) = daemon.add_client();
+    mob1.mobile.store(true, Ordering::Relaxed);
+    *mob1.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+    *mob1.push_device.lock() = Some("device-alpha".into());
+
+    let (mob2, _rx6) = daemon.add_client();
+    mob2.mobile.store(true, Ordering::Relaxed);
+    *mob2.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+    *mob2.push_device.lock() = Some("device-beta".into());
+
+    // 4. Missing identity (principal = None) fails closed per connection.
+    let (anon1, _rx7) = daemon.add_client();
+    let (anon2, _rx8) = daemon.add_client();
+
+    let mut created_ids = Vec::new();
+    for client in [&u1, &u2, &ts1, &ts2, &mob1, &mob2, &anon1, &anon2] {
+        let Response::PaneCreated { pane } = daemon
+            .dispatch(
+                client,
+                Request::CreatePaneIdempotent {
+                    pane: base_req(),
+                    idempotency_key: Some("shared-key".into()),
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        created_ids.push(pane);
+    }
+    let unique: HashSet<PaneId> = created_ids.iter().copied().collect();
+    assert_eq!(unique.len(), 8, "every distinct caller must get its own pane");
+
+    // 5. Concurrent duplicate requests from the same principal (two connections of uid 501)
+    // coalesce to a single pane creation.
+    let (u1_b, _rx1b) = daemon.add_client();
+    *u1_b.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for client in [u1.clone(), u1_b] {
+        let d = daemon.clone();
+        let b = barrier.clone();
+        let req = base_req();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let Response::PaneCreated { pane } = d
+                .dispatch(
+                    &client,
+                    Request::CreatePaneIdempotent {
+                        pane: req,
+                        idempotency_key: Some("concurrent-same-caller".into()),
+                    },
+                )
+                .unwrap()
+            else {
+                panic!("expected PaneCreated");
+            };
+            pane
+        }));
+    }
+    let p_a = handles.pop().unwrap().join().unwrap();
+    let p_b = handles.pop().unwrap().join().unwrap();
+    assert_eq!(p_a, p_b);
+    assert_eq!(daemon.all_panes().len(), 9);
+
+    for id in daemon.all_panes().into_iter().map(|p| p.id) {
+        daemon.close_pane(id);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idempotency_end_to_end_over_unix_socket() {
+    let dir = test_dir("idempotency-e2e");
+    let sock = dir.join("s.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let daemon = Daemon::new(
+        Config::default(),
+        sock.clone(),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let accept_one = {
+        let daemon = daemon.clone();
+        let listener = listener.try_clone().unwrap();
+        move || {
+            let (server_end, _) = listener.accept().unwrap();
+            let d = daemon.clone();
+            std::thread::spawn(move || crate::server::serve_one_for_test(d, server_end))
+        }
+    };
+
+    let s1 = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    let t1 = accept_one();
+    let c1 = thurm_client::Client::from_stream(s1, "c1", false, &[], |_| {}, || {}).unwrap();
+    assert!(c1.has_capability(thurm_proto::CAP_IDEMPOTENCY));
+
+    let s2 = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    let t2 = accept_one();
+    let c2 = thurm_client::Client::from_stream(s2, "c2", false, &[], |_| {}, || {}).unwrap();
+
+    let make_req = |key: &str| Request::CreatePaneIdempotent {
+        pane: CreatePane {
+            command: Some(vec!["sh".into(), "-c".into(), "sleep 5".into()]),
+            ..Default::default()
+        },
+        idempotency_key: Some(key.into()),
+    };
+
+    let Response::PaneCreated { pane: p1 } = c1.request(make_req("e2e-key")).unwrap() else {
+        panic!("expected PaneCreated");
+    };
+    let Response::PaneCreated { pane: p2 } = c2.request(make_req("e2e-key")).unwrap() else {
+        panic!("expected PaneCreated");
+    };
+    assert_eq!(p1, p2);
+    assert_eq!(daemon.all_panes().len(), 1);
+
+    let err = c1.request(make_req("   ")).unwrap_err();
+    assert!(err.to_string().contains("idempotency_key"), "{err}");
+
+    drop(c1);
+    drop(c2);
+    t1.join().unwrap();
+    t2.join().unwrap();
+    daemon.close_pane(p1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscriber_queue_overflow_emits_event_dropped_without_stalling_broadcaster() {
+    let dir = test_dir("event-dropped");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (slow, slow_rx) = daemon.add_client();
+    slow.ui.store(true, Ordering::Relaxed);
+    slow.set_max_queued_events(4);
+
+    let (healthy, healthy_rx) = daemon.add_client();
+    healthy.ui.store(true, Ordering::Relaxed);
+
+    // Broadcast 10 events without draining `slow_rx`.
+    for i in 1..=10u64 {
+        daemon.broadcast(Event::Bell { pane: i }, false);
+    }
+
+    // Slow client was NOT evicted and did NOT block the broadcaster; healthy sibling got all 10.
+    assert!(!slow.evicted.load(Ordering::Acquire));
+    let mut healthy_bells = Vec::new();
+    while let Ok(msg) = healthy_rx.try_recv() {
+        if let ServerMessage::Event(Event::Bell { pane }) = msg {
+            healthy_bells.push(pane);
+        }
+    }
+    assert_eq!(healthy_bells, (1..=10).collect::<Vec<_>>());
+
+    let drain_one = |client: &Client, rx: &ClientReceiver| -> Option<Event> {
+        let msg = rx.try_recv().ok()?;
+        client.mark_written(&msg);
+        let _ = client
+            .unflushed
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+        match msg {
+            ServerMessage::Event(ev) => Some(ev),
+            other => panic!("unexpected msg: {other:?}"),
+        }
+    };
+
+    // Draining `slow_rx` returns the 4 queued bells followed by EventDropped { count: 6 }.
+    let mut slow_events = Vec::new();
+    while let Some(ev) = drain_one(&slow, &slow_rx) {
+        slow_events.push(ev);
+    }
+    assert_eq!(slow_events.len(), 5, "{slow_events:?}");
+    for (idx, ev) in slow_events[..4].iter().enumerate() {
+        assert!(matches!(ev, Event::Bell { pane } if *pane == idx as u64 + 1));
+    }
+    assert!(matches!(
+        slow_events[4],
+        Event::EventDropped { count: 6 }
+    ));
+
+    // Coalescing across multiple waves before draining EventDropped:
+    // Fill capacity (4), drop 3, pop 1 (injects EventDropped(3) into queue), fill 1 more, drop 2,
+    // pop 1 (coalesces 2 into existing EventDropped -> count: 5!).
+    for i in 11..=17u64 {
+        daemon.broadcast(Event::Bell { pane: i }, false);
+    }
+    let first = drain_one(&slow, &slow_rx).unwrap();
+    assert!(matches!(first, Event::Bell { pane: 11 }));
+    for i in 18..=20u64 {
+        daemon.broadcast(Event::Bell { pane: i }, false);
+    }
+    let mut wave2 = Vec::new();
+    while let Some(ev) = drain_one(&slow, &slow_rx) {
+        wave2.push(ev);
+    }
+    let dropped_events: Vec<u64> = wave2
+        .iter()
+        .filter_map(|e| match e {
+            Event::EventDropped { count } => Some(*count),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dropped_events, vec![5], "{wave2:?}");
+
+    // Accounting stays balanced after draining.
+    assert_eq!(slow.non_output_msgs.load(Ordering::Relaxed), 0);
+    assert_eq!(slow.non_output_queued.load(Ordering::Relaxed), 0);
+    assert_eq!(slow.unflushed.load(Ordering::Relaxed), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn subscriber_overflow_delivers_event_dropped_over_unix_socket() {
+    let dir = test_dir("event-dropped-e2e");
+    let sock = dir.join("s.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let daemon = Daemon::new(
+        Config::default(),
+        sock.clone(),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (server_end, _) = {
+        let s = std::os::unix::net::UnixStream::connect(&sock);
+        let accepted = listener.accept();
+        (accepted.unwrap().0, s.unwrap())
+    };
+    let _ = std::fs::remove_file(&sock);
+    let _ = server_end;
+
+    // Bind fresh listener + client with real writer thread and low event cap.
+    let sock2 = dir.join("s2.sock");
+    let listener2 = std::os::unix::net::UnixListener::bind(&sock2).unwrap();
+    let daemon_srv = daemon.clone();
+    let srv = std::thread::spawn(move || {
+        let (stream, _) = listener2.accept().unwrap();
+        crate::server::serve_one_for_test(daemon_srv, stream);
+    });
+
+    let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
+    let client_stream = std::os::unix::net::UnixStream::connect(&sock2).unwrap();
+    let client = thurm_client::Client::from_stream(
+        client_stream,
+        "ui",
+        true,
+        &[],
+        move |ev| {
+            let _ = ev_tx.send(ev);
+        },
+        || {},
+    )
+    .unwrap();
+
+    // Wait for client registration, set cap=2, and drop 3 events while queue holds 2.
+    let srv_client = daemon
+        .clients
+        .lock()
+        .values()
+        .next()
+        .cloned()
+        .expect("registered client");
+    srv_client.set_max_queued_events(2);
+
+    // Pause writer delivery via lanes lock while flooding 5 events, then release!
+    {
+        let mut lanes = srv_client.queue.lanes.lock();
+        for i in 1..=5u64 {
+            let msg = ServerMessage::Event(Event::Bell { pane: i });
+            let is_droppable = is_droppable_event(&msg);
+            if is_droppable && lanes.queued_droppable_events >= 2 {
+                lanes.dropped_events += 1;
+            } else {
+                srv_client.non_output_queued.fetch_add(256, Ordering::Relaxed);
+                srv_client.non_output_msgs.fetch_add(1, Ordering::Relaxed);
+                srv_client.unflushed.fetch_add(1, Ordering::AcqRel);
+                lanes.push(
+                    Lane::High,
+                    QueuedMsg {
+                        msg,
+                        is_output: false,
+                        is_droppable_event: is_droppable,
+                        weight: 256,
+                        bulk_pane: None,
+                    },
+                );
+            }
+        }
+        srv_client.queue.cv.notify_one();
+    }
+
+    let mut got_dropped = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(ev) = ev_rx.recv_timeout(Duration::from_millis(100))
+            && let Event::EventDropped { count } = ev
+        {
+            got_dropped = Some(count);
+            break;
+        }
+    }
+    assert_eq!(got_dropped, Some(3));
+
+    drop(client);
+    srv.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

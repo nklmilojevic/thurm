@@ -1606,3 +1606,66 @@ fn permission_actions_and_interrupt_wire_and_json_contract() {
         99
     );
 }
+
+#[test]
+fn idempotency_and_event_dropped_wire_and_json_contract() {
+    use thurm_proto::{CAP_IDEMPOTENCY, CreatePane, TodoListKey};
+
+    assert_eq!(CAP_IDEMPOTENCY, "idempotency");
+    assert!(CAPABILITIES.contains(&CAP_IDEMPOTENCY));
+
+    let req = Request::CreatePaneIdempotent {
+        pane: CreatePane {
+            cwd: Some("/tmp".into()),
+            hold: true,
+            ..Default::default()
+        },
+        idempotency_key: Some("ios-req-1".into()),
+    };
+    let req_val = serde_json::to_value(&req).unwrap();
+    let req_inner = assert_variant(&req_val, "CreatePaneIdempotent", "Request::CreatePaneIdempotent");
+    assert_keys(req_inner, &["pane", "idempotency_key"], "CreatePaneIdempotent");
+    assert_eq!(req_inner["idempotency_key"].as_str(), Some("ios-req-1"));
+
+    let back_req = postcard_roundtrip(&Envelope {
+        id: 500,
+        request: req.clone(),
+    });
+    assert_eq!(
+        serde_json::to_string(&back_req.request).unwrap(),
+        serde_json::to_string(&req).unwrap()
+    );
+
+    let ev = Event::EventDropped { count: 42 };
+    let ev_val = serde_json::to_value(&ev).unwrap();
+    let ev_inner = assert_variant(&ev_val, "EventDropped", "Event::EventDropped");
+    assert_keys(ev_inner, &["count"], "EventDropped");
+    assert_eq!(ev_inner["count"].as_u64(), Some(42));
+    let back_ev = postcard_roundtrip(&ServerMessage::Event(ev));
+    assert!(matches!(
+        back_ev,
+        ServerMessage::Event(Event::EventDropped { count: 42 })
+    ));
+
+    // Frozen v18 indices stay intact; new variants append at Request 105 and Event 29.
+    assert_eq!(
+        codec::encode(&Request::TodoClear {
+            list: TodoListKey::Pane(1),
+        })
+        .unwrap()[4],
+        104
+    );
+    assert_eq!(codec::encode(&req).unwrap()[4], 105);
+    assert_eq!(
+        codec::encode(&Event::TodoChanged {
+            list: TodoListKey::Pane(1),
+            state: None,
+        })
+        .unwrap()[4],
+        28
+    );
+    assert_eq!(
+        codec::encode(&Event::EventDropped { count: 1 }).unwrap()[4],
+        29
+    );
+}

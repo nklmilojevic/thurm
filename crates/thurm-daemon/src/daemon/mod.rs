@@ -79,6 +79,7 @@ pub mod clip;
 mod dispatch;
 pub mod ext;
 mod focus;
+mod idempotency;
 mod layouts;
 mod monitor;
 mod panes;
@@ -146,6 +147,9 @@ pub(super) const MAX_CLIENT_NON_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
 pub(super) const MAX_CLIENT_NON_OUTPUT_MSGS: usize = 65_536;
 /// Hard ceiling on total queued bytes (output + non-output) for a single client.
 pub(super) const MAX_CLIENT_TOTAL_BYTES: usize = 256 * 1024 * 1024;
+/// Default bounded capacity for droppable events per client before backpressure drops events
+/// and emits [`Event::EventDropped`].
+pub(super) const DEFAULT_MAX_QUEUED_EVENTS: usize = 4096;
 /// Maximum queued bytes in a pane's PTY input outbox (`PtyOutbox`) before dropping excess.
 pub(super) const MAX_PTY_OUTBOX_BYTES: usize = 16 * 1024 * 1024;
 
@@ -650,6 +654,7 @@ pub(super) struct ActivePanes {
 struct QueuedMsg {
     msg: ServerMessage,
     is_output: bool,
+    is_droppable_event: bool,
     weight: usize,
     bulk_pane: Option<PaneId>,
 }
@@ -664,6 +669,8 @@ struct SendLanes {
     output_msgs: usize,
     non_output_bytes: usize,
     non_output_msgs: usize,
+    queued_droppable_events: usize,
+    dropped_events: u64,
     high_run_frames: usize,
     high_run_bytes: usize,
     normal_run_frames: usize,
@@ -687,6 +694,8 @@ impl SendLanes {
         self.output_msgs = 0;
         self.non_output_bytes = 0;
         self.non_output_msgs = 0;
+        self.queued_droppable_events = 0;
+        self.dropped_events = 0;
         self.high_run_frames = 0;
         self.high_run_bytes = 0;
         self.normal_run_frames = 0;
@@ -710,6 +719,9 @@ impl SendLanes {
         } else {
             self.non_output_bytes = self.non_output_bytes.saturating_add(item.weight);
             self.non_output_msgs = self.non_output_msgs.saturating_add(1);
+        }
+        if item.is_droppable_event {
+            self.queued_droppable_events = self.queued_droppable_events.saturating_add(1);
         }
         match lane {
             Lane::High => self.high.push_back(item),
@@ -746,10 +758,6 @@ impl SendLanes {
         } else {
             None
         }
-    }
-
-    fn pop_next(&mut self) -> Option<ServerMessage> {
-        self.pop_next_tracked().map(|(_, _, msg)| msg)
     }
 
     fn pop_next_tracked(&mut self) -> Option<(Lane, usize, ServerMessage)> {
@@ -819,6 +827,9 @@ impl SendLanes {
             self.non_output_bytes = self.non_output_bytes.saturating_sub(weight);
             self.non_output_msgs = self.non_output_msgs.saturating_sub(1);
         }
+        if item.is_droppable_event {
+            self.queued_droppable_events = self.queued_droppable_events.saturating_sub(1);
+        }
         if let Some(pane) = item.bulk_pane
             && let Some(count) = self.bulk_pane_counts.get_mut(&pane)
         {
@@ -834,6 +845,10 @@ impl SendLanes {
 pub(super) struct ClientSendQueue {
     lanes: Mutex<SendLanes>,
     cv: Condvar,
+    non_output_queued: Arc<AtomicUsize>,
+    non_output_msgs: Arc<AtomicUsize>,
+    unflushed: Arc<AtomicUsize>,
+    max_queued_events: Arc<AtomicUsize>,
 }
 
 impl ClientSendQueue {
@@ -841,7 +856,57 @@ impl ClientSendQueue {
         Arc::new(Self {
             lanes: Mutex::new(SendLanes::default()),
             cv: Condvar::new(),
+            non_output_queued: Arc::new(AtomicUsize::new(0)),
+            non_output_msgs: Arc::new(AtomicUsize::new(0)),
+            unflushed: Arc::new(AtomicUsize::new(0)),
+            max_queued_events: Arc::new(AtomicUsize::new(DEFAULT_MAX_QUEUED_EVENTS)),
         })
+    }
+
+    fn enqueue_dropped_locked(&self, lanes: &mut SendLanes) {
+        let count = std::mem::take(&mut lanes.dropped_events);
+        if count == 0 {
+            return;
+        }
+        for queued in lanes.normal.iter_mut().rev() {
+            if let ServerMessage::Event(Event::EventDropped { count: prev }) = &mut queued.msg {
+                *prev = prev.saturating_add(count);
+                return;
+            }
+        }
+        const DROPPED_WEIGHT: usize = 256;
+        self.non_output_queued
+            .fetch_add(DROPPED_WEIGHT, Ordering::Relaxed);
+        self.non_output_msgs.fetch_add(1, Ordering::Relaxed);
+        self.unflushed.fetch_add(1, Ordering::AcqRel);
+        lanes.push(
+            Lane::Normal,
+            QueuedMsg {
+                msg: ServerMessage::Event(Event::EventDropped { count }),
+                is_output: false,
+                is_droppable_event: false,
+                weight: DROPPED_WEIGHT,
+                bulk_pane: None,
+            },
+        );
+    }
+
+    fn pop_next_tracked(&self, lanes: &mut SendLanes) -> Option<(Lane, usize, ServerMessage)> {
+        let popped = lanes.pop_next_tracked();
+        if popped.is_some() {
+            if lanes.dropped_events > 0 {
+                let max_events = self.max_queued_events.load(Ordering::Relaxed);
+                if lanes.queued_droppable_events < max_events || lanes.is_empty() {
+                    self.enqueue_dropped_locked(lanes);
+                }
+            }
+            return popped;
+        }
+        if lanes.dropped_events > 0 {
+            self.enqueue_dropped_locked(lanes);
+            return lanes.pop_next_tracked();
+        }
+        None
     }
 
     fn close_graceful(&self) {
@@ -917,7 +982,7 @@ impl ClientReceiver {
     pub fn recv(&self) -> Result<ServerMessage, RecvError> {
         let mut lanes = self.queue.lanes.lock();
         loop {
-            if let Some(msg) = lanes.pop_next() {
+            if let Some((_, _, msg)) = self.queue.pop_next_tracked(&mut lanes) {
                 return Ok(msg);
             }
             if lanes.closed {
@@ -932,13 +997,16 @@ impl ClientReceiver {
         let deadline = Instant::now() + timeout;
         let mut lanes = self.queue.lanes.lock();
         loop {
-            if let Some(msg) = lanes.pop_next() {
+            if let Some((_, _, msg)) = self.queue.pop_next_tracked(&mut lanes) {
                 return Ok(msg);
             }
             if lanes.closed {
                 return Err(RecvTimeoutError::Disconnected);
             }
-            if self.queue.cv.wait_until(&mut lanes, deadline).timed_out() && lanes.is_empty() {
+            if self.queue.cv.wait_until(&mut lanes, deadline).timed_out()
+                && lanes.is_empty()
+                && lanes.dropped_events == 0
+            {
                 return if lanes.closed {
                     Err(RecvTimeoutError::Disconnected)
                 } else {
@@ -951,7 +1019,7 @@ impl ClientReceiver {
     #[cfg(test)]
     pub fn try_recv(&self) -> Result<ServerMessage, TryRecvError> {
         let mut lanes = self.queue.lanes.lock();
-        if let Some(msg) = lanes.pop_next() {
+        if let Some((_, _, msg)) = self.queue.pop_next_tracked(&mut lanes) {
             return Ok(msg);
         }
         if lanes.closed {
@@ -968,13 +1036,13 @@ impl ClientReceiver {
         out.clear();
         let mut lanes = self.queue.lanes.lock();
         loop {
-            if let Some((lane, weight, first)) = lanes.pop_next_tracked() {
+            if let Some((lane, weight, first)) = self.queue.pop_next_tracked(&mut lanes) {
                 let mut bulk_bytes = if lane == Lane::Bulk { weight } else { 0 };
                 out.push(first);
                 while out.len() < max
                     && !(bulk_bytes >= CLIENT_BULK_BURST_BYTES
                         && lanes.next_lane() == Some(Lane::Bulk))
-                    && let Some((lane, weight, next)) = lanes.pop_next_tracked()
+                    && let Some((lane, weight, next)) = self.queue.pop_next_tracked(&mut lanes)
                 {
                     if lane == Lane::Bulk {
                         bulk_bytes = bulk_bytes.saturating_add(weight);
@@ -1104,11 +1172,11 @@ pub struct Client {
     /// Output messages queued (`Event::Output`, `Event::Attach`, `Event::AttachChunk`).
     pub output_msgs: AtomicUsize,
     /// Non-output bytes queued (everything except `Output`/`Attach`/`AttachChunk`).
-    pub non_output_queued: AtomicUsize,
+    pub non_output_queued: Arc<AtomicUsize>,
     /// Non-output messages queued.
-    pub non_output_msgs: AtomicUsize,
+    pub non_output_msgs: Arc<AtomicUsize>,
     /// Messages sent but not yet flushed to the socket; the writer subtracts them after a flush.
-    pub unflushed: AtomicUsize,
+    pub unflushed: Arc<AtomicUsize>,
     /// When the socket last took bytes from the writer: a client it still takes output on is not
     /// gone, though it says nothing (see `mobile_silence`).
     pub last_written: Arc<Mutex<Instant>>,
@@ -1132,11 +1200,16 @@ pub struct Client {
     pub(super) active_panes: Mutex<ActivePanes>,
     max_non_output_bytes: AtomicUsize,
     max_total_bytes: AtomicUsize,
+    max_queued_events: Arc<AtomicUsize>,
 }
 
 impl Client {
     pub(super) fn new_with_queue(id: u64, queue: Arc<ClientSendQueue>) -> Self {
         let (max_non_out, max_total) = default_max_client_queue_bytes();
+        let non_output_queued = Arc::clone(&queue.non_output_queued);
+        let non_output_msgs = Arc::clone(&queue.non_output_msgs);
+        let unflushed = Arc::clone(&queue.unflushed);
+        let max_queued_events = Arc::clone(&queue.max_queued_events);
         Self {
             id,
             queue,
@@ -1180,9 +1253,9 @@ impl Client {
             name: Mutex::new(String::new()),
             queued: AtomicUsize::new(0),
             output_msgs: AtomicUsize::new(0),
-            non_output_queued: AtomicUsize::new(0),
-            non_output_msgs: AtomicUsize::new(0),
-            unflushed: AtomicUsize::new(0),
+            non_output_queued,
+            non_output_msgs,
+            unflushed,
             last_written: Arc::new(Mutex::new(Instant::now())),
             clip_query: AtomicBool::new(false),
             clip_spool: AtomicBool::new(false),
@@ -1193,6 +1266,7 @@ impl Client {
             active_panes: Mutex::new(ActivePanes::default()),
             max_non_output_bytes: AtomicUsize::new(max_non_out),
             max_total_bytes: AtomicUsize::new(max_total),
+            max_queued_events,
         }
     }
 
@@ -1214,6 +1288,12 @@ impl Client {
     pub fn set_max_non_output_bytes(&self, bytes: usize) {
         self.max_non_output_bytes.store(bytes, Ordering::Relaxed);
         self.max_total_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub fn set_max_queued_events(&self, max: usize) {
+        self.max_queued_events.store(max, Ordering::Relaxed);
     }
 
     pub(super) fn set_focus(&self, pane: PaneId, focused: bool) {
@@ -1345,6 +1425,7 @@ impl Client {
         };
 
         let (is_output, weight) = message_weights(&msg);
+        let is_droppable_event = is_droppable_event(&msg);
         let lane = classify_outbound(self, &msg, is_output, weight);
         let clip = clip::clip_weight(&msg);
 
@@ -1355,6 +1436,7 @@ impl Client {
             }
             let max_non_out = self.max_non_output_bytes.load(Ordering::Relaxed);
             let max_total = self.max_total_bytes.load(Ordering::Relaxed);
+            let max_events = self.max_queued_events.load(Ordering::Relaxed);
             let exceeded = (!is_output
                 && (lanes.non_output_bytes.saturating_add(weight) > max_non_out
                     || lanes.non_output_msgs >= MAX_CLIENT_NON_OUTPUT_MSGS))
@@ -1367,8 +1449,14 @@ impl Client {
                 let drained = lanes.clear_all();
                 self.queue.cv.notify_all();
                 Some(drained)
+            } else if is_droppable_event && lanes.queued_droppable_events >= max_events {
+                lanes.dropped_events = lanes.dropped_events.saturating_add(1);
+                None
             } else {
                 let was_empty = lanes.is_empty();
+                if lanes.dropped_events > 0 && lanes.queued_droppable_events < max_events {
+                    self.queue.enqueue_dropped_locked(&mut lanes);
+                }
                 if is_output {
                     self.queued.fetch_add(weight, Ordering::Relaxed);
                     self.output_msgs.fetch_add(1, Ordering::Relaxed);
@@ -1383,6 +1471,7 @@ impl Client {
                     QueuedMsg {
                         msg,
                         is_output,
+                        is_droppable_event,
                         weight,
                         bulk_pane: None,
                     },
@@ -1632,6 +1721,25 @@ pub(crate) fn deflate_mode_from(
     }
 }
 
+fn is_droppable_event(msg: &ServerMessage) -> bool {
+    match msg {
+        ServerMessage::Response { .. } => false,
+        ServerMessage::Event(ev) => !matches!(
+            ev,
+            Event::Attach { .. }
+                | Event::AttachChunk { .. }
+                | Event::AttachDelta { .. }
+                | Event::Output { .. }
+                | Event::Resized { .. }
+                | Event::EventDropped { .. }
+                | Event::ClipboardQuery { .. }
+                | Event::ClipboardWrite { .. }
+                | Event::ClipboardRequest { .. }
+                | Event::Ui(thurm_proto::UiCommand::OpenLayout { .. })
+        ),
+    }
+}
+
 fn stream_pane_id(msg: &ServerMessage) -> Option<PaneId> {
     match msg {
         ServerMessage::Event(
@@ -1698,6 +1806,7 @@ fn classify_outbound(
             | Event::Ext { .. }
             | Event::PortsChanged { .. }
             | Event::TodoChanged { .. } => Lane::High,
+            Event::EventDropped { .. } => Lane::Normal,
             Event::ClipboardSpoolReady { .. } => Lane::Normal,
             Event::AgentStream(_) | Event::ClipboardStore { .. } | Event::ClipboardWrite { .. } => {
                 Lane::Bulk
@@ -1815,7 +1924,8 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
             | Event::LayoutChanged
             | Event::PaneRead { .. }
             | Event::TailscaleStatusChanged(_)
-            | Event::SizeOwner { .. } => (false, 256),
+            | Event::SizeOwner { .. }
+            | Event::EventDropped { .. } => (false, 256),
         },
         ServerMessage::Response { result: Err(e), .. } => (false, e.len().max(256)),
         ServerMessage::Response {
@@ -2913,6 +3023,8 @@ pub struct Daemon {
     clip_bytes: Arc<clip::Slots>,
     /// Total clipboard bytes currently spooled across all panes.
     pub(super) spool_bytes: Arc<AtomicUsize>,
+    /// Bounded, caller-scoped TTL cache for idempotent pane creation requests.
+    idempotency: idempotency::IdempotencyCache,
 }
 
 impl Drop for Daemon {
@@ -3024,6 +3136,10 @@ impl Daemon {
             clip_slots: Arc::default(),
             clip_bytes: Arc::default(),
             spool_bytes: Arc::default(),
+            idempotency: idempotency::IdempotencyCache::new(
+                idempotency::IDEMPOTENCY_MAX_ENTRIES,
+                idempotency::IDEMPOTENCY_TTL,
+            ),
         });
         daemon.ext_config_applied();
         daemon
