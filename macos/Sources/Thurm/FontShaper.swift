@@ -191,6 +191,17 @@ final class FontShaper: MacOSMainActor {
         instances.removeAll()
     }
 
+    /// Read-only snapshot of already-initialized glyph atlas dimensions without allocating new shapers.
+    static func cachedAtlasSummaries() -> [(scale: CGFloat, gray: String, color: String?)] {
+        instances.keys.sorted().compactMap { scale in
+            guard let shaper = instances[scale] else { return nil }
+            let g = shaper.glyphs.gray
+            let gray = "\(g.width)×\(g.height) (epoch \(g.epoch))"
+            let color = shaper.glyphs.color.map { "\($0.width)×\($0.height) (epoch \($0.epoch))" }
+            return (scale: scale, gray: gray, color: color)
+        }
+    }
+
     /// Drops shaped-row and box-drawing caches across all shared shapers (e.g. under iOS memory
     /// pressure) without reallocating the live glyph atlases.
     static func purgeRowCaches() {

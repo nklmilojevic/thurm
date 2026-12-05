@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 import SwiftUI
 
 // MARK: - Window Controller
@@ -22,28 +23,42 @@ enum DiagnosticsTab: String, CaseIterable, Identifiable {
 }
 
 /// Hosts the reusable Diagnostics Inspector window and runs a 1 Hz refresh timer strictly while
-/// the window is visible.
+/// the window is visible, unminiaturized, and the application is unhidden.
 @MainActor
 final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
     static let shared = DiagnosticsWindowController()
 
     private let collector: DiagnosticsCollector
     private let probePings: Bool
+    private let autosaveFrame: Bool
     private var window: NSWindow?
     let store: DiagnosticsStore
     private nonisolated(unsafe) var refreshTimer: Timer?
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
     private var inFlightPings: Set<HostId> = []
+    private var appIsHidden = false
 
-    init(collector: DiagnosticsCollector = .shared, probePings: Bool = true) {
+    init(
+        collector: DiagnosticsCollector = .shared,
+        probePings: Bool = true,
+        autosaveFrame: Bool = true
+    ) {
         self.collector = collector
         self.probePings = probePings
+        self.autosaveFrame = autosaveFrame
         self.store = DiagnosticsStore(collector: collector)
         super.init()
+        installAppObservers()
     }
 
     deinit {
         refreshTimer?.invalidate()
         refreshTimer = nil
+        let nc = NotificationCenter.default
+        for observer in observers {
+            nc.removeObserver(observer)
+        }
+        observers.removeAll()
     }
 
     var isVisible: Bool { window?.isVisible == true }
@@ -51,9 +66,12 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
 
     func show() {
         if window == nil { buildWindow() }
+        appIsHidden = NSApp.isHidden
         refreshNow()
         window?.makeKeyAndOrderFront(nil)
-        startRefreshTimer()
+        if !appIsHidden && window?.isMiniaturized != true {
+            startRefreshTimer()
+        }
     }
 
     func hide() {
@@ -66,8 +84,62 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
         window?.close()
     }
 
+    func stopTimersForTermination() {
+        stopRefreshTimer()
+    }
+
     func windowWillClose(_ notification: Notification) {
         stopRefreshTimer()
+    }
+
+    func windowWillMiniaturize(_ notification: Notification) {
+        stopRefreshTimer()
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard isVisible, !appIsHidden else { return }
+        refreshNow()
+        startRefreshTimer()
+    }
+
+    /// Exposed for deterministic lifecycle testing.
+    func handleAppDidHide() {
+        appIsHidden = true
+        stopRefreshTimer()
+    }
+
+    /// Exposed for deterministic lifecycle testing.
+    func handleAppDidUnhide() {
+        appIsHidden = false
+        guard isVisible, window?.isMiniaturized != true else { return }
+        refreshNow()
+        startRefreshTimer()
+    }
+
+    private func installAppObservers() {
+        let nc = NotificationCenter.default
+        let hideObs = nc.addObserver(
+            forName: NSApplication.didHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleAppDidHide() }
+        }
+        let unhideObs = nc.addObserver(
+            forName: NSApplication.didUnhideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleAppDidUnhide() }
+        }
+        let termObs = nc.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.stopTimersForTermination() }
+        }
+        observers = [hideObs, unhideObs, termObs]
     }
 
     private func buildWindow() {
@@ -80,8 +152,12 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
         w.toolbarStyle = .unified
         w.setContentSize(NSSize(width: 880, height: 580))
         w.contentMinSize = NSSize(width: 680, height: 420)
-        if !w.setFrameUsingName("DiagnosticsWindow") { w.center() }
-        w.setFrameAutosaveName("DiagnosticsWindow")
+        if autosaveFrame {
+            if !w.setFrameUsingName("DiagnosticsWindow") { w.center() }
+            w.setFrameAutosaveName("DiagnosticsWindow")
+        } else {
+            w.center()
+        }
         w.delegate = self
         window = w
     }
@@ -104,7 +180,7 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
     }
 
     private func tick() {
-        guard isVisible else {
+        guard isVisible, window?.isMiniaturized != true, !appIsHidden else {
             stopRefreshTimer()
             return
         }
@@ -119,21 +195,33 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
         store.refresh()
     }
 
+    /// Never probes `localHost`: local desktop connections do not enable keepalive, and sending
+    /// `Request::Ping` to `thurmd` permanently latches `DESKTOP_SILENCE` eviction (60 s).
+    static func hostsToProbe(connectedRemotes: [HostId], isConnected: (HostId) -> Bool) -> [HostId] {
+        connectedRemotes.filter { $0 != localHost && isConnected($0) }
+    }
+
     private func probeConnectedHosts() {
-        let hosts = ([localHost] + Core.shared.connectedRemotes).filter { Core.shared.isConnected($0) }
+        let hosts = Self.hostsToProbe(
+            connectedRemotes: Core.shared.connectedRemotes,
+            isConnected: { Core.shared.isConnected($0) }
+        )
         for host in hosts where !inFlightPings.contains(host) {
             inFlightPings.insert(host)
             let epoch = Core.shared.connectionEpoch(for: host)
-            let start = CFAbsoluteTimeGetCurrent()
-            let transport: TransportKind? = host == localHost
-                ? .unix
-                : Remotes.shared.statuses[host].map {
-                    $0.transport == "tailnet" ? .tailnet : ($0.transport == "ssh" ? .ssh : .unknown)
+            let start = CACurrentMediaTime()
+            let transport: TransportKind? = Remotes.shared.statuses[host].map {
+                switch $0.transport {
+                case "tailnet": return .tailnet
+                case "ssh": return .ssh
+                case "direct": return .direct
+                default: return .unknown
                 }
+            }
             Core.shared.requestAsync(object: "Ping", host: host, timeout: 2) { [weak self] resp in
                 guard let self else { return }
                 self.inFlightPings.remove(host)
-                let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - start) * 1000)
+                let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
                 let stillSameEpoch = Core.shared.connectionEpoch(for: host) == epoch
                 let ok = resp != nil && (resp as? [String: Any])?["error"] == nil
                 self.collector.recordRPC(
@@ -153,9 +241,6 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
                         rxBytesDelta: ok ? 4 : 0,
                         txBytesDelta: 6
                     )
-                }
-                if self.isVisible {
-                    self.store.refresh()
                 }
             }
         }
@@ -187,15 +272,6 @@ final class DiagnosticsStore: ObservableObject {
 
     func refresh() {
         snapshot = collector.snapshot()
-    }
-
-    func clearCurrentScope() {
-        if selectedTab == .events {
-            collector.clearEvents()
-        } else {
-            collector.clearAll()
-        }
-        refresh()
     }
 
     func clearAll() {
@@ -304,6 +380,7 @@ private struct APIEventsTabView: View {
     }()
 
     var body: some View {
+        let rows = store.filteredEvents
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 HStack(spacing: 6) {
@@ -338,7 +415,7 @@ private struct APIEventsTabView: View {
                 Toggle("Errors", isOn: $store.errorsOnly)
                     .toggleStyle(.checkbox)
 
-                Text("\(store.filteredEvents.count) / \(store.snapshot.events.count)")
+                Text("\(rows.count) / \(store.snapshot.events.count)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -347,7 +424,6 @@ private struct APIEventsTabView: View {
 
             Divider()
 
-            let rows = store.filteredEvents
             if rows.isEmpty {
                 ContentUnavailableView(
                     "No Matching Events",
@@ -585,7 +661,7 @@ private struct GPUTabView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 10) {
-                    let frameTimes = samples.map(\.frameTimeMs)
+                    let frameTimes = samples.compactMap(\.frameTimeMs)
                     let fpsValues = samples.map(\.fps)
 
                     HStack {
@@ -593,7 +669,8 @@ private struct GPUTabView: View {
                             .font(.headline)
                         Spacer()
                         if let last = samples.last {
-                            Text(String(format: "%.1f fps · %.2f ms", last.fps, last.frameTimeMs))
+                            let msLabel = last.frameTimeMs.map { String(format: "%.2f ms", $0) } ?? "—"
+                            Text(String(format: "%.1f fps · %@", last.fps, msLabel))
                                 .font(.callout.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
@@ -601,7 +678,7 @@ private struct GPUTabView: View {
 
                     HStack(spacing: 14) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Frame Time (ms)")
+                            Text("GPU Frame Time (ms)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             SparklineCanvas(values: frameTimes, color: .purple, unit: "ms")
@@ -618,13 +695,17 @@ private struct GPUTabView: View {
                     }
 
                     if !samples.isEmpty {
-                        let avgMs = frameTimes.reduce(0, +) / Double(frameTimes.count)
-                        let maxMs = frameTimes.max() ?? 0
                         let avgFps = fpsValues.reduce(0, +) / Double(fpsValues.count)
                         HStack(spacing: 20) {
                             StatLabel(title: "Samples", value: "\(samples.count)")
-                            StatLabel(title: "Avg Frame", value: String(format: "%.2f ms", avgMs))
-                            StatLabel(title: "Max Frame", value: String(format: "%.2f ms", maxMs))
+                            if !frameTimes.isEmpty {
+                                let avgMs = frameTimes.reduce(0, +) / Double(frameTimes.count)
+                                let maxMs = frameTimes.max() ?? 0
+                                StatLabel(title: "Avg GPU", value: String(format: "%.2f ms", avgMs))
+                                StatLabel(title: "Max GPU", value: String(format: "%.2f ms", maxMs))
+                            } else {
+                                StatLabel(title: "GPU Time", value: "—")
+                            }
                             StatLabel(title: "Avg FPS", value: String(format: "%.1f", avgFps))
                         }
                     }

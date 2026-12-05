@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import Metal
 import os
+import QuartzCore
 
 // MARK: - Bounded Ring Buffer
 
@@ -13,6 +14,7 @@ struct RingBuffer<Element: Sendable>: Sendable {
     private var writeIndex = 0
     private(set) var count = 0
     private(set) var totalAppended: UInt64 = 0
+    private(set) var droppedCount: UInt64 = 0
 
     init(capacity: Int) {
         let cap = max(0, capacity)
@@ -22,10 +24,6 @@ struct RingBuffer<Element: Sendable>: Sendable {
 
     var isEmpty: Bool { count == 0 }
 
-    var droppedCount: UInt64 {
-        totalAppended > UInt64(count) ? totalAppended - UInt64(count) : 0
-    }
-
     var last: Element? {
         guard count > 0, capacity > 0 else { return nil }
         let idx = (writeIndex - 1 + capacity) % capacity
@@ -34,7 +32,13 @@ struct RingBuffer<Element: Sendable>: Sendable {
 
     mutating func append(_ element: Element) {
         totalAppended &+= 1
-        guard capacity > 0 else { return }
+        guard capacity > 0 else {
+            droppedCount &+= 1
+            return
+        }
+        if count == capacity {
+            droppedCount &+= 1
+        }
         storage[writeIndex] = element
         writeIndex = (writeIndex + 1) % capacity
         if count < capacity {
@@ -43,12 +47,13 @@ struct RingBuffer<Element: Sendable>: Sendable {
     }
 
     mutating func removeAll() {
-        guard capacity > 0 else { return }
         for i in 0..<capacity {
             storage[i] = nil
         }
         writeIndex = 0
         count = 0
+        totalAppended = 0
+        droppedCount = 0
     }
 
     var elements: [Element] {
@@ -145,6 +150,36 @@ struct HostNetworkTimeline: Identifiable, Equatable, Sendable {
     var lastUpdated: Date
     var samples: RingBuffer<NetworkSample>
 
+    mutating func record(
+        transport: TransportKind?,
+        state newState: ConnectionHealthState?,
+        rttMs: Double?,
+        rxBytesDelta: UInt64,
+        txBytesDelta: UInt64,
+        incrementReconnect: Bool,
+        timestamp: Date
+    ) {
+        if let transport {
+            self.transport = transport
+        }
+        if let newState {
+            self.state = newState
+        }
+        if incrementReconnect {
+            self.reconnectCount += 1
+        }
+        self.totalRxBytes &+= rxBytesDelta
+        self.totalTxBytes &+= txBytesDelta
+        self.lastUpdated = timestamp
+        self.samples.append(NetworkSample(
+            timestamp: timestamp,
+            rttMs: rttMs,
+            rxBytes: rxBytesDelta,
+            txBytes: txBytesDelta,
+            state: self.state
+        ))
+    }
+
     static func == (lhs: HostNetworkTimeline, rhs: HostNetworkTimeline) -> Bool {
         lhs.host == rhs.host &&
             lhs.transport == rhs.transport &&
@@ -171,7 +206,7 @@ struct HostNetworkTimeline: Identifiable, Equatable, Sendable {
 
 struct GPUSample: Equatable, Sendable {
     let timestamp: Date
-    let frameTimeMs: Double
+    let frameTimeMs: Double?
     let fps: Double
     let allocatedBytes: UInt64
 }
@@ -249,6 +284,11 @@ final class DiagnosticsCollector: Sendable {
     static let defaultMaxGPUSamples = 240
     static let defaultMaxHosts = 64
 
+    static let maxHostScalars = 128
+    static let maxKindScalars = 64
+    static let maxSummaryScalars = 256
+    static let maxTailscaleDetailScalars = 512
+
     private struct State: Sendable {
         var nextEventID: UInt64 = 1
         var events: RingBuffer<DiagnosticEventRecord>
@@ -281,6 +321,11 @@ final class DiagnosticsCollector: Sendable {
         ))
     }
 
+    private static func bound(_ value: String, maxScalars: Int) -> String {
+        guard value.unicodeScalars.count > maxScalars else { return value }
+        return String(value.unicodeScalars.prefix(maxScalars))
+    }
+
     func recordEvent(
         direction: DiagnosticEventRecord.Direction,
         host: String,
@@ -291,7 +336,9 @@ final class DiagnosticsCollector: Sendable {
         summary: String = "",
         timestamp: Date = Date()
     ) {
-        let normalizedHost = host.isEmpty ? localHost : host
+        let normalizedHost = Self.bound(host.isEmpty ? localHost : host, maxScalars: Self.maxHostScalars)
+        let boundedKind = Self.bound(kind, maxScalars: Self.maxKindScalars)
+        let boundedSummary = Self.bound(summary, maxScalars: Self.maxSummaryScalars)
         lock.withLock { state in
             let id = state.nextEventID
             state.nextEventID &+= 1
@@ -300,11 +347,11 @@ final class DiagnosticsCollector: Sendable {
                 timestamp: timestamp,
                 direction: direction,
                 host: normalizedHost,
-                kind: kind,
+                kind: boundedKind,
                 durationMs: durationMs,
                 byteCount: byteCount,
                 isError: isError,
-                summary: summary
+                summary: boundedSummary
             ))
         }
     }
@@ -340,68 +387,59 @@ final class DiagnosticsCollector: Sendable {
         incrementReconnect: Bool = false,
         timestamp: Date = Date()
     ) {
-        let normalizedHost = host.isEmpty ? localHost : host
+        let normalizedHost = Self.bound(host.isEmpty ? localHost : host, maxScalars: Self.maxHostScalars)
         let sampleLimit = maxNetworkSamplesPerHost
         let hostLimit = maxHosts
 
         lock.withLock { state in
-            if state.networkByHost[normalizedHost] == nil, state.networkByHost.count >= hostLimit {
-                // Evict the oldest non-local host (or oldest host if all are non-local and full).
-                let candidate = state.networkByHost.values
-                    .filter { $0.host != localHost }
-                    .min(by: { $0.lastUpdated < $1.lastUpdated })
-                    ?? state.networkByHost.values.min(by: { $0.lastUpdated < $1.lastUpdated })
-                if let victim = candidate {
-                    state.networkByHost.removeValue(forKey: victim.host)
+            if state.networkByHost[normalizedHost] == nil {
+                if state.networkByHost.count >= hostLimit {
+                    // Evict the oldest non-local host (or oldest host if all are non-local and full).
+                    let candidate = state.networkByHost.values
+                        .filter { $0.host != localHost }
+                        .min(by: { $0.lastUpdated < $1.lastUpdated })
+                        ?? state.networkByHost.values.min(by: { $0.lastUpdated < $1.lastUpdated })
+                    if let victim = candidate {
+                        state.networkByHost.removeValue(forKey: victim.host)
+                    }
                 }
+                let defaultTransport: TransportKind = normalizedHost == localHost ? .unix : .unknown
+                state.networkByHost[normalizedHost] = HostNetworkTimeline(
+                    host: normalizedHost,
+                    transport: transport ?? defaultTransport,
+                    state: newState ?? .disconnected,
+                    reconnectCount: 0,
+                    totalRxBytes: 0,
+                    totalTxBytes: 0,
+                    lastUpdated: timestamp,
+                    samples: RingBuffer<NetworkSample>(capacity: sampleLimit)
+                )
             }
 
-            let defaultTransport: TransportKind = normalizedHost == localHost ? .unix : .unknown
-            var timeline = state.networkByHost[normalizedHost] ?? HostNetworkTimeline(
-                host: normalizedHost,
-                transport: transport ?? defaultTransport,
-                state: newState ?? .disconnected,
-                reconnectCount: 0,
-                totalRxBytes: 0,
-                totalTxBytes: 0,
-                lastUpdated: timestamp,
-                samples: RingBuffer<NetworkSample>(capacity: sampleLimit)
-            )
-
-            if let transport {
-                timeline.transport = transport
-            }
-            if let newState {
-                timeline.state = newState
-            }
-            if incrementReconnect {
-                timeline.reconnectCount += 1
-            }
-            timeline.totalRxBytes &+= rxBytesDelta
-            timeline.totalTxBytes &+= txBytesDelta
-            timeline.lastUpdated = timestamp
-
-            timeline.samples.append(NetworkSample(
-                timestamp: timestamp,
+            // Mutate dictionary storage in-place to avoid COW copies of RingBuffer storage under the lock.
+            state.networkByHost[normalizedHost]?.record(
+                transport: transport,
+                state: newState,
                 rttMs: rttMs,
-                rxBytes: rxBytesDelta,
-                txBytes: txBytesDelta,
-                state: timeline.state
-            ))
-            state.networkByHost[normalizedHost] = timeline
+                rxBytesDelta: rxBytesDelta,
+                txBytesDelta: txBytesDelta,
+                incrementReconnect: incrementReconnect,
+                timestamp: timestamp
+            )
         }
     }
 
     func recordGPUSample(
-        frameTimeMs: Double,
+        frameTimeMs: Double?,
         fps: Double,
         allocatedBytes: UInt64 = 0,
         timestamp: Date = Date()
     ) {
+        let clampedFrameMs = frameTimeMs.map { max(0, $0) }
         lock.withLock { state in
             state.gpuSamples.append(GPUSample(
                 timestamp: timestamp,
-                frameTimeMs: max(0, frameTimeMs),
+                frameTimeMs: clampedFrameMs,
                 fps: max(0, fps),
                 allocatedBytes: allocatedBytes
             ))
@@ -415,27 +453,51 @@ final class DiagnosticsCollector: Sendable {
     }
 
     func updateSyncStatus(_ status: SyncStatusSnapshot) {
+        var bounded = status
+        if let detail = bounded.tailscaleDetail {
+            bounded.tailscaleDetail = Self.bound(detail, maxScalars: Self.maxTailscaleDetailScalars)
+        }
+        if bounded.hosts.count > maxHosts {
+            var trimmed: [HostSyncState] = []
+            trimmed.reserveCapacity(maxHosts)
+            if let local = bounded.hosts.first(where: { $0.host == localHost }) {
+                trimmed.append(local)
+            }
+            for h in bounded.hosts where h.host != localHost && trimmed.count < maxHosts {
+                trimmed.append(h)
+            }
+            bounded.hosts = trimmed
+        }
+        let finalStatus = bounded
         lock.withLock { state in
-            state.syncStatus = status
+            state.syncStatus = finalStatus
         }
     }
 
     func snapshot() -> DiagnosticsSnapshot {
-        lock.withLock { state in
-            let timelines = state.networkByHost.values.sorted { lhs, rhs in
-                if lhs.host == localHost { return true }
-                if rhs.host == localHost { return false }
-                return lhs.host.localizedCaseInsensitiveCompare(rhs.host) == .orderedAscending
-            }
-            return DiagnosticsSnapshot(
-                events: state.events.elements,
-                totalEventsRecorded: state.events.totalAppended,
-                networkTimelines: timelines,
-                gpuDevice: state.gpuDevice,
-                gpuSamples: state.gpuSamples.elements,
-                syncStatus: state.syncStatus
+        let (events, totalEvents, rawTimelines, gpuDevice, gpuSamples, syncStatus) = lock.withLock { state in
+            (
+                state.events.elements,
+                state.events.totalAppended,
+                Array(state.networkByHost.values),
+                state.gpuDevice,
+                state.gpuSamples.elements,
+                state.syncStatus
             )
         }
+        let timelines = rawTimelines.sorted { lhs, rhs in
+            if lhs.host == localHost { return true }
+            if rhs.host == localHost { return false }
+            return lhs.host.localizedCaseInsensitiveCompare(rhs.host) == .orderedAscending
+        }
+        return DiagnosticsSnapshot(
+            events: events,
+            totalEventsRecorded: totalEvents,
+            networkTimelines: timelines,
+            gpuDevice: gpuDevice,
+            gpuSamples: gpuSamples,
+            syncStatus: syncStatus
+        )
     }
 
     func clearEvents() {
@@ -458,7 +520,21 @@ final class DiagnosticsCollector: Sendable {
 @MainActor
 enum DiagnosticsSampler {
     private static var lastGPUCommitCount: UInt64?
-    private static var lastGPUSampleTime: CFAbsoluteTime?
+    private static var lastGPUSampleTime: CFTimeInterval?
+
+    private static let cachedFallbackDeviceInfo: GPUDeviceInfo? = {
+        guard let fallback = MTLCreateSystemDefaultDevice() else { return nil }
+        return GPUDeviceInfo(
+            deviceName: fallback.name,
+            hasUnifiedMemory: fallback.hasUnifiedMemory,
+            recommendedMaxWorkingSetBytes: fallback.recommendedMaxWorkingSetSize,
+            currentAllocatedBytes: UInt64(max(0, fallback.currentAllocatedSize)),
+            grayAtlasDescription: "unavailable",
+            colorAtlasDescription: nil,
+            isPulsePipelineCompiled: false,
+            commitCount: 0
+        )
+    }()
 
     /// Collects current GPU/Metal, glyph atlas, and sync status snapshots without blocking.
     static func captureLiveMetrics(collector: DiagnosticsCollector = .shared) {
@@ -467,24 +543,18 @@ enum DiagnosticsSampler {
     }
 
     static func captureGPU(collector: DiagnosticsCollector = .shared) {
-        let now = CFAbsoluteTimeGetCurrent()
+        let now = CACurrentMediaTime()
         if let ctx = MetalContext.shared {
             let dev = ctx.device
             let commitCount = ctx.commitCount
             let allocated = UInt64(max(0, dev.currentAllocatedSize))
 
-            var grayDesc = "uninitialized"
-            var colorDesc: String?
-            if FontShaper.settings != nil {
-                let scale = NSScreen.main?.backingScaleFactor ?? 2
-                if let shaper = FontShaper.shared(scale: scale) {
-                    let g = shaper.glyphs.gray
-                    grayDesc = "\(g.width)×\(g.height) (epoch \(g.epoch))"
-                    if let c = shaper.glyphs.color {
-                        colorDesc = "\(c.width)×\(c.height) (epoch \(c.epoch))"
-                    }
-                }
-            }
+            let cachedAtlases = FontShaper.cachedAtlasSummaries()
+            let preferredScale = NSScreen.main?.backingScaleFactor ?? 2
+            let chosenAtlas = cachedAtlases.first(where: { abs($0.scale - preferredScale) < 0.01 })
+                ?? cachedAtlases.last
+            let grayDesc = chosenAtlas?.gray ?? "uninitialized"
+            let colorDesc = chosenAtlas?.color
 
             collector.updateGPUDeviceInfo(GPUDeviceInfo(
                 deviceName: dev.name,
@@ -501,32 +571,23 @@ enum DiagnosticsSampler {
                 let dt = max(0.05, now - prevTime)
                 let deltaCommits = commitCount >= prevCount ? commitCount - prevCount : 0
                 let fps = Double(deltaCommits) / dt
-                var frameMs: Double = 0
+                var frameMs: Double?
                 if let cb = ctx.lastCommitted, cb.gpuStartTime > 0, cb.gpuEndTime > cb.gpuStartTime {
                     frameMs = (cb.gpuEndTime - cb.gpuStartTime) * 1000
-                } else if deltaCommits > 0 {
-                    frameMs = (dt * 1000) / Double(deltaCommits)
                 }
                 collector.recordGPUSample(frameTimeMs: frameMs, fps: fps, allocatedBytes: allocated)
             }
             lastGPUCommitCount = commitCount
             lastGPUSampleTime = now
-        } else if let fallback = MTLCreateSystemDefaultDevice() {
-            let allocated = UInt64(max(0, fallback.currentAllocatedSize))
-            collector.updateGPUDeviceInfo(GPUDeviceInfo(
-                deviceName: fallback.name,
-                hasUnifiedMemory: fallback.hasUnifiedMemory,
-                recommendedMaxWorkingSetBytes: fallback.recommendedMaxWorkingSetSize,
-                currentAllocatedBytes: allocated,
-                grayAtlasDescription: "unavailable",
-                colorAtlasDescription: nil,
-                isPulsePipelineCompiled: false,
-                commitCount: 0
-            ))
+        } else if let fallback = cachedFallbackDeviceInfo {
+            collector.updateGPUDeviceInfo(fallback)
         }
     }
 
-    static func captureSync(collector: DiagnosticsCollector = .shared) {
+    static func captureSync(
+        collector: DiagnosticsCollector = .shared,
+        pendingPushRevokesCount: Int? = nil
+    ) {
         let sm = SessionManager.shared
         let core = Core.shared
         let remotes = Remotes.shared
@@ -606,7 +667,8 @@ enum DiagnosticsSampler {
         let tsState = ts?.label ?? (TailscaleService.shared.unavailable != nil ? "Unavailable" : "Unknown")
         let tsHTTPS = ts?.https ?? "unavailable"
         let relayConfigured = !(sm.config.push.relay ?? "").isEmpty
-        let pendingRevokes = PhonePairing.PendingPushRevokesStore.shared.allPending().count
+        // Uses cached in-memory count so @MainActor never blocks on disk I/O at 1 Hz.
+        let pendingRevokes = pendingPushRevokesCount ?? PhonePairing.PendingPushRevokesStore.shared.cachedPendingCount
 
         collector.updateSyncStatus(SyncStatusSnapshot(
             updatedAt: now,
@@ -625,20 +687,55 @@ enum DiagnosticsSampler {
 
 // MARK: - Sanitized Debug Info Formatter
 
+struct DebugEnvironmentSnapshot: Sendable {
+    var appVersion: String
+    var buildId: String
+    var osVersion: String
+    var cpuArch: String
+    var screenSummary: String
+    var activeWindowCount: Int
+    var activePaneCount: Int
+    var privateHostnames: [String]
+}
+
 enum DebugInfoFormatter {
     private static let stopWords: Set<String> = [
         "local", "localhost", "host", "hosts", "macos", "darwin", "thurm",
         "unix", "ssh", "tailnet", "direct", "unknown", "connected",
         "disconnected", "reconnecting", "error", "metal", "apple", "ok",
+        "id", "os", "ms", "rx", "tx", "ip", "mb", "gb", "vs", "ui", "io",
+        "cpu", "gpu", "fps", "none", "yes", "no", "on", "off",
     ]
 
     /// Generates a concise, privacy-sanitized Markdown debug report from the live app & collector.
     @MainActor
-    static func buildCurrentReport(collector: DiagnosticsCollector = .shared) -> String {
-        DiagnosticsSampler.captureLiveMetrics(collector: collector)
-        let sm = SessionManager.shared
-        let snap = collector.snapshot()
+    static func buildCurrentReport(
+        collector: DiagnosticsCollector = .shared,
+        environmentProvider: (() -> DebugEnvironmentSnapshot)? = nil
+    ) -> String {
+        let env: DebugEnvironmentSnapshot
+        if let environmentProvider {
+            env = environmentProvider()
+        } else {
+            DiagnosticsSampler.captureLiveMetrics(collector: collector)
+            env = liveEnvironmentSnapshot()
+        }
+        return format(
+            snapshot: collector.snapshot(),
+            appVersion: env.appVersion,
+            buildId: env.buildId,
+            osVersion: env.osVersion,
+            cpuArch: env.cpuArch,
+            screenSummary: env.screenSummary,
+            activeWindowCount: env.activeWindowCount,
+            activePaneCount: env.activePaneCount,
+            privateHostnames: env.privateHostnames
+        )
+    }
 
+    @MainActor
+    private static func liveEnvironmentSnapshot() -> DebugEnvironmentSnapshot {
+        let sm = SessionManager.shared
         var privateHosts: [String] = []
         privateHosts.append(contentsOf: sm.config.remoteNames)
         for status in Remotes.shared.statuses.values {
@@ -650,6 +747,15 @@ enum DebugInfoFormatter {
             if let dns = ts.dnsName, !dns.isEmpty { privateHosts.append(dns) }
             if let tailnet = ts.tailnet, !tailnet.isEmpty { privateHosts.append(tailnet) }
             if let account = ts.account, !account.isEmpty { privateHosts.append(account) }
+            if let controlHost = URL(string: ts.controlURL)?.host, !controlHost.isEmpty {
+                privateHosts.append(controlHost)
+            }
+            if let urlStr = ts.url, let urlHost = URL(string: urlStr)?.host, !urlHost.isEmpty {
+                privateHosts.append(urlHost)
+            }
+            for u in ts.hostURLs + ts.nodeURLs {
+                if let h = URL(string: u)?.host, !h.isEmpty { privateHosts.append(h) }
+            }
         }
         if let relay = sm.config.push.relay, let url = URL(string: relay), let relayHost = url.host {
             privateHosts.append(relayHost)
@@ -673,8 +779,7 @@ enum DebugInfoFormatter {
             ? "0 screens"
             : "\(screens.count) (\(screens.map { String(format: "%.1fx", $0.backingScaleFactor) }.joined(separator: ", ")))"
 
-        return format(
-            snapshot: snap,
+        return DebugEnvironmentSnapshot(
             appVersion: appVersion,
             buildId: Core.buildId,
             osVersion: osVersion,
@@ -711,6 +816,9 @@ enum DebugInfoFormatter {
         }
         for h in snapshot.syncStatus.hosts { _ = alias(for: h.host) }
         for t in snapshot.networkTimelines { _ = alias(for: t.host) }
+        for e in snapshot.events { _ = alias(for: e.host) }
+
+        let allPrivateHosts = privateHostnames + hostAlias.keys.filter { !$0.isEmpty && $0 != localHost }
 
         var lines: [String] = []
         lines.append("## Thurm Diagnostics")
@@ -727,10 +835,16 @@ enum DebugInfoFormatter {
         }
         if !snapshot.gpuSamples.isEmpty {
             let avgFps = snapshot.gpuSamples.map(\.fps).reduce(0, +) / Double(snapshot.gpuSamples.count)
-            let avgFrameMs = snapshot.gpuSamples.map(\.frameTimeMs).reduce(0, +) / Double(snapshot.gpuSamples.count)
-            let maxFrameMs = snapshot.gpuSamples.map(\.frameTimeMs).max() ?? 0
-            lines.append(String(format: "- **GPU Aggregate (%d samples):** avg %.1f fps, avg %.2f ms, max %.2f ms",
-                                snapshot.gpuSamples.count, avgFps, avgFrameMs, maxFrameMs))
+            let frameTimes = snapshot.gpuSamples.compactMap(\.frameTimeMs)
+            if frameTimes.isEmpty {
+                lines.append(String(format: "- **GPU Aggregate (%d samples):** avg %.1f fps, frame time n/a",
+                                    snapshot.gpuSamples.count, avgFps))
+            } else {
+                let avgFrameMs = frameTimes.reduce(0, +) / Double(frameTimes.count)
+                let maxFrameMs = frameTimes.max() ?? 0
+                lines.append(String(format: "- **GPU Aggregate (%d samples):** avg %.1f fps, avg %.2f ms, max %.2f ms",
+                                    snapshot.gpuSamples.count, avgFps, avgFrameMs, maxFrameMs))
+            }
         }
 
         lines.append("")
@@ -774,23 +888,23 @@ enum DebugInfoFormatter {
         }
 
         let raw = lines.joined(separator: "\n")
-        return sanitize(raw, privateHostnames: privateHostnames)
+        return sanitize(raw, privateHostnames: allPrivateHosts)
     }
 
     /// Deterministically redacts private hostnames, `.ts.net`/`.local` domains, non-loopback
-    /// IPv4/IPv6 addresses, user home paths, bearer tokens, HMAC signatures, SSH private keys,
-    /// secret key/value pairs, and URL credentials.
+    /// IPv4/IPv6 addresses, user home paths, bearer tokens, HMAC signatures, SSH/PGP private keys,
+    /// secret key/value pairs, cookies, emails, and URL credentials.
     static func sanitize(_ input: String, privateHostnames: [String] = []) -> String {
         var text = input
 
-        // 1. Multi-line and single-line PEM private key blocks.
+        // 1. Multi-line PEM/PGP private key blocks, then truncated PEM/PGP blocks (headers + base64 lines).
         text = replacingRegex(
-            #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"#,
+            #"-----BEGIN [A-Z0-9 -]*PRIVATE KEY[A-Z0-9 -]*-----[\s\S]*?-----END [A-Z0-9 -]*PRIVATE KEY[A-Z0-9 -]*-----"#,
             in: text,
             with: "<redacted-private-key>"
         )
         text = replacingRegex(
-            #"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*"#,
+            #"-----BEGIN [A-Z0-9 -]*PRIVATE KEY[A-Z0-9 -]*-----(?:[ \t]*[^\r\n]*)?(?:\r?\n(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n]*|[A-Za-z0-9+/=]{12,}|=[A-Za-z0-9+/]{4}|[ \t]*(?=\r?\n(?:[A-Za-z0-9+/=]{12,}|=[A-Za-z0-9+/]{4}|(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):))))*"#,
             in: text,
             with: "<redacted-private-key>"
         )
@@ -800,27 +914,41 @@ enum DebugInfoFormatter {
         if currentHome.count > 1, currentHome != "/" {
             let escapedHome = NSRegularExpression.escapedPattern(for: currentHome)
             text = replacingRegex(
-                "\(escapedHome)(?=/|\\s|$|[:;,\"')\\]}])",
+                "\(escapedHome)(?=/|\\s|$|[:;,\"')\\]}`>])",
                 in: text,
                 with: "~"
             )
         }
-        text = replacingRegex(#"/Users/[^/\s:,"')\]}]+(?=/|\s|$|[:;,"')\]}])"#, in: text, with: "~")
-        text = replacingRegex(#"/home/[^/\s:,"')\]}]+(?=/|\s|$|[:;,"')\]}])"#, in: text, with: "~")
+        text = replacingRegex(#"/Users/[^/\s:,"')\]}`>]+(?=/|\s|$|[:;,"')\]}`>])"#, in: text, with: "~")
+        text = replacingRegex(#"/home/[^/\s:,"')\]}`>]+(?=/|\s|$|[:;,"')\]}`>])"#, in: text, with: "~")
 
-        // 3. Sensitive URL query parameters (?token=..., &secret=..., ?d=..., etc.).
+        // 3. Sensitive URL query & fragment parameters (?token=..., &secret=..., #token=..., ?d=..., etc.).
         text = replacingRegex(
-            #"([?&](?:token|secret|password|passwd|pwd|passphrase|key|api_key|apikey|access_token|refresh_token|auth|sig|signature|code|d|credential|session)=)([^&\s#"'`]+)"#,
+            #"([?&#](?:token|secret|password|passwd|pwd|passphrase|key|api_key|apikey|access_token|refresh_token|auth|sig|signature|code|d|credential|session|auth_key)=)([^&#\s"'`]+)"#,
             in: text,
             with: "$1<redacted>",
             options: [.caseInsensitive]
         )
 
-        // 4. Authorization headers and Bearer tokens.
+        // 4. Tailscale auth/API keys.
         text = replacingRegex(
-            #"Authorization\s*[:=]\s*(?:(?:Bearer|Basic|Token|HMAC)\s+)?(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;\"'\]}]+)"#,
+            #"\btskey-[a-z]+-[A-Za-z0-9_-]+"#,
             in: text,
-            with: "Authorization: <redacted>",
+            with: "<redacted-token>",
+            options: [.caseInsensitive]
+        )
+
+        // 5. Authorization, Proxy-Authorization, Cookie/Set-Cookie, X-API-Key, X-Thurm-Signature headers & JSON fields.
+        text = replacingRegex(
+            #""((?:Proxy-)?Authorization|Set-Cookie|Cookie|X-Thurm-Signature|X-API-Key)"\s*:\s*"[^"]*""#,
+            in: text,
+            with: "\"$1\": \"<redacted>\"",
+            options: [.caseInsensitive]
+        )
+        text = replacingRegex(
+            #"\b(Proxy-Authorization|Authorization)\s*[:=]\s*(?:(?:Bearer|Basic|Token|HMAC)\s+)?(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s,;\"'\]}]+)"#,
+            in: text,
+            with: "$1: <redacted>",
             options: [.caseInsensitive]
         )
         text = replacingRegex(
@@ -829,23 +957,21 @@ enum DebugInfoFormatter {
             with: "Bearer <redacted>",
             options: [.caseInsensitive]
         )
-
-        // 5. X-Thurm-Signature headers / fields.
         text = replacingRegex(
-            #""(X-Thurm-Signature)"\s*:\s*"[^"]*""#,
+            #"\b(Set-Cookie|Cookie)\s*[:=]\s*[^\r\n]+"#,
             in: text,
-            with: "\"$1\": \"<redacted>\"",
+            with: "$1: <redacted>",
             options: [.caseInsensitive]
         )
         text = replacingRegex(
-            #"\b(X-Thurm-Signature)\s*([:=])\s*[^\s,;\"'\]}]+"#,
+            #"\b(X-Thurm-Signature|X-API-Key)\s*([:=])\s*[^\s,;\"'\]}]+"#,
             in: text,
             with: "$1$2<redacted>",
             options: [.caseInsensitive]
         )
 
         // 6. Generic secret key=value and JSON "key": "value" patterns.
-        let secretKeys = "password|passwd|pwd|passphrase|access_token|refresh_token|hmac_secret|device_secret|client_secret|private_key|signing_key|secret_key|auth_token|api_key|apikey|token|secret|key"
+        let secretKeys = "password|passwd|pwd|passphrase|access_token|refresh_token|hmac_secret|device_secret|client_secret|private_key|signing_key|secret_key|auth_token|auth_key|api_key|apikey|token|secret|key"
         text = replacingRegex(
             "\"(\(secretKeys))\"\\s*:\\s*\"[^\"]*\"",
             in: text,
@@ -871,7 +997,7 @@ enum DebugInfoFormatter {
             options: [.caseInsensitive]
         )
 
-        // 7. URL userinfo credentials (scheme://user:pass@host) and bare SSH user(:pass)@host.
+        // 7. URL userinfo credentials (scheme://user:pass@host) and bare SSH/email user(:pass)@host.
         text = replacingRegex(
             #"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@]+)@"#,
             in: text,
@@ -879,25 +1005,17 @@ enum DebugInfoFormatter {
         )
         text = redactBareUserAtHost(in: text)
 
-        // 8. Tailscale (.ts.net), mDNS (.local), and private internal domains.
+        // 8. Tailscale (.ts.net), mDNS (.local), and private internal domains (including '_' in labels).
         text = replacingRegex(
-            #"(?<![A-Za-z0-9-])(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+(?:ts\.net|local|internal|lan|home\.arpa|localdomain)\b"#,
+            #"(?<![A-Za-z0-9_-])(?:[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)+(?:ts\.net|local|internal|lan|home\.arpa|localdomain)\b"#,
             in: text,
             with: "<redacted-host>",
             options: [.caseInsensitive]
         )
 
-        // 9. Explicit private hostnames (longest first, word-boundary safe).
-        let candidates = Set(privateHostnames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
-            .filter { host in
-                host.count >= 3 &&
-                    !stopWords.contains(host.lowercased()) &&
-                    host != "127.0.0.1" &&
-                    host != "::1"
-            }
-            .sorted { $0.count > $1.count }
-
-        for host in candidates {
+        // 9. Explicit private hostnames (normalized, longest first, boundary-safe).
+        let expandedHosts = normalizePrivateHostnames(privateHostnames)
+        for host in expandedHosts {
             let escaped = NSRegularExpression.escapedPattern(for: host)
             text = replacingRegex(
                 "(?<![A-Za-z0-9_-])\(escaped)(?![A-Za-z0-9_-])",
@@ -907,13 +1025,51 @@ enum DebugInfoFormatter {
             )
         }
 
-        // 10. Non-loopback IPv6 addresses (before IPv4 so IPv4-mapped IPv6 like ::ffff:192.168.1.1 redacts cleanly).
+        // 10. Non-loopback IPv6 addresses (before IPv4 so IPv4-mapped IPv6 like ::ffff:192.168.1.5 redacts cleanly).
         text = redactIPv6(in: text)
 
         // 11. Non-loopback IPv4 addresses (preserving 127.0.0.1).
         text = redactIPv4(in: text)
 
         return text
+    }
+
+    private static func normalizePrivateHostnames(_ rawList: [String]) -> [String] {
+        var expanded: Set<String> = []
+        for raw in rawList {
+            var item = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !item.isEmpty else { continue }
+            if let at = item.lastIndex(of: "@") {
+                item = String(item[item.index(after: at)...])
+            }
+            if item.hasPrefix("["), let close = item.firstIndex(of: "]") {
+                item = String(item[item.index(after: item.startIndex)..<close])
+            } else if let colon = item.lastIndex(of: ":"),
+                      item[item.index(after: colon)...].allSatisfy(\.isNumber),
+                      item[..<colon].contains(":") == false {
+                item = String(item[..<colon])
+            }
+            while item.hasSuffix(".") {
+                item.removeLast()
+            }
+            if !item.isEmpty {
+                expanded.insert(item)
+                if item.lowercased().hasSuffix(".local") {
+                    let stem = String(item.dropLast(".local".count))
+                    if !stem.isEmpty {
+                        expanded.insert(stem)
+                    }
+                }
+            }
+        }
+        return expanded
+            .filter { host in
+                host.count >= 2 &&
+                    !stopWords.contains(host.lowercased()) &&
+                    host != "127.0.0.1" &&
+                    host != "::1"
+            }
+            .sorted { $0.count > $1.count }
     }
 
     private static func replacingRegex(
@@ -930,7 +1086,7 @@ enum DebugInfoFormatter {
     }
 
     private static func redactBareUserAtHost(in text: String) -> String {
-        let pattern = #"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._-]+(?::[^\s@/]+)?)@([A-Za-z0-9.\-\[\]:]+)"#
+        let pattern = #"(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+(?::[^\s@/]+)?)@([A-Za-z0-9.\-\[\]:]+)"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
@@ -966,7 +1122,7 @@ enum DebugInfoFormatter {
     }
 
     private static func redactIPv4(in text: String) -> String {
-        let pattern = #"(?<![0-9.])(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}(?![0-9.])"#
+        let pattern = #"(?<![0-9.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9]|\.[0-9])"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
@@ -975,6 +1131,10 @@ enum DebugInfoFormatter {
         let result = NSMutableString(string: text)
         for match in matches.reversed() {
             let ip = ns.substring(with: match.range)
+            guard (1...4).allSatisfy({ idx in
+                guard let octet = Int(ns.substring(with: match.range(at: idx))) else { return false }
+                return (0...255).contains(octet)
+            }) else { continue }
             if ip == "127.0.0.1" { continue }
             result.replaceCharacters(in: match.range, with: "<redacted-ip>")
         }
@@ -982,8 +1142,7 @@ enum DebugInfoFormatter {
     }
 
     private static func redactIPv6(in text: String) -> String {
-        // Candidate tokens containing at least two colons, optionally bracketed and with a zone ID.
-        let pattern = #"\[?[0-9A-Fa-f:.]+:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?\]?"#
+        let pattern = #"(?<![A-Za-z0-9])\[?[0-9A-Fa-f:.]+:[0-9A-Fa-f:.]*(?:%[A-Za-z0-9._-]+)?\]?"#
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
@@ -993,12 +1152,38 @@ enum DebugInfoFormatter {
         for match in matches.reversed() {
             var effectiveRange = match.range
             var raw = ns.substring(with: effectiveRange)
-            while raw.hasSuffix("."), effectiveRange.length > 1 {
+
+            let bracketed: Bool
+            if raw.hasPrefix("[") && raw.hasSuffix("]") && effectiveRange.length >= 2 {
+                bracketed = true
+                raw.removeFirst()
+                raw.removeLast()
+                effectiveRange.location += 1
+                effectiveRange.length -= 2
+            } else {
+                bracketed = false
+                if raw.hasPrefix("[") && effectiveRange.length > 1 {
+                    raw.removeFirst()
+                    effectiveRange.location += 1
+                    effectiveRange.length -= 1
+                }
+                if raw.hasSuffix("]") && effectiveRange.length > 1 {
+                    raw.removeLast()
+                    effectiveRange.length -= 1
+                }
+            }
+
+            while effectiveRange.length > 1 && (raw.hasSuffix(".") || (raw.hasSuffix(":") && !raw.hasSuffix("::"))) {
                 raw.removeLast()
                 effectiveRange.length -= 1
             }
-            let bracketed = raw.hasPrefix("[") && raw.hasSuffix("]")
-            var inner = bracketed ? String(raw.dropFirst().dropLast()) : raw
+            if !bracketed && effectiveRange.length > 1 && raw.hasPrefix(":") && !raw.hasPrefix("::") {
+                raw.removeFirst()
+                effectiveRange.location += 1
+                effectiveRange.length -= 1
+            }
+
+            var inner = raw
             if let pct = inner.firstIndex(of: "%") {
                 inner = String(inner[..<pct])
             }
@@ -1010,7 +1195,14 @@ enum DebugInfoFormatter {
             }
             guard valid else { continue }
             if inner == "::1" { continue }
-            result.replaceCharacters(in: effectiveRange, with: bracketed ? "[<redacted-ip>]" : "<redacted-ip>")
+
+            if bracketed {
+                // Replace the full [addr] range including brackets cleanly.
+                let fullBracketedRange = NSRange(location: effectiveRange.location - 1, length: effectiveRange.length + 2)
+                result.replaceCharacters(in: fullBracketedRange, with: "[<redacted-ip>]")
+            } else {
+                result.replaceCharacters(in: effectiveRange, with: "<redacted-ip>")
+            }
         }
         return result as String
     }
@@ -1023,9 +1215,13 @@ enum DebugInfoExporter {
     @discardableResult
     static func copyDebugInfo(
         collector: DiagnosticsCollector = .shared,
+        environmentProvider: (() -> DebugEnvironmentSnapshot)? = nil,
         pasteboardWriter: (String) -> Void = { PasteboardCache.shared.writeString($0) }
     ) -> String {
-        let report = DebugInfoFormatter.buildCurrentReport(collector: collector)
+        let report = DebugInfoFormatter.buildCurrentReport(
+            collector: collector,
+            environmentProvider: environmentProvider
+        )
         pasteboardWriter(report)
         return report
     }

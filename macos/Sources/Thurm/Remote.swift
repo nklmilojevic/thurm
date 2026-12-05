@@ -1,6 +1,7 @@
 import AppKit
 import ImageIO
 import Network
+import QuartzCore
 import CThurm
 
 // Remote workspaces (specs/remote-workspaces.md): `thurmd` on other machines, reached through
@@ -304,14 +305,14 @@ final class Remotes {
         thurm_remote_kick(nil, true)
         for host in Core.shared.connectedRemotes {
             let epoch = Core.shared.connectionEpoch(for: host)
-            let start = CFAbsoluteTimeGetCurrent()
+            let start = CACurrentMediaTime()
             Core.shared.requestAsync(object: "Ping", host: host, timeout: 4) { resp in
-                let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - start) * 1000)
-                let ok = resp != nil
+                let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
+                let ok = resp != nil && (resp as? [String: Any])?["error"] == nil
                 DiagnosticsCollector.shared.recordRPC(
                     host: host, method: "Ping", durationMs: elapsedMs,
                     rxBytes: ok ? 4 : 0, isError: !ok,
-                    summary: ok ? "sleep-check ok" : "sleep-check timeout"
+                    summary: ok ? "sleep-check ok" : "sleep-check failed"
                 )
                 guard Core.shared.isConnected(host),
                       Core.shared.connectionEpoch(for: host) == epoch
@@ -320,7 +321,7 @@ final class Remotes {
                     host: host, state: ok ? .connected : .reconnecting,
                     rttMs: ok ? elapsedMs : nil, rxBytesDelta: ok ? 4 : 0, txBytesDelta: 6
                 )
-                if !ok {
+                if resp == nil {
                     Remotes.shared.connectionLost(host)
                 }
             }
@@ -395,7 +396,13 @@ final class Remotes {
         let before = statuses[s.name]
         statuses[s.name] = s
         let host = s.name
-        let transport: TransportKind = s.transport == "tailnet" ? .tailnet : (s.transport == "ssh" ? .ssh : .unknown)
+        let transport: TransportKind
+        switch s.transport {
+        case "tailnet": transport = .tailnet
+        case "ssh": transport = .ssh
+        case "direct": transport = .direct
+        default: transport = .unknown
+        }
         let healthState: ConnectionHealthState = s.phase == "connected"
             ? .connected
             : ((s.phase == "connecting" || s.phase == "reconnecting") ? .reconnecting : .disconnected)
@@ -410,9 +417,9 @@ final class Remotes {
         if s.phase == "connected" {
             if !Core.shared.isConnected(host), connectRetries[host] == nil {
                 let targetSocket = s.socket
-                let connectStart = CFAbsoluteTimeGetCurrent()
+                let connectStart = CACurrentMediaTime()
                 Core.shared.connectRemoteAsync(host, socket: targetSocket) { err in
-                    let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - connectStart) * 1000)
+                    let elapsedMs = max(0, (CACurrentMediaTime() - connectStart) * 1000)
                     DiagnosticsCollector.shared.recordRPC(
                         host: host, method: "ConnectRemote", durationMs: elapsedMs,
                         isError: err != nil, summary: err == nil ? "connected" : "failed"
@@ -939,9 +946,9 @@ extension SessionManager {
             self.finishRemoteConnected(host, epoch: epoch, fetched: fetched, remoteLayout: remoteLayout)
         }
 
-        let panesStart = CFAbsoluteTimeGetCurrent()
+        let panesStart = CACurrentMediaTime()
         Core.shared.requestAsync(object: "ListPanes", host: host, timeout: Core.mainThreadTimeout) { resp in
-            let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - panesStart) * 1000)
+            let elapsedMs = max(0, (CACurrentMediaTime() - panesStart) * 1000)
             let ok = JSON.variant(resp).map { ["Panes", "PanesWithActivity"].contains($0.name) } ?? false
             DiagnosticsCollector.shared.recordRPC(
                 host: host, method: "ListPanes", durationMs: elapsedMs,
@@ -956,13 +963,13 @@ extension SessionManager {
             maybeFinish()
         }
         let layoutMethod = versioned ? "GetLayoutVersioned" : "GetLayout"
-        let layoutStart = CFAbsoluteTimeGetCurrent()
+        let layoutStart = CACurrentMediaTime()
         Core.shared.requestAsync(
             object: layoutMethod,
             host: host,
             timeout: 5
         ) { resp in
-            let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - layoutStart) * 1000)
+            let elapsedMs = max(0, (CACurrentMediaTime() - layoutStart) * 1000)
             let ok = resp != nil && (resp as? [String: Any])?["error"] == nil
             DiagnosticsCollector.shared.recordRPC(
                 host: host, method: layoutMethod, durationMs: elapsedMs,

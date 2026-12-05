@@ -144,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DiagnosticsWindowController.shared.stopTimersForTermination()
         SecureInput.shared.releaseAll()
     }
 

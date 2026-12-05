@@ -93,26 +93,6 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         return out
     }
 
-    /// Standalone Command Palette actions for Diagnostics & sanitized debug info export.
-    static func diagnosticsItems() -> [Item] {
-        [
-            Item(
-                title: "Open Diagnostics",
-                detail: "Help",
-                searchText: "Open Diagnostics Inspector Telemetry Network GPU Sync"
-            ) {
-                DiagnosticsWindowController.shared.show()
-            },
-            Item(
-                title: "Copy Debug Info",
-                detail: "Help",
-                searchText: "Copy Debug Info Sanitized Diagnostics Clipboard"
-            ) {
-                _ = DebugInfoExporter.copyDebugInfo()
-            },
-        ]
-    }
-
     /// "⇧⌘D", as the menu shows it.
     static func shortcut(_ item: NSMenuItem) -> String {
         let key = item.keyEquivalent

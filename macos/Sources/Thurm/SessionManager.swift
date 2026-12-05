@@ -1,4 +1,5 @@
 import AppKit
+import QuartzCore
 
 /// Owns the connection lifecycle, every window/tab/split, pane metadata and layout
 /// persistence. All methods run on the main thread.
@@ -188,9 +189,9 @@ final class SessionManager: NSObject, CoreDelegate {
 
     /// `host`'s panes; nil when it did not answer.
     func fetchPanes(host: HostId = localHost) -> [PaneInfo]? {
-        let start = CFAbsoluteTimeGetCurrent()
+        let start = CACurrentMediaTime()
         let resp = Core.shared.request("\"ListPanes\"", host: host)
-        let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - start) * 1000)
+        let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
         guard let v = JSON.variant(resp), ["Panes", "PanesWithActivity"].contains(v.name),
               let list = v.payload as? [Any]
         else {
@@ -207,9 +208,9 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func fetchPaneInfo(_ key: PaneKey) -> PaneInfo? {
-        let start = CFAbsoluteTimeGetCurrent()
+        let start = CACurrentMediaTime()
         let resp = Core.shared.request(object: ["PaneInfo": ["pane": key.number]], host: key.host)
-        let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - start) * 1000)
+        let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
         guard let v = JSON.variant(resp), ["PaneInfo", "PaneActivity"].contains(v.name) else {
             DiagnosticsCollector.shared.recordRPC(host: key.host, method: "PaneInfo", durationMs: elapsedMs,
                                                 isError: true, summary: "pane \(key.number)")
@@ -223,9 +224,9 @@ final class SessionManager: NSObject, CoreDelegate {
     /// nil when the daemon did not answer (or its layout does not parse); an empty layout when
     /// it has none saved.
     func fetchLayout() -> Layout? {
-        let start = CFAbsoluteTimeGetCurrent()
+        let start = CACurrentMediaTime()
         let resp = Core.shared.request("\"GetLayout\"")
-        let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - start) * 1000)
+        let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
         guard let v = JSON.variant(resp), v.name == "Layout" else {
             DiagnosticsCollector.shared.recordRPC(host: localHost, method: "GetLayout", durationMs: elapsedMs,
                                                 isError: true, summary: "failed")
@@ -239,9 +240,9 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func fetchLayoutVersioned() -> (layout: Layout, rev: UInt64)? {
         if Core.shared.hasCapability(localHost, "layout-sync") {
-            let start = CFAbsoluteTimeGetCurrent()
+            let start = CACurrentMediaTime()
             let resp = Core.shared.request("\"GetLayoutVersioned\"")
-            let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - start) * 1000)
+            let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
             guard let v = JSON.variant(resp),
                   v.name == "LayoutVersioned",
                   let d = v.payload as? [String: Any]
@@ -298,9 +299,9 @@ final class SessionManager: NSObject, CoreDelegate {
         // Only a pane of the same daemon can pass on its directory or session.
         let request = createPanePayload(cols: cols, rows: rows, inheritFrom: inheritFrom, preset: preset,
                                         forkFrom: forkFrom, host: host, cwd: cwd, command: command, hold: hold)
-        let start = CFAbsoluteTimeGetCurrent()
+        let start = CACurrentMediaTime()
         let resp = Core.shared.request(object: request, host: host)
-        let elapsedMs = max(0, (CFAbsoluteTimeGetCurrent() - start) * 1000)
+        let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
         guard let v = JSON.variant(resp), v.name == "PaneCreated",
               let payload = v.payload as? [String: Any], let id = jsonUInt64(payload["pane"])
         else {
