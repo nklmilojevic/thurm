@@ -3491,43 +3491,86 @@ impl CopyGrid for Terminal {
     }
 
     fn copy_row(&self, abs_row: usize) -> CopyRow {
-        let row = u32::try_from(abs_row)
+        let mut out = CopyRow {
+            cells: Vec::with_capacity(self.cols),
+            wrapped: false,
+        };
+        self.fill_copy_row(abs_row, &mut out);
+        out
+    }
+
+    fn fill_copy_row(&self, abs_row: usize, out: &mut CopyRow) {
+        out.cells.clear();
+        let Some(r0) = u32::try_from(abs_row)
             .ok()
             .and_then(|y| self.vt.screen_ref(0, y))
-            .map(|r| self.read_row_at(&r))
-            .unwrap_or_else(|| Row {
-                cells: vec![GCell::blank(); self.cols],
-                wrapped: false,
-            });
-        let cells = row
-            .cells
-            .into_iter()
-            .map(|c| {
-                // Blank concealed (SGR 8) and image-placeholder cells before Copy Mode sees them.
-                let hidden = c.pen.attrs & A_HIDDEN != 0;
-                let placeholder = c.ch == crate::placeholder::PLACEHOLDER;
-                let (ch, zw) = if hidden || placeholder {
+        else {
+            out.cells.resize_with(self.cols, CopyCell::blank);
+            out.wrapped = false;
+            return;
+        };
+
+        out.cells.reserve(self.cols);
+        let mut hidden_styles: Vec<(u16, bool)> = Vec::new();
+        for x in 0..self.cols {
+            let r = GridRef { x: x as u16, ..r0 };
+            let c = vt::cell(&r);
+            let hidden = if c.has_styling {
+                match hidden_styles.iter().find(|(id, _)| *id == c.style_id) {
+                    Some((_, h)) => *h,
+                    None => {
+                        let h = vt::style(&r).flags & ghostty_vt_rs_sys::STYLE_FLAG_INVISIBLE != 0;
+                        hidden_styles.push((c.style_id, h));
+                        h
+                    }
+                }
+            } else {
+                false
+            };
+            // Blank concealed (SGR 8) and image-placeholder cells before Copy Mode sees them.
+            let (ch, zw) = if hidden {
+                (' ', Vec::new())
+            } else if c.tag == vt::TAG_GRAPHEME {
+                let graphemes = vt::graphemes(&r);
+                let base = graphemes
+                    .first()
+                    .copied()
+                    .or_else(|| char::from_u32(c.codepoint))
+                    .unwrap_or(' ');
+                let ch = if c.codepoint == 0 { ' ' } else { base };
+                if ch == crate::placeholder::PLACEHOLDER {
                     (' ', Vec::new())
                 } else {
-                    (c.ch, c.zw)
-                };
-                CopyCell {
-                    ch,
-                    zw,
-                    width: match c.wide {
-                        Width::Narrow => CopyCellWidth::Narrow,
-                        Width::Wide => CopyCellWidth::Wide,
-                        Width::Spacer => CopyCellWidth::Spacer,
-                        Width::LeadingSpacer => CopyCellWidth::LeadingSpacer,
-                    },
-                    hidden,
+                    (
+                        ch,
+                        graphemes.get(1..).map(<[char]>::to_vec).unwrap_or_default(),
+                    )
                 }
-            })
-            .collect();
-        CopyRow {
-            cells,
-            wrapped: row.wrapped,
+            } else {
+                let ch = if c.codepoint == 0 {
+                    ' '
+                } else {
+                    char::from_u32(c.codepoint).unwrap_or(' ')
+                };
+                if ch == crate::placeholder::PLACEHOLDER {
+                    (' ', Vec::new())
+                } else {
+                    (ch, Vec::new())
+                }
+            };
+            out.cells.push(CopyCell {
+                ch,
+                zw,
+                width: match c.wide {
+                    vt::WIDE => CopyCellWidth::Wide,
+                    vt::SPACER_TAIL => CopyCellWidth::Spacer,
+                    vt::SPACER_HEAD => CopyCellWidth::LeadingSpacer,
+                    _ => CopyCellWidth::Narrow,
+                },
+                hidden,
+            });
         }
+        out.wrapped = vt::row_wrapped(&r0);
     }
 }
 

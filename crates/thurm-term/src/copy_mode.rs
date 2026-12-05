@@ -213,6 +213,12 @@ pub trait CopyGrid {
     fn viewport_rows(&self) -> usize;
     fn total_rows(&self) -> usize;
     fn copy_row(&self, abs_row: usize) -> CopyRow;
+
+    /// Populates `out` with the cells and wrap flag of `abs_row`, reusing `out.cells` capacity
+    /// across scans. Implementations can override this to avoid per-row heap allocations.
+    fn fill_copy_row(&self, abs_row: usize, out: &mut CopyRow) {
+        *out = self.copy_row(abs_row);
+    }
 }
 
 /// Absolute position in a [`CopyGrid`].
@@ -446,6 +452,7 @@ struct LastCharFind {
 #[derive(Clone, Debug, Default)]
 struct SearchState {
     query: String,
+    compiled: Option<regex::Regex>,
     forward: bool,
     matches: Vec<CopySearchMatch>,
     focused_index: Option<usize>,
@@ -577,18 +584,23 @@ impl CopyMode {
         }
         self.clamp_to_grid(grid);
         if recompute_search {
-            if !self.search.query.is_empty() {
-                self.search.matches = find_grid_matches(grid, &self.search.query);
+            if let Some(re) = &self.search.compiled {
+                self.search.matches = find_grid_matches_with_regex(grid, re);
                 self.search.focused_index = self
                     .search
                     .matches
                     .iter()
                     .position(|m| m.start == self.cursor);
+            } else {
+                self.search.matches.clear();
+                self.search.focused_index = None;
             }
-            if let Some(backup) = &mut self.search_backup
-                && !backup.query.is_empty()
-            {
-                backup.matches = find_grid_matches(grid, &backup.query);
+            if let Some(backup) = &mut self.search_backup {
+                if let Some(re) = &backup.compiled {
+                    backup.matches = find_grid_matches_with_regex(grid, re);
+                } else {
+                    backup.matches.clear();
+                }
                 backup.focused_index = None;
             }
         }
@@ -1251,6 +1263,7 @@ impl CopyMode {
                 self.search_input.pop();
                 if self.search_input.is_empty() {
                     self.search.query.clear();
+                    self.search.compiled = None;
                     self.search.matches.clear();
                     self.search.focused_index = None;
                     if let Some(origin) = self.search_origin {
@@ -1573,7 +1586,12 @@ impl CopyMode {
     ) {
         self.search.query = query.to_owned();
         self.search.forward = forward;
-        self.search.matches = find_grid_matches(grid, query);
+        self.search.compiled = build_search_regex(query);
+        self.search.matches = self
+            .search
+            .compiled
+            .as_ref()
+            .map_or_else(Vec::new, |re| find_grid_matches_with_regex(grid, re));
         self.search.focused_index = None;
 
         if self.search.matches.is_empty() {
@@ -1924,19 +1942,23 @@ fn build_search_regex(query: &str) -> Option<regex::Regex> {
     }
 }
 
-fn find_grid_matches(grid: &impl CopyGrid, query: &str) -> Vec<CopySearchMatch> {
-    let Some(re) = build_search_regex(query) else {
-        return Vec::new();
-    };
+fn find_grid_matches_with_regex(grid: &impl CopyGrid, re: &regex::Regex) -> Vec<CopySearchMatch> {
     let total = grid.total_rows();
+    let cols = grid.cols();
     let mut out = Vec::new();
     let mut abs_row = 0;
+    let mut row = CopyRow {
+        cells: Vec::with_capacity(cols),
+        wrapped: false,
+    };
+    let mut text = String::new();
+    let mut at: Vec<(usize, CopyPoint, bool)> = Vec::new();
 
     while abs_row < total && out.len() < MAX_SEARCH_MATCHES {
-        let mut text = String::new();
-        let mut at: Vec<(usize, CopyPoint, bool)> = Vec::new();
+        text.clear();
+        at.clear();
         loop {
-            let row = grid.copy_row(abs_row);
+            grid.fill_copy_row(abs_row, &mut row);
             for (col, c) in row.cells.iter().enumerate() {
                 if c.is_spacer() {
                     continue;
