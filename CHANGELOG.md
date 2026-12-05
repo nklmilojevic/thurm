@@ -1,5 +1,24 @@
 # Changelog
 
+## v0.36.0 - 2026-12-05
+
+This release shows sidebar usage limits in a compact form. It also fixes blank terminal panes after switches and wake events.
+
+### New features
+
+- The macOS sidebar shows usage limits as one row of provider badges. The row uses less space than the old footer.
+- Each enabled provider has one badge. The ring shows the quota left. A warning color marks low quota, and a dot marks stale or failed data.
+- Hover over a badge to open the usage card. Click a badge to pin the card open.
+- The usage card shows each limit window with a progress bar and a reset countdown.
+- The usage card shows an update age for each provider. Click Refresh to update the usage data.
+- The usage card does not take keyboard focus. Typing continues in the terminal.
+- Click outside the card, press `Escape`, or collapse the sidebar to close the card.
+
+### Fixes
+
+- Terminal panes no longer show a blank background after tab switches, workspace switches, or notification clicks.
+- Terminal panes redraw after the Mac wakes from sleep, the active Space changes, or a window is restored from the Dock.
+
 ## v0.35.0 - 2026-12-05
 
 This release adds a todo checklist, remote plugin support, and theme-based icons. It also fixes blank panes and clipboard copies for desktop apps on the tailnet.
