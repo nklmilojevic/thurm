@@ -963,6 +963,7 @@ mod tests {
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         };
         for file in [&known, &hashed] {
             let e = host_entry(&remote, &ssh_for(22, file));

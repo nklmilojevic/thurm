@@ -59,6 +59,11 @@ pub struct DirectTarget {
     /// `Some(false)` disables SSH transport compression).
     #[serde(default)]
     pub ssh_compression: Option<bool>,
+    /// Optional in-app userspace WireGuard tunnel configuration carrying SSH traffic.
+    /// When set, all dials go strictly through `WgTunnel::connect_tcp` and raw OS UDP mosh is
+    /// disabled so traffic never leaks outside the WireGuard tunnel.
+    #[serde(default)]
+    pub wireguard: Option<thurm_remote::wireguard::WireGuardSpec>,
 }
 
 /// How new shells reach the host.
@@ -321,7 +326,7 @@ impl Direct {
         resolve: Arc<WakeResolver>,
         timeout: Duration,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if self.inner.fd_backed {
+        if self.inner.fd_backed || self.inner.has_wireguard() {
             return None;
         }
         let hostname = self.inner.target.host.parse::<IpAddr>().is_err()
@@ -386,8 +391,50 @@ pub fn serve_with_auth(
         return Err(DirectError::AuthCancelled);
     }
     prepare_direct_auth(&mut auth)?;
+    if let Some(spec) = target.wireguard.as_ref() {
+        let wg_cfg = spec.resolve().map_err(DirectError::Failed)?;
+        let pool_key = spec.pool_key(&wg_cfg);
+        let tunnel = thurm_remote::wireguard::WgPool::shared()
+            .get_or_connect(&pool_key, wg_cfg)
+            .map_err(|e| DirectError::Failed(format!("wireguard: {e}")))?;
+        let session = connect_wg_with_auth(&tunnel, &target, &auth, None)?;
+        return serve_with_session(target, auth, session, None, false, Some((tunnel, false)));
+    }
     let (session, ip) = connect_with_auth(&target, &auth, None, None)?;
-    serve_with_session(target, auth, session, Some(ip), false)
+    serve_with_session(target, auth, session, Some(ip), false, None)
+}
+
+/// Connects to `target` strictly over an active userspace WireGuard `tunnel` and serves it.
+///
+/// Never dials raw OS TCP/DNS or OS UDP sockets (rejects `Mode::MoshOnly`, and routes
+/// `Mode::Mosh` directly to SSH over the tunnel). Reconnects continue dialing through
+/// `tunnel`.
+pub fn serve_wg(
+    tunnel: Arc<thurm_wg::WgTunnel>,
+    target: DirectTarget,
+    key: Arc<dyn DeviceKey>,
+) -> Result<(UnixStream, Direct), DirectError> {
+    let auth = AuthOptions {
+        device_key: Some(key),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    serve_wg_with_auth(tunnel, target, auth)
+}
+
+/// Like [`serve_wg`], with explicit [`DirectAuth`] (or [`AuthOptions`]).
+pub fn serve_wg_with_auth(
+    tunnel: Arc<thurm_wg::WgTunnel>,
+    target: DirectTarget,
+    auth: impl Into<DirectAuth>,
+) -> Result<(UnixStream, Direct), DirectError> {
+    let mut auth = auth.into();
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
+    }
+    prepare_direct_auth(&mut auth)?;
+    let session = connect_wg_with_auth(&tunnel, &target, &auth, None)?;
+    serve_with_session(target, auth, session, None, false, Some((tunnel, true)))
 }
 
 /// Connects to `target` over an already-connected stream socket `fd` and serves it.
@@ -417,6 +464,11 @@ pub fn serve_fd_with_auth(
     if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(DirectError::AuthCancelled);
     }
+    if target.wireguard.is_some() {
+        return Err(DirectError::Failed(
+            "wireguard cannot be combined with an fd connection".into(),
+        ));
+    }
     prepare_direct_auth(&mut auth)?;
     let ssh_target = Target {
         host: target.host.clone(),
@@ -426,6 +478,7 @@ pub fn serve_fd_with_auth(
         socket: None,
         allow_tailscale_ssh: target.allow_tailscale_ssh,
         ssh_compression: target.ssh_compression,
+        wireguard: None,
     };
     let ssh_compression = target.ssh_compression.unwrap_or(true);
     let session = Session::connect_direct_fd_with(
@@ -435,7 +488,7 @@ pub fn serve_fd_with_auth(
         CONNECT_TIMEOUT,
         ssh_compression,
     )?;
-    serve_with_session(target, auth, session, None, true)
+    serve_with_session(target, auth, session, None, true, None)
 }
 
 fn prepare_direct_auth(auth: &mut DirectAuth) -> Result<(), DirectError> {
@@ -463,13 +516,19 @@ fn serve_with_session(
     session: Session,
     ip: Option<IpAddr>,
     fd_backed: bool,
+    wg: Option<(Arc<thurm_wg::WgTunnel>, bool)>,
 ) -> Result<(UnixStream, Direct), DirectError> {
     let (ours, theirs) =
         UnixStream::pair().map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;
     let reader = theirs
         .try_clone()
         .map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;
-    let mosh_rt = if fd_backed {
+    let (wg_tunnel, wg_explicit) = match wg {
+        Some((t, explicit)) => (Some(t), explicit),
+        None => (None, false),
+    };
+    let has_wg = wg_tunnel.is_some() || target.wireguard.is_some();
+    let mosh_rt = if fd_backed || has_wg {
         None
     } else {
         Some(
@@ -485,6 +544,8 @@ fn serve_with_session(
         target,
         auth,
         fd_backed,
+        wg_tunnel: Mutex::new(wg_tunnel),
+        wg_explicit,
         session: Mutex::new(SessionSlot {
             current: Some(Arc::new(session)),
             session_id: 1,
@@ -1086,6 +1147,48 @@ where
     Err(fatal.unwrap_or(last))
 }
 
+fn connect_wg_with_auth(
+    tunnel: &Arc<thurm_wg::WgTunnel>,
+    target: &DirectTarget,
+    auth: &DirectAuth,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<Session, DirectError> {
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
+    }
+    if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(DirectError::Failed("the connection is closing".into()));
+    }
+    let ssh_compression = target.ssh_compression.unwrap_or(true);
+    let t = Target {
+        host: target.host.clone(),
+        port: target.port,
+        user: target.user.clone(),
+        host_keys: target.host_keys.clone(),
+        socket: None,
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ssh_compression: target.ssh_compression,
+        wireguard: None,
+    };
+    let mut dial_auth = auth.clone();
+    if let Some(c) = &cancel
+        && let Some(k) = dial_auth.base.device_key.take()
+    {
+        dial_auth.base.device_key = Some(Arc::new(CancelKey {
+            inner: k,
+            cancel: c.clone(),
+        }));
+    }
+    Session::connect_direct_wg_with(
+        Arc::clone(tunnel),
+        &t,
+        dial_auth,
+        CONNECT_TIMEOUT,
+        ssh_compression,
+    )
+    .map_err(Into::into)
+}
+
 /// Connects over ssh by racing the host's resolved addresses (Happy Eyeballs). The winning
 /// address is kept: mosh-server listens on the address the ssh connection reached (`-s`), so
 /// mosh goes there.
@@ -1174,6 +1277,7 @@ fn connect_addrs_with_auth(
             socket: None,
             allow_tailscale_ssh: target.allow_tailscale_ssh,
             ssh_compression: target.ssh_compression,
+            wireguard: None,
         };
         let mut dial_auth = auth.clone();
         if let Some(c) = &cancel
@@ -1217,6 +1321,7 @@ fn connect_addrs_with_auth(
                 socket: None,
                 allow_tailscale_ssh: target.allow_tailscale_ssh,
                 ssh_compression: target.ssh_compression,
+                wireguard: None,
             };
             let mut dial_auth = auth.clone();
             let lease = DialAuthLease::new(gate_for_dial.clone(), won_for_dial.clone());
@@ -1809,6 +1914,8 @@ struct Inner {
     target: DirectTarget,
     auth: DirectAuth,
     fd_backed: bool,
+    wg_tunnel: Mutex<Option<Arc<thurm_wg::WgTunnel>>>,
+    wg_explicit: bool,
     session: Mutex<SessionSlot>,
     next_session_id: AtomicU64,
     session_ready: Condvar,
@@ -1862,6 +1969,10 @@ impl Drop for Inner {
 }
 
 impl Inner {
+    fn has_wireguard(&self) -> bool {
+        self.target.wireguard.is_some() || self.wg_tunnel.lock().is_some()
+    }
+
     fn title(&self) -> String {
         format!("{}@{}", self.target.user, self.target.host)
     }
@@ -1940,7 +2051,43 @@ impl Inner {
                 }
             }
             let _gate_guard = ActiveGateGuard(self);
-            let res = connect_with_auth(&self.target, &self.auth, Some(cancel_flag), Some(gate));
+            let res: Result<(Session, Option<IpAddr>), DirectError> = if self.wg_explicit {
+                let maybe_tunnel = self.wg_tunnel.lock().clone();
+                match maybe_tunnel {
+                    Some(tunnel) if tunnel.is_alive() => {
+                        connect_wg_with_auth(&tunnel, &self.target, &self.auth, Some(cancel_flag))
+                            .map(|s| (s, None))
+                    }
+                    _ => Err(DirectError::Failed(
+                        "wireguard tunnel closed; reconnect required".into(),
+                    )),
+                }
+            } else if let Some(spec) = self.target.wireguard.as_ref() {
+                match spec.resolve() {
+                    Ok(wg_cfg) => {
+                        let pool_key = spec.pool_key(&wg_cfg);
+                        match thurm_remote::wireguard::WgPool::shared()
+                            .get_or_connect(&pool_key, wg_cfg)
+                        {
+                            Ok(tunnel) => {
+                                *self.wg_tunnel.lock() = Some(Arc::clone(&tunnel));
+                                connect_wg_with_auth(
+                                    &tunnel,
+                                    &self.target,
+                                    &self.auth,
+                                    Some(cancel_flag),
+                                )
+                                .map(|s| (s, None))
+                            }
+                            Err(e) => Err(DirectError::Failed(format!("wireguard: {e}"))),
+                        }
+                    }
+                    Err(e) => Err(DirectError::Failed(e)),
+                }
+            } else {
+                connect_with_auth(&self.target, &self.auth, Some(cancel_flag), Some(gate))
+                    .map(|(s, ip)| (s, Some(ip)))
+            };
             drop(_gate_guard);
             #[cfg(test)]
             {
@@ -1964,9 +2111,9 @@ impl Inner {
                     let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
                     slot.current = Some(s.clone());
                     slot.session_id = id;
-                    slot.ip = Some(ip);
+                    slot.ip = ip;
                     self.session_ready.notify_all();
-                    return Ok((s, id, Some(ip)));
+                    return Ok((s, id, ip));
                 }
                 Err(e) => {
                     self.session_ready.notify_all();
@@ -2679,6 +2826,7 @@ mod unit_tests {
             mosh_ports: None,
             allow_tailscale_ssh: false,
             ssh_compression: None,
+            wireguard: None,
         };
         let (ours, theirs) = UnixStream::pair().unwrap();
         let inner = Arc::new(Inner {
@@ -2688,6 +2836,8 @@ mod unit_tests {
                 ..Default::default()
             }),
             fd_backed: false,
+            wg_tunnel: Mutex::new(None),
+            wg_explicit: false,
             session: Mutex::new(SessionSlot {
                 current: None,
                 session_id: 1,
@@ -2933,6 +3083,7 @@ mod unit_tests {
             mosh_ports: None,
             allow_tailscale_ssh: false,
             ssh_compression: None,
+            wireguard: None,
         };
         let (stream, _direct) = crate::serve(direct_target, key).unwrap();
         let client = thurm_client::Client::from_stream(

@@ -25,6 +25,7 @@ fn direct_target(server: &TestServer, mode: Mode) -> DirectTarget {
         mosh_ports: None,
         allow_tailscale_ssh: false,
         ssh_compression: None,
+        wireguard: None,
     }
 }
 
@@ -710,6 +711,7 @@ fn race_candidates_waits_for_sibling_after_auth_error() {
                     socket: None,
                     allow_tailscale_ssh: false,
                     ssh_compression: None,
+                    wireguard: None,
                 };
                 match Session::connect_checked(&t, key.clone(), Duration::from_secs(1)) {
                     Ok(_) => unreachable!(),
@@ -1084,6 +1086,8 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
             ..Default::default()
         }),
         fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
             session_id: 1,
@@ -1243,6 +1247,8 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
             ..Default::default()
         }),
         fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
             session_id: 1,
@@ -1490,6 +1496,8 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
             ..Default::default()
         }),
         fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
         session: Mutex::new(SessionSlot {
             current: direct.inner.session.lock().current.clone(),
             session_id: 1,
@@ -2394,4 +2402,176 @@ fn url_only_callback_never_breaks_direct_auth_or_acquires_lease() {
         Err(DirectError::KeyRejected)
     ));
     assert_eq!(url_cb.0.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn direct_serve_wg_supports_shells_blocks_udp_mosh_and_reconnects_over_tunnel() {
+    use std::sync::atomic::Ordering;
+    use thurm_remote::wireguard::WireGuardSpec;
+
+    let key = TestKey::new(11);
+    let server = ssh_server(&key);
+    let base = target(&server);
+    let server_port = base.port;
+
+    let (peer_a, peer_b) = thurm_wg::testing::make_peer_pair(1280);
+    let peer_a = Arc::new(peer_a);
+    let peer_b = Arc::new(peer_b);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let peer_b_srv = Arc::clone(&peer_b);
+    let bridge_thread = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            let listener = peer_b_srv.bind_listener(2223).expect("bind wg ssh port");
+            let wg_stream = match listener.accept(Duration::from_millis(200)) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            let (mut wg_r, mut wg_w) = wg_stream.into_split();
+            let mut tcp_r = tcp.try_clone().unwrap();
+            let mut tcp_w = tcp;
+            std::thread::spawn(move || {
+                let up = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut wg_r, &mut tcp_w);
+                    let _ = tcp_w.shutdown(std::net::Shutdown::Both);
+                });
+                let _ = std::io::copy(&mut tcp_r, &mut wg_w);
+                let _ = wg_w.shutdown();
+                let _ = up.join();
+            });
+        }
+    });
+
+    let wg_target = |mode: Mode| DirectTarget {
+        host: "10.66.66.1".into(),
+        port: 2223,
+        user: base.user.clone(),
+        host_keys: base.host_keys.clone(),
+        mode,
+        mosh_server: None,
+        mosh_ports: None,
+        allow_tailscale_ssh: false,
+        ssh_compression: Some(false),
+        wireguard: Some(WireGuardSpec {
+            profile: Some("home".into()),
+            private_key: Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into()),
+            ..Default::default()
+        }),
+    };
+
+    // Debug output on DirectTarget never leaks WireGuard secrets.
+    let dbg = format!("{:?}", wg_target(Mode::Mosh));
+    assert!(!dbg.contains("AQEBAQEBAQE"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    // 1. serve_fd rejects combining FD + WireGuard fail-closed.
+    let (fd_end, _other_end) = UnixStream::pair().unwrap();
+    assert!(matches!(
+        super::serve_fd(fd_end.into(), wg_target(Mode::Ssh), key.clone()),
+        Err(DirectError::Failed(ref msg)) if msg.contains("fd")
+    ));
+
+    // 2. Mode::MoshOnly fails closed instead of dialing raw OS UDP.
+    {
+        let (stream, direct) =
+            super::serve_wg(Arc::clone(&peer_a), wg_target(Mode::MoshOnly), key.clone()).unwrap();
+        let client = Client::from_stream(
+            stream,
+            "ios-wg-mosh-only",
+            false,
+            &[thurm_proto::CAP_MOBILE],
+            |_| {},
+            || {},
+        )
+        .unwrap();
+        let err = client
+            .request(Request::CreatePane(CreatePane {
+                size: size(80, 24),
+                ..Default::default()
+            }))
+            .unwrap_err();
+        assert!(err.to_string().contains("stream connection"), "{err}");
+        drop(client);
+        drop(direct);
+    }
+
+    // 3. Mode::Mosh falls back straight to SSH over WireGuard (no UDP mosh), handles I/O,
+    //    and reconnects transparently through WgTunnel when the SSH session drops.
+    {
+        let (stream, direct) =
+            super::serve_wg(Arc::clone(&peer_a), wg_target(Mode::Mosh), key.clone()).unwrap();
+        // wake() must not trigger raw OS DNS when WireGuard is configured.
+        direct.wake();
+
+        let (tx, events) = mpsc::channel();
+        let client = Client::from_stream(
+            stream,
+            "ios-wg-mosh",
+            false,
+            &[thurm_proto::CAP_MOBILE],
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+            || {},
+        )
+        .unwrap();
+        let Response::PaneCreated { pane } = client
+            .request(Request::CreatePane(CreatePane {
+                size: size(80, 24),
+                ..Default::default()
+            }))
+            .unwrap()
+        else {
+            panic!("expected PaneCreated");
+        };
+        let _ = client.request(Request::Subscribe { pane }).unwrap();
+        client
+            .request(Request::Input {
+                pane,
+                data: b"echo WG_DIRECT_OK\n".to_vec(),
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_output = false;
+        let mut collected = String::new();
+        while Instant::now() < deadline {
+            if let Ok(ev) = events.recv_timeout(Duration::from_millis(100))
+                && let Event::Output { data, .. } = ev
+            {
+                collected.push_str(&String::from_utf8_lossy(&data));
+                if collected.contains("WG_DIRECT_OK") {
+                    saw_output = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_output, "expected shell output over WG; got {collected:?}");
+
+        // Drop the underlying SSH session and verify Inner::session() reconnects over peer_a.
+        let prev_id = direct.inner.session.lock().session_id;
+        if let Some(old) = direct.inner.session.lock().current.take() {
+            old.disconnect();
+        }
+        let Response::PaneCreated { pane: pane2 } = client
+            .request(Request::CreatePane(CreatePane {
+                size: size(80, 24),
+                ..Default::default()
+            }))
+            .unwrap()
+        else {
+            panic!("expected second PaneCreated after WG reconnect");
+        };
+        assert_ne!(pane2, pane);
+        assert!(direct.inner.session.lock().session_id > prev_id);
+
+        drop(client);
+        drop(direct);
+    }
+
+    stop.store(true, Ordering::Release);
+    drop(peer_a);
+    drop(peer_b);
+    let _ = bridge_thread.join();
 }

@@ -709,6 +709,17 @@ unsafe fn ssh_connect_inner(
             return std::ptr::null_mut();
         }
     };
+    if fd.is_some() && target.wireguard.is_some() {
+        set_err(
+            err,
+            ssh_failure(
+                "failed",
+                "wireguard cannot be combined with an fd connection",
+                None,
+            ),
+        );
+        return std::ptr::null_mut();
+    }
     auth_opts.allow_tailscale_ssh |= target.allow_tailscale_ssh;
     if !auth_opts.skip_device_key {
         if key.sign.is_some() || !auth_opts.allow_tailscale_ssh {
@@ -1511,6 +1522,13 @@ unsafe fn direct_connect_inner(
             return std::ptr::null_mut();
         }
     };
+    if fd.is_some() && target.wireguard.is_some() {
+        set_err(
+            err,
+            failed("wireguard cannot be combined with an fd connection".to_owned()),
+        );
+        return std::ptr::null_mut();
+    }
     direct_auth.base.allow_tailscale_ssh |= target.allow_tailscale_ssh;
     let has_alt_auth = direct_auth.base.allow_tailscale_ssh
         || direct_auth.password.is_some()
@@ -1649,6 +1667,57 @@ pub unsafe extern "C" fn thurm_ssh_inspect_private_key(
             std::ptr::null_mut()
         }
     }
+}
+
+/// Validates a WireGuard configuration (`wg-quick` `.conf` text or JSON `WireGuardSpec`).
+/// Returns heap-allocated sanitized metadata JSON (free with [`crate::thurm_string_free`]),
+/// never exposing `private_key` or `preshared_key`, or NULL with `err` set to JSON
+/// `{"kind":"invalid_config","message":"..."}`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_wg_inspect_config(
+    config_or_json: *const c_char,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    let Some(input) = (unsafe { opt_str(config_or_json) }) else {
+        set_err(
+            err,
+            serde_json::json!({"kind": "invalid_config", "message": "no wireguard config"})
+                .to_string(),
+        );
+        return std::ptr::null_mut();
+    };
+    match thurm_remote::wireguard::resolve_wg_input(input) {
+        Ok(cfg) => {
+            let addresses: Vec<String> = cfg.addresses.iter().map(ToString::to_string).collect();
+            let allowed_ips: Vec<String> =
+                cfg.peer.allowed_ips.iter().map(ToString::to_string).collect();
+            into_c(
+                serde_json::json!({
+                    "endpoint": cfg.peer.endpoint.to_string(),
+                    "server_public_key": cfg.peer.public_key.to_base64(),
+                    "addresses": addresses,
+                    "allowed_ips": allowed_ips,
+                    "mtu": cfg.mtu,
+                    "persistent_keepalive_secs": cfg.peer.persistent_keepalive,
+                    "has_preshared_key": cfg.peer.preshared_key.is_some(),
+                })
+                .to_string(),
+            )
+        }
+        Err(msg) => {
+            set_err(
+                err,
+                serde_json::json!({"kind": "invalid_config", "message": msg}).to_string(),
+            );
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Drops all pooled userspace WireGuard tunnels (e.g., on app background or profile removal).
+#[unsafe(no_mangle)]
+pub extern "C" fn thurm_wg_pool_clear() {
+    thurm_remote::wireguard::WgPool::shared().clear();
 }
 
 #[cfg(test)]
@@ -3702,5 +3771,175 @@ mod tests {
         assert!(client.is_alive());
         drop(client);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn wg_inspect_config_validates_and_never_leaks_secrets() {
+        let priv_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let pub_key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let psk = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+        // 1. wg-quick .conf document
+        let conf = format!(
+            "[Interface]\nPrivateKey = {priv_key}\nAddress = 10.0.10.2/24\nMTU = 1380\n\n\
+             [Peer]\nPublicKey = {pub_key}\nPresharedKey = {psk}\nEndpoint = 203.0.113.5:51820\nAllowedIPs = 10.0.10.0/24\nPersistentKeepalive = 25\n"
+        );
+        let c_conf = std::ffi::CString::new(conf).unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let res = unsafe { thurm_wg_inspect_config(c_conf.as_ptr(), &mut err) };
+        assert!(err.is_null());
+        assert!(!res.is_null());
+        let json_str = unsafe { std::ffi::CStr::from_ptr(res) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(res) };
+
+        assert!(!json_str.contains(priv_key), "private_key leaked!");
+        assert!(!json_str.contains(psk), "preshared_key leaked!");
+        let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(v["endpoint"], "203.0.113.5:51820");
+        assert_eq!(v["server_public_key"], pub_key);
+        assert_eq!(v["addresses"], serde_json::json!(["10.0.10.2/24"]));
+        assert_eq!(v["allowed_ips"], serde_json::json!(["10.0.10.0/24"]));
+        assert_eq!(v["mtu"], 1380);
+        assert_eq!(v["persistent_keepalive_secs"], 25);
+        assert_eq!(v["has_preshared_key"], true);
+
+        // 2. JSON WireGuardSpec
+        let spec_json = serde_json::json!({
+            "profile": "unifi",
+            "endpoint": "vpn.example.com:51820",
+            "server_public_key": pub_key,
+            "private_key": priv_key,
+            "address": "10.0.10.3/24",
+            "allowed_ips": ["10.0.10.0/24"]
+        })
+        .to_string();
+        let c_spec = std::ffi::CString::new(spec_json).unwrap();
+        let res2 = unsafe { thurm_wg_inspect_config(c_spec.as_ptr(), &mut err) };
+        assert!(err.is_null());
+        assert!(!res2.is_null());
+        let json_str2 = unsafe { std::ffi::CStr::from_ptr(res2) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(res2) };
+        assert!(!json_str2.contains(priv_key));
+        let v2: serde_json::Value = serde_json::from_str(&json_str2).unwrap();
+        assert_eq!(v2["mtu"], 1280);
+        assert_eq!(v2["has_preshared_key"], false);
+
+        // 3. Invalid config fails with structured error JSON and still never leaks keys.
+        let bad_json = serde_json::json!({
+            "endpoint": "not-an-endpoint",
+            "server_public_key": pub_key,
+            "private_key": priv_key,
+            "address": "10.0.10.3/24"
+        })
+        .to_string();
+        let c_bad = std::ffi::CString::new(bad_json).unwrap();
+        let res3 = unsafe { thurm_wg_inspect_config(c_bad.as_ptr(), &mut err) };
+        assert!(res3.is_null());
+        assert!(!err.is_null());
+        let err_str = unsafe { std::ffi::CStr::from_ptr(err) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(err) };
+        assert!(!err_str.contains(priv_key));
+        let ev: serde_json::Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(ev["kind"], "invalid_config");
+    }
+
+    #[test]
+    fn ssh_and_direct_fd_reject_combining_wireguard_and_fd() {
+        let key = thurm_device_key {
+            ctx: std::ptr::null_mut(),
+            public_sec1: [4u8; 65].as_ptr(),
+            public_len: 65,
+            sign: Some(dummy_sign),
+        };
+        let target_ssh = serde_json::json!({
+            "host": "10.0.10.5",
+            "port": 22,
+            "user": "me",
+            "host_keys": ["SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+            "wireguard": {
+                "profile": "home",
+                "endpoint": "203.0.113.5:51820",
+                "server_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "address": "10.0.10.2/24"
+            }
+        })
+        .to_string();
+        let c_ssh = std::ffi::CString::new(target_ssh).unwrap();
+        let c_name = std::ffi::CString::new("ios-test").unwrap();
+        let (a1, _b1) = std::os::unix::net::UnixStream::pair().unwrap();
+        let raw_fd1 = std::os::fd::IntoRawFd::into_raw_fd(a1);
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_ssh_connect_fd(
+                raw_fd1,
+                c_ssh.as_ptr(),
+                key,
+                c_name.as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(client.is_null());
+        assert!(!err.is_null());
+        let err_s = unsafe { std::ffi::CStr::from_ptr(err) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(err) };
+        assert!(err_s.contains("fd connection"), "{err_s}");
+
+        let target_direct = serde_json::json!({
+            "host": "10.0.10.5",
+            "port": 22,
+            "user": "me",
+            "host_keys": ["SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"],
+            "mode": "ssh",
+            "wireguard": {
+                "profile": "home",
+                "endpoint": "203.0.113.5:51820",
+                "server_public_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                "private_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+                "address": "10.0.10.2/24"
+            }
+        })
+        .to_string();
+        let c_direct = std::ffi::CString::new(target_direct).unwrap();
+        let (a2, _b2) = std::os::unix::net::UnixStream::pair().unwrap();
+        let raw_fd2 = std::os::fd::IntoRawFd::into_raw_fd(a2);
+        let mut err2: *mut c_char = std::ptr::null_mut();
+        let client2 = unsafe {
+            thurm_direct_connect_fd(
+                raw_fd2,
+                c_direct.as_ptr(),
+                key,
+                c_name.as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err2,
+            )
+        };
+        assert!(client2.is_null());
+        assert!(!err2.is_null());
+        let err_s2 = unsafe { std::ffi::CStr::from_ptr(err2) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(err2) };
+        assert!(err_s2.contains("fd connection"), "{err_s2}");
+
+        thurm_wg_pool_clear();
     }
 }

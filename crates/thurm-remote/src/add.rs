@@ -541,6 +541,7 @@ mod tests {
             forward_links: true,
             daemon_id: id.map(Into::into),
             icon: None,
+            wireguard: None,
         }
     }
 

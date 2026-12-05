@@ -1,0 +1,435 @@
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddrV6};
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+/// Minimum allowed WireGuard tunnel MTU (IPv6 minimum link MTU).
+pub const WG_MIN_MTU: u16 = 1280;
+
+/// Maximum allowed WireGuard tunnel MTU (standard WireGuard over 1500-byte Ethernet).
+pub const WG_MAX_MTU: u16 = 1420;
+
+/// Default WireGuard tunnel MTU.
+pub const WG_DEFAULT_MTU: u16 = 1280;
+
+/// Default WireGuard persistent keepalive interval in seconds.
+pub const WG_DEFAULT_KEEPALIVE_SECS: u16 = 25;
+
+/// Maximum number of local interface addresses per WireGuard profile.
+pub const WG_MAX_INTERFACE_ADDRESSES: usize = 8;
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `bytes` is exclusively borrowed; volatile write prevents dead-store elimination.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Secret string zeroized on drop and redacted in `Debug`, `Display`, and `Serialize`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RedactedSecret(String);
+
+impl RedactedSecret {
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for RedactedSecret {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for RedactedSecret {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl Drop for RedactedSecret {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is exclusively owned in `drop`; overwriting with zeroes keeps UTF-8 valid.
+        let bytes = unsafe { self.0.as_bytes_mut() };
+        zeroize_bytes(bytes);
+    }
+}
+
+impl fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for RedactedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Serialize for RedactedSecret {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("[REDACTED]")
+    }
+}
+
+impl<'de> Deserialize<'de> for RedactedSecret {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(RedactedSecret)
+    }
+}
+
+/// Userspace WireGuard tunnel profile (`[wireguard.<name>]`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WireGuardConfig {
+    /// Server UDP endpoint (`"host:port"`, `"ipv4:port"`, or `"[ipv6]:port"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Server Curve25519 public key (standard base64, 32 bytes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_public_key: Option<String>,
+    /// Client Curve25519 private key (standard base64, 32 bytes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<RedactedSecret>,
+    /// Path to a `0o600`/`0o400` regular file holding the base64 client private key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key_file: Option<String>,
+    /// Optional Curve25519 preshared key (standard base64, 32 bytes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<RedactedSecret>,
+    /// Path to a `0o600`/`0o400` regular file holding the base64 preshared key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preshared_key_file: Option<String>,
+    /// Tunnel client address CIDR(s), e.g. `"10.0.10.2/24"` or `"10.0.10.2/24, fd00::2/64"`.
+    #[serde(skip_serializing_if = "Option::is_none", alias = "client_ip")]
+    pub address: Option<String>,
+    /// Optional tunnel MTU (clamped to `1280..=1420`, default `1280`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+    /// Optional persistent keepalive in seconds (`0` disables, unset defaults to `25`).
+    #[serde(skip_serializing_if = "Option::is_none", alias = "persistent_keepalive")]
+    pub persistent_keepalive_secs: Option<u16>,
+    /// Allowed destination CIDRs inside the tunnel (defaults to `["0.0.0.0/0", "::/0"]`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowed_ips: Option<Vec<String>>,
+    /// Optional path to a standard `wg-quick` `.conf` file (explicit TOML fields override it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub config_file: Option<String>,
+}
+
+/// Validate a `[wireguard.<name>]` profile name.
+pub fn validate_wireguard_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 32 {
+        return Err(format!(
+            "wireguard profile name {name:?} must be 1-32 characters"
+        ));
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "wireguard profile name {name:?} may only contain letters, digits, '-' and '_'"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate one `[wireguard.<name>]` profile purely (without reading files on disk so `wasm32`
+/// and config parsing stay side-effect free).
+pub fn validate_wireguard_profile(name: &str, wg: &WireGuardConfig) -> Result<(), String> {
+    validate_wireguard_name(name)?;
+
+    for (field, val) in [
+        ("endpoint", wg.endpoint.as_deref()),
+        ("server_public_key", wg.server_public_key.as_deref()),
+        (
+            "private_key",
+            wg.private_key.as_ref().map(RedactedSecret::expose),
+        ),
+        ("private_key_file", wg.private_key_file.as_deref()),
+        (
+            "preshared_key",
+            wg.preshared_key.as_ref().map(RedactedSecret::expose),
+        ),
+        ("preshared_key_file", wg.preshared_key_file.as_deref()),
+        ("address", wg.address.as_deref()),
+        ("config_file", wg.config_file.as_deref()),
+    ] {
+        if let Some(s) = val
+            && s.contains('\0')
+        {
+            return Err(format!(
+                "wireguard.{name}.{field} must not contain NUL bytes"
+            ));
+        }
+    }
+
+    if wg.private_key.is_some() && wg.private_key_file.is_some() {
+        return Err(format!(
+            "wireguard.{name}: specify either private_key or private_key_file, not both"
+        ));
+    }
+    if wg.preshared_key.is_some() && wg.preshared_key_file.is_some() {
+        return Err(format!(
+            "wireguard.{name}: specify either preshared_key or preshared_key_file, not both"
+        ));
+    }
+
+    if let Some(key) = &wg.private_key {
+        validate_base64_key32(key.expose(), &format!("wireguard.{name}.private_key"))?;
+    }
+    if let Some(path) = &wg.private_key_file
+        && path.trim().is_empty()
+    {
+        return Err(format!("wireguard.{name}.private_key_file cannot be empty"));
+    }
+    if let Some(psk) = &wg.preshared_key {
+        validate_base64_key32(psk.expose(), &format!("wireguard.{name}.preshared_key"))?;
+    }
+    if let Some(path) = &wg.preshared_key_file
+        && path.trim().is_empty()
+    {
+        return Err(format!(
+            "wireguard.{name}.preshared_key_file cannot be empty"
+        ));
+    }
+    if let Some(pk) = &wg.server_public_key {
+        validate_base64_key32(pk, &format!("wireguard.{name}.server_public_key"))?;
+    }
+    if let Some(ep) = &wg.endpoint {
+        validate_endpoint(ep, &format!("wireguard.{name}.endpoint"))?;
+    }
+    if let Some(raw_addr) = &wg.address {
+        let mut count = 0usize;
+        for part in raw_addr.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return Err(format!(
+                    "wireguard.{name}.address contains an empty CIDR entry"
+                ));
+            }
+            validate_cidr(trimmed, false, &format!("wireguard.{name}.address"))?;
+            count += 1;
+        }
+        if count == 0 || count > WG_MAX_INTERFACE_ADDRESSES {
+            return Err(format!(
+                "wireguard.{name}.address must have 1..={WG_MAX_INTERFACE_ADDRESSES} CIDRs"
+            ));
+        }
+    }
+    if wg.mtu == Some(0) {
+        return Err(format!("wireguard.{name}.mtu must be non-zero"));
+    }
+    if let Some(ips) = &wg.allowed_ips {
+        if ips.is_empty() {
+            return Err(format!(
+                "wireguard.{name}.allowed_ips must contain at least one CIDR"
+            ));
+        }
+        for ip in ips {
+            if ip.contains('\0') {
+                return Err(format!(
+                    "wireguard.{name}.allowed_ips must not contain NUL bytes"
+                ));
+            }
+            validate_cidr(ip.trim(), true, &format!("wireguard.{name}.allowed_ips"))?;
+        }
+    }
+    if let Some(cf) = &wg.config_file {
+        if cf.trim().is_empty() {
+            return Err(format!("wireguard.{name}.config_file cannot be empty"));
+        }
+    } else {
+        if wg.endpoint.is_none() {
+            return Err(format!("wireguard.{name}: missing endpoint"));
+        }
+        if wg.server_public_key.is_none() {
+            return Err(format!("wireguard.{name}: missing server_public_key"));
+        }
+        if wg.private_key.is_none() && wg.private_key_file.is_none() {
+            return Err(format!(
+                "wireguard.{name}: missing private_key or private_key_file"
+            ));
+        }
+        if wg.address.is_none() {
+            return Err(format!("wireguard.{name}: missing address"));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates a standard-base64 32-byte non-zero key without echoing key bytes in errors.
+fn validate_base64_key32(raw: &str, label: &str) -> Result<(), String> {
+    let s = raw.trim().as_bytes();
+    if s.len() != 44 || s[43] != b'=' {
+        return Err(format!(
+            "{label}: expected 44-character standard base64 32-byte key"
+        ));
+    }
+    let mut decoded = [0u8; 32];
+    let decode_byte = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+
+    let mut out_idx = 0usize;
+    let (chunks, _) = s[..40].as_chunks::<4>();
+    for chunk in chunks {
+        let (Some(a), Some(b), Some(c), Some(d)) = (
+            decode_byte(chunk[0]),
+            decode_byte(chunk[1]),
+            decode_byte(chunk[2]),
+            decode_byte(chunk[3]),
+        ) else {
+            zeroize_bytes(&mut decoded);
+            return Err(format!("{label}: invalid base64 character"));
+        };
+        decoded[out_idx] = (a << 2) | (b >> 4);
+        decoded[out_idx + 1] = (b << 4) | (c >> 2);
+        decoded[out_idx + 2] = (c << 6) | d;
+        out_idx += 3;
+    }
+    let (Some(a), Some(b), Some(c)) = (
+        decode_byte(s[40]),
+        decode_byte(s[41]),
+        decode_byte(s[42]),
+    ) else {
+        zeroize_bytes(&mut decoded);
+        return Err(format!("{label}: invalid base64 character"));
+    };
+    if c & 0x03 != 0 {
+        zeroize_bytes(&mut decoded);
+        return Err(format!("{label}: invalid base64 trailing bits"));
+    }
+    decoded[30] = (a << 2) | (b >> 4);
+    decoded[31] = (b << 4) | (c >> 2);
+
+    let all_zero = decoded.iter().all(|&byte| byte == 0);
+    zeroize_bytes(&mut decoded);
+    if all_zero {
+        return Err(format!("{label}: key must not be all zeros"));
+    }
+    Ok(())
+}
+
+fn is_disallowed_special_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast())
+        }
+    }
+}
+
+fn validate_cidr(raw: &str, allow_special_ip: bool, label: &str) -> Result<(), String> {
+    let (addr_str, prefix_str) = raw
+        .split_once('/')
+        .ok_or_else(|| format!("{label}: invalid CIDR {raw:?} (missing '/')"))?;
+    if prefix_str.contains('/') {
+        return Err(format!("{label}: invalid CIDR {raw:?} (extra '/')"));
+    }
+    let addr: IpAddr = addr_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label}: invalid IP in CIDR {raw:?}"))?;
+    let prefix: u8 = prefix_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("{label}: invalid prefix length in CIDR {raw:?}"))?;
+    let max = match addr {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if prefix > max {
+        return Err(format!(
+            "{label}: prefix length {prefix} exceeds {max} in CIDR {raw:?}"
+        ));
+    }
+    if !allow_special_ip && is_disallowed_special_ip(addr) {
+        return Err(format!(
+            "{label}: address {addr} cannot be unspecified, multicast, or broadcast"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_endpoint(raw: &str, label: &str) -> Result<(), String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("{label}: empty endpoint"));
+    }
+    if s.starts_with('[') {
+        let v6: SocketAddrV6 = s
+            .parse()
+            .map_err(|_| format!("{label}: invalid IPv6 endpoint {s:?}"))?;
+        if v6.port() == 0 {
+            return Err(format!("{label}: endpoint port must be non-zero"));
+        }
+        if is_disallowed_special_ip(IpAddr::V6(*v6.ip())) {
+            return Err(format!("{label}: disallowed IPv6 endpoint address"));
+        }
+        return Ok(());
+    }
+    let (host, port_str) = s
+        .rsplit_once(':')
+        .ok_or_else(|| format!("{label}: invalid endpoint {s:?} (missing ':port')"))?;
+    if host.contains(':') {
+        return Err(format!(
+            "{label}: IPv6 endpoint {s:?} must bracket the address as [addr]:port"
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("{label}: invalid endpoint port in {s:?}"))?;
+    if port == 0 {
+        return Err(format!("{label}: endpoint port must be non-zero"));
+    }
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        if is_disallowed_special_ip(IpAddr::V4(v4)) {
+            return Err(format!("{label}: disallowed IPv4 endpoint address"));
+        }
+        return Ok(());
+    }
+    validate_hostname(host, label)
+}
+
+fn validate_hostname(host: &str, label: &str) -> Result<(), String> {
+    if host.is_empty() || host.len() > 253 {
+        return Err(format!("{label}: invalid endpoint hostname {host:?}"));
+    }
+    let trimmed = host.strip_suffix('.').unwrap_or(host);
+    if trimmed.is_empty() {
+        return Err(format!("{label}: invalid endpoint hostname {host:?}"));
+    }
+    for part in trimmed.split('.') {
+        if part.is_empty()
+            || part.len() > 63
+            || part.starts_with('-')
+            || part.ends_with('-')
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(format!("{label}: invalid endpoint hostname {host:?}"));
+        }
+    }
+    Ok(())
+}

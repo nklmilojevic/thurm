@@ -10,4 +10,6 @@ pub mod tunnel;
 
 pub use config::{IpCidr, PublicKey, SecretKey, WgConfig, WgEndpoint, WgPeerConfig};
 pub use error::WgError;
+#[cfg(any(test, feature = "testing"))]
+pub use tunnel::{WgListener, testing};
 pub use tunnel::{WgTcpReader, WgTcpStream, WgTcpWriter, WgTunnel};

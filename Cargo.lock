@@ -2796,6 +2796,7 @@ dependencies = [
  "thurm-remote",
  "thurm-ssh",
  "thurm-term",
+ "thurm-wg",
  "tokio",
 ]
 
@@ -2816,6 +2817,7 @@ dependencies = [
  "thurm-ssh",
  "thurm-tailnet-client",
  "thurm-term",
+ "thurm-wg",
 ]
 
 [[package]]
@@ -2885,8 +2887,10 @@ dependencies = [
  "thurm-config",
  "thurm-proto",
  "thurm-tailnet-client",
+ "thurm-wg",
  "tokio",
  "tokio-tungstenite",
+ "zeroize",
 ]
 
 [[package]]
@@ -2900,6 +2904,7 @@ dependencies = [
  "thurm-client",
  "thurm-proto",
  "thurm-remote",
+ "thurm-wg",
  "tokio",
 ]
 
@@ -2962,6 +2967,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rand",
  "smoltcp",
+ "tokio",
  "zeroize",
 ]
 

@@ -23,6 +23,7 @@ mod schema;
 pub mod settings;
 mod socket;
 mod themes;
+mod wireguard;
 
 #[cfg(test)]
 mod tests;
@@ -76,6 +77,10 @@ pub use themes::{
     DEFAULT_THEME, Theme, ThemeInfo, ThemeSpec, builtin_theme, builtin_theme_names, is_own_theme,
     load_theme, parse_color, theme_list,
 };
+pub use wireguard::{
+    RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_MTU, WG_MAX_INTERFACE_ADDRESSES,
+    WG_MAX_MTU, WG_MIN_MTU, WireGuardConfig, validate_wireguard_name, validate_wireguard_profile,
+};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -99,6 +104,8 @@ pub struct Config {
     pub push: PushConfig,
     /// Serving the daemon over Tailscale (`[tailscale]`).
     pub tailscale: TailscaleConfig,
+    /// Named userspace WireGuard tunnel profiles (`[wireguard.<name>]`).
+    pub wireguard: std::collections::BTreeMap<String, WireGuardConfig>,
     /// Plugins in the config directory's `plugins/` (`[plugins]`).
     pub plugins: PluginsConfig,
     /// Extra key bindings: `"cmd+shift+d" = "split_down"`.
@@ -114,6 +121,10 @@ pub struct Config {
 impl Config {
     pub fn remote(&self, name: &str) -> Option<&RemoteConfig> {
         self.remote.iter().find(|r| r.name == name)
+    }
+
+    pub fn wireguard(&self, name: &str) -> Option<&WireGuardConfig> {
+        self.wireguard.get(name)
     }
 
     pub fn command(&self, name: &str) -> Option<&CommandConfig> {

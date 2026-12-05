@@ -467,6 +467,7 @@ mod tests {
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         }
     }
 

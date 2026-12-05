@@ -10,6 +10,7 @@ rust-version.workspace = true
 thurm-proto.workspace = true
 thurm-client.workspace = true
 thurm-remote.workspace = true
+thurm-wg.workspace = true
 log.workspace = true
 serde.workspace = true
 russh = { version = "0.66", default-features = false, features = [
@@ -35,4 +36,5 @@ testing = ["dep:p256"]
 
 [dev-dependencies]
 p256 = { version = "0.14", features = ["ecdsa"] }
+thurm-wg = { path = "../thurm-wg", features = ["testing"] }
 tokio = { version = "1", features = ["macros"] }

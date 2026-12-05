@@ -224,6 +224,7 @@ fn add_ssh(o: &AddOptions, target: &str, saved: &[RemoteConfig]) -> R {
         forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: normalized_icon(o.icon.as_deref()),
+        wireguard: None,
     };
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());
@@ -274,6 +275,7 @@ fn add_tailnet_only(o: &AddOptions, address: &str, saved: &[RemoteConfig]) -> R 
         forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: normalized_icon(o.icon.as_deref()),
+        wireguard: None,
     };
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());
@@ -315,6 +317,7 @@ fn add_tailnet(o: &AddOptions, tailnet: &str, saved: &[RemoteConfig]) -> R {
         forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: normalized_icon(o.icon.as_deref()),
+        wireguard: None,
     };
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());

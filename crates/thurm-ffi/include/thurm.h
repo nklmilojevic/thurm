@@ -635,7 +635,7 @@ void thurm_remote_kick(const char *name, bool restart);
  *        daemon over the tailnet, not ssh; "" reaches the target's host by name)
  *   {"op":"remove","name":"devbox"}                       "Ok" (removes the [[remote]])
  *   {"op":"set","name":"devbox","key":"enabled","value":false}   "Ok" (key: "host", "enabled",
- *        "clipboard_read", "forward_links", "tailnet" or "icon")
+ *        "clipboard_read", "forward_links", "tailnet", "icon" or "wireguard")
  *   {"op":"doctor","name":"devbox","bins":"..."}          {"plan":{...},"checks":[{"id":...,
  *        "title":...,"state":"ok"|"warn"|"fail"|"skip","detail":...,"fix":{"label":...,
  *        "confirm":...|null}|null,"terminal":"<script>"|null}, ...]}
@@ -747,7 +747,7 @@ typedef struct {
 /* Connect to a paired host's daemon as a mobile client: ssh (host keys pinned), start the
  * daemon when none runs, Hello. `target_json`:
  *   {"host":"mac.tailnet.ts.net","port":22,"user":"me","host_keys":["SHA256:..."],
- *    "socket":null,"allow_tailscale_ssh"?:false}
+ *    "socket":null,"allow_tailscale_ssh"?:false,"wireguard"?:{...}}
  * Blocks while connecting: call it off the main thread. Returns NULL on failure with `err`
  * set (free it): JSON {"kind","message","fingerprint"?,"url"?}, `kind` being "key_rejected" (the
  * host does not have the device's key yet), "not_installed" (no thurm there), "unknown_host_key"
@@ -863,7 +863,7 @@ thurm_client *thurm_tailnet_connect_plain_fd_with_dialer(
  * the host (CreatePane opens one), over mosh or ssh. `target_json`:
  *   {"host":"server.example.com","port":22,"user":"me","host_keys":["SHA256:..."],
  *    "mode":"mosh","mosh_server":null,"mosh_ports":null,"allow_tailscale_ssh"?:false,
- *    "ssh_compression"?:true}
+ *    "ssh_compression"?:true,"wireguard"?:{...}}
  * `mode`: "mosh" (falls back to ssh when mosh can't start), "mosh_only" or "ssh". Blocks while
  * connecting: call it off the main thread. Returns NULL on failure with `err` set (free it), a
  * JSON object {"kind","message","fingerprint","url"?}: kind "unknown_host_key" (ask the user to
@@ -907,6 +907,15 @@ thurm_client *thurm_direct_connect_fd_with_auth(int fd, const char *target_json,
  * thurm_direct_connect moves its mosh sessions to new sockets at once. Does nothing for other
  * clients. */
 void thurm_direct_wake(thurm_client *client);
+
+/* Validate a WireGuard configuration (`wg-quick` `.conf` document or JSON object).
+ * Returns heap-allocated sanitized metadata JSON (free with `thurm_string_free()`), never
+ * exposing `private_key` or `preshared_key`, or NULL with `err` set to
+ * {"kind":"invalid_config","message":"..."}. */
+char *thurm_wg_inspect_config(const char *config_or_json, char **err);
+
+/* Drop all pooled userspace WireGuard tunnels (for example on backgrounding or profile edit). */
+void thurm_wg_pool_clear(void);
 
 /* Port forwarding for mobile connections. Network and listener lifecycle calls are non-blocking:
  * open/close dispatch on background workers, and status/connection updates are emitted through

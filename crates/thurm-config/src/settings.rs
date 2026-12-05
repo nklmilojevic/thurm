@@ -516,6 +516,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("keybindings", "Key bindings", Kind::Table),
     ("commands", "Commands", Kind::Table),
     ("on", "Event hooks", Kind::Table),
+    ("wireguard", "WireGuard tunnels", Kind::Table),
     ("remote", "Remote hosts", Kind::Table),
 ];
 
@@ -888,7 +889,7 @@ fn section_of(key: &str) -> &'static str {
     match key.split('.').next() {
         Some("colors" | "cursor") => "appearance",
         Some("keybindings" | "commands" | "on") => "keys",
-        Some("remote" | "push" | "tailscale") => "remotes",
+        Some("remote" | "push" | "tailscale" | "wireguard") => "remotes",
         Some(top) => SECTIONS
             .iter()
             .find(|(id, _)| *id == top)

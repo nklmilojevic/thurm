@@ -16,6 +16,7 @@ thurm-config.workspace = true
 thurm-client.workspace = true
 thurm-term.workspace = true
 thurm-remote.workspace = true
+thurm-wg.workspace = true
 thurm-ssh = { workspace = true, optional = true }
 thurm-tailnet-client = { workspace = true, optional = true }
 thurm-direct = { workspace = true, optional = true }
@@ -36,3 +37,4 @@ mobile = ["dep:thurm-ssh", "dep:thurm-tailnet-client", "dep:thurm-direct"]
 
 [dev-dependencies]
 thurm-ssh = { workspace = true, features = ["testing"] }
+thurm-wg = { path = "../thurm-wg", features = ["testing"] }

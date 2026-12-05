@@ -401,6 +401,11 @@ pub struct WgConfig {
 }
 
 impl WgConfig {
+    /// Alias for [`Self::from_conf`], parsing a standard `wg-quick` `.conf` document.
+    pub fn from_wg_quick(input: &str) -> Result<Self, WgError> {
+        Self::from_conf(input)
+    }
+
     /// Parse a standard WireGuard `.conf` document (`[Interface]` + `[Peer]`).
     pub fn from_conf(input: &str) -> Result<Self, WgError> {
         let input = input.strip_prefix('\u{feff}').unwrap_or(input);

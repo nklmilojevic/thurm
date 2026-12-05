@@ -1656,6 +1656,7 @@ fn open_socket_timeout_bounds_stalled_streamlocal_channels() {
         socket: Some("/tmp/stalled.sock".into()),
         allow_tailscale_ssh: false,
         ssh_compression: None,
+        wireguard: None,
     };
     let session = Session::connect(&target, key, Duration::from_secs(5)).unwrap();
     let started = std::time::Instant::now();
@@ -2036,4 +2037,129 @@ fn forwards_carry_traffic_end_to_end_over_ssh_stream_opener() {
     server_stop.store(true, Ordering::Release);
     daemon_thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssh_connects_over_real_wireguard_tunnel_and_enforces_host_keys_and_allowed_ips() {
+    use std::sync::atomic::AtomicBool;
+    use thurm_remote::wireguard::WireGuardSpec;
+
+    let key = testing::TestKey::new(77);
+    let server = testing::serve(&key);
+    let server_port = server.port;
+
+    let (peer_a, peer_b) = thurm_wg::testing::make_peer_pair(1280);
+    let peer_a = Arc::new(peer_a);
+    let peer_b = Arc::new(peer_b);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let peer_b_srv = Arc::clone(&peer_b);
+    let bridge_thread = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            let listener = peer_b_srv.bind_listener(2222).expect("bind wg ssh port");
+            let wg_stream = match listener.accept(Duration::from_secs(5)) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            let (mut wg_r, mut wg_w) = wg_stream.into_split();
+            let mut tcp_r = tcp.try_clone().unwrap();
+            let mut tcp_w = tcp;
+            let up = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut wg_r, &mut tcp_w);
+                let _ = tcp_w.shutdown(std::net::Shutdown::Both);
+            });
+            let _ = std::io::copy(&mut tcp_r, &mut wg_w);
+            let _ = wg_w.shutdown();
+            let _ = up.join();
+        }
+    });
+
+    let base_target = testing::target(&server);
+    let wg_target = Target {
+        host: "10.66.66.1".into(),
+        port: 2222,
+        user: base_target.user.clone(),
+        host_keys: base_target.host_keys.clone(),
+        socket: None,
+        allow_tailscale_ssh: false,
+        ssh_compression: Some(false),
+        wireguard: Some(WireGuardSpec {
+            profile: Some("test".into()),
+            private_key: Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into()),
+            preshared_key: Some("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=".into()),
+            conf: Some("[Interface]\nPrivateKey = SUPER_SECRET\n".into()),
+            ..Default::default()
+        }),
+    };
+    let dbg = format!("{wg_target:?}");
+    assert!(!dbg.contains("AQEBAQEBAQE"));
+    assert!(!dbg.contains("AwMDAwMDAwM"));
+    assert!(!dbg.contains("SUPER_SECRET"));
+    assert!(dbg.contains("[REDACTED]"));
+
+    // 1. Successful SSH handshake + device key auth + exec over WireGuard.
+    let session = Session::connect_wg_checked_with_auth(
+        Arc::clone(&peer_a),
+        &wg_target,
+        AuthOptions {
+            device_key: Some(key.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    )
+    .expect("SSH over WireGuard must succeed");
+    let out = session
+        .run("printf wg-ssh-ok", &[], None, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(out, "wg-ssh-ok");
+    drop(session);
+
+    // 2. Host-key mismatch / unknown host key fails closed over WireGuard too.
+    let unpinned = Target {
+        host_keys: Vec::new(),
+        ..wg_target.clone()
+    };
+    let err = Session::connect_wg_checked_with_auth(
+        Arc::clone(&peer_a),
+        &unpinned,
+        AuthOptions {
+            device_key: Some(key.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    )
+    .err()
+    .expect("unpinned host key must fail");
+    assert!(matches!(err, SessionError::UnknownHostKey(_)), "{err:?}");
+
+    // 3. Disallowed IP fails closed without touching OS TCP.
+    let disallowed = Target {
+        host: "8.8.8.8".into(),
+        ..wg_target
+    };
+    let err = Session::connect_wg_checked_with_auth(
+        Arc::clone(&peer_a),
+        &disallowed,
+        AuthOptions {
+            device_key: Some(key),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        false,
+    )
+    .err()
+    .expect("disallowed IP must fail");
+    assert!(
+        matches!(err, SessionError::Ssh(SshError::Attention(ref m)) if m.contains("AllowedIPs")),
+        "{err:?}"
+    );
+
+    stop.store(true, Ordering::Release);
+    drop(peer_a);
+    drop(peer_b);
+    let _ = bridge_thread.join();
 }

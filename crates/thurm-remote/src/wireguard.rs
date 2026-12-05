@@ -1,0 +1,1395 @@
+//! Userspace WireGuard integration (`thurm-wg`): secure secret-file loading, pooled
+//! `Arc<WgTunnel>` lifecycle management, reusable async TCP dialing, and loopback bridging for
+//! desktop `ssh`.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
+use std::fmt;
+use std::io::Read as _;
+use std::net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use parking_lot::{Condvar, Mutex};
+use sha2::{Digest, Sha256};
+use thurm_config::{
+    RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_MTU, WG_MAX_MTU, WG_MIN_MTU,
+    WireGuardConfig, expand_home,
+};
+use thurm_wg::config::MAX_CONF_BYTES;
+use thurm_wg::{IpCidr, PublicKey, SecretKey, WgConfig, WgEndpoint, WgError, WgPeerConfig, WgTunnel};
+use zeroize::Zeroizing;
+
+use crate::ssh::{Ssh, SshError, check_forwards};
+
+const MAX_KEY_FILE_BYTES: usize = 4096;
+const DEFAULT_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_BRIDGE_CONNS: usize = 64;
+
+/// Boxed async bidirectional byte stream (`tokio::net::TcpStream`, `thurm_wg::WgTcpStream`, etc.).
+pub trait AsyncStream:
+    tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static
+{
+}
+
+impl<T> AsyncStream for T where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static
+{
+}
+
+pub type BoxedAsyncStream = Box<dyn AsyncStream>;
+
+/// Reusable async TCP dialer: either OS TCP or tunneled through a pooled `WgTunnel`.
+#[derive(Clone)]
+pub enum TcpDialer {
+    Direct,
+    WireGuard(Arc<WgTunnel>),
+}
+
+impl fmt::Debug for TcpDialer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Direct => f.write_str("TcpDialer::Direct"),
+            Self::WireGuard(tunnel) => f
+                .debug_tuple("TcpDialer::WireGuard")
+                .field(&tunnel.local_udp_addr())
+                .finish(),
+        }
+    }
+}
+
+impl TcpDialer {
+    /// Return the underlying WireGuard tunnel, if any.
+    pub fn tunnel(&self) -> Option<&Arc<WgTunnel>> {
+        match self {
+            Self::Direct => None,
+            Self::WireGuard(t) => Some(t),
+        }
+    }
+
+    /// Dial `host:port` asynchronously using this dialer, bounded by `timeout`.
+    pub async fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        timeout: Duration,
+    ) -> Result<BoxedAsyncStream, WgError> {
+        match self {
+            Self::Direct => {
+                let fut = tokio::net::TcpStream::connect((host, port));
+                let stream = tokio::time::timeout(timeout, fut)
+                    .await
+                    .map_err(|_| WgError::ConnectTimeout)??;
+                let _ = stream.set_nodelay(true);
+                Ok(Box::new(stream))
+            }
+            Self::WireGuard(tunnel) => {
+                let candidates = resolve_addrs_for_tunnel(tunnel, host, port).await?;
+                let mut last_err = None;
+                for addr in candidates {
+                    match tunnel.connect_tcp(addr, timeout).await {
+                        Ok(stream) => return Ok(Box::new(stream)),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                Err(last_err.unwrap_or_else(|| {
+                    WgError::ResolveFailed(format!("{host}:{port}: no usable address"))
+                }))
+            }
+        }
+    }
+
+    /// Dial a concrete `SocketAddr` asynchronously using this dialer, bounded by `timeout`.
+    pub async fn connect_addr(
+        &self,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<BoxedAsyncStream, WgError> {
+        match self {
+            Self::Direct => {
+                let stream = tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| WgError::ConnectTimeout)??;
+                let _ = stream.set_nodelay(true);
+                Ok(Box::new(stream))
+            }
+            Self::WireGuard(tunnel) => {
+                let stream = tunnel.connect_tcp(normalize_socket_addr(addr), timeout).await?;
+                Ok(Box::new(stream))
+            }
+        }
+    }
+}
+
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => ip,
+        },
+    }
+}
+
+fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(_) => addr,
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+            None => addr,
+        },
+    }
+}
+
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    unbracketed.parse::<IpAddr>().ok().map(normalize_ip)
+}
+
+async fn resolve_addrs_for_tunnel(
+    tunnel: &WgTunnel,
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, WgError> {
+    if port == 0 {
+        return Err(WgError::Config("destination port must be non-zero".into()));
+    }
+    let cfg = tunnel.config();
+    if let Some(ip) = parse_ip_literal(host) {
+        if !cfg.matches_allowed_ips(ip) || !cfg.has_address_family(ip) {
+            return Err(WgError::AddressNotAllowed(ip));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let resolved = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| WgError::ResolveFailed(format!("{host}:{port}: {e}")))?;
+    let mut allowed = Vec::new();
+    let mut first_rejected = None;
+    for raw in resolved {
+        let addr = normalize_socket_addr(raw);
+        if cfg.matches_allowed_ips(addr.ip()) && cfg.has_address_family(addr.ip()) {
+            if !allowed.contains(&addr) {
+                allowed.push(addr);
+            }
+        } else if first_rejected.is_none() {
+            first_rejected = Some(addr.ip());
+        }
+    }
+    if allowed.is_empty() {
+        return match first_rejected {
+            Some(ip) => Err(WgError::AddressNotAllowed(ip)),
+            None => Err(WgError::ResolveFailed(format!(
+                "{host}:{port} resolved to no addresses"
+            ))),
+        };
+    }
+    Ok(allowed)
+}
+
+fn resolve_addrs_for_tunnel_sync(
+    tunnel: &WgTunnel,
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, WgError> {
+    if port == 0 {
+        return Err(WgError::Config("destination port must be non-zero".into()));
+    }
+    let cfg = tunnel.config();
+    if let Some(ip) = parse_ip_literal(host) {
+        if !cfg.matches_allowed_ips(ip) || !cfg.has_address_family(ip) {
+            return Err(WgError::AddressNotAllowed(ip));
+        }
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+
+    let resolved = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| WgError::ResolveFailed(format!("{host}:{port}: {e}")))?;
+    let mut allowed = Vec::new();
+    let mut first_rejected = None;
+    for raw in resolved {
+        let addr = normalize_socket_addr(raw);
+        if cfg.matches_allowed_ips(addr.ip()) && cfg.has_address_family(addr.ip()) {
+            if !allowed.contains(&addr) {
+                allowed.push(addr);
+            }
+        } else if first_rejected.is_none() {
+            first_rejected = Some(addr.ip());
+        }
+    }
+    if allowed.is_empty() {
+        return match first_rejected {
+            Some(ip) => Err(WgError::AddressNotAllowed(ip)),
+            None => Err(WgError::ResolveFailed(format!(
+                "{host}:{port} resolved to no addresses"
+            ))),
+        };
+    }
+    Ok(allowed)
+}
+
+/// Securely read a secret file (e.g. `private_key_file`, `preshared_key_file`, `config_file`).
+///
+/// Opens with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` (following symlinks so Nix / Home Manager
+/// dotfiles work), checks via `fstat` that the target is a regular file owned by the current
+/// user with no group/other permissions (`mode & 0o077 == 0`), and performs a bounded read into
+/// a zeroized buffer. Never embeds secret contents in errors.
+pub fn read_secret_file(raw_path: &str, max_bytes: usize) -> Result<Zeroizing<String>, String> {
+    let trimmed_path = raw_path.trim();
+    if trimmed_path.is_empty() {
+        return Err("secret file path cannot be empty".into());
+    }
+    if trimmed_path.contains('\0') {
+        return Err("secret file path must not contain NUL bytes".into());
+    }
+    let expanded = expand_home(trimmed_path);
+    let c_path = CString::new(expanded.as_os_str().as_bytes())
+        .map_err(|_| "secret file path contains interior NUL byte".to_owned())?;
+
+    // Intentionally omit O_NOFOLLOW so symlinked Nix / Home Manager dotfiles resolve,
+    // then verify file type and permissions atomically on the opened descriptor via fstat.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("cannot open {}: {err}", expanded.display()));
+    }
+    // SAFETY: `fd` is a newly opened, valid file descriptor owned exclusively by this function.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("cannot stat {}: {err}", expanded.display()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!("{} is not a regular file", expanded.display()));
+    }
+    let uid = unsafe { libc::geteuid() };
+    if st.st_uid != uid {
+        return Err(format!(
+            "{} must be owned by the current user",
+            expanded.display()
+        ));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        return Err(format!(
+            "{} permissions are too open (require 0600 or 0400)",
+            expanded.display()
+        ));
+    }
+    if st.st_size < 0 || (st.st_size as u64) > max_bytes as u64 {
+        return Err(format!(
+            "{} exceeds maximum size of {max_bytes} bytes",
+            expanded.display()
+        ));
+    }
+
+    let mut file = std::fs::File::from(owned);
+    let mut raw = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(st.st_size).unwrap_or(0).min(max_bytes),
+    ));
+    let mut limited = (&mut file).take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read {}: {e}", expanded.display()))?;
+    if raw.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum size of {max_bytes} bytes",
+            expanded.display()
+        ));
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| format!("{} is not valid UTF-8", expanded.display()))?;
+    let trimmed = Zeroizing::new(text.trim().to_owned());
+    if trimmed.is_empty() {
+        return Err(format!("{} is empty", expanded.display()));
+    }
+    Ok(trimmed)
+}
+
+fn parse_cidrs_csv(raw: &str, label: &str) -> Result<Vec<IpCidr>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(format!("{label}: empty CIDR entry"));
+        }
+        let cidr: IpCidr = trimmed.parse().map_err(|e| format!("{label}: {e}"))?;
+        out.push(cidr);
+    }
+    if out.is_empty() {
+        return Err(format!("{label}: missing CIDR address"));
+    }
+    Ok(out)
+}
+
+fn parse_allowed_ips_list(items: &[String], label: &str) -> Result<Vec<IpCidr>, String> {
+    if items.is_empty() {
+        return Err(format!("{label}: allowed_ips must not be empty"));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let cidr: IpCidr = item.trim().parse().map_err(|e| format!("{label}: {e}"))?;
+        out.push(cidr);
+    }
+    Ok(out)
+}
+
+fn default_allowed_ips() -> Vec<IpCidr> {
+    vec![
+        "0.0.0.0/0".parse().expect("valid IPv4 default CIDR"),
+        "::/0".parse().expect("valid IPv6 default CIDR"),
+    ]
+}
+
+fn clamp_mtu(mtu: u16, label: &str) -> Result<u16, String> {
+    if mtu == 0 {
+        return Err(format!("{label}: MTU must be non-zero"));
+    }
+    Ok(mtu.clamp(WG_MIN_MTU, WG_MAX_MTU))
+}
+
+fn keepalive_from_secs(secs: u16) -> Option<u16> {
+    if secs == 0 { None } else { Some(secs) }
+}
+
+/// Resolve a `thurm-config` [`WireGuardConfig`] profile (loading any secret files securely) into
+/// a validated [`WgConfig`].
+pub fn resolve_wg_config(name: &str, cfg: &WireGuardConfig) -> Result<WgConfig, String> {
+    thurm_config::validate_wireguard_profile(name, cfg)?;
+    let label = format!("wireguard.{name}");
+
+    let private_key_override = match (&cfg.private_key, &cfg.private_key_file) {
+        (Some(inline), None) => {
+            Some(SecretKey::from_base64(inline.expose()).map_err(|e| format!("{label}: {e}"))?)
+        }
+        (None, Some(path)) => {
+            let contents = read_secret_file(path, MAX_KEY_FILE_BYTES)?;
+            Some(SecretKey::from_base64(&contents).map_err(|e| format!("{label}: {e}"))?)
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{label}: specify either private_key or private_key_file"
+            ));
+        }
+    };
+
+    let preshared_key_override = match (&cfg.preshared_key, &cfg.preshared_key_file) {
+        (Some(inline), None) => {
+            Some(SecretKey::from_base64(inline.expose()).map_err(|e| format!("{label}: {e}"))?)
+        }
+        (None, Some(path)) => {
+            let contents = read_secret_file(path, MAX_KEY_FILE_BYTES)?;
+            Some(SecretKey::from_base64(&contents).map_err(|e| format!("{label}: {e}"))?)
+        }
+        (None, None) => None,
+        (Some(_), Some(_)) => {
+            return Err(format!(
+                "{label}: specify either preshared_key or preshared_key_file"
+            ));
+        }
+    };
+
+    let mut resolved = if let Some(config_file) = &cfg.config_file {
+        let conf_text = read_secret_file(config_file, MAX_CONF_BYTES)?;
+        let mut base = WgConfig::from_wg_quick(&conf_text).map_err(|e| format!("{label}: {e}"))?;
+        if let Some(sk) = private_key_override {
+            base.private_key = sk;
+        }
+        if let Some(psk) = preshared_key_override {
+            base.peer.preshared_key = Some(psk);
+        }
+        if let Some(ep) = &cfg.endpoint {
+            base.peer.endpoint = WgEndpoint::parse(ep).map_err(|e| format!("{label}: {e}"))?;
+        }
+        if let Some(pk) = &cfg.server_public_key {
+            base.peer.public_key =
+                PublicKey::from_base64(pk).map_err(|e| format!("{label}: {e}"))?;
+        }
+        if let Some(addr) = &cfg.address {
+            base.addresses = parse_cidrs_csv(addr, &label)?;
+        }
+        if let Some(mtu) = cfg.mtu {
+            base.mtu = clamp_mtu(mtu, &label)?;
+        }
+        if let Some(ka) = cfg.persistent_keepalive_secs {
+            base.peer.persistent_keepalive = keepalive_from_secs(ka);
+        }
+        if let Some(ips) = &cfg.allowed_ips {
+            base.peer.allowed_ips = parse_allowed_ips_list(ips, &label)?;
+        }
+        base
+    } else {
+        let private_key =
+            private_key_override.ok_or_else(|| format!("{label}: missing private key"))?;
+        let public_key = cfg
+            .server_public_key
+            .as_deref()
+            .ok_or_else(|| format!("{label}: missing server_public_key"))
+            .and_then(|s| PublicKey::from_base64(s).map_err(|e| format!("{label}: {e}")))?;
+        let endpoint = cfg
+            .endpoint
+            .as_deref()
+            .ok_or_else(|| format!("{label}: missing endpoint"))
+            .and_then(|s| WgEndpoint::parse(s).map_err(|e| format!("{label}: {e}")))?;
+        let addresses = cfg
+            .address
+            .as_deref()
+            .ok_or_else(|| format!("{label}: missing address"))
+            .and_then(|s| parse_cidrs_csv(s, &label))?;
+        let mtu = match cfg.mtu {
+            Some(m) => clamp_mtu(m, &label)?,
+            None => WG_DEFAULT_MTU,
+        };
+        let persistent_keepalive = match cfg.persistent_keepalive_secs {
+            Some(secs) => keepalive_from_secs(secs),
+            None => Some(WG_DEFAULT_KEEPALIVE_SECS),
+        };
+        let allowed_ips = match &cfg.allowed_ips {
+            Some(ips) => parse_allowed_ips_list(ips, &label)?,
+            None => default_allowed_ips(),
+        };
+        WgConfig {
+            private_key,
+            addresses,
+            mtu,
+            dns: Vec::new(),
+            peer: WgPeerConfig {
+                public_key,
+                preshared_key: preshared_key_override,
+                endpoint,
+                allowed_ips,
+                persistent_keepalive,
+            },
+        }
+    };
+
+    resolved.validate().map_err(|e| format!("{label}: {e}"))?;
+    if resolved.peer.persistent_keepalive.is_none()
+        && cfg.config_file.is_none()
+        && cfg.persistent_keepalive_secs.is_none()
+    {
+        resolved.peer.persistent_keepalive = Some(WG_DEFAULT_KEEPALIVE_SECS);
+    }
+    Ok(resolved)
+}
+
+/// Inline WireGuard specification passed from mobile / JSON callers (no filesystem paths).
+#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+pub struct WireGuardSpec {
+    /// Optional profile name used to share a pooled [`WgTunnel`] across connections.
+    pub profile: Option<String>,
+    /// Optional `wg-quick` `.conf` document (secrets redacted in `Debug`, zeroized on drop).
+    #[serde(alias = "wg_quick")]
+    pub conf: Option<RedactedSecret>,
+    pub endpoint: Option<String>,
+    pub server_public_key: Option<String>,
+    pub private_key: Option<RedactedSecret>,
+    pub preshared_key: Option<RedactedSecret>,
+    #[serde(alias = "client_ip")]
+    pub address: Option<String>,
+    pub mtu: Option<u16>,
+    #[serde(alias = "persistent_keepalive")]
+    pub persistent_keepalive_secs: Option<u16>,
+    pub allowed_ips: Option<Vec<String>>,
+}
+
+impl fmt::Debug for WireGuardSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WireGuardSpec")
+            .field("profile", &self.profile)
+            .field("conf", &self.conf.as_ref().map(|_| "[REDACTED]"))
+            .field("endpoint", &self.endpoint)
+            .field("server_public_key", &self.server_public_key)
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "preshared_key",
+                &self.preshared_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("address", &self.address)
+            .field("mtu", &self.mtu)
+            .field("persistent_keepalive_secs", &self.persistent_keepalive_secs)
+            .field("allowed_ips", &self.allowed_ips)
+            .finish()
+    }
+}
+
+impl WireGuardSpec {
+    /// Validate and resolve this specification into a [`WgConfig`].
+    pub fn resolve(&self) -> Result<WgConfig, String> {
+        let label = "wireguard";
+        let cfg = if let Some(conf) = &self.conf {
+            let mut base =
+                WgConfig::from_wg_quick(conf.expose()).map_err(|e| format!("{label}: {e}"))?;
+            if let Some(ep) = &self.endpoint {
+                base.peer.endpoint = WgEndpoint::parse(ep).map_err(|e| format!("{label}: {e}"))?;
+            }
+            if let Some(pk) = &self.server_public_key {
+                base.peer.public_key =
+                    PublicKey::from_base64(pk).map_err(|e| format!("{label}: {e}"))?;
+            }
+            if let Some(sk) = &self.private_key {
+                base.private_key =
+                    SecretKey::from_base64(sk.expose()).map_err(|e| format!("{label}: {e}"))?;
+            }
+            if let Some(psk) = &self.preshared_key {
+                base.peer.preshared_key = Some(
+                    SecretKey::from_base64(psk.expose()).map_err(|e| format!("{label}: {e}"))?,
+                );
+            }
+            if let Some(addr) = &self.address {
+                base.addresses = parse_cidrs_csv(addr, label)?;
+            }
+            if let Some(mtu) = self.mtu {
+                base.mtu = clamp_mtu(mtu, label)?;
+            }
+            if let Some(ka) = self.persistent_keepalive_secs {
+                base.peer.persistent_keepalive = keepalive_from_secs(ka);
+            }
+            if let Some(ips) = &self.allowed_ips {
+                base.peer.allowed_ips = parse_allowed_ips_list(ips, label)?;
+            }
+            base
+        } else {
+            let private_key = self
+                .private_key
+                .as_ref()
+                .ok_or_else(|| "wireguard: missing private_key".to_owned())
+                .and_then(|s| {
+                    SecretKey::from_base64(s.expose()).map_err(|e| format!("{label}: {e}"))
+                })?;
+            let public_key = self
+                .server_public_key
+                .as_deref()
+                .ok_or_else(|| "wireguard: missing server_public_key".to_owned())
+                .and_then(|s| PublicKey::from_base64(s).map_err(|e| format!("{label}: {e}")))?;
+            let preshared_key = match &self.preshared_key {
+                Some(s) => {
+                    Some(SecretKey::from_base64(s.expose()).map_err(|e| format!("{label}: {e}"))?)
+                }
+                None => None,
+            };
+            let endpoint = self
+                .endpoint
+                .as_deref()
+                .ok_or_else(|| "wireguard: missing endpoint".to_owned())
+                .and_then(|s| WgEndpoint::parse(s).map_err(|e| format!("{label}: {e}")))?;
+            let addresses = self
+                .address
+                .as_deref()
+                .ok_or_else(|| "wireguard: missing address".to_owned())
+                .and_then(|s| parse_cidrs_csv(s, label))?;
+            let mtu = match self.mtu {
+                Some(m) => clamp_mtu(m, label)?,
+                None => WG_DEFAULT_MTU,
+            };
+            let persistent_keepalive = match self.persistent_keepalive_secs {
+                Some(secs) => keepalive_from_secs(secs),
+                None => Some(WG_DEFAULT_KEEPALIVE_SECS),
+            };
+            let allowed_ips = match &self.allowed_ips {
+                Some(ips) => parse_allowed_ips_list(ips, label)?,
+                None => default_allowed_ips(),
+            };
+            WgConfig {
+                private_key,
+                addresses,
+                mtu,
+                dns: Vec::new(),
+                peer: WgPeerConfig {
+                    public_key,
+                    preshared_key,
+                    endpoint,
+                    allowed_ips,
+                    persistent_keepalive,
+                },
+            }
+        };
+        cfg.validate().map_err(|e| format!("{label}: {e}"))?;
+        Ok(cfg)
+    }
+
+    /// Pool key used by [`WgPool`]. Never includes key material.
+    pub fn pool_key(&self, resolved: &WgConfig) -> String {
+        if let Some(profile) = self.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return format!("profile:{profile}");
+        }
+        let fp = config_fingerprint(resolved);
+        let mut hex = String::with_capacity(32);
+        for b in &fp[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{b:02x}");
+        }
+        format!("anon:{hex}")
+    }
+}
+
+/// Parse either a JSON [`WireGuardSpec`] or a raw `wg-quick` `.conf` document.
+pub fn resolve_wg_input(input: &str) -> Result<WgConfig, String> {
+    let trimmed = input.trim();
+    if trimmed.starts_with('{') {
+        let spec: WireGuardSpec =
+            serde_json::from_str(trimmed).map_err(|e| format!("wireguard JSON: {e}"))?;
+        spec.resolve()
+    } else {
+        WgConfig::from_wg_quick(input).map_err(|e| format!("wireguard: {e}"))
+    }
+}
+
+/// Cryptographic digest of a [`WgConfig`] used to detect profile changes without keeping raw keys
+/// in pool comparison state.
+pub fn config_fingerprint(cfg: &WgConfig) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(cfg.private_key.as_bytes());
+    h.update([0u8]);
+    h.update(cfg.peer.public_key.as_bytes());
+    h.update([0u8]);
+    match &cfg.peer.preshared_key {
+        Some(psk) => {
+            h.update([1u8]);
+            h.update(psk.as_bytes());
+        }
+        None => h.update([0u8]),
+    }
+    h.update(cfg.mtu.to_le_bytes());
+    match cfg.peer.persistent_keepalive {
+        Some(ka) => {
+            h.update([1u8]);
+            h.update(ka.to_le_bytes());
+        }
+        None => h.update([0u8]),
+    }
+    let ep = cfg.peer.endpoint.to_string();
+    h.update((ep.len() as u64).to_le_bytes());
+    h.update(ep.as_bytes());
+    h.update((cfg.addresses.len() as u64).to_le_bytes());
+    for cidr in &cfg.addresses {
+        let s = cidr.to_string();
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.update((cfg.peer.allowed_ips.len() as u64).to_le_bytes());
+    for cidr in &cfg.peer.allowed_ips {
+        let s = cidr.to_string();
+        h.update((s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    h.finalize().into()
+}
+
+struct PooledTunnel {
+    tunnel: Arc<WgTunnel>,
+    fingerprint: [u8; 32],
+    last_used: Instant,
+}
+
+struct PoolInner {
+    tunnels: HashMap<String, PooledTunnel>,
+    in_flight: HashSet<String>,
+    stop: bool,
+    reaper_started: bool,
+}
+
+struct PoolState {
+    inner: Mutex<PoolInner>,
+    cv: Condvar,
+    idle_ttl: Duration,
+}
+
+/// Shared pool of active [`WgTunnel`] instances keyed by WireGuard profile name.
+///
+/// Reuses one WireGuard tunnel across multiple panes, reconnects, and SSH/direct channels,
+/// detects configuration changes via [`config_fingerprint`], and tears down idle tunnels after
+/// `idle_ttl` (or explicitly on reload/disconnect).
+pub struct WgPool {
+    state: Arc<PoolState>,
+    reaper: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Default for WgPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WgPool {
+    /// Global shared pool used by desktop supervisors and mobile connections.
+    pub fn shared() -> &'static Self {
+        static POOL: std::sync::OnceLock<WgPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(WgPool::new)
+    }
+
+    pub fn new() -> Self {
+        Self::with_idle_ttl(DEFAULT_POOL_IDLE_TTL)
+    }
+
+    pub fn with_idle_ttl(idle_ttl: Duration) -> Self {
+        Self {
+            state: Arc::new(PoolState {
+                inner: Mutex::new(PoolInner {
+                    tunnels: HashMap::new(),
+                    in_flight: HashSet::new(),
+                    stop: false,
+                    reaper_started: false,
+                }),
+                cv: Condvar::new(),
+                idle_ttl,
+            }),
+            reaper: Mutex::new(None),
+        }
+    }
+
+    fn ensure_reaper(&self) {
+        let mut handle_slot = self.reaper.lock();
+        if handle_slot.is_some() {
+            return;
+        }
+        {
+            let mut inner = self.state.inner.lock();
+            if inner.stop || inner.reaper_started {
+                return;
+            }
+            inner.reaper_started = true;
+        }
+        let state = Arc::clone(&self.state);
+        let tick = (state.idle_ttl / 2).clamp(Duration::from_millis(20), Duration::from_secs(15));
+        match std::thread::Builder::new()
+            .name("thurm-wg-pool-reaper".into())
+            .spawn(move || {
+                let mut guard = state.inner.lock();
+                while !guard.stop {
+                    let _ = state.cv.wait_for(&mut guard, tick);
+                    if guard.stop {
+                        break;
+                    }
+                    let evicted = take_idle_locked(&mut guard, state.idle_ttl);
+                    drop(guard);
+                    drop(evicted);
+                    guard = state.inner.lock();
+                }
+            }) {
+            Ok(h) => *handle_slot = Some(h),
+            Err(e) => {
+                log::warn!("cannot start WireGuard pool reaper thread: {e}");
+                self.state.inner.lock().reaper_started = false;
+            }
+        }
+    }
+
+    /// Borrow an existing live [`WgTunnel`] matching `config`, or connect a fresh one.
+    ///
+    /// Never holds the pool mutex across `WgTunnel::connect` or tunnel teardown.
+    pub fn get_or_connect(
+        &self,
+        profile_key: &str,
+        config: WgConfig,
+    ) -> Result<Arc<WgTunnel>, WgError> {
+        let fp = config_fingerprint(&config);
+        let mut stale_to_drop: Vec<Arc<WgTunnel>> = Vec::new();
+        {
+            let mut guard = self.state.inner.lock();
+            loop {
+                stale_to_drop.extend(take_idle_locked(&mut guard, self.state.idle_ttl));
+                if let Some(entry) = guard.tunnels.get_mut(profile_key) {
+                    if entry.fingerprint == fp && entry.tunnel.is_alive() {
+                        entry.last_used = Instant::now();
+                        let tunnel = Arc::clone(&entry.tunnel);
+                        drop(guard);
+                        drop(stale_to_drop);
+                        return Ok(tunnel);
+                    }
+                    if !guard.in_flight.contains(profile_key)
+                        && let Some(old) = guard.tunnels.remove(profile_key)
+                    {
+                        stale_to_drop.push(old.tunnel);
+                    }
+                }
+                if !guard.in_flight.contains(profile_key) {
+                    guard.in_flight.insert(profile_key.to_owned());
+                    break;
+                }
+                self.state.cv.wait(&mut guard);
+            }
+        }
+        drop(stale_to_drop);
+
+        struct InFlightGuard<'a> {
+            state: &'a PoolState,
+            key: String,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                let mut guard = self.state.inner.lock();
+                guard.in_flight.remove(&self.key);
+                self.state.cv.notify_all();
+            }
+        }
+        let _flight = InFlightGuard {
+            state: &self.state,
+            key: profile_key.to_owned(),
+        };
+
+        let tunnel = Arc::new(WgTunnel::connect(config)?);
+        let mut replaced = None;
+        {
+            let mut guard = self.state.inner.lock();
+            if !guard.stop {
+                replaced = guard
+                    .tunnels
+                    .insert(
+                        profile_key.to_owned(),
+                        PooledTunnel {
+                            tunnel: Arc::clone(&tunnel),
+                            fingerprint: fp,
+                            last_used: Instant::now(),
+                        },
+                    )
+                    .map(|p| p.tunnel);
+            }
+        }
+        drop(replaced);
+        self.ensure_reaper();
+        Ok(tunnel)
+    }
+
+    /// Evict tunnels that have no external holders (`strong_count == 1`) and have been idle for
+    /// at least `idle_ttl`. Returns the count evicted.
+    pub fn evict_idle(&self) -> usize {
+        let evicted = {
+            let mut guard = self.state.inner.lock();
+            take_idle_locked(&mut guard, self.state.idle_ttl)
+        };
+        let n = evicted.len();
+        drop(evicted);
+        n
+    }
+
+    /// Remove `profile_key` from the pool and drop it outside the lock. Returns `true` if present.
+    pub fn invalidate(&self, profile_key: &str) -> bool {
+        let removed = {
+            let mut guard = self.state.inner.lock();
+            guard.tunnels.remove(profile_key).map(|p| p.tunnel)
+        };
+        let existed = removed.is_some();
+        drop(removed);
+        existed
+    }
+
+    /// Retain only profile keys listed in `keep` (matched either directly or as `profile:<name>`),
+    /// dropping any removed tunnels outside the lock.
+    pub fn retain_profiles(&self, keep: &[&str]) {
+        let removed: Vec<Arc<WgTunnel>> = {
+            let mut guard = self.state.inner.lock();
+            let mut dropped = Vec::new();
+            let keys: Vec<String> = guard.tunnels.keys().cloned().collect();
+            for k in keys {
+                let bare = k.strip_prefix("profile:").unwrap_or(&k);
+                if !keep.contains(&k.as_str())
+                    && !keep.contains(&bare)
+                    && let Some(old) = guard.tunnels.remove(&k)
+                {
+                    dropped.push(old.tunnel);
+                }
+            }
+            dropped
+        };
+        drop(removed);
+    }
+
+    /// Remove and drop all pooled tunnels outside the lock.
+    pub fn clear(&self) {
+        let removed: Vec<Arc<WgTunnel>> = {
+            let mut guard = self.state.inner.lock();
+            guard.tunnels.drain().map(|(_, p)| p.tunnel).collect()
+        };
+        drop(removed);
+    }
+
+    /// Current number of cached tunnels in the pool.
+    pub fn len(&self) -> usize {
+        self.state.inner.lock().tunnels.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Drop for WgPool {
+    fn drop(&mut self) {
+        let drained: Vec<Arc<WgTunnel>> = {
+            let mut guard = self.state.inner.lock();
+            guard.stop = true;
+            self.state.cv.notify_all();
+            guard.tunnels.drain().map(|(_, p)| p.tunnel).collect()
+        };
+        if let Some(handle) = self.reaper.lock().take() {
+            let _ = handle.join();
+        }
+        drop(drained);
+    }
+}
+
+fn take_idle_locked(guard: &mut PoolInner, idle_ttl: Duration) -> Vec<Arc<WgTunnel>> {
+    let now = Instant::now();
+    let mut stale_keys = Vec::new();
+    for (k, entry) in &guard.tunnels {
+        if !entry.tunnel.is_alive()
+            || (Arc::strong_count(&entry.tunnel) == 1
+                && now.saturating_duration_since(entry.last_used) >= idle_ttl)
+        {
+            stale_keys.push(k.clone());
+        }
+    }
+    stale_keys
+        .into_iter()
+        .filter_map(|k| guard.tunnels.remove(&k).map(|p| p.tunnel))
+        .collect()
+}
+
+/// Loopback TCP bridge forwarding accepted `127.0.0.1:<ephemeral>` connections to a fixed
+/// destination `SocketAddr` through an active [`WgTunnel`].
+///
+/// Used on desktop so the system `ssh` binary (and `git` over `GIT_SSH_COMMAND`) can reach hosts
+/// inside a userspace WireGuard tunnel while preserving `~/.ssh/config`, SSH agents, and `known_hosts`.
+pub struct WgTcpBridge {
+    local_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    shutdown_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WgTcpBridge {
+    /// Start a loopback TCP bridge on `127.0.0.1:0` forwarding to `remote_addr` through `tunnel`.
+    pub fn start(tunnel: Arc<WgTunnel>, remote_addr: SocketAddr) -> Result<Self, WgError> {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        std_listener.set_nonblocking(true)?;
+        let local_addr = std_listener.local_addr()?;
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_name("thurm-wg-bridge")
+            .enable_all()
+            .build()
+            .map_err(WgError::Io)?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let thread_stop = Arc::clone(&stop);
+
+        let thread = std::thread::Builder::new()
+            .name("thurm-wg-bridge-accept".into())
+            .spawn(move || {
+                let active_conns = Arc::new(AtomicUsize::new(0));
+                rt.block_on(async move {
+                    let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
+                        return;
+                    };
+                    loop {
+                        if thread_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => {
+                                break;
+                            }
+                            accepted = listener.accept() => {
+                                let Ok((mut local, peer)) = accepted else {
+                                    break;
+                                };
+                                if !peer.ip().is_loopback() {
+                                    continue;
+                                }
+                                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                                if prev >= MAX_BRIDGE_CONNS {
+                                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                                    continue;
+                                }
+                                let _ = local.set_nodelay(true);
+                                let tunnel = Arc::clone(&tunnel);
+                                let conns = Arc::clone(&active_conns);
+                                let mut conn_shutdown = shutdown_rx.clone();
+                                tokio::spawn(async move {
+                                    struct ConnGuard(Arc<AtomicUsize>);
+                                    impl Drop for ConnGuard {
+                                        fn drop(&mut self) {
+                                            self.0.fetch_sub(1, Ordering::AcqRel);
+                                        }
+                                    }
+                                    let _guard = ConnGuard(conns);
+                                    if let Ok(mut wg_stream) =
+                                        tunnel.connect_tcp(remote_addr, BRIDGE_CONNECT_TIMEOUT).await
+                                    {
+                                        tokio::select! {
+                                            _ = conn_shutdown.changed() => {}
+                                            _ = tokio::io::copy_bidirectional(&mut local, &mut wg_stream) => {}
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                });
+                rt.shutdown_background();
+            })
+            .map_err(|e| {
+                stop.store(true, Ordering::Release);
+                WgError::Io(e)
+            })?;
+
+        Ok(Self {
+            local_addr,
+            stop,
+            shutdown_tx: Mutex::new(Some(shutdown_tx)),
+            thread: Some(thread),
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn local_port(&self) -> u16 {
+        self.local_addr.port()
+    }
+}
+
+impl Drop for WgTcpBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(tx) = self.shutdown_tx.lock().take() {
+            let _ = tx.send(true);
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn parse_effective_ssh_endpoint(effective: &str) -> (Option<String>, Option<u16>) {
+    let mut hostname = None;
+    let mut port = None;
+    for line in effective.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(k) = parts.next() else {
+            continue;
+        };
+        let Some(v) = parts.next() else {
+            continue;
+        };
+        if k.eq_ignore_ascii_case("hostname") && hostname.is_none() {
+            hostname = Some(v.to_owned());
+        } else if k.eq_ignore_ascii_case("port") && port.is_none() {
+            port = v.parse::<u16>().ok().filter(|&p| p > 0);
+        }
+    }
+    (hostname, port)
+}
+
+fn fallback_host_port_from_target(target: &str) -> (String, u16) {
+    let authority = target
+        .strip_prefix("ssh://")
+        .map(|rest| rest.split('/').next().unwrap_or(rest))
+        .unwrap_or(target);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if let Some(rest) = host_port.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(22);
+        return (host.to_owned(), port);
+    }
+    if let Some((host, p)) = host_port.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = p.parse::<u16>()
+        && port > 0
+    {
+        return (host.to_owned(), port);
+    }
+    (host_port.to_owned(), 22)
+}
+
+/// Rewrite `ssh` to dial through a local [`WgTcpBridge`] backed by `tunnel`, preserving `known_hosts`
+/// verification against the resolved target hostname (`HostKeyAlias`) and rejecting disallowed
+/// SSH forwards (`RemoteForward` / `DynamicForward`).
+pub fn ssh_over_wireguard(
+    ssh: &Ssh,
+    tunnel: Arc<WgTunnel>,
+) -> Result<(Ssh, WgTcpBridge), SshError> {
+    let effective = ssh.effective_config()?;
+    check_forwards(&effective).map_err(SshError::Attention)?;
+
+    let (eff_host, eff_port) = parse_effective_ssh_endpoint(&effective);
+    let (fb_host, fb_port) = fallback_host_port_from_target(&ssh.target);
+    let remote_host = eff_host.unwrap_or(fb_host);
+    let remote_port = eff_port.unwrap_or(fb_port);
+    if remote_host.is_empty()
+        || remote_host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '\\')
+    {
+        return Err(SshError::Attention(format!(
+            "invalid resolved ssh hostname {remote_host:?}"
+        )));
+    }
+
+    let addrs = resolve_addrs_for_tunnel_sync(&tunnel, &remote_host, remote_port).map_err(|e| {
+        match e {
+            WgError::AddressNotAllowed(_) | WgError::Config(_) => SshError::Attention(e.to_string()),
+            other => SshError::Transient(other.to_string()),
+        }
+    })?;
+    let remote_addr = addrs[0];
+    let bridge = WgTcpBridge::start(tunnel, remote_addr).map_err(|e| match e {
+        WgError::Config(_) | WgError::AddressNotAllowed(_) => SshError::Attention(e.to_string()),
+        other => SshError::Transient(other.to_string()),
+    })?;
+
+    let mut bridged = ssh.clone();
+    let mut prefix = vec![
+        "-o".to_owned(),
+        "HostName=127.0.0.1".to_owned(),
+        "-o".to_owned(),
+        format!("Port={}", bridge.local_port()),
+        "-o".to_owned(),
+        format!("HostKeyAlias={remote_host}"),
+        "-o".to_owned(),
+        "CheckHostIP=no".to_owned(),
+    ];
+    prefix.extend(bridged.extra);
+    bridged.extra = prefix;
+    Ok((bridged, bridge))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    fn temp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("thurm-wg-remote-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn secret_file_reads_0600_and_symlinked_nix_style_but_rejects_bad_modes() {
+        let dir = temp_dir("secret-files");
+        let real_key = dir.join("nix-store-secret.key");
+        let priv_b64 = BASE64.encode(SecretKey::generate().as_bytes());
+        std::fs::write(&real_key, format!("{priv_b64}\n")).unwrap();
+        std::fs::set_permissions(&real_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let link_key = dir.join("wg-home.key");
+        std::os::unix::fs::symlink(&real_key, &link_key).unwrap();
+        let read = read_secret_file(link_key.to_str().unwrap(), MAX_KEY_FILE_BYTES).unwrap();
+        assert_eq!(read.as_str(), priv_b64);
+
+        // 0644 must be rejected fail-closed.
+        let world_readable = dir.join("open.key");
+        std::fs::write(&world_readable, &priv_b64).unwrap();
+        std::fs::set_permissions(&world_readable, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = read_secret_file(world_readable.to_str().unwrap(), MAX_KEY_FILE_BYTES).unwrap_err();
+        assert!(err.contains("permissions are too open"), "{err}");
+        assert!(!err.contains(&priv_b64));
+
+        // Directory must be rejected.
+        let sub = dir.join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(read_secret_file(sub.to_str().unwrap(), MAX_KEY_FILE_BYTES).is_err());
+
+        // Oversized file must be rejected.
+        let big = dir.join("big.key");
+        std::fs::write(&big, "A".repeat(MAX_KEY_FILE_BYTES + 10)).unwrap();
+        std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(read_secret_file(big.to_str().unwrap(), MAX_KEY_FILE_BYTES).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_wg_config_merges_wg_quick_with_toml_overrides() {
+        let dir = temp_dir("wg-quick-merge");
+        let conf_path = dir.join("home.conf");
+        let priv_key = SecretKey::generate();
+        let peer_pub = SecretKey::generate().public_key();
+        let priv_b64 = BASE64.encode(priv_key.as_bytes());
+        let conf = format!(
+            "[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.66.66.2/24\nMTU = 1360\n\
+             [Peer]\nPublicKey = {}\nEndpoint = 127.0.0.1:51820\nAllowedIPs = 10.66.66.0/24\n",
+            peer_pub.to_base64()
+        );
+        std::fs::write(&conf_path, conf).unwrap();
+        std::fs::set_permissions(&conf_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let toml_cfg = WireGuardConfig {
+            config_file: Some(conf_path.display().to_string()),
+            mtu: Some(1400),
+            persistent_keepalive_secs: Some(30),
+            ..Default::default()
+        };
+        let resolved = resolve_wg_config("home", &toml_cfg).unwrap();
+        assert_eq!(resolved.mtu, 1400);
+        assert_eq!(resolved.peer.persistent_keepalive, Some(30));
+        assert_eq!(resolved.private_key.as_bytes(), priv_key.as_bytes());
+        assert_eq!(resolved.peer.public_key, peer_pub);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_reuses_tunnel_evicts_idle_and_replaces_on_config_change() {
+        let key_b = SecretKey::generate();
+        let pub_b = key_b.public_key();
+        let key_a = SecretKey::generate();
+        let pub_a = key_a.public_key();
+
+        let cfg_b = WgConfig {
+            private_key: key_b,
+            addresses: vec!["10.66.66.1/24".parse().unwrap()],
+            mtu: 1280,
+            dns: vec![],
+            peer: WgPeerConfig {
+                public_key: pub_a,
+                preshared_key: None,
+                endpoint: WgEndpoint::Ip("127.0.0.1:1".parse().unwrap()),
+                allowed_ips: vec!["10.66.66.2/32".parse().unwrap()],
+                persistent_keepalive: None,
+            },
+        };
+        let peer_b = WgTunnel::connect(cfg_b).unwrap();
+
+        let cfg_a1 = WgConfig {
+            private_key: key_a,
+            addresses: vec!["10.66.66.2/24".parse().unwrap()],
+            mtu: 1280,
+            dns: vec![],
+            peer: WgPeerConfig {
+                public_key: pub_b,
+                preshared_key: None,
+                endpoint: WgEndpoint::Ip(peer_b.local_udp_addr()),
+                allowed_ips: vec!["10.66.66.1/32".parse().unwrap()],
+                persistent_keepalive: None,
+            },
+        };
+        let mut cfg_a2 = cfg_a1.clone();
+        cfg_a2.mtu = 1380;
+
+        let pool = WgPool::with_idle_ttl(Duration::from_millis(40));
+        let t1 = pool.get_or_connect("home", cfg_a1.clone()).unwrap();
+        let t2 = pool.get_or_connect("home", cfg_a1).unwrap();
+        assert!(Arc::ptr_eq(&t1, &t2), "same profile must reuse Arc<WgTunnel>");
+        assert_eq!(pool.len(), 1);
+
+        // Changing MTU triggers replacement on next borrow.
+        let t3 = pool.get_or_connect("home", cfg_a2).unwrap();
+        assert!(!Arc::ptr_eq(&t1, &t3), "changed config must replace tunnel");
+        drop(t1);
+        drop(t2);
+
+        // While external holder `t3` exists, idle eviction must keep it.
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(pool.evict_idle(), 0);
+        assert_eq!(pool.len(), 1);
+
+        // Once all external holders drop, idle eviction tears it down.
+        drop(t3);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn tcp_dialer_and_bridge_carry_traffic_over_real_wireguard_pair() {
+        let (peer_a, peer_b) = thurm_wg::testing::make_peer_pair(1280);
+        let peer_a = Arc::new(peer_a);
+
+        // 1. Test async TcpDialer directly.
+        let listener1 = peer_b.bind_listener(2301).unwrap();
+        let srv1 = tokio::task::spawn_blocking(move || {
+            let mut s = listener1.accept(Duration::from_secs(5)).unwrap();
+            let mut buf = [0u8; 4];
+            s.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"ping");
+            s.write_all(b"pong").unwrap();
+            s.flush().unwrap();
+        });
+
+        let dialer = TcpDialer::WireGuard(Arc::clone(&peer_a));
+        let mut stream = dialer
+            .connect("10.66.66.1", 2301, Duration::from_secs(5))
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut stream, b"ping")
+            .await
+            .unwrap();
+        tokio::io::AsyncWriteExt::flush(&mut stream).await.unwrap();
+        let mut reply = [0u8; 4];
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut reply)
+            .await
+            .unwrap();
+        assert_eq!(&reply, b"pong");
+        srv1.await.unwrap();
+
+        // Disallowed destination fails closed.
+        let disallowed = dialer
+            .connect("8.8.8.8", 22, Duration::from_secs(1))
+            .await;
+        assert!(matches!(disallowed, Err(WgError::AddressNotAllowed(_))));
+
+        // 2. Test WgTcpBridge carrying std::net::TcpStream traffic into the tunnel.
+        let listener2 = peer_b.bind_listener(2302).unwrap();
+        let srv2 = tokio::task::spawn_blocking(move || {
+            let mut s = listener2.accept(Duration::from_secs(5)).unwrap();
+            let mut buf = [0u8; 6];
+            s.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, b"bridge");
+            s.write_all(b"bridge-ok").unwrap();
+            s.flush().unwrap();
+            peer_b
+        });
+
+        let bridge = WgTcpBridge::start(
+            Arc::clone(&peer_a),
+            "10.66.66.1:2302".parse().unwrap(),
+        )
+        .unwrap();
+        let mut local_tcp = std::net::TcpStream::connect(bridge.local_addr()).unwrap();
+        local_tcp.write_all(b"bridge").unwrap();
+        local_tcp.flush().unwrap();
+        let mut out = [0u8; 9];
+        local_tcp.read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"bridge-ok");
+
+        drop(local_tcp);
+        drop(bridge);
+        let _peer_b = srv2.await.unwrap();
+    }
+}

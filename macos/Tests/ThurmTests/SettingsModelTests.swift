@@ -419,5 +419,8 @@ final class RemoteStatusTests: XCTestCase {
         let tailnet = RemoteStatus(json: JSON.decode(#"{"name": "bastion", "transport": "tailnet", "via": "node"}"#))
         XCTAssertEqual(tailnet?.via, "node")
         XCTAssertEqual(tailnet?.transportLabel, "Tailscale, through Thurm's own node")
+        let wg = RemoteStatus(json: JSON.decode(#"{"name": "unifi", "transport": "wireguard"}"#))
+        XCTAssertEqual(wg?.transport, "wireguard")
+        XCTAssertEqual(wg?.transportLabel, "WireGuard")
     }
 }
