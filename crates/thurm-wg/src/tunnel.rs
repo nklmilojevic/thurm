@@ -1122,17 +1122,17 @@ fn process_commands(
                     shared.notify.notify_all();
                     continue;
                 }
-                shared.state.lock().listener_bound = true;
-                shared.notify.notify_all();
                 let handle = sockets.add(tcp);
                 active_sockets.push(ActiveSocket {
                     handle,
-                    shared,
+                    shared: Arc::clone(&shared),
                     local_port: port,
                     linger_deadline: None,
                     aborted: false,
                     abort_polls: 0,
                 });
+                shared.state.lock().listener_bound = true;
+                shared.notify.notify_all();
             }
         }
     }
@@ -1432,7 +1432,7 @@ fn pump_sockets(
         }
 
         if io.was_connected && state == TcpState::Closed {
-            if !io.remote_closed {
+            if !io.remote_closed && !sock.may_recv() {
                 if io.peer_fin_seen {
                     io.remote_closed = true;
                 } else {
