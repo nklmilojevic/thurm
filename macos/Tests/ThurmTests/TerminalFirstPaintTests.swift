@@ -677,4 +677,70 @@ final class TerminalFirstPaintTests: XCTestCase {
         XCTAssertTrue(view.accessibilitySnapshot.isGenerationInvalidatedForTesting,
                       "resubscribe must invalidate cached generation so a fresh FFI connection restarting at generation 1 is never skipped")
     }
+
+    func testWindowOcclusionBecomingVisibleWithoutPriorHiddenEdgeStillPresentsFreshDrawable() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(110))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        view.accessibilitySnapshot.show(lines: Array(repeating: "idle-agent", count: view.rows), cols: view.cols)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        let before = layer.presentCount
+        XCTAssertGreaterThan(before, 0)
+
+        // Even if macOS coalesced the non-visible occlusion edge (Space switch / notification
+        // activation), receiving didChangeOcclusionState with .visible must clear lastDrawnStamp
+        // and mark the view dirty so the next render presents a fresh drawable.
+        window.mockOcclusionState = [.visible]
+        NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        XCTAssertTrue(view.needsRender)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, before + 1)
+    }
+
+    func testInvalidatePresentedFrameForcesFreshDrawableForIdlePane() throws {
+        try requireMetal()
+        let window = makeWindow(size: NSSize(width: 800, height: 400), visible: true)
+        let view = TerminalView(pane: .local(111))
+        defer { view.detach() }
+        view.frame = NSRect(x: 0, y: 0, width: 800, height: 400)
+        let layer = try installLayer(on: view)
+        window.contentView?.addSubview(view)
+
+        view.accessibilitySnapshot.show(lines: Array(repeating: "idle-pane", count: view.rows), cols: view.cols)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        let before = layer.presentCount
+
+        // Steady-state clean draw skips.
+        view.renderNow()
+        XCTAssertEqual(layer.presentCount, before)
+
+        // Notification activation / appDidBecomeActive invalidates the presented frame so an
+        // idle pane always presents a fresh Metal drawable without waiting for user input.
+        view.invalidatePresentedFrame()
+        XCTAssertTrue(view.needsRender)
+        view.renderNow()
+        MetalContext.shared?.waitForGPU()
+        XCTAssertEqual(layer.presentCount, before + 1)
+    }
+
+    func testPreMountSafeAreaInsetsAvoidSpuriousTallFrameBeforeWindowAttach() throws {
+        let pane = PaneKey.local(112)
+        let content = TabContentView(root: .leaf(pane), focused: pane, zoomed: nil)
+        defer { content.detachAll() }
+        let view = try XCTUnwrap(content.views[pane])
+
+        content.preMountSafeAreaInsets = NSEdgeInsets(top: 38, left: 0, bottom: 0, right: 0)
+        content.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        XCTAssertEqual(view.frame.minY, 38, accuracy: 0.5)
+        XCTAssertEqual(view.frame.height, 562, accuracy: 0.5,
+                       "pre-sized detached TabContentView must honor destination safe-area top inset before addSubview")
+    }
 }

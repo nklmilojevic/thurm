@@ -95,9 +95,11 @@ final class TabSplitViewController: NSSplitViewController {
         newContent.isHidden = false
         newContent.autoresizingMask = [.width, .height]
         if settled {
+            newContent.preMountSafeAreaInsets = contentHost.safeAreaInsets
             newContent.frame = contentHost.bounds
         }
         contentHost.addSubview(newContent)
+        newContent.preMountSafeAreaInsets = nil
         newContent.setNotices(Notices.shared.current)
         if settled {
             if newContent.frame != contentHost.bounds {
