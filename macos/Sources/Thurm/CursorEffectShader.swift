@@ -72,6 +72,7 @@ enum CursorShaderError: Error, Equatable, Sendable {
     case fileTooLarge
     case invalidUTF8
     case emptySource
+    case unsupportedDirective(String)
     case missingMainImage
     case compileFailed(String)
 }
@@ -140,13 +141,10 @@ struct CursorEffectTimeline: Sendable {
         let delta = nextCenter - prevCenter
         let distSq = delta.x * delta.x + delta.y * delta.y
         let sizeChanged = abs(rect.z - currentRect.z) >= 1.0 || abs(rect.w - currentRect.w) >= 1.0
-        if pane == activePane && distSq < 1.0 && !sizeChanged {
+        let minDistSq: Float = pane == activePane ? 1.0 : 0.25
+        if distSq < minDistSq && !sizeChanged {
             currentColor = color
-            return isActive(at: now)
-        }
-        if distSq < 1.0 && pane == activePane {
-            currentRect = rect
-            currentColor = color
+            activePane = pane
             return isActive(at: now)
         }
         if !isActive(at: now) {
@@ -198,7 +196,17 @@ struct CursorEffectTimeline: Sendable {
     }
 }
 
-/// Safely reads custom `.glsl` shader files without following final symlinks and bounded to 64 KiB.
+struct CustomShaderCacheKey: Hashable, Sendable {
+    let resolvedPath: String
+    let dev: UInt64
+    let ino: UInt64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+    let size: Int64
+}
+
+/// Safely reads custom `.glsl` shader files (supporting Nix/Home Manager symlinks while blocking
+/// FIFOs, directories, devices, and oversized files) bounded to 64 KiB.
 enum CursorShaderFileLoader {
     static let maxBytes = 65_536
 
@@ -215,12 +223,38 @@ enum CursorShaderFileLoader {
         return trimmed
     }
 
-    static func readCustomShader(at rawPath: String, maxBytes: Int = CursorShaderFileLoader.maxBytes) -> Result<String, CursorShaderError> {
+    static func cacheKey(for rawPath: String) -> CustomShaderCacheKey? {
+        guard let expanded = expandPath(rawPath) else { return nil }
+        let fd = expanded.withCString { cPath in
+            Darwin.open(cPath, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else { return nil }
+        return makeCacheKey(resolvedPath: expanded, statInfo: st)
+    }
+
+    private static func makeCacheKey(resolvedPath: String, statInfo st: stat) -> CustomShaderCacheKey {
+        CustomShaderCacheKey(
+            resolvedPath: resolvedPath,
+            dev: UInt64(bitPattern: Int64(st.st_dev)),
+            ino: UInt64(st.st_ino),
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            size: Int64(st.st_size)
+        )
+    }
+
+    static func readCustomShader(at rawPath: String,
+                                 maxBytes: Int = CursorShaderFileLoader.maxBytes) -> Result<(source: String, key: CustomShaderCacheKey), CursorShaderError> {
         guard let expanded = expandPath(rawPath) else {
             return .failure(rawPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .emptyPath : .invalidPath)
         }
+        // Allow regular files reached through symlinks (e.g. Nix / Home Manager / Stow),
+        // while `O_NONBLOCK` + post-open `fstat` (`S_IFREG`) blocks FIFOs, devices, and dirs.
         let fd = expanded.withCString { cPath in
-            Darwin.open(cPath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+            Darwin.open(cPath, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
         }
         guard fd >= 0 else {
             return .failure(.openFailed(errno))
@@ -234,8 +268,8 @@ enum CursorShaderFileLoader {
         guard (st.st_mode & S_IFMT) == S_IFREG else {
             return .failure(.notRegularFile)
         }
-        guard st.st_size >= 0 && st.st_size <= off_t(maxBytes) else {
-            return .failure(.fileTooLarge)
+        guard st.st_size > 0 && st.st_size <= off_t(maxBytes) else {
+            return .failure(st.st_size == 0 ? .emptySource : .fileTooLarge)
         }
 
         var data = Data()
@@ -262,7 +296,7 @@ enum CursorShaderFileLoader {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .failure(.emptySource)
         }
-        return .success(text)
+        return .success((text, makeCacheKey(resolvedPath: expanded, statInfo: st)))
     }
 }
 
@@ -306,6 +340,7 @@ enum CursorShaderTranspiler {
         "mod": "thurm_mod",
         "atan": "thurm_atan",
         "inversesqrt": "thurm_inversesqrt",
+        "normalize": "thurm_normalize",
         "dFdx": "dfdx",
         "dFdy": "dfdy",
         "texture": "thurm_texture",
@@ -314,42 +349,49 @@ enum CursorShaderTranspiler {
         "discard": "discard_fragment()",
     ]
 
+    private static let forbiddenDirectives: Set<String> = [
+        "include", "include_next", "import", "embed", "line", "error", "warning",
+    ]
+
+    private static let strippedDirectives: Set<String> = [
+        "version", "extension", "pragma",
+    ]
+
     static func transpile(glsl: String) -> Result<String, CursorShaderError> {
-        let stripped = stripComments(glsl)
+        let joined = joinLineContinuations(glsl)
+        let stripped = stripComments(joined)
         guard !stripped.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .failure(.emptySource)
         }
 
-        // Split preprocessor lines vs regular code, dropping GLSL-only directives.
-        var fileScopeDirectives: [String] = []
-        var codeLines: [String] = []
+        // Process preprocessor lines in place (never hoisting conditionals out of scope),
+        // rejecting any file-inclusion/line/error/warning directives.
+        var processedLines: [String] = []
         for rawLine in stripped.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("#") {
-                if trimmed.hasPrefix("#version")
-                    || trimmed.hasPrefix("#extension")
-                    || trimmed.hasPrefix("#pragma") {
-                    continue
+                switch processDirectiveLine(trimmed) {
+                case .failure(let err):
+                    return .failure(err)
+                case .success(let output):
+                    if let output { processedLines.append(output) }
                 }
-                let rewritten = rewriteIdentifiers(in: line, rewriteUniforms: true)
-                fileScopeDirectives.append(rewritten)
             } else {
-                codeLines.append(line)
+                processedLines.append(line)
             }
         }
 
-        var body = codeLines.joined(separator: "\n")
+        var body = processedLines.joined(separator: "\n")
         body = stripTopLevelDeclarations(body)
         body = rewriteParameterQualifiers(body)
-        body = rewriteIdentifiers(in: body, rewriteUniforms: true)
+        body = rewriteNonPreprocessorLines(body)
 
         guard hasMainImage(body) else {
             return .failure(.missingMainImage)
         }
 
         let (topConstants, runnerBody) = extractTopLevelConstants(body)
-        let directivesBlock = fileScopeDirectives.isEmpty ? "" : fileScopeDirectives.joined(separator: "\n") + "\n"
         let constantsBlock = topConstants.isEmpty ? "" : topConstants.joined(separator: "\n") + "\n"
 
         let metal = """
@@ -384,6 +426,11 @@ enum CursorShaderTranspiler {
             return select(t * t * (T(3.0) - T(2.0) * t), step(e0, x), abs(d) < T(1e-6));
         }
 
+        template<typename T>
+        inline T thurm_smoothstep(float e0, float e1, T x) {
+            return thurm_smoothstep(T(e0), T(e1), x);
+        }
+
         inline float thurm_smoothstep(float e0, float e1, float x) {
             float d = e1 - e0;
             if (abs(d) < 1e-6) return step(e0, x);
@@ -391,15 +438,31 @@ enum CursorShaderTranspiler {
             return t * t * (3.0 - 2.0 * t);
         }
 
-        template<typename T, typename U>
-        inline T thurm_pow(T x, U y) {
-            return pow(max(x, T(0.0)), y);
+        template<typename T>
+        inline T thurm_pow(T x, T y) {
+            T safe_x = max(x, T(0.0));
+            return select(pow(safe_x, y), T(0.0), x <= T(0.0) && y <= T(0.0));
+        }
+
+        template<typename T>
+        inline T thurm_pow(T x, float y) {
+            return thurm_pow(x, T(y));
+        }
+
+        inline float thurm_pow(float x, float y) {
+            if (x <= 0.0 && y <= 0.0) return 0.0;
+            return pow(max(x, 0.0), y);
         }
 
         template<typename T>
         inline T thurm_mod(T x, T y) {
             T safe_y = select(y, T(1.0), y == T(0.0));
             return select(x - safe_y * floor(x / safe_y), T(0.0), y == T(0.0));
+        }
+
+        template<typename T>
+        inline T thurm_mod(T x, float y) {
+            return thurm_mod(x, T(y));
         }
 
         inline float thurm_mod(float x, float y) {
@@ -416,20 +479,26 @@ enum CursorShaderTranspiler {
         template<typename T>
         inline T thurm_inversesqrt(T x) { return rsqrt(max(x, T(1e-12))); }
 
+        template<typename T>
+        inline T thurm_normalize(T v) {
+            float d = dot(v, v);
+            return d < 1e-12 ? T(0.0) : v * rsqrt(d);
+        }
+
         inline float4 thurm_texture(int, float2) { return float4(0.0); }
         inline float4 thurm_texelFetch(int, int2, int) { return float4(0.0); }
 
         inline float3 thurm_srgb_to_p3(float3 c) {
-            float3 safe_c = max(c, float3(0.0));
+            float3 safe_c = clamp(c, float3(0.0), float3(1.0));
             float3 lin = select(pow((safe_c + 0.055) / 1.055, 2.4), safe_c / 12.92, safe_c <= 0.04045);
             float3 p3 = float3(dot(lin, float3(0.8224621, 0.1775380, 0.0)),
                                dot(lin, float3(0.0331941, 0.9668058, 0.0)),
                                dot(lin, float3(0.0170827, 0.0723974, 0.9105199)));
-            float3 safe_p3 = max(p3, float3(0.0));
+            float3 safe_p3 = clamp(p3, float3(0.0), float3(1.0));
             return select(1.055 * pow(safe_p3, 1.0 / 2.4) - 0.055, safe_p3 * 12.92, safe_p3 <= 0.0031308);
         }
 
-        \(directivesBlock)\(constantsBlock)
+        \(constantsBlock)
         struct ShadertoyRunner {
             CursorUniforms u;
 
@@ -450,15 +519,65 @@ enum CursorShaderTranspiler {
             ShadertoyRunner runner{u};
             runner.mainImage(fragColor, fragCoord);
             fragColor = select(fragColor, float4(0.0), isnan(fragColor) || isinf(fragColor));
-            fragColor = clamp(fragColor, 0.0, 1.0);
+            fragColor.a = clamp(fragColor.a, 0.0, 1.0);
+            fragColor.rgb = clamp(fragColor.rgb, float3(0.0), float3(fragColor.a));
             if (u.displayP3 != 0u && fragColor.a > 0.001) {
-                float3 straight = fragColor.rgb / max(fragColor.a, 1e-4);
+                float3 straight = clamp(fragColor.rgb / max(fragColor.a, 1e-4), 0.0, 1.0);
                 fragColor.rgb = thurm_srgb_to_p3(straight) * fragColor.a;
             }
             return fragColor;
         }
         """
         return .success(metal)
+    }
+
+    static func joinLineContinuations(_ input: String) -> String {
+        let normalized = input.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        return normalized.replacingOccurrences(of: "\\\n", with: " ")
+    }
+
+    private static func processDirectiveLine(_ trimmed: String) -> Result<String?, CursorShaderError> {
+        let afterHash = trimmed.dropFirst().drop { $0 == " " || $0 == "\t" }
+        let nameEnd = afterHash.firstIndex { $0 == " " || $0 == "\t" || $0 == "(" } ?? afterHash.endIndex
+        let directive = String(afterHash[..<nameEnd]).lowercased()
+        let rest = String(afterHash[nameEnd...])
+
+        if forbiddenDirectives.contains(directive) {
+            return .failure(.unsupportedDirective(directive))
+        }
+        if strippedDirectives.contains(directive) {
+            return .success(nil)
+        }
+        if directive == "define" {
+            let trimmedRest = rest.drop { $0 == " " || $0 == "\t" }
+            guard !trimmedRest.isEmpty else { return .success("#define") }
+            // Preserve macro name and optional parameter list verbatim; rewrite only replacement body.
+            let identEnd = trimmedRest.firstIndex { ch in
+                !(ch.isLetter || ch.isNumber || ch == "_")
+            } ?? trimmedRest.endIndex
+            let macroName = String(trimmedRest[..<identEnd])
+            let afterName = trimmedRest[identEnd...]
+            if afterName.hasPrefix("("), let closeParen = afterName.firstIndex(of: ")") {
+                let afterParen = afterName.index(after: closeParen)
+                let params = String(afterName[..<afterParen])
+                let body = String(afterName[afterParen...])
+                let rewrittenBody = rewriteIdentifiers(in: body, rewriteUniforms: true)
+                return .success("#define \(macroName)\(params)\(rewrittenBody)")
+            } else {
+                let body = String(afterName)
+                let rewrittenBody = rewriteIdentifiers(in: body, rewriteUniforms: true)
+                return .success("#define \(macroName)\(rewrittenBody)")
+            }
+        }
+        if directive == "if" || directive == "elif" {
+            let rewrittenCond = rewriteIdentifiers(in: rest, rewriteUniforms: true)
+            return .success("#\(directive)\(rewrittenCond)")
+        }
+        if directive == "ifdef" || directive == "ifndef" || directive == "else" || directive == "endif" || directive == "undef" {
+            return .success("#\(directive)\(rest)")
+        }
+        return .failure(.unsupportedDirective(directive.isEmpty ? "#" : directive))
     }
 
     static func stripComments(_ input: String) -> String {
@@ -502,6 +621,10 @@ enum CursorShaderTranspiler {
         for rawLine in source.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
             let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                outLines.append(line)
+                continue
+            }
             if braceDepth == 0 {
                 let isDecl = (trimmed.hasPrefix("precision ")
                     || trimmed.hasPrefix("uniform ")
@@ -522,24 +645,41 @@ enum CursorShaderTranspiler {
     }
 
     private static func rewriteParameterQualifiers(_ source: String) -> String {
-        // Convert `out Type name` / `inout Type name` / `in Type name` inside parameter lists.
-        var result = source
-        let patterns: [(String, String)] = [
+        var lines: [String] = []
+        let patterns: [(NSRegularExpression, String)] = [
             (#"\binout\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)"#, "thread $1 &$2"),
             (#"\bout\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)"#, "thread $1 &$2"),
             (#"\bin\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)"#, "$1 $2"),
-        ]
-        for (pattern, template) in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let ns = result as NSString
-                result = regex.stringByReplacingMatches(
-                    in: result,
-                    range: NSRange(location: 0, length: ns.length),
-                    withTemplate: template
-                )
-            }
+        ].compactMap { pat, rep in
+            (try? NSRegularExpression(pattern: pat)).map { ($0, rep) }
         }
-        return result
+        for rawLine in source.split(separator: "\n", omittingEmptySubsequences: false) {
+            var line = String(rawLine)
+            if !line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
+                for (regex, template) in patterns {
+                    let ns = line as NSString
+                    line = regex.stringByReplacingMatches(
+                        in: line,
+                        range: NSRange(location: 0, length: ns.length),
+                        withTemplate: template
+                    )
+                }
+            }
+            lines.append(line)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func rewriteNonPreprocessorLines(_ source: String) -> String {
+        source.split(separator: "\n", omittingEmptySubsequences: false)
+            .map { rawLine -> String in
+                let line = String(rawLine)
+                if line.trimmingCharacters(in: .whitespaces).hasPrefix("#") {
+                    return line
+                }
+                return rewriteIdentifiers(in: line, rewriteUniforms: true)
+            }
+            .joined(separator: "\n")
     }
 
     private static func rewriteIdentifiers(in source: String, rewriteUniforms: Bool) -> String {
@@ -595,27 +735,34 @@ enum CursorShaderTranspiler {
         var constants: [String] = []
         var bodyLines: [String] = []
         var braceDepth = 0
+        var ppDepth = 0
         for rawLine in source.split(separator: "\n", omittingEmptySubsequences: false) {
             let line = String(rawLine)
             let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if braceDepth == 0 && trimmed.hasPrefix("const ") && trimmed.hasSuffix(";") && !trimmed.contains("(") {
-                // Simple constant scalar literal; vector `const` may use `float4(...)` so keep checking below.
+            if trimmed.hasPrefix("#") {
+                let afterHash = trimmed.dropFirst().drop { $0 == " " || $0 == "\t" }
+                if afterHash.hasPrefix("if") { ppDepth += 1 }
+                else if afterHash.hasPrefix("endif") { ppDepth = max(0, ppDepth - 1) }
+                bodyLines.append(line)
+                continue
             }
             if braceDepth == 0 && trimmed.hasPrefix("const ") && trimmed.hasSuffix(";") {
                 let withoutConst = String(trimmed.dropFirst("const ".count))
                 if trimmed.contains("u.") {
-                    // Convert runtime-dependent top-level constant into a `#define`.
                     if let eq = withoutConst.firstIndex(of: "="),
                        let semi = withoutConst.lastIndex(of: ";") {
                         let lhs = withoutConst[..<eq].trimmingCharacters(in: .whitespaces)
                         let rhs = withoutConst[withoutConst.index(after: eq)..<semi].trimmingCharacters(in: .whitespaces)
                         if let name = lhs.split(whereSeparator: { $0.isWhitespace }).last {
-                            constants.append("#define \(name) (\(rhs))")
+                            bodyLines.append("#define \(name) (\(rhs))")
                             continue
                         }
                     }
-                } else {
+                } else if ppDepth == 0 {
                     constants.append("constant \(withoutConst)")
+                    continue
+                } else {
+                    bodyLines.append("static constant constexpr \(withoutConst)")
                     continue
                 }
             }
@@ -656,36 +803,26 @@ enum CursorPresetShaders {
     };
 
     inline float3 cursor_srgb_to_p3(float3 c) {
-        float3 safe_c = max(c, float3(0.0));
+        float3 safe_c = clamp(c, float3(0.0), float3(1.0));
         float3 lin = select(pow((safe_c + 0.055) / 1.055, 2.4), safe_c / 12.92, safe_c <= 0.04045);
         float3 p3 = float3(dot(lin, float3(0.8224621, 0.1775380, 0.0)),
                            dot(lin, float3(0.0331941, 0.9668058, 0.0)),
                            dot(lin, float3(0.0170827, 0.0723974, 0.9105199)));
-        float3 safe_p3 = max(p3, float3(0.0));
+        float3 safe_p3 = clamp(p3, float3(0.0), float3(1.0));
         return select(1.055 * pow(safe_p3, 1.0 / 2.4) - 0.055, safe_p3 * 12.92, safe_p3 <= 0.0031308);
     }
 
-    inline float4 cursor_output(float3 rgb, float alpha, uint displayP3) {
+    // Outputs premultiplied color without converting `rgb` (cursor colors already match the
+    // layer's color space; presets with hardcoded sRGB palettes convert those literals first).
+    inline float4 cursor_output(float3 rgb, float alpha) {
         float a = clamp(alpha, 0.0, 1.0);
         float3 c = clamp(rgb, 0.0, 1.0);
-        if (displayP3 != 0u) {
-            c = cursor_srgb_to_p3(c);
-        }
         return float4(c * a, a);
     }
 
     inline float sd_box(float2 p, float2 center, float2 halfSize) {
         float2 d = abs(p - center) - max(halfSize, float2(0.5));
         return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
-    }
-
-    inline float sd_segment(float2 p, float2 a, float2 b) {
-        float2 pa = p - a;
-        float2 ba = b - a;
-        float denom = dot(ba, ba);
-        if (denom < 1e-6) return length(pa);
-        float h = clamp(dot(pa, ba) / denom, 0.0, 1.0);
-        return length(pa - ba * h);
     }
 
     // Distance to a convex polygon connecting two cursor boxes (prev -> cur) along travel axis.
@@ -761,7 +898,7 @@ enum CursorPresetShaders {
         float edge = 1.0 - smoothstep(-1.5, 1.5, d);
         float fade = (1.0 - smoothstep(0.15, 1.0, ctx.progress)) * mix(0.35, 0.72, along);
         float3 col = mix(ctx.prevColor, ctx.curColor, along);
-        return cursor_output(col, edge * fade, u.displayP3);
+        return cursor_output(col, edge * fade);
     }
 
     fragment float4 cursor_preset_sweep(CursorOverlayVOut in [[stage_in]],
@@ -776,7 +913,7 @@ enum CursorPresetShaders {
         float edge = 1.0 - smoothstep(-1.25, 1.25, d);
         float fade = (1.0 - smoothstep(0.0, 1.0, ctx.progress)) * smoothstep(0.0, 0.55, along) * 0.65;
         float3 col = mix(ctx.prevColor, ctx.curColor, along);
-        return cursor_output(col, edge * fade, u.displayP3);
+        return cursor_output(col, edge * fade);
     }
 
     fragment float4 cursor_preset_comet(CursorOverlayVOut in [[stage_in]],
@@ -795,7 +932,7 @@ enum CursorPresetShaders {
         float intensity = clamp(core + glow + headBloom, 0.0, 1.0);
         float fade = (1.0 - smoothstep(0.2, 1.0, ctx.progress)) * mix(0.25, 1.0, along);
         float3 col = mix(ctx.curColor * 0.85, float3(1.0), core * 0.55);
-        return cursor_output(col, intensity * fade * 0.8, u.displayP3);
+        return cursor_output(col, intensity * fade * 0.8);
     }
 
     fragment float4 cursor_preset_blaze(CursorOverlayVOut in [[stage_in]],
@@ -814,8 +951,9 @@ enum CursorPresetShaders {
         float3 hotCore = float3(1.0, 0.96, 0.82);
         float3 col = mix(outerFlame, midFlame, clamp(flameGlow, 0.0, 1.0));
         col = mix(col, hotCore, clamp(core * 0.85, 0.0, 1.0));
+        if (u.displayP3 != 0u) col = cursor_srgb_to_p3(col);
         float alpha = clamp(core * 0.85 + flameGlow * 0.55, 0.0, 1.0) * (1.0 - smoothstep(0.1, 1.0, ctx.progress));
-        return cursor_output(col, alpha, u.displayP3);
+        return cursor_output(col, alpha);
     }
 
     fragment float4 cursor_preset_blaze_tapered(CursorOverlayVOut in [[stage_in]],
@@ -831,10 +969,11 @@ enum CursorPresetShaders {
         float3 outerFlame = float3(1.0, 0.30, 0.02);
         float3 hotCore = float3(1.0, 0.94, 0.72);
         float3 col = mix(outerFlame, hotCore, clamp(core * 0.8 + flameGlow * 0.3, 0.0, 1.0));
+        if (u.displayP3 != 0u) col = cursor_srgb_to_p3(col);
         float alpha = clamp(core * 0.85 + flameGlow * 0.5, 0.0, 1.0)
             * (1.0 - smoothstep(0.1, 1.0, ctx.progress))
             * mix(0.25, 1.0, along);
-        return cursor_output(col, alpha, u.displayP3);
+        return cursor_output(col, alpha);
     }
 
     fragment float4 cursor_preset_blaze_no_trail(CursorOverlayVOut in [[stage_in]],
@@ -850,8 +989,9 @@ enum CursorPresetShaders {
             * (1.0 - smoothstep(0.0, 0.45, ctx.progress)) * 0.55;
         float fade = 1.0 - smoothstep(0.0, 1.0, ctx.progress);
         float3 col = mix(float3(1.0, 0.38, 0.05), float3(1.0, 0.92, 0.65), clamp(ring * 0.7 + bloom * 0.4, 0.0, 1.0));
+        if (u.displayP3 != 0u) col = cursor_srgb_to_p3(col);
         float alpha = clamp((ring * 0.75 + bloom + ember) * fade, 0.0, 0.9);
-        return cursor_output(col, alpha, u.displayP3);
+        return cursor_output(col, alpha);
     }
 
     fragment float4 cursor_preset_rainbow(CursorOverlayVOut in [[stage_in]],
@@ -867,8 +1007,9 @@ enum CursorPresetShaders {
         float glow = exp(-max(d, 0.0) * 0.18) * 0.4;
         float hue = fract(along * 0.85 - u.iTime * 1.5);
         float3 col = hsv_to_rgb(float3(hue, 0.85, 1.0));
+        if (u.displayP3 != 0u) col = cursor_srgb_to_p3(col);
         float alpha = clamp(edge * 0.7 + glow, 0.0, 1.0) * (1.0 - smoothstep(0.15, 1.0, ctx.progress));
-        return cursor_output(col, alpha, u.displayP3);
+        return cursor_output(col, alpha);
     }
 
     fragment float4 cursor_preset_gradient(CursorOverlayVOut in [[stage_in]],
@@ -885,7 +1026,7 @@ enum CursorPresetShaders {
         float3 headCol = mix(ctx.curColor, float3(1.0), 0.25);
         float3 col = mix(tailCol, headCol, along);
         float fade = (1.0 - smoothstep(0.1, 1.0, ctx.progress)) * mix(0.2, 0.72, along);
-        return cursor_output(col, edge * fade, u.displayP3);
+        return cursor_output(col, edge * fade);
     }
 
     fragment float4 cursor_preset_frozen(CursorOverlayVOut in [[stage_in]],
@@ -900,25 +1041,74 @@ enum CursorPresetShaders {
         float3 iceBlue = float3(0.42, 0.82, 1.0);
         float3 frostWhite = float3(0.92, 0.98, 1.0);
         float3 col = mix(iceBlue, frostWhite, clamp(rim * 0.85 + along * 0.25, 0.0, 1.0)) * shimmer;
+        if (u.displayP3 != 0u) col = cursor_srgb_to_p3(col);
         float fade = 1.0 - smoothstep(0.15, 1.0, ctx.progress);
         float alpha = clamp(body * 0.45 + rim * 0.55, 0.0, 0.85) * fade;
-        return cursor_output(col, alpha, u.displayP3);
+        return cursor_output(col, alpha);
     }
     """
 }
 
-/// Compiles and caches Metal render pipelines for cursor trail presets and custom Shadertoy files.
-final class CursorShaderPipelineCache {
+/// Thread-safe, process-shared cache of compiled Metal cursor shader pipelines with off-main-thread
+/// file reading, GLSL transpilation, and Metal library compilation.
+final class CursorShaderPipelineCache: @unchecked Sendable {
+    static let shared: CursorShaderPipelineCache? = MetalContext.shared.map { CursorShaderPipelineCache(device: $0.device) }
+    private static let maxCustomCacheEntries = 32
+
+    private struct CustomCacheEntry {
+        let pipeline: MTLRenderPipelineState?
+        var lastUsed: UInt64
+    }
+
     private let device: MTLDevice
+    private let lock = NSLock()
+    private let compileQueue = DispatchQueue(label: "wtf.thurm.cursor-shader-compile", qos: .userInitiated)
     private var presetLibrary: MTLLibrary?
     private var presetPipelines: [CursorShaderPreset: MTLRenderPipelineState] = [:]
-    private var cachedCustomPath: String?
-    private var cachedCustomMtime: Date?
-    private var cachedCustomPipeline: MTLRenderPipelineState?
-    private var cachedCustomFailed = false
+    private var customCache: [CustomShaderCacheKey: CustomCacheEntry] = [:]
+    private var lruCounter: UInt64 = 0
 
     init(device: MTLDevice) {
         self.device = device
+    }
+
+    func cachedPipeline(for source: CursorShaderSource) -> (hit: Bool, pipeline: MTLRenderPipelineState?) {
+        switch source {
+        case .none:
+            return (true, nil)
+        case .preset(let preset):
+            guard preset != .none else { return (true, nil) }
+            lock.lock()
+            let cached = presetPipelines[preset]
+            lock.unlock()
+            return cached.map { (true, $0) } ?? (false, nil)
+        case .custom(let path):
+            guard let key = CursorShaderFileLoader.cacheKey(for: path) else {
+                return (true, nil)
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            if var entry = customCache[key] {
+                lruCounter &+= 1
+                entry.lastUsed = lruCounter
+                customCache[key] = entry
+                return (true, entry.pipeline)
+            }
+            return (false, nil)
+        }
+    }
+
+    func loadPipelineAsync(for source: CursorShaderSource,
+                           completion: @escaping @Sendable (MTLRenderPipelineState?) -> Void) {
+        let fast = cachedPipeline(for: source)
+        if fast.hit {
+            completion(fast.pipeline)
+            return
+        }
+        compileQueue.async { [self] in
+            let built = self.pipeline(for: source)
+            completion(built)
+        }
     }
 
     func pipeline(for source: CursorShaderSource) -> MTLRenderPipelineState? {
@@ -934,64 +1124,101 @@ final class CursorShaderPipelineCache {
 
     private func presetPipeline(_ preset: CursorShaderPreset) -> MTLRenderPipelineState? {
         guard let fnName = preset.fragmentFunctionName else { return nil }
+        lock.lock()
         if let cached = presetPipelines[preset] {
+            lock.unlock()
             return cached
         }
+        let existingLib = presetLibrary
+        lock.unlock()
+
         let lib: MTLLibrary
-        if let existing = presetLibrary {
-            lib = existing
+        if let existingLib {
+            lib = existingLib
         } else {
             guard let built = try? device.makeLibrary(source: CursorPresetShaders.metalSource, options: nil) else {
                 return nil
             }
-            presetLibrary = built
-            lib = built
+            lock.lock()
+            if presetLibrary == nil { presetLibrary = built }
+            lib = presetLibrary ?? built
+            lock.unlock()
         }
+
         guard let pipe = try? Self.makePipeline(device: device, library: lib,
                                                 fragmentName: fnName,
                                                 label: "Thurm cursor preset (\(preset.rawValue))") else {
             return nil
         }
-        presetPipelines[preset] = pipe
-        return pipe
+
+        lock.lock()
+        if presetPipelines[preset] == nil {
+            presetPipelines[preset] = pipe
+        }
+        let result = presetPipelines[preset]
+        lock.unlock()
+        return result
     }
 
     private func customPipeline(at path: String) -> MTLRenderPipelineState? {
-        let mtime = (try? FileManager.default.attributesOfItem(atPath: CursorShaderFileLoader.expandPath(path) ?? path)[.modificationDate]) as? Date
-        if cachedCustomPath == path && cachedCustomMtime == mtime {
-            return cachedCustomFailed ? nil : cachedCustomPipeline
-        }
-        cachedCustomPath = path
-        cachedCustomMtime = mtime
-        cachedCustomPipeline = nil
-        cachedCustomFailed = true
-
+        let loaded: (source: String, key: CustomShaderCacheKey)
         switch CursorShaderFileLoader.readCustomShader(at: path) {
         case .failure:
+            if let key = CursorShaderFileLoader.cacheKey(for: path) {
+                storeCustomEntry(key: key, pipeline: nil)
+            }
             return nil
-        case .success(let glsl):
-            switch CursorShaderTranspiler.transpile(glsl: glsl) {
-            case .failure:
-                return nil
-            case .success(let metalSource):
-                guard let lib = try? device.makeLibrary(source: metalSource, options: nil),
-                      let pipe = try? Self.makePipeline(device: device, library: lib,
-                                                        fragmentName: "cursor_overlay_fragment",
-                                                        label: "Thurm custom cursor shader") else {
-                    return nil
-                }
-                cachedCustomPipeline = pipe
-                cachedCustomFailed = false
-                return pipe
+        case .success(let ok):
+            loaded = ok
+        }
+
+        lock.lock()
+        if var existing = customCache[loaded.key] {
+            lruCounter &+= 1
+            existing.lastUsed = lruCounter
+            customCache[loaded.key] = existing
+            let pipe = existing.pipeline
+            lock.unlock()
+            return pipe
+        }
+        lock.unlock()
+
+        let built: MTLRenderPipelineState?
+        switch CursorShaderTranspiler.transpile(glsl: loaded.source) {
+        case .failure:
+            built = nil
+        case .success(let metalSource):
+            if let lib = try? device.makeLibrary(source: metalSource, options: nil),
+               let pipe = try? Self.makePipeline(device: device, library: lib,
+                                                 fragmentName: "cursor_overlay_fragment",
+                                                 label: "Thurm custom cursor shader") {
+                built = pipe
+            } else {
+                built = nil
+            }
+        }
+        storeCustomEntry(key: loaded.key, pipeline: built)
+        return built
+    }
+
+    private func storeCustomEntry(key: CustomShaderCacheKey, pipeline: MTLRenderPipelineState?) {
+        lock.lock()
+        defer { lock.unlock() }
+        lruCounter &+= 1
+        customCache[key] = CustomCacheEntry(pipeline: pipeline, lastUsed: lruCounter)
+        while customCache.count > Self.maxCustomCacheEntries {
+            if let oldest = customCache.min(by: { $0.value.lastUsed < $1.value.lastUsed })?.key {
+                customCache.removeValue(forKey: oldest)
+            } else {
+                break
             }
         }
     }
 
     func invalidateCustomCache() {
-        cachedCustomPath = nil
-        cachedCustomMtime = nil
-        cachedCustomPipeline = nil
-        cachedCustomFailed = false
+        lock.lock()
+        customCache.removeAll()
+        lock.unlock()
     }
 
     static func makePipeline(device: MTLDevice,

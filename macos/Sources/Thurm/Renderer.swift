@@ -68,13 +68,14 @@ struct RowStripInstance: Sendable {
     var opacity: Float
 }
 
-/// Uniforms shared by row-strip reflow and frozen-frame transition passes (32 bytes).
+/// Uniforms shared by row-strip reflow and frozen-frame transition passes (48 bytes).
 struct ResizeUniforms: Sendable {
     var viewport: SIMD2<Float> = .zero
     var prevSize: SIMD2<Float> = .zero
     var prevOffset: SIMD2<Float> = .zero
     var prevAlpha: Float = 0
     var _pad: Float = 0
+    var fallbackClear: SIMD4<Float> = .zero
 }
 
 /// Lightweight content signature for matching rows across resize reflows.
@@ -101,8 +102,9 @@ enum RowReflowPlanner {
                               newModes: UInt32,
                               smoothResize: Bool,
                               reduceMotion: Bool,
-                              duration: TimeInterval) -> Bool {
-        guard smoothResize, !reduceMotion, duration > 0 else { return false }
+                              duration: TimeInterval,
+                              scrollY: Float = 0) -> Bool {
+        guard smoothResize, !reduceMotion, duration > 0, scrollY == 0 else { return false }
         guard (oldModes & TermMode.altScreen) == 0,
               (newModes & TermMode.altScreen) == 0 else { return false }
         return true
@@ -268,10 +270,30 @@ enum RowReflowPlanner {
                      newPadY: Float,
                      viewportHeight: Float,
                      progress: Float) -> [RowReflowStrip] {
+        let matched = matchRows(old: oldRows, new: newRows, oldCols: oldCols, newCols: newCols)
+        return plan(oldRows: oldRows,
+                    newRows: newRows,
+                    matched: matched,
+                    oldCellHeight: oldCellHeight,
+                    newCellHeight: newCellHeight,
+                    oldPadY: oldPadY,
+                    newPadY: newPadY,
+                    viewportHeight: viewportHeight,
+                    progress: progress)
+    }
+
+    static func plan(oldRows: [RowSignature],
+                     newRows: [RowSignature],
+                     matched: [Int?],
+                     oldCellHeight: Float,
+                     newCellHeight: Float,
+                     oldPadY: Float,
+                     newPadY: Float,
+                     viewportHeight: Float,
+                     progress: Float) -> [RowReflowStrip] {
         guard !newRows.isEmpty, newCellHeight > 0, viewportHeight > 0 else { return [] }
         let t = min(1, max(0, progress))
         let revealOpacity = t * t * (3 - 2 * t)
-        let matched = matchRows(old: oldRows, new: newRows, oldCols: oldCols, newCols: newCols)
         var unmatchedStrips: [RowReflowStrip] = []
         var matchedStrips: [RowReflowStrip] = []
         unmatchedStrips.reserveCapacity(newRows.count + 2)
@@ -289,7 +311,8 @@ enum RowReflowPlanner {
 
         for r in 0..<newRows.count {
             let newTop = newPadY + Float(r) * newCellHeight
-            if let oldIdx = matched[r], oldCellHeight > 0 {
+            let oldIdx = r < matched.count ? matched[r] : nil
+            if let oldIdx, oldCellHeight > 0 {
                 let oldTop = oldPadY + Float(oldIdx) * oldCellHeight
                 let destTop = oldTop + (newTop - oldTop) * t
                 matchedStrips.append(RowReflowStrip(
@@ -588,11 +611,13 @@ struct ResizeUniforms {
     float2 prevOffset;
     float prevAlpha;
     float _pad;
+    float4 fallbackClear;
 };
 
 struct RowStripVOut {
     float4 position [[position]];
     float2 texCoord;
+    float2 sourceBounds [[flat]];
     float opacity [[flat]];
 };
 
@@ -612,9 +637,12 @@ vertex RowStripVOut row_strip_vertex(uint vid [[vertex_id]],
     float x = corner.x * vw;
     float y = s.destTop + corner.y * s.height;
     float srcY = s.sourceTop + corner.y * s.height;
+    float minSrcY = s.sourceTop + 0.5;
+    float maxSrcY = max(minSrcY, s.sourceTop + s.height - 0.5);
     RowStripVOut o;
     o.position = float4(x / vw * 2.0 - 1.0, 1.0 - y / vh * 2.0, 0.0, 1.0);
     o.texCoord = float2(x, srcY);
+    o.sourceBounds = float2(minSrcY, maxSrcY);
     o.opacity = clamp(s.opacity, 0.0, 1.0);
     return o;
 }
@@ -622,7 +650,8 @@ vertex RowStripVOut row_strip_vertex(uint vid [[vertex_id]],
 fragment float4 row_strip_fragment(RowStripVOut in [[stage_in]],
                                    texture2d<float> sceneTex [[texture(0)]]) {
     constexpr sampler linearPx(coord::pixel, filter::linear, address::clamp_to_edge);
-    float4 c = sceneTex.sample(linearPx, in.texCoord);
+    float2 uv = float2(in.texCoord.x, clamp(in.texCoord.y, in.sourceBounds.x, in.sourceBounds.y));
+    float4 c = sceneTex.sample(linearPx, uv);
     return c * in.opacity;
 }
 
@@ -642,12 +671,13 @@ fragment float4 resize_transition_fragment(ResizeVOut in [[stage_in]],
                                            texture2d<float> prevTex [[texture(0)]],
                                            constant ResizeUniforms &u [[buffer(0)]]) {
     constexpr sampler linearPx(coord::pixel, filter::linear, address::clamp_to_edge);
+    float alpha = clamp(u.prevAlpha, 0.0, 1.0);
     if (in.prevCoord.x < 0.0 || in.prevCoord.y < 0.0 ||
         in.prevCoord.x >= u.prevSize.x || in.prevCoord.y >= u.prevSize.y) {
-        return float4(0.0);
+        return float4(u.fallbackClear.rgb * u.fallbackClear.a, u.fallbackClear.a) * alpha;
     }
     float4 c = prevTex.sample(linearPx, in.prevCoord);
-    return c * clamp(u.prevAlpha, 0.0, 1.0);
+    return c * alpha;
 }
 """
 
@@ -750,6 +780,7 @@ final class MetalContext: @unchecked Sendable {
 
     private static func makeResizePipeline(device: MTLDevice, library: MTLLibrary,
                                            vertexName: String, fragmentName: String,
+                                           crossFadeDestination: Bool,
                                            label: String) throws -> MTLRenderPipelineState {
         guard let vfn = library.makeFunction(name: vertexName),
               let ffn = library.makeFunction(name: fragmentName) else {
@@ -767,8 +798,13 @@ final class MetalContext: @unchecked Sendable {
         att.alphaBlendOperation = .add
         att.sourceRGBBlendFactor = .one
         att.sourceAlphaBlendFactor = .one
-        att.destinationRGBBlendFactor = .oneMinusSourceAlpha
-        att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        if crossFadeDestination {
+            att.destinationRGBBlendFactor = .oneMinusBlendAlpha
+            att.destinationAlphaBlendFactor = .oneMinusBlendAlpha
+        } else {
+            att.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            att.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        }
         return try device.makeRenderPipelineState(descriptor: desc)
     }
 
@@ -854,10 +890,12 @@ final class MetalContext: @unchecked Sendable {
             rowStripPipeline = try Self.makeResizePipeline(device: device, library: library,
                                                              vertexName: "row_strip_vertex",
                                                              fragmentName: "row_strip_fragment",
+                                                             crossFadeDestination: false,
                                                              label: "Thurm row-strip reflow")
             resizeTransitionPipeline = try Self.makeResizePipeline(device: device, library: library,
                                                                      vertexName: "resize_transition_vertex",
                                                                      fragmentName: "resize_transition_fragment",
+                                                                     crossFadeDestination: true,
                                                                      label: "Thurm resize transition")
         } catch {
             tlog("could not build the Metal pipeline: \(error)")
@@ -967,7 +1005,7 @@ final class GridSnapshot: MacOSMainActor {
         let rows = Int(newInfo.rows)
         let count = cols * rows
         let sizeChanged = !valid || forceNextUpdate || newInfo.cols != info.cols || newInfo.rows != info.rows
-        if valid && !forceNextUpdate && (newInfo.cols != info.cols || newInfo.rows != info.rows) {
+        if pendingPreviousGrid == nil && valid && !forceNextUpdate && (newInfo.cols != info.cols || newInfo.rows != info.rows) {
             pendingPreviousGrid = ResizeGridSnapshotData(
                 info: info,
                 cells: cells,
@@ -1114,7 +1152,7 @@ final class GridSnapshot: MacOSMainActor {
                                  peekClusters newPeekClusters: [Int: String] = [:]) {
         let rows = Int(newInfo.rows)
         let sizeChanged = !valid || newInfo.cols != info.cols || newInfo.rows != info.rows
-        if valid && (newInfo.cols != info.cols || newInfo.rows != info.rows) {
+        if pendingPreviousGrid == nil && valid && (newInfo.cols != info.cols || newInfo.rows != info.rows) {
             pendingPreviousGrid = ResizeGridSnapshotData(
                 info: info,
                 cells: cells,
@@ -1163,7 +1201,7 @@ final class GridSnapshot: MacOSMainActor {
         newInfo.rows = UInt16(lines.count)
         newInfo.foreground = fg
         newInfo.background = bg
-        if valid && (newInfo.cols != info.cols || newInfo.rows != info.rows) {
+        if pendingPreviousGrid == nil && valid && (newInfo.cols != info.cols || newInfo.rows != info.rows) {
             pendingPreviousGrid = ResizeGridSnapshotData(
                 info: info,
                 cells: cells,
@@ -2099,12 +2137,17 @@ final class TerminalRenderer: MacOSMainActor {
         var prevHeight: Int
         var cachedNewRevision: UInt64 = 0
         var cachedNewSignatures: [RowSignature] = []
+        var cachedMatchedRows: [Int?] = []
     }
+
+    nonisolated static let maxResizeTextureBytes = 64 * 1024 * 1024
 
     private var sceneTexture: MTLTexture?
     private var previousTexture: MTLTexture?
     private var resizeState: ResizeTransitionState?
     private var lastDrawParams: RenderParams?
+
+    var isResizeTransitionActive: Bool { resizeState != nil }
 
     var hasActiveResizeTexturesForTesting: Bool {
         sceneTexture != nil || previousTexture != nil
@@ -2156,12 +2199,13 @@ final class TerminalRenderer: MacOSMainActor {
         clearResizeTransition()
     }
 
-    /// Drops all uploaded Kitty image textures immediately (e.g. under iOS memory pressure).
+    /// Drops all uploaded Kitty image textures and transient resize textures immediately.
     func purgeImageTextures() {
         imageCache.removeAll(owner: ownerID)
         // The last frame's segments hold the textures they drew; drop them too so an idle pane
         // releases its images now rather than at the next draw.
         segments.removeAll(keepingCapacity: true)
+        clearResizeTransition()
     }
 
     /// The base surface after the same dim and bell covers used by `buildQuads`.
@@ -2334,13 +2378,16 @@ final class TerminalRenderer: MacOSMainActor {
                                          width: Int,
                                          height: Int,
                                          label: String) -> MTLTexture? {
-        let w = min(max(1, width), maxImageDim)
-        let h = min(max(1, height), maxImageDim)
-        if let tex = existing, tex.width == w, tex.height == h {
+        guard width > 0, height > 0, width <= maxImageDim, height <= maxImageDim,
+              !Self.textureBytesExceed(width, height, maxBytes: Self.maxResizeTextureBytes) else {
+            existing = nil
+            return nil
+        }
+        if let tex = existing, tex.width == width, tex.height == height {
             return tex
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false
+            pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
         )
         desc.usage = [.renderTarget, .shaderRead]
         desc.storageMode = .private
@@ -2369,7 +2416,8 @@ final class TerminalRenderer: MacOSMainActor {
                                  clear: SIMD4<Float>,
                                  commands: MTLCommandBuffer,
                                  ctx: MetalContext,
-                                 useRingBuffer: Bool) -> Bool {
+                                 useRingBuffer: Bool,
+                                 acquiredRingPermit: inout Bool) -> Bool {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = targetTexture
         pass.colorAttachments[0].loadAction = .clear
@@ -2472,8 +2520,7 @@ final class TerminalRenderer: MacOSMainActor {
             if useRingBuffer {
                 buffer = nextQuadBuffer(device: ctx.device, length: allQuads.count * stride)
                 if buffer != nil {
-                    let inFlight = self.inFlight
-                    commands.addCompletedHandler { _ in inFlight.signal() }
+                    acquiredRingPermit = true
                 }
             } else {
                 buffer = ctx.device.makeBuffer(length: max(64, allQuads.count * stride), options: [.storageModeShared])
@@ -2533,17 +2580,15 @@ final class TerminalRenderer: MacOSMainActor {
                                            strips: [RowReflowStrip],
                                            prevOffset: SIMD2<Float>,
                                            progress: Float,
-                                           clear: SIMD4<Float>,
+                                           fallbackClear: SIMD4<Float>,
                                            commands: MTLCommandBuffer,
                                            ctx: MetalContext) -> Bool {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = targetTexture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
-        pass.colorAttachments[0].clearColor = MTLClearColor(red: Double(clear.x * clear.w),
-                                                            green: Double(clear.y * clear.w),
-                                                            blue: Double(clear.z * clear.w),
-                                                            alpha: Double(clear.w))
+        // Clear to transparent so full-coverage strips never double-blend translucent surfaces.
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
         let clampedRect = MTLScissorRect(x: 0, y: 0, width: drawableWidth, height: drawableHeight)
         encoder.setViewport(MTLViewport(originX: 0, originY: 0,
@@ -2557,7 +2602,8 @@ final class TerminalRenderer: MacOSMainActor {
             viewport: SIMD2<Float>(Float(drawableWidth), Float(drawableHeight)),
             prevSize: SIMD2<Float>(Float(prevTex.width), Float(prevTex.height)),
             prevOffset: prevOffset,
-            prevAlpha: prevAlpha
+            prevAlpha: prevAlpha,
+            fallbackClear: fallbackClear
         )
 
         let stripInstances = strips.map {
@@ -2591,6 +2637,7 @@ final class TerminalRenderer: MacOSMainActor {
 
         if prevAlpha > 0.001 {
             encoder.setRenderPipelineState(ctx.resizeTransitionPipeline)
+            encoder.setBlendColor(red: 0, green: 0, blue: 0, alpha: prevAlpha)
             encoder.setVertexBytes(&resizeUniforms, length: MemoryLayout<ResizeUniforms>.stride, index: 0)
             encoder.setFragmentBytes(&resizeUniforms, length: MemoryLayout<ResizeUniforms>.stride, index: 0)
             encoder.setFragmentTexture(prevTex, index: 0)
@@ -2616,14 +2663,22 @@ final class TerminalRenderer: MacOSMainActor {
                 retryDelay = min(retryDelay * 2, Self.maxRetryDelay)
             }
         }
+        var acquiredRingPermit = false
+        defer {
+            if acquiredRingPermit {
+                inFlight.signal()
+            }
+        }
+
         // Shared by both `buildQuads` passes below: the bound is per draw.
         downsampleBudgetLeft = downsamplePixelsPerDraw
 
-        let pendingPrev = snapshot.consumePendingPreviousGrid()
         let transitionRequested = p.smoothResizeProgress >= 0 && p.smoothResizeProgress < 1
+            && p.scrollY == 0
             && snapshot.valid && (snapshot.info.modes & TermMode.altScreen) == 0
 
         if !transitionRequested {
+            _ = snapshot.consumePendingPreviousGrid()
             clearResizeTransition()
             buildQuadsWithAtlasRetry(p, device: ctx.device)
             guard let drawable = layer.nextDrawable() else { return false }
@@ -2634,8 +2689,14 @@ final class TerminalRenderer: MacOSMainActor {
             let clear = p.backgroundInLayer ? SIMD4<Float>.zero : rgba(bgColor, p.opacity)
             guard let commands = ctx.queue.makeCommandBuffer(),
                   encodeQuadsPass(into: drawable.texture, targetWidth: drawableWidth, targetHeight: drawableHeight,
-                                  params: p, clear: clear, commands: commands, ctx: ctx, useRingBuffer: true)
+                                  params: p, clear: clear, commands: commands, ctx: ctx,
+                                  useRingBuffer: true, acquiredRingPermit: &acquiredRingPermit)
             else { return false }
+            if acquiredRingPermit {
+                let sem = self.inFlight
+                commands.addCompletedHandler { _ in sem.signal() }
+                acquiredRingPermit = false
+            }
             p.onSubmit?(commands, drawable)
             presentAndCommit(commands: commands, drawable: drawable, layer: layer, ctx: ctx)
             saveLastDrawParams(p)
@@ -2647,6 +2708,7 @@ final class TerminalRenderer: MacOSMainActor {
         let drawableHeight = drawable.texture.height
         guard drawableWidth > 0, drawableHeight > 0 else { return false }
         guard let commands = ctx.queue.makeCommandBuffer() else { return false }
+        let pendingPrev = snapshot.consumePendingPreviousGrid()
 
         if var prevGrid = pendingPrev,
            (prevGrid.info.modes & TermMode.altScreen) == 0,
@@ -2656,29 +2718,33 @@ final class TerminalRenderer: MacOSMainActor {
                                                  width: prevParams.viewportWidth,
                                                  height: prevParams.viewportHeight,
                                                  label: "Thurm resize previous frame") {
+            let oldBg = prevGrid.info.background
+            let oldCols = Int(prevGrid.info.cols)
+            let oldRows = Int(prevGrid.info.rows)
             prevParams.viewportWidth = prevTex.width
             prevParams.viewportHeight = prevTex.height
             let oldSigs = RowReflowPlanner.signatures(cells: prevGrid.cells,
                                                       rowClusters: prevGrid.rowClusters,
-                                                      cols: Int(prevGrid.info.cols),
-                                                      rows: Int(prevGrid.info.rows))
+                                                      cols: oldCols,
+                                                      rows: oldRows)
             snapshot.swapResizeData(&prevGrid)
             cachedConfig = nil
             snapshot.markFullRebuildForResize()
             buildQuadsWithAtlasRetry(prevParams, device: ctx.device)
             let prevClear = prevParams.backgroundInLayer
                 ? SIMD4<Float>.zero
-                : rgba(prevGrid.info.background, prevParams.opacity)
+                : rgba(oldBg, prevParams.opacity)
+            var unusedPermit = false
             let okPrev = encodeQuadsPass(into: prevTex, targetWidth: prevTex.width, targetHeight: prevTex.height,
                                          params: prevParams, clear: prevClear, commands: commands,
-                                         ctx: ctx, useRingBuffer: false)
+                                         ctx: ctx, useRingBuffer: false, acquiredRingPermit: &unusedPermit)
             snapshot.swapResizeData(&prevGrid)
             cachedConfig = nil
             snapshot.markFullRebuildForResize()
             if okPrev {
                 resizeState = ResizeTransitionState(
                     oldSignatures: oldSigs,
-                    oldCols: Int(prevGrid.info.cols),
+                    oldCols: oldCols,
                     oldCellHeight: Float(prevParams.shaper.cellHeight),
                     oldPadX: prevParams.padX,
                     oldPadY: prevParams.padY,
@@ -2702,8 +2768,14 @@ final class TerminalRenderer: MacOSMainActor {
             let bgColor = snapshot.valid ? snapshot.info.background : p.themeBackground
             let clear = p.backgroundInLayer ? SIMD4<Float>.zero : rgba(bgColor, p.opacity)
             guard encodeQuadsPass(into: drawable.texture, targetWidth: drawableWidth, targetHeight: drawableHeight,
-                                  params: p, clear: clear, commands: commands, ctx: ctx, useRingBuffer: true)
+                                  params: p, clear: clear, commands: commands, ctx: ctx,
+                                  useRingBuffer: true, acquiredRingPermit: &acquiredRingPermit)
             else { return false }
+            if acquiredRingPermit {
+                let sem = self.inFlight
+                commands.addCompletedHandler { _ in sem.signal() }
+                acquiredRingPermit = false
+            }
             p.onSubmit?(commands, drawable)
             presentAndCommit(commands: commands, drawable: drawable, layer: layer, ctx: ctx)
             saveLastDrawParams(p)
@@ -2714,16 +2786,24 @@ final class TerminalRenderer: MacOSMainActor {
         let bgColor = snapshot.valid ? snapshot.info.background : p.themeBackground
         let clear = p.backgroundInLayer ? SIMD4<Float>.zero : rgba(bgColor, p.opacity)
         guard encodeQuadsPass(into: sceneTex, targetWidth: sceneTex.width, targetHeight: sceneTex.height,
-                              params: p, clear: clear, commands: commands, ctx: ctx, useRingBuffer: true) else {
+                              params: p, clear: clear, commands: commands, ctx: ctx,
+                              useRingBuffer: true, acquiredRingPermit: &acquiredRingPermit) else {
             return false
         }
 
         if state.cachedNewRevision != snapshot.revision || state.cachedNewSignatures.isEmpty {
-            state.cachedNewSignatures = RowReflowPlanner.signatures(
+            let newSigs = RowReflowPlanner.signatures(
                 cells: snapshot.cells,
                 rowClusters: snapshot.rowClusters,
                 cols: snapshot.cols,
                 rows: snapshot.rows
+            )
+            state.cachedNewSignatures = newSigs
+            state.cachedMatchedRows = RowReflowPlanner.matchRows(
+                old: state.oldSignatures,
+                new: newSigs,
+                oldCols: state.oldCols,
+                newCols: snapshot.cols
             )
             state.cachedNewRevision = snapshot.revision
             resizeState = state
@@ -2732,8 +2812,7 @@ final class TerminalRenderer: MacOSMainActor {
         let strips = RowReflowPlanner.plan(
             oldRows: state.oldSignatures,
             newRows: state.cachedNewSignatures,
-            oldCols: state.oldCols,
-            newCols: snapshot.cols,
+            matched: state.cachedMatchedRows,
             oldCellHeight: state.oldCellHeight,
             newCellHeight: Float(p.shaper.cellHeight),
             oldPadY: Float(state.oldPadY),
@@ -2750,10 +2829,15 @@ final class TerminalRenderer: MacOSMainActor {
                                         strips: strips,
                                         prevOffset: prevOffset,
                                         progress: p.smoothResizeProgress,
-                                        clear: clear,
+                                        fallbackClear: clear,
                                         commands: commands,
                                         ctx: ctx) else {
             return false
+        }
+        if acquiredRingPermit {
+            let sem = self.inFlight
+            commands.addCompletedHandler { _ in sem.signal() }
+            acquiredRingPermit = false
         }
         p.onSubmit?(commands, drawable)
         presentAndCommit(commands: commands, drawable: drawable, layer: layer, ctx: ctx)

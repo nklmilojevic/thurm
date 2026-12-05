@@ -294,6 +294,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             }
         }
         applyConfig()
+        cursorEffectRouter.onPipelineAvailabilityChanged = { [weak self] in
+            self?.syncCursorEffectOverlay()
+        }
         syncTabMetadata(selectedTab)
         updateTitle()
     }
@@ -307,29 +310,43 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     private var layoutObservation: NSKeyValueObservation?
     let cursorEffectRouter = CursorEffectRouter()
-    private(set) lazy var cursorEffectOverlay: CursorEffectOverlayView = {
-        let view = CursorEffectOverlayView(router: cursorEffectRouter)
-        cursorEffectRouter.overlayView = view
-        return view
-    }()
+    private var _cursorEffectOverlay: CursorEffectOverlayView?
+    var cursorEffectOverlayIfLoaded: CursorEffectOverlayView? { _cursorEffectOverlay }
 
     func syncCursorEffectOverlay() {
+        guard cursorEffectRouter.hasActivePipeline else {
+            if let existing = _cursorEffectOverlay {
+                existing.stopAndHide()
+                existing.removeFromSuperview()
+                cursorEffectRouter.overlayView = nil
+                _cursorEffectOverlay = nil
+            }
+            return
+        }
+        let overlay: CursorEffectOverlayView
+        if let existing = _cursorEffectOverlay {
+            overlay = existing
+        } else {
+            overlay = CursorEffectOverlayView(router: cursorEffectRouter)
+            _cursorEffectOverlay = overlay
+            cursorEffectRouter.overlayView = overlay
+        }
         let target = content
-        if cursorEffectOverlay.superview !== target {
-            cursorEffectOverlay.removeFromSuperview()
-            target.addSubview(cursorEffectOverlay, positioned: .above, relativeTo: nil)
+        if overlay.superview !== target {
+            overlay.removeFromSuperview()
+            target.addSubview(overlay, positioned: .above, relativeTo: nil)
             target.restack()
         }
         layoutCursorOverlay()
     }
 
     func layoutCursorOverlay() {
-        guard cursorEffectOverlay.superview === content else { return }
+        guard let overlay = _cursorEffectOverlay, overlay.superview === content else { return }
         let area = content.paneArea
-        if cursorEffectOverlay.frame != area {
-            cursorEffectOverlay.frame = area
+        if overlay.frame != area {
+            overlay.frame = area
         }
-        cursorEffectOverlay.updateScaleAndDrawableSize()
+        overlay.updateScaleAndDrawableSize()
     }
 
     /// The sidebar split when `tab_style = "sidebar"`, else nil (content is the window's view).
@@ -492,6 +509,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             syncRemoteOverlays(in: next)
             syncTabMetadata(next)
             tabSplit?.setContent(next.content)
+            cursorEffectRouter.resetForTabSwitch()
+            syncCursorEffectOverlay()
             if let window, let view = next.content.focusedView,
                !((window.firstResponder as? NSView)?.isDescendant(of: next.content) ?? false) {
                 window.makeFirstResponder(view)
@@ -553,6 +572,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         syncRemoteOverlays(in: active)
         syncTabMetadata(active)
         tabSplit?.setContent(active.content)
+        cursorEffectRouter.resetForTabSwitch()
+        syncCursorEffectOverlay()
         if let window, let view = active.content.focusedView,
            !((window.firstResponder as? NSView)?.isDescendant(of: active.content) ?? false) {
             window.makeFirstResponder(view)
@@ -579,6 +600,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         syncRemoteOverlays(in: selectedTab)
         syncTabMetadata(selectedTab)
         tabSplit?.setContent(selectedTab.content)
+        cursorEffectRouter.resetForTabSwitch()
+        syncCursorEffectOverlay()
         if let window, let view = selectedTab.content.focusedView,
            !((window.firstResponder as? NSView)?.isDescendant(of: selectedTab.content) ?? false) {
             window.makeFirstResponder(view)
@@ -632,6 +655,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             if let tabSplit {
                 tabSplit.applyConfiguredWidth(cfg.sidebarWidth)
                 tabSplit.setContent(content)
+                syncCursorEffectOverlay()
                 return
             }
             let frame = window.frame
@@ -942,8 +966,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        cursorEffectOverlay.stopAndHide()
-        cursorEffectOverlay.removeFromSuperview()
+        if let overlay = _cursorEffectOverlay {
+            overlay.stopAndHide()
+            overlay.removeFromSuperview()
+            cursorEffectRouter.overlayView = nil
+            _cursorEffectOverlay = nil
+        }
         if !tabsTransferred {
             for tab in tabs {
                 tab.isClosed = true

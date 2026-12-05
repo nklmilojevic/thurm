@@ -2,12 +2,26 @@ import AppKit
 import Metal
 import QuartzCore
 
+@MainActor
+private final class CursorOverlayDisplayLinkTarget: NSObject {
+    weak var owner: CursorEffectOverlayView?
+
+    init(owner: CursorEffectOverlayView) {
+        self.owner = owner
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        owner?.handleDisplayTick(link)
+    }
+}
+
 /// Window-wide transparent Metal overlay that renders Shadertoy cursor trail effects
 /// within a pane and across split panes, clipped to the tab's pane content area.
 @MainActor
 final class CursorEffectOverlayView: NSView {
     private let router: CursorEffectRouter
     private nonisolated(unsafe) var frameLink: CADisplayLink?
+    private var displayLinkTarget: CursorOverlayDisplayLinkTarget?
     private var lastDrawnActive = false
 
     init(router: CursorEffectRouter) {
@@ -24,6 +38,7 @@ final class CursorEffectOverlayView: NSView {
 
     deinit {
         frameLink?.invalidate()
+        NotificationCenter.default.removeObserver(self)
     }
 
     override var isFlipped: Bool { true }
@@ -53,23 +68,47 @@ final class CursorEffectOverlayView: NSView {
         frameLink != nil && frameLink?.isPaused == false
     }
 
+    private func removeObservers() {
+        let nc = NotificationCenter.default
+        nc.removeObserver(self, name: NSWindow.didMiniaturizeNotification, object: nil)
+        nc.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
+        nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
+        nc.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
+        nc.removeObserver(self, name: NSApplication.didHideNotification, object: nil)
+    }
+
+    private func installObservers(for window: NSWindow) {
+        removeObservers()
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(windowDidMiniaturize(_:)),
+                       name: NSWindow.didMiniaturizeNotification, object: window)
+        nc.addObserver(self, selector: #selector(windowDidChangeOcclusion(_:)),
+                       name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        nc.addObserver(self, selector: #selector(windowDidResignKey(_:)),
+                       name: NSWindow.didResignKeyNotification, object: window)
+        nc.addObserver(self, selector: #selector(windowDidChangeScreen(_:)),
+                       name: NSWindow.didChangeScreenNotification, object: window)
+        nc.addObserver(self, selector: #selector(appDidHide(_:)),
+                       name: NSApplication.didHideNotification, object: NSApp)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow !== window {
+            stopAndHide()
+            removeObservers()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        frameLink?.invalidate()
-        frameLink = nil
         guard let window else {
             stopAndHide()
+            removeObservers()
             return
         }
+        installObservers(for: window)
         updateScaleAndDrawableSize()
-        let link = displayLink(target: self, selector: #selector(displayTick(_:)))
-        link.add(to: .main, forMode: .common)
-        link.isPaused = true
-        let maxFPS = Float(window.screen?.maximumFramesPerSecond ?? 60)
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(10, maxFPS),
-                                                        maximum: maxFPS,
-                                                        preferred: maxFPS)
-        frameLink = link
     }
 
     override func viewDidChangeBackingProperties() {
@@ -80,6 +119,37 @@ final class CursorEffectOverlayView: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
         updateScaleAndDrawableSize()
+    }
+
+    @objc private func windowDidMiniaturize(_ note: Notification) {
+        stopAndHide()
+    }
+
+    @objc private func windowDidChangeOcclusion(_ note: Notification) {
+        if window?.occlusionState.contains(.visible) != true {
+            stopAndHide()
+        }
+    }
+
+    @objc private func windowDidResignKey(_ note: Notification) {
+        stopAndHide()
+    }
+
+    @objc private func windowDidChangeScreen(_ note: Notification) {
+        updateFrameRate()
+        updateScaleAndDrawableSize()
+    }
+
+    @objc private func appDidHide(_ note: Notification) {
+        stopAndHide()
+    }
+
+    private func updateFrameRate() {
+        guard let link = frameLink else { return }
+        let maxFPS = Float(window?.screen?.maximumFramesPerSecond ?? 60)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(10, maxFPS),
+                                                        maximum: maxFPS,
+                                                        preferred: maxFPS)
     }
 
     func updateScaleAndDrawableSize() {
@@ -102,26 +172,41 @@ final class CursorEffectOverlayView: NSView {
     }
 
     func startAnimating() {
-        guard window != nil, !Motion.reduced, router.hasActivePipeline else {
+        guard let window,
+              window.occlusionState.contains(.visible),
+              !router.isReduceMotion,
+              router.hasActivePipeline else {
             stopAndHide()
             return
         }
         updateScaleAndDrawableSize()
         isHidden = false
-        frameLink?.isPaused = false
+        if frameLink != nil && frameLink?.isPaused == false {
+            // Display link is already running; avoid redundant synchronous draws.
+            return
+        }
+        let proxy = displayLinkTarget ?? CursorOverlayDisplayLinkTarget(owner: self)
+        displayLinkTarget = proxy
+        frameLink?.invalidate()
+        let link = displayLink(target: proxy, selector: #selector(CursorOverlayDisplayLinkTarget.tick(_:)))
+        link.add(to: .main, forMode: .common)
+        frameLink = link
+        updateFrameRate()
         _ = drawFrame(at: CACurrentMediaTime())
     }
 
     func stopAndHide() {
-        frameLink?.isPaused = true
-        if lastDrawnActive, let layer = metalLayer {
+        frameLink?.invalidate()
+        frameLink = nil
+        displayLinkTarget = nil
+        if lastDrawnActive, window != nil, let layer = metalLayer {
             clearLayer(layer)
         }
         lastDrawnActive = false
         isHidden = true
     }
 
-    @objc private func displayTick(_ link: CADisplayLink) {
+    fileprivate func handleDisplayTick(_ link: CADisplayLink) {
         let now = CACurrentMediaTime()
         if !drawFrame(at: now) {
             stopAndHide()
@@ -132,26 +217,27 @@ final class CursorEffectOverlayView: NSView {
     func drawFrame(at now: CFTimeInterval, layer overrideLayer: CAMetalLayer? = nil) -> Bool {
         guard let ctx = MetalContext.shared,
               let layer = overrideLayer ?? metalLayer,
-              let pipeline = router.currentPipeline() else {
+              let pipeline = router.currentPipeline(),
+              router.isActive(at: now) else {
             return false
         }
         let dw = Int(layer.drawableSize.width)
         let dh = Int(layer.drawableSize.height)
         guard dw > 0, dh > 0 else { return false }
 
-        let cfg = SessionManager.shared.config
-        guard var uniforms = router.uniforms(at: now,
-                                             viewportSize: SIMD2<Float>(Float(dw), Float(dh)),
-                                             displayP3: cfg.displayP3) else {
-            return false
-        }
         guard let drawable = layer.nextDrawable() else {
             return router.isActive(at: now)
         }
         let texW = drawable.texture.width
         let texH = drawable.texture.height
         guard texW > 0, texH > 0 else { return false }
-        uniforms.iResolution = SIMD3<Float>(Float(texW), Float(texH), 1.0)
+
+        let cfg = SessionManager.shared.config
+        guard var uniforms = router.uniforms(at: now,
+                                             viewportSize: SIMD2<Float>(Float(texW), Float(texH)),
+                                             displayP3: cfg.displayP3) else {
+            return false
+        }
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
@@ -184,7 +270,8 @@ final class CursorEffectOverlayView: NSView {
     }
 
     private func clearLayer(_ layer: CAMetalLayer) {
-        guard let ctx = MetalContext.shared,
+        guard window != nil,
+              let ctx = MetalContext.shared,
               layer.drawableSize.width > 0,
               layer.drawableSize.height > 0,
               let drawable = layer.nextDrawable() else { return }
@@ -212,15 +299,39 @@ final class CursorEffectOverlayView: NSView {
 @MainActor
 final class CursorEffectRouter {
     private var timeline = CursorEffectTimeline()
-    private var pipelineCache: CursorShaderPipelineCache?
+    private let pipelineCache: CursorShaderPipelineCache?
     private var resolvedSource: CursorShaderSource = .none
     private var cachedPipeline: MTLRenderPipelineState?
+    private var configRequestGeneration: UInt64 = 0
+    private nonisolated(unsafe) var reduceMotionObserver: NSObjectProtocol?
     weak var overlayView: CursorEffectOverlayView?
+    var onPipelineAvailabilityChanged: (() -> Void)?
+    var reduceMotionOverride: (() -> Bool)?
 
-    init() {
-        if let device = MetalContext.shared?.device {
-            pipelineCache = CursorShaderPipelineCache(device: device)
+    init(pipelineCache: CursorShaderPipelineCache? = CursorShaderPipelineCache.shared,
+         observeAccessibility: Bool = true) {
+        self.pipelineCache = pipelineCache
+        if observeAccessibility {
+            reduceMotionObserver = NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.applyConfig(SessionManager.shared.config)
+                }
+            }
         }
+    }
+
+    deinit {
+        if let reduceMotionObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(reduceMotionObserver)
+        }
+    }
+
+    var isReduceMotion: Bool {
+        reduceMotionOverride?() ?? Motion.reduced
     }
 
     var hasActivePipeline: Bool { cachedPipeline != nil }
@@ -230,25 +341,70 @@ final class CursorEffectRouter {
     }
 
     func applyConfig(_ config: AppConfig) {
+        configRequestGeneration &+= 1
+        let requestGen = configRequestGeneration
         let next = CursorShaderSource.resolve(preset: config.cursorShader,
                                               customPath: config.cursorShaderCustomPath)
-        if case .custom = next {
-            pipelineCache?.invalidateCustomCache()
-        }
         resolvedSource = next
-        if Motion.reduced || next == .none {
+        if isReduceMotion || next == .none {
+            let changed = cachedPipeline != nil
             cachedPipeline = nil
             timeline.reset()
             overlayView?.stopAndHide()
+            if changed { onPipelineAvailabilityChanged?() }
             return
         }
-        cachedPipeline = pipelineCache?.pipeline(for: next)
-        if cachedPipeline == nil {
-            if case .custom(let path) = next {
-                tlog("custom cursor shader failed to load or compile (\(path)); falling back to none")
-            }
+
+        guard let cache = pipelineCache else {
+            let changed = cachedPipeline != nil
+            cachedPipeline = nil
             timeline.reset()
             overlayView?.stopAndHide()
+            if changed { onPipelineAvailabilityChanged?() }
+            return
+        }
+
+        let fast = cache.cachedPipeline(for: next)
+        if fast.hit {
+            let wasActive = cachedPipeline != nil
+            cachedPipeline = fast.pipeline
+            if cachedPipeline == nil {
+                if case .custom(let path) = next {
+                    tlog("custom cursor shader failed to load or compile (\(path)); falling back to none")
+                }
+                timeline.reset()
+                overlayView?.stopAndHide()
+            }
+            if wasActive != (cachedPipeline != nil) {
+                onPipelineAvailabilityChanged?()
+            }
+            return
+        }
+
+        cache.loadPipelineAsync(for: next) { [weak self] built in
+            Task { @MainActor [weak self] in
+                guard let self, self.configRequestGeneration == requestGen else { return }
+                guard !self.isReduceMotion else {
+                    let wasActive = self.cachedPipeline != nil
+                    self.cachedPipeline = nil
+                    self.timeline.reset()
+                    self.overlayView?.stopAndHide()
+                    if wasActive { self.onPipelineAvailabilityChanged?() }
+                    return
+                }
+                let wasActive = self.cachedPipeline != nil
+                self.cachedPipeline = built
+                if built == nil {
+                    if case .custom(let path) = next {
+                        tlog("custom cursor shader failed to load or compile (\(path)); falling back to none")
+                    }
+                    self.timeline.reset()
+                    self.overlayView?.stopAndHide()
+                }
+                if wasActive != (built != nil) {
+                    self.onPipelineAvailabilityChanged?()
+                }
+            }
         }
     }
 
@@ -262,8 +418,9 @@ final class CursorEffectRouter {
                       tab: TabItem?,
                       localRect: CGRect,
                       color: SIMD4<Float>,
-                      now: CFTimeInterval = CACurrentMediaTime()) {
-        guard !Motion.reduced, cachedPipeline != nil, let overlay = overlayView else {
+                      now: CFTimeInterval = CACurrentMediaTime(),
+                      startOverlayAnimation: Bool = true) {
+        guard !isReduceMotion, cachedPipeline != nil, let overlay = overlayView else {
             return
         }
         guard !view.isHiddenOrHasHiddenAncestor,
@@ -278,7 +435,9 @@ final class CursorEffectRouter {
                                      Float(overlayRect.width) * scale,
                                      Float(overlayRect.height) * scale)
         let cfg = SessionManager.shared.config
-        let duration = Motion.duration(CursorEffectTimeline.defaultDuration * cfg.animationSpeed.scale)
+        let duration = isReduceMotion
+            ? 0
+            : CursorEffectTimeline.defaultDuration * cfg.animationSpeed.scale
         let tabID = tab.map(ObjectIdentifier.init)
         let started = timeline.recordCursor(pane: pane,
                                             tabID: tabID,
@@ -286,7 +445,7 @@ final class CursorEffectRouter {
                                             color: color,
                                             now: now,
                                             duration: duration)
-        if started {
+        if started && startOverlayAnimation {
             overlay.startAnimating()
         }
     }

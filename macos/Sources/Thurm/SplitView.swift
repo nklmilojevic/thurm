@@ -317,7 +317,7 @@ final class TabContentView: NSView {
         }
         set(minimizedBar, 40_000)
         for chip in placedChips.values { set(chip, 40_001) }
-        if let overlay = controller?.cursorEffectOverlay, overlay.superview === self {
+        if let overlay = controller?.cursorEffectOverlayIfLoaded, overlay.superview === self {
             set(overlay, 49_000)
         }
         set(dockIndicator, 50_000)

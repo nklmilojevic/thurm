@@ -739,7 +739,11 @@ fn literal(kind: Kind, value: &Json) -> Result<String, String> {
             Ok(format!("{x:?}"))
         }
         Kind::Text | Kind::Font | Kind::FontStyle => {
-            Ok(toml_edit::Value::from(text()?).to_string())
+            let s = text()?;
+            if s.contains('\0') {
+                return Err("must not contain NUL bytes".to_owned());
+            }
+            Ok(toml_edit::Value::from(s).to_string())
         }
         Kind::Color => {
             let color = text()?;

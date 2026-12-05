@@ -540,6 +540,12 @@ fn smooth_resize_and_cursor_shader_settings_parse_and_roundtrip() {
         &serde_json::json!("/tmp/custom_cursor.glsl"),
     )
     .unwrap();
+    assert!(settings::set_at(
+        &cfg_path,
+        "cursor.shader_custom_path",
+        &serde_json::json!("bad\0path"),
+    )
+    .is_err());
 
     let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");

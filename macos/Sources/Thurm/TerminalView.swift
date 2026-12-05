@@ -122,6 +122,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private var lastResizeSentAt: CFTimeInterval = 0
     private(set) var pendingResizeSize: TerminalGridSize?
     var liveResizeOverrideForTesting: Bool?
+    var reduceMotionOverrideForTesting: Bool?
     private var resizeEndedNeedsRedraw = false
     private var lastDrawnStamp: RenderStateStamp?
     /// Counts delivered window notifications (used by tests to guard against duplicate observers).
@@ -443,6 +444,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         frameLink?.invalidate()
         frameLink = nil
         guard let window = window else {
+            smoothResizeStart = 0
+            renderer.clearResizeTransition()
             removeWindowObservers()
             invalidateWakeTimer()
             lastDrawnStamp = nil
@@ -510,6 +513,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         resizeDebounceWork?.cancel()
         resizeDebounceWork = nil
         pendingResizeSize = nil
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let changed = newOrigin != frame.origin
+        super.setFrameOrigin(newOrigin)
+        if changed, window != nil, isKeyFocused {
+            (window?.windowController as? TerminalWindowController)?.cursorEffectRouter.resetForTabSwitch()
+        }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -780,6 +791,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             }
         } else if !visible && subscribed {
             subscribed = false
+            smoothResizeStart = 0
+            renderer.clearResizeTransition()
             Core.shared.unsubscribe(pane)
             resizeFrameTimeout?.cancel()
             resizeFrameTimeout = nil
@@ -1088,14 +1101,16 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         _ = Core.shared.consumeDirty(pane)
         if renderer.snapshot.update(pane: pane) { accessibilityGridChanged() }
         let frameNow = CACurrentMediaTime()
+        let reduceMotion = reduceMotionOverrideForTesting ?? Motion.reduced
         if prevGridValid && renderer.snapshot.valid
             && (prevGridCols != renderer.snapshot.cols || prevGridRows != renderer.snapshot.rows) {
-            let resizeDuration = Motion.duration(Self.smoothResizeDuration * config.animationSpeed.scale)
+            let resizeDuration = reduceMotion ? 0 : Self.smoothResizeDuration * config.animationSpeed.scale
             if hasDrawn && RowReflowPlanner.shouldAnimate(oldModes: prevGridModes,
                                                           newModes: renderer.snapshot.info.modes,
                                                           smoothResize: config.smoothResize,
-                                                          reduceMotion: Motion.reduced,
-                                                          duration: resizeDuration) {
+                                                          reduceMotion: reduceMotion,
+                                                          duration: resizeDuration,
+                                                          scrollY: smoothScrollY) {
                 smoothResizeStart = frameNow
             } else {
                 smoothResizeStart = 0
@@ -1161,9 +1176,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         let copyPulseIntensity: Float = copyPulseProgress >= 0 ? 1 : 0
         var smoothResizeProgress: Float = -1
         if smoothResizeStart > 0 {
-            let resizeDuration = Motion.duration(Self.smoothResizeDuration * config.animationSpeed.scale)
+            let resizeDuration = reduceMotion ? 0 : Self.smoothResizeDuration * config.animationSpeed.scale
             let isAltScreen = (renderer.snapshot.info.modes & TermMode.altScreen) != 0
-            if !config.smoothResize || Motion.reduced || resizeDuration <= 0 || isAltScreen {
+            if !config.smoothResize || reduceMotion || resizeDuration <= 0 || isAltScreen || smoothScrollY != 0 {
                 smoothResizeStart = 0
             } else {
                 let elapsed = max(0, frameNow - smoothResizeStart)
@@ -1304,6 +1319,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             layer.colorspace = CGColorSpace(name: space)
         }
         if renderer.draw(layer: layer, params: params) {
+            if smoothResizeStart > 0 && !renderer.isResizeTransitionActive {
+                smoothResizeStart = 0
+            }
             if surfaceColorChanged || headerColorChanged {
                 // A submitted image can reach the compositor after its new bounds. This fill
                 // always covers those bounds, so an expanding pane never exposes the window's

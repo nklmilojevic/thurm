@@ -55,6 +55,11 @@ private struct SmoothPixelBuffer {
     let height: Int
     let bytes: [UInt8]
 
+    func alpha(x: Int, y: Int) -> UInt8 {
+        precondition(x >= 0 && x < width && y >= 0 && y < height)
+        return bytes[(y * width + x) * 4 + 3]
+    }
+
     func maxAlpha() -> UInt8 {
         var best: UInt8 = 0
         for i in stride(from: 3, to: bytes.count, by: 4) {
@@ -318,6 +323,9 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         params.smoothResizeProgress = -1
         XCTAssertTrue(renderer.draw(layer: layer, params: params))
         XCTAssertFalse(renderer.hasActiveResizeTexturesForTesting)
+        let texSettled = try XCTUnwrap(layer.lastDrawable?.texture)
+        let pixelsSettled = readTexture(texSettled)
+        XCTAssertTrue(pixelsMid.differs(from: pixelsSettled))
 
         // Alt-screen skips transition textures even if progress is non-negative.
         var altInfo = thurm_grid_info()
@@ -333,12 +341,138 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertFalse(renderer.hasActiveResizeTexturesForTesting)
     }
 
+    func testSmoothResizeTranslucentWindowHasNoAlphaDoubling() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+
+        // 1. Background rendered inside Metal (`backgroundInLayer: false`) at opacity = 0.5:
+        // cross-fading strips and prevTex must preserve ~0.5 background alpha (never ~0.75 doubling)
+        // both inside the old frame and in newly expanded gutters.
+        let renderer = TerminalRenderer()
+        let layer = SmoothTestMetalLayer()
+        layer.device = ctx.device
+        layer.drawableSize = CGSize(width: 320, height: 180)
+
+        renderer.snapshot.show(lines: ["translucent row 1", "translucent row 2"], cols: 24, fg: 0xFFFFFF, bg: 0x0E1116)
+        var params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: 6,
+            padY: 6,
+            viewportWidth: 320,
+            viewportHeight: 180,
+            focused: true,
+            cursorOn: false,
+            cursorThickness: 2,
+            dim: 0,
+            dimFill: 0.3,
+            flash: 0,
+            opacity: 0.5,
+            themeBackground: 0x0E1116,
+            themeForeground: 0xFFFFFF,
+            hoverLink: 0,
+            hoverSpan: nil,
+            backgroundInLayer: false
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+
+        layer.drawableSize = CGSize(width: 380, height: 220)
+        params.viewportWidth = 380
+        params.viewportHeight = 220
+        params.smoothResizeProgress = 0.35
+        renderer.snapshot.show(lines: ["new header", "translucent row 1", "translucent row 2"], cols: 28, fg: 0xFFFFFF, bg: 0x0E1116)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let tex = try XCTUnwrap(layer.lastDrawable?.texture)
+        let pixels = readTexture(tex)
+        // Inside prevTex region (away from top text rows): matched background strip + prevTex = ~128.
+        let innerBgAlpha = pixels.alpha(x: 280, y: 150)
+        XCTAssertGreaterThanOrEqual(innerBgAlpha, 122)
+        XCTAssertLessThanOrEqual(innerBgAlpha, 133)
+        // Newly expanded right/bottom gutter outside prevTex: fallbackClear + sceneTex = ~128.
+        let gutterBgAlpha = pixels.alpha(x: 360, y: 200)
+        XCTAssertGreaterThanOrEqual(gutterBgAlpha, 122)
+        XCTAssertLessThanOrEqual(gutterBgAlpha, 133)
+
+        // 2. When AppKit CALayer owns the background (`backgroundInLayer: true`), empty background
+        // areas must stay transparent (alpha == 0) across the smooth-resize transition.
+        let clearLayerRenderer = TerminalRenderer()
+        let layer2 = SmoothTestMetalLayer()
+        layer2.device = ctx.device
+        layer2.drawableSize = CGSize(width: 320, height: 180)
+        params.backgroundInLayer = true
+        params.smoothResizeProgress = -1
+        params.viewportWidth = 320
+        params.viewportHeight = 180
+        clearLayerRenderer.snapshot.show(lines: ["", ""], cols: 24, fg: 0xFFFFFF, bg: 0x0E1116)
+        XCTAssertTrue(clearLayerRenderer.draw(layer: layer2, params: params))
+
+        layer2.drawableSize = CGSize(width: 380, height: 220)
+        params.viewportWidth = 380
+        params.viewportHeight = 220
+        params.smoothResizeProgress = 0.35
+        clearLayerRenderer.snapshot.show(lines: ["", "", ""], cols: 28, fg: 0xFFFFFF, bg: 0x0E1116)
+        XCTAssertTrue(clearLayerRenderer.draw(layer: layer2, params: params))
+        let texClear = try XCTUnwrap(layer2.lastDrawable?.texture)
+        XCTAssertEqual(readTexture(texClear).maxAlpha(), 0)
+    }
+
+    func testSmoothResizePermitSafetyOnNilDrawableAndOversizedCap() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer()
+        renderer.snapshot.show(lines: ["abc"], cols: 10, fg: 0xFFFFFF, bg: 0x0E1116)
+
+        final class NilDrawableLayer: CAMetalLayer {
+            override func nextDrawable() -> (any CAMetalDrawable)? { nil }
+        }
+        let nilLayer = NilDrawableLayer()
+        nilLayer.device = ctx.device
+        nilLayer.drawableSize = CGSize(width: 200, height: 120)
+
+        var params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: 4,
+            padY: 4,
+            viewportWidth: 200,
+            viewportHeight: 120,
+            focused: true,
+            cursorOn: true,
+            cursorThickness: 2,
+            dim: 0,
+            dimFill: 0.3,
+            flash: 0,
+            opacity: 1,
+            themeBackground: 0x0E1116,
+            themeForeground: 0xFFFFFF,
+            hoverLink: 0,
+            hoverSpan: nil
+        )
+        // Repeatedly failing nextDrawable() (> bufferCount=3) must never leak inFlight permits.
+        for _ in 0..<8 {
+            XCTAssertFalse(renderer.draw(layer: nilLayer, params: params))
+        }
+        let goodLayer = SmoothTestMetalLayer()
+        goodLayer.device = ctx.device
+        goodLayer.drawableSize = CGSize(width: 200, height: 120)
+        XCTAssertTrue(renderer.draw(layer: goodLayer, params: params))
+
+        // Exceeding maxResizeTextureBytes (e.g. 5000 x 5000 x 4 = 100 MiB > 64 MiB) falls back cleanly.
+        goodLayer.drawableSize = CGSize(width: 5000, height: 5000)
+        params.viewportWidth = 5000
+        params.viewportHeight = 5000
+        params.smoothResizeProgress = 0.25
+        renderer.snapshot.show(lines: ["resized", "rows"], cols: 20, fg: 0xFFFFFF, bg: 0x0E1116)
+        XCTAssertTrue(renderer.draw(layer: goodLayer, params: params))
+        XCTAssertFalse(renderer.hasActiveResizeTexturesForTesting)
+    }
+
     // MARK: - 4. Cursor Shader Presets, Custom GLSL Transpiler & File Security
 
     func testCursorUniformsLayoutMatchesMetal() {
         XCTAssertEqual(MemoryLayout<CursorShaderUniforms>.stride, 112)
         XCTAssertEqual(MemoryLayout<RowStripInstance>.stride, 16)
-        XCTAssertEqual(MemoryLayout<ResizeUniforms>.stride, 32)
+        XCTAssertEqual(MemoryLayout<ResizeUniforms>.stride, 48)
     }
 
     func testAllNineBuiltInCursorShaderPresetsCompileAndRenderTrails() throws {
@@ -398,7 +532,12 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         uniform vec4 iCurrentCursorColor;
         uniform sampler2D iChannel0;
 
+        #define smoothstep_custom 1
+        #ifdef GL_ES
         const float DURATION = 0.45;
+        #else
+        const float DURATION = 0.45;
+        #endif
 
         float sdSeg(in vec2 p, in vec2 a, in vec2 b) {
             vec2 pa = p - a;
@@ -414,10 +553,13 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             vec2 b = vec2(iCurrentCursor.x + iCurrentCursor.z * 0.5, iCurrentCursor.y - iCurrentCursor.w * 0.5);
             float t = clamp((iTime - iTimeCursorChange) / DURATION, 0.0, 1.0);
             float d = sdSeg(fragCoord, a, b);
-            // Reversed smoothstep and negative pow base must remain UB-safe.
+            // Mixed scalar/vector overloads, reversed smoothstep, pow(0,0), normalize(0), and premul clamp.
+            vec2 mixedSmooth = smoothstep(0.0, 1.0, uv);
+            vec2 mixedMod = mod(uv + 1.0, 1.0);
+            vec2 zeroNorm = normalize(vec2(0.0));
             float edge = smoothstep(8.0, 0.0, d);
-            float safePow = pow(-0.5, 2.0);
-            float fade = (1.0 - t) + safePow * 0.0;
+            float safePow = pow(0.0, 0.0) + pow(-0.5, 2.0);
+            float fade = (1.0 - t) + (safePow + mixedSmooth.x + mixedMod.x + zeroNorm.x) * 0.0;
             float pulse = mod(t * 4.0, 1.0) * 0.0 + fade;
             fragColor = mix(bg, vec4(iCurrentCursorColor.rgb, 1.0), edge * pulse);
         }
@@ -456,13 +598,47 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         renderCursorPass(ctx: ctx, pipeline: pipeline, target: target, uniforms: &uniforms)
         XCTAssertGreaterThan(readTexture(target).maxAlpha(), 0)
 
+        // Premultiplied clamping: out-of-range RGB > A must clamp RGB <= A cleanly.
+        let overbrightGlsl = """
+        void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+            fragColor = vec4(5.0, 2.0, 1.0, 0.25);
+        }
+        """
+        let overbrightMetal = try CursorShaderTranspiler.transpile(glsl: overbrightGlsl).get()
+        let overbrightLib = try ctx.device.makeLibrary(source: overbrightMetal, options: nil)
+        let overbrightPipe = try CursorShaderPipelineCache.makePipeline(
+            device: ctx.device, library: overbrightLib,
+            fragmentName: "cursor_overlay_fragment", label: "Premul clamp test"
+        )
+        renderCursorPass(ctx: ctx, pipeline: overbrightPipe, target: target, uniforms: &uniforms)
+        let clampedBuf = readTexture(target)
+        // BGRA pixel 0: B <= A, G <= A, R <= A.
+        XCTAssertLessThanOrEqual(clampedBuf.bytes[0], clampedBuf.bytes[3])
+        XCTAssertLessThanOrEqual(clampedBuf.bytes[1], clampedBuf.bytes[3])
+        XCTAssertLessThanOrEqual(clampedBuf.bytes[2], clampedBuf.bytes[3])
+
+        // Forbidden preprocessor directives (including whitespace / backslash line-continuation) must be rejected.
+        for badDirective in [
+            "#include \"/etc/passwd\"\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(0.0); }",
+            "#  include_next <stdlib.h>\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(0.0); }",
+            "#inc\\\nlude \"secret.h\"\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(0.0); }",
+            "#line 1 \"fake\"\nvoid mainImage(out vec4 c, in vec2 p) { c = vec4(0.0); }",
+        ] {
+            if case .failure(.unsupportedDirective) = CursorShaderTranspiler.transpile(glsl: badDirective) {
+                // ok
+            } else {
+                XCTFail("expected unsupportedDirective rejection for: \(badDirective)")
+            }
+        }
+
         // Invalid GLSL must fail gracefully.
         XCTAssertEqual(
             CursorShaderTranspiler.transpile(glsl: "void helper() {}"),
             .failure(.missingMainImage)
         )
 
-        // Custom file validation: regular file works; symlink, directory, oversized, and syntax error fall back to nil.
+        // Custom file validation: regular file & symlink-to-regular (Nix/Home Manager) work;
+        // symlink-to-dir, FIFO, directory, oversized, and syntax error fall back to nil.
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("thurm-cursor-shader-tests-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -475,7 +651,15 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
 
         let symlinkFile = dir.appendingPathComponent("link.glsl")
         try FileManager.default.createSymbolicLink(at: symlinkFile, withDestinationURL: goodFile)
-        XCTAssertNil(cache.pipeline(for: .custom(path: symlinkFile.path)))
+        XCTAssertNotNil(cache.pipeline(for: .custom(path: symlinkFile.path)))
+
+        let dirSymlink = dir.appendingPathComponent("dir_link")
+        try FileManager.default.createSymbolicLink(at: dirSymlink, withDestinationURL: dir)
+        XCTAssertNil(cache.pipeline(for: .custom(path: dirSymlink.path)))
+
+        let fifoPath = dir.appendingPathComponent("pipe.glsl").path
+        XCTAssertEqual(mkfifo(fifoPath, 0o600), 0)
+        XCTAssertNil(cache.pipeline(for: .custom(path: fifoPath)))
 
         let hugeFile = dir.appendingPathComponent("huge.glsl")
         let hugeText = String(repeating: "// pad\n", count: 12_000) + glsl
@@ -543,7 +727,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertFalse(timeline.isActive(at: 101.0))
 
         // Overlay view is non-hit-testing and hides cleanly on stopAndHide().
-        let router = CursorEffectRouter()
+        let router = CursorEffectRouter(observeAccessibility: false)
         let overlay = CursorEffectOverlayView(router: router)
         router.overlayView = overlay
         XCTAssertNil(overlay.hitTest(NSPoint(x: 10, y: 10)))
@@ -555,7 +739,11 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         let ctx = try requireMetal()
         let cfg = AppConfig()
         cfg.cursorShader = .blaze
-        let router = CursorEffectRouter()
+        let cache = CursorShaderPipelineCache(device: ctx.device)
+        _ = cache.pipeline(for: .preset(.blaze))
+        var reduceMotion = false
+        let router = CursorEffectRouter(pipelineCache: cache, observeAccessibility: false)
+        router.reduceMotionOverride = { reduceMotion }
         let overlay = CursorEffectOverlayView(router: router)
         router.overlayView = overlay
         router.applyConfig(cfg)
@@ -574,6 +762,11 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
                            styleMask: [.titled], backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
+        defer {
+            overlay.stopAndHide()
+            tab.content.detachAll()
+            win.close()
+        }
         win.contentView = tab.content
         tab.content.addSubview(overlay)
         overlay.frame = tab.content.bounds
@@ -585,13 +778,14 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         // First cursor report sets baseline without drawing.
         router.reportCursor(from: v1, pane: .local(10), tab: tab,
                             localRect: CGRect(x: 10, y: 10, width: 8, height: 16),
-                            color: color, now: 10.0)
+                            color: color, now: 10.0, startOverlayAnimation: false)
         XCTAssertFalse(overlay.drawFrame(at: 10.0, layer: layer))
 
-        // Cross-pane jump triggers active trail drawing onto the overlay layer.
+        // Cross-pane jump triggers active trail drawing onto the overlay layer without starting CADisplayLink.
         router.reportCursor(from: v2, pane: .local(11), tab: tab,
                             localRect: CGRect(x: 40, y: 40, width: 8, height: 16),
-                            color: color, now: 10.1)
+                            color: color, now: 10.1, startOverlayAnimation: false)
+        XCTAssertFalse(overlay.hasActiveDisplayLinkForTesting)
         XCTAssertTrue(overlay.drawFrame(at: 10.2, layer: layer))
         let tex = try XCTUnwrap(layer.lastDrawable?.texture)
         XCTAssertGreaterThan(readTexture(tex).maxAlpha(), 0)
@@ -602,13 +796,112 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertTrue(overlay.isHidden)
         XCTAssertFalse(overlay.hasActiveDisplayLinkForTesting)
 
+        // Reduce Motion disables pipeline cleanly and restoring it re-enables.
+        reduceMotion = true
+        router.applyConfig(cfg)
+        XCTAssertFalse(router.hasActivePipeline)
+        reduceMotion = false
+        router.applyConfig(cfg)
+        XCTAssertTrue(router.hasActivePipeline)
+
         // Setting shader to none disables pipeline and hides overlay.
         cfg.cursorShader = .none
         router.applyConfig(cfg)
         XCTAssertFalse(router.hasActivePipeline)
         XCTAssertTrue(overlay.isHidden)
-        tab.content.detachAll()
-        win.close()
+    }
+
+    func testWindowControllerOverlayLifecycleAcrossTabCloseAndWorkspaceSwitch() throws {
+        let ctx = try requireMetal()
+        _ = CursorShaderPipelineCache.shared?.pipeline(for: .preset(.warp))
+
+        let cfg = SessionManager.shared.config
+        cfg.cursorShader = .none
+        cfg.cursorShaderCustomPath = ""
+        cfg.sidebarTabs = true
+
+        let tab1 = TabItem(root: .leaf(.local(20)), focused: .local(20), zoomed: nil)
+        let tab2 = TabItem(root: .leaf(.local(21)), focused: .local(21), zoomed: nil)
+        let tab3 = TabItem(root: .leaf(.local(22)), focused: .local(22), zoomed: nil)
+        let wc = TerminalWindowController(tabs: [tab1, tab2], selectedIndex: 0,
+                                          contentSize: NSSize(width: 400, height: 300))
+        wc.cursorEffectRouter.reduceMotionOverride = { false }
+        defer {
+            tab1.content.detachAll()
+            tab2.content.detachAll()
+            tab3.content.detachAll()
+            wc.closingWithoutConfirmation = true
+            wc.window?.close()
+        }
+
+        // Lazy initialization: overlay must remain nil while cursor shader is none.
+        XCTAssertNil(wc.cursorEffectOverlayIfLoaded)
+
+        // Enabling shader attaches overlay onto active tab content.
+        cfg.cursorShader = .warp
+        wc.applyConfig()
+        XCTAssertNotNil(wc.cursorEffectOverlayIfLoaded)
+        XCTAssertTrue(wc.cursorEffectOverlayIfLoaded?.superview === tab1.content)
+
+        // Removing selected tab moves overlay onto the newly selected tab.
+        XCTAssertFalse(wc.removeTab(tab1, detach: true))
+        XCTAssertTrue(wc.selectedTab === tab2)
+        XCTAssertTrue(wc.cursorEffectOverlayIfLoaded?.superview === tab2.content)
+
+        // Replacing tabs (workspace switch) moves overlay onto the new workspace's selected tab.
+        _ = wc.replaceTabs([tab3], selectedIndex: 0, workspaceID: 99)
+        XCTAssertTrue(wc.cursorEffectOverlayIfLoaded?.superview === tab3.content)
+
+        // Disabling shader tears down and removes the overlay.
+        cfg.cursorShader = .none
+        wc.applyConfig()
+        XCTAssertNil(wc.cursorEffectOverlayIfLoaded)
+        XCTAssertNotNil(ctx)
+    }
+
+    func testAsyncCustomShaderCompilationAndStaleRequestDiscard() async throws {
+        let ctx = try requireMetal()
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-async-shader-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let shaderFile = dir.appendingPathComponent("trail.glsl")
+        try """
+        void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+            fragColor = vec4(0.2, 0.4, 0.8, 0.5);
+        }
+        """.write(to: shaderFile, atomically: true, encoding: .utf8)
+
+        let cache = CursorShaderPipelineCache(device: ctx.device)
+        let router = CursorEffectRouter(pipelineCache: cache, observeAccessibility: false)
+        router.reduceMotionOverride = { false }
+
+        let exp = expectation(description: "async shader available")
+        router.onPipelineAvailabilityChanged = {
+            if router.hasActivePipeline { exp.fulfill() }
+        }
+        let cfg = AppConfig()
+        cfg.cursorShaderCustomPath = shaderFile.path
+        router.applyConfig(cfg)
+        await fulfillment(of: [exp], timeout: 5.0)
+        XCTAssertTrue(router.hasActivePipeline)
+
+        // Rapidly supersede with `.none`: stale async compile must not resurrect pipeline.
+        let shaderFile2 = dir.appendingPathComponent("trail2.glsl")
+        try """
+        void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+            fragColor = vec4(0.9, 0.1, 0.1, 0.5);
+        }
+        """.write(to: shaderFile2, atomically: true, encoding: .utf8)
+        router.onPipelineAvailabilityChanged = nil
+        cfg.cursorShaderCustomPath = shaderFile2.path
+        router.applyConfig(cfg)
+        cfg.cursorShaderCustomPath = ""
+        cfg.cursorShader = .none
+        router.applyConfig(cfg)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertFalse(router.hasActivePipeline)
     }
 
     // MARK: - 6. Shared-Source Safety Check (Renderer.swift -> thurm-ios)
