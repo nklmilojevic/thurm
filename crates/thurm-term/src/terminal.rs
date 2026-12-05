@@ -12,6 +12,10 @@ use thurm_proto::{
 };
 use web_time::Instant;
 
+use crate::copy_mode::{
+    CopyCell, CopyCellWidth, CopyGrid, CopyKey, CopyMode, CopyModeSnapshot, CopyModeView,
+    CopyOutcome, CopyPoint, CopyRow, CopySearchMatch, CopySelectionSpan,
+};
 use crate::filter::{Chunk, FormatChange, MouseFormat, StreamFilter};
 use crate::keys;
 use crate::kitty::{Image, Media, MediaReader};
@@ -538,6 +542,8 @@ pub struct Terminal {
     scroll_hint: Option<ScrollHint>,
     /// Monotonic sequence number for `scroll_hint` (0 = none).
     scroll_hint_seq: u64,
+    /// Active keyboard Copy Mode session, if entered.
+    copy_mode: Option<CopyMode>,
     #[cfg(test)]
     modify_other_keys_probes: usize,
 }
@@ -851,6 +857,7 @@ impl Terminal {
             esc_tail: EscTail::Ground,
             scroll_hint: None,
             scroll_hint_seq: 0,
+            copy_mode: None,
             #[cfg(test)]
             modify_other_keys_probes: 0,
             cfg,
@@ -1124,9 +1131,15 @@ impl Terminal {
             self.alt_screen = alt;
             self.scroll_hint = None;
             self.vt.set_selection(None);
+            self.copy_mode = None;
             if let Some(s) = &mut self.search {
                 s.focused = None;
             }
+        } else if let Some(mut cm) = self.copy_mode.take() {
+            cm.clamp_to_grid(self);
+            let target_offset = self.vt.history().saturating_sub(cm.viewport_top_row());
+            self.set_display_offset(target_offset as i64);
+            self.copy_mode = Some(cm);
         }
     }
 
@@ -1820,9 +1833,46 @@ impl Terminal {
 
         let display_offset = self.display_offset();
         let history = self.vt.history();
-        let selection = self.selection_range();
-        let matches = self.visible_matches();
-        let focused_match = self.search.as_ref().and_then(|s| s.focused);
+        let copy_view = self.copy_mode.as_ref().map(|cm| cm.view(self));
+        let (selection, matches, focused_match, copy_spans) = if let Some(cv) = &copy_view {
+            let mut spans = cv.selection_spans.clone();
+            let peek_line = -(display_offset as i32) - 1;
+            if let Some(cm) = &self.copy_mode
+                && let Some(abs_peek) = usize::try_from(history as i64 + peek_line as i64).ok()
+                && let Some(span) = cm.selection_span_for_row(self, abs_peek)
+            {
+                spans.push(span);
+            }
+            let conv = |m: CopySearchMatch| -> Match {
+                let start_line = m.start.row as i32 - history as i32;
+                let end_line = m.end.row as i32 - history as i32;
+                let end_row = self.copy_row(m.end.row);
+                let end_col = if end_row
+                    .cells
+                    .get(m.end.col)
+                    .is_some_and(|c| c.width == CopyCellWidth::Wide)
+                    && m.end.col + 1 < cols
+                {
+                    m.end.col + 1
+                } else {
+                    m.end.col
+                };
+                (
+                    Point::new(start_line, m.start.col),
+                    Point::new(end_line, end_col),
+                )
+            };
+            let m: Vec<Match> = cv.visible_matches.iter().copied().map(conv).collect();
+            let fm = cv.focused_match.map(conv);
+            (None, m, fm, spans)
+        } else {
+            (
+                self.selection_range(),
+                self.visible_matches(),
+                self.search.as_ref().and_then(|s| s.focused),
+                Vec::new(),
+            )
+        };
         let colors = self.colors();
 
         // Scrollback moved: rows the client already has move with it, so only newly exposed
@@ -1850,8 +1900,10 @@ impl Terminal {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             (
                 selection.map(|s| (s.start, s.end, s.block)),
+                &copy_spans,
                 &matches,
                 focused_match,
+                copy_view.as_ref().map(|cv| cv.cursor),
             )
                 .hash(&mut h);
             (colors.palette, colors.fg, colors.bg).hash(&mut h);
@@ -1884,6 +1936,13 @@ impl Terminal {
                 self.frame_rows[y] = Some(CachedRow { row, encoded: None });
             }
         }
+        let hl = FrameHighlight {
+            history,
+            selection: selection.as_ref(),
+            copy_spans: &copy_spans,
+            matches: &matches,
+            focused_match: focused_match.as_ref(),
+        };
         let mut lines = Vec::new();
         for vrow in 0..rows {
             let line = vrow as i32 - display_offset as i32;
@@ -1892,14 +1951,7 @@ impl Terminal {
                 encoded: None,
             });
             if cached.encoded.is_none() {
-                cached.encoded = Some(self.frame_row(
-                    &cached.row,
-                    line,
-                    &colors,
-                    selection.as_ref(),
-                    &matches,
-                    focused_match.as_ref(),
-                ));
+                cached.encoded = Some(self.frame_row(&cached.row, line, &colors, &hl));
             }
             // Only rows the client doesn't have yet are cloned out of the cache.
             if let Some((cells, clusters, hash)) = &cached.encoded
@@ -1927,14 +1979,7 @@ impl Terminal {
         if has_peek {
             let line = -(display_offset as i32) - 1;
             let row = self.read_row(line);
-            let (cells, clusters, hash) = self.frame_row(
-                &row,
-                line,
-                &colors,
-                selection.as_ref(),
-                &matches,
-                focused_match.as_ref(),
-            );
+            let (cells, clusters, hash) = self.frame_row(&row, line, &colors, &hl);
             if full || view.peek_hash != hash {
                 view.peek_hash = hash;
                 peek = Some(FrameRow {
@@ -1949,35 +1994,51 @@ impl Terminal {
 
         // Cursor.
         let mode = self.mode();
-        let mut cpoint = self.cursor_point();
-        let crow = cpoint.line + display_offset as i32;
-        let cursor_row = (0..rows as i32)
-            .contains(&crow)
-            .then(|| &screen[crow as usize]);
-        if cursor_row.is_some_and(|r| r.cells[cpoint.col].wide == Width::Spacer) && cpoint.col > 0 {
-            cpoint.col -= 1;
-        }
-        let rc = self.render.cursor();
-        let blinking = rc.blinking;
-        let mut shape = if rc.visible {
-            match rc.style {
-                vt::CursorVisual::BAR => CursorShape::Beam,
-                vt::CursorVisual::UNDERLINE => CursorShape::Underline,
-                vt::CursorVisual::BLOCK_HOLLOW => CursorShape::HollowBlock,
-                _ => CursorShape::Block,
+        let cursor = if let Some(cv) = &copy_view {
+            let (col, row, shape) = match cv.viewport_cursor {
+                Some((c, r)) => (c, r, CursorShape::Block),
+                None => (0, 0, CursorShape::Hidden),
+            };
+            CursorState {
+                col,
+                row,
+                shape,
+                blinking: false,
+                wide: cv.cursor_wide,
             }
         } else {
-            CursorShape::Hidden
-        };
-        if crow < 0 || crow >= rows as i32 {
-            shape = CursorShape::Hidden;
-        }
-        let cursor = CursorState {
-            col: cpoint.col as u16,
-            row: crow.clamp(0, rows as i32 - 1) as u16,
-            shape,
-            blinking,
-            wide: cursor_row.is_some_and(|r| r.cells[cpoint.col].wide == Width::Wide),
+            let mut cpoint = self.cursor_point();
+            let crow = cpoint.line + display_offset as i32;
+            let cursor_row = (0..rows as i32)
+                .contains(&crow)
+                .then(|| &screen[crow as usize]);
+            if cursor_row.is_some_and(|r| r.cells[cpoint.col].wide == Width::Spacer)
+                && cpoint.col > 0
+            {
+                cpoint.col -= 1;
+            }
+            let rc = self.render.cursor();
+            let blinking = rc.blinking;
+            let mut shape = if rc.visible {
+                match rc.style {
+                    vt::CursorVisual::BAR => CursorShape::Beam,
+                    vt::CursorVisual::UNDERLINE => CursorShape::Underline,
+                    vt::CursorVisual::BLOCK_HOLLOW => CursorShape::HollowBlock,
+                    _ => CursorShape::Block,
+                }
+            } else {
+                CursorShape::Hidden
+            };
+            if crow < 0 || crow >= rows as i32 {
+                shape = CursorShape::Hidden;
+            }
+            CursorState {
+                col: cpoint.col as u16,
+                row: crow.clamp(0, rows as i32 - 1) as u16,
+                shape,
+                blinking,
+                wide: cursor_row.is_some_and(|r| r.cells[cpoint.col].wide == Width::Wide),
+            }
         };
 
         // Images.
@@ -2212,10 +2273,10 @@ impl Terminal {
         row: &Row,
         line: i32,
         colors: &Colors,
-        selection: Option<&SelRange>,
-        matches: &[Match],
-        focused_match: Option<&Match>,
+        hl: &FrameHighlight<'_>,
     ) -> EncodedRow {
+        let abs_row = usize::try_from(hl.history as i64 + line as i64).ok();
+        let copy_span = abs_row.and_then(|r| hl.copy_spans.iter().find(|s| s.row == r));
         let mut cells = Vec::with_capacity(row.cells.len());
         let mut clusters = Vec::new();
         for (col, cell) in row.cells.iter().enumerate() {
@@ -2227,12 +2288,14 @@ impl Terminal {
                 cells.push(out);
                 continue;
             }
-            if selection.is_some_and(|s| s.contains(point)) {
+            if hl.selection.is_some_and(|s| s.contains(point))
+                || copy_span.is_some_and(|s| col >= s.start_col && col < s.end_col)
+            {
                 out.flags |= cf::SELECTED;
             }
-            if matches.iter().any(|m| match_contains(m, point)) {
+            if hl.matches.iter().any(|m| match_contains(m, point)) {
                 out.flags |= cf::SEARCH_MATCH;
-                if focused_match.is_some_and(|m| match_contains(m, point)) {
+                if hl.focused_match.is_some_and(|m| match_contains(m, point)) {
                     out.flags |= cf::SEARCH_FOCUS;
                 }
             }
@@ -2831,6 +2894,7 @@ impl Terminal {
         self.vt.write(b"\x1b[3J");
         self.collect_events();
         self.vt.set_selection(None);
+        self.copy_mode = None;
         self.generation += 1;
     }
 
@@ -2866,6 +2930,7 @@ impl Terminal {
         self.filter.take_mouse_format();
         self.mouse_format = MouseFormat::X10;
         self.vt.set_selection(None);
+        self.copy_mode = None;
         self.prompt_start = None;
         self.input_start = None;
         self.at_prompt = false;
@@ -3151,6 +3216,159 @@ impl Terminal {
         self.after_write();
         self.generation += 1;
     }
+
+    // -----------------------------------------------------------------------------------------
+    // Copy Mode
+    // -----------------------------------------------------------------------------------------
+
+    /// Enters keyboard Copy Mode (or returns the current snapshot if already active), placing
+    /// the copy cursor at the terminal cursor when visible or at the bottom of the viewport.
+    pub fn enter_copy_mode(&mut self) -> CopyModeSnapshot {
+        if let Some(mut cm) = self.copy_mode.take() {
+            cm.clamp_to_grid(self);
+            let snap = cm.snapshot(self);
+            self.copy_mode = Some(cm);
+            return snap;
+        }
+        let history = self.vt.history();
+        let offset = self.display_offset();
+        let viewport_top = history.saturating_sub(offset);
+        let cpoint = self.cursor_point();
+        let abs_cursor_row = (history as i64 + cpoint.line as i64).max(0) as usize;
+        let vis_end = viewport_top + self.rows.max(1);
+        let initial_row = if (viewport_top..vis_end).contains(&abs_cursor_row) {
+            abs_cursor_row
+        } else {
+            vis_end.saturating_sub(1)
+        };
+        let cm = CopyMode::new(self, CopyPoint::new(initial_row, cpoint.col), viewport_top);
+        let target_offset = history.saturating_sub(cm.viewport_top_row());
+        self.set_display_offset(target_offset as i64);
+        let snap = cm.snapshot(self);
+        self.copy_mode = Some(cm);
+        self.generation += 1;
+        snap
+    }
+
+    /// Exits Copy Mode if active. Returns whether it was active.
+    pub fn exit_copy_mode(&mut self) -> bool {
+        if self.copy_mode.take().is_some() {
+            self.generation += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn is_copy_mode(&self) -> bool {
+        self.copy_mode.is_some()
+    }
+
+    pub fn copy_mode(&self) -> Option<&CopyMode> {
+        self.copy_mode.as_ref()
+    }
+
+    pub fn copy_mode_view(&self) -> Option<CopyModeView> {
+        self.copy_mode.as_ref().map(|cm| cm.view(self))
+    }
+
+    pub fn copy_mode_snapshot(&self) -> Option<CopyModeSnapshot> {
+        self.copy_mode.as_ref().map(|cm| cm.snapshot(self))
+    }
+
+    /// Dispatches a [`CopyKey`] to the active Copy Mode session and syncs viewport scroll.
+    pub fn copy_mode_key(&mut self, key: CopyKey) -> CopyOutcome {
+        let Some(mut cm) = self.copy_mode.take() else {
+            return CopyOutcome::Ignored;
+        };
+        let outcome = cm.handle_key(self, key);
+        match &outcome {
+            CopyOutcome::Ignored => {
+                self.copy_mode = Some(cm);
+            }
+            CopyOutcome::Handled => {
+                let history = self.vt.history();
+                let target_offset = history.saturating_sub(cm.viewport_top_row());
+                self.set_display_offset(target_offset as i64);
+                self.copy_mode = Some(cm);
+                self.generation += 1;
+            }
+            CopyOutcome::Exit | CopyOutcome::Yank(_) => {
+                self.generation += 1;
+            }
+        }
+        outcome
+    }
+
+    /// Dispatches a [`KeyEvent`] to the active Copy Mode session and syncs viewport scroll.
+    pub fn copy_mode_key_event(&mut self, ev: &KeyEvent) -> CopyOutcome {
+        match CopyKey::from_key_event(ev) {
+            Some(k) => self.copy_mode_key(k),
+            None => CopyOutcome::Ignored,
+        }
+    }
+}
+
+impl CopyGrid for Terminal {
+    fn cols(&self) -> usize {
+        self.cols
+    }
+
+    fn viewport_rows(&self) -> usize {
+        self.rows
+    }
+
+    fn total_rows(&self) -> usize {
+        self.vt.history() + self.rows
+    }
+
+    fn copy_row(&self, abs_row: usize) -> CopyRow {
+        let row = u32::try_from(abs_row)
+            .ok()
+            .and_then(|y| self.vt.screen_ref(0, y))
+            .map(|r| self.read_row_at(&r))
+            .unwrap_or_else(|| Row {
+                cells: vec![GCell::blank(); self.cols],
+                wrapped: false,
+            });
+        let cells = row
+            .cells
+            .into_iter()
+            .map(|c| {
+                // Blank concealed (SGR 8) and image-placeholder cells before Copy Mode sees them.
+                let hidden = c.pen.attrs & A_HIDDEN != 0;
+                let placeholder = c.ch == crate::placeholder::PLACEHOLDER;
+                let (ch, zw) = if hidden || placeholder {
+                    (' ', Vec::new())
+                } else {
+                    (c.ch, c.zw)
+                };
+                CopyCell {
+                    ch,
+                    zw,
+                    width: match c.wide {
+                        Width::Narrow => CopyCellWidth::Narrow,
+                        Width::Wide => CopyCellWidth::Wide,
+                        Width::Spacer => CopyCellWidth::Spacer,
+                        Width::LeadingSpacer => CopyCellWidth::LeadingSpacer,
+                    },
+                    hidden,
+                }
+            })
+            .collect();
+        CopyRow {
+            cells,
+            wrapped: row.wrapped,
+        }
+    }
+}
+
+struct FrameHighlight<'a> {
+    history: usize,
+    selection: Option<&'a SelRange>,
+    copy_spans: &'a [CopySelectionSpan],
+    matches: &'a [Match],
+    focused_match: Option<&'a Match>,
 }
 
 /// How many of `row`'s cells an export writes: all of a soft-wrapped row, else up to the
