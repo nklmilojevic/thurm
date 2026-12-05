@@ -1206,4 +1206,95 @@ mod tests {
             other => panic!("unexpected envelope: {other:?}"),
         }
     }
+
+    #[test]
+    fn todo_capability_and_roundtrip() {
+        assert_eq!(CAP_TODO, "todo");
+        assert!(CAPABILITIES.contains(&CAP_TODO));
+
+        let list = TodoList {
+            list: TodoListKey::Named("sprint".into()),
+            groups: vec![TodoGroup {
+                title: "Ship".into(),
+                progress: Some(0.5),
+                items: vec![
+                    TodoItem {
+                        id: 1,
+                        text: "Build daemon".into(),
+                        status: TodoStatus::Done,
+                    },
+                    TodoItem {
+                        id: 2,
+                        text: "Build UI".into(),
+                        status: TodoStatus::Active,
+                    },
+                ],
+            }],
+            next_id: 3,
+            rev: 4,
+            updated_at_ms: 1_700_000_000_000,
+        };
+
+        for req in [
+            Request::TodoListAll,
+            Request::TodoGet {
+                list: TodoListKey::Pane(9),
+            },
+            Request::TodoSet {
+                list: list.list.clone(),
+                groups: list.groups.clone(),
+                next_id: Some(3),
+            },
+            Request::TodoMutate {
+                list: TodoListKey::Pane(9),
+                op: TodoOp::ToggleItem { id: 2 },
+            },
+            Request::TodoMutate {
+                list: TodoListKey::Pane(9),
+                op: TodoOp::Next,
+            },
+            Request::TodoClear {
+                list: TodoListKey::Pane(9),
+            },
+            Request::Ui(UiCommand::TodoInspector {
+                pane: Some(9),
+                list: Some(TodoListKey::Named("sprint".into())),
+                open: Some(true),
+            }),
+        ] {
+            let bin = postcard::to_stdvec(&req).unwrap();
+            let _: Request = postcard::from_bytes(&bin).unwrap();
+            let json = serde_json::to_string(&req).unwrap();
+            let _: Request = serde_json::from_str(&json).unwrap();
+        }
+
+        for resp in [
+            Response::TodoList(Some(list.clone())),
+            Response::TodoLists(vec![list.clone()]),
+            Response::TodoMutated {
+                list: list.clone(),
+                added_id: Some(3),
+            },
+        ] {
+            let msg = ServerMessage::Response {
+                id: 1,
+                result: Ok(resp),
+            };
+            let frame = encode(&msg).unwrap();
+            let _: ServerMessage = decode(payload(&frame)).unwrap();
+        }
+
+        let ev = Event::TodoChanged {
+            list: list.list.clone(),
+            state: Some(list.clone()),
+        };
+        let frame = encode(&ServerMessage::Event(ev.clone())).unwrap();
+        match decode::<ServerMessage>(payload(&frame)).unwrap() {
+            ServerMessage::Event(Event::TodoChanged { list: k, state }) => {
+                assert_eq!(k, list.list);
+                assert_eq!(state, Some(list));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
 }

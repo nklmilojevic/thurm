@@ -17,6 +17,7 @@ mod pair;
 mod remote;
 mod skill;
 mod tailscale;
+mod todo;
 
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -492,6 +493,8 @@ enum Cmd {
         #[command(subcommand)]
         action: ext::ActionCmd,
     },
+    /// Live interactive todo checklist for a pane or shared named list.
+    Todo(todo::TodoArgs),
     /// The app's workspaces.
     Workspace {
         #[command(subcommand)]
@@ -1708,6 +1711,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         Cmd::Agent { action } => return agent::run(c, action, json),
         Cmd::Action { action } => return ext::action(c, action, json),
         Cmd::Plugin { action } => return ext::plugin(c, action, json, remote),
+        Cmd::Todo(args) => return todo::run(c, args, json),
         Cmd::List => {
             let panes = list(c)?;
             if json {

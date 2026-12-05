@@ -451,6 +451,8 @@ enum MainMenu {
         usageItem.submenu = usage
         menu.addItem(usageItem)
         menu.addItem(item("Hide Sidebar", #selector(AppDelegate.toggleTabSidebar(_:)), "b", name: "toggle_sidebar"))
+        menu.addItem(item("Show Todo Inspector", #selector(AppDelegate.toggleTodoInspector(_:)), "b",
+                          [.command, .option], name: "toggle_todo_inspector"))
         let theme = NSMenu(title: "Theme")
         theme.delegate = ThemeMenu.shared
         let themeItem = item("Theme", nil)

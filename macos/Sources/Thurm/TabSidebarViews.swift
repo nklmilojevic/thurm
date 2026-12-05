@@ -38,17 +38,34 @@ final class TabSplitViewController: NSSplitViewController {
     private static var collapsedByDefault = false
 
     let sidebar = TabSidebarViewController()
+    let inspector: TodoInspectorController?
+    private let inspectorItem: NSSplitViewItem?
     private let host = NSViewController()
     private let contentHost: TabContentHostView
     private(set) weak var mountedContent: TabContentView?
     /// `window.sidebar_width` as last applied, so a reload moves the divider only when it changed.
     private var configuredWidth: CGFloat
+    /// Preferred right-side inspector width (preserved across open/close).
+    private var inspectorWidth: CGFloat = 300
     // KVO token invalidated synchronously in `deinit`.
     private nonisolated(unsafe) var collapseObservation: NSKeyValueObservation?
 
-    init(content: TabContentView, width: CGFloat) {
+    init(content: TabContentView, width: CGFloat, inspector: TodoInspectorController? = nil) {
         configuredWidth = width
+        self.inspector = inspector
         contentHost = TabContentHostView(frame: content.bounds)
+        if let inspector {
+            let item = NSSplitViewItem(viewController: inspector)
+            item.allowsFullHeightLayout = true
+            item.minimumThickness = 250
+            item.maximumThickness = 460
+            item.canCollapse = true
+            item.holdingPriority = .defaultLow + 10
+            item.isCollapsed = true
+            self.inspectorItem = item
+        } else {
+            self.inspectorItem = nil
+        }
         super.init(nibName: nil, bundle: nil)
         let borderless = BorderlessSidebarSplitView()
         borderless.isVertical = true
@@ -68,6 +85,9 @@ final class TabSplitViewController: NSSplitViewController {
         let main = NSSplitViewItem(viewController: host)
         addSplitViewItem(side)
         addSplitViewItem(main)
+        if let inspectorItem {
+            addSplitViewItem(inspectorItem)
+        }
         setContent(content)
         // Also follows divider gestures and the state copied when switching tabs/workspaces.
         collapseObservation = side.observe(\.isCollapsed) { [weak self] _, _ in
@@ -163,6 +183,46 @@ final class TabSplitViewController: NSSplitViewController {
 
     var sidebarCollapsed: Bool {
         splitViewItems.first?.isCollapsed ?? false
+    }
+
+    var isInspectorOpen: Bool {
+        guard let inspectorItem else { return false }
+        return !inspectorItem.isCollapsed
+    }
+
+    func setInspectorOpen(_ open: Bool, animated: Bool = true) {
+        guard let inspectorItem else { return }
+        let collapse = !open
+        guard inspectorItem.isCollapsed != collapse else { return }
+        let duration = animated ? Motion.duration(Motion.standard) : 0
+        if duration == 0 {
+            inspectorItem.isCollapsed = collapse
+            if !collapse { placeInspectorDivider() }
+            view.layoutSubtreeIfNeeded()
+            return
+        }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = duration
+            ctx.timingFunction = Motion.timingFunction
+            inspectorItem.animator().isCollapsed = collapse
+        }, completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if !collapse { self.placeInspectorDivider() }
+                self.view.layoutSubtreeIfNeeded()
+            }
+        })
+    }
+
+    func toggleInspectorAnimated() {
+        setInspectorOpen(!isInspectorOpen, animated: true)
+    }
+
+    private func placeInspectorDivider() {
+        guard splitViewItems.count >= 3 else { return }
+        let total = splitView.bounds.width
+        guard total > inspectorWidth + 240 else { return }
+        splitView.setPosition(total - inspectorWidth, ofDividerAt: 1)
     }
 
     private func syncSidebarToolbar() {
@@ -262,6 +322,10 @@ final class TabSplitViewController: NSSplitViewController {
     /// Remember the width the user dragged the sidebar to (in config.toml, debounced).
     override func splitViewDidResizeSubviews(_ notification: Notification) {
         super.splitViewDidResizeSubviews(notification)
+        if let inspectorItem, !inspectorItem.isCollapsed, view.window?.inLiveResize == false {
+            let iw = inspectorItem.viewController.view.frame.width
+            if iw >= 250 && iw <= 460 { inspectorWidth = iw }
+        }
         guard sidebar.preferredWidth == nil, !togglingSidebar, !sidebarCollapsed, view.window?.inLiveResize == false,
               let w = splitViewItems.first?.viewController.view.frame.width, w >= 180 else { return }
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveWidth), object: nil)
@@ -753,6 +817,9 @@ final class TabRowView: NSTableCellView {
         shortcut.textColor = chrome.contentTertiary
         if !compact {
             subtitle.lineBreakMode = truncateTail ? .byTruncatingTail : .byTruncatingMiddle
+            let todo = (tab.tab ?? tab.controller?.selectedTab).flatMap {
+                TodoStore.shared.summary(for: $0.content.paneIds)
+            }
             if let branch = tab.branch {
                 // Attributed strings don't inherit the field's line break mode: keep one line, and
                 // shorten the branch rather than the diff counts.
@@ -769,12 +836,31 @@ final class TabRowView: NSTableCellView {
                     s.append(NSAttributedString(string: " −\(tab.removed)",
                                                 attributes: base.merging([.foregroundColor: chrome.danger]) { $1 }))
                 }
+                if let todo, todo.total > 0 {
+                    let todoColor = todo.isAllDone ? chrome.success : chrome.info
+                    s.append(NSAttributedString(string: "  ✓ \(todo.done)/\(todo.total)",
+                                                attributes: base.merging([.foregroundColor: todoColor]) { $1 }))
+                }
                 subtitle.attributedStringValue = s
             } else {
                 // The directory, unless the title already says the same.
                 let dir = tab.subtitle ?? ""
-                subtitle.textColor = chrome.contentSecondary
-                subtitle.stringValue = dir == tab.title || tab.title.hasSuffix(dir) ? "" : dir
+                let baseText = dir == tab.title || tab.title.hasSuffix(dir) ? "" : dir
+                if let todo, todo.total > 0 {
+                    let para = NSMutableParagraphStyle()
+                    para.lineBreakMode = truncateTail ? .byTruncatingTail : .byTruncatingMiddle
+                    let base: [NSAttributedString.Key: Any] = [.foregroundColor: chrome.contentSecondary,
+                                                              .font: subtitle.font!, .paragraphStyle: para]
+                    let s = NSMutableAttributedString(string: baseText, attributes: base)
+                    let todoColor = todo.isAllDone ? chrome.success : chrome.info
+                    let prefix = baseText.isEmpty ? "✓ \(todo.done)/\(todo.total)" : "  ✓ \(todo.done)/\(todo.total)"
+                    s.append(NSAttributedString(string: prefix,
+                                                attributes: base.merging([.foregroundColor: todoColor]) { $1 }))
+                    subtitle.attributedStringValue = s
+                } else {
+                    subtitle.textColor = chrome.contentSecondary
+                    subtitle.stringValue = baseText
+                }
             }
         }
         let iconSize = compact ? Self.compactIconSize : Self.normalIconSize

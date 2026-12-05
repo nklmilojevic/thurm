@@ -87,6 +87,7 @@ impl Session {
                 CAP_MOBILE.into(),
                 CAP_DEFLATE.into(),
                 thurm_proto::CAP_DEFLATE_V2.into(),
+                thurm_proto::CAP_TODO.into(),
             ],
         });
         s
@@ -183,6 +184,7 @@ impl Session {
                 "build": build,
                 "compatible": hello_compatible(version, &capabilities),
                 "newer": version > PROTOCOL_VERSION,
+                "capabilities": capabilities,
             }),
             Ok(other) => json!({"kind": "hello", "error": format!("unexpected answer {other:?}")}),
             Err(e) => json!({"kind": "hello", "error": e}),
@@ -604,6 +606,7 @@ mod tests {
                         CAP_MOBILE.to_owned(),
                         CAP_DEFLATE.to_owned(),
                         thurm_proto::CAP_DEFLATE_V2.to_owned(),
+                        thurm_proto::CAP_TODO.to_owned(),
                     ]
                 );
             }

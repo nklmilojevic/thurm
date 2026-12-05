@@ -789,6 +789,7 @@ final class SessionManager: NSObject, CoreDelegate {
         updateSecureInput()
         withdrawNotificationsOnScreen()
         updateDockBadge()
+        currentController?.syncTodoInspectorFocus()
         refreshSidebars()
         Extensions.shared.setActiveHost(currentController?.focusedPane.host ?? currentController?.host ?? localHost)
     }

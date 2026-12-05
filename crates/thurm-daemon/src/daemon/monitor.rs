@@ -283,7 +283,11 @@ impl Daemon {
                 self.resume_tickets.lock().retain(|t| t.expires > now);
             }
             if self.shutting_down.load(Ordering::Acquire) {
+                self.flush_todos();
                 break;
+            }
+            if self.todo_save_pending.load(Ordering::Acquire) {
+                self.schedule_todo_save();
             }
             if self.store.is_some() && (resume_expired || resume_due) {
                 // A record came or went: saved now, and again a second later if that fails.

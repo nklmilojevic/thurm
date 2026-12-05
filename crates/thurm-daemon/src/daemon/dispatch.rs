@@ -520,6 +520,9 @@ impl Daemon {
                     client.port_events.store(true, Ordering::Relaxed);
                     self.ports.subscribed(self.clone(), client.id);
                 }
+                if has(thurm_proto::CAP_TODO) {
+                    client.todo.store(true, Ordering::Relaxed);
+                }
                 let is_mobile = client.mobile.load(Ordering::Relaxed);
                 let mobile_clipboard = is_mobile
                     && has(thurm_proto::CAP_MOBILE_CLIPBOARD)
@@ -1358,6 +1361,7 @@ impl Daemon {
                 log::info!("shutdown requested (kill panes: {kill_panes})");
                 let _ = self.save_session();
                 self.shutting_down.store(true, Ordering::Release);
+                self.flush_todos();
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();
                 if kill_panes {
@@ -1737,6 +1741,19 @@ impl Daemon {
                 self.pane_read(pane);
                 Ok(Response::Ok)
             }
+            Request::TodoListAll => Ok(Response::TodoLists(self.todo_list_all())),
+            Request::TodoGet { list } => self.todo_get(&list).map(Response::TodoList),
+            Request::TodoSet {
+                list,
+                groups,
+                next_id,
+            } => self
+                .todo_set(list, groups, next_id)
+                .map(Response::TodoList),
+            Request::TodoMutate { list, op } => self
+                .todo_mutate(list, op)
+                .map(|(list, added_id)| Response::TodoMutated { list, added_id }),
+            Request::TodoClear { list } => self.todo_clear(list).map(|()| Response::Ok),
             Request::SetTheme { spec } => {
                 let spec = thurm_config::ThemeSpec::parse(&spec);
                 spec.validate()?;

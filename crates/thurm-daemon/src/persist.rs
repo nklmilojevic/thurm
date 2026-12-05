@@ -402,7 +402,7 @@ fn make_private(dir: &Path) {
 /// Writes `data` to a new private temporary file next to `path`, flushes it to disk, renames
 /// it over `path` and flushes the directory, so `path` holds either the old or the new
 /// contents, even after a crash or power loss. The temporary name is unique per call.
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     static SEQ: AtomicU64 = AtomicU64::new(0);

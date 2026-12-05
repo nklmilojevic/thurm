@@ -29,6 +29,7 @@ final class PaneHeader: NSView {
     private let dot = NSView()
     private let title = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
+    private let todoButton = NSButton(title: "", target: nil, action: nil)
     private let buttons = NSStackView()
     private var splitButtons: [NSButton] = []
     private var floatButton: NSButton?
@@ -61,6 +62,17 @@ final class PaneHeader: NSView {
         statusLabel.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
         statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         statusLabel.isHidden = true
+        todoButton.isBordered = false
+        todoButton.target = self
+        todoButton.action = #selector(toggleTodo)
+        todoButton.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        todoButton.imagePosition = .imageLeading
+        todoButton.wantsLayer = true
+        todoButton.layer?.cornerRadius = 9
+        todoButton.contentTintColor = .secondaryLabelColor
+        todoButton.setContentHuggingPriority(.required, for: .horizontal)
+        todoButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        todoButton.isHidden = true
         buttons.orientation = .horizontal
         buttons.spacing = 0
         for (symbol, label, action) in [
@@ -84,7 +96,7 @@ final class PaneHeader: NSView {
             if action == #selector(toggleFloat) { floatButton = b }
             if action == #selector(minimize) { minimizeButton = b }
         }
-        for v in [icon, dot, title, statusLabel, buttons] as [NSView] {
+        for v in [icon, dot, title, statusLabel, todoButton, buttons] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
@@ -101,8 +113,11 @@ final class PaneHeader: NSView {
             title.centerYAnchor.constraint(equalTo: centerYAnchor),
             statusLabel.leadingAnchor.constraint(equalTo: title.trailingAnchor, constant: 8),
             statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -8),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: buttons.leadingAnchor, constant: -8),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: todoButton.leadingAnchor, constant: -6),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: todoButton.leadingAnchor, constant: -6),
+            todoButton.trailingAnchor.constraint(equalTo: buttons.leadingAnchor, constant: -6),
+            todoButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            todoButton.heightAnchor.constraint(equalToConstant: 19),
             buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             buttons.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
@@ -150,6 +165,26 @@ final class PaneHeader: NSView {
         let status = info?.agent?.status
         dot.isHidden = status == nil || status == .idle
         dot.layer?.backgroundColor = status?.color.cgColor
+        if let todo = TodoStore.shared.summary(for: pane), todo.total > 0 {
+            let pillTint = todo.isAllDone ? cfg.chrome.success : (todo.active > 0 ? cfg.chrome.info : cfg.chrome.contentSecondary)
+            let symbol = todo.isAllDone ? "checkmark.circle.fill" : "checklist"
+            todoButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Todo checklist")?
+                .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
+            todoButton.attributedTitle = NSAttributedString(
+                string: " \(todo.done)/\(todo.total) ",
+                attributes: [
+                    .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
+                    .foregroundColor: pillTint,
+                ]
+            )
+            todoButton.contentTintColor = pillTint
+            todoButton.layer?.backgroundColor = pillTint.withAlphaComponent(cfg.chrome.isDark ? 0.16 : 0.12).cgColor
+            todoButton.toolTip = todo.activeText.map { "Active: \($0) (\(todo.done)/\(todo.total))" }
+                ?? "Todo checklist (\(todo.done)/\(todo.total))"
+            todoButton.isHidden = false
+        } else if !todoButton.isHidden {
+            todoButton.isHidden = true
+        }
         // A floating pane docks rather than splits; the splits' only pane cannot float.
         let floats = content?.isFloating(pane) ?? false
         for b in splitButtons where b.isHidden != floats { b.isHidden = floats }
@@ -249,6 +284,7 @@ final class PaneHeader: NSView {
     @objc private func minimize() { act { $0.minimizeFloatingPane(nil) } }
     @objc private func zoom() { act { $0.toggleZoom(nil) } }
     @objc private func close() { act { $0.closePane(nil) } }
+    @objc private func toggleTodo() { act { $0.toggleTodoInspector(nil) } }
 }
 
 /// A pane header button: brightens and shows a rounded backdrop while the pointer is over it, so
