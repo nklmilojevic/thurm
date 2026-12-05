@@ -37,6 +37,10 @@ nerd_font_symbols = true
 # Padding and sidebar width are in points.
 padding_x = 8.0
 padding_y = 6.0
+# Extend edge cells' background colors into the padding: "automatic", "always", or "off".
+padding_extend = "automatic"
+# Tint split pane headers to match the top-edge program background when padding extends.
+program_header_color = false
 # Opacity: 0.0 to 1.0. Blur needs opacity below 1.0.
 opacity = 1.0
 # Any value above 0 enables blur.
@@ -106,6 +110,8 @@ improve_contrast = false
 theme_palette = false
 blend_backgrounds = false
 display_p3 = false
+# Blend text glyphs in linear color space with perceptual luminance correction.
+linear_blending = false
 theme_icons = true
 
 [terminal]
@@ -126,6 +132,10 @@ image_memory_mib = 320
 # Characters that end a word during selection with a double click.
 word_separators = ",│`|:\"' ()[]{}<>\t"
 copy_on_select = false
+# Corner radius in points for text selection highlights (0 = square).
+selection_corner_radius = 3.0
+# Briefly sweep a specular highlight across selected text when copied.
+copy_pulse = true
 # Lines moved per line of wheel or trackpad input.
 scroll_multiplier = 3.0
 smooth_scroll = true

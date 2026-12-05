@@ -216,6 +216,12 @@ impl Config {
                 0.01,
                 100.0,
             ),
+            (
+                "terminal.selection_corner_radius",
+                t.selection_corner_radius,
+                0.0,
+                32.0,
+            ),
             ("quick_terminal.size", q.size, 0.0, 1.0),
             (
                 "quick_terminal.animation_duration",

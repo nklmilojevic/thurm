@@ -761,6 +761,23 @@ final class TabContentView: NSView {
         func surface(_ id: PaneKey) -> NSColor {
             (views[id] ?? leaving[id]?.view)?.surfaceColorDrawn ?? bg
         }
+        func headerTint(_ id: PaneKey) -> (rgb: UInt32, color: NSColor)? {
+            guard cfg.programHeaderColor else { return nil }
+            return (views[id] ?? leaving[id]?.view)?.programHeaderColorDrawn
+        }
+        for (id, header) in headers {
+            let nextProg: PaneHeader.ProgramBackground? = headerTint(id).map {
+                PaneHeader.ProgramBackground(
+                    rgb: $0.rgb,
+                    color: $0.color,
+                    isDark: ColorAdjuster.luminance($0.rgb, p3: cfg.displayP3) < 0.5
+                )
+            }
+            if header.programBackground != nextProg {
+                header.programBackground = nextProg
+                header.update(focused: id == focusedPane)
+            }
+        }
         // Cards are filled by their own back, which hides the splits under them.
         for (id, parts) in cardParts { parts.back.fill = surface(id) }
         // During a layout move, each pane's surface under its terminal: what shows where a held
@@ -789,7 +806,11 @@ final class TabContentView: NSView {
             let (right, middle) = rest.divided(atDistance: 1, from: .maxXEdge)
             let (bottom, _) = middle.divided(atDistance: 1, from: .maxYEdge)
             let color = surface(id)
-            for strip in [header, left, right, bottom] where !strip.isEmpty {
+            let headerColor = headerTint(id)?.color ?? color
+            if !header.isEmpty {
+                fills.append((header, headerColor))
+            }
+            for strip in [left, right, bottom] where !strip.isEmpty {
                 fills.append((strip, color))
             }
         }
@@ -1138,7 +1159,9 @@ final class TabContentView: NSView {
         minimizedBar.refresh()
         placedChips.values.forEach { $0.refresh() }
         findBar?.applyTheme()
+        views.values.forEach { $0.needsRender = true }
         layoutPanes()
+        refreshHeaders()
         window?.invalidateCursorRects(for: self)
     }
 
