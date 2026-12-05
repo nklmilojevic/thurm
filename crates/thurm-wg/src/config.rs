@@ -18,6 +18,9 @@ pub const MAX_MTU: u16 = 1420;
 /// Default tunnel MTU (safe across mobile, PPPoE, and NAT links).
 pub const DEFAULT_MTU: u16 = 1280;
 
+/// Maximum number of local interface addresses (`smoltcp` `iface-max-addr-count-8`).
+pub const MAX_INTERFACE_ADDRESSES: usize = 8;
+
 /// A 32-byte WireGuard secret key or preshared key, redacted in `Debug` and zeroized on drop.
 #[derive(Clone)]
 pub struct SecretKey([u8; 32]);
@@ -25,10 +28,17 @@ pub struct SecretKey([u8; 32]);
 impl SecretKey {
     /// Wrap a raw 32-byte key, rejecting an all-zero key.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, WgError> {
-        if bytes.iter().all(|&b| b == 0) {
+        let key = Self(bytes);
+        key.validate()?;
+        Ok(key)
+    }
+
+    /// Validate that the secret key is non-zero.
+    pub fn validate(&self) -> Result<(), WgError> {
+        if self.0.iter().all(|&b| b == 0) {
             return Err(WgError::Config("secret key must not be all zeros".into()));
         }
-        Ok(Self(bytes))
+        Ok(())
     }
 
     /// Generate a fresh random Curve25519 static secret key.
@@ -81,12 +91,26 @@ impl fmt::Debug for SecretKey {
 pub struct PublicKey([u8; 32]);
 
 impl PublicKey {
-    /// Wrap a raw 32-byte public key, rejecting an all-zero key.
+    /// Wrap a raw 32-byte public key, rejecting all-zero and non-contributory low-order keys.
     pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, WgError> {
-        if bytes.iter().all(|&b| b == 0) {
+        let key = Self(bytes);
+        key.validate()?;
+        Ok(key)
+    }
+
+    /// Validate that the public key is non-zero and contributory on Curve25519.
+    pub fn validate(&self) -> Result<(), WgError> {
+        if self.0.iter().all(|&b| b == 0) {
             return Err(WgError::Config("public key must not be all zeros".into()));
         }
-        Ok(Self(bytes))
+        let pk = boringtun::x25519::PublicKey::from(self.0);
+        let probe = boringtun::x25519::StaticSecret::from([0x40; 32]);
+        if !probe.diffie_hellman(&pk).was_contributory() {
+            return Err(WgError::Config(
+                "public key is a non-contributory low-order Curve25519 point".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Decode a standard base64-encoded 32-byte public key.
@@ -123,11 +147,11 @@ fn decode_key_32(encoded: &str, kind: &str) -> Result<[u8; 32], WgError> {
     let mut raw = BASE64
         .decode(trimmed)
         .map_err(|_| WgError::Config(format!("invalid base64 {kind}")))?;
-    if raw.len() != 32 {
+    let decoded_len = raw.len();
+    if decoded_len != 32 {
         raw.zeroize();
         return Err(WgError::Config(format!(
-            "{kind} must decode to 32 bytes (got {})",
-            raw.len()
+            "{kind} must decode to 32 bytes (got {decoded_len})"
         )));
     }
     let mut out = [0u8; 32];
@@ -162,6 +186,9 @@ impl IpCidr {
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, ip) {
             (IpAddr::V4(net), IpAddr::V4(target)) => {
+                if self.prefix_len > 32 {
+                    return false;
+                }
                 if self.prefix_len == 0 {
                     return true;
                 }
@@ -169,6 +196,9 @@ impl IpCidr {
                 (u32::from(net) & mask) == (u32::from(target) & mask)
             }
             (IpAddr::V6(net), IpAddr::V6(target)) => {
+                if self.prefix_len > 128 {
+                    return false;
+                }
                 if self.prefix_len == 0 {
                     return true;
                 }
@@ -284,12 +314,35 @@ impl fmt::Display for WgEndpoint {
 }
 
 fn validate_endpoint_ip(ip: IpAddr) -> Result<(), WgError> {
-    if ip.is_unspecified() || ip.is_multicast() {
+    if is_disallowed_special_ip(ip) {
         return Err(WgError::Config(format!(
-            "Endpoint IP {ip} cannot be unspecified or multicast"
+            "Endpoint IP {ip} cannot be unspecified, multicast, or broadcast"
         )));
     }
     Ok(())
+}
+
+pub(crate) fn is_disallowed_special_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => {
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast())
+        }
+    }
+}
+
+pub(crate) fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(_) => addr,
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, v6.port())),
+            None => addr,
+        },
+    }
 }
 
 fn validate_hostname(host: &str) -> Result<(), WgError> {
@@ -350,6 +403,7 @@ pub struct WgConfig {
 impl WgConfig {
     /// Parse a standard WireGuard `.conf` document (`[Interface]` + `[Peer]`).
     pub fn from_conf(input: &str) -> Result<Self, WgError> {
+        let input = input.strip_prefix('\u{feff}').unwrap_or(input);
         if input.len() > MAX_CONF_BYTES {
             return Err(WgError::Config(format!(
                 "WireGuard config exceeds {MAX_CONF_BYTES} bytes"
@@ -514,12 +568,16 @@ impl WgConfig {
                                 "line {line_no}: duplicate PersistentKeepalive"
                             )));
                         }
-                        let parsed: u16 = val.parse().map_err(|_| {
-                            WgError::Config(format!(
-                                "line {line_no}: invalid PersistentKeepalive '{val}'"
-                            ))
-                        })?;
-                        peer_keepalive = Some(if parsed == 0 { None } else { Some(parsed) });
+                        if val.eq_ignore_ascii_case("off") {
+                            peer_keepalive = Some(None);
+                        } else {
+                            let parsed: u16 = val.parse().map_err(|_| {
+                                WgError::Config(format!(
+                                    "line {line_no}: invalid PersistentKeepalive '{val}'"
+                                ))
+                            })?;
+                            peer_keepalive = Some(if parsed == 0 { None } else { Some(parsed) });
+                        }
                     } else {
                         return Err(WgError::Config(format!(
                             "line {line_no}: unsupported [Peer] key '{key}'"
@@ -546,7 +604,7 @@ impl WgConfig {
             ));
         }
 
-        Ok(Self {
+        let cfg = Self {
             private_key: private_key
                 .ok_or_else(|| WgError::Config("[Interface] missing PrivateKey".into()))?,
             addresses,
@@ -561,7 +619,58 @@ impl WgConfig {
                 allowed_ips: peer_allowed_ips,
                 persistent_keepalive: peer_keepalive.flatten(),
             },
-        })
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Validate all fields of this configuration (keys, interface addresses, MTU,
+    /// peer endpoint, and `AllowedIPs`).
+    pub fn validate(&self) -> Result<(), WgError> {
+        self.private_key.validate()?;
+        if self.addresses.is_empty() || self.addresses.len() > MAX_INTERFACE_ADDRESSES {
+            return Err(WgError::Config(format!(
+                "[Interface] must have 1..={MAX_INTERFACE_ADDRESSES} addresses (got {})",
+                self.addresses.len()
+            )));
+        }
+        for cidr in &self.addresses {
+            IpCidr::new(cidr.addr, cidr.prefix_len)?;
+            validate_interface_address(cidr.addr)?;
+        }
+        if !(MIN_MTU..=MAX_MTU).contains(&self.mtu) {
+            return Err(WgError::Config(format!(
+                "MTU {} is outside allowed range {MIN_MTU}..={MAX_MTU}",
+                self.mtu
+            )));
+        }
+        self.peer.public_key.validate()?;
+        if let Some(psk) = &self.peer.preshared_key {
+            psk.validate()?;
+        }
+        match &self.peer.endpoint {
+            WgEndpoint::Ip(addr) => {
+                if addr.port() == 0 {
+                    return Err(WgError::Config("Endpoint port must be non-zero".into()));
+                }
+                validate_endpoint_ip(addr.ip())?;
+            }
+            WgEndpoint::Host { host, port } => {
+                if *port == 0 {
+                    return Err(WgError::Config("Endpoint port must be non-zero".into()));
+                }
+                validate_hostname(host)?;
+            }
+        }
+        if self.peer.allowed_ips.is_empty() {
+            return Err(WgError::Config(
+                "[Peer] must specify at least one AllowedIPs entry".into(),
+            ));
+        }
+        for cidr in &self.peer.allowed_ips {
+            IpCidr::new(cidr.addr, cidr.prefix_len)?;
+        }
+        Ok(())
     }
 
     /// Return `true` if `ip` is covered by the peer's `AllowedIPs`.
@@ -601,16 +710,9 @@ fn split_csv(val: &str) -> Result<Vec<&str>, WgError> {
 }
 
 fn validate_interface_address(ip: IpAddr) -> Result<(), WgError> {
-    if ip.is_unspecified() || ip.is_multicast() {
+    if is_disallowed_special_ip(ip) {
         return Err(WgError::Config(format!(
-            "[Interface] Address {ip} cannot be unspecified or multicast"
-        )));
-    }
-    if let IpAddr::V4(v4) = ip
-        && v4.is_broadcast()
-    {
-        return Err(WgError::Config(format!(
-            "[Interface] Address {ip} cannot be broadcast"
+            "[Interface] Address {ip} cannot be unspecified, multicast, or broadcast"
         )));
     }
     Ok(())
@@ -722,7 +824,19 @@ mod tests {
 
         // Wrong base64 / wrong length
         assert!(SecretKey::from_base64("not!base64").is_err());
-        assert!(SecretKey::from_base64(&BASE64.encode([1u8; 31])).is_err());
+        let len_err = SecretKey::from_base64(&BASE64.encode([1u8; 31])).unwrap_err();
+        assert!(len_err.to_string().contains("(got 31)"), "{len_err}");
+
+        // Non-contributory low-order Curve25519 points (order 1, 2, 4, 8)
+        let mut order1 = [0u8; 32];
+        order1[0] = 1;
+        assert!(PublicKey::from_bytes(order1).is_err());
+        let low_order_8 = [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ];
+        assert!(PublicKey::from_bytes(low_order_8).is_err());
 
         // Missing Peer
         let priv_b64 = BASE64.encode(SecretKey::generate().as_bytes());
@@ -733,11 +847,41 @@ mod tests {
             .is_err()
         );
 
-        // Unbracketed IPv6 endpoint / zero port / invalid CIDR
+        // Unbracketed IPv6 endpoint / zero port / invalid CIDR / broadcast / IPv4-mapped special
         assert!(WgEndpoint::parse("2001:db8::1:51820").is_err());
         assert!(WgEndpoint::parse("1.2.3.4:0").is_err());
         assert!(WgEndpoint::parse("0.0.0.0:51820").is_err());
+        assert!(WgEndpoint::parse("255.255.255.255:51820").is_err());
+        assert!(WgEndpoint::parse("[::ffff:255.255.255.255]:51820").is_err());
+        assert!(WgEndpoint::parse("[::ffff:0.0.0.0]:51820").is_err());
         assert!("10.0.0.1/33".parse::<IpCidr>().is_err());
         assert!("fe80::1/129".parse::<IpCidr>().is_err());
+
+        // Out-of-range prefix_len guard on manually constructed IpCidr
+        let bad_v4 = IpCidr {
+            addr: "10.0.0.0".parse().unwrap(),
+            prefix_len: 33,
+        };
+        assert!(!bad_v4.contains("10.0.0.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn strips_utf8_bom_accepts_keepalive_off_and_validates_struct() {
+        let with_bom = format!("\u{feff}{}", sample_conf("", "PersistentKeepalive = off"));
+        let mut cfg = WgConfig::from_conf(&with_bom).expect("BOM + keepalive off");
+        assert_eq!(cfg.peer.persistent_keepalive, None);
+        assert!(cfg.validate().is_ok());
+
+        // Invalid MTU via direct struct mutation fails validate()
+        cfg.mtu = 500;
+        assert!(cfg.validate().is_err());
+        cfg.mtu = 1280;
+
+        // Exceeding MAX_INTERFACE_ADDRESSES fails validate()
+        for i in 1..=MAX_INTERFACE_ADDRESSES {
+            cfg.addresses
+                .push(format!("10.66.{i}.2/24").parse().unwrap());
+        }
+        assert!(cfg.validate().is_err());
     }
 }

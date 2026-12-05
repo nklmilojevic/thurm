@@ -1,3 +1,4 @@
+use crate::config::{MAX_MTU, MIN_MTU};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::time::Instant;
 use std::collections::VecDeque;
@@ -21,12 +22,12 @@ pub struct WgDevice {
 }
 
 impl WgDevice {
-    /// Create a new bounded IP device with the given tunnel MTU.
+    /// Create a new bounded IP device with the given tunnel MTU (clamped to `MIN_MTU..=MAX_MTU`).
     pub fn new(mtu: u16) -> Self {
         Self {
             rx_queue: VecDeque::with_capacity(64),
             tx_queue: VecDeque::with_capacity(64),
-            mtu: usize::from(mtu),
+            mtu: usize::from(mtu.clamp(MIN_MTU, MAX_MTU)),
         }
     }
 
