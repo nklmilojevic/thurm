@@ -303,6 +303,9 @@ impl Daemon {
                 pending_osc52_read: None,
                 hold: p.hold,
                 closed: false,
+                quarantined: false,
+                restoring: false,
+                quarantine_gen: 0,
                 subscribers: HashMap::new(),
                 agent_subscribers: HashSet::new(),
                 terminal_attachment: None,
@@ -586,27 +589,28 @@ impl Daemon {
     /// `group` is the foreground process group when `bytes` were read.
     pub(super) fn parse_output(&self, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
         for slice in bytes.chunks(PARSE_SLICE) {
-            let (events, pending_attach) = {
+            let (events, pending_attach, quiet) = {
                 let mut st = pane.state.lock();
                 st.output_pgrp = group;
+                let quiet = st.is_hidden();
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
                 update_carry(&mut st.forwarded_carry, &data);
                 st.ring.push_output(&data);
-                let pending_attach = if !st.subscribers.is_empty() {
+                let pending_attach = if !quiet && !st.subscribers.is_empty() {
                     self.forward_output(pane, &mut st, data)
                 } else {
                     None
                 };
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
-                (st.term.drain_events(), pending_attach)
+                (st.term.drain_events(), pending_attach, quiet)
             };
             if let Some(pending) = pending_attach {
                 pending.commit();
             }
             pane.pipe.finish_slice(slice.len());
-            if !slice.is_empty() {
+            if !slice.is_empty() && !quiet {
                 self.state_notify.notify();
             }
             self.handle_term_events(pane, events);
@@ -788,11 +792,16 @@ impl Daemon {
         let mut resume_changed = false;
         let mut outgoing: Vec<TermBroadcast> = Vec::new();
         let mut direct_events: Vec<(Arc<Client>, Event)> = Vec::new();
-        {
+        let quiet = {
             let mut st = pane.state.lock();
+            let quiet = st.is_hidden();
             for ev in events {
                 match ev {
-                    TermEvent::PtyWrite(b) => pane.write(b),
+                    TermEvent::PtyWrite(b) => {
+                        if !st.closed {
+                            pane.write(b);
+                        }
+                    }
                     TermEvent::Title(_) => {
                         let next_shell = raw_shell_title(&st);
                         if next_shell != st.shell_title {
@@ -807,25 +816,39 @@ impl Daemon {
                             info_changed = true;
                         }
                     }
-                    TermEvent::Bell => outgoing.push(TermBroadcast::Event(Box::new(
-                        Outgoing::from(Event::Bell { pane: pane.id }),
-                    ))),
-                    TermEvent::ClipboardStore(text) => {
-                        outgoing.push(TermBroadcast::ClipboardCopy(text));
-                    }
-                    TermEvent::ClipboardLoad => match self.clipboard_ui(pane.id) {
-                        Ok(ui) => {
-                            st.pending_osc52_read = Some(ui.id);
-                            direct_events.push((ui, Event::ClipboardRequest { pane: pane.id }));
+                    TermEvent::Bell => {
+                        if !quiet {
+                            outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
+                                Event::Bell { pane: pane.id },
+                            ))));
                         }
-                        Err(_) => {
+                    }
+                    TermEvent::ClipboardStore(text) => {
+                        if !quiet {
+                            outgoing.push(TermBroadcast::ClipboardCopy(text));
+                        }
+                    }
+                    TermEvent::ClipboardLoad => {
+                        if quiet {
                             st.pending_osc52_read = None;
                             st.term.clear_clipboard_load();
+                        } else {
+                            match self.clipboard_ui(pane.id) {
+                                Ok(ui) => {
+                                    st.pending_osc52_read = Some(ui.id);
+                                    direct_events
+                                        .push((ui, Event::ClipboardRequest { pane: pane.id }));
+                                }
+                                Err(_) => {
+                                    st.pending_osc52_read = None;
+                                    st.term.clear_clipboard_load();
+                                }
+                            }
                         }
-                    },
+                    }
                     TermEvent::Notify { title, body } => {
                         st.agent.flag_attention();
-                        if cfg.enabled && cfg.program_notifications {
+                        if !quiet && cfg.enabled && cfg.program_notifications {
                             let title = if title.is_empty() {
                                 st.agent
                                     .state()
@@ -879,56 +902,62 @@ impl Daemon {
                         }
                     }
                     TermEvent::CommandStart => {
-                        self.ports.poke();
+                        if !quiet {
+                            self.ports.poke();
+                        }
                         st.info.at_prompt = false;
                         st.command_started = Some(Instant::now());
                         info_changed = true;
                     }
                     TermEvent::CommandLine(c) => st.command_line = Some(c),
                     TermEvent::CommandFinished(code) => {
-                        self.ports.poke();
+                        if !quiet {
+                            self.ports.poke();
+                        }
                         st.info.last_exit_status = code;
                         info_changed = true;
                         let started = st.command_started.take();
-                        if let Some(start) = started {
-                            let secs = cfg.command_finished_secs;
-                            if cfg.enabled
-                                && secs > 0
-                                && start.elapsed() >= Duration::from_secs(secs)
-                            {
-                                // Only the command's name: its arguments can hold secrets.
-                                let what = st
-                                    .command_line
-                                    .as_deref()
-                                    .and_then(command_name)
-                                    .unwrap_or("Command");
-                                let status = match code {
-                                    Some(0) | None => "finished".to_owned(),
-                                    Some(c) => format!("failed (exit {c})"),
-                                };
-                                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
-                                    Event::Notify {
-                                        pane: pane.id,
-                                        title: format!("{what} {status}"),
-                                        body: format!("after {}s", start.elapsed().as_secs()),
-                                        permission: None,
-                                        sound: None,
-                                    },
-                                ))));
+                        if !quiet {
+                            if let Some(start) = started {
+                                let secs = cfg.command_finished_secs;
+                                if cfg.enabled
+                                    && secs > 0
+                                    && start.elapsed() >= Duration::from_secs(secs)
+                                {
+                                    // Only the command's name: its arguments can hold secrets.
+                                    let what = st
+                                        .command_line
+                                        .as_deref()
+                                        .and_then(command_name)
+                                        .unwrap_or("Command");
+                                    let status = match code {
+                                        Some(0) | None => "finished".to_owned(),
+                                        Some(c) => format!("failed (exit {c})"),
+                                    };
+                                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
+                                        Event::Notify {
+                                            pane: pane.id,
+                                            title: format!("{what} {status}"),
+                                            body: format!("after {}s", start.elapsed().as_secs()),
+                                            permission: None,
+                                            sound: None,
+                                        },
+                                    ))));
+                                }
                             }
+                            let secs = started.map_or(0, |s| s.elapsed().as_secs());
+                            // The command line goes to the user's own hooks only: it may hold a
+                            // secret typed as an argument.
+                            self.emit_with_private(
+                                HookEvent::CommandFinished.name(),
+                                Some(&st.info),
+                                serde_json::json!({
+                                    "exit_code": code,
+                                    "duration_secs": secs,
+                                }),
+                                serde_json::json!({ "command": st.command_line }),
+                            );
                         }
-                        let secs = started.map_or(0, |s| s.elapsed().as_secs());
-                        // The command line goes to the user's own hooks only: it may hold a
-                        // secret typed as an argument.
-                        self.emit_with_private(
-                            HookEvent::CommandFinished.name(),
-                            Some(&st.info),
-                            serde_json::json!({
-                                "exit_code": code,
-                                "duration_secs": secs,
-                            }),
-                            serde_json::json!({ "command": st.command_line }),
-                        );
                         st.command_line = None;
                     }
                     TermEvent::Progress(p) => {
@@ -942,11 +971,15 @@ impl Daemon {
                     TermEvent::ProgramStatus(records) => {
                         // Whose report: the group in the foreground when its bytes were read.
                         st.programs_pgrp = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
-                        outgoing.extend(
-                            self.sync_programs(pane.id, &mut st, records)
-                                .into_iter()
-                                .map(|ev| TermBroadcast::Event(Box::new(ev))),
-                        );
+                        if quiet {
+                            self.apply_programs(&mut st, records);
+                        } else {
+                            outgoing.extend(
+                                self.sync_programs(pane.id, &mut st, records)
+                                    .into_iter()
+                                    .map(|ev| TermBroadcast::Event(Box::new(ev))),
+                            );
+                        }
                         info_changed = true;
                     }
                     TermEvent::ProgramResume { body, total_len } => {
@@ -961,7 +994,7 @@ impl Daemon {
                                 configured_shell.as_deref(),
                             ),
                         };
-                        if st.resume.handle_report(&body, total_len, &ctx) {
+                        if !st.closed && st.resume.handle_report(&body, total_len, &ctx) && !quiet {
                             resume_changed = true;
                         }
                     }
@@ -969,39 +1002,47 @@ impl Daemon {
                     TermEvent::ImageFreed(_) => {}
                 }
             }
-            if info_changed {
-                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_info(&mut st))));
-            } else if shell_title_changed
-                && st.info.agent.is_none()
-                && st.shell_title != st.last_broadcast_shell_title
-            {
-                st.last_broadcast_shell_title = st.shell_title.clone();
-                outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
-                    Event::PaneTitles(thurm_proto::PaneTitles::from_info(
-                        st.info.clone(),
-                        st.shell_title.clone(),
-                    )),
-                ))));
-            }
-            for item in outgoing {
-                match item {
-                    TermBroadcast::Event(ev) => self.broadcast_outgoing(*ev, true),
-                    TermBroadcast::ClipboardCopy(text) => self.broadcast_clipboard_copy(pane, text),
+            if !quiet {
+                if info_changed {
+                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_info(&mut st))));
+                } else if shell_title_changed
+                    && st.info.agent.is_none()
+                    && st.shell_title != st.last_broadcast_shell_title
+                {
+                    st.last_broadcast_shell_title = st.shell_title.clone();
+                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::from(
+                        Event::PaneTitles(thurm_proto::PaneTitles::from_info(
+                            st.info.clone(),
+                            st.shell_title.clone(),
+                        )),
+                    ))));
+                }
+                for item in outgoing {
+                    match item {
+                        TermBroadcast::Event(ev) => self.broadcast_outgoing(*ev, true),
+                        TermBroadcast::ClipboardCopy(text) => {
+                            self.broadcast_clipboard_copy(pane, text)
+                        }
+                    }
                 }
             }
+            quiet
+        };
+        if !quiet {
+            for (ui, ev) in direct_events {
+                ui.send(ServerMessage::Event(ev));
+            }
+            if resume_changed
+                && self.config.read().session.resume_programs
+                    != thurm_config::ResumeProgramsMode::Off
+            {
+                // Spec SHOULD: save each resume record and each removal when it happens. The
+                // monitor does it within a tick, so this thread never waits on the disk.
+                self.session_dirty.store(true, Ordering::Relaxed);
+                self.resume_save_due.store(true, Ordering::Relaxed);
+            }
+            self.state_notify.notify();
         }
-        for (ui, ev) in direct_events {
-            ui.send(ServerMessage::Event(ev));
-        }
-        if resume_changed
-            && self.config.read().session.resume_programs != thurm_config::ResumeProgramsMode::Off
-        {
-            // Spec SHOULD: save each resume record and each removal when it happens. The
-            // monitor does it within a tick, so this thread never waits on the disk.
-            self.session_dirty.store(true, Ordering::Relaxed);
-            self.resume_save_due.store(true, Ordering::Relaxed);
-        }
-        self.state_notify.notify();
     }
 
     pub(super) fn pane_exited(&self, pane: &Arc<Pane>) {
@@ -1019,18 +1060,23 @@ impl Daemon {
             log::info!("pane {} ended with the daemon", pane.id);
             return;
         }
-        let (hold, info, closed) = {
+        let (hold, info, closed, quarantined, restoring) = {
             let mut st = pane.state.lock();
             st.info.alive = false;
             st.info.exit_code = code;
-            // Closed explicitly: a PaneInfo or a notification now would bring the pane back to
-            // clients that already dropped it.
-            if st.term.program_exited() && !st.closed {
+            let quiet = st.is_hidden();
+            // Closed, quarantined, or mid-restore: a PaneInfo or notification now would bring the
+            // pane back to clients that already dropped it or race with restore finalization.
+            if st.term.program_exited() {
                 let records = st.term.program_status();
-                let events = self.sync_programs(pane.id, &mut st, records);
-                self.broadcast_pane_info(&mut st, false);
-                for ev in events {
-                    self.broadcast_outgoing(ev, true);
+                if quiet {
+                    self.apply_programs(&mut st, records);
+                } else {
+                    let events = self.sync_programs(pane.id, &mut st, records);
+                    self.broadcast_pane_info(&mut st, false);
+                    for ev in events {
+                        self.broadcast_outgoing(ev, true);
+                    }
                 }
             }
             if st.hold {
@@ -1046,16 +1092,25 @@ impl Daemon {
             // A held pane outlives its process, not its agent: its state would hold the badge
             // and the agent lists with nothing left to answer. The title stays what it was at
             // the exit (the session's topic, say), not what the agent last set on the terminal.
-            if st.hold && !st.closed && st.info.agent.is_some() {
+            if st.hold && st.info.agent.is_some() {
                 st.agent = AgentTracker::default();
                 st.info.agent = None;
-                self.broadcast_pane_info(&mut st, false);
+                if !quiet {
+                    self.broadcast_pane_info(&mut st, false);
+                }
             }
-            (st.hold, info, st.closed)
+            (st.hold, info, st.closed, st.quarantined, st.restoring)
         };
-        // A close that took the pane out of the map may not have taken its lock yet.
-        if closed || self.pane(pane.id).is_none() {
-            // Closed explicitly; ClosePane already notified clients.
+        if quarantined {
+            if !hold && let Some(p) = self.undo_quarantine.remove_pane(pane.id) {
+                self.finalize_quarantined_pane(p);
+            }
+            return;
+        }
+        // A close that took the pane out of the map may not have taken its lock yet, or `undo_close`
+        // is mid-restore (Step 3 will detect `!alive && !hold` and finalize cleanly).
+        if closed || restoring || self.pane(pane.id).is_none() {
+            // Closed explicitly or mid-restore; ClosePane/undo_close handles teardown.
             return;
         }
         log::info!("pane {} exited ({code:?})", pane.id);
@@ -1109,23 +1164,7 @@ impl Daemon {
         let Some(pane) = self.panes.lock().remove(&id) else {
             return false;
         };
-        self.idempotency.invalidate_pane(id);
-        self.just_exited.lock().retain(|(p, _)| p.id != id);
-        self.resume_tickets.lock().retain(|t| t.pane != id);
-        self.session_dirty.store(true, Ordering::Relaxed);
-        // Under the pane's lock, as `pane_exited` broadcasts: its exit's PaneInfo comes before
-        // PaneClosed or not at all.
-        let mut st = pane.state.lock();
-        st.closed = true;
-        st.pty.hangup();
-        drop(st);
-        pane.clip_spool.lock().clear();
-        self.broadcast(Event::PaneClosed { pane: id }, false);
-        self.remove_pane_todo(id);
-        self.state_notify.notify();
-        // Spec SHOULD: discard a record when the user closes the terminal on purpose. One save
-        // on the monitor's next tick covers every pane of a closed tab.
-        self.resume_save_due.store(true, Ordering::Relaxed);
+        self.finish_immediate_close(pane);
         true
     }
 

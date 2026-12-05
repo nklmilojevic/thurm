@@ -24,6 +24,10 @@ impl Daemon {
     }
 
     pub(super) fn flush_pending_meta(&self, pane: &Arc<Pane>, st: &mut PaneState) {
+        if st.is_hidden() {
+            let _ = pane.take_pending_meta();
+            return;
+        }
         if let Some(meta) = pane.take_pending_meta() {
             self.apply_input_meta(pane, st, meta);
         }
@@ -663,6 +667,21 @@ impl Daemon {
                     Err(format!("no such pane: {pane}"))
                 }
             }
+            Request::ClosePaneUndoable {
+                pane,
+                undoable_for_secs,
+            } => self
+                .quarantine_panes(client, vec![pane], undoable_for_secs)
+                .map(|()| Response::Ok),
+            Request::ClosePanesUndoable {
+                panes,
+                undoable_for_secs,
+            } => self
+                .quarantine_panes(client, panes, undoable_for_secs)
+                .map(|()| Response::Ok),
+            Request::UndoClose => self
+                .undo_close(client)
+                .map(|panes| Response::UndoRestored { panes }),
             Request::SearchPaths { pane, query } => {
                 let (cwd, pid, foreground, alive) = self.with_pane(pane, |_, st| {
                     (
@@ -832,6 +851,10 @@ impl Daemon {
                     self.state_notify.notify();
                 }
                 if let Some(mut st) = p.state.try_lock() {
+                    if st.is_hidden() {
+                        let _ = p.take_pending_meta();
+                        return Err(format!("no such pane: {pane}"));
+                    }
                     self.flush_pending_meta(&p, &mut st);
                     self.apply_input_meta(&p, &mut st, meta);
                 } else {
@@ -1370,6 +1393,7 @@ impl Daemon {
                 log::info!("shutdown requested (kill panes: {kill_panes})");
                 let _ = self.save_session();
                 self.shutting_down.store(true, Ordering::Release);
+                self.drain_undo_quarantine();
                 self.flush_todos();
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();

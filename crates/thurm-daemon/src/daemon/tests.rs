@@ -3582,6 +3582,9 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 pending_osc52_read: None,
                 hold: false,
                 closed: false,
+                quarantined: false,
+                restoring: false,
+                quarantine_gen: 0,
                 subscribers: HashMap::new(),
                 next_attach_gen: 0,
                 agent_subscribers: HashSet::new(),
@@ -4060,6 +4063,9 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             pending_osc52_read: None,
             hold: false,
             closed: false,
+            quarantined: false,
+            restoring: false,
+            quarantine_gen: 0,
             subscribers: HashMap::new(),
             next_attach_gen: 0,
             agent_subscribers: HashSet::new(),
@@ -8953,6 +8959,1030 @@ fn subscriber_without_idempotency_cap_drops_silently_without_event_dropped() {
     assert_eq!(legacy_next.len(), 1, "{legacy_next:?}");
     assert!(matches!(legacy_next[0], Event::Bell { pane: 7 }));
     assert_eq!(legacy.non_output_msgs.load(Ordering::Relaxed), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn drain_events(client: &Client, rx: &ClientReceiver) -> Vec<Event> {
+    let mut out = Vec::new();
+    while let Ok(msg) = rx.try_recv() {
+        client.mark_written(&msg);
+        if let ServerMessage::Event(ev) = msg {
+            out.push(ev);
+        }
+    }
+    out
+}
+
+#[test]
+fn undo_close_single_pane_preserves_live_pty_scrollback_and_invalidates_idempotency() {
+    let dir = test_dir("undo-close-single");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    client.ui.store(true, Ordering::Relaxed);
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+
+    let req = CreatePane {
+        command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+        ..Default::default()
+    };
+    let Response::PaneCreated { pane: p1 } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: req.clone(),
+                idempotency_key: Some("undo-idem-key".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    let pane_arc = daemon.pane(p1).unwrap();
+    let pid = pane_arc.state.lock().pty.pid() as libc::pid_t;
+    daemon.parse_output(&pane_arc, b"preserved-scrollback-line\r\n", None);
+    let _ = drain_events(&client, &rx);
+
+    // Close undoably for 60s.
+    assert!(matches!(
+        daemon
+            .dispatch(
+                &client,
+                Request::ClosePaneUndoable {
+                    pane: p1,
+                    undoable_for_secs: 60,
+                }
+            )
+            .unwrap(),
+        Response::Ok
+    ));
+
+    // Pane disappears from ListPanes/PaneInfo and broadcasts PaneClosed, while PTY remains alive.
+    let evs = drain_events(&client, &rx);
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, Event::PaneClosed { pane } if *pane == p1)),
+        "expected PaneClosed, got {evs:?}"
+    );
+    assert!(matches!(
+        daemon.dispatch(&client, Request::ListPanes).unwrap(),
+        Response::Panes(v) if v.is_empty()
+    ));
+    assert!(daemon.dispatch(&client, Request::PaneInfo { pane: p1 }).is_err());
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "quarantined PTY died");
+
+    // Idempotency cache was invalidated when p1 entered quarantine.
+    let Response::PaneCreated { pane: p_new } = daemon
+        .dispatch(
+            &client,
+            Request::CreatePaneIdempotent {
+                pane: req,
+                idempotency_key: Some("undo-idem-key".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_ne!(p_new, p1);
+    let _ = drain_events(&client, &rx);
+
+    // UndoClose restores exact live pane p1 with intact scrollback.
+    let Response::UndoRestored { panes } =
+        daemon.dispatch(&client, Request::UndoClose).unwrap()
+    else {
+        panic!("expected UndoRestored");
+    };
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0].id, p1);
+    assert!(panes[0].alive);
+
+    let evs_after = drain_events(&client, &rx);
+    assert!(
+        evs_after
+            .iter()
+            .any(|e| matches!(e, Event::PaneInfo(i) if i.id == p1)),
+        "expected PaneInfo on restore, got {evs_after:?}"
+    );
+    let Response::Panes(listed) = daemon.dispatch(&client, Request::ListPanes).unwrap() else {
+        panic!("expected Panes");
+    };
+    assert!(listed.iter().any(|i| i.id == p1));
+    assert!(
+        pane_arc
+            .state
+            .lock()
+            .term
+            .screen_text()
+            .contains("preserved-scrollback-line")
+    );
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "restored PTY must still be alive");
+
+    // Second UndoClose finds nothing left.
+    assert!(daemon.dispatch(&client, Request::UndoClose).is_err());
+
+    daemon.close_pane(p1);
+    daemon.close_pane(p_new);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_close_multi_pane_group_validation_and_atomic_restore() {
+    let dir = test_dir("undo-close-group");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+
+    let spawn = || {
+        daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+    };
+    let p1 = spawn();
+    let p2 = spawn();
+    let p3 = spawn();
+    let _ = drain_events(&client, &rx);
+
+    // Reject invalid requests atomically without closing any pane.
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::ClosePanesUndoable {
+                    panes: vec![],
+                    undoable_for_secs: 60,
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::ClosePanesUndoable {
+                    panes: (1..=33).collect(),
+                    undoable_for_secs: 60,
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::ClosePanesUndoable {
+                    panes: vec![p1, p2, p1],
+                    undoable_for_secs: 60,
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::ClosePanesUndoable {
+                    panes: vec![p1, 999_999],
+                    undoable_for_secs: 60,
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::ClosePanesUndoable {
+                    panes: vec![p1, p2],
+                    undoable_for_secs: thurm_proto::MAX_UNDOABLE_FOR_SECS + 1,
+                }
+            )
+            .is_err()
+    );
+    assert_eq!(daemon.all_panes().len(), 3);
+
+    // Close all 3 panes atomically as one undo group.
+    daemon
+        .dispatch(
+            &client,
+            Request::ClosePanesUndoable {
+                panes: vec![p1, p2, p3],
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    assert!(daemon.all_panes().is_empty());
+
+    // Single UndoClose restores all 3 panes together in order.
+    let Response::UndoRestored { panes } =
+        daemon.dispatch(&client, Request::UndoClose).unwrap()
+    else {
+        panic!("expected UndoRestored");
+    };
+    let ids: Vec<PaneId> = panes.iter().map(|i| i.id).collect();
+    assert_eq!(ids, vec![p1, p2, p3]);
+    assert_eq!(daemon.all_panes().len(), 3);
+
+    // `undoable_for_secs == 0` performs normal immediate close (not undoable).
+    daemon
+        .dispatch(
+            &client,
+            Request::ClosePanesUndoable {
+                panes: vec![p1, p2],
+                undoable_for_secs: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(daemon.all_panes().len(), 1);
+    assert!(daemon.dispatch(&client, Request::UndoClose).is_err());
+
+    daemon.close_pane(p3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_close_isolates_principals_and_cleans_connection_scope_on_disconnect() {
+    let dir = test_dir("undo-close-isolation");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let spawn = || {
+        daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+    };
+
+    // 1. Local UID 501 vs Local UID 502.
+    let (u1, _rx1) = daemon.add_client();
+    *u1.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+    let (u2, _rx2) = daemon.add_client();
+    *u2.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(502),
+        ..Default::default()
+    });
+
+    // 2. Tailnet users & nodes.
+    let (ts1, _rx3) = daemon.add_client();
+    *ts1.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        user_id: Some(10),
+        node: Some("iphone".into()),
+        ..Default::default()
+    });
+    let (ts2, _rx4) = daemon.add_client();
+    *ts2.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        user_id: Some(20),
+        node: Some("iphone".into()),
+        ..Default::default()
+    });
+
+    // 3. Unauthenticated connections (principal == None) must NEVER share a None == None bucket.
+    let (anon1, _rx5) = daemon.add_client();
+    let (anon2, _rx6) = daemon.add_client();
+
+    let p_u1 = spawn();
+    let p_ts1 = spawn();
+    let p_anon1 = spawn();
+    let p_anon1_arc = daemon.pane(p_anon1).unwrap();
+
+    daemon
+        .dispatch(
+            &u1,
+            Request::ClosePaneUndoable {
+                pane: p_u1,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &ts1,
+            Request::ClosePaneUndoable {
+                pane: p_ts1,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &anon1,
+            Request::ClosePaneUndoable {
+                pane: p_anon1,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+
+    // Cross-principal UndoClose attempts fail closed.
+    assert!(daemon.dispatch(&u2, Request::UndoClose).is_err());
+    assert!(daemon.dispatch(&ts2, Request::UndoClose).is_err());
+    assert!(daemon.dispatch(&anon2, Request::UndoClose).is_err());
+
+    // Disconnecting u1 does NOT discard LocalUid(501)'s stack: a fresh LocalUid(501) client can restore.
+    daemon.remove_client(u1.id);
+    let (u1_reconnected, _rx1b) = daemon.add_client();
+    *u1_reconnected.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+    let Response::UndoRestored { panes } = daemon
+        .dispatch(&u1_reconnected, Request::UndoClose)
+        .unwrap()
+    else {
+        panic!("expected UndoRestored for u1_reconnected");
+    };
+    assert_eq!(panes[0].id, p_u1);
+
+    // Tailnet caller restores its own pane.
+    let Response::UndoRestored { panes } = daemon.dispatch(&ts1, Request::UndoClose).unwrap() else {
+        panic!("expected UndoRestored for ts1");
+    };
+    assert_eq!(panes[0].id, p_ts1);
+
+    // Disconnecting anon1 (Connection-scoped) evicts and hangs up its quarantined pane.
+    daemon.remove_client(anon1.id);
+    assert!(p_anon1_arc.state.lock().closed);
+    assert!(daemon.dispatch(&anon1, Request::UndoClose).is_err());
+
+    daemon.close_pane(p_u1);
+    daemon.close_pane(p_ts1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_close_ttl_expiry_capacity_eviction_and_shutdown_cleanup() {
+    let dir = test_dir("undo-close-ttl-cap");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }),
+        ..Default::default()
+    });
+
+    let spawn = || {
+        daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+    };
+
+    // 1. Deterministic TTL expiry via injectable Instant.
+    let base = Instant::now();
+    let p_exp = spawn();
+    let p_exp_arc = daemon.pane(p_exp).unwrap();
+    daemon
+        .quarantine_panes_at(&client, vec![p_exp], 30, base)
+        .unwrap();
+    daemon.sweep_expired_undo_quarantine_at(base + Duration::from_secs(29));
+    assert!(!p_exp_arc.state.lock().closed);
+    assert!(
+        daemon
+            .undo_close_at(&client, base + Duration::from_secs(30))
+            .is_err()
+    );
+    assert!(p_exp_arc.state.lock().closed);
+
+    // 2. Per-scope capacity eviction (> MAX_UNDO_PER_SCOPE = 16) closes oldest quarantined pane.
+    let mut panes = Vec::new();
+    let mut arcs = Vec::new();
+    for _ in 0..=undo::MAX_UNDO_PER_SCOPE {
+        let id = spawn();
+        arcs.push(daemon.pane(id).unwrap());
+        panes.push(id);
+    }
+    for (i, &id) in panes.iter().enumerate() {
+        daemon
+            .quarantine_panes_at(&client, vec![id], 300, base + Duration::from_secs(i as u64))
+            .unwrap();
+    }
+    assert!(
+        arcs[0].state.lock().closed,
+        "oldest entry beyond MAX_UNDO_PER_SCOPE must be evicted and closed"
+    );
+    for arc in &arcs[1..] {
+        assert!(!arc.state.lock().closed);
+    }
+
+    // Shutdown drains and closes all remaining quarantined panes cleanly.
+    daemon
+        .dispatch(&client, Request::Shutdown { kill_panes: false })
+        .unwrap();
+    for arc in &arcs[1..] {
+        assert!(
+            arc.state.lock().closed,
+            "shutdown must drain and close quarantined pane {}",
+            arc.id
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_close_suppresses_broadcasts_while_quarantined_and_handles_exit_in_quarantine() {
+    let dir = test_dir("undo-close-quiet-exit");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    client.ui.store(true, Ordering::Relaxed);
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+
+    // 1. Suppresses Bell/Notify/PaneInfo while quarantined, resumes after restore.
+    let p1 = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane1 = daemon.pane(p1).unwrap();
+    daemon
+        .dispatch(
+            &client,
+            Request::ClosePaneUndoable {
+                pane: p1,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    let _ = drain_events(&client, &rx);
+
+    daemon.parse_output(
+        &pane1,
+        b"\x07\x1b]9;hidden-notice\x07\x1b]7501;state=working:app=x\x1b\\",
+        None,
+    );
+    let while_quarantined = drain_events(&client, &rx);
+    assert!(
+        while_quarantined.is_empty(),
+        "quarantined pane must emit no broadcasts, got {while_quarantined:?}"
+    );
+    assert!(!daemon.unread.lock().contains(&p1));
+
+    daemon.dispatch(&client, Request::UndoClose).unwrap();
+    let _ = drain_events(&client, &rx);
+    daemon.parse_output(&pane1, b"\x07", None);
+    let after_restore = drain_events(&client, &rx);
+    assert!(
+        after_restore
+            .iter()
+            .any(|e| matches!(e, Event::Bell { pane } if *pane == p1)),
+        "restored pane must emit broadcasts again, got {after_restore:?}"
+    );
+    daemon.close_pane(p1);
+
+    // 2. Non-held pane whose process exits while in quarantine is reaped and pruned from undo stack.
+    let p2 = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                hold: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane2 = daemon.pane(p2).unwrap();
+    let pid2 = pane2.state.lock().pty.pid() as libc::pid_t;
+    daemon
+        .dispatch(
+            &client,
+            Request::ClosePaneUndoable {
+                pane: p2,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    let _ = drain_events(&client, &rx);
+    unsafe {
+        libc::kill(-pid2, libc::SIGKILL);
+        libc::kill(pid2, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !pane2.state.lock().closed {
+        assert!(Instant::now() < deadline, "dead quarantined pane never reaped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        drain_events(&client, &rx).is_empty(),
+        "dead quarantined pane must not emit PaneExited or PaneClosed"
+    );
+    assert!(daemon.dispatch(&client, Request::UndoClose).is_err());
+
+    // 3. Held pane whose process exits while in quarantine stays quiet and restores cleanly.
+    let p3 = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                hold: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane3 = daemon.pane(p3).unwrap();
+    let pid3 = pane3.state.lock().pty.pid() as libc::pid_t;
+    daemon
+        .dispatch(
+            &client,
+            Request::ClosePaneUndoable {
+                pane: p3,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    let _ = drain_events(&client, &rx);
+    unsafe {
+        libc::kill(-pid3, libc::SIGKILL);
+        libc::kill(pid3, libc::SIGKILL);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while pane3.state.lock().info.alive {
+        assert!(Instant::now() < deadline, "held quarantined pane exit not observed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        drain_events(&client, &rx).is_empty(),
+        "held quarantined pane must stay quiet until restored"
+    );
+    let Response::UndoRestored { panes } = daemon.dispatch(&client, Request::UndoClose).unwrap() else {
+        panic!("expected held quarantined pane to restore");
+    };
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0].id, p3);
+    assert!(!panes[0].alive);
+    daemon.close_pane(p3);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_close_session_save_subscribe_todo_focus_and_git_reset() {
+    let dir = test_dir("undo-close-session-todo-sub");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    client.ui.store(true, Ordering::Relaxed);
+    client.todo.store(true, Ordering::Relaxed);
+    client.delta_attach.store(true, Ordering::Relaxed);
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+
+    let p1 = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane1 = daemon.pane(p1).unwrap();
+    daemon.parse_output(&pane1, b"hello-attach-restore\r\n", None);
+    let ring_seq_before = pane1.state.lock().ring.head_seq();
+
+    // Focus p1 and mark git_pending = true to verify FocusLog::now cleanup and git reset on restore.
+    daemon
+        .dispatch(
+            &client,
+            Request::Focus {
+                pane: p1,
+                focused: true,
+            },
+        )
+        .unwrap();
+    assert!(!daemon.focus.lock().focused_clients().is_empty());
+    {
+        let mut st = pane1.state.lock();
+        st.git_pending = true;
+        st.git_probe = Some((Instant::now(), "/tmp".into()));
+    }
+
+    // Add a pane-scoped todo list and a named todo list.
+    let pane_todo = thurm_proto::TodoListKey::Pane(p1);
+    let named_todo = thurm_proto::TodoListKey::Named("keep".into());
+    daemon
+        .dispatch(
+            &client,
+            Request::TodoMutate {
+                list: pane_todo.clone(),
+                op: thurm_proto::TodoOp::AddItem {
+                    group: Some("G".into()),
+                    text: "survive-undo".into(),
+                },
+            },
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &client,
+            Request::TodoMutate {
+                list: named_todo.clone(),
+                op: thurm_proto::TodoOp::AddItem {
+                    group: Some("G".into()),
+                    text: "always-visible".into(),
+                },
+            },
+        )
+        .unwrap();
+    let _ = drain_events(&client, &rx);
+
+    // Close p1 undoably.
+    daemon
+        .dispatch(
+            &client,
+            Request::ClosePaneUndoable {
+                pane: p1,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    let _ = drain_events(&client, &rx);
+
+    // FocusLog::now cleared on close.
+    assert!(daemon.focus.lock().focused_clients().is_empty());
+    let Response::FocusHistory(hist) = daemon.dispatch(&client, Request::FocusHistory).unwrap()
+    else {
+        panic!("expected FocusHistory");
+    };
+    assert!(!hist.iter().any(|r| r.pane == p1));
+
+    // TodoStore hides and rejects quarantined pane's list, while keeping named lists.
+    let Response::TodoLists(lists) = daemon.dispatch(&client, Request::TodoListAll).unwrap() else {
+        panic!("expected TodoLists");
+    };
+    assert_eq!(lists.len(), 1);
+    assert_eq!(lists[0].list, named_todo);
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::TodoGet {
+                    list: pane_todo.clone()
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::TodoSet {
+                    list: pane_todo.clone(),
+                    groups: vec![],
+                    next_id: None
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::TodoMutate {
+                    list: pane_todo.clone(),
+                    op: thurm_proto::TodoOp::Next
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::TodoClear {
+                    list: pane_todo.clone()
+                }
+            )
+            .is_err()
+    );
+
+    // save_session excludes quarantined panes.
+    daemon.save_session_now().unwrap();
+    let snap = crate::persist::Store::new(dir.join("state"))
+        .load()
+        .unwrap();
+    assert!(!snap.panes.iter().any(|p| p.id == p1));
+
+    // Restore via UndoClose: re-broadcasts TodoChanged, resets git_pending/git_probe, and
+    // re-includes pane in save_session.
+    daemon.dispatch(&client, Request::UndoClose).unwrap();
+    let restored_events = drain_events(&client, &rx);
+    assert!(
+        restored_events.iter().any(|e| matches!(
+            e,
+            Event::TodoChanged { list, state: Some(st) }
+                if *list == pane_todo && st.groups.len() == 1
+        )),
+        "expected TodoChanged for restored pane, got {restored_events:?}"
+    );
+    {
+        let st = pane1.state.lock();
+        assert!(!st.git_pending);
+        assert!(st.git_probe.is_none());
+    }
+    let Response::TodoLists(lists_after) = daemon.dispatch(&client, Request::TodoListAll).unwrap()
+    else {
+        panic!("expected TodoLists");
+    };
+    assert_eq!(lists_after.len(), 2);
+
+    daemon.save_session_now().unwrap();
+    let snap_after = crate::persist::Store::new(dir.join("state"))
+        .load()
+        .unwrap();
+    assert!(snap_after.panes.iter().any(|p| p.id == p1));
+
+    // Subscribe & SubscribeSince after UndoClose deliver Attach / AttachDelta cleanly.
+    daemon.parse_output(&pane1, b"delta-after-restore\r\n", None);
+    let _ = drain_events(&client, &rx);
+    daemon.handle(&client, 101, Request::SubscribeSince { pane: p1, since_seq: ring_seq_before });
+    let sub_since_evs = drain_events(&client, &rx);
+    assert!(
+        sub_since_evs.iter().any(|e| matches!(
+            e,
+            Event::AttachDelta { pane, data, .. }
+                if *pane == p1 && String::from_utf8_lossy(data).contains("delta-after-restore")
+        )),
+        "expected AttachDelta after restore, got {sub_since_evs:?}"
+    );
+
+    daemon.handle(&client, 102, Request::Unsubscribe { pane: p1 });
+    let _ = drain_events(&client, &rx);
+    daemon.handle(&client, 103, Request::Subscribe { pane: p1 });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_attach = false;
+    while Instant::now() < deadline {
+        if drain_events(&client, &rx)
+            .iter()
+            .any(|e| matches!(e, Event::Attach { pane, state, .. } if *pane == p1 && String::from_utf8_lossy(state).contains("hello-attach-restore")))
+        {
+            saw_attach = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_attach, "Subscribe after UndoClose must deliver Attach with preserved scrollback");
+
+    daemon.close_pane(p1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_close_finalized_late_output_guards_and_upgrade_reap() {
+    let dir = test_dir("undo-close-finalized-upgrade");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    client.ui.store(true, Ordering::Relaxed);
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+
+    // 1. Finalized pane (closed = true, quarantined = false) suppresses late output broadcasts
+    //    during the 3s SIGHUP grace window.
+    let p1 = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane1 = daemon.pane(p1).unwrap();
+    let base = Instant::now();
+    daemon
+        .quarantine_panes_at(&client, vec![p1], 10, base)
+        .unwrap();
+    daemon.sweep_expired_undo_quarantine_at(base + Duration::from_secs(10));
+    assert!(pane1.state.lock().closed);
+    assert!(!pane1.state.lock().quarantined);
+    let _ = drain_events(&client, &rx);
+
+    let _waiter = daemon.state_notify.register();
+    let epoch_before = daemon.state_notify.snapshot();
+    daemon.parse_output(
+        &pane1,
+        b"\x07\x1b]9;late-grace-notice\x07\x1b]7501;state=working:app=x\x1b\\",
+        None,
+    );
+    assert!(
+        drain_events(&client, &rx).is_empty(),
+        "finalized pane must not broadcast late output"
+    );
+    assert!(!daemon.unread.lock().contains(&p1));
+    assert_eq!(daemon.state_notify.snapshot(), epoch_before);
+
+    // 2. with_pane, Request::Input, flush_pending_meta, and Connection disconnect race guards.
+    let p2 = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane2 = daemon.pane(p2).unwrap();
+    pane2.merge_pending_meta(PendingInputMeta::from_bytes(client.id, false, b"hi"));
+    {
+        let mut st = pane2.state.lock();
+        st.quarantined = true;
+        daemon.flush_pending_meta(&pane2, &mut st);
+        assert!(pane2.take_pending_meta().is_none());
+    }
+    assert!(daemon.with_pane(p2, |_, _| ()).is_err());
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::Input {
+                    pane: p2,
+                    data: b"x".to_vec(),
+                }
+            )
+            .is_err()
+    );
+    {
+        let mut st = pane2.state.lock();
+        st.quarantined = false;
+        st.restoring = true;
+        assert!(st.is_hidden());
+    }
+    assert!(daemon.with_pane(p2, |_, _| ()).is_err());
+    assert!(daemon.prepare_subscribe(&client, p2, None).is_err());
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::Input {
+                    pane: p2,
+                    data: b"x".to_vec(),
+                }
+            )
+            .is_err()
+    );
+    {
+        let mut st = pane2.state.lock();
+        assert!(st.prepare_attach(&pane2, vec![(client.clone(), false)]).is_none());
+        st.restoring = false;
+        assert!(!st.is_hidden());
+    }
+
+    // handing_over bypasses quarantine and performs immediate close.
+    daemon.set_handing_over(true);
+    daemon
+        .dispatch(
+            &client,
+            Request::ClosePaneUndoable {
+                pane: p2,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    assert!(pane2.state.lock().closed);
+    assert!(daemon.dispatch(&client, Request::UndoClose).is_err());
+    daemon.set_handing_over(false);
+
+    // Connection disconnect race: client.gone == true before quarantine_panes_at finishes.
+    let p2_conn = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane2_conn = daemon.pane(p2_conn).unwrap();
+    let (anon, _anon_rx) = daemon.add_client();
+    anon.gone.store(true, Ordering::SeqCst);
+    daemon
+        .quarantine_panes_at(&anon, vec![p2_conn], 60, base)
+        .unwrap();
+    assert!(pane2_conn.state.lock().closed);
+
+    // 3. Upgrade drain synchronously kills & reaps multiple SIGHUP-ignoring children concurrently.
+    let mut upgrade_panes = Vec::new();
+    let mut upgrade_pids = Vec::new();
+    for _ in 0..3 {
+        let id = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec![
+                        "sh".into(),
+                        "-c".into(),
+                        "trap '' HUP; sleep 30".into(),
+                    ]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let arc = daemon.pane(id).unwrap();
+        upgrade_pids.push(arc.state.lock().pty.pid() as libc::pid_t);
+        upgrade_panes.push((id, arc));
+    }
+    for &(id, _) in &upgrade_panes {
+        daemon
+            .dispatch(
+                &client,
+                Request::ClosePaneUndoable {
+                    pane: id,
+                    undoable_for_secs: 60,
+                },
+            )
+            .unwrap();
+    }
+    assert!(!daemon.resumes_pending());
+    let reap_started = Instant::now();
+    daemon.drain_and_reap_undo_quarantine_for_upgrade();
+    assert!(
+        reap_started.elapsed() < Duration::from_secs(2),
+        "upgrade drain should reap all quarantined panes concurrently in <= ~1.2s"
+    );
+    for ((_, arc), pid) in upgrade_panes.iter().zip(upgrade_pids) {
+        assert!(arc.state.lock().closed);
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "upgrade drain must synchronously kill and reap quarantined child {pid}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

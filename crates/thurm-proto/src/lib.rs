@@ -109,6 +109,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_INTERRUPT,
     CAP_TODO,
     CAP_IDEMPOTENCY,
+    CAP_UNDO_CLOSE,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -171,6 +172,17 @@ pub const CAP_TODO: &str = "todo";
 /// The daemon answers [`Request::CreatePaneIdempotent`] with caller-scoped idempotency
 /// deduplication and emits [`Event::EventDropped`] on bounded outbound queue overflow.
 pub const CAP_IDEMPOTENCY: &str = "idempotency";
+
+/// The daemon answers [`Request::ClosePaneUndoable`], [`Request::ClosePanesUndoable`], and
+/// [`Request::UndoClose`] with bounded, caller-scoped TTL quarantine for recently closed panes.
+pub const CAP_UNDO_CLOSE: &str = "undo_close";
+
+/// Maximum quarantine TTL (in seconds) accepted by [`Request::ClosePaneUndoable`] and
+/// [`Request::ClosePanesUndoable`].
+pub const MAX_UNDOABLE_FOR_SECS: u32 = 600;
+
+/// Maximum number of panes accepted in a single [`Request::ClosePanesUndoable`] batch.
+pub const MAX_UNDO_GROUP_PANES: usize = 32;
 
 /// Maximum byte length of a caller-supplied [`Request::CreatePaneIdempotent::idempotency_key`].
 pub const IDEMPOTENCY_KEY_MAX_BYTES: usize = 128;
@@ -965,6 +977,26 @@ pub enum Request {
         #[serde(default)]
         idempotency_key: Option<String>,
     },
+    /// Close `pane` and retain its live PTY and terminal state in bounded daemon-side TTL
+    /// quarantine for up to `undoable_for_secs` (`0` performs a normal immediate close;
+    /// values above [`MAX_UNDOABLE_FOR_SECS`] are rejected). Requires [`CAP_UNDO_CLOSE`].
+    ClosePaneUndoable {
+        pane: PaneId,
+        undoable_for_secs: u32,
+    },
+    /// Atomically close `panes` as a single undoable group (e.g. a multi-pane tab) and retain
+    /// them in bounded daemon-side TTL quarantine for up to `undoable_for_secs` (`0` performs a
+    /// normal immediate close; values above [`MAX_UNDOABLE_FOR_SECS`] are rejected). Rejects
+    /// empty lists, lists exceeding [`MAX_UNDO_GROUP_PANES`], and duplicate pane IDs.
+    /// Requires [`CAP_UNDO_CLOSE`].
+    ClosePanesUndoable {
+        panes: Vec<PaneId>,
+        undoable_for_secs: u32,
+    },
+    /// Restore the caller's most recently closed undoable pane or pane group from quarantine.
+    /// Answers [`Response::UndoRestored`], or an error when nothing undoable remains for the
+    /// caller's identity scope. Requires [`CAP_UNDO_CLOSE`].
+    UndoClose,
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1226,6 +1258,10 @@ pub enum Response {
     TodoMutated {
         list: TodoList,
         added_id: Option<u64>,
+    },
+    /// Restored pane(s) returned by [`Request::UndoClose`].
+    UndoRestored {
+        panes: Vec<PaneInfo>,
     },
 }
 
@@ -3385,5 +3421,86 @@ mod tests {
         assert!(validate_idempotency_key("bad\0key").is_err());
         assert!(validate_idempotency_key("bad\x1bkey").is_err());
         assert!(validate_idempotency_key("bad\u{2028}key").is_err());
+    }
+
+    #[test]
+    fn undo_close_postcard_index_and_json() {
+        assert_eq!(CAP_UNDO_CLOSE, "undo_close");
+        assert!(CAPABILITIES.contains(&CAP_UNDO_CLOSE));
+        assert_eq!(MAX_UNDOABLE_FOR_SECS, 600);
+        assert_eq!(MAX_UNDO_GROUP_PANES, 32);
+
+        // Request indices: CreatePaneIdempotent = 105, then ClosePaneUndoable = 106,
+        // ClosePanesUndoable = 107, UndoClose = 108.
+        assert_eq!(
+            postcard::to_allocvec(&Request::CreatePaneIdempotent {
+                pane: CreatePane::default(),
+                idempotency_key: None,
+            })
+            .unwrap()[0],
+            105
+        );
+        let reqs = [
+            (
+                106u8,
+                Request::ClosePaneUndoable {
+                    pane: 7,
+                    undoable_for_secs: 60,
+                },
+                r#"{"ClosePaneUndoable":{"pane":7,"undoable_for_secs":60}}"#,
+            ),
+            (
+                107u8,
+                Request::ClosePanesUndoable {
+                    panes: vec![7, 8, 9],
+                    undoable_for_secs: 120,
+                },
+                r#"{"ClosePanesUndoable":{"panes":[7,8,9],"undoable_for_secs":120}}"#,
+            ),
+            (108u8, Request::UndoClose, r#""UndoClose""#),
+        ];
+        for (idx, req, expected_json) in reqs {
+            assert_eq!(to_json(&req), expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).expect("decodes json");
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 99,
+                request: parsed,
+            })
+            .expect("encodes");
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).expect("decodes");
+            assert_eq!(to_json(&back.request), expected_json);
+        }
+
+        // Response::TodoMutated remains index 40; Response::UndoRestored appends at index 41.
+        let todo_mut_idx = postcard::to_allocvec(&Response::TodoMutated {
+            list: TodoList {
+                list: TodoListKey::Pane(1),
+                ..Default::default()
+            },
+            added_id: None,
+        })
+        .unwrap()[0];
+        assert_eq!(todo_mut_idx, 40);
+        let info = PaneInfo {
+            id: 7,
+            title: "zsh".into(),
+            alive: true,
+            ..Default::default()
+        };
+        let resp = ServerMessage::Response {
+            id: 99,
+            result: Ok(Response::UndoRestored {
+                panes: vec![info.clone()],
+            }),
+        };
+        let resp_bytes = postcard::to_allocvec(&resp).expect("encodes");
+        let undo_idx = postcard::to_allocvec(&Response::UndoRestored { panes: vec![info] }).unwrap()[0];
+        assert_eq!(undo_idx, 41);
+        let resp_back: ServerMessage = postcard::from_bytes(&resp_bytes).expect("decodes");
+        assert_eq!(to_json(&resp_back), to_json(&resp));
+        let resp_json = serde_json::to_string(&resp).expect("json");
+        let resp_json_back: ServerMessage = serde_json::from_str(&resp_json).expect("decodes json");
+        assert_eq!(to_json(&resp_json_back), to_json(&resp));
     }
 }

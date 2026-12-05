@@ -48,6 +48,9 @@ impl Daemon {
                 let mut events: Vec<Outgoing> = Vec::new();
                 let (poll_agent_stream, transcript_poll, should_notify, recover_attach) = {
                     let mut st = pane.state.lock();
+                    if st.is_hidden() {
+                        continue;
+                    }
                     self.flush_pending_meta(&pane, &mut st);
                     // Before skipping dead panes: a held pane's records expire too.
                     if !daemon_stopping && st.resume.poll_liveness(resume_now_ms) {
@@ -278,8 +281,9 @@ impl Daemon {
                 }
             }
             let resume_due = self.resume_save_due.swap(false, Ordering::Relaxed);
+            let now = Instant::now();
+            self.sweep_expired_undo_quarantine_at(now);
             {
-                let now = Instant::now();
                 self.resume_tickets.lock().retain(|t| t.expires > now);
             }
             if self.shutting_down.load(Ordering::Acquire) {
@@ -304,6 +308,7 @@ impl Daemon {
             let idle_exit = self.config.read().session.daemon_idle_exit_secs;
             if idle_exit > 0
                 && self.panes.lock().is_empty()
+                && self.undo_quarantine.is_empty()
                 && self.clients.lock().is_empty()
                 && self.last_activity.lock().elapsed() > Duration::from_secs(idle_exit)
             {

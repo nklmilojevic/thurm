@@ -146,7 +146,9 @@ impl Daemon {
         };
         for pane in saving {
             let mut st = pane.state.lock();
-            if !st.info.alive && !teardown.iter().any(|p| p.id == pane.id) {
+            if st.is_hidden()
+                || (!st.info.alive && !teardown.iter().any(|p| p.id == pane.id))
+            {
                 continue;
             }
             let foreground = st.pty.foreground_pgrp();

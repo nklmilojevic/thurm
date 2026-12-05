@@ -19,6 +19,9 @@ impl Daemon {
             let info = crate::git::probe(&cwd);
             let Some(pane) = self.pane(id) else { continue };
             let mut st = pane.state.lock();
+            if st.is_hidden() {
+                continue;
+            }
             st.git_pending = false;
             if st.info.git != info {
                 st.info.git = info;
@@ -195,6 +198,9 @@ impl Daemon {
     ) {
         let Some(p) = self.pane(pane) else { return };
         let mut st = p.state.lock();
+        if st.is_hidden() {
+            return;
+        }
         self.flush_pending_meta(&p, &mut st);
         let events = f(&mut st);
         if let Some(new) = st.agent.refresh() {
@@ -303,7 +309,7 @@ impl Daemon {
                     return;
                 }
                 let mut st = pane_ref.state.lock();
-                if st.closed || !st.info.alive {
+                if st.is_hidden() || !st.info.alive {
                     return;
                 }
                 let before = st.info.agent.clone();
@@ -500,14 +506,17 @@ impl Daemon {
         delta: thurm_proto::AgentStreamDelta,
         exclude_client: Option<u64>,
     ) {
-        let sub_ids: Vec<u64> = pane
-            .state
-            .lock()
-            .agent_subscribers
-            .iter()
-            .copied()
-            .filter(|id| Some(*id) != exclude_client)
-            .collect();
+        let sub_ids: Vec<u64> = {
+            let st = pane.state.lock();
+            if st.is_hidden() {
+                return;
+            }
+            st.agent_subscribers
+                .iter()
+                .copied()
+                .filter(|id| Some(*id) != exclude_client)
+                .collect()
+        };
         if sub_ids.is_empty() {
             return;
         }
@@ -564,7 +573,7 @@ impl Daemon {
             on_snapshot(snap.clone());
             if client.agent_stream.load(Ordering::Relaxed) {
                 let mut st = p.state.lock();
-                if !client.gone.load(Ordering::SeqCst) {
+                if !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
                     st.agent_subscribers.insert(client.id);
                 }
             }
