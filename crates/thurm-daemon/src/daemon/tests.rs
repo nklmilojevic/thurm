@@ -5530,6 +5530,124 @@ fn mobile_clipboard_allowed_for_tailscale_principal() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A desktop app attached over the tailnet comes in through the daemon's own helper, so the
+/// socket's peer is the helper, not the app: it is trusted with clipboard copies like a phone
+/// admitted the same way. A local UI the daemon cannot verify, a Tailscale principal on a
+/// socket another process holds, or one whose peer is unknown, stays refused.
+#[test]
+fn tailnet_desktop_ui_via_helper_receives_clipboard_copies() {
+    let dir =
+        std::env::temp_dir().join(format!("thurm-clip-tailnet-desktop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    const HELPER: u32 = 4242;
+    daemon.tailnet.set_test_helper_pid(HELPER as i32);
+    let tailscale = || thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        via: Some("node".into()),
+        ..Default::default()
+    };
+    let hello = |c: &Arc<Client>| {
+        daemon
+            .dispatch(
+                c,
+                Request::Hello {
+                    client: "Thurm.app".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_CLIP_SPOOL.into(),
+                        thurm_proto::CAP_CLIP_QUERY.into(),
+                    ],
+                },
+            )
+            .unwrap();
+    };
+    let connect = |principal: thurm_proto::Principal, pid: Option<u32>| {
+        let (c, rx) = daemon.add_client();
+        let (s, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        assert!(!ext::peer_is_our_app(&s));
+        *c.socket.lock() = Some(s);
+        *c.peer_pid.lock() = pid;
+        *c.principal.lock() = Some(principal);
+        hello(&c);
+        (c, rx, peer)
+    };
+
+    let (remote, rx_r, _p_r) = connect(tailscale(), Some(HELPER));
+    assert!(remote.clip_verified.load(Ordering::Relaxed));
+    assert!(remote.clip_spool.load(Ordering::Relaxed));
+    assert!(daemon.client_receives_clipboard_copy(&remote, true));
+    assert!(clip::shares_clipboard(&remote));
+
+    let local_principal = thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }),
+        display: "local".into(),
+        ..Default::default()
+    };
+    let (local, rx_l, _p_l) = connect(local_principal, Some(std::process::id()));
+    assert!(!local.clip_verified.load(Ordering::Relaxed));
+    assert!(!daemon.client_receives_clipboard_copy(&local, true));
+
+    let (impostor, rx_i, _p_i) = connect(tailscale(), Some(HELPER + 1));
+    assert!(!impostor.clip_verified.load(Ordering::Relaxed));
+    assert!(!daemon.client_receives_clipboard_copy(&impostor, true));
+
+    let (unknown, rx_u, _p_u) = connect(tailscale(), None);
+    assert!(!unknown.clip_verified.load(Ordering::Relaxed));
+    assert!(!daemon.client_receives_clipboard_copy(&unknown, true));
+
+    // A pane's copy goes to the tailnet app, not to the refused clients.
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p = daemon.pane(pane).unwrap();
+    let copies = |rx: &ClientReceiver| {
+        let mut n = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if matches!(
+                msg,
+                ServerMessage::Event(
+                    Event::ClipboardSpoolReady { .. } | Event::ClipboardStore { .. }
+                )
+            ) {
+                n += 1;
+            }
+        }
+        n
+    };
+    let _ = (copies(&rx_r), copies(&rx_l), copies(&rx_i), copies(&rx_u));
+    daemon.broadcast_clipboard_copy(&p, "copied".into());
+    assert_eq!(copies(&rx_r), 1);
+    // The tests' daemon runs outside an app bundle, where unverified UIs get copies too.
+    if ext::verifies_its_app() {
+        assert_eq!(copies(&rx_l) + copies(&rx_i) + copies(&rx_u), 0);
+    }
+
+    // A clipboard read on a pane the tailnet app shows goes to it, never to the local
+    // UI the daemon could not verify, even when that one showed the pane last.
+    daemon.focus.lock().shown_by(remote.id, pane);
+    assert_eq!(daemon.clipboard_ui(pane).unwrap().id, remote.id);
+    daemon.focus.lock().shown_by(local.id, pane);
+    assert_ne!(daemon.clipboard_ui(pane).map(|c| c.id).ok(), Some(local.id));
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn clipboard_ui_routes_by_focus_without_evicting_unverified_desktop() {
     let dir =
