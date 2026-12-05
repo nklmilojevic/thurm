@@ -178,29 +178,68 @@ final class TabSplitViewController: NSSplitViewController {
         let panes = mountedContent?.holdGridsForSidebar() ?? []
         sidebar.holdReloads = true
         togglingSidebar = true
+        toggleGeneration &+= 1
+        let generation = toggleGeneration
+        toggleFallback?.cancel()
+        toggleFallback = nil
+        pendingToggle = (generation: generation, collapse: collapse, panes: panes)
         NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(saveWidth), object: nil)
         // Remove the far-edge button before closing. When opening, restore it only once the
         // sidebar has room for it, so it never flashes into the overflow menu mid-animation.
         if collapse { (view.window as? TerminalWindow)?.sidebarCollapsed = true }
+        let duration = Motion.duration(Motion.standard)
+        if duration == 0 {
+            side.isCollapsed = collapse
+            completeSidebarToggle(generation: generation, stalled: false)
+            return
+        }
+        // Guard against AppKit's split-collapse NSAnimation stalling without invoking its
+        // completionHandler when no display refresh ticks (display sleep, headless/virtual
+        // display, or offscreen window), which would otherwise leave `togglingSidebar`,
+        // `sidebar.holdReloads`, and every pane's `holdGridSize` stuck indefinitely.
+        let fallback = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.completeSidebarToggle(generation: generation, stalled: true)
+            }
+        }
+        toggleFallback = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.15, execute: fallback)
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = Motion.duration(Motion.standard)
+            ctx.duration = duration
             ctx.timingFunction = Motion.timingFunction
             side.animator().isCollapsed = collapse
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
-                if !collapse { self?.placeDivider() }
-                self?.togglingSidebar = false
-                self?.syncSidebarToolbar()
-                self?.view.layoutSubtreeIfNeeded()
-                self?.sidebar.holdReloads = false
-                self?.sidebar.syncAgeTimer()
-                panes.forEach { $0.holdGridSize = false }
+                self?.completeSidebarToggle(generation: generation, stalled: false)
             }
         })
     }
 
+    private func completeSidebarToggle(generation: UInt64, stalled: Bool) {
+        guard let pending = pendingToggle, pending.generation == generation else { return }
+        pendingToggle = nil
+        toggleFallback?.cancel()
+        toggleFallback = nil
+        if stalled, let side = splitViewItems.first {
+            // Toggling while `togglingSidebar` is still true cancels AppKit's stalled
+            // split animation and snaps the divider without intermediate toolbar flicker.
+            side.isCollapsed = !pending.collapse
+            side.isCollapsed = pending.collapse
+        }
+        if !pending.collapse { placeDivider() }
+        togglingSidebar = false
+        syncSidebarToolbar()
+        view.layoutSubtreeIfNeeded()
+        sidebar.holdReloads = false
+        sidebar.syncAgeTimer()
+        pending.panes.forEach { $0.holdGridSize = false }
+    }
+
     /// Do not save intermediate widths while the sidebar changes state.
     private var togglingSidebar = false
+    private var toggleGeneration: UInt64 = 0
+    private var toggleFallback: DispatchWorkItem?
+    private var pendingToggle: (generation: UInt64, collapse: Bool, panes: [TerminalView])?
 
     /// Remember the width the user dragged the sidebar to (in config.toml, debounced).
     override func splitViewDidResizeSubviews(_ notification: Notification) {

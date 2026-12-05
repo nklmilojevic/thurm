@@ -2520,6 +2520,7 @@ fn apply_attach_inline(
     term.set_reads_media(false);
     term.replay(&state);
     let _ = term.drain_events();
+    let sync = term.sync_deadline();
     let local = LocalEntry::new(LocalPane {
         term,
         view: ClientView::new(),
@@ -2546,8 +2547,15 @@ fn apply_attach_inline(
         !is_warm
     };
     schedule_idle_compress(shared, pane, &local);
-    if should_fire {
-        fire_frame(on_frame, ctx, pane);
+    match sync {
+        Some(deadline) => {
+            schedule_sync_flush(shared, pane, deadline, on_frame, ctx.clone());
+        }
+        None => {
+            if should_fire {
+                fire_frame(on_frame, ctx, pane);
+            }
+        }
     }
 }
 
@@ -9361,5 +9369,39 @@ mod tests {
         assert_eq!(id1, unsafe { client_ref(d1.client) }.unwrap().shared.id);
         assert_eq!(id2, unsafe { client_ref(d2.client) }.unwrap().shared.id);
         assert_eq!(unsafe { thurm_connection_id(d1.client) }, id1);
+    }
+
+    #[test]
+    fn inline_attach_with_open_sync_update_flushes_on_deadline() {
+        let d = MockDaemon::start(false);
+        unsafe { thurm_subscribe(d.client, 7) };
+        d.sync();
+        let _ = d.take_frames();
+
+        // Small state (<= INLINE_ATTACH_MAX) ending inside an open DEC 2026 sync update.
+        d.push(Event::Attach {
+            pane: 7,
+            size: PaneSize {
+                cols: 40,
+                rows: 5,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            state: b"\x1b[?2026hhello-after-sync".to_vec(),
+        });
+        d.sync();
+
+        // The DEC 2026 sync deadline (~150 ms) must fire on_frame and expose the grid
+        // without requiring subsequent PTY output or user input.
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        while !d.take_frames().contains(&7) {
+            assert!(
+                Instant::now() < deadline,
+                "inline attach inside DEC 2026 sync never flushed on_frame"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert_eq!(d.read_row0(7), Some((40, 5, "hello-after-sync".into())));
     }
 }

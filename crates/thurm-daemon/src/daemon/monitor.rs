@@ -54,7 +54,11 @@ impl Daemon {
                         resume_expired = true;
                     }
                     if !st.info.alive {
+                        let recover_attach = self.recover_subscribers(&pane, &mut st);
                         drop(st);
+                        if let Some(pending) = recover_attach {
+                            pending.commit();
+                        }
                         sweep_expired_agent_stream(&pane);
                         if let Some(mut spool) = pane.clip_spool.try_lock() {
                             spool.purge_expired(Instant::now());

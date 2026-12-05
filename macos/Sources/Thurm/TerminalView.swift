@@ -568,6 +568,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         reportedSize = nil
         reportedFocus = nil
         lastDrawnStamp = nil
+        renderer.snapshot.invalidateGeneration()
         renderer.resetImages()
         updateSubscription()
         updateLinkState()
@@ -616,6 +617,20 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             }
             guard oldValue, !holdGridSize else { return }
             updateGridSize()
+            // `updateGridSize()` returns early when `size == reportedSize` (or while hidden /
+            // unsubscribed), which would otherwise leave `waitingForResizeFrame = true` without
+            // a timeout if `holdGridSize` armed it or swallowed the previous 250 ms timer.
+            if waitingForResizeFrame {
+                let alreadySized = cols > 0 && rows > 0 && renderer.snapshot.valid
+                    && renderer.snapshot.cols == cols && renderer.snapshot.rows == rows
+                if alreadySized || !subscribed || window == nil || isHiddenOrHasHiddenAncestor {
+                    waitingForResizeFrame = false
+                    resizeFrameTimeout?.cancel()
+                    resizeFrameTimeout = nil
+                } else if resizeFrameTimeout == nil {
+                    scheduleResizeFrameTimeout()
+                }
+            }
             updateDrawableSize()
             needsRender = true
         }
@@ -688,12 +703,15 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         resizeFrameTimeout?.cancel()
         resizeTimedOut = false
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.waitingForResizeFrame, !self.holdGridSize else { return }
-            self.resizeTimedOut = true
-            self.waitingForResizeFrame = false
-            self.resizeFrameTimeout = nil
-            self.updateDrawableSize()
-            self.needsRender = true
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.resizeFrameTimeout = nil
+                guard self.waitingForResizeFrame, !self.holdGridSize else { return }
+                self.resizeTimedOut = true
+                self.waitingForResizeFrame = false
+                self.updateDrawableSize()
+                self.needsRender = true
+            }
         }
         resizeFrameTimeout = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
@@ -743,6 +761,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
 
     @objc private func windowOcclusionChanged(_ note: Notification) {
         windowNotificationCount += 1
+        // WindowServer can reclaim CAMetalLayer backing surfaces while a window is occluded
+        // (Space switch, minimize, display sleep). Clearing `lastDrawnStamp` ensures the pane
+        // presents a fresh drawable on return even if no new PTY output arrived.
+        if window?.occlusionState.contains(.visible) == false {
+            lastDrawnStamp = nil
+        }
         refreshSubscription()
     }
 
@@ -1163,7 +1187,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
                 surfaceColorDrawn = background
                 onSurfaceDrawn?()
             }
-            hasDrawn = true
+            if renderer.snapshot.valid {
+                hasDrawn = true
+            }
             dimDrawn = dim
             lastDrawnStamp = stamp
             resizeEndedNeedsTransaction = false
