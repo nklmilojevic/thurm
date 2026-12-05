@@ -74,7 +74,12 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
                 let extraSearch = meta?["search"] ?? ""
                 let remoteHost = meta?["host"].flatMap { $0 == localHost ? nil : $0 }
                 let detail = remoteHost.map { "\(top) · \($0)" } ?? top
-                let searchText = extraSearch.isEmpty ? title : "\(title) \(extraSearch)"
+                var searchText = extraSearch.isEmpty ? title : "\(title) \(extraSearch)"
+                if action == #selector(AppDelegate.showDiagnostics(_:)) {
+                    searchText += " Open Diagnostics Inspector"
+                } else if action == #selector(AppDelegate.copyDebugInfo(_:)) {
+                    searchText += " Copy Debug Info Sanitized Diagnostics"
+                }
                 out.append(Item(title: title, detail: detail, searchText: searchText, shortcut: shortcut(item)) { [weak item] in
                     guard let item else { return }
                     NSApp.sendAction(action, to: item.target, from: item)
@@ -86,6 +91,26 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
             if let sub = top.submenu { walk(sub, path: [], top: top.title.isEmpty ? "Thurm" : top.title) }
         }
         return out
+    }
+
+    /// Standalone Command Palette actions for Diagnostics & sanitized debug info export.
+    static func diagnosticsItems() -> [Item] {
+        [
+            Item(
+                title: "Open Diagnostics",
+                detail: "Help",
+                searchText: "Open Diagnostics Inspector Telemetry Network GPU Sync"
+            ) {
+                DiagnosticsWindowController.shared.show()
+            },
+            Item(
+                title: "Copy Debug Info",
+                detail: "Help",
+                searchText: "Copy Debug Info Sanitized Diagnostics Clipboard"
+            ) {
+                _ = DebugInfoExporter.copyDebugInfo()
+            },
+        ]
     }
 
     /// "⇧⌘D", as the menu shows it.

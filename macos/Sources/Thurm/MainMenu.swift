@@ -566,6 +566,9 @@ enum MainMenu {
     private static func helpMenu() -> NSMenu {
         let menu = NSMenu(title: "Help")
         menu.addItem(item("Open Configuration File", #selector(AppDelegate.openConfig(_:)), name: "open_config_file"))
+        menu.addItem(.separator())
+        menu.addItem(item("Diagnostics…", #selector(AppDelegate.showDiagnostics(_:))))
+        menu.addItem(item("Copy Debug Info", #selector(AppDelegate.copyDebugInfo(_:))))
         return menu
     }
 }

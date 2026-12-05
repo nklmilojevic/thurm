@@ -220,6 +220,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SettingsWindow.shared.show()
     }
 
+    @objc func showDiagnostics(_ sender: Any?) {
+        DiagnosticsWindowController.shared.show()
+    }
+
+    @objc func copyDebugInfo(_ sender: Any?) {
+        _ = DebugInfoExporter.copyDebugInfo()
+        SessionManager.shared.currentController?.content.focusedView?.showToast(
+            "Copied sanitized debug info", duration: 2.5)
+    }
+
     @objc func reloadConfig(_ sender: Any?) {
         SessionManager.shared.reloadConfig(notifyDaemon: true)
     }
