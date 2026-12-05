@@ -42,7 +42,6 @@ struct UsageRowModel: Equatable, Sendable {
     var updatedText: String?
     var problem: String?
     var stale: Bool
-    var tooltip: String
 
     init(provider: UsageProvider, report: UsageReport, now: Date) {
         self.provider = provider
@@ -60,32 +59,6 @@ struct UsageRowModel: Equatable, Sendable {
         updatedText = report.updated.map { Self.formatUpdated(at: $0, now: now) }
         problem = report.problem
         stale = report.problem != nil
-
-        var lines = [provider.name]
-        let time = DateFormatter()
-        time.doesRelativeDateFormatting = true
-        time.dateStyle = .short
-        time.timeStyle = .short
-        if report.groups.count > 1 {
-            for group in report.groups where !group.windows.isEmpty {
-                let prefix = group.name.isEmpty ? "" : "\(group.name) — "
-                for w in group.windows {
-                    var line = "\(prefix)\(w.title): \(Int(w.leftPercent(at: now).rounded(.down)))% left"
-                    if let r = w.resetsAt, r > now { line += ", resets \(time.string(from: r))" }
-                    lines.append(line)
-                }
-            }
-        } else {
-            for w in report.windows {
-                var line = "\(w.title): \(Int(w.leftPercent(at: now).rounded(.down)))% left"
-                if let r = w.resetsAt, r > now { line += ", resets \(time.string(from: r))" }
-                lines.append(line)
-            }
-        }
-        if report.windows.isEmpty { lines.append("No usage known yet") }
-        if let updated = report.updated { lines.append("Updated \(time.string(from: updated))") }
-        if let problem = report.problem { lines.append(problem) }
-        tooltip = lines.joined(separator: "\n")
     }
 
     private static func detail(for window: UsageWindow, now: Date) -> WindowDetail {
