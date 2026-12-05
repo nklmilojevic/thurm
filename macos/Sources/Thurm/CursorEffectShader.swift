@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Metal
+import os
 import simd
 
 /// Built-in Shadertoy-compatible cursor trail presets (`[cursor] shader`).
@@ -1141,6 +1142,11 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
         return result
     }
 
+    private static let logger = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "dev.thurm.app",
+        category: "CursorShader"
+    )
+
     private func customPipeline(at path: String) -> MTLRenderPipelineState? {
         if let key = CursorShaderFileLoader.cacheKey(for: path) {
             lock.lock()
@@ -1157,7 +1163,8 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
 
         let loaded: (source: String, key: CustomShaderCacheKey)
         switch CursorShaderFileLoader.readCustomShader(at: path) {
-        case .failure:
+        case .failure(let error):
+            Self.logger.error("Failed to load custom cursor shader at \(path): \(String(describing: error))")
             if let key = CursorShaderFileLoader.cacheKey(for: path) {
                 storeCustomEntry(key: key, pipeline: nil)
             }
@@ -1179,15 +1186,20 @@ final class CursorShaderPipelineCache: @unchecked Sendable {
 
         let built: MTLRenderPipelineState?
         switch CursorShaderTranspiler.transpile(glsl: loaded.source) {
-        case .failure:
+        case .failure(let error):
+            Self.logger.error("Failed to transpile custom cursor shader at \(path): \(String(describing: error))")
             built = nil
         case .success(let metalSource):
-            if let lib = try? device.makeLibrary(source: metalSource, options: nil),
-               let pipe = try? Self.makePipeline(device: device, library: lib,
-                                                 fragmentName: "cursor_overlay_fragment",
-                                                 label: "Thurm custom cursor shader") {
-                built = pipe
-            } else {
+            do {
+                let lib = try device.makeLibrary(source: metalSource, options: nil)
+                built = try Self.makePipeline(
+                    device: device,
+                    library: lib,
+                    fragmentName: "cursor_overlay_fragment",
+                    label: "Thurm custom cursor shader"
+                )
+            } catch {
+                Self.logger.error("Failed to compile custom cursor shader at \(path): \(error.localizedDescription)")
                 built = nil
             }
         }
