@@ -77,7 +77,7 @@ window-padding-y = 10
 macos-option-as-alt = left
 cursor-style = bar
 cursor-style-blink = true
-scrollback-limit = 25000
+scrollback-limit = 2500000
 copy-on-select = clipboard
 command = /opt/homebrew/bin/fish -l
 keybind = cmd+shift+d=new_split:down
@@ -1331,7 +1331,7 @@ fn auto_scan_detects_multiple_tools_without_env_mutation() {
     std::fs::create_dir_all(&zellij_dir).unwrap();
     std::fs::write(
         ghostty_dir.join("config"),
-        "theme = nord\nscrollback-limit = 12000\n",
+        "theme = nord\nscrollback-limit = 1200000\n",
     )
     .unwrap();
     std::fs::write(
