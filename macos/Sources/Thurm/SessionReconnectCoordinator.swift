@@ -17,6 +17,7 @@ extension SessionManager {
                 MainActor.assumeIsolated { SessionManager.shared.appearanceChanged() }
             }
         }
+        installWorkspaceDisplayObservers()
         // The reconnect timer keeps running during connectOrAsk's alerts: it may have restored
         // the session already (restoring twice opens every window twice).
         if !sessionReady { restoreSession() }
@@ -70,6 +71,31 @@ extension SessionManager {
                 return false
             }
         }
+    }
+
+    private func installWorkspaceDisplayObservers() {
+        removeWorkspaceDisplayObservers()
+        let nc = NSWorkspace.shared.notificationCenter
+        let names: [Notification.Name] = [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.didWakeNotification,
+        ]
+        workspaceDisplayObservers = names.map { name in
+            nc.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    SessionManager.shared.invalidateVisiblePresentedFrames()
+                }
+            }
+        }
+    }
+
+    private func removeWorkspaceDisplayObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        for obs in workspaceDisplayObservers {
+            nc.removeObserver(obs)
+        }
+        workspaceDisplayObservers = []
     }
 
     private func connectAndHello() -> Bool {
@@ -277,6 +303,7 @@ extension SessionManager {
         saveLayoutNow(force: true, blocking: true)
         isTerminating = true
         cancelAllPrewarmScheduling()
+        removeWorkspaceDisplayObservers()
         periodicTimer?.invalidate()
         periodicTimer = nil
         if config.quitTerminates {

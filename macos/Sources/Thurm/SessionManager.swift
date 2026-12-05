@@ -74,6 +74,7 @@ final class SessionManager: NSObject, CoreDelegate {
     var periodicTimer: Timer?
     var reconnectAttempt = 0
     var appearanceObservation: NSKeyValueObservation?
+    var workspaceDisplayObservers: [NSObjectProtocol] = []
     /// The last Hello was refused because the daemon speaks another protocol version.
     var helloRefusedForVersion = false
     /// Tried once per launch: a daemon that did not upgrade won't on a second try.
@@ -867,14 +868,20 @@ final class SessionManager: NSObject, CoreDelegate {
         NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
     }
 
-    func appDidBecomeActive() {
-        SecureInput.shared.setAppActive(true)
+    func invalidateVisiblePresentedFrames() {
         for c in liveControllers {
-            c.content.focusedView?.reportFocus()
             for paneId in c.content.visiblePaneIds {
                 c.content.views[paneId]?.invalidatePresentedFrame()
             }
         }
+    }
+
+    func appDidBecomeActive() {
+        SecureInput.shared.setAppActive(true)
+        for c in liveControllers {
+            c.content.focusedView?.reportFocus()
+        }
+        invalidateVisiblePresentedFrames()
         focusChanged()
     }
 
