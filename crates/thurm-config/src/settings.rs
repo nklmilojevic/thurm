@@ -221,6 +221,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         Kind::Bool,
     ),
     (
+        "window.sidebar_usage_agy",
+        "Antigravity usage limits in sidebar",
+        Kind::Bool,
+    ),
+    (
         "window.mouse_navigation_buttons",
         "Mouse back/forward buttons switch tabs",
         Kind::Bool,

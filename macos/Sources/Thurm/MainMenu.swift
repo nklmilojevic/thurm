@@ -436,6 +436,8 @@ enum MainMenu {
                            name: "toggle_sidebar_usage_claude"))
         usage.addItem(item("Codex", #selector(AppDelegate.toggleSidebarUsageCodex(_:)),
                            name: "toggle_sidebar_usage_codex"))
+        usage.addItem(item("Antigravity", #selector(AppDelegate.toggleSidebarUsageAgy(_:)),
+                           name: "toggle_sidebar_usage_agy"))
         let usageItem = item("Usage Limits in Sidebar", nil)
         usageItem.submenu = usage
         menu.addItem(usageItem)

@@ -22,6 +22,15 @@ private final class TabContentHostView: NSView {
     }
 }
 
+/// Split view without a drawn divider hairline; AppKit still keeps a 5 pt drag strip along the
+/// split edge for resizing the sidebar.
+@MainActor
+private final class BorderlessSidebarSplitView: NSSplitView {
+    override var dividerThickness: CGFloat { 0 }
+    override var dividerColor: NSColor { .clear }
+    override func drawDivider(in rect: NSRect) {}
+}
+
 /// Split view hosting the sidebar next to the active tab's split tree.
 @MainActor
 final class TabSplitViewController: NSSplitViewController {
@@ -41,8 +50,15 @@ final class TabSplitViewController: NSSplitViewController {
         configuredWidth = width
         contentHost = TabContentHostView(frame: content.bounds)
         super.init(nibName: nil, bundle: nil)
+        let borderless = BorderlessSidebarSplitView()
+        borderless.isVertical = true
+        borderless.dividerStyle = .thin
+        splitView = borderless
         host.view = contentHost
-        let side = NSSplitViewItem(sidebarWithViewController: sidebar)
+        // A regular split item avoids AppKit's sidebar glass/divider edge while keeping full-height
+        // layout under the titlebar, collapse animation, and toolbar tracking via `NSTrackingSeparatorToolbarItem`.
+        let side = NSSplitViewItem(viewController: sidebar)
+        side.allowsFullHeightLayout = true
         side.minimumThickness = 180
         side.maximumThickness = 480
         side.canCollapse = true
@@ -311,6 +327,22 @@ final class SidebarHeadingView: NSView {
         fatalError("init(coder:) is not supported")
     }
 
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        needsLayout = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let changed = newOrigin != frame.origin
+        super.setFrameOrigin(newOrigin)
+        if changed { needsLayout = true }
+    }
+
     override func layout() {
         super.layout()
         var table = superview
@@ -374,6 +406,22 @@ final class NewWorkspaceRowView: NSView {
         guard let press else { return false }
         press()
         return true
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        needsLayout = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        needsLayout = true
+    }
+
+    override func setFrameOrigin(_ newOrigin: NSPoint) {
+        let changed = newOrigin != frame.origin
+        super.setFrameOrigin(newOrigin)
+        if changed { needsLayout = true }
     }
 
     override func layout() {

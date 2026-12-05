@@ -282,6 +282,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.toggleSidebarUsage(.codex)
     }
 
+    @objc func toggleSidebarUsageAgy(_ sender: Any?) {
+        SessionManager.shared.toggleSidebarUsage(.agy)
+    }
+
     @objc func newWorkspace(_ sender: Any?) {
         SessionManager.shared.newWorkspace()
     }
@@ -392,7 +396,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             return config.sidebarTabs && !overridden
         }
         let usage: [Selector: UsageProvider] = [#selector(toggleSidebarUsageClaude(_:)): .claude,
-                                                #selector(toggleSidebarUsageCodex(_:)): .codex]
+                                                #selector(toggleSidebarUsageCodex(_:)): .codex,
+                                                #selector(toggleSidebarUsageAgy(_:)): .agy]
         if let action = menuItem.action, let provider = usage[action] {
             menuItem.state = SessionManager.shared.config.sidebarUsage.contains(provider) ? .on : .off
             return SessionManager.shared.config.sidebarTabs

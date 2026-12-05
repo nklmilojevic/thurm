@@ -537,14 +537,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 return
             }
             let frame = window.frame
-            window.suppressTabBar = true
-            // The glass sidebar runs under the titlebar; the terminal keeps to the safe area.
+            // The sidebar runs under the titlebar; the terminal keeps to the safe area.
             window.styleMask.insert(.fullSizeContentView)
             window.titlebarAppearsTransparent = true
             content.removeFromSuperview()
             let split = TabSplitViewController(content: content, width: cfg.sidebarWidth)
             split.sidebar.controller = self
             window.contentViewController = split
+            window.sidebarSplitView = split.splitView
+            window.suppressTabBar = true
             window.setFrame(frame, display: true)
             tabSplit = split
             window.sidebarCollapsed = split.sidebarCollapsed
@@ -555,6 +556,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             // Drop the sidebar's toolbar section while its split view still backs it: the
             // titlebar must never have more sections than the window.
             window.suppressTabBar = false
+            window.sidebarSplitView = nil
             if hadSplit {
                 tabSplit?.detachContent()
                 window.contentViewController = nil

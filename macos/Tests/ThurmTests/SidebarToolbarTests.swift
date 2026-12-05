@@ -45,7 +45,7 @@ final class SidebarToolbarTests: XCTestCase {
         let (_, window, split) = try controller()
         XCTAssertEqual(filter(window)?.toolTip, "Show All Tabs")
         let secondButton = try XCTUnwrap(filter(window))
-        let separator = try XCTUnwrap(window.toolbar?.items.first { $0.itemIdentifier == .sidebarTrackingSeparator })
+        let separator = try XCTUnwrap(window.toolbar?.items.first { $0.itemIdentifier == TerminalWindow.sidebarSeparatorItem })
 
         split.splitViewItems[0].isCollapsed = true
         XCTAssertNil(filter(window))
@@ -67,7 +67,7 @@ final class SidebarToolbarTests: XCTestCase {
         let (_, window, split) = try controller()
         let toolbar = try XCTUnwrap(window.toolbar)
         let leading = Array(toolbar.items.prefix(2))
-        let separator = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == .sidebarTrackingSeparator })
+        let separator = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == TerminalWindow.sidebarSeparatorItem })
         let trailingSpace = try XCTUnwrap(toolbar.items.last)
 
         for _ in 0..<2 {
@@ -78,7 +78,7 @@ final class SidebarToolbarTests: XCTestCase {
                 wait(for: [settled], timeout: 3)
                 XCTAssertEqual(split.sidebarCollapsed, collapsed)
                 XCTAssertEqual(toolbar.items.prefix(2).map(ObjectIdentifier.init), leading.map(ObjectIdentifier.init))
-                XCTAssertTrue(toolbar.items.first { $0.itemIdentifier == .sidebarTrackingSeparator } === separator)
+                XCTAssertTrue(toolbar.items.first { $0.itemIdentifier == TerminalWindow.sidebarSeparatorItem } === separator)
                 XCTAssertTrue(toolbar.items.last === trailingSpace)
                 XCTAssertEqual(toolbar.items.filter { $0.action == #selector(AppDelegate.newTab(_:)) }.count, 1)
                 XCTAssertEqual(filter(window) == nil, collapsed)
@@ -120,7 +120,7 @@ final class SidebarToolbarTests: XCTestCase {
             c.applyTabStyle()
             XCTAssertEqual(try XCTUnwrap(c.tabSplit).sidebarCollapsed, collapsed)
             XCTAssertEqual(window.sidebarCollapsed, collapsed)
-            XCTAssertEqual(toolbar.items.filter { $0.itemIdentifier == .sidebarTrackingSeparator }.count, 1)
+            XCTAssertEqual(toolbar.items.filter { $0.itemIdentifier == TerminalWindow.sidebarSeparatorItem }.count, 1)
             XCTAssertEqual(toolbar.items.filter { $0.action == #selector(AppDelegate.newTab(_:)) }.count, 1)
             if collapsed {
                 XCTAssertNil(filter(window))
@@ -236,5 +236,19 @@ final class SidebarToolbarTests: XCTestCase {
         let (_, newWindow, newSplit) = try controller()
         XCTAssertTrue(newSplit.sidebarCollapsed)
         XCTAssertNil(filter(newWindow))
+    }
+
+    /// Sidebar split view draws no vertical divider hairline while still tracking its divider in the toolbar.
+    func testSidebarSplitHasNoDrawnDividerAndTracksToolbarSeparator() throws {
+        let (_, window, split) = try controller()
+        XCTAssertEqual(split.splitView.dividerThickness, 0)
+        XCTAssertEqual(split.splitView.dividerColor, .clear)
+        XCTAssertTrue(split.splitViewItems[0].allowsFullHeightLayout)
+        let separator = try XCTUnwrap(
+            window.toolbar?.items.first { $0.itemIdentifier == TerminalWindow.sidebarSeparatorItem }
+                as? NSTrackingSeparatorToolbarItem
+        )
+        XCTAssertTrue(separator.splitView === split.splitView)
+        XCTAssertEqual(separator.dividerIndex, 0)
     }
 }
