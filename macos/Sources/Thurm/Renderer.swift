@@ -313,6 +313,9 @@ final class GridSnapshot: MacOSMainActor {
     private var pendingFullRebuild = true
     private var pendingShift = 0
     private var pendingDirtyRows: UInt64 = UInt64.max
+    /// Set across reconnects so a new FFI connection whose generation restarts at 1 never
+    /// collides with the previous connection's last generation while keeping old cells visible.
+    private var forceNextUpdate = false
 
     var cols: Int { Int(info.cols) }
     var rows: Int { Int(info.rows) }
@@ -365,16 +368,16 @@ final class GridSnapshot: MacOSMainActor {
         let pane = key.id
         var newInfo = thurm_grid_info()
         var ptr: UnsafePointer<thurm_cell>? = nil
-        let lastGeneration: UInt64 = valid ? info.generation : 0
+        let lastGeneration: UInt64 = (valid && !forceNextUpdate) ? info.generation : 0
         guard thurm_grid_lock_for(client, pane, lastGeneration, &newInfo, &ptr) else { return false }
         defer { thurm_grid_unlock(client, pane) }
-        if valid && newInfo.generation == info.generation && newInfo.cols == info.cols && newInfo.rows == info.rows {
+        if valid && !forceNextUpdate && newInfo.generation == info.generation && newInfo.cols == info.cols && newInfo.rows == info.rows {
             return false
         }
         let cols = Int(newInfo.cols)
         let rows = Int(newInfo.rows)
         let count = cols * rows
-        let sizeChanged = !valid || newInfo.cols != info.cols || newInfo.rows != info.rows
+        let sizeChanged = !valid || forceNextUpdate || newInfo.cols != info.cols || newInfo.rows != info.rows
 
         if cells.count != count {
             cells = [thurm_cell](repeating: thurm_cell(), count: count)
@@ -471,9 +474,19 @@ final class GridSnapshot: MacOSMainActor {
 
         info = newInfo
         valid = true
+        forceNextUpdate = false
         revision &+= 1
         return true
     }
+
+    /// Forces the next `update(pane:)` to copy a full grid even when a fresh connection's
+    /// generation matches the previous connection's last generation, while keeping the
+    /// existing cells on screen until the new grid arrives.
+    func invalidateGeneration() {
+        forceNextUpdate = true
+    }
+
+    internal var isGenerationInvalidatedForTesting: Bool { forceNextUpdate }
 
     /// Applies a full synthetic frame with explicit `dirty_rows` / `shift` metadata (tests).
     internal func applyTestFrame(info newInfo: thurm_grid_info,
@@ -508,6 +521,7 @@ final class GridSnapshot: MacOSMainActor {
         peekCells.removeAll(keepingCapacity: true)
         peekClusters.removeAll(keepingCapacity: true)
         valid = false
+        forceNextUpdate = false
         revision &+= 1
         pendingFullRebuild = true
         pendingShift = 0

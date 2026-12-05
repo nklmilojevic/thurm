@@ -7428,3 +7428,77 @@ fn sibling_split_close_with_background_resize_keeps_held_size_owner_and_input_fa
     daemon.close_pane(pane1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn monitor_recovers_resync_subscriber_on_held_exited_pane() {
+    let dir = test_dir("monitor-recover-dead-pane");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+
+    daemon.handle(
+        &client,
+        1,
+        Request::CreatePane(CreatePane {
+            command: Some(vec!["sh".into(), "-c".into(), "sleep 30".into()]),
+            hold: true,
+            ..Default::default()
+        }),
+    );
+    let Response::PaneCreated { pane } = recv_response(&rx, 1, Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+
+    let p = daemon.pane(pane).unwrap();
+    {
+        let mut st = p.state.lock();
+        st.term.advance(b"held-output-before-exit");
+        st.info.alive = false;
+        st.subscribers.insert(
+            client.id,
+            Subscriber {
+                state: SubState::Resync,
+                pending_size_owner: false,
+            },
+        );
+    }
+    while rx.try_recv().is_ok() {}
+
+    let monitor_daemon = daemon.clone();
+    let monitor_thread = std::thread::spawn(move || monitor_daemon.monitor());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_attach = false;
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(ServerMessage::Event(Event::Attach { pane: got, .. })) if got == pane => {
+                saw_attach = true;
+                break;
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+
+    daemon.shutdown.store(true, Ordering::Release);
+    *daemon.shutdown_wake.0.lock() = true;
+    daemon.shutdown_wake.1.notify_all();
+    monitor_thread.join().unwrap();
+
+    assert!(
+        saw_attach,
+        "monitor must recover SubState::Resync subscribers even on exited/held panes"
+    );
+    assert!(matches!(
+        p.state.lock().subscribers.get(&client.id).map(|s| &s.state),
+        Some(SubState::Active)
+    ));
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
