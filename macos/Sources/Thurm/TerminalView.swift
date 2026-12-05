@@ -81,7 +81,7 @@ private struct RenderStateStamp: Equatable {
 /// One terminal pane: a CAMetalLayer backed view that renders the daemon's grid and forwards
 /// keyboard (NSTextInputClient, IME), mouse and scroll input.
 @MainActor
-final class TerminalView: NSView, @preconcurrency NSTextInputClient {
+final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurrency CALayerDelegate {
     typealias UploadPlan = TerminalUploadPlan
 
     let pane: PaneKey
@@ -115,7 +115,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     private var lastResizeSentAt: CFTimeInterval = 0
     private(set) var pendingResizeSize: TerminalGridSize?
     var liveResizeOverrideForTesting: Bool?
-    private var resizeEndedNeedsTransaction = false
+    private var resizeEndedNeedsRedraw = false
     private var lastDrawnStamp: RenderStateStamp?
     /// Counts delivered window notifications (used by tests to guard against duplicate observers).
     private(set) var windowNotificationCount = 0
@@ -299,8 +299,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         // presents race with Core Animation transactions in multi-pane tabs (CardChrome /
         // PaneHeader / SplitBackdrop), stalling `nextDrawable()` and flashing panes black.
         layer.displaySyncEnabled = true
-        // Steady-state frames present asynchronously; transitions enable transaction presentation.
-        layer.presentsWithTransaction = false
+        // Always present inside the active Core Animation transaction. Dynamically toggling
+        // `presentsWithTransaction` between `true` and `false` across tab switches, notification
+        // activations, and focus transitions races Core Animation transactions and WindowServer's
+        // `CAImageQueue`, leaving translucent Metal layers blank (showing only `backgroundColor`,
+        // zero text and zero cursor) until subsequent user input forces a steady-state frame.
+        layer.presentsWithTransaction = true
         let cfg = SessionManager.shared.config
         // Opaque panes skip alpha blending via direct scanout (`backgroundInLayer: false`);
         // translucent panes clear transparent over `layer.backgroundColor`.
@@ -395,6 +399,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         nc.removeObserver(self, name: NSWindow.didResignKeyNotification, object: nil)
         nc.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         nc.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
+        nc.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: nil)
     }
 
     private func installWindowObservers(for window: NSWindow) {
@@ -408,6 +413,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
                        name: NSWindow.didChangeOcclusionStateNotification, object: window)
         nc.addObserver(self, selector: #selector(windowScreenChanged(_:)),
                        name: NSWindow.didChangeScreenNotification, object: window)
+        nc.addObserver(self, selector: #selector(windowDeminiaturized(_:)),
+                       name: NSWindow.didDeminiaturizeNotification, object: window)
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -439,20 +446,36 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         updateFrameRate()
 
         updateScale()
+        metalLayer?.setNeedsDisplay()
         updateSubscription()
         updateLinkState()
     }
 
     override func viewDidHide() {
         super.viewDidHide()
+        lastDrawnStamp = nil
         updateSubscription()
         updateLinkState()
     }
 
     override func viewDidUnhide() {
         super.viewDidUnhide()
+        lastDrawnStamp = nil
+        needsRender = true
+        metalLayer?.setNeedsDisplay()
         updateSubscription()
         updateLinkState()
+    }
+
+    /// Called by Core Animation during the window's display commit pass (after AppKit has
+    /// linked this view's `CALayer` into the window's layer hierarchy, or whenever Core
+    /// Animation requests a redisplay). Clears `lastDrawnStamp` so an earlier synchronous draw
+    /// before layer attachment (e.g. inside `addSubview` → `viewDidMoveToWindow`) cannot
+    /// suppress presenting a fresh drawable into the live `CAContext`.
+    func display(_ layer: CALayer) {
+        guard layer === metalLayer, window != nil, subscribed, !isHiddenOrHasHiddenAncestor else { return }
+        lastDrawnStamp = nil
+        renderNow()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -513,7 +536,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         layoutOverlays()
         needsRender = true
         if hadPending || waitingForResizeFrame || lastDrawnStamp?.drawableSize != metalLayer?.drawableSize {
-            resizeEndedNeedsTransaction = true
+            resizeEndedNeedsRedraw = true
             if window != nil, subscribed, !isHiddenOrHasHiddenAncestor {
                 renderNow()
             }
@@ -538,7 +561,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         cancelResizeDebounce()
         cancelDeferredRender()
         lastDrawnStamp = nil
-        resizeEndedNeedsTransaction = false
+        resizeEndedNeedsRedraw = false
         if !holdGridSize {
             waitingForResizeFrame = false
             resizeTimedOut = false
@@ -754,10 +777,11 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
     }
 
     /// Forces the next render pass to present a fresh Metal drawable even if grid state is
-    /// unchanged (e.g. after app activation, Space transitions, or notification focus).
+    /// unchanged (e.g. after app activation, Space transitions, display wake, or notification focus).
     func invalidatePresentedFrame() {
         lastDrawnStamp = nil
         needsRender = true
+        metalLayer?.setNeedsDisplay()
         wakeLink()
     }
 
@@ -776,8 +800,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         lastDrawnStamp = nil
         if window?.occlusionState.contains(.visible) == true {
             needsRender = true
+            metalLayer?.setNeedsDisplay()
         }
         refreshSubscription()
+    }
+
+    @objc private func windowDeminiaturized(_ note: Notification) {
+        windowNotificationCount += 1
+        invalidatePresentedFrame()
     }
 
     @objc private func windowScreenChanged(_ note: Notification) {
@@ -1049,7 +1079,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             needsRender = true
             return
         }
-        let wasWaitingForResize = waitingForResizeFrame
         var resizeSettled = false
         // A held grid keeps its drawable too: frames still draw (new output, the dim easing
         // in or out during a layout move) at the held size, pinned to the top left.
@@ -1118,7 +1147,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             cursorShapeOverride: nil,
             backgroundInLayer: backgroundInLayer
         )
-        if hasDrawn, !renderer.wantsAnotherFrame, !resizeSettled, !resizeEndedNeedsTransaction, stamp == lastDrawnStamp {
+        if hasDrawn, !renderer.wantsAnotherFrame, !resizeSettled, !resizeEndedNeedsRedraw, stamp == lastDrawnStamp {
             if perfEnabled {
                 Perf.shared.skippedClean(pane: pane)
             }
@@ -1165,19 +1194,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
         let background = NSColor(colorSpace: config.displayP3 ? .displayP3 : .sRGB,
                                  components: components, count: 4)
         let surfaceColorChanged = surfaceColorDrawn != background
-        let drawableSizeChanged = lastDrawnStamp?.drawableSize != layer.drawableSize
-        let needsTransaction = !hasDrawn
-            || isLiveResizing
-            || holdGridSize
-            || wasWaitingForResize
-            || resizeSettled
-            || resizeEndedNeedsTransaction
-            || surfaceColorChanged
-            || drawableSizeChanged
-            || opaqueChanged
-            || colorspaceChanged
-        if layer.presentsWithTransaction != needsTransaction {
-            layer.presentsWithTransaction = needsTransaction
+        if !layer.presentsWithTransaction {
+            layer.presentsWithTransaction = true
         }
         // Configure `isOpaque` and `colorspace` BEFORE acquiring/presenting a drawable:
         // `CAMetalLayer.nextDrawable()` allocates surfaces using the layer's current
@@ -1210,7 +1228,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient {
             }
             dimDrawn = dim
             lastDrawnStamp = stamp
-            resizeEndedNeedsTransaction = false
+            resizeEndedNeedsRedraw = false
             if perfEnabled {
                 Perf.shared.split(pane: pane, update: perfDraw - perfGrid, draw: CACurrentMediaTime() - perfDraw)
                 Perf.shared.rendered(pane: pane, start: perfStart, generation: generation)

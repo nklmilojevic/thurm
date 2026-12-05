@@ -194,7 +194,7 @@ final class TerminalBackdropTests: XCTestCase {
         let view = try XCTUnwrap(content.focusedView)
         let defaultLayer = try XCTUnwrap(view.layer as? CAMetalLayer)
         XCTAssertTrue(defaultLayer.displaySyncEnabled, "CAMetalLayer must stay display-synced to avoid multi-pane compositor black flashes")
-        XCTAssertFalse(defaultLayer.presentsWithTransaction, "steady-state default avoids main-thread transaction wait")
+        XCTAssertTrue(defaultLayer.presentsWithTransaction, "CAMetalLayer must keep presentsWithTransaction enabled to avoid mode-switch blank panes")
         XCTAssertFalse(defaultLayer.isOpaque, "translucent config keeps layer non-opaque")
 
         let (_, layer) = try pane(in: content)
@@ -203,12 +203,17 @@ final class TerminalBackdropTests: XCTestCase {
         view.accessibilitySnapshot.show(lines: ["initial frame"], cols: 20)
         view.renderNow()
 
-        // Steady-state grid change with unchanged geometry/surface color presents asynchronously.
+        // Steady-state grid changes also present inside the calling CATransaction without
+        // toggling `presentsWithTransaction` back to false.
+        CATransaction.begin()
+        CATransaction.setValue("steady", forKey: "thurm.test.transaction")
         view.accessibilitySnapshot.show(lines: ["steady frame"], cols: 20)
         view.renderNow()
-        XCTAssertFalse(layer.presentsWithTransaction)
+        CATransaction.commit()
+        XCTAssertTrue(layer.presentsWithTransaction)
         let steadyDrawable = try XCTUnwrap(layer.lastDrawable)
-        XCTAssertFalse(steadyDrawable.presentedOnMain)
+        XCTAssertTrue(steadyDrawable.presentedOnMain)
+        XCTAssertEqual(steadyDrawable.transactionValue, "steady")
 
         // Transition (resize) presents synchronously inside the calling CATransaction.
         CATransaction.begin()
