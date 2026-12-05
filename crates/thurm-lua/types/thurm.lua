@@ -260,6 +260,14 @@ function thurm.ui.input(opts) end
 ---@return boolean
 function thurm.ui.confirm(opts) end
 
+--- Opens a URL (`https://...`, `http://...`, `file://...`) or host file path in the calling
+--- Thurm app (including remote clients, with automatic `localhost` port forwarding).
+--- Returns true when opened, false if the user cancelled a confirmation dialog.
+---@param target string
+---@param opts { pane: integer?, leaf: boolean? }?
+---@return boolean
+function thurm.ui.open(target, opts) end
+
 --- Runs a program to its end, through your login shell. A string runs with `sh -c`.
 ---@param argv string[]|string
 ---@param opts { cwd: string?, env: table<string, string>?, stdin: string?, timeout: number? }?

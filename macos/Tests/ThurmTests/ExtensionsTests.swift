@@ -87,7 +87,9 @@ final class ExtensionsTests: XCTestCase {
         let requests = try XCTUnwrap(contract["requests"] as? [[String: Any]]).map { UIQuestion($0)! }
         let replies = try XCTUnwrap(contract["replies"] as? [[String: Any]])
 
-        let (toast, pick, input, confirm, pickOther) = (requests[0], requests[1], requests[2], requests[3], requests[4]);
+        let (toast, pick, input, confirm, pickOther, openReq) = (
+            requests[0], requests[1], requests[2], requests[3], requests[4], requests[5]
+        )
         XCTAssertEqual(toast.kind, "toast")
         XCTAssertEqual(toast.text, "saved")
         XCTAssertEqual(toast.pane, 4)
@@ -105,6 +107,10 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertTrue(pickOther.allowOther)
         XCTAssertEqual(pickOther.items.map(\.searchText), ["~/notes.md markdown"])
         XCTAssertEqual(pickOther.items.map(\.combinedSearchText), ["notes.md 12% ~/notes.md markdown"])
+        XCTAssertEqual(openReq.kind, "open")
+        XCTAssertEqual(openReq.target, "https://example.com/guide")
+        XCTAssertEqual(openReq.pane, 4)
+        XCTAssertTrue(openReq.leaf)
 
         let sent: [[String: Any]] = [
             pick.reply(pick.picked(1)),
@@ -112,6 +118,7 @@ final class ExtensionsTests: XCTestCase {
             confirm.reply(true),
             input.reply(NSNull()),
             pickOther.reply(pickOther.typed("https://example.com")),
+            openReq.reply(["opened": true]),
         ]
         for (mine, theirs) in zip(sent, replies) {
             // Through JSON, as the daemon gets them.
@@ -883,6 +890,163 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertNil(LeafViewer.readerAction(url: mailto, hasAction: active))
         XCTAssertNil(LeafViewer.fileAction(path: "/tmp/README.md", hasAction: inactive))
         XCTAssertNil(LeafViewer.webLinkAction(url: repoURL, hasAction: inactive))
+    }
+
+    func testUiOpenRoutesWebForwardRevealAskCopyPathLeafAndErrors() throws {
+        let ext = Extensions.shared
+        let saved = (
+            ext.remoteCall,
+            ext.browse,
+            ext.revealFile,
+            ext.openForwardedURL,
+            ext.runLeafLinkAction,
+            ext.hasHostAction,
+            ext.canTransferHost,
+            ext.copyRemotePath,
+            ext.uiHostReplies,
+            ext.isAppActive,
+            ext.presentAlert
+        )
+        defer {
+            ext.remoteCall = saved.0
+            ext.browse = saved.1
+            ext.revealFile = saved.2
+            ext.openForwardedURL = saved.3
+            ext.runLeafLinkAction = saved.4
+            ext.hasHostAction = saved.5
+            ext.canTransferHost = saved.6
+            ext.copyRemotePath = saved.7
+            ext.uiHostReplies = saved.8
+            ext.isAppActive = saved.9
+            ext.presentAlert = saved.10
+            ext.disconnected(host: "devbox")
+            ext.disconnected(host: localHost)
+        }
+
+        var browsed: [URL] = []
+        var revealed: [URL] = []
+        var forwarded: [(HostId, String)] = []
+        var leafActions: [(LeafViewer.Action, PaneKey)] = []
+        var copiedPaths: [String] = []
+        var replies: [(HostId, [String: Any])] = []
+        var alertDecision: NSApplication.ModalResponse = .alertFirstButtonReturn
+        var lastAlertTitle: String?
+
+        ext.browse = { browsed.append($0) }
+        ext.revealFile = { revealed.append($0) }
+        ext.openForwardedURL = { host, url, _ in forwarded.append((host, url)) }
+        ext.runLeafLinkAction = { action, pane in leafActions.append((action, pane)) }
+        ext.hasHostAction = { name, _ in
+            ["leaf.open", "leaf.browser", "leaf.pr", "leaf.diff", "leaf.board"].contains(name)
+        }
+        ext.canTransferHost = { _ in false }
+        ext.copyRemotePath = { copiedPaths.append($0) }
+        ext.uiHostReplies = { host, payload in replies.append((host, payload)) }
+        ext.isAppActive = { true }
+        ext.presentAlert = { alert, _, done in
+            lastAlertTitle = alert.messageText
+            done(alertDecision)
+        }
+
+        let nextPolicy = Locked<String>(JSON.encode(["action": "open"]))
+        ext.remoteCall = { _ in nextPolicy.withLock { $0 } }
+
+        func setPolicy(_ policy: [String: Any]) {
+            let encoded = JSON.encode(policy)
+            nextPolicy.withLock { $0 = encoded }
+        }
+
+        func sendOpen(id: UInt64, host: HostId, target: String, pane: UInt64? = 7, leaf: Bool = false) {
+            var payload: [String: Any] = ["kind": "open", "id": id, "target": target]
+            if let pane { payload["pane"] = pane }
+            if leaf { payload["leaf"] = true }
+            ext.handle(["name": "ui.request", "payload": JSON.encode(payload)], host: host)
+        }
+
+        // 1. Remote HTTP(S) URL opens in local browser even when app is in background.
+        ext.isAppActive = { false }
+        setPolicy(["action": "open"])
+        sendOpen(id: 1, host: "devbox", target: "https://example.com/docs", pane: 447)
+        XCTAssertEqual(browsed.map(\.absoluteString), ["https://example.com/docs"])
+        XCTAssertEqual(replies.last?.0, "devbox")
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+        XCTAssertNil(replies.last?.1["error"])
+        ext.isAppActive = { true }
+
+        // 2. HTTP(S) with leaf: true routes GitHub PR to leaf.pr instead of browser.
+        browsed.removeAll()
+        setPolicy(["action": "open"])
+        sendOpen(id: 2, host: "devbox", target: "https://github.com/org/repo/pull/9", pane: 447, leaf: true)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual(leafActions.last?.0.name, "leaf.pr")
+        XCTAssertEqual(leafActions.last?.1, PaneKey("devbox", 447))
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 3. Remote localhost link routes to openForwardedURL with the remote host.
+        setPolicy(["action": "forward", "port": 5173])
+        sendOpen(id: 3, host: "devbox", target: "http://localhost:5173/app", pane: 447)
+        XCTAssertEqual(forwarded.count, 1)
+        XCTAssertEqual(forwarded.first?.0, "devbox")
+        XCTAssertEqual(forwarded.first?.1, "http://localhost:5173/app")
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 4. Local file reveals in Finder.
+        setPolicy(["action": "reveal", "path": "/tmp/example.txt"])
+        sendOpen(id: 4, host: localHost, target: "file:///tmp/example.txt", pane: 3)
+        XCTAssertEqual(revealed.map(\.path), ["/tmp/example.txt"])
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 5. Custom scheme (.ask): approve opens; cancel does not open and replies opened=false.
+        browsed.removeAll()
+        setPolicy(["action": "ask"])
+        alertDecision = .alertFirstButtonReturn
+        sendOpen(id: 5, host: "devbox", target: "vscode://file/tmp/a.rs", pane: 447)
+        XCTAssertEqual(lastAlertTitle, "Open this link from devbox?")
+        XCTAssertEqual(browsed.map(\.absoluteString), ["vscode://file/tmp/a.rs"])
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        browsed.removeAll()
+        alertDecision = .alertSecondButtonReturn
+        sendOpen(id: 6, host: "devbox", target: "vscode://file/tmp/b.rs", pane: 447)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
+
+        // 6. Remote file (.copyPath): leaf=true opens directly in Leaf; leaf=false prompts.
+        leafActions.removeAll()
+        setPolicy(["action": "copy_path", "path": "/srv/app/README.md"])
+        sendOpen(id: 7, host: "devbox", target: "file:///srv/app/README.md", pane: 447, leaf: true)
+        XCTAssertEqual(leafActions.last?.0.name, "leaf.open")
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        alertDecision = .alertFirstButtonReturn
+        sendOpen(id: 8, host: "devbox", target: "file:///srv/app/README.md", pane: 447, leaf: false)
+        XCTAssertEqual(lastAlertTitle, "This is a file on devbox")
+        XCTAssertEqual(copiedPaths, ["/srv/app/README.md"])
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 7. Policy ignore & fail-closed scheme guard return error and never call browse.
+        browsed.removeAll()
+        setPolicy(["action": "ignore"])
+        sendOpen(id: 9, host: "devbox", target: "not-a-valid-scheme", pane: 447)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertNotNil(replies.last?.1["error"])
+
+        // Remote mailto even if policy returned .open must fail closed.
+        setPolicy(["action": "open"])
+        sendOpen(id: 10, host: "devbox", target: "mailto:user@example.com", pane: 447)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertNotNil(replies.last?.1["error"])
+
+        // 8. Background .ask superseded by another prompt replies opened=false (never NSNull).
+        ext.isAppActive = { false }
+        setPolicy(["action": "ask"])
+        replies.removeAll()
+        sendOpen(id: 11, host: "devbox", target: "vscode://file/tmp/c.rs", pane: 447)
+        XCTAssertTrue(replies.isEmpty)
+        sendOpen(id: 12, host: "devbox", target: "vscode://file/tmp/d.rs", pane: 447)
+        XCTAssertEqual(replies.count, 1)
+        XCTAssertEqual(replies.first?.1["id"] as? UInt64, 11)
+        XCTAssertEqual((replies.first?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
     }
 }
 

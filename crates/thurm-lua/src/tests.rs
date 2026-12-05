@@ -1770,3 +1770,82 @@ fn leaf_open_opens_picker_when_target_is_directory() {
         &[json!(["leaf", "open", picked_file])]
     );
 }
+
+#[test]
+fn ui_open_forwards_target_pane_leaf_and_invocation() {
+    struct OpenHost {
+        calls: Mutex<Vec<Value>>,
+        results: crossbeam_channel::Sender<Value>,
+    }
+
+    impl Host for OpenHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            match method {
+                "ui.open" => {
+                    self.calls.lock().unwrap().push(params.clone());
+                    let opened = params["target"] != "https://cancel.example";
+                    Ok(json!({ "opened": opened }))
+                }
+                "actions.result" => {
+                    let _ = self.results.send(params);
+                    Ok(Value::Null)
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let (res_tx, res_rx) = unbounded();
+    let host = Arc::new(OpenHost {
+        calls: Mutex::new(Vec::new()),
+        results: res_tx,
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 63,
+        name: "opener".into(),
+        source: r#"
+            thurm.action{
+              name = "opener.go",
+              run = function(ctx, args)
+                local a = thurm.ui.open("https://example.com", { pane = ctx.pane, leaf = true })
+                local b = thurm.ui.open("https://cancel.example")
+                return { a = a, b = b }
+              end,
+            }
+        "#
+        .into(),
+        file: "opener.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Value::Null));
+
+    rt.notice(
+        63,
+        notice::ACTION_INVOKE,
+        json!({ "id": 91, "name": "opener.go", "args": null, "ctx": { "pane": 12 } }),
+    );
+    let result = res_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(result["id"], json!(91));
+    assert_eq!(result["result"], json!({ "a": true, "b": false }));
+
+    let calls = host.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0]["target"], json!("https://example.com"));
+    assert_eq!(calls[0]["pane"], json!(12));
+    assert_eq!(calls[0]["leaf"], json!(true));
+    assert_eq!(calls[0]["invocation"], json!(91));
+    assert_eq!(calls[1]["target"], json!("https://cancel.example"));
+    assert_eq!(calls[1]["invocation"], json!(91));
+    assert!(calls[1].get("leaf").is_none());
+}

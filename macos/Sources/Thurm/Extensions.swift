@@ -98,6 +98,22 @@ final class Extensions {
     }
     /// Opens a link in the browser (a stand-in in tests).
     var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Reveals a local file in Finder (a stand-in in tests).
+    var revealFile: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
+    /// Opens a remote host's localhost link via port forwarding (a stand-in in tests).
+    var openForwardedURL: (_ host: HostId, _ url: String, _ view: TerminalView?) -> Void = { host, url, view in
+        SessionManager.shared.openForwarded(host: host, url: url, from: view)
+    }
+    /// Runs a Leaf viewer action on `pane` (a stand-in in tests).
+    var runLeafLinkAction: (_ action: LeafViewer.Action, _ pane: PaneKey) -> Void = { action, pane in
+        SessionManager.shared.runLeafAction(action, on: pane)
+    }
+    /// Overrides `hasAction(_:on:)` for `ui.open` Leaf routing in tests.
+    var hasHostAction: ((_ name: String, _ host: HostId) -> Bool)?
+    /// Whether file transfers are available on `host` (a stand-in in tests).
+    var canTransferHost: (HostId) -> Bool = { Core.shared.canTransfer($0) }
+    /// Copies a remote file path to the clipboard (a stand-in in tests).
+    var copyRemotePath: (String) -> Void = { PasteboardCache.shared.writeString($0) }
     /// Takes the answers to plugins' forward requests in place of the daemon (tests).
     var forwardReplies: (([String: Any]) -> Void)?
     /// Told the id of each forward request once the app is done with it, answered or not (tests).
@@ -841,11 +857,82 @@ final class Extensions {
             view?.showToast(q.text, duration: 4)
             return
         }
+        var openPlan: (url: URL, paneKey: PaneKey, action: LinkAction, hasLeaf: (String) -> Bool)?
+        if kind == "open" {
+            guard let url = URL(string: q.target) else {
+                sendUiReply(host, q.replyError("invalid URL: \(q.target)"))
+                return
+            }
+            var linkCall: [String: Any] = ["op": "link", "url": url.absoluteString]
+            if host != localHost { linkCall["host"] = host }
+            let linkAction = LinkAction(json: callRemote(linkCall))
+            let resolvedPaneId = q.pane
+                ?? (SessionManager.shared.currentController?.host == host
+                    ? SessionManager.shared.currentController?.focusedPane.id
+                    : nil)
+                ?? 0
+            let paneKey = PaneKey(host, resolvedPaneId)
+            let hasLeaf: (String) -> Bool = { [weak self] name in
+                guard let self else { return false }
+                if let override = self.hasHostAction { return override(name, host) }
+                return self.hasAction(name, on: host)
+            }
+            switch linkAction {
+            case .ignore:
+                sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+                return
+            case .open:
+                let scheme = url.scheme?.lowercased() ?? ""
+                guard scheme == "http" || scheme == "https" || (scheme == "mailto" && host == localHost) else {
+                    sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+                    return
+                }
+                if q.leaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeaf) {
+                    runLeafLinkAction(action, paneKey)
+                } else {
+                    browse(url)
+                }
+                sendUiReply(host, q.reply(["opened": true]))
+                return
+            case .forward:
+                if q.leaf, let action = LeafViewer.browserAction(url: url, hasAction: hasLeaf) {
+                    runLeafLinkAction(action, paneKey)
+                } else {
+                    openForwardedURL(host, url.absoluteString, SessionManager.shared.view(for: paneKey))
+                }
+                sendUiReply(host, q.reply(["opened": true]))
+                return
+            case .reveal(let path):
+                let filePath = path ?? url.path
+                let fileURL = URL(fileURLWithPath: filePath)
+                let isRegularFile = (try? fileURL.resolvingSymlinksInPath()
+                    .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                if q.leaf, isRegularFile,
+                   let action = LeafViewer.fileAction(path: filePath, hasAction: hasLeaf) {
+                    runLeafLinkAction(action, paneKey)
+                } else {
+                    revealFile(fileURL)
+                }
+                sendUiReply(host, q.reply(["opened": true]))
+                return
+            case .copyPath(let path) where q.leaf && !url.hasDirectoryPath:
+                let filePath = path ?? url.path
+                if let action = LeafViewer.fileAction(path: filePath, hasAction: hasLeaf) {
+                    runLeafLinkAction(action, paneKey)
+                    sendUiReply(host, q.reply(["opened": true]))
+                    return
+                }
+                openPlan = (url, paneKey, linkAction, hasLeaf)
+            case .ask, .copyPath:
+                openPlan = (url, paneKey, linkAction, hasLeaf)
+            }
+        }
         // The app in the background: the question waits until the user comes, rather than
         // taking the focus from what they are doing. One waits at a time.
         if !isAppActive() {
             if let oldPending = pending, let old = UIQuestion(oldPending.req) {
-                sendUiReply(oldPending.host, old.reply(NSNull()))
+                let fallback: Any = old.kind == "open" ? ["opened": false] : NSNull()
+                sendUiReply(oldPending.host, old.reply(fallback))
             }
             pending = (host, req)
             NSApp.requestUserAttention(.informationalRequest)
@@ -946,6 +1033,71 @@ final class Extensions {
                     reply(response == .alertFirstButtonReturn)
                 }
             }
+        case "open":
+            guard let plan = openPlan else {
+                reply(["opened": false])
+                return
+            }
+            let alert = NSAlert()
+            shown = (host, id, false, { reply(["opened": false]) }, { [weak self, weak alert] in
+                cancelled = true
+                guard let self, let alert else { return }
+                if let parent = alert.window.sheetParent {
+                    parent.endSheet(alert.window, returnCode: .cancel)
+                } else if self.modalWindow() === alert.window {
+                    self.abortModal()
+                }
+            })
+            switch plan.action {
+            case .ask:
+                alert.messageText = host != localHost ? "Open this link from \(host)?" : "Open this link?"
+                alert.informativeText = plan.url.absoluteString
+                alert.addButton(withTitle: "Open")
+                alert.addButton(withTitle: "Cancel")
+                present(alert, over: window) { response in
+                    guard response == .alertFirstButtonReturn else {
+                        reply(["opened": false])
+                        return
+                    }
+                    if q.leaf, let action = LeafViewer.webLinkAction(url: plan.url, hasAction: plan.hasLeaf) {
+                        self.runLeafLinkAction(action, plan.paneKey)
+                    } else {
+                        self.browse(plan.url)
+                    }
+                    reply(["opened": true])
+                }
+            case .copyPath(let path):
+                let filePath = path ?? plan.url.path
+                let view = SessionManager.shared.view(for: plan.paneKey)
+                let transfers = canTransferHost(host) && view != nil
+                alert.messageText = "This is a file on \(host)"
+                alert.informativeText = transfers
+                    ? "\(filePath)\n\nPreview it or download a copy to this Mac."
+                    : "\(filePath)\n\nFiles on a remote host are not opened on this Mac."
+                alert.addButton(withTitle: "Copy Path")
+                if transfers {
+                    alert.addButton(withTitle: "Quick Look")
+                    alert.addButton(withTitle: "Download")
+                }
+                alert.addButton(withTitle: "Cancel")
+                present(alert, over: window) { response in
+                    switch response {
+                    case .alertFirstButtonReturn:
+                        self.copyRemotePath(filePath)
+                        reply(["opened": true])
+                    case .alertSecondButtonReturn where transfers:
+                        view?.previewRemote(.path(filePath), cwd: SessionManager.shared.panes[plan.paneKey]?.cwd)
+                        reply(["opened": true])
+                    case .alertThirdButtonReturn where transfers:
+                        SessionManager.shared.downloadRemoteFile(filePath, from: plan.paneKey)
+                        reply(["opened": true])
+                    default:
+                        reply(["opened": false])
+                    }
+                }
+            default:
+                reply(["opened": false])
+            }
         default:
             reply(NSNull())
         }
@@ -991,11 +1143,13 @@ struct UIQuestion {
     }
 
     let id: UInt64
-    /// toast, pick, input or confirm.
+    /// toast, pick, input, confirm or open.
     let kind: String
     let title: String
     let pane: UInt64?
     let text: String
+    let target: String
+    let leaf: Bool
     let placeholder: String
     let value: String
     let body: String
@@ -1011,6 +1165,8 @@ struct UIQuestion {
         title = jsonString(req["title"]) ?? ""
         pane = jsonUInt64(req["pane"])
         text = jsonString(req["text"]) ?? ""
+        target = jsonString(req["target"]) ?? ""
+        leaf = jsonBool(req["leaf"]) == true
         placeholder = jsonString(req["placeholder"]) ?? ""
         value = jsonString(req["value"]) ?? ""
         body = jsonString(req["body"]) ?? ""
@@ -1027,6 +1183,11 @@ struct UIQuestion {
     /// true or false, or NSNull for no answer.
     func reply(_ result: Any) -> [String: Any] {
         ["id": id, "result": result]
+    }
+
+    /// The `ui.reply` parameters answering with an error message.
+    func replyError(_ message: String) -> [String: Any] {
+        ["id": id, "result": NSNull(), "error": message]
     }
 
     /// The answer for item `index` picked: its place and the plugin's id for it.

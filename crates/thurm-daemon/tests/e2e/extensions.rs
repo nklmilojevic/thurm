@@ -3089,7 +3089,8 @@ thurm.action{
     }
     thurm.ui.toast("opened:" .. picked.title, ctx.pane)
     thurm.focus(id)
-    return { pane = id, title = picked.title, target = ctx.pane }
+    local link_opened = thurm.ui.open("https://example.com/guide", { pane = ctx.pane, leaf = true })
+    return { pane = id, title = picked.title, target = ctx.pane, link_opened = link_opened }
   end,
 }
 "#,
@@ -3204,6 +3205,7 @@ thurm.action{
         (method::SCRIPT_RUN, json!({ "source": "return 1" })),
         (method::ACTIONS_REGISTER, json!({ "actions": [] })),
         (method::PLUGINS_DISABLE, json!({ "name": "remote-demo" })),
+        (method::UI_OPEN, json!({ "target": "https://example.com" })),
     ] {
         let e = call(&remote_desktop, forbidden.0, forbidden.1).unwrap_err();
         assert!(e.contains("tailnet"), "{}: {e}", forbidden.0);
@@ -3256,10 +3258,24 @@ thurm.action{
         .expect("remote desktop should receive Focus");
     assert_eq!(focus_cmd, UiCommand::Focus { pane: opened_pane });
 
+    // `thurm.ui.open` also routes back to remote_desktop (not local_desktop).
+    let open_req = next(&remote_ext_rx, notice::UI_REQUEST);
+    assert_eq!(open_req["kind"], "open");
+    assert_eq!(open_req["target"], "https://example.com/guide");
+    assert_eq!(open_req["pane"], target_pane);
+    assert_eq!(open_req["leaf"], true);
+    call(
+        &remote_desktop,
+        method::UI_REPLY,
+        json!({ "id": open_req["id"], "result": { "opened": true } }),
+    )
+    .unwrap();
+
     let result = running.join().unwrap().unwrap();
     assert_eq!(result["pane"], opened_pane);
     assert_eq!(result["title"], "README.md");
     assert_eq!(result["target"], target_pane);
+    assert_eq!(result["link_opened"], true);
 
     // Local desktop did not receive any of the remote action's UI prompts or layout commands.
     assert!(local_ext_rx.try_iter().all(|(n, _)| n != notice::UI_REQUEST));

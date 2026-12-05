@@ -63,6 +63,9 @@ pub mod method {
     pub const UI_INPUT: &str = "ui.input";
     /// [`super::Confirm`]: the result is true or false.
     pub const UI_CONFIRM: &str = "ui.confirm";
+    /// [`super::Open`]: open a URL or host file path in the calling Thurm app. The result is
+    /// `{opened: true|false}`.
+    pub const UI_OPEN: &str = "ui.open";
     /// [`super::Reply`] to a [`super::notice::UI_REQUEST`], from the app that showed it.
     pub const UI_REPLY: &str = "ui.reply";
     /// [`super::Exec`]: runs a program to its end. The result is [`super::ExecResult`].
@@ -372,6 +375,12 @@ pub enum UiRequest {
         #[serde(flatten)]
         confirm: Confirm,
     },
+    /// Open a URL or host file path in the calling app ([`method::UI_OPEN`]).
+    Open {
+        id: u64,
+        #[serde(flatten)]
+        open: Open,
+    },
     /// Open a forward ([`method::FORWARDS_OPEN`]); answered with its [`ForwardInfo`] and `new`.
     /// Only to an app that said [`crate::CAP_EXT_FORWARDS`], as are the next.
     ForwardOpen {
@@ -471,6 +480,21 @@ pub struct Confirm {
     pub cancel: String,
 }
 
+/// Parameters of [`method::UI_OPEN`]: open a URL or host file path in the calling Thurm app.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Open {
+    /// URL (`https://...`, `http://...`, `file://...`) or a file path on the daemon's host.
+    pub target: String,
+    /// Pane associated with the open (for resolving relative paths, forwarding remote
+    /// `localhost` links, and choosing which app opens it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    /// Prefer Leaf viewer when available on the pane's host.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaf: bool,
+}
+
 /// Parameters of [`method::EXEC`].
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -547,6 +571,7 @@ pub fn method_blocks(method: &str) -> bool {
             | method::UI_PICK
             | method::UI_INPUT
             | method::UI_CONFIRM
+            | method::UI_OPEN
             | method::EXEC
             | method::SCRIPT_RUN
             | method::PLUGINS_RELOAD
@@ -643,6 +668,23 @@ mod tests {
         assert_eq!(v["id"], 3);
         assert_eq!(v["items"][0]["title"], "main");
         assert_eq!(serde_json::from_value::<UiRequest>(v).unwrap(), r);
+
+        let open_req = UiRequest::Open {
+            id: 9,
+            open: Open {
+                target: "https://example.com".into(),
+                pane: Some(42),
+                leaf: true,
+            },
+        };
+        let ov = serde_json::to_value(&open_req).unwrap();
+        assert_eq!(ov["kind"], "open");
+        assert_eq!(ov["id"], 9);
+        assert_eq!(ov["target"], "https://example.com");
+        assert_eq!(ov["pane"], 42);
+        assert_eq!(ov["leaf"], true);
+        assert_eq!(serde_json::from_value::<UiRequest>(ov).unwrap(), open_req);
+        assert!(method_blocks(method::UI_OPEN));
     }
 
     #[test]

@@ -304,6 +304,7 @@ thurm workspace rename "api"     # name the current pane's workspace (--pane ID 
 thurm scroll --pane ID prev-prompt   # up, down, top, bottom, prev-prompt, next-prompt
 thurm clear --pane ID            # clear its scrollback
 thurm notify "Done" "tests pass" # desktop notification
+thurm open URL|FILE              # open a URL or file in the attached Thurm app (forwards remote localhost)
 thurm close ID                   # kill a pane
 ```
 
