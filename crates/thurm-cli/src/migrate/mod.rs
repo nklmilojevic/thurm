@@ -159,10 +159,25 @@ pub fn run(args: MigrateArgs, json: bool) -> Result<ExitCode, Box<dyn std::error
 }
 
 pub fn execute_migration(args: &MigrateArgs) -> Result<MigrationReport, String> {
+    let home = dirs::home_dir();
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    execute_migration_with_dirs(args, home.as_deref(), xdg.as_deref())
+}
+
+pub fn execute_migration_with_dirs(
+    args: &MigrateArgs,
+    home: Option<&Path>,
+    xdg: Option<&Path>,
+) -> Result<MigrationReport, String> {
     let output_path = args
         .output
         .clone()
         .unwrap_or_else(thurm_config::config_path);
+    if output_path.as_os_str().is_empty() || output_path.file_name().is_none_or(|n| n.is_empty()) {
+        return Err("invalid --output path: must name a config file".to_owned());
+    }
     let mut warnings = Vec::new();
     let explicit_mode = args.path.is_some();
 
@@ -178,7 +193,7 @@ pub fn execute_migration(args: &MigrateArgs) -> Result<MigrationReport, String> 
         };
         vec![(tool, path.clone())]
     } else if let Some(tool) = args.from.as_tool() {
-        let found: Vec<(Tool, PathBuf)> = default_paths_for(tool)
+        let found: Vec<(Tool, PathBuf)> = default_paths_for_in(tool, home, xdg)
             .into_iter()
             .filter(|p| path_exists_non_missing(p))
             .map(|p| (tool, p))
@@ -190,7 +205,7 @@ pub fn execute_migration(args: &MigrateArgs) -> Result<MigrationReport, String> 
     } else {
         let mut list = Vec::new();
         for tool in Tool::ALL_PRIORITY {
-            for p in default_paths_for(tool) {
+            for p in default_paths_for_in(tool, home, xdg) {
                 if path_exists_non_missing(&p) {
                     list.push((tool, p));
                 }
@@ -205,7 +220,7 @@ pub fn execute_migration(args: &MigrateArgs) -> Result<MigrationReport, String> 
     let mut merged_keybindings: BTreeMap<String, (String, Tool, String)> = BTreeMap::new();
 
     for (tool, path) in candidates {
-        let bytes = match read_bounded_bytes(&path) {
+        let bytes = match read_bounded_bytes(&path, true) {
             Ok(b) => b,
             Err(e) if !explicit_mode => {
                 warnings.push(format!("{}: skipped ({e})", path.display()));
@@ -276,7 +291,20 @@ pub fn execute_migration(args: &MigrateArgs) -> Result<MigrationReport, String> 
         .parse()
         .map_err(|e| format!("{}: invalid existing TOML: {e}", output_path.display()))?;
 
+    let is_brand_new = existing_text.trim().is_empty();
+    if is_brand_new && doc.get("config_version").is_none() {
+        let default_ver = thurm_config::Config::parse(thurm_config::DEFAULT_CONFIG_TOML)
+            .map(|c| c.config_version)
+            .unwrap_or(9);
+        doc.insert("config_version", toml_edit::value(default_ver as i64));
+    }
+
     let apply_requested = args.apply && !args.dry_run;
+    let overwrite_resolution = if apply_requested {
+        "overwritten"
+    } else {
+        "would_overwrite"
+    };
     let mut settings_report = Vec::with_capacity(merged_settings.len());
     let mut keybindings_report = Vec::with_capacity(merged_keybindings.len());
     let mut any_writes = false;
@@ -296,7 +324,7 @@ pub fn execute_migration(args: &MigrateArgs) -> Result<MigrationReport, String> 
                         incoming_value: toml_to_json(val),
                         tool: *tool,
                         source_path: source_path.clone(),
-                        resolution: "overwritten".to_owned(),
+                        resolution: overwrite_resolution.to_owned(),
                     });
                     if apply_requested {
                         "conflict_overwritten".to_owned()
@@ -350,7 +378,7 @@ pub fn execute_migration(args: &MigrateArgs) -> Result<MigrationReport, String> 
                         incoming_value: serde_json::Value::String(action.clone()),
                         tool: *tool,
                         source_path: source_path.clone(),
-                        resolution: "overwritten".to_owned(),
+                        resolution: overwrite_resolution.to_owned(),
                     });
                     if apply_requested {
                         "conflict_overwritten".to_owned()
@@ -389,10 +417,15 @@ pub fn execute_migration(args: &MigrateArgs) -> Result<MigrationReport, String> 
         });
     }
 
-    let applied = if apply_requested && any_writes {
+    let applied = if any_writes {
         let new_text = doc.to_string();
-        atomic_write_config(&output_path, &existing_text, &new_text)?;
-        true
+        validate_config_edit(&existing_text, &new_text)?;
+        if apply_requested {
+            atomic_write_config(&output_path, &new_text)?;
+            true
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -457,16 +490,12 @@ pub fn infer_tool_from_path(path: &Path) -> Option<Tool> {
     None
 }
 
-fn default_paths_for(tool: Tool) -> Vec<PathBuf> {
+fn default_paths_for_in(tool: Tool, home: Option<&Path>, xdg: Option<&Path>) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    let home = dirs::home_dir();
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    let dot_config = home.as_ref().map(|h| h.join(".config"));
+    let dot_config = home.map(|h| h.join(".config"));
 
     let push_xdg = |out: &mut Vec<PathBuf>, rel: &str| {
-        if let Some(x) = &xdg {
+        if let Some(x) = xdg {
             out.push(x.join(rel));
         }
         if let Some(dc) = &dot_config {
@@ -477,13 +506,13 @@ fn default_paths_for(tool: Tool) -> Vec<PathBuf> {
     match tool {
         Tool::Ghostty => {
             push_xdg(&mut candidates, "ghostty/config");
-            if let Some(h) = &home {
+            if let Some(h) = home {
                 candidates.push(h.join("Library/Application Support/com.mitchellh.ghostty/config"));
             }
         }
         Tool::Alacritty => {
             push_xdg(&mut candidates, "alacritty/alacritty.toml");
-            if let Some(h) = &home {
+            if let Some(h) = home {
                 candidates.push(h.join(".alacritty.toml"));
             }
         }
@@ -491,29 +520,30 @@ fn default_paths_for(tool: Tool) -> Vec<PathBuf> {
             push_xdg(&mut candidates, "kitty/kitty.conf");
         }
         Tool::Tmux => {
-            if let Some(h) = &home {
+            if let Some(h) = home {
                 candidates.push(h.join(".tmux.conf"));
             }
             push_xdg(&mut candidates, "tmux/tmux.conf");
         }
         Tool::WezTerm => {
-            if let Some(h) = &home {
+            if let Some(h) = home {
                 candidates.push(h.join(".wezterm.lua"));
             }
             push_xdg(&mut candidates, "wezterm/wezterm.lua");
         }
         Tool::ITerm2 => {
-            if let Some(h) = &home {
+            if let Some(h) = home {
                 candidates.push(h.join("Library/Preferences/com.googlecode.iterm2.plist"));
                 let dyn_dir = h.join("Library/Application Support/iTerm2/DynamicProfiles");
                 if let Ok(entries) = std::fs::read_dir(dyn_dir) {
                     let mut json_files: Vec<PathBuf> = entries
                         .flatten()
+                        .take(256)
                         .map(|e| e.path())
                         .filter(|p| p.extension().is_some_and(|e| e == "json"))
-                        .take(16)
                         .collect();
                     json_files.sort();
+                    json_files.truncate(16);
                     candidates.extend(json_files);
                 }
             }
@@ -537,18 +567,23 @@ fn path_exists_non_missing(path: &Path) -> bool {
     }
 }
 
-/// Reads at most [`MAX_CONFIG_BYTES`] from a regular non-symlink file.
-pub fn read_bounded_bytes(path: &Path) -> Result<Vec<u8>, String> {
+/// Reads at most [`MAX_CONFIG_BYTES`] from a regular file. When `follow_symlinks` is false,
+/// `O_NOFOLLOW` is enforced on the final path component.
+pub fn read_bounded_bytes(path: &Path, follow_symlinks: bool) -> Result<Vec<u8>, String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+        let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if !follow_symlinks {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
     }
     let mut file = opts.open(path).map_err(|e| {
         #[cfg(unix)]
-        if e.raw_os_error() == Some(libc::ELOOP) {
+        if !follow_symlinks && e.raw_os_error() == Some(libc::ELOOP) {
             return format!("{}: refusing to follow symlink", path.display());
         }
         format!("{}: {e}", path.display())
@@ -593,7 +628,7 @@ fn read_existing_target(path: &Path) -> Result<Option<String>, String> {
             }
         }
     }
-    let bytes = read_bounded_bytes(path)?;
+    let bytes = read_bounded_bytes(path, false)?;
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("{}: existing config is not valid UTF-8", path.display()))?;
     Ok(Some(text))
@@ -607,15 +642,12 @@ fn validate_config_edit(before: &str, after: &str) -> Result<(), String> {
     if let Some(w) = new_warnings.into_iter().find(|w| !old_warnings.contains(w)) {
         return Err(format!("generated invalid Thurm config: {w}"));
     }
-    thurm_config::Config::parse(after)?;
     Ok(())
 }
 
-/// Validates `after` with `Config::parse`, writes to an exclusive `0o600` `O_NOFOLLOW` temp
-/// file in the same directory, `sync_all()`s, and atomically renames over `path`.
-fn atomic_write_config(path: &Path, before: &str, after: &str) -> Result<(), String> {
-    validate_config_edit(before, after)?;
-
+/// Writes `after` to an exclusive `0o600` `O_NOFOLLOW` temp file in the same directory,
+/// `sync_all()`s, atomically renames over `path`, and best-effort syncs the parent directory.
+fn atomic_write_config(path: &Path, after: &str) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(path)
         && !meta.file_type().is_file()
     {
@@ -626,7 +658,16 @@ fn atomic_write_config(path: &Path, before: &str, after: &str) -> Result<(), Str
     }
 
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(parent)
+            .map_err(|e| format!("{}: {e}", parent.display()))?;
     }
 
     let name = path
@@ -635,20 +676,32 @@ fn atomic_write_config(path: &Path, before: &str, after: &str) -> Result<(), Str
         .filter(|n| !n.is_empty())
         .ok_or_else(|| format!("{}: invalid target file name", path.display()))?;
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{name}.migrate.tmp{}-{seq}", std::process::id()));
 
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
-    }
-    let mut file = opts
-        .open(&tmp)
-        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let (mut file, tmp) = {
+        let mut opened = None;
+        for _ in 0..16 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate =
+                path.with_file_name(format!(".{name}.migrate.tmp{}-{seq}", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            }
+            match opts.open(&candidate) {
+                Ok(f) => {
+                    opened = Some((f, candidate));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", candidate.display())),
+            }
+        }
+        opened.ok_or_else(|| format!("{}: failed to allocate temp file", path.display()))?
+    };
 
     let write_res = (|| -> std::io::Result<()> {
         file.write_all(after.as_bytes())?;
@@ -665,12 +718,43 @@ fn atomic_write_config(path: &Path, before: &str, after: &str) -> Result<(), Str
         let _ = std::fs::remove_file(&tmp);
         return Err(format!("{}: {e}", path.display()));
     }
+    if let Some(dir) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(d) = std::fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 
 // --- TOML-edit inspection & mutation helpers ---
 
+fn insert_preserving_decor(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    edit_val: toml_edit::Value,
+) {
+    match table.get_mut(key).and_then(toml_edit::Item::as_value_mut) {
+        Some(existing) => {
+            let decor = existing.decor().clone();
+            *existing = edit_val;
+            *existing.decor_mut() = decor;
+        }
+        None => {
+            table.insert(key, toml_edit::Item::Value(edit_val));
+        }
+    }
+}
+
 fn lookup_toml_value(doc: &toml_edit::DocumentMut, dotted_key: &str) -> Option<toml::Value> {
+    if let Some(env_key) = dotted_key.strip_prefix("terminal.env.") {
+        return doc
+            .get("terminal")
+            .and_then(toml_edit::Item::as_table_like)
+            .and_then(|t| t.get("env"))
+            .and_then(toml_edit::Item::as_table_like)
+            .and_then(|t| t.get(env_key))
+            .and_then(toml_edit_item_to_toml);
+    }
     let parts: Vec<&str> = dotted_key.split('.').collect();
     if parts.len() < 2 {
         return None;
@@ -688,6 +772,27 @@ fn set_toml_value(
     dotted_key: &str,
     val: &toml::Value,
 ) -> Result<(), String> {
+    if let Some(env_key) = dotted_key.strip_prefix("terminal.env.") {
+        let term_entry = doc.entry("terminal").or_insert_with(toml_edit::table);
+        if let Some(t) = term_entry.as_table_mut()
+            && t.is_empty()
+        {
+            t.set_implicit(true);
+        }
+        let term_table = term_entry
+            .as_table_like_mut()
+            .ok_or("[terminal] is not a table")?;
+        let env_entry = term_table.entry("env").or_insert_with(toml_edit::table);
+        if let Some(t) = env_entry.as_table_mut() {
+            t.set_implicit(false);
+        }
+        let env_table = env_entry
+            .as_table_like_mut()
+            .ok_or("[terminal.env] is not a table")?;
+        let edit_val = toml_to_edit_value(val)?;
+        insert_preserving_decor(env_table, env_key, edit_val);
+        return Ok(());
+    }
     let parts: Vec<&str> = dotted_key.split('.').collect();
     if parts.len() < 2 {
         return Err(format!("invalid key {dotted_key:?}"));
@@ -704,16 +809,7 @@ fn set_toml_value(
     }
     let leaf = parts[parts.len() - 1];
     let edit_val = toml_to_edit_value(val)?;
-    match table.get_mut(leaf).and_then(toml_edit::Item::as_value_mut) {
-        Some(existing) => {
-            let decor = existing.decor().clone();
-            *existing = edit_val;
-            *existing.decor_mut() = decor;
-        }
-        None => {
-            table.insert(leaf, toml_edit::Item::Value(edit_val));
-        }
-    }
+    insert_preserving_decor(table, leaf, edit_val);
     Ok(())
 }
 
@@ -738,16 +834,7 @@ fn set_keybinding(
         .as_table_like_mut()
         .ok_or("[keybindings] is not a table")?;
     let val = toml_edit::Value::from(action);
-    match table.get_mut(chord).and_then(toml_edit::Item::as_value_mut) {
-        Some(existing) => {
-            let decor = existing.decor().clone();
-            *existing = val;
-            *existing.decor_mut() = decor;
-        }
-        None => {
-            table.insert(chord, toml_edit::Item::Value(val));
-        }
-    }
+    insert_preserving_decor(table, chord, val);
     Ok(())
 }
 

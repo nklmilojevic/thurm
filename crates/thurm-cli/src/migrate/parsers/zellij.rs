@@ -119,10 +119,12 @@ fn apply_custom_zellij_theme(out: &mut ParsedMigration, entries: &[KdlNode]) {
 fn parse_keybinds(out: &mut ParsedMigration, mode_nodes: &[KdlNode]) {
     for mode in mode_nodes {
         let mode_name = mode.name.as_str();
-        let is_direct_mode = matches!(
-            mode_name,
-            "shared" | "shared_except" | "shared_among" | "normal"
-        ) && !(mode_name == "shared_among" && mode.args == ["locked"]);
+        let is_direct_mode = match mode_name {
+            "shared" | "normal" => true,
+            "shared_except" => !mode.args.iter().any(|a| a == "normal"),
+            "shared_among" => mode.args.iter().any(|a| a == "normal"),
+            _ => false,
+        };
 
         if mode_name == "bind" {
             handle_bind_node(out, "shared", mode, true);
@@ -226,8 +228,8 @@ fn map_zellij_actions(actions: &[KdlNode]) -> Option<&'static str> {
 
 fn parse_kdl_bool(s: &str) -> Option<bool> {
     match s {
-        "true" => Some(true),
-        "false" => Some(false),
+        "true" | "#true" => Some(true),
+        "false" | "#false" => Some(false),
         _ => None,
     }
 }
@@ -243,6 +245,7 @@ enum Tok {
     Semi,
     Newline,
     Equals,
+    Slashdash,
 }
 
 fn tokenize_kdl(src: &str) -> Result<Vec<Tok>, String> {
@@ -261,11 +264,17 @@ fn tokenize_kdl(src: &str) -> Result<Vec<Tok>, String> {
             i += 1;
             continue;
         }
-        // Line comment `//` or slashdash `/-`
+        // Line comment `//`
         if bytes[i..].starts_with(b"//") {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
+            continue;
+        }
+        // Slashdash `/-`
+        if bytes[i..].starts_with(b"/-") {
+            tokens.push(Tok::Slashdash);
+            i += 2;
             continue;
         }
         // Nested block comment `/* ... */`
@@ -321,17 +330,17 @@ fn tokenize_kdl(src: &str) -> Result<Vec<Tok>, String> {
                 let mut closed = false;
                 while i < bytes.len() {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        let next = bytes[i + 1];
-                        let esc = match next {
-                            b'n' => '\n',
-                            b't' => '\t',
-                            b'r' => '\r',
-                            b'\\' => '\\',
-                            b'"' => '"',
-                            _ => next as char,
+                        let next_ch = src[i + 1..].chars().next().ok_or("invalid UTF-8")?;
+                        let esc = match next_ch {
+                            'n' => '\n',
+                            't' => '\t',
+                            'r' => '\r',
+                            '\\' => '\\',
+                            '"' => '"',
+                            other => other,
                         };
                         s.push(esc);
-                        i += 2;
+                        i += 1 + next_ch.len_utf8();
                         continue;
                     }
                     if bytes[i] == b'"' {
@@ -399,6 +408,23 @@ fn parse_kdl_nodes(
         if tokens[*idx] == Tok::RBrace {
             return Err("zellij KDL: unexpected `}`".to_owned());
         }
+        let slashdashed = if tokens[*idx] == Tok::Slashdash {
+            *idx += 1;
+            while *idx < tokens.len() && tokens[*idx] == Tok::Newline {
+                *idx += 1;
+            }
+            if *idx >= tokens.len() {
+                break;
+            }
+            if tokens[*idx] == Tok::LBrace {
+                *idx += 1;
+                let _ = parse_kdl_nodes(tokens, idx, true, depth + 1)?;
+                continue;
+            }
+            true
+        } else {
+            false
+        };
         let name = match &tokens[*idx] {
             Tok::Word(w) | Tok::Str(w) => w.clone(),
             other => return Err(format!("zellij KDL: expected node name, got {other:?}")),
@@ -420,6 +446,33 @@ fn parse_kdl_nodes(
                     *idx += 1;
                     children = parse_kdl_nodes(tokens, idx, true, depth + 1)?;
                     break;
+                }
+                Tok::Slashdash => {
+                    *idx += 1;
+                    while *idx < tokens.len() && tokens[*idx] == Tok::Newline {
+                        *idx += 1;
+                    }
+                    if *idx >= tokens.len() {
+                        break;
+                    }
+                    match &tokens[*idx] {
+                        Tok::LBrace => {
+                            *idx += 1;
+                            let _ = parse_kdl_nodes(tokens, idx, true, depth + 1)?;
+                        }
+                        Tok::Word(_) | Tok::Str(_) => {
+                            if *idx + 2 < tokens.len() && tokens[*idx + 1] == Tok::Equals {
+                                *idx += 3;
+                            } else {
+                                *idx += 1;
+                            }
+                        }
+                        other => {
+                            return Err(format!(
+                                "zellij KDL: unexpected token after `/-`: {other:?}"
+                            ));
+                        }
+                    }
                 }
                 Tok::Word(w) | Tok::Str(w) => {
                     if *idx + 2 < tokens.len() && tokens[*idx + 1] == Tok::Equals {
@@ -444,8 +497,7 @@ fn parse_kdl_nodes(
                 }
             }
         }
-        // Ignore `/-` slashdashed nodes cleanly.
-        if !name.starts_with("/-") {
+        if !slashdashed {
             nodes.push(KdlNode {
                 name,
                 args,

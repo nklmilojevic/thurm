@@ -77,10 +77,12 @@ pub fn parse(text: &str) -> Result<ParsedMigration, String> {
         if let Some(sel) = colors.get("selection").and_then(toml::Value::as_table) {
             if let Some(fg) = sel.get("text").and_then(toml::Value::as_str)
                 && fg != "CellForeground"
+                && fg != "CellBackground"
             {
                 out.set_color("colors.selection_foreground", fg);
             }
             if let Some(bg) = sel.get("background").and_then(toml::Value::as_str)
+                && bg != "CellForeground"
                 && bg != "CellBackground"
             {
                 out.set_color("colors.selection_background", bg);
@@ -224,6 +226,12 @@ pub fn parse(text: &str) -> Result<ParsedMigration, String> {
             let Some(key) = tbl.get("key").and_then(toml::Value::as_str) else {
                 continue;
             };
+            if let Some(mode) = tbl.get("mode").and_then(toml::Value::as_str) {
+                out.warn(format!(
+                    "alacritty: modal keyboard binding (key={key:?}, mode={mode:?}) skipped"
+                ));
+                continue;
+            }
             let mods_raw = tbl.get("mods").and_then(toml::Value::as_str).unwrap_or("");
             let mods: Vec<&str> = mods_raw
                 .split('|')

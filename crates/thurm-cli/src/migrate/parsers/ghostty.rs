@@ -1,5 +1,5 @@
 use super::ParsedMigration;
-use crate::migrate::normalize::{normalize_chord, parse_bool_word};
+use crate::migrate::normalize::{is_key_sequence, normalize_chord, parse_bool_word};
 
 pub fn parse(text: &str) -> ParsedMigration {
     let mut out = ParsedMigration::default();
@@ -102,10 +102,10 @@ pub fn parse(text: &str) -> ParsedMigration {
                 Err(_) => out.warn(format!("ghostty: invalid background-opacity {val:?}")),
             },
             "background-blur" | "background-blur-radius" => {
-                if let Some(b) = parse_bool_word(val) {
-                    out.set_i64("window.blur", if b { 20 } else { 0 });
-                } else if let Ok(n) = val.parse::<i64>() {
+                if let Ok(n) = val.parse::<i64>() {
                     out.set_i64("window.blur", n.clamp(0, 100));
+                } else if let Some(b) = parse_bool_word(val) {
+                    out.set_i64("window.blur", if b { 20 } else { 0 });
                 }
             }
             "window-padding-x" => parse_padding(&mut out, "window.padding_x", val),
@@ -167,6 +167,9 @@ pub fn parse(text: &str) -> ParsedMigration {
                 }
             }
             "scrollback-limit" => match val.parse::<i64>() {
+                Ok(n) if n < 0 => {
+                    out.warn(format!("ghostty: negative scrollback-limit {n} skipped"));
+                }
                 Ok(n) => {
                     if n > 100_000 {
                         out.warn(
@@ -240,17 +243,25 @@ fn parse_keybind(out: &mut ParsedMigration, raw: &str) {
         return;
     };
     let mut trigger = raw_trigger.trim();
-    for prefix in ["global:", "all:", "unconsumed:", "performable:", "local:"] {
-        if let Some(rest) = trigger.strip_prefix(prefix) {
-            if prefix == "global:" {
-                out.warn(format!(
-                    "ghostty: global prefix stripped from keybind {raw_trigger:?}"
-                ));
+    loop {
+        let mut stripped_any = false;
+        for prefix in ["global:", "all:", "unconsumed:", "performable:", "local:"] {
+            if let Some(rest) = trigger.strip_prefix(prefix) {
+                if prefix == "global:" {
+                    out.warn(format!(
+                        "ghostty: global prefix stripped from keybind {raw_trigger:?}"
+                    ));
+                }
+                trigger = rest;
+                stripped_any = true;
+                break;
             }
-            trigger = rest;
+        }
+        if !stripped_any {
+            break;
         }
     }
-    if trigger.contains('>') {
+    if is_key_sequence(trigger) {
         out.warn(format!(
             "ghostty: key sequence {trigger:?} cannot be represented as a single Thurm chord"
         ));

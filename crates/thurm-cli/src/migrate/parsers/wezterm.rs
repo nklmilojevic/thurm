@@ -150,6 +150,37 @@ pub fn parse(text: &str) -> ParsedMigration {
     out
 }
 
+fn match_long_bracket(bytes: &[u8]) -> Option<(usize, usize)> {
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut eq = 0usize;
+    while bytes.get(1 + eq) == Some(&b'=') {
+        eq += 1;
+    }
+    if bytes.get(1 + eq) == Some(&b'[') {
+        Some((eq, 2 + eq))
+    } else {
+        None
+    }
+}
+
+fn skip_long_bracket(src: &str, start: usize, eq_count: usize, header_len: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut i = start + header_len;
+    while i < bytes.len() {
+        if bytes[i] == b']'
+            && bytes[i + 1..].len() > eq_count
+            && bytes[i + 1..i + 1 + eq_count].iter().all(|&b| b == b'=')
+            && bytes[i + 1 + eq_count] == b']'
+        {
+            return i + 2 + eq_count;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
 fn strip_lua_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -158,41 +189,23 @@ fn strip_lua_comments(src: &str) -> String {
     while i < bytes.len() {
         // String literals `'...'` or `"..."`
         if bytes[i] == b'\'' || bytes[i] == b'"' {
-            let quote = bytes[i];
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(&src[start..i]);
+            let end = skip_quoted(src, i);
+            out.push_str(&src[i..end]);
+            i = end;
             continue;
         }
-        // Long string `[[...]]`
-        if bytes[i..].starts_with(b"[[") {
-            if let Some(end) = src[i + 2..].find("]]") {
-                out.push_str(&src[i..i + 2 + end + 2]);
-                i += 2 + end + 2;
-            } else {
-                out.push_str(&src[i..]);
-                break;
-            }
+        // Long string `[=[...]=]`
+        if let Some((eq, hdr)) = match_long_bracket(&bytes[i..]) {
+            let end = skip_long_bracket(src, i, eq, hdr);
+            out.push_str(&src[i..end]);
+            i = end;
             continue;
         }
-        // Block comment `--[[ ... ]]`
-        if bytes[i..].starts_with(b"--[[") {
-            if let Some(end) = src[i + 4..].find("]]") {
-                i += 4 + end + 2;
-            } else {
-                break;
-            }
+        // Block comment `--[=[ ... ]=]`
+        if bytes[i..].starts_with(b"--")
+            && let Some((eq, hdr)) = match_long_bracket(&bytes[i + 2..])
+        {
+            i = skip_long_bracket(src, i + 2, eq, hdr);
             continue;
         }
         // Line comment `-- ...`
@@ -220,51 +233,48 @@ fn extract_assignments(src: &str) -> Vec<(String, String)> {
         if i >= bytes.len() {
             break;
         }
-        // Check for `return { ... }`
-        if src[i..].starts_with("return")
-            && src[i + 6..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_whitespace() || c == '{')
-        {
-            let mut j = i + 6;
-            skip_ws(src, &mut j);
-            if j < bytes.len()
-                && bytes[j] == b'{'
-                && let Some((inner, next)) = read_balanced(src, j, b'{', b'}')
-            {
-                out.extend(parse_lua_table_kv_ordered(inner));
-                i = next;
-                continue;
-            }
+        if bytes[i] == b'\'' || bytes[i] == b'"' {
+            i = skip_quoted(src, i);
+            continue;
         }
-        // Look for `<ident>.<field> = <expr>`
+        if let Some((eq, hdr)) = match_long_bracket(&bytes[i..]) {
+            i = skip_long_bracket(src, i, eq, hdr);
+            continue;
+        }
         if let Some((ident, after_ident)) = read_ident(src, i) {
-            let mut j = after_ident;
-            if j < bytes.len() && bytes[j] == b'.' && ident != "wezterm" {
-                j += 1;
-                if let Some((field, after_field)) = read_ident(src, j) {
-                    let mut k = after_field;
-                    skip_ws(src, &mut k);
-                    if k < bytes.len() && bytes[k] == b'=' && !src[k..].starts_with("==") {
-                        k += 1;
-                        let (expr, next) = read_lua_expr(src, k);
-                        out.push((field.to_owned(), expr.to_owned()));
-                        i = next;
-                        continue;
+            if ident == "return" {
+                let mut j = after_ident;
+                skip_ws(src, &mut j);
+                if j < bytes.len()
+                    && bytes[j] == b'{'
+                    && let Some((inner, next)) = read_balanced(src, j, b'{', b'}')
+                {
+                    out.extend(parse_lua_table_kv_ordered(inner));
+                    i = next;
+                    continue;
+                }
+            } else {
+                let mut j = after_ident;
+                if j < bytes.len() && bytes[j] == b'.' && ident != "wezterm" {
+                    j += 1;
+                    if let Some((field, after_field)) = read_ident(src, j) {
+                        let mut k = after_field;
+                        skip_ws(src, &mut k);
+                        if k < bytes.len() && bytes[k] == b'=' && !src[k..].starts_with("==") {
+                            k += 1;
+                            let (expr, next) = read_lua_expr(src, k);
+                            out.push((field.to_owned(), expr.to_owned()));
+                            i = next;
+                            continue;
+                        }
                     }
                 }
             }
+            i = after_ident;
+            continue;
         }
-        // Advance past current character/string safely.
-        if bytes[i] == b'\'' || bytes[i] == b'"' {
-            i = skip_quoted(src, i);
-        } else if src[i..].starts_with("[[") {
-            i = src[i + 2..].find("]]").map_or(bytes.len(), |e| i + 4 + e);
-        } else {
-            let ch = src[i..].chars().next().expect("utf8");
-            i += ch.len_utf8();
-        }
+        let ch = src[i..].chars().next().expect("utf8");
+        i += ch.len_utf8();
     }
     out
 }
@@ -304,13 +314,15 @@ fn skip_quoted(src: &str, start: usize) -> usize {
     let mut i = start + 1;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
+            let next_len = src[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + next_len;
             continue;
         }
         if bytes[i] == quote {
             return i + 1;
         }
-        i += 1;
+        let ch = src[i..].chars().next().expect("utf8");
+        i += ch.len_utf8();
     }
     bytes.len()
 }
@@ -327,6 +339,10 @@ fn read_balanced(src: &str, start: usize, open: u8, close: u8) -> Option<(&str, 
             i = skip_quoted(src, i);
             continue;
         }
+        if let Some((eq, hdr)) = match_long_bracket(&bytes[i..]) {
+            i = skip_long_bracket(src, i, eq, hdr);
+            continue;
+        }
         if bytes[i] == open {
             depth += 1;
         } else if bytes[i] == close {
@@ -335,7 +351,8 @@ fn read_balanced(src: &str, start: usize, open: u8, close: u8) -> Option<(&str, 
                 return Some((&src[start + 1..i], i + 1));
             }
         }
-        i += 1;
+        let ch = src[i..].chars().next().expect("utf8");
+        i += ch.len_utf8();
     }
     None
 }
@@ -352,6 +369,11 @@ fn read_lua_expr(src: &str, start: usize) -> (&str, usize) {
         if b == b'\'' || b == b'"' {
             seen_non_ws = true;
             i = skip_quoted(src, i);
+            continue;
+        }
+        if let Some((eq, hdr)) = match_long_bracket(&bytes[i..]) {
+            seen_non_ws = true;
+            i = skip_long_bracket(src, i, eq, hdr);
             continue;
         }
         if b == b'{' {
@@ -404,7 +426,7 @@ fn parse_lua_table_kv_ordered(expr: &str) -> Vec<(String, String)> {
         .and_then(|s| s.strip_suffix('}'))
         .unwrap_or(expr.trim());
     let mut out = Vec::new();
-    for entry in split_top_level(inner, ',') {
+    for entry in split_top_level_delims(inner, b",;") {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
@@ -426,6 +448,10 @@ fn parse_lua_table_kv_ordered(expr: &str) -> Vec<(String, String)> {
 }
 
 fn split_top_level(src: &str, sep: char) -> Vec<&str> {
+    split_top_level_delims(src, &[sep as u8])
+}
+
+fn split_top_level_delims<'a>(src: &'a str, seps: &[u8]) -> Vec<&'a str> {
     let bytes = src.as_bytes();
     let mut out = Vec::new();
     let mut start = 0;
@@ -440,6 +466,10 @@ fn split_top_level(src: &str, sep: char) -> Vec<&str> {
             i = skip_quoted(src, i);
             continue;
         }
+        if let Some((eq, hdr)) = match_long_bracket(&bytes[i..]) {
+            i = skip_long_bracket(src, i, eq, hdr);
+            continue;
+        }
         match b {
             b'{' => brace += 1,
             b'}' => brace = brace.saturating_sub(1),
@@ -447,7 +477,7 @@ fn split_top_level(src: &str, sep: char) -> Vec<&str> {
             b')' => paren = paren.saturating_sub(1),
             b'[' => bracket += 1,
             b']' => bracket = bracket.saturating_sub(1),
-            _ if b == sep as u8 && brace == 0 && paren == 0 && bracket == 0 => {
+            _ if seps.contains(&b) && brace == 0 && paren == 0 && bracket == 0 => {
                 out.push(&src[start..i]);
                 start = i + 1;
             }
@@ -474,6 +504,10 @@ fn split_top_level_once(src: &str, sep: char) -> Option<(&str, &str)> {
             i = skip_quoted(src, i);
             continue;
         }
+        if let Some((eq, hdr)) = match_long_bracket(&bytes[i..]) {
+            i = skip_long_bracket(src, i, eq, hdr);
+            continue;
+        }
         match b {
             b'{' => brace += 1,
             b'}' => brace = brace.saturating_sub(1),
@@ -494,12 +528,52 @@ fn split_top_level_once(src: &str, sep: char) -> Option<(&str, &str)> {
 
 fn parse_lua_string(expr: &str) -> Option<String> {
     let s = expr.trim();
-    if s.len() >= 2
-        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-    {
-        return Some(s[1..s.len() - 1].replace("\\\"", "\"").replace("\\'", "'"));
+    let bytes = s.as_bytes();
+    if let Some((eq, hdr)) = match_long_bracket(bytes) {
+        let end = skip_long_bracket(s, 0, eq, hdr);
+        if end == s.len() && end >= hdr + 2 + eq {
+            let content = &s[hdr..end - (2 + eq)];
+            return Some(content.strip_prefix('\n').unwrap_or(content).to_owned());
+        }
+        return None;
     }
-    None
+    let quote = *bytes.first()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut i = 1;
+    let mut closed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let next_ch = s[i + 1..].chars().next()?;
+            let esc = match next_ch {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                '\\' => '\\',
+                '"' => '"',
+                '\'' => '\'',
+                other => other,
+            };
+            out.push(esc);
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == quote {
+            i += 1;
+            closed = true;
+            break;
+        }
+        let ch = s[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    if closed && i == bytes.len() {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 fn parse_lua_number(expr: &str) -> Option<f64> {
@@ -521,7 +595,7 @@ fn parse_lua_string_array(expr: &str) -> Vec<String> {
         .and_then(|s| s.strip_suffix('}'))
         .unwrap_or(expr.trim());
     let mut out = Vec::new();
-    for item in split_top_level(inner, ',') {
+    for item in split_top_level_delims(inner, b",;") {
         let item = item.trim();
         if let Some(s) = parse_lua_string(item) {
             out.push(s);
@@ -641,7 +715,7 @@ fn parse_keys_array(out: &mut ParsedMigration, expr: &str) {
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
         .unwrap_or(expr.trim());
-    for entry in split_top_level(inner, ',') {
+    for entry in split_top_level_delims(inner, b",;") {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
@@ -685,119 +759,111 @@ fn parse_keys_array(out: &mut ParsedMigration, expr: &str) {
     }
 }
 
+fn parse_action_call(expr: &str) -> Option<(&str, &str)> {
+    let s = expr.trim();
+    for prefix in ["wezterm.action.", "act."] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let (name, after) = read_ident(rest, 0)?;
+            return Some((name, rest[after..].trim()));
+        }
+    }
+    for prefix in ["wezterm.action", "act"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let rest = rest.trim_start();
+            if let Some((inner, _)) = read_balanced(rest, 0, b'{', b'}')
+                && let Some((k_slice, v_slice)) = split_top_level_once(inner.trim(), '=')
+            {
+                return Some((k_slice.trim(), v_slice.trim()));
+            }
+        }
+    }
+    if let Some((name, after)) = read_ident(s, 0) {
+        return Some((name, s[after..].trim()));
+    }
+    None
+}
+
+fn unwrap_lua_arg(arg_expr: &str) -> &str {
+    let t = arg_expr.trim();
+    if let Some((inner, _)) = read_balanced(t, 0, b'(', b')') {
+        return inner.trim();
+    }
+    if let Some((inner, _)) = read_balanced(t, 0, b'{', b'}') {
+        return inner.trim();
+    }
+    t
+}
+
 fn map_wezterm_action(expr: &str) -> Option<&'static str> {
     let s = expr.trim();
     if parse_lua_string(s).as_deref() == Some("DisableDefaultAssignment") {
         return Some("none");
     }
-    if s.contains("SplitHorizontal") {
-        return Some("split_right");
-    }
-    if s.contains("SplitVertical") {
-        return Some("split_down");
-    }
-    if s.contains("SpawnTab") {
-        return Some("new_tab");
-    }
-    if s.contains("SpawnWindow") {
-        return Some("new_workspace");
-    }
-    if s.contains("CloseCurrentPane") {
-        return Some("close_pane");
-    }
-    if s.contains("CloseCurrentTab") {
-        return Some("close_tab");
-    }
-    if s.contains("TogglePaneZoomState") {
-        return Some("zoom_split");
-    }
-    if s.contains("ActivatePaneDirection") {
-        if s.contains("\"Left\"") || s.contains("'Left'") {
-            return Some("focus_left");
+    let (action_name, arg_expr) = parse_action_call(s)?;
+    match action_name {
+        "SplitHorizontal" => Some("split_right"),
+        "SplitVertical" => Some("split_down"),
+        "SpawnTab" => Some("new_tab"),
+        "SpawnWindow" => Some("new_workspace"),
+        "CloseCurrentPane" => Some("close_pane"),
+        "CloseCurrentTab" => Some("close_tab"),
+        "TogglePaneZoomState" => Some("zoom_split"),
+        "ActivatePaneDirection" => {
+            let dir = parse_lua_string(unwrap_lua_arg(arg_expr))?;
+            match dir.as_str() {
+                "Left" => Some("focus_left"),
+                "Right" => Some("focus_right"),
+                "Up" => Some("focus_up"),
+                "Down" => Some("focus_down"),
+                _ => None,
+            }
         }
-        if s.contains("\"Right\"") || s.contains("'Right'") {
-            return Some("focus_right");
+        "AdjustPaneSize" => {
+            let inner = unwrap_lua_arg(arg_expr);
+            let first = split_top_level_delims(inner, b",;").into_iter().next()?;
+            let dir = parse_lua_string(first)?;
+            match dir.as_str() {
+                "Left" => Some("resize_left"),
+                "Right" => Some("resize_right"),
+                "Up" => Some("resize_up"),
+                "Down" => Some("resize_down"),
+                _ => None,
+            }
         }
-        if s.contains("\"Up\"") || s.contains("'Up'") {
-            return Some("focus_up");
+        "ActivateTabRelative" => {
+            let n = unwrap_lua_arg(arg_expr).parse::<i64>().ok()?;
+            match n {
+                -1 => Some("previous_tab"),
+                1 => Some("next_tab"),
+                _ => None,
+            }
         }
-        if s.contains("\"Down\"") || s.contains("'Down'") {
-            return Some("focus_down");
+        "ActivateTab" => {
+            let n = unwrap_lua_arg(arg_expr).parse::<i64>().ok()?;
+            match n {
+                0 => Some("select_tab_1"),
+                1 => Some("select_tab_2"),
+                2 => Some("select_tab_3"),
+                3 => Some("select_tab_4"),
+                4 => Some("select_tab_5"),
+                5 => Some("select_tab_6"),
+                6 => Some("select_tab_7"),
+                7 => Some("select_tab_8"),
+                -1 | 8 => Some("select_last_tab"),
+                _ => None,
+            }
         }
+        "CopyTo" => Some("copy"),
+        "PasteFrom" => Some("paste"),
+        "IncreaseFontSize" => Some("increase_font_size"),
+        "DecreaseFontSize" => Some("decrease_font_size"),
+        "ResetFontSize" => Some("reset_font_size"),
+        "ClearScrollback" => Some("clear_scrollback"),
+        "Search" => Some("find"),
+        "ToggleFullScreen" => Some("toggle_fullscreen"),
+        "ReloadConfiguration" => Some("reload_config"),
+        "ActivateCommandPalette" => Some("command_palette"),
+        "QuitApplication" => Some("quit"),
+        _ => None,
     }
-    if s.contains("AdjustPaneSize") {
-        if s.contains("\"Left\"") || s.contains("'Left'") {
-            return Some("resize_left");
-        }
-        if s.contains("\"Right\"") || s.contains("'Right'") {
-            return Some("resize_right");
-        }
-        if s.contains("\"Up\"") || s.contains("'Up'") {
-            return Some("resize_up");
-        }
-        if s.contains("\"Down\"") || s.contains("'Down'") {
-            return Some("resize_down");
-        }
-    }
-    if s.contains("ActivateTabRelative") {
-        if s.contains("-1") {
-            return Some("previous_tab");
-        }
-        if s.contains('1') {
-            return Some("next_tab");
-        }
-    }
-    if let Some(idx) = s.find("ActivateTab(")
-        && let Some(arg) = s[idx + "ActivateTab(".len()..]
-            .split(')')
-            .next()
-            .and_then(|n| n.trim().parse::<i64>().ok())
-    {
-        return match arg {
-            0 => Some("select_tab_1"),
-            1 => Some("select_tab_2"),
-            2 => Some("select_tab_3"),
-            3 => Some("select_tab_4"),
-            4 => Some("select_tab_5"),
-            5 => Some("select_tab_6"),
-            6 => Some("select_tab_7"),
-            7 => Some("select_tab_8"),
-            -1 | 8 => Some("select_last_tab"),
-            _ => None,
-        };
-    }
-    if s.contains("CopyTo") {
-        return Some("copy");
-    }
-    if s.contains("PasteFrom") {
-        return Some("paste");
-    }
-    if s.contains("IncreaseFontSize") {
-        return Some("increase_font_size");
-    }
-    if s.contains("DecreaseFontSize") {
-        return Some("decrease_font_size");
-    }
-    if s.contains("ResetFontSize") {
-        return Some("reset_font_size");
-    }
-    if s.contains("ClearScrollback") {
-        return Some("clear_scrollback");
-    }
-    if s.contains("Search") {
-        return Some("find");
-    }
-    if s.contains("ToggleFullScreen") {
-        return Some("toggle_fullscreen");
-    }
-    if s.contains("ReloadConfiguration") {
-        return Some("reload_config");
-    }
-    if s.contains("ActivateCommandPalette") {
-        return Some("command_palette");
-    }
-    if s.contains("QuitApplication") {
-        return Some("quit");
-    }
-    None
 }

@@ -337,17 +337,32 @@ pub fn normalize_chord_parts(mods: &[&str], raw_key: &str) -> Option<String> {
     Some(parts.join("+"))
 }
 
+/// Whether `spec` is a multi-key leader sequence such as `"ctrl+a>c"`.
+pub fn is_key_sequence(spec: &str) -> bool {
+    spec.trim()
+        .split_once('>')
+        .is_some_and(|(before, after)| !before.trim().is_empty() && !after.trim().is_empty())
+}
+
 /// Parses a `+`-delimited (or space-delimited) chord such as `"cmd+shift+d"` or `"Ctrl Shift t"`.
 pub fn normalize_chord(spec: &str) -> Option<String> {
     let trimmed = spec.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_key_sequence(trimmed) {
         return None;
     }
-    if trimmed.contains('>') {
-        // Multi-key leader sequences are not single chords.
-        return None;
-    }
-    let tokens: Vec<&str> = if trimmed.contains('+') {
+    let tokens: Vec<&str> = if trimmed.contains(char::is_whitespace)
+        && !trimmed
+            .split_whitespace()
+            .any(|w| w.contains('+') && w.len() > 1)
+    {
+        let raw: Vec<&str> = trimmed.split_whitespace().collect();
+        let last_idx = raw.len().saturating_sub(1);
+        raw.into_iter()
+            .enumerate()
+            .filter(|&(idx, tok)| idx == last_idx || tok != "+")
+            .map(|(_, tok)| tok)
+            .collect()
+    } else if trimmed.contains('+') {
         if let Some(prefix) = trimmed.strip_suffix("++") {
             let mut list: Vec<&str> = prefix.split('+').map(str::trim).collect();
             list.push("+");
@@ -393,7 +408,17 @@ pub fn normalize_tmux_key(raw: &str) -> Option<String> {
             break;
         }
     }
-    normalize_chord_parts(&mods, s)
+    let has_ctrl = mods.contains(&"ctrl");
+    let has_shift = mods.contains(&"shift");
+    let lowered;
+    let key = if has_ctrl && !has_shift && s.len() == 1 && s.chars().all(|c| c.is_ascii_uppercase())
+    {
+        lowered = s.to_ascii_lowercase();
+        lowered.as_str()
+    } else {
+        s
+    };
+    normalize_chord_parts(&mods, key)
 }
 
 /// Splits a shell command string safely into argv (handling single/double quotes and backslash
@@ -594,13 +619,21 @@ pub fn validate_setting(key: &str, value: &toml::Value) -> Result<(), String> {
             if arr.len() > 16 {
                 return Err(format!("{key}: at most 16 palette entries"));
             }
+            let mut has_color = false;
             for item in arr {
                 let s = item
                     .as_str()
                     .ok_or_else(|| format!("{key}: palette items must be strings"))?;
+                if s.is_empty() {
+                    continue;
+                }
                 if parse_color(s).is_none() {
                     return Err(format!("{key}: invalid palette color {s:?}"));
                 }
+                has_color = true;
+            }
+            if !has_color {
+                return Err(format!("{key}: needs at least one palette color"));
             }
             Ok(())
         }
@@ -622,6 +655,8 @@ pub fn validate_setting(key: &str, value: &toml::Value) -> Result<(), String> {
         _ => {
             if let Some(env_key) = key.strip_prefix("terminal.env.")
                 && !env_key.is_empty()
+                && !env_key.contains('=')
+                && !env_key.chars().any(|c| matches!(c, '\0' | '\n' | '\r'))
                 && value.as_str().is_some()
             {
                 return Ok(());

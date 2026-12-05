@@ -318,7 +318,7 @@ fn map_tmux_command(tokens: &[&str]) -> Option<&'static str> {
     let cmd = *first_cmd.first()?;
     match cmd {
         "split-window" | "splitw" => {
-            if first_cmd.contains(&"-h") {
+            if split_window_is_horizontal(&first_cmd[1..]) {
                 Some("split_right")
             } else {
                 Some("split_down")
@@ -376,4 +376,37 @@ fn map_tmux_command(tokens: &[&str]) -> Option<&'static str> {
         }
         _ => None,
     }
+}
+
+fn split_window_is_horizontal(args: &[&str]) -> bool {
+    let mut horizontal = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i];
+        if tok == "--" {
+            break;
+        }
+        if let Some(flags) = tok.strip_prefix('-')
+            && !flags.is_empty()
+        {
+            let mut consumes_next = false;
+            for (pos, ch) in flags.char_indices() {
+                if ch == 'h' {
+                    horizontal = true;
+                } else if matches!(ch, 'c' | 't' | 'l' | 'p' | 'e' | 'F') {
+                    // Rest of this flag token is the attached argument, or next token is.
+                    if pos + ch.len_utf8() == flags.len() {
+                        consumes_next = true;
+                    }
+                    break;
+                }
+            }
+            if consumes_next {
+                i += 2;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    horizontal
 }

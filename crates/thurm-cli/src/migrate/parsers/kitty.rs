@@ -1,5 +1,5 @@
 use super::ParsedMigration;
-use crate::migrate::normalize::{normalize_chord, parse_bool_word};
+use crate::migrate::normalize::{is_key_sequence, normalize_chord, parse_bool_word};
 
 pub fn parse(text: &str) -> ParsedMigration {
     let mut out = ParsedMigration::default();
@@ -194,6 +194,10 @@ fn join_continuations(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut buf = String::new();
     for raw in text.lines() {
+        if buf.is_empty() && raw.trim_start().starts_with('#') {
+            lines.push(raw.to_owned());
+            continue;
+        }
         let trimmed_end = raw.trim_end();
         if let Some(prefix) = trimmed_end.strip_suffix('\\') {
             buf.push_str(prefix);
@@ -258,7 +262,7 @@ fn parse_map(out: &mut ParsedMigration, kitty_mod: &str, raw: &str) {
     if raw_key.is_empty() || action.is_empty() {
         return;
     }
-    if raw_key.contains('>') {
+    if is_key_sequence(raw_key) {
         out.warn(format!(
             "kitty: multi-key map {raw_key:?} cannot be represented as a single Thurm chord"
         ));

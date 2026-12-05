@@ -8,8 +8,6 @@ mod zellij;
 
 use std::collections::BTreeMap;
 
-use thurm_config::{DEFAULT_THEME, builtin_theme};
-
 use super::Tool;
 use super::normalize::{
     is_valid_action, normalize_hex_color, resolve_theme_spec, split_shell_words, validate_setting,
@@ -106,29 +104,10 @@ impl ParsedMigration {
     }
 
     pub fn finalize(&mut self) {
-        if self.palette_slots.iter().any(Option::is_some) {
-            let theme_name = self
-                .settings
-                .get("colors.theme")
-                .and_then(|v| v.as_str())
-                .and_then(|s| s.split(',').next())
-                .map(|s| {
-                    s.strip_prefix("dark:")
-                        .or_else(|| s.strip_prefix("light:"))
-                        .unwrap_or(s)
-                })
-                .unwrap_or(DEFAULT_THEME);
-            let base = builtin_theme(theme_name)
-                .or_else(|| builtin_theme(DEFAULT_THEME))
-                .expect("default theme exists");
-            let palette = self
-                .palette_slots
+        if let Some(last_set) = self.palette_slots.iter().rposition(Option::is_some) {
+            let palette = self.palette_slots[..=last_set]
                 .iter()
-                .enumerate()
-                .map(|(i, slot)| {
-                    slot.clone()
-                        .unwrap_or_else(|| format!("#{:06x}", base.palette[i]))
-                })
+                .map(|slot| slot.clone().unwrap_or_default())
                 .collect();
             self.set_str_list("colors.palette", palette);
         }

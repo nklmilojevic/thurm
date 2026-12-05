@@ -66,8 +66,9 @@ pub fn parse(bytes: &[u8], path_hint: Option<&str>) -> Result<ParsedMigration, S
     let mut out = ParsedMigration::default();
     if bytes.starts_with(b"bplist00") {
         let hint = path_hint.unwrap_or("~/Library/Preferences/com.googlecode.iterm2.plist");
+        let quoted_hint = format!("'{}'", hint.replace('\'', "'\\''"));
         out.warn(format!(
-            "iTerm2 plist is binary (bplist00); convert a copy to XML first: `plutil -convert xml1 -o /tmp/iterm2.xml.plist {hint}` and run `thurm migrate --from iterm2 --path /tmp/iterm2.xml.plist`"
+            "iTerm2 plist is binary (bplist00); convert a copy to XML first: `plutil -convert xml1 -o ~/iterm2.xml.plist {quoted_hint}` and run `thurm migrate --from iterm2 --path ~/iterm2.xml.plist`"
         ));
         return Ok(out);
     }
@@ -589,7 +590,7 @@ fn decode_xml_entities(raw: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp + 1..];
-        if let Some(semi) = rest.find(';') {
+        if let Some(semi) = rest.as_bytes().iter().take(12).position(|&b| b == b';') {
             let entity = &rest[..semi];
             let decoded = match entity {
                 "amp" => Some('&'),
@@ -615,7 +616,6 @@ fn decode_xml_entities(raw: &str) -> String {
             }
         } else {
             out.push('&');
-            break;
         }
     }
     out.push_str(rest);
