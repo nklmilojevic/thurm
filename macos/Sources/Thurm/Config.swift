@@ -294,6 +294,7 @@ final class AppConfig {
     var themePalette = false
     var blendBackgrounds = false
     var displayP3 = false
+    var themeIcons = true
 
     /// What the renderer does to cell colors. The theme palette implies better contrast.
     var colorAdjustments: ColorAdjustments {
@@ -447,6 +448,7 @@ final class AppConfig {
             themePalette = jsonBool(colors["theme_palette"]) ?? themePalette
             blendBackgrounds = jsonBool(colors["blend_backgrounds"]) ?? blendBackgrounds
             displayP3 = jsonBool(colors["display_p3"]) ?? displayP3
+            themeIcons = jsonBool(colors["theme_icons"]) ?? themeIcons
         }
         themeColorsAreDisplayP3 = displayP3
         if let cur = c["cursor"] as? [String: Any] {

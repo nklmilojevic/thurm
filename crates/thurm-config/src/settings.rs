@@ -274,6 +274,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         Kind::Bool,
     ),
     (
+        "colors.theme_icons",
+        "Theme terminal and process icons",
+        Kind::Bool,
+    ),
+    (
         "terminal.scrollback",
         "Scrollback lines",
         Kind::Int(Some((0.0, 10_000_000.0))),

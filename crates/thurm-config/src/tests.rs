@@ -55,6 +55,17 @@ fn update_settings() {
 fn default_config_file_parses() {
     let c = Config::parse(DEFAULT_CONFIG_TOML).unwrap();
     assert_eq!(c.font.size, Config::default().font.size);
+    assert!(c.colors.theme_icons);
+}
+
+#[test]
+fn theme_icons_defaults_true_and_can_be_disabled() {
+    assert!(Config::default().colors.theme_icons);
+    assert!(Config::parse("").unwrap().colors.theme_icons);
+    let disabled = Config::parse("[colors]\ntheme_icons = false\n").unwrap();
+    assert!(!disabled.colors.theme_icons);
+    let edited = with_setting(DEFAULT_CONFIG_TOML, "colors.theme_icons", "false").unwrap();
+    assert!(!Config::parse(&edited).unwrap().colors.theme_icons);
 }
 
 #[test]

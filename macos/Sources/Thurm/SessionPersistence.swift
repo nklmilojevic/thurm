@@ -820,6 +820,7 @@ extension SessionManager {
 
     func applyConfigToUI() {
         FontShaper.invalidateAll()
+        PaneIcon.invalidateCache()
         configGeneration &+= 1
         reconcileTabStyleMode()
         for c in liveControllers {
