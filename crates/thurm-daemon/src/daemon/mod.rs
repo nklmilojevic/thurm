@@ -1110,7 +1110,9 @@ pub struct Client {
     /// Accepts spooled clipboard notifications and reads chunks via
     /// [`thurm_proto::Request::ClipboardReadChunk`] ([`thurm_proto::CAP_CLIP_SPOOL`]).
     pub clip_spool: AtomicBool,
-    /// That client is this daemon's own app (see `ext::peer_is_our_app`): asked before others.
+    /// That client is this daemon's own app (see `ext::peer_is_our_app`), or a desktop app that
+    /// came in over the tailnet through this daemon's own helper (see
+    /// [`Client::came_through_tailnet_helper_with`]): asked before others.
     pub clip_verified: AtomicBool,
     /// Trusted mobile client opted into clipboard copies and queries
     /// ([`thurm_proto::CAP_MOBILE_CLIPBOARD`]).
@@ -1419,6 +1421,21 @@ impl Client {
         let pid = *self.peer_pid.lock();
         pid.and_then(crate::procinfo::controlling_tty)
             .is_some_and(|tty| ttys.contains(&tty))
+    }
+
+    /// Whether this client came in over the tailnet through this daemon's own `thurm-tailnet`
+    /// helper: a Tailscale principal whose socket peer is the helper. Unknown peer: no.
+    pub(super) fn came_through_tailnet_helper_with(
+        &self,
+        is_tailnet_helper: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        let tailscale = self
+            .principal
+            .lock()
+            .as_ref()
+            .is_some_and(|p| p.kind == thurm_proto::PrincipalKind::Tailscale);
+        let pid = *self.peer_pid.lock();
+        tailscale && pid.is_some_and(is_tailnet_helper)
     }
 
     /// Whether this mobile client is a trusted remote/UI connection rather than an arbitrary local
@@ -3145,6 +3162,10 @@ impl Daemon {
         client.is_trusted_mobile_ui_with(ext::unverified_ui_allowed(), |pid| {
             self.tailnet.is_helper_pid(pid)
         })
+    }
+
+    pub(super) fn came_through_tailnet_helper(&self, client: &Client) -> bool {
+        client.came_through_tailnet_helper_with(|pid| self.tailnet.is_helper_pid(pid))
     }
 
     pub(super) fn client_receives_clipboard_copy(&self, c: &Client, verifies: bool) -> bool {

@@ -536,11 +536,15 @@ impl Daemon {
                     client.clip_query.store(true, Ordering::Relaxed);
                 }
                 if ui && !is_mobile {
-                    let verified = client
+                    // This daemon's own app, or a desktop app the tailnet helper let in: the
+                    // helper's socket is not the app's, but the caller is a tailnet identity
+                    // the helper admitted, as for a phone.
+                    let our_app = client
                         .socket
                         .lock()
                         .as_ref()
                         .is_some_and(ext::peer_is_our_app);
+                    let verified = our_app || self.came_through_tailnet_helper(client);
                     client.clip_verified.store(verified, Ordering::Relaxed);
                 }
                 // Plugins' questions go only to a desktop app of this user on this machine:
