@@ -87,25 +87,31 @@ final class ExtensionsTests: XCTestCase {
         let requests = try XCTUnwrap(contract["requests"] as? [[String: Any]]).map { UIQuestion($0)! }
         let replies = try XCTUnwrap(contract["replies"] as? [[String: Any]])
 
-        let (toast, pick, input, confirm) = (requests[0], requests[1], requests[2], requests[3])
+        let (toast, pick, input, confirm, pickOther) = (requests[0], requests[1], requests[2], requests[3], requests[4]);
         XCTAssertEqual(toast.kind, "toast")
         XCTAssertEqual(toast.text, "saved")
         XCTAssertEqual(toast.pane, 4)
         XCTAssertEqual(pick.kind, "pick")
         XCTAssertEqual(pick.title, "Branch")
+        XCTAssertFalse(pick.allowOther)
         XCTAssertEqual(pick.items.map(\.title), ["main", "dev"])
         XCTAssertEqual(pick.items.map(\.detail), ["origin", ""])
+        XCTAssertEqual(pick.items.map(\.combinedSearchText), ["main origin", "dev"])
         XCTAssertEqual(input.placeholder, "name")
         XCTAssertEqual(input.value, "x")
         XCTAssertEqual(confirm.body, "It goes.")
         XCTAssertEqual(confirm.ok, "Delete")
         XCTAssertEqual(confirm.cancel, "Cancel")
+        XCTAssertTrue(pickOther.allowOther)
+        XCTAssertEqual(pickOther.items.map(\.searchText), ["~/notes.md markdown"])
+        XCTAssertEqual(pickOther.items.map(\.combinedSearchText), ["notes.md 12% ~/notes.md markdown"])
 
         let sent: [[String: Any]] = [
             pick.reply(pick.picked(1)),
             input.reply("typed"),
             confirm.reply(true),
             input.reply(NSNull()),
+            pickOther.reply(pickOther.typed("https://example.com")),
         ]
         for (mine, theirs) in zip(sent, replies) {
             // Through JSON, as the daemon gets them.
@@ -609,11 +615,87 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(jsonUInt64(replies[0]["id"]), 104)
         XCTAssertEqual(jsonBool(replies[0]["result"]), true)
     }
+
+    /// Action keywords and descriptions flow into CommandPalette searchText and rank behind title matches.
+    func testActionKeywordsAndDescriptionAreIndexedInCommandPalette() {
+        let ext = Extensions()
+        ext.load(actions: [
+            .init(name: "leaf.open", title: "Open Document", description: "Read files", category: "Leaf",
+                  source: "plugin:leaf", hidden: false, keywords: ["pdf", "epub", "markdown"]),
+            .init(name: "leaf.board", title: "Open Whiteboard", description: "Sketch diagrams", category: "Leaf",
+                  source: "plugin:leaf", hidden: false, keywords: ["excalidraw", "canvas"]),
+        ], bindings: [], appActions: [])
+        let (_, entries) = ext.menuInput(keybindings: [:], commands: [])
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertEqual(entries[0].keywords, ["pdf", "epub", "markdown"])
+        XCTAssertEqual(entries[0].description, "Read files")
+
+        let shell = NSMenu(title: "Shell")
+        let commandsHolder = NSMenuItem(title: "Commands", action: nil, keyEquivalent: "")
+        commandsHolder.submenu = MainMenu.commandsMenu
+        shell.addItem(commandsHolder)
+        let shellHolder = NSMenuItem(title: "Shell", action: nil, keyEquivalent: "")
+        shellHolder.submenu = shell
+        let main = NSMenu(title: "Main")
+        main.addItem(NSMenuItem(title: "App", action: nil, keyEquivalent: ""))
+        main.addItem(shellHolder)
+
+        MainMenu.applyKeys([:], commands: entries, in: main)
+        let target = CommandActionTarget()
+        for sub in MainMenu.commandsMenu.items.compactMap(\.submenu) {
+            for item in sub.items { item.target = target }
+        }
+        let items = CommandPalette.menuCommands(main)
+        let pdfHits = CommandPalette.filterItems(items, query: "epub")
+        XCTAssertEqual(pdfHits.map(\.title), ["Commands: Leaf: Open Document"])
+        let boardHits = CommandPalette.filterItems(items, query: "excalidraw")
+        XCTAssertEqual(boardHits.map(\.title), ["Commands: Leaf: Open Whiteboard"])
+        MainMenu.commandsMenu.removeAllItems()
+    }
+
+    /// `CommandPalette.filterItems` with `onSubmitText` accepts arbitrary typed values even with no matching items.
+    func testPickAllowOtherAppendsAndSubmitsTypedText() {
+        var chosen: [String] = []
+        let items = [
+            CommandPalette.Item(title: "README.md", detail: "10%", searchText: "README.md 10% docs") {
+                chosen.append("picked:README.md")
+            },
+        ]
+        let submit: (String) -> Void = { chosen.append("typed:\($0)") }
+
+        // Empty query adds no fallback row.
+        let initial = CommandPalette.filterItems(items, query: "   ", onSubmitText: submit)
+        XCTAssertEqual(initial.map(\.title), ["README.md"])
+
+        // Unmatched URL shows the fallback row first and invokes onSubmitText.
+        let urlHits = CommandPalette.filterItems(items, query: "https://example.com", onSubmitText: submit)
+        XCTAssertEqual(urlHits.map(\.title), ["https://example.com"])
+        urlHits[0].action()
+        XCTAssertEqual(chosen, ["typed:https://example.com"])
+
+        // Empty item list with allow_other still lets a path be submitted.
+        let emptyListHits = CommandPalette.filterItems([], query: "~/notes.md", onSubmitText: submit)
+        XCTAssertEqual(emptyListHits.map(\.title), ["~/notes.md"])
+        emptyListHits[0].action()
+        XCTAssertEqual(chosen, ["typed:https://example.com", "typed:~/notes.md"])
+
+        // Partial match puts matching item ahead of the typed fallback.
+        let partial = CommandPalette.filterItems(items, query: "READ", onSubmitText: submit)
+        XCTAssertEqual(partial.map(\.title), ["README.md", "READ"])
+
+        // Exact title match does not duplicate the row.
+        let exact = CommandPalette.filterItems(items, query: "README.md", onSubmitText: submit)
+        XCTAssertEqual(exact.map(\.title), ["README.md"])
+    }
 }
 
 private final class PaneActionView: NSView {
     override var acceptsFirstResponder: Bool { true }
     @objc func splitForTest(_ sender: Any?) {}
+}
+
+private final class CommandActionTarget: NSObject {
+    @objc func runUserCommand(_ sender: NSMenuItem) {}
 }
 
 private final class Locked<Value: Sendable>: @unchecked Sendable {

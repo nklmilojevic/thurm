@@ -12,12 +12,23 @@
       ]
     },
     { "kind": "input", "id": 3, "title": "Name?", "placeholder": "name", "value": "x" },
-    { "kind": "confirm", "id": 4, "title": "Sure?", "body": "It goes.", "ok": "Delete", "cancel": "" }
+    { "kind": "confirm", "id": 4, "title": "Sure?", "body": "It goes.", "ok": "Delete", "cancel": "" },
+    {
+      "kind": "pick",
+      "id": 5,
+      "title": "Open",
+      "placeholder": "Filter, or type a path",
+      "allow_other": true,
+      "items": [
+        { "id": "open:/tmp/notes.md", "title": "notes.md", "detail": "12%", "search_text": "~/notes.md markdown" }
+      ]
+    }
   ],
   "replies": [
     { "id": 2, "result": { "index": 1, "id": 7 } },
     { "id": 3, "result": "typed" },
     { "id": 4, "result": true },
-    { "id": 3, "result": null }
+    { "id": 3, "result": null },
+    { "id": 5, "result": { "text": "https://example.com" } }
   ]
 }

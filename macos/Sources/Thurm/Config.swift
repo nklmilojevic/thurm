@@ -146,14 +146,23 @@ struct UserCommand: Equatable, Sendable {
     let name: String
     let key: String
     var title: String = ""
+    var description: String = ""
     /// A submenu of the Commands menu ("Git"); none for "" and "Commands".
     var category: String = ""
     /// Only on its key, not in the menu or the palette.
     var hidden = false
     /// What the action gets on this entry, as JSON (a key bound with arguments).
     var args: String? = nil
+    /// Extra search terms for the command palette (not shown in menus).
+    var keywords: [String] = []
 
     var displayTitle: String { title.isEmpty ? name : title }
+
+    /// Extra text indexed by the command palette (keywords and description).
+    var searchExtras: String {
+        let parts = keywords.filter { !$0.isEmpty } + (description.isEmpty ? [] : [description])
+        return parts.joined(separator: " ")
+    }
 }
 
 /// `colors.display_p3` of the loaded config: theme colors are Display P3 values, as the

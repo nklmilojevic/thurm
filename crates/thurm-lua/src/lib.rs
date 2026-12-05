@@ -517,6 +517,15 @@ impl Engine {
 
         let sh = shared.clone();
         p.set(
+            "remove_action",
+            lua.create_function(move |_, name: String| {
+                sh.borrow_mut().actions.remove(&name);
+                Ok(())
+            })?,
+        )?;
+
+        let sh = shared.clone();
+        p.set(
             "on",
             lua.create_function(move |_, (event, f): (String, Function)| {
                 sh.borrow_mut().handlers.entry(event).or_default().push(f);

@@ -89,6 +89,11 @@ impl Host for FakeHost {
             })),
             "forwards.close" => Ok(json!({ "id": params["id"] })),
             "forwards.list" => Ok(json!([{ "id": 4, "host": "devbox" }])),
+            "ui.pick" if params["title"] == "pick_item" => Ok(json!({ "index": 1, "id": 2 })),
+            "ui.pick" if params["title"] == "pick_text" => {
+                Ok(json!({ "text": "https://example.com" }))
+            }
+            "ui.pick" if params["title"] == "pick_cancel" => Ok(Value::Null),
             // Answered on the runtime's own thread: it is held up meanwhile.
             "ui.toast" if params["text"] == "stall" => {
                 std::thread::sleep(Duration::from_millis(1500));
@@ -1106,4 +1111,447 @@ fn cross_coroutine_ticket_hijack_is_rejected() {
         "{hijack}"
     );
     assert_eq!(slow["result"], json!("ran slowprog"), "{slow}");
+}
+
+#[test]
+fn action_keywords_and_unaction_remove_handler() {
+    let f = fixture();
+    let done = f.rt.load(spec(
+        51,
+        r#"
+        thurm.action{
+            name = "leaf.open",
+            title = "Open Document",
+            keywords = "pdf markdown epub",
+            run = function() return "opened" end,
+        }
+        thurm.action{
+            name = "leaf.play",
+            title = "Read Aloud",
+            keywords = { "tts", "voice" },
+            run = function() return "playing" end,
+        }
+        thurm.action{
+            name = "leaf.stop",
+            run = function() return "stopped" end,
+        }
+        "#,
+        false,
+    ));
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(20)).unwrap(),
+        Ok(Value::Null)
+    );
+
+    let calls = f.host.calls.lock().unwrap().clone();
+    let open_reg = calls
+        .iter()
+        .find(|(m, p)| m == "actions.register" && p["actions"][0]["name"] == "leaf.open")
+        .unwrap();
+    assert_eq!(
+        open_reg.1["actions"][0]["keywords"],
+        json!(["pdf", "markdown", "epub"])
+    );
+    let play_reg = calls
+        .iter()
+        .find(|(m, p)| m == "actions.register" && p["actions"][0]["name"] == "leaf.play")
+        .unwrap();
+    assert_eq!(
+        play_reg.1["actions"][0]["keywords"],
+        json!(["tts", "voice"])
+    );
+
+    // Unregistering via a plugin action drops both the daemon registration and the Lua closure.
+    let done = f.rt.load(spec(
+        52,
+        r#"
+        thurm.action{
+            name = "leaf.cleanup",
+            run = function()
+                thurm.unaction("leaf.open")
+                thurm.unaction({ "leaf.play", "leaf.stop" })
+                return true
+            end,
+        }
+        "#,
+        false,
+    ));
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(20)).unwrap(),
+        Ok(Value::Null)
+    );
+    f.rt.notice(
+        52,
+        notice::ACTION_INVOKE,
+        json!({ "id": 1, "name": "leaf.cleanup", "ctx": {} }),
+    );
+    let res = next(&f, "actions.result");
+    assert_eq!(res["result"], json!(true), "{res}");
+
+    let calls = f.host.calls.lock().unwrap().clone();
+    let unregs: Vec<&Value> = calls
+        .iter()
+        .filter(|(m, _)| m == "actions.unregister")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(
+        unregs,
+        vec![
+            &json!({ "names": ["leaf.open"] }),
+            &json!({ "names": ["leaf.play", "leaf.stop"] }),
+        ]
+    );
+
+    // Unregistering an action owned by the same instance removes its Lua handler too.
+    let done = f.rt.load(spec(
+        53,
+        r#"
+        thurm.action{
+            name = "leaf.temp",
+            run = function()
+                thurm.unaction("leaf.temp")
+                return "once"
+            end,
+        }
+        "#,
+        false,
+    ));
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(20)).unwrap(),
+        Ok(Value::Null)
+    );
+    f.rt.notice(
+        53,
+        notice::ACTION_INVOKE,
+        json!({ "id": 2, "name": "leaf.temp", "ctx": {} }),
+    );
+    let first = next(&f, "actions.result");
+    assert_eq!(first["result"], json!("once"), "{first}");
+    f.rt.notice(
+        53,
+        notice::ACTION_INVOKE,
+        json!({ "id": 3, "name": "leaf.temp", "ctx": {} }),
+    );
+    let second = next(&f, "actions.result");
+    assert!(second["error"].as_str().is_some(), "{second}");
+}
+
+#[test]
+fn ui_pick_supports_allow_other_and_search_text() {
+    let f = fixture();
+    let done = f.rt.load(spec(
+        54,
+        r#"
+        local picked, idx = thurm.ui.pick{
+            title = "pick_item",
+            items = {
+                { title = "a.pdf", detail = "10%", search_text = "/tmp/a.pdf" },
+                { title = "b.md", detail = "20%", search_text = "/tmp/b.md" },
+            },
+            allow_other = true,
+        }
+        local typed, typed_idx = thurm.ui.pick{
+            title = "pick_text",
+            items = {},
+            allow_other = true,
+        }
+        local typed_nil_items, typed_nil_idx = thurm.ui.pick{
+            title = "pick_text",
+            allow_other = true,
+        }
+        local cancelled = thurm.ui.pick{
+            title = "pick_cancel",
+            allow_other = true,
+        }
+        local empty_without_allow = thurm.ui.pick{
+            title = "pick_text",
+            items = {},
+        }
+        return {
+            picked = picked and picked.title,
+            idx = idx,
+            typed = typed,
+            typed_idx_nil = typed_idx == nil,
+            typed_nil_items = typed_nil_items,
+            typed_nil_idx_nil = typed_nil_idx == nil,
+            cancelled_nil = cancelled == nil,
+            empty_nil = empty_without_allow == nil,
+        }
+        "#,
+        true,
+    ));
+    let r = done.recv_timeout(Duration::from_secs(20)).unwrap().unwrap();
+    assert_eq!(
+        r,
+        json!({
+            "picked": "b.md",
+            "idx": 2,
+            "typed": "https://example.com",
+            "typed_idx_nil": true,
+            "typed_nil_items": "https://example.com",
+            "typed_nil_idx_nil": true,
+            "cancelled_nil": true,
+            "empty_nil": true,
+        })
+    );
+    let calls = f.host.calls.lock().unwrap().clone();
+    let picks: Vec<&Value> = calls
+        .iter()
+        .filter(|(m, _)| m == "ui.pick")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(picks.len(), 4);
+    assert_eq!(picks[0]["allow_other"], json!(true));
+    assert_eq!(picks[0]["items"][0]["search_text"], json!("/tmp/a.pdf"));
+    // Empty items with allow_other omits `items` rather than sending an empty JSON object.
+    assert!(picks[1].get("items").is_none(), "{}", picks[1]);
+    assert!(picks[2].get("items").is_none(), "{}", picks[2]);
+}
+
+#[test]
+fn the_leaf_example_manages_dynamic_actions_and_pickers() {
+    struct LeafHost {
+        calls: Mutex<Vec<(String, Value)>>,
+        events: Sender<(String, Value)>,
+        next_pane: std::sync::atomic::AtomicU64,
+        pick_step: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Host for LeafHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            let _ = self.events.send((method.to_owned(), params.clone()));
+            match method {
+                "exec" => {
+                    let argv = params["argv"].as_array().cloned().unwrap_or_default();
+                    let args: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
+                    match args.as_slice() {
+                        ["leaf", "ui"] => {
+                            Ok(json!({ "ok": true, "stdout": "classic\n", "stderr": "" }))
+                        }
+                        ["leaf", "ui", "toggle"] => {
+                            Ok(json!({ "ok": true, "stdout": "Dither UI on.\n", "stderr": "" }))
+                        }
+                        ["leaf", "open", "--list", "/work", "--recent"] => Ok(json!({
+                            "ok": true,
+                            "stdout": serde_json::to_string(&json!({
+                                "kind": "folder",
+                                "dir": "/work",
+                                "title": "/work",
+                                "items": [
+                                    { "id": "dir:/work/docs", "title": "docs/", "subtitle": "/work/docs", "detail": "" },
+                                    { "id": "open:/work/a.pdf", "title": "a.pdf", "subtitle": "/work/a.pdf", "detail": "25%" }
+                                ]
+                            })).unwrap(),
+                            "stderr": ""
+                        })),
+                        ["leaf", "open", "--list", "/work/docs"] => Ok(json!({
+                            "ok": true,
+                            "stdout": serde_json::to_string(&json!({
+                                "kind": "folder",
+                                "dir": "/work/docs",
+                                "title": "/work/docs",
+                                "items": []
+                            })).unwrap(),
+                            "stderr": ""
+                        })),
+                        _ => Ok(json!({ "ok": true, "stdout": "", "stderr": "" })),
+                    }
+                }
+                "ui.pick" => {
+                    // First pick descends into docs/, second submits a free-text URL via allow_other.
+                    let step = self
+                        .pick_step
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if step == 0 {
+                        Ok(json!({ "index": 0, "id": 1 }))
+                    } else {
+                        Ok(json!({ "text": "https://example.com/article" }))
+                    }
+                }
+                "panes.open" => {
+                    let id = self
+                        .next_pane
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(json!({ "pane": id, "shown": true }))
+                }
+                "request" => {
+                    let req = &params["request"];
+                    if req == "ListPanes" {
+                        Ok(json!({ "Panes": [] }))
+                    } else if let Some(pane) = req.get("PaneInfo").and_then(|v| v["pane"].as_u64())
+                    {
+                        match pane {
+                            // Idle shell pane -> floats over exact cells.
+                            1 => Ok(json!({ "PaneInfo": {
+                                "id": 1, "cwd": "/work", "alive": true, "at_prompt": true,
+                                "foreground": { "pid": 10, "name": "zsh", "argv": ["zsh"] },
+                                "size": { "cols": 100, "rows": 30, "cell_width": 8, "cell_height": 16 },
+                                "programs": []
+                            } })),
+                            // Busy editor pane -> splits right.
+                            2 => Ok(json!({ "PaneInfo": {
+                                "id": 2, "cwd": "/work", "alive": true, "at_prompt": false,
+                                "foreground": { "pid": 20, "name": "nvim", "argv": ["nvim"] },
+                                "size": { "cols": 100, "rows": 30, "cell_width": 8, "cell_height": 16 },
+                                "programs": []
+                            } })),
+                            // Active Leaf document reader pane.
+                            3 => Ok(json!({ "PaneInfo": {
+                                "id": 3, "cwd": "/work", "alive": true, "at_prompt": false,
+                                "foreground": { "pid": 30, "name": "leaf", "argv": ["leaf", "open", "a.pdf"] },
+                                "size": { "cols": 100, "rows": 30, "cell_width": 8, "cell_height": 16 },
+                                "programs": [{ "id": "leaf/reader", "state": "idle", "app": "leaf" }]
+                            } })),
+                            _ => Err("no such pane".into()),
+                        }
+                    } else {
+                        Ok(Value::Null)
+                    }
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self
+                .events
+                .send(("report".into(), Value::String(error.into())));
+        }
+    }
+
+    let (tx, rx) = unbounded();
+    let host = Arc::new(LeafHost {
+        calls: Mutex::new(Vec::new()),
+        events: tx,
+        next_pane: std::sync::atomic::AtomicU64::new(10),
+        pick_step: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let next_ev = |method: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (m, p) = rx.recv_deadline(deadline).expect(method);
+            if m == method {
+                return p;
+            }
+        }
+    };
+
+    assert_eq!(
+        rt.load(spec(
+            60,
+            include_str!("../../../examples/plugins/leaf/init.lua"),
+            false,
+        ))
+        .recv_timeout(Duration::from_secs(20))
+        .unwrap(),
+        Ok(Value::Null)
+    );
+
+    // 1. leaf.open browses folder, then accepts a free-text URL via allow_other and floats over idle shell.
+    rt.notice(
+        60,
+        notice::ACTION_INVOKE,
+        json!({ "id": 1, "name": "leaf.open", "ctx": { "pane": 1 } }),
+    );
+    let opened = next_ev("panes.open");
+    assert_eq!(
+        opened["command"],
+        json!(["leaf", "open", "https://example.com/article"])
+    );
+    assert_eq!(opened["float"], json!(true));
+    assert_eq!(
+        opened["cells"],
+        json!({ "cols": 100, "rows": 30, "col": 0, "row": 0 })
+    );
+    let res = next_ev("actions.result");
+    assert_eq!(res["id"], json!(1));
+    assert!(res.get("error").is_none(), "{res}");
+
+    // 2. leaf.diff on a busy pane (nvim) splits right instead of floating over it.
+    rt.notice(
+        60,
+        notice::ACTION_INVOKE,
+        json!({ "id": 2, "name": "leaf.diff", "ctx": { "pane": 2 } }),
+    );
+    let split = next_ev("panes.open");
+    assert_eq!(split["command"], json!(["leaf", "diff"]));
+    assert_eq!(split["split"], json!("right"));
+    assert_eq!(split["target"], json!(2));
+    let res = next_ev("actions.result");
+    assert_eq!(res["id"], json!(2));
+    assert!(res.get("error").is_none(), "{res}");
+
+    // 3. OSC 7501 pane_changed with leaf/reader dynamically registers ask + reading actions and binds ask_key.
+    rt.notice(
+        60,
+        notice::EVENT,
+        json!({
+            "event": "pane_changed",
+            "pane": {
+                "id": 3, "alive": true,
+                "foreground": { "pid": 30, "name": "leaf", "argv": ["leaf"] },
+                "programs": [{ "id": "leaf/reader", "state": "idle", "app": "leaf" }]
+            }
+        }),
+    );
+    let bound = next_ev("keys.bind");
+    assert_eq!(bound["action"], json!("leaf.ask"));
+    assert_eq!(bound["key"], json!("cmd+shift+a"));
+
+    // 4. leaf.play sends F12 + "play\r" to pane 3.
+    rt.notice(
+        60,
+        notice::ACTION_INVOKE,
+        json!({ "id": 3, "name": "leaf.play", "ctx": { "pane": 3 } }),
+    );
+    let res = next_ev("actions.result");
+    assert_eq!(res["id"], json!(3));
+    assert!(res.get("error").is_none(), "{res}");
+    let sent_input = host.calls.lock().unwrap().iter().any(|(m, p)| {
+        m == "request"
+            && p["request"]["Input"]["pane"] == json!(3)
+            && p["request"]["Input"]["data"]
+                == json!(
+                    b"\x1b[24~play\r"
+                        .iter()
+                        .map(|&b| b as u64)
+                        .collect::<Vec<_>>()
+                )
+    });
+    assert!(sent_input, "expected F12 play command sent to pane 3");
+
+    // 5. Closing the reader pane unregisters ask + reading actions and unbinds ask_key.
+    rt.notice(
+        60,
+        notice::EVENT,
+        json!({ "event": "pane_closed", "id": 3 }),
+    );
+    let unbound = next_ev("keys.unbind");
+    assert_eq!(unbound["key"], json!("cmd+shift+a"));
+    let unreg1 = next_ev("actions.unregister");
+    let unreg2 = next_ev("actions.unregister");
+    assert_eq!(unreg1["names"], json!(["leaf.ask"]));
+    assert!(
+        unreg2["names"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("leaf.play"))
+    );
+
+    // 6. leaf.ui toggles title live from Off to ✓ without reload.
+    rt.notice(
+        60,
+        notice::ACTION_INVOKE,
+        json!({ "id": 4, "name": "leaf.ui", "ctx": {} }),
+    );
+    let rereg = next_ev("actions.register");
+    assert_eq!(rereg["actions"][0]["name"], json!("leaf.ui"));
+    assert_eq!(rereg["actions"][0]["title"], json!("Dither UI ✓"));
+    let res = next_ev("actions.result");
+    assert_eq!(res["result"], json!("dither"));
 }

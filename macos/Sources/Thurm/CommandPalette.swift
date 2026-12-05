@@ -70,7 +70,9 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
                       action != #selector(NSWindow.makeKeyAndOrderFront(_:))
                 else { continue }
                 let title = (path + [item.title]).joined(separator: ": ")
-                out.append(Item(title: title, detail: top, shortcut: shortcut(item)) { [weak item] in
+                let extraSearch = (item.representedObject as? [String: String])?["search"] ?? ""
+                let searchText = extraSearch.isEmpty ? title : "\(title) \(extraSearch)"
+                out.append(Item(title: title, detail: top, searchText: searchText, shortcut: shortcut(item)) { [weak item] in
                     guard let item else { return }
                     NSApp.sendAction(action, to: item.target, from: item)
                 })
@@ -112,6 +114,8 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var table: NSTableView?
     private var allItems: [Item] = []
     private var onQuery: ((String) -> Void)?
+    /// Called when the user submits typed text in an `allow_other` picker.
+    private var onSubmitText: ((String) -> Void)?
     /// Called when the palette closes without running an item (Escape, clicking away).
     private var onCancel: (() -> Void)?
     /// The item whose preview ran last, so selecting it again doesn't rerun it.
@@ -126,7 +130,8 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
     // MARK: Showing
 
     func show(items: [Item], over window: NSWindow?, placeholder: String = "Type a command…",
-              footer hint: String? = nil, initialRow: Int = 0, onQuery: ((String) -> Void)? = nil, onCancel: (() -> Void)? = nil) {
+              footer hint: String? = nil, initialRow: Int = 0, onQuery: ((String) -> Void)? = nil,
+              onSubmitText: ((String) -> Void)? = nil, onCancel: (() -> Void)? = nil) {
         cancelIfOpen()
         liveTimer?.invalidate()
         liveTimer = nil
@@ -135,6 +140,7 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         targetWindow = window
         self.onCancel = onCancel
         self.onQuery = onQuery
+        self.onSubmitText = onSubmitText
         previewed = items.indices.contains(initialRow) ? items[initialRow].title : nil
         let panel = self.panel ?? buildPanel()
         applyStyle(placeholder: placeholder, footer: hint)
@@ -173,6 +179,7 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         liveTimer?.invalidate()
         liveTimer = nil
         onQuery = nil
+        onSubmitText = nil
         panel?.orderOut(nil)
     }
 
@@ -334,13 +341,23 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         return 1000 + gaps
     }
 
-    private func applyFilter() {
-        let query = field?.stringValue.trimmingCharacters(in: .whitespaces) ?? ""
-        let scored: [(Int, Int, Item)] = allItems.enumerated().compactMap { entry in
-            guard let s = CommandPalette.score(entry.element.searchText, query) else { return nil }
+    /// Filters and ranks `items` against `query`. When `onSubmitText` is set and `query` is
+    /// non-empty (and not already an exact item title), appends a row that submits `query`.
+    static func filterItems(_ items: [Item], query: String, onSubmitText: ((String) -> Void)? = nil) -> [Item] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let scored: [(Int, Int, Item)] = items.enumerated().compactMap { entry in
+            guard let s = CommandPalette.score(entry.element.searchText, trimmed) else { return nil }
             return (s, entry.offset, entry.element)
         }
-        filtered = scored.sorted { a, b in a.0 != b.0 ? a.0 < b.0 : a.1 < b.1 }.map { $0.2 }
+        var out = scored.sorted { a, b in a.0 != b.0 ? a.0 < b.0 : a.1 < b.1 }.map { $0.2 }
+        if let onSubmitText, !trimmed.isEmpty, !out.contains(where: { $0.title == trimmed }) {
+            out.append(Item(title: trimmed, detail: "Use typed text", action: { onSubmitText(trimmed) }))
+        }
+        return out
+    }
+
+    private func applyFilter() {
+        filtered = CommandPalette.filterItems(allItems, query: field?.stringValue ?? "", onSubmitText: onSubmitText)
         table?.reloadData()
         selectRow(0)
     }

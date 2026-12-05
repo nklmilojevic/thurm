@@ -355,7 +355,7 @@ impl Daemon {
             }
             method::UI_PICK => {
                 let pick: ext::Pick = params(p)?;
-                if pick.items.is_empty() {
+                if pick.items.is_empty() && !pick.allow_other {
                     return Ok(Value::Null);
                 }
                 self.ask_ui(client, |id| ext::UiRequest::Pick { id, pick })

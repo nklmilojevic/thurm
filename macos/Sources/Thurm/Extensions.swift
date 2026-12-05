@@ -10,9 +10,11 @@ final class Extensions {
     struct Action: Equatable, Sendable {
         let name: String
         let title: String
+        var description: String = ""
         let category: String
         let source: String
         let hidden: Bool
+        var keywords: [String] = []
     }
 
     struct Binding: Equatable, Sendable {
@@ -172,9 +174,12 @@ final class Extensions {
             self.refreshFailures = 0
             let actions = (list["actions"] as? [[String: Any]] ?? []).compactMap { a -> Action? in
                 guard let name = jsonString(a["name"]) else { return nil }
+                let keywords = (a["keywords"] as? [Any] ?? []).compactMap(jsonString)
                 return Action(name: name, title: jsonString(a["title"]) ?? "",
+                              description: jsonString(a["description"]) ?? "",
                               category: jsonString(a["category"]) ?? "",
-                              source: jsonString(a["source"]) ?? "", hidden: jsonBool(a["hidden"]) ?? false)
+                              source: jsonString(a["source"]) ?? "", hidden: jsonBool(a["hidden"]) ?? false,
+                              keywords: keywords)
             }
             let bindings = (list["bindings"] as? [[String: Any]] ?? []).compactMap { b -> Binding? in
                 guard let key = jsonString(b["key"]), let action = jsonString(b["action"]) else { return nil }
@@ -332,7 +337,7 @@ final class Extensions {
         let entries = actions
             .filter { !appActions.contains($0.name) && !$0.hidden }
             .map { UserCommand(name: $0.name, key: shownKey[$0.name] ?? "", title: $0.title,
-                               category: $0.category) }
+                               description: $0.description, category: $0.category, keywords: $0.keywords) }
         return (keys, entries + extra)
     }
 
@@ -732,7 +737,7 @@ final class Extensions {
         switch kind {
         case "pick":
             let items = q.items.enumerated().map { index, item in
-                CommandPalette.Item(title: item.title, detail: item.detail) {
+                CommandPalette.Item(title: item.title, detail: item.detail, searchText: item.combinedSearchText) {
                     reply(q.picked(index))
                 }
             }
@@ -755,8 +760,12 @@ final class Extensions {
                     }
                 }
             }
+            let onSubmitText: ((String) -> Void)? = q.allowOther ? { text in
+                reply(q.typed(text))
+            } : nil
             CommandPalette.shared.show(items: items, over: window, placeholder: placeholder,
                                        footer: title.isEmpty || placeholder == title ? nil : title,
+                                       onSubmitText: onSubmitText,
                                        onCancel: { reply(NSNull()) })
         case "input", "confirm":
             let alert = NSAlert()
@@ -826,6 +835,12 @@ struct UIQuestion {
         let detail: String
         /// The plugin's own id for it, any JSON value.
         let id: Any
+        /// Extra searchable text for filtering (not shown in the row).
+        let searchText: String
+
+        var combinedSearchText: String {
+            [title, detail, searchText].filter { !$0.isEmpty }.joined(separator: " ")
+        }
     }
 
     let id: UInt64
@@ -840,6 +855,7 @@ struct UIQuestion {
     let ok: String
     let cancel: String
     let items: [Item]
+    let allowOther: Bool
 
     init?(_ req: [String: Any]) {
         guard let id = jsonUInt64(req["id"]) else { return nil }
@@ -853,9 +869,10 @@ struct UIQuestion {
         body = jsonString(req["body"]) ?? ""
         ok = jsonString(req["ok"]).flatMap { $0.isEmpty ? nil : $0 } ?? "OK"
         cancel = jsonString(req["cancel"]).flatMap { $0.isEmpty ? nil : $0 } ?? "Cancel"
+        allowOther = jsonBool(req["allow_other"]) == true
         items = (req["items"] as? [[String: Any]] ?? []).map {
             Item(title: jsonString($0["title"]) ?? "", detail: jsonString($0["detail"]) ?? "",
-                 id: $0["id"] ?? NSNull())
+                 id: $0["id"] ?? NSNull(), searchText: jsonString($0["search_text"]) ?? "")
         }
     }
 
@@ -868,5 +885,10 @@ struct UIQuestion {
     /// The answer for item `index` picked: its place and the plugin's id for it.
     func picked(_ index: Int) -> [String: Any] {
         ["index": index, "id": items[index].id]
+    }
+
+    /// The answer when `allow_other` is set and the user submitted typed text.
+    func typed(_ text: String) -> [String: Any] {
+        ["text": text]
     }
 }

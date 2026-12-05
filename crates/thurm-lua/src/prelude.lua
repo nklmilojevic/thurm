@@ -47,6 +47,25 @@ end
 
 -- Actions -------------------------------------------------------------------------------------
 
+local function normalize_keywords(kw)
+  if type(kw) == "string" then
+    local out = {}
+    for word in kw:gmatch("%S+") do
+      out[#out + 1] = word
+    end
+    return #out > 0 and out or nil
+  elseif type(kw) == "table" then
+    local out = {}
+    for _, word in ipairs(kw) do
+      if type(word) == "string" and word ~= "" then
+        out[#out + 1] = word
+      end
+    end
+    return #out > 0 and out or nil
+  end
+  return nil
+end
+
 function thurm.action(spec)
   check(type(spec) == "table" and type(spec.name) == "string" and type(spec.run) == "function",
     "usage: thurm.action{ name = \"x.y\", run = function(ctx, args) ... end }")
@@ -57,11 +76,34 @@ function thurm.action(spec)
       description = spec.description,
       category = spec.category,
       hidden = spec.hidden,
+      keywords = normalize_keywords(spec.keywords),
       args = spec.args,
     } },
   })
   -- Only once the daemon took it: a refused name keeps whatever ran before.
   P.set_action(spec.name, spec.run)
+end
+
+function thurm.unaction(names)
+  local list
+  if type(names) == "string" then
+    list = { names }
+  elseif type(names) == "table" then
+    list = {}
+    for i, n in ipairs(names) do
+      check(type(n) == "string", "usage: thurm.unaction(\"x.y\" or { \"x.y\", \"x.z\" })")
+      list[i] = n
+    end
+  else
+    check(false, "usage: thurm.unaction(\"x.y\" or { \"x.y\", \"x.z\" })")
+  end
+  if #list == 0 then
+    return
+  end
+  call("actions.unregister", { names = list })
+  for _, n in ipairs(list) do
+    P.remove_action(n)
+  end
 end
 
 function thurm.run(name, args, pane)
@@ -245,24 +287,42 @@ function thurm.ui.toast(text, pane)
 end
 
 function thurm.ui.pick(opts)
-  check(type(opts) == "table" and type(opts.items) == "table",
+  local allow_other = type(opts) == "table" and opts.allow_other == true
+  check(type(opts) == "table" and (type(opts.items) == "table" or (opts.items == nil and allow_other)),
     "usage: thurm.ui.pick{ title = \"...\", items = { \"a\", { title = \"b\", detail = \"...\" } } }")
+  local raw = opts.items or {}
   local items = {}
-  for i, item in ipairs(opts.items) do
+  for i, item in ipairs(raw) do
     if type(item) == "table" then
-      items[i] = { id = i, title = tostring(item.title or item[1] or i), detail = item.detail or "" }
+      items[i] = {
+        id = i,
+        title = tostring(item.title or item[1] or i),
+        detail = item.detail or "",
+        search_text = item.search_text ~= nil and tostring(item.search_text) or nil,
+      }
     else
       items[i] = { id = i, title = tostring(item) }
     end
   end
-  if #items == 0 then
+  if #items == 0 and not allow_other then
     return nil
   end
-  local r = call("ui.pick", { title = opts.title, placeholder = opts.placeholder, items = items })
+  local r = call("ui.pick", {
+    title = opts.title,
+    placeholder = opts.placeholder,
+    items = #items > 0 and items or nil,
+    allow_other = allow_other or nil,
+  })
   if r == nil then
     return nil
   end
-  return opts.items[r.index + 1], r.index + 1
+  if r.index ~= nil then
+    return raw[r.index + 1], r.index + 1
+  end
+  if r.text ~= nil then
+    return r.text, nil
+  end
+  return nil
 end
 
 function thurm.ui.input(opts)
