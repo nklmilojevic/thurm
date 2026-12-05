@@ -14,6 +14,7 @@
     <header>
       <span class="brand">Thurm</span>
       <span id="status" class="status">connecting</span>
+      <button id="todo-toggle" type="button" hidden aria-expanded="false" aria-controls="todo-drawer" title="Toggle todo checklist">Tasks</button>
     </header>
     <nav id="tabs" aria-label="Tabs"></nav>
     <section id="notices" aria-label="Agent notices"></section>
@@ -24,6 +25,7 @@
     </footer>
   </aside>
   <main id="panes" aria-label="Terminal"></main>
+  <aside id="todo-drawer" aria-label="Todo checklist" hidden></aside>
 </div>
 <div id="banner" hidden></div>
 <textarea id="input" aria-label="Terminal input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>

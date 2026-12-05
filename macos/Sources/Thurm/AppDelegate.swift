@@ -323,6 +323,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.currentController?.tabSplit?.toggleSidebarAnimated()
     }
 
+    /// Cmd+Option+B: collapse or expand the right-side todo inspector drawer of the front window.
+    @objc func toggleTodoInspector(_ sender: Any?) {
+        SessionManager.shared.currentController?.toggleTodoInspector(sender)
+    }
+
     @objc func toggleQuickTerminal(_ sender: Any?) {
         QuickTerminal.shared.toggle()
     }
@@ -371,6 +376,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 return false
             }
             menuItem.title = split.sidebarCollapsed ? "Show Sidebar" : "Hide Sidebar"
+        }
+        if menuItem.action == #selector(toggleTodoInspector(_:)) {
+            guard let ctrl = SessionManager.shared.currentController, !ctrl.isQuick else {
+                menuItem.title = "Show Todo Inspector"
+                return false
+            }
+            menuItem.title = ctrl.isTodoInspectorOpen ? "Hide Todo Inspector" : "Show Todo Inspector"
         }
         if menuItem.action == #selector(toggleSidebarTabs(_:)) {
             menuItem.state = SessionManager.shared.config.sidebarTabs ? .on : .off

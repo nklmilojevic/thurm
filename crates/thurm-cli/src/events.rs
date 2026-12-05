@@ -21,6 +21,8 @@ pub enum Kind {
     ConfigReloaded,
     #[value(name = "LayoutChanged", alias = "layout_changed")]
     LayoutChanged,
+    #[value(name = "TodoChanged", alias = "todo_changed")]
+    TodoChanged,
 }
 
 /// Events not yet written: at most this many, besides one `PaneInfo` per pane.
@@ -121,6 +123,13 @@ fn selected(event: &Event, pane: Option<PaneId>, kinds: &[Kind]) -> bool {
         Event::PaneClosed { pane } => (Kind::PaneClosed, Some(*pane)),
         Event::ConfigReloaded => (Kind::ConfigReloaded, None),
         Event::LayoutChanged => (Kind::LayoutChanged, None),
+        Event::TodoChanged { list, .. } => {
+            let pane_id = match list {
+                thurm_proto::TodoListKey::Pane(id) => Some(*id),
+                thurm_proto::TodoListKey::Named(_) => None,
+            };
+            (Kind::TodoChanged, pane_id)
+        }
         _ => return false,
     };
     let pane_ok = match (pane, id) {

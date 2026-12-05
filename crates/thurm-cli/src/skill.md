@@ -246,6 +246,38 @@ it through `thurm remote forward`, in a pane of its own (it stays in the foregro
 (through git, in its own worktree); committed results come back as
 `refs/remotes/thurm-devbox/agent/NAME`. It changes the user's git remotes, so ask first.
 
+## Live todo checklist
+
+For multi-step tasks (3+ steps, or when the user asks to see your plan or progress), write your
+plan to Thurm's native todo inspector and keep it updated as you work. Each pane gets its own
+list automatically (`$THURM_PANE_ID`), or pass `--list NAME` to share one across panes/subagents.
+
+```sh
+thurm todo set <<'EOF'               # write the plan; prints it back with {#ID} markers
+# Reproduce
+- [~] Run the failing test
+- [ ] Capture the stack trace
+
+# Fix
+- [ ] Guard the nil session
+- [ ] Add a regression test
+EOF
+thurm todo show                      # open the inspector drawer without stealing focus
+thurm todo next                      # finish the active item, start the next pending one
+thurm todo start 4                   # mark item #4 active
+thurm todo done 3 5                  # mark items done (no ID: marks active item done)
+thurm todo add -g Fix "Check edge"   # append to a group (prints the new item's ID)
+thurm todo edit 4 "Updated text"     # edit an item's text
+thurm todo rm 6                      # remove item #6
+thurm todo progress Fix 75           # pin a group's progress ring (or `auto`)
+thurm todo get                       # read back the checklist (including any edits the user made in the UI)
+thurm todo hide                      # close the inspector drawer
+```
+
+`- [ ]` is pending, `- [~]` is active (working on it now), `- [x]` is done. Because the user can
+check off or add items directly in the macOS, iOS, or web inspector, call `thurm todo get` when
+you want to check for human edits.
+
 ## Layout and the app
 
 ```sh

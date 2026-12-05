@@ -5,6 +5,16 @@ import { Input } from "./input";
 import { type Rect, type Tab, leaves, place, tabsOf } from "./layout";
 import { type Notice, addNotice } from "./notices";
 import { PaneView, measure, type DrawMeta, type Metrics } from "./render";
+import {
+  TodoClientStore,
+  fuzzyMatchIndices,
+  todoDisplayLabel,
+  todoGroupProgress,
+  todoStorageKey,
+  todoSummary,
+  type TodoList,
+  type TodoListKey,
+} from "./todos";
 
 declare const __CLOCK_URL__: string;
 
@@ -201,6 +211,11 @@ let sessions = 0;
 
 let conn: Conn;
 let input: Input;
+let todoSupported = false;
+let todoDrawerOpen = false;
+let todoPinnedList: TodoListKey | null = null;
+let todoFilter = "";
+const todoStore = new TodoClientStore();
 
 function banner(text: string | null) {
   const b = $("banner");
@@ -249,6 +264,374 @@ async function hello(h: Hello) {
     .catch(() => {});
   await loadPanes();
   await loadLayout();
+  todoSupported = Array.isArray(h.capabilities) && h.capabilities.includes("todo");
+  syncTodoToggle();
+  if (todoSupported) {
+    void loadTodos();
+  } else {
+    todoStore.clear();
+    setTodoDrawerOpen(false);
+  }
+}
+
+async function loadTodos() {
+  try {
+    const r = (await conn.request("TodoListAll")) as { TodoLists?: TodoList[] };
+    todoStore.setAll(r.TodoLists ?? []);
+    syncTodoToggle();
+    renderTabs();
+    renderTodoDrawer();
+  } catch {
+    // Ignore on disconnect or older daemons.
+  }
+}
+
+function activeTodoListKey(): TodoListKey | null {
+  if (todoPinnedList && !todoStore.get(todoPinnedList)) {
+    todoPinnedList = null;
+  }
+  if (todoPinnedList) return todoPinnedList;
+  if (focusedPane !== null) return { pane: focusedPane };
+  return null;
+}
+
+function syncTodoToggle() {
+  const btn = document.getElementById("todo-toggle");
+  if (!btn) return;
+  btn.hidden = !todoSupported;
+  btn.setAttribute("aria-expanded", String(todoDrawerOpen));
+  const key = activeTodoListKey();
+  const sum = key ? todoSummary(todoStore.get(key)) : null;
+  btn.classList.remove("has-items", "all-done");
+  if (sum && sum.total > 0) {
+    btn.textContent = `✓ ${sum.done}/${sum.total}`;
+    btn.classList.add(sum.done === sum.total ? "all-done" : "has-items");
+  } else {
+    btn.textContent = "Tasks";
+  }
+}
+
+function setTodoDrawerOpen(open: boolean) {
+  todoDrawerOpen = open && todoSupported;
+  const drawer = document.getElementById("todo-drawer");
+  if (drawer) drawer.hidden = !todoDrawerOpen;
+  syncTodoToggle();
+  renderTodoDrawer();
+  if (compatible) showTab();
+}
+
+function mutateTodo(list: TodoListKey, op: unknown) {
+  void conn
+    .request({ TodoMutate: { list, op } })
+    .then((r: any) => {
+      const updated = r?.TodoMutated?.list as TodoList | undefined;
+      if (updated) {
+        todoStore.applyChanged(updated.list, updated);
+        syncTodoToggle();
+        renderTabs();
+        renderTodoDrawer();
+      }
+    })
+    .catch(() => {});
+}
+
+function makeProgressRing(progress: number, done: boolean): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "todo-ring");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("viewBox", "0 0 18 18");
+  svg.setAttribute("aria-hidden", "true");
+  const r = 6.5;
+  const c = 2 * Math.PI * r;
+  const track = document.createElementNS(ns, "circle");
+  track.setAttribute("class", "todo-ring-track");
+  track.setAttribute("cx", "9");
+  track.setAttribute("cy", "9");
+  track.setAttribute("r", String(r));
+  track.setAttribute("stroke-width", "2.2");
+  const fill = document.createElementNS(ns, "circle");
+  fill.setAttribute("class", `todo-ring-fill${done ? " done" : ""}`);
+  fill.setAttribute("cx", "9");
+  fill.setAttribute("cy", "9");
+  fill.setAttribute("r", String(r));
+  fill.setAttribute("stroke-width", "2.2");
+  fill.setAttribute("stroke-dasharray", `${c}`);
+  fill.setAttribute("stroke-dashoffset", `${c * (1 - Math.min(1, Math.max(0, progress)))}`);
+  svg.append(track, fill);
+  return svg;
+}
+
+function renderHighlighted(text: string, matched: Set<number>): DocumentFragment {
+  const frag = document.createDocumentFragment();
+  if (matched.size === 0) {
+    frag.append(document.createTextNode(text));
+    return frag;
+  }
+  const chars = [...text];
+  let runStart = 0;
+  let runMatch = matched.has(0);
+  for (let i = 1; i <= chars.length; i++) {
+    const isMatch = i < chars.length ? matched.has(i) : !runMatch;
+    if (i === chars.length || isMatch !== runMatch) {
+      const slice = chars.slice(runStart, i).join("");
+      if (runMatch) {
+        const mark = document.createElement("mark");
+        mark.textContent = slice;
+        frag.append(mark);
+      } else {
+        frag.append(document.createTextNode(slice));
+      }
+      runStart = i;
+      runMatch = isMatch;
+    }
+  }
+  return frag;
+}
+
+function renderTodoDrawer() {
+  const drawer = document.getElementById("todo-drawer");
+  if (!drawer || !todoDrawerOpen) return;
+  const activeEl = document.activeElement as HTMLElement | null;
+  const prevScrollTop = drawer.querySelector<HTMLElement>(".todo-body")?.scrollTop ?? 0;
+  const focusRestore:
+    | { kind: "id"; id: string }
+    | { kind: "select" }
+    | { kind: "checkbox"; itemId: string }
+    | { kind: "row-btn"; itemId: string; action: string }
+    | null =
+    activeEl && drawer.contains(activeEl)
+      ? activeEl.id === "todo-filter-input" || activeEl.id === "todo-add-input"
+        ? { kind: "id", id: activeEl.id }
+        : activeEl.classList.contains("todo-select")
+          ? { kind: "select" }
+          : activeEl.classList.contains("todo-checkbox") && activeEl.dataset.itemId
+            ? { kind: "checkbox", itemId: activeEl.dataset.itemId }
+            : activeEl.classList.contains("todo-row-btn") && activeEl.dataset.itemId && activeEl.dataset.action
+              ? { kind: "row-btn", itemId: activeEl.dataset.itemId, action: activeEl.dataset.action }
+              : null
+      : null;
+  const prevAddVal = (document.getElementById("todo-add-input") as HTMLInputElement | null)?.value ?? "";
+  drawer.replaceChildren();
+
+  if (todoPinnedList && !todoStore.get(todoPinnedList)) {
+    todoPinnedList = null;
+  }
+  const key = activeTodoListKey();
+  const list = key ? todoStore.get(key) : undefined;
+  const sum = todoSummary(list);
+
+  // Header
+  const head = document.createElement("div");
+  head.className = "todo-head";
+  if (sum && sum.total > 0) head.append(makeProgressRing(sum.progress, sum.done === sum.total));
+
+  const select = document.createElement("select");
+  select.className = "todo-select";
+  select.setAttribute("aria-label", "Select checklist");
+  const followOpt = document.createElement("option");
+  followOpt.value = "__follow__";
+  const paneTitle = focusedPane !== null ? infos.get(focusedPane)?.title || `Pane ${focusedPane}` : "Focused Pane";
+  followOpt.textContent = paneTitle;
+  select.append(followOpt);
+  for (const named of todoStore.namedLists()) {
+    const opt = document.createElement("option");
+    opt.value = todoStorageKey(named.list);
+    const ns = todoSummary(named);
+    opt.textContent = `${todoDisplayLabel(named.list)}${ns ? ` (${ns.done}/${ns.total})` : ""}`;
+    select.append(opt);
+  }
+  select.value = todoPinnedList ? todoStorageKey(todoPinnedList) : "__follow__";
+  select.onchange = () => {
+    if (select.value === "__follow__") todoPinnedList = null;
+    else if (select.value.startsWith("named:")) todoPinnedList = { named: select.value.slice(6) };
+    syncTodoToggle();
+    renderTodoDrawer();
+  };
+  head.append(select);
+
+  if (sum && sum.total > 0) {
+    const count = document.createElement("span");
+    count.className = "todo-count";
+    count.textContent = `${sum.done}/${sum.total}`;
+    head.append(count);
+  }
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "todo-icon-btn";
+  closeBtn.textContent = "×";
+  closeBtn.title = "Hide checklist";
+  closeBtn.onclick = () => setTodoDrawerOpen(false);
+  head.append(closeBtn);
+  drawer.append(head);
+
+  // Filter bar
+  const filterWrap = document.createElement("div");
+  filterWrap.className = "todo-filter-wrap";
+  const filterInput = document.createElement("input");
+  filterInput.id = "todo-filter-input";
+  filterInput.className = "todo-input";
+  filterInput.type = "search";
+  filterInput.placeholder = "Filter tasks…";
+  filterInput.value = todoFilter;
+  filterInput.oninput = () => {
+    todoFilter = filterInput.value;
+    renderTodoDrawer();
+  };
+  filterWrap.append(filterInput);
+  drawer.append(filterWrap);
+
+  // Body
+  const body = document.createElement("div");
+  body.className = "todo-body";
+  if (!list || list.groups.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "todo-empty";
+    empty.textContent = "No tasks yet. Add one below or run `thurm todo set` in this pane.";
+    body.append(empty);
+  } else {
+    let renderedGroups = 0;
+    for (const g of list.groups) {
+      const matchedItems: Array<{ item: (typeof g.items)[number]; indices: Set<number> }> = [];
+      for (const item of g.items) {
+        const idx = fuzzyMatchIndices(todoFilter, item.text);
+        if (idx !== null) matchedItems.push({ item, indices: idx });
+      }
+      if (todoFilter.trim() && matchedItems.length === 0) continue;
+      renderedGroups++;
+
+      const details = document.createElement("details");
+      details.className = "todo-group";
+      details.open = true;
+      if (g.title) {
+        const summary = document.createElement("summary");
+        const prog = todoGroupProgress(g);
+        const allDone = g.items.length > 0 && g.items.every((it) => it.status === "done");
+        summary.append(makeProgressRing(prog, allDone));
+        const gTitle = document.createElement("span");
+        gTitle.className = "todo-group-title";
+        gTitle.textContent = g.title;
+        const gCount = document.createElement("span");
+        gCount.className = "todo-group-count";
+        const doneCount = g.items.filter((it) => it.status === "done").length;
+        gCount.textContent = `${doneCount}/${g.items.length}`;
+        summary.append(gTitle, gCount);
+        details.append(summary);
+      }
+
+      const ul = document.createElement("ul");
+      ul.className = "todo-items";
+      for (const { item, indices } of matchedItems) {
+        const li = document.createElement("li");
+        li.className = `todo-item ${item.status}`;
+        const label = document.createElement("label");
+        label.className = "todo-label";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.className = "todo-checkbox";
+        cb.dataset.itemId = String(item.id);
+        cb.checked = item.status === "done";
+        cb.onchange = () => {
+          if (key) mutateTodo(key, { toggle_item: { id: item.id } });
+        };
+        const txt = document.createElement("span");
+        txt.className = "todo-text";
+        txt.append(renderHighlighted(item.text, indices));
+        label.append(cb, txt);
+        li.append(label);
+
+        const actions = document.createElement("span");
+        actions.className = "todo-row-actions";
+        if (item.status === "pending" && key) {
+          const startBtn = document.createElement("button");
+          startBtn.type = "button";
+          startBtn.className = "todo-row-btn";
+          startBtn.dataset.itemId = String(item.id);
+          startBtn.dataset.action = "start";
+          startBtn.textContent = "▶";
+          startBtn.title = "Start task";
+          startBtn.onclick = () => mutateTodo(key, { set_status: { ids: [item.id], status: "active" } });
+          actions.append(startBtn);
+        }
+        if (key) {
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.className = "todo-row-btn";
+          rmBtn.dataset.itemId = String(item.id);
+          rmBtn.dataset.action = "remove";
+          rmBtn.textContent = "×";
+          rmBtn.title = "Remove task";
+          rmBtn.onclick = () => mutateTodo(key, { remove_items: { ids: [item.id] } });
+          actions.append(rmBtn);
+        }
+        li.append(actions);
+        ul.append(li);
+      }
+      details.append(ul);
+      body.append(details);
+    }
+    if (renderedGroups === 0) {
+      const empty = document.createElement("div");
+      empty.className = "todo-empty";
+      empty.textContent = "No matching items.";
+      body.append(empty);
+    }
+  }
+  drawer.append(body);
+  body.scrollTop = prevScrollTop;
+
+  // Footer add form + Next button
+  if (key) {
+    const form = document.createElement("form");
+    form.className = "todo-footer";
+    const addInput = document.createElement("input");
+    addInput.id = "todo-add-input";
+    addInput.className = "todo-input";
+    addInput.type = "text";
+    addInput.placeholder = "Add task…";
+    addInput.value = prevAddVal;
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const text = addInput.value.trim();
+      if (!text) return;
+      addInput.value = "";
+      mutateTodo(key, { add_item: { group: null, text } });
+    };
+    form.append(addInput);
+    if (sum && sum.active > 0) {
+      const nextBtn = document.createElement("button");
+      nextBtn.type = "button";
+      nextBtn.className = "todo-next-btn";
+      nextBtn.textContent = "Next";
+      nextBtn.title = "Finish active item and start next";
+      nextBtn.onclick = () => mutateTodo(key, "next");
+      form.append(nextBtn);
+    }
+    drawer.append(form);
+  }
+
+  if (focusRestore) {
+    if (focusRestore.kind === "id") {
+      const restore = document.getElementById(focusRestore.id) as HTMLInputElement | null;
+      if (restore) {
+        restore.focus();
+        restore.setSelectionRange(restore.value.length, restore.value.length);
+      }
+    } else if (focusRestore.kind === "select") {
+      drawer.querySelector<HTMLElement>(".todo-select")?.focus();
+    } else if (focusRestore.kind === "checkbox") {
+      drawer
+        .querySelector<HTMLElement>(`.todo-checkbox[data-item-id="${CSS.escape(focusRestore.itemId)}"]`)
+        ?.focus();
+    } else if (focusRestore.kind === "row-btn") {
+      drawer
+        .querySelector<HTMLElement>(
+          `.todo-row-btn[data-item-id="${CSS.escape(focusRestore.itemId)}"][data-action="${CSS.escape(focusRestore.action)}"]`,
+        )
+        ?.focus();
+    }
+  }
 }
 
 /** After a reconnect: the node may serve a newer bundle (the daemon was upgraded). */
@@ -333,6 +716,14 @@ function renderTabs() {
         const meta = document.createElement("span");
         meta.className = "tab-meta";
         meta.textContent = metaParts.join(" · ");
+        b.append(meta);
+      }
+    } else {
+      const todo = todoStore.summaryForPanes(leaves(t.root));
+      if (todo && todo.total > 0) {
+        const meta = document.createElement("span");
+        meta.className = "tab-meta";
+        meta.textContent = `✓ ${todo.done}/${todo.total}`;
         b.append(meta);
       }
     }
@@ -472,6 +863,8 @@ function focusPane(pane: number) {
     document.title = infos.get(pane)?.title || "Thurm";
   }
   renderProgramStatus();
+  syncTodoToggle();
+  renderTodoDrawer();
   input.focus();
 }
 
@@ -573,6 +966,11 @@ function event(ev: Record<string, any> | string) {
   } else if (ev.PaneRead) {
     notices = notices.filter((x) => x.pane !== ev.PaneRead.pane);
     renderNotices();
+  } else if (ev.TodoChanged) {
+    todoStore.applyChanged(ev.TodoChanged.list, ev.TodoChanged.state ?? null);
+    syncTodoToggle();
+    renderTabs();
+    renderTodoDrawer();
   } else if (ev.ClipboardStore) {
     // OSC 52 copy, allowed by the host's osc52 setting before it got here.
     void navigator.clipboard?.writeText(ev.ClipboardStore.text).catch(() => banner("A program copied text, but the browser refused it without a click."));
@@ -661,7 +1059,10 @@ async function main() {
         views.delete(pane);
       }
       focusedPane = null;
+      todoStore.clear();
+      syncTodoToggle();
       renderProgramStatus();
+      renderTodoDrawer();
     }
   });
   input = new Input(
@@ -678,6 +1079,7 @@ async function main() {
   const clock = new Worker(__CLOCK_URL__, { type: "module" });
   clock.onmessage = () => conn.tick();
   clock.postMessage(5000);
+  $("todo-toggle").onclick = () => setTodoDrawerOpen(!todoDrawerOpen);
   $("disconnect").onclick = () => {
     if (conn.open) {
       conn.disconnect();

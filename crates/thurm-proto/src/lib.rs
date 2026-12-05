@@ -13,11 +13,17 @@ pub mod layout;
 pub mod stream;
 pub mod tailnet;
 pub mod template;
+pub mod todo;
 
 use serde::{Deserialize, Serialize};
 
 pub use layout::{FloatingPane, Layout, LayoutNode, SplitDir, TabLayout, WallOrigin, WindowLayout};
 pub use tailnet::{Principal, PrincipalKind, TailscaleStatus};
+pub use todo::{
+    TODO_MAX_GROUPS, TODO_MAX_ITEMS, TODO_MAX_LISTS, TODO_MAX_NAME_BYTES, TODO_MAX_TEXT_BYTES,
+    TODO_MAX_TITLE_BYTES, TodoGroup, TodoItem, TodoList, TodoListKey, TodoOp, TodoStatus,
+    TodoSummary,
+};
 
 /// Bumped whenever the wire format changes incompatibly.
 ///
@@ -101,6 +107,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_GIT_DIFF_SCOPES,
     CAP_PERMISSION_ACTIONS,
     CAP_AGENT_INTERRUPT,
+    CAP_TODO,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -154,6 +161,11 @@ pub const CAP_PERMISSION_ACTIONS: &str = "permission-actions";
 /// The daemon answers [`Request::InterruptAgent`] to interrupt a currently working agent with
 /// its native interrupt key sequence.
 pub const CAP_AGENT_INTERRUPT: &str = "agent-interrupt";
+
+/// Native interactive todo checklists: [`Request::TodoListAll`], [`Request::TodoGet`],
+/// [`Request::TodoSet`], [`Request::TodoMutate`], [`Request::TodoClear`],
+/// [`Event::TodoChanged`], and [`UiCommand::TodoInspector`].
+pub const CAP_TODO: &str = "todo";
 
 /// The daemon answers [`Request::SubscribeAgent`], [`Request::UnsubscribeAgent`] and
 /// [`Request::AgentStreamPage`], and pushes [`Event::AgentStream`] deltas for subscribed panes.
@@ -889,6 +901,32 @@ pub enum Request {
     InterruptAgent {
         pane: PaneId,
     },
+    /// Return every non-empty todo checklist stored on this daemon. Answers
+    /// [`Response::TodoLists`]. Requires [`CAP_TODO`].
+    TodoListAll,
+    /// Return one todo checklist, or `None` when empty/absent. Answers [`Response::TodoList`].
+    /// Requires [`CAP_TODO`].
+    TodoGet {
+        list: TodoListKey,
+    },
+    /// Replace a todo checklist in full (normalizing IDs and bounds). Passing empty `groups`
+    /// clears the list. Answers [`Response::TodoList`]. Requires [`CAP_TODO`].
+    TodoSet {
+        list: TodoListKey,
+        groups: Vec<TodoGroup>,
+        #[serde(default)]
+        next_id: Option<u64>,
+    },
+    /// Apply one atomic mutation to a todo checklist. Answers [`Response::TodoMutated`].
+    /// Requires [`CAP_TODO`].
+    TodoMutate {
+        list: TodoListKey,
+        op: TodoOp,
+    },
+    /// Delete a todo checklist. Answers [`Response::Ok`]. Requires [`CAP_TODO`].
+    TodoClear {
+        list: TodoListKey,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1142,6 +1180,15 @@ pub enum Response {
     PaneTitles(PaneTitles),
     /// Pane list with activity timestamps and preserved shell titles ([`CAP_PANE_TITLES`]).
     PanesWithTitles(Vec<PaneTitles>),
+    /// One todo checklist (or `None` when empty/absent), for [`Request::TodoGet`] / [`Request::TodoSet`].
+    TodoList(Option<TodoList>),
+    /// All non-empty todo checklists on this daemon, for [`Request::TodoListAll`].
+    TodoLists(Vec<TodoList>),
+    /// Result of [`Request::TodoMutate`]: the updated list and the created item ID for `AddItem`.
+    TodoMutated {
+        list: TodoList,
+        added_id: Option<u64>,
+    },
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1410,6 +1457,12 @@ pub enum Event {
     },
     /// Pane state, activity time, and preserved shell title, for clients with [`CAP_PANE_TITLES`].
     PaneTitles(PaneTitles),
+    /// A todo checklist was created, updated, or cleared (`state: None`). Sent only to clients
+    /// with [`CAP_TODO`].
+    TodoChanged {
+        list: TodoListKey,
+        state: Option<TodoList>,
+    },
 }
 
 /// An extended pane snapshot carrying the raw terminal/shell title separately from
@@ -2378,6 +2431,14 @@ pub enum UiCommand {
         minimized: bool,
         place: Option<FloatPlace>,
     },
+    /// Show (`Some(true)`), hide (`Some(false)`), or toggle (`None`) the todo inspector drawer,
+    /// optionally targeting `pane` and/or a specific `list` (e.g. a shared named list). Needs
+    /// [`CAP_TODO`].
+    TodoInspector {
+        pane: Option<PaneId>,
+        list: Option<TodoListKey>,
+        open: Option<bool>,
+    },
 }
 
 /// Where a floating pane goes.
@@ -2435,6 +2496,7 @@ impl UiCommand {
             UiCommand::SwapPanes { a, b } => vec![*a, *b],
             UiCommand::AgentWall { pane, .. } => vec![*pane],
             UiCommand::Float { pane, .. } => vec![*pane],
+            UiCommand::TodoInspector { pane, .. } => pane.iter().copied().collect(),
             _ => Vec::new(),
         }
     }
@@ -2454,7 +2516,13 @@ impl UiCommand {
                 | UiCommand::PlaceFloating { .. }
                 | UiCommand::OpenFloatingMinimized { .. }
                 | UiCommand::MinimizeFloating { .. }
+                | UiCommand::TodoInspector { .. }
         )
+    }
+
+    /// Only UIs with [`CAP_TODO`] carry it out.
+    pub fn needs_todo(&self) -> bool {
+        matches!(self, UiCommand::TodoInspector { .. })
     }
 
     /// Only UIs with [`CAP_AGENT_WALL`] carry it out.

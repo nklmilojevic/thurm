@@ -886,6 +886,7 @@ extension SessionManager {
                 return
             }
             Remotes.shared.markConnected(host)
+            TodoStore.shared.syncAll(host: host)
             let fetched = list.compactMap { PaneInfo(json: $0, host: host) }
             let remoteLayout = self.parseRemoteLayoutResponse(barrier.layoutResp, versioned: versioned)
             self.finishRemoteConnected(host, epoch: epoch, fetched: fetched, remoteLayout: remoteLayout)

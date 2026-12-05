@@ -311,6 +311,75 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private(set) var tabSplit: TabSplitViewController?
     var sidebar: TabSidebarViewController? { tabSplit?.sidebar }
 
+    /// Right-side interactive todo checklist inspector for this window.
+    private(set) lazy var todoInspector: TodoInspectorController = {
+        let vc = TodoInspectorController(focusedPane: focusedPane)
+        vc.onClose = { [weak self] in
+            self?.setTodoInspector(open: false, list: nil, host: nil)
+        }
+        return vc
+    }()
+
+    /// Native-tab mode container split (left: `content`, right: `todoInspector`).
+    private var nativeInspectorSplit: NSSplitView?
+    private var nativeInspectorOpen = false
+
+    var isTodoInspectorOpen: Bool {
+        if let tabSplit { return tabSplit.isInspectorOpen }
+        return nativeInspectorOpen
+    }
+
+    @objc func toggleTodoInspector(_ sender: Any?) {
+        setTodoInspector(open: !isTodoInspectorOpen, list: nil, host: nil)
+    }
+
+    func setTodoInspector(open: Bool?, list: TodoListKey?, host: HostId?) {
+        guard !isQuick else { return }
+        if let list, let host {
+            todoInspector.selectList(host: host, key: list)
+        } else if open == true {
+            todoInspector.updateFocus(focusedPane)
+        }
+        let targetOpen = open ?? !isTodoInspectorOpen
+        if let tabSplit {
+            tabSplit.setInspectorOpen(targetOpen, animated: true)
+            return
+        }
+        guard let window else { return }
+        nativeInspectorOpen = targetOpen
+        if targetOpen {
+            if nativeInspectorSplit == nil {
+                let split = NSSplitView(frame: window.contentLayoutRect)
+                split.isVertical = true
+                split.dividerStyle = .thin
+                split.autoresizingMask = [.width, .height]
+                content.removeFromSuperview()
+                split.addSubview(content)
+                let inspView = todoInspector.view
+                inspView.removeFromSuperview()
+                split.addSubview(inspView)
+                window.contentView = split
+                split.adjustSubviews()
+                let total = split.bounds.width
+                if total > 540 {
+                    split.setPosition(total - 300, ofDividerAt: 0)
+                }
+                nativeInspectorSplit = split
+            }
+        } else if nativeInspectorSplit != nil {
+            todoInspector.view.removeFromSuperview()
+            content.removeFromSuperview()
+            nativeInspectorSplit = nil
+            content.frame = window.contentLayoutRect
+            window.contentView = content
+        }
+        content.needsLayout = true
+    }
+
+    func syncTodoInspectorFocus() {
+        todoInspector.updateFocus(focusedPane)
+    }
+
     // MARK: Multi-tab hosting (single-window sidebar mode)
 
     /// Selects a hosted `TabItem` in place, swapping its `TabContentView` into `tabSplit`.
@@ -324,6 +393,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         syncRemoteOverlays(in: tab)
         syncTabMetadata(tab)
         tabSplit?.setContent(tab.content)
+        syncTodoInspectorFocus()
 
         if focus, let window, let view = tab.content.focusedView,
            !((window.firstResponder as? NSView)?.isDescendant(of: tab.content) ?? false) {
@@ -540,18 +610,32 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             // The sidebar runs under the titlebar; the terminal keeps to the safe area.
             window.styleMask.insert(.fullSizeContentView)
             window.titlebarAppearsTransparent = true
+            let wasOpen = nativeInspectorOpen
+            if let split = nativeInspectorSplit {
+                todoInspector.view.removeFromSuperview()
+                content.removeFromSuperview()
+                split.removeFromSuperview()
+                nativeInspectorSplit = nil
+                nativeInspectorOpen = false
+            }
             content.removeFromSuperview()
-            let split = TabSplitViewController(content: content, width: cfg.sidebarWidth)
+            let split = TabSplitViewController(
+                content: content,
+                width: cfg.sidebarWidth,
+                inspector: isQuick ? nil : todoInspector
+            )
             split.sidebar.controller = self
             window.contentViewController = split
             window.sidebarSplitView = split.splitView
             window.suppressTabBar = true
             window.setFrame(frame, display: true)
             tabSplit = split
+            if wasOpen { split.setInspectorOpen(true, animated: false) }
             window.sidebarCollapsed = split.sidebarCollapsed
             split.sidebar.reload()
         } else {
             let hadSplit = tabSplit != nil
+            let wasOpen = tabSplit?.isInspectorOpen ?? nativeInspectorOpen
             let frame = window.frame
             // Drop the sidebar's toolbar section while its split view still backs it: the
             // titlebar must never have more sections than the window.
@@ -559,17 +643,21 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             window.sidebarSplitView = nil
             if hadSplit {
                 tabSplit?.detachContent()
+                todoInspector.view.removeFromSuperview()
                 window.contentViewController = nil
                 content.removeFromSuperview()
                 tabSplit = nil
                 window.styleMask.remove(.fullSizeContentView)
                 window.titlebarAppearsTransparent = false
             }
-            if window.contentView !== content {
+            if window.contentView !== content && nativeInspectorSplit == nil {
                 content.frame = window.contentLayoutRect
                 window.contentView = content
             }
             if hadSplit { window.setFrame(frame, display: true) }
+            if wasOpen && !nativeInspectorOpen {
+                setTodoInspector(open: true, list: nil, host: nil)
+            }
             if !isQuick, window.tabStrip == nil {
                 let strip = TabStrip()
                 strip.controller = self
@@ -708,6 +796,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     func updateTitle() {
         guard let window = window else { return }
+        syncTodoInspectorFocus()
         let panes = SessionManager.shared.panes
         let config = SessionManager.shared.config
         let info = panes[content.focusedPane]

@@ -82,6 +82,7 @@ extension SessionManager {
         sessionReady = true
         prewarmHiddenWorkspaces()
         TailscaleService.shared.refresh()
+        TodoStore.shared.syncAll(host: localHost)
         syncUiWindowState(force: true)
         saveLayoutNow(force: true)
         focusChanged()
@@ -800,6 +801,7 @@ extension SessionManager {
             if on { config.sidebarUsage.insert(p) } else { config.sidebarUsage.remove(p) }
         }
         applyConfigToUI()
+        TodoStore.shared.bumpTheme()
         UsageLimits.shared.configChanged()
         Core.shared.reloadRemoteEngines()
         Remotes.shared.configChanged()

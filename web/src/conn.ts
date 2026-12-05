@@ -10,6 +10,7 @@ export type Hello = {
   build?: string;
   compatible?: boolean;
   newer?: boolean;
+  capabilities?: string[];
   error?: string;
 };
 export type Incoming =

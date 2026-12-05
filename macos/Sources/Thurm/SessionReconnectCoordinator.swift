@@ -184,6 +184,7 @@ extension SessionManager {
     func handleDisconnect(host: HostId) {
         guard !isTerminating else { return }
         clipboardSpool.cancel(host: host)
+        TodoStore.shared.clearHost(host)
         if host != localHost {
             Remotes.shared.connectionLost(host)
             return

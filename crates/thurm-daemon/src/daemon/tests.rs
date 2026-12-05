@@ -7742,3 +7742,154 @@ fn monitor_recovers_resync_subscriber_on_held_exited_pane() {
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+
+#[test]
+fn todo_requests_events_and_capability_gating() {
+    let dir = test_dir("todo-cap-gating");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Legacy desktop UI without CAP_TODO.
+    let (legacy_ui, legacy_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &legacy_ui,
+            Request::Hello {
+                client: "legacy".into(),
+                version: thurm_proto::PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![thurm_proto::CAP_UI_LAYOUT.into()],
+            },
+        )
+        .unwrap();
+
+    // New desktop UI with CAP_TODO.
+    let (new_ui, new_rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &new_ui,
+            Request::Hello {
+                client: "modern".into(),
+                version: thurm_proto::PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_UI_LAYOUT.into(),
+                    thurm_proto::CAP_TODO.into(),
+                ],
+            },
+        )
+        .unwrap();
+
+    // CLI client sets a pane checklist and mutates it.
+    let (cli, _cli_rx) = daemon.add_client();
+    let list_key = thurm_proto::TodoListKey::Pane(7);
+    let set_resp = daemon
+        .dispatch(
+            &cli,
+            Request::TodoSet {
+                list: list_key.clone(),
+                groups: vec![thurm_proto::TodoGroup {
+                    title: "Plan".into(),
+                    progress: None,
+                    items: vec![
+                        thurm_proto::TodoItem {
+                            id: 0,
+                            text: "Step one".into(),
+                            status: thurm_proto::TodoStatus::Active,
+                        },
+                        thurm_proto::TodoItem {
+                            id: 0,
+                            text: "Step two".into(),
+                            status: thurm_proto::TodoStatus::Pending,
+                        },
+                    ],
+                }],
+                next_id: None,
+            },
+        )
+        .unwrap();
+    let Response::TodoList(Some(created)) = set_resp else {
+        panic!("expected TodoList");
+    };
+    assert_eq!(created.groups[0].items.len(), 2);
+    assert_eq!(created.rev, 1);
+
+    // Modern UI gets Event::TodoChanged; legacy UI gets nothing.
+    match new_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+        ServerMessage::Event(Event::TodoChanged { list, state }) => {
+            assert_eq!(list, list_key);
+            assert_eq!(state.as_ref().map(|l| l.rev), Some(1));
+        }
+        other => panic!("expected TodoChanged, got {other:?}"),
+    }
+    assert!(
+        legacy_rx.try_recv().is_err(),
+        "legacy client without CAP_TODO must not receive Event::TodoChanged"
+    );
+
+    // Mutate via Next -> item 1 done, item 2 active.
+    let mut_resp = daemon
+        .dispatch(
+            &cli,
+            Request::TodoMutate {
+                list: list_key.clone(),
+                op: thurm_proto::TodoOp::Next,
+            },
+        )
+        .unwrap();
+    let Response::TodoMutated { list, added_id } = mut_resp else {
+        panic!("expected TodoMutated");
+    };
+    assert_eq!(added_id, None);
+    assert_eq!(list.groups[0].items[0].status, thurm_proto::TodoStatus::Done);
+    assert_eq!(
+        list.groups[0].items[1].status,
+        thurm_proto::TodoStatus::Active
+    );
+    let _ = new_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    // UiCommand::TodoInspector routes ONLY to CAP_TODO desktop UI.
+    daemon
+        .dispatch(
+            &cli,
+            Request::Ui(thurm_proto::UiCommand::TodoInspector {
+                pane: Some(7),
+                list: None,
+                open: Some(true),
+            }),
+        )
+        .unwrap();
+    match new_rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+        ServerMessage::Event(Event::Ui(thurm_proto::UiCommand::TodoInspector {
+            pane: Some(7),
+            list: None,
+            open: Some(true),
+        })) => {}
+        other => panic!("expected Ui(TodoInspector), got {other:?}"),
+    }
+    assert!(
+        legacy_rx.try_recv().is_err(),
+        "legacy UI without CAP_TODO must not receive UiCommand::TodoInspector"
+    );
+
+    // TodoListAll returns the list; TodoClear removes it.
+    let all = daemon.dispatch(&cli, Request::TodoListAll).unwrap();
+    let Response::TodoLists(lists) = all else {
+        panic!("expected TodoLists");
+    };
+    assert_eq!(lists.len(), 1);
+
+    daemon
+        .dispatch(&cli, Request::TodoClear { list: list_key })
+        .unwrap();
+    let all_after = daemon.dispatch(&cli, Request::TodoListAll).unwrap();
+    assert!(matches!(all_after, Response::TodoLists(v) if v.is_empty()));
+
+    daemon.flush_todos();
+    let _ = std::fs::remove_dir_all(&dir);
+}

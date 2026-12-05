@@ -85,6 +85,7 @@ mod panes;
 mod persistence;
 mod plugins;
 mod terminal_attach;
+mod todos;
 #[cfg(test)]
 mod tests;
 
@@ -1078,6 +1079,9 @@ pub struct Client {
     pub mobile_ext_forwards: AtomicBool,
     /// Hears which ports panes listen on ([`thurm_proto::CAP_PORT_EVENTS`]).
     pub port_events: AtomicBool,
+    /// Understands native todo checklists (`Event::TodoChanged`, `UiCommand::TodoInspector`,
+    /// [`thurm_proto::CAP_TODO`]).
+    pub todo: AtomicBool,
     /// The plugin this client is the daemon's connection for.
     pub plugin: Mutex<Option<String>>,
     /// Removed from the daemon: nothing it asks takes effect any more.
@@ -1165,6 +1169,7 @@ impl Client {
             mobile_ext_ui: AtomicBool::new(false),
             mobile_ext_forwards: AtomicBool::new(false),
             port_events: AtomicBool::new(false),
+            todo: AtomicBool::new(false),
             plugin: Mutex::new(None),
             gone: AtomicBool::new(false),
             exit: parking_lot::ReentrantMutex::new(()),
@@ -1483,12 +1488,14 @@ impl Client {
         let floating_new = cmd.needs_floating_new();
         let floating_place = cmd.needs_floating_place();
         let floating_minimize = cmd.needs_floating_minimize();
+        let todo = cmd.needs_todo();
         self.ui_layout.load(Ordering::Relaxed)
             && (!wall || self.agent_wall.load(Ordering::Relaxed))
             && (!floating || self.floating.load(Ordering::Relaxed))
             && (!floating_new || self.floating_new.load(Ordering::Relaxed))
             && (!floating_place || self.floating_place.load(Ordering::Relaxed))
             && (!floating_minimize || self.floating_minimize.load(Ordering::Relaxed))
+            && (!todo || self.todo.load(Ordering::Relaxed))
     }
 
     /// Whether this mobile client is a trusted remote/UI connection rather than an arbitrary local
@@ -1689,7 +1696,8 @@ fn classify_outbound(
             | Event::ClipboardQuery { .. }
             | Event::ClipboardRequest { .. }
             | Event::Ext { .. }
-            | Event::PortsChanged { .. } => Lane::High,
+            | Event::PortsChanged { .. }
+            | Event::TodoChanged { .. } => Lane::High,
             Event::ClipboardSpoolReady { .. } => Lane::Normal,
             Event::AgentStream(_) | Event::ClipboardStore { .. } | Event::ClipboardWrite { .. } => {
                 Lane::Bulk
@@ -1794,6 +1802,9 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 (false, 64usize.saturating_add(json.len()).max(256))
             }
             Event::Compressed { data } => (false, data.len().max(256)),
+            Event::TodoChanged { state, .. } => {
+                (false, state.as_ref().map_or(256, todo_list_weight))
+            }
             Event::Resized { .. }
             | Event::PaneExited { .. }
             | Event::PaneClosed { .. }
@@ -1950,10 +1961,33 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .max(256),
                 Response::AgentStream(s) => agent_items_weight(&s.items),
                 Response::Compressed { data } => data.len().max(256),
+                Response::TodoList(list) => list.as_ref().map_or(256, todo_list_weight),
+                Response::TodoLists(lists) => {
+                    lists.iter().map(todo_list_weight).sum::<usize>().max(256)
+                }
+                Response::TodoMutated { list, .. } => todo_list_weight(list),
             };
             (false, w)
         }
     }
+}
+
+fn todo_list_weight(list: &thurm_proto::TodoList) -> usize {
+    64usize
+        .saturating_add(
+            list.groups
+                .iter()
+                .map(|g| {
+                    32usize.saturating_add(g.title.len()).saturating_add(
+                        g.items
+                            .iter()
+                            .map(|it| 24usize.saturating_add(it.text.len()))
+                            .sum::<usize>(),
+                    )
+                })
+                .sum::<usize>(),
+        )
+        .max(256)
 }
 
 fn pane_info_weight(info: &PaneInfo) -> usize {
@@ -2797,6 +2831,10 @@ pub struct Daemon {
     /// Files coming in and going out on streams.
     pub transfers: crate::transfer::Transfers,
     pub(super) layout: Mutex<LayoutStore>,
+    todos: Mutex<todos::TodoStore>,
+    todo_save_pending: AtomicBool,
+    todo_save_scheduled: AtomicBool,
+    todo_save_lock: Mutex<()>,
     pub(super) next_pane: AtomicU64,
     pub(super) next_client: AtomicU64,
     pub(super) next_layout: AtomicU64,
@@ -2929,6 +2967,10 @@ impl Daemon {
             // memory-backed one.
             transfers: crate::transfer::Transfers::new(state_dir.join("drops")),
             layout: Mutex::new(LayoutStore::default()),
+            todos: Mutex::new(todos::TodoStore::load(&state_dir)),
+            todo_save_pending: AtomicBool::new(false),
+            todo_save_scheduled: AtomicBool::new(false),
+            todo_save_lock: Mutex::new(()),
             next_pane: AtomicU64::new(1),
             next_client: AtomicU64::new(1),
             next_layout: AtomicU64::new(1),

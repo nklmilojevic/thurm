@@ -106,6 +106,8 @@ extension SessionManager {
         case "ConfigReloaded":
             // A remote daemon's config is its own business.
             if host == localHost { reloadConfig(notifyDaemon: false) }
+        case "TodoChanged":
+            TodoStore.shared.applyEvent(payload, host: host)
         case "Disconnected":
             handleDisconnect(host: host)
         default:
@@ -539,6 +541,19 @@ extension SessionManager {
             guard let a = key("a"), let b = key("b") else { return }
             swapPanes(a, b)
             saveLayoutNow()
+        case "TodoInspector":
+            let pane = key("pane")
+            let list = TodoListKey.decode(d["list"])
+            let open = jsonBool(d["open"])
+            let targetController: TerminalWindowController? =
+                pane.flatMap { tab(for: $0)?.windowController }
+                ?? currentRegularController
+                ?? controllers.first(where: { !$0.isQuick })
+            guard let controller = targetController else { return }
+            if let pane {
+                controller.todoInspector.updateFocus(pane)
+            }
+            controller.setTodoInspector(open: open, list: list, host: list != nil ? daemon : nil)
         default:
             tlog("unknown UI command \(v.name)")
         }

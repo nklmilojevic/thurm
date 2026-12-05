@@ -1082,6 +1082,9 @@ impl Daemon {
             pane.clip_spool.lock().clear();
             self.session_dirty.store(true, Ordering::Relaxed);
             self.broadcast(Event::PaneClosed { pane: pane.id }, false);
+            if !self.stopping.load(Ordering::Relaxed) {
+                self.remove_pane_todo(pane.id);
+            }
         }
         self.state_notify.notify();
     }
@@ -1116,6 +1119,7 @@ impl Daemon {
         drop(st);
         pane.clip_spool.lock().clear();
         self.broadcast(Event::PaneClosed { pane: id }, false);
+        self.remove_pane_todo(id);
         self.state_notify.notify();
         // Spec SHOULD: discard a record when the user closes the terminal on purpose. One save
         // on the monitor's next tick covers every pane of a closed tab.
