@@ -3564,7 +3564,26 @@ thurm.action{
         other => panic!("{other:?}"),
     };
 
-    let (mobile, _) = tailnet_mobile_ext(&env, &[CAP_EXT, CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    // Real mobile clients advertise CAP_MOBILE_EXT_UI without CAP_EXT.
+    let (mobile, mobile_rx) = tailnet_mobile_ext(&env, &[CAP_MOBILE, CAP_MOBILE_EXT_UI]);
+    let listed = call(&mobile, method::ACTIONS_LIST, json!({})).unwrap();
+    assert!(
+        listed["actions"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|item| item["name"] == "mobile.open")),
+        "mobile actions.list should include mobile.open: {listed:?}"
+    );
+
+    // Mobile clients must also receive actions.changed when actions update.
+    call(
+        &desktop,
+        method::ACTIONS_REGISTER,
+        json!({ "actions": [{ "name": "desktop.ping", "title": "Ping" }] }),
+    )
+    .unwrap();
+    let changed = next(&mobile_rx, notice::ACTIONS_CHANGED);
+    assert!(changed.is_object(), "expected actions.changed notice: {changed:?}");
+
     let res = call(
         &mobile,
         method::ACTIONS_RUN,

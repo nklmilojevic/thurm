@@ -1306,7 +1306,7 @@ impl Daemon {
     fn actions_changed(&self) {
         let clients: Vec<_> = self.clients.lock().values().cloned().collect();
         for c in clients {
-            if c.ext.load(Ordering::Relaxed) {
+            if c.ext.load(Ordering::Relaxed) || c.mobile_ext_ui.load(Ordering::Relaxed) {
                 send_ext(&c, notice::ACTIONS_CHANGED, &json!({}));
             }
         }
