@@ -3336,9 +3336,8 @@ impl Daemon {
         self.clients.lock().values().any(|c| c.is_layout_ui())
     }
 
-    /// A [`thurm_proto::CAP_UI_LAYOUT`] command, to the desktop UIs that carry it out. Refused
-    /// when none does, or when an older one shows a pane it changes: that UI would leave the
-    /// pane as it is.
+    /// A [`thurm_proto::CAP_UI_LAYOUT`] command to one specific client, refusing if the client is
+    /// gone or lacks the required layout capability ([`thurm_proto::UI_TOO_OLD`]).
     pub(super) fn send_layout_ui_to(
         &self,
         client: &Client,
@@ -3354,6 +3353,9 @@ impl Daemon {
         Ok(Response::Ok)
     }
 
+    /// A [`thurm_proto::CAP_UI_LAYOUT`] command, to the desktop UIs that carry it out. Refused
+    /// when none does, or when an older one shows a pane it changes: that UI would leave the
+    /// pane as it is.
     pub(super) fn layout_ui(&self, cmd: thurm_proto::UiCommand) -> Result<Response, String> {
         let desktops: Vec<Arc<Client>> = self
             .clients
