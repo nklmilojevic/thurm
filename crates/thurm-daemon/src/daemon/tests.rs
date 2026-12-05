@@ -8088,31 +8088,89 @@ fn idempotency_isolates_principals_and_handles_concurrent_duplicates() {
         ..Default::default()
     });
 
-    // 3. Different mobile devices under the same UID are isolated.
-    let (mob1, _rx5) = daemon.add_client();
-    mob1.mobile.store(true, Ordering::Relaxed);
-    *mob1.principal.lock() = Some(thurm_proto::Principal {
+    // 3. Mobile device attaching/updating `push_device` after first attempt STILL deduplicates
+    // under its verified caller identity (`LocalUid(501)`), rather than splitting cache keys.
+    let (mob, _rx_mob) = daemon.add_client();
+    mob.mobile.store(true, Ordering::Relaxed);
+    *mob.principal.lock() = Some(thurm_proto::Principal {
         kind: thurm_proto::PrincipalKind::Peer,
         uid: Some(501),
         ..Default::default()
     });
-    *mob1.push_device.lock() = Some("device-alpha".into());
 
-    let (mob2, _rx6) = daemon.add_client();
-    mob2.mobile.store(true, Ordering::Relaxed);
-    *mob2.principal.lock() = Some(thurm_proto::Principal {
-        kind: thurm_proto::PrincipalKind::Peer,
-        uid: Some(501),
+    // 4. Tailscale Serve login, valid Tailscale tagged node, invalid tagged nodes (node: None or
+    // blank tags -> fail-closed per connection), and missing principal (principal = None).
+    let (ts_serve_a, _rx5) = daemon.add_client();
+    *ts_serve_a.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        via: Some("serve".into()),
+        login_name: Some("Alice@Example.com".into()),
+        node: Some("laptop".into()),
         ..Default::default()
     });
-    *mob2.push_device.lock() = Some("device-beta".into());
+    let (ts_serve_b, _rx6) = daemon.add_client();
+    *ts_serve_b.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        via: Some("serve".into()),
+        login_name: Some("bob@example.com".into()),
+        node: Some("laptop".into()),
+        ..Default::default()
+    });
+    let (ts_tagged, _rx7) = daemon.add_client();
+    *ts_tagged.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        tags: vec!["tag:dev".into()],
+        node: Some("node-a".into()),
+        ..Default::default()
+    });
+    let (ts_tag_no_node1, _rx8) = daemon.add_client();
+    *ts_tag_no_node1.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        tags: vec!["tag:dev".into()],
+        node: None,
+        ..Default::default()
+    });
+    let (ts_tag_no_node2, _rx9) = daemon.add_client();
+    *ts_tag_no_node2.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        tags: vec!["tag:dev".into()],
+        node: Some("   ".into()),
+        ..Default::default()
+    });
+    let (ts_tag_blank1, _rx10) = daemon.add_client();
+    *ts_tag_blank1.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        tags: vec!["".into()],
+        node: Some("shared-node".into()),
+        ..Default::default()
+    });
+    let (ts_tag_blank2, _rx11) = daemon.add_client();
+    *ts_tag_blank2.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        tags: vec!["   ".into()],
+        node: Some("shared-node".into()),
+        ..Default::default()
+    });
 
-    // 4. Missing identity (principal = None) fails closed per connection.
-    let (anon1, _rx7) = daemon.add_client();
-    let (anon2, _rx8) = daemon.add_client();
+    let (anon1, _rx12) = daemon.add_client();
+    let (anon2, _rx13) = daemon.add_client();
 
     let mut created_ids = Vec::new();
-    for client in [&u1, &u2, &ts1, &ts2, &mob1, &mob2, &anon1, &anon2] {
+    for client in [
+        &u1,
+        &u2,
+        &ts1,
+        &ts2,
+        &ts_serve_a,
+        &ts_serve_b,
+        &ts_tagged,
+        &ts_tag_no_node1,
+        &ts_tag_no_node2,
+        &ts_tag_blank1,
+        &ts_tag_blank2,
+        &anon1,
+        &anon2,
+    ] {
         let Response::PaneCreated { pane } = daemon
             .dispatch(
                 client,
@@ -8128,7 +8186,47 @@ fn idempotency_isolates_principals_and_handles_concurrent_duplicates() {
         created_ids.push(pane);
     }
     let unique: HashSet<PaneId> = created_ids.iter().copied().collect();
-    assert_eq!(unique.len(), 8, "every distinct caller must get its own pane");
+    assert_eq!(unique.len(), 13, "every distinct caller must get its own pane");
+
+    // `mob` shares LocalUid(501) with `u1`: retrying after setting `push_device` and rotating
+    // the mobile viewport (`size`) must still return `u1`'s pane ID!
+    *mob.push_device.lock() = Some("device-alpha".into());
+    let mut rotated_req = base_req();
+    rotated_req.size = PaneSize {
+        cols: 42,
+        rows: 55,
+        ..Default::default()
+    };
+    let Response::PaneCreated { pane: mob_retry } = daemon
+        .dispatch(
+            &mob,
+            Request::CreatePaneIdempotent {
+                pane: rotated_req,
+                idempotency_key: Some("shared-key".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected PaneCreated");
+    };
+    assert_eq!(mob_retry, created_ids[0]);
+
+    // Reusing the same idempotency_key with different CreatePane parameters must error cleanly.
+    let mut changed_req = base_req();
+    changed_req.command = Some(vec!["sh".into(), "-c".into(), "sleep 9".into()]);
+    let mismatch_err = daemon
+        .dispatch(
+            &u1,
+            Request::CreatePaneIdempotent {
+                pane: changed_req,
+                idempotency_key: Some("shared-key".into()),
+            },
+        )
+        .unwrap_err();
+    assert!(
+        mismatch_err.contains("different CreatePane parameters"),
+        "{mismatch_err}"
+    );
 
     // 5. Concurrent duplicate requests from the same principal (two connections of uid 501)
     // coalesce to a single pane creation.
@@ -8164,7 +8262,7 @@ fn idempotency_isolates_principals_and_handles_concurrent_duplicates() {
     let p_a = handles.pop().unwrap().join().unwrap();
     let p_b = handles.pop().unwrap().join().unwrap();
     assert_eq!(p_a, p_b);
-    assert_eq!(daemon.all_panes().len(), 9);
+    assert_eq!(daemon.all_panes().len(), 14);
 
     for id in daemon.all_panes().into_iter().map(|p| p.id) {
         daemon.close_pane(id);
@@ -8291,9 +8389,10 @@ fn subscriber_queue_overflow_emits_event_dropped_without_stalling_broadcaster() 
         Event::EventDropped { count: 6 }
     ));
 
-    // Coalescing across multiple waves before draining EventDropped:
-    // Fill capacity (4), drop 3, pop 1 (injects EventDropped(3) into queue), fill 1 more, drop 2,
-    // pop 1 (coalesces 2 into existing EventDropped -> count: 5!).
+    // Coalescing across multiple waves while pre-drop droppable events are still queued:
+    // Fill capacity (4), drop 3 (`dropped_events = 3`), pop 1 (3 pre-drop bells still queued,
+    // so EventDropped is NOT injected yet!), broadcast 3 more -> all 3 drop (`dropped_events = 6`),
+    // then draining pops bells 12, 13, 14 strictly BEFORE EventDropped { count: 6 }.
     for i in 11..=17u64 {
         daemon.broadcast(Event::Bell { pane: i }, false);
     }
@@ -8306,19 +8405,194 @@ fn subscriber_queue_overflow_emits_event_dropped_without_stalling_broadcaster() 
     while let Some(ev) = drain_one(&slow, &slow_rx) {
         wave2.push(ev);
     }
-    let dropped_events: Vec<u64> = wave2
-        .iter()
-        .filter_map(|e| match e {
-            Event::EventDropped { count } => Some(*count),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(dropped_events, vec![5], "{wave2:?}");
+    assert_eq!(wave2.len(), 4, "{wave2:?}");
+    for (idx, ev) in wave2[..3].iter().enumerate() {
+        assert!(
+            matches!(ev, Event::Bell { pane } if *pane == idx as u64 + 12),
+            "expected Bell({}), got {ev:?}",
+            idx + 12
+        );
+    }
+    assert!(
+        matches!(wave2[3], Event::EventDropped { count: 6 }),
+        "{wave2:?}"
+    );
 
     // Accounting stays balanced after draining.
     assert_eq!(slow.non_output_msgs.load(Ordering::Relaxed), 0);
     assert_eq!(slow.non_output_queued.load(Ordering::Relaxed), 0);
     assert_eq!(slow.unflushed.load(Ordering::Relaxed), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn droppable_event_allowlist_ordering_clamping_and_no_eviction_on_drop() {
+    use thurm_proto::ext::notice;
+
+    let ext_ev = |name: &str| {
+        ServerMessage::Event(Event::Ext {
+            name: name.into(),
+            payload: String::new(),
+        })
+    };
+    // Allowlisted droppable events:
+    for droppable in [
+        ServerMessage::Event(Event::Bell { pane: 1 }),
+        ServerMessage::Event(Event::PortsChanged {
+            pane: 1,
+            ports: vec![],
+            complete: true,
+            initial: false,
+        }),
+        ServerMessage::Event(Event::TodoChanged {
+            list: thurm_proto::TodoListKey::Pane(1),
+            state: None,
+        }),
+        ServerMessage::Event(Event::LayoutChanged),
+        ServerMessage::Event(Event::ConfigReloaded),
+        ServerMessage::Event(Event::TailscaleStatusChanged(
+            thurm_proto::TailscaleStatus::default(),
+        )),
+        ext_ev(notice::EVENT),
+        ext_ev(notice::SCRIPT_LOG),
+        ext_ev(notice::ACTIONS_CHANGED),
+        ext_ev(notice::PLUGINS_CHANGED),
+    ] {
+        assert!(is_droppable_event(&droppable), "expected droppable: {droppable:?}");
+    }
+    // Critical RPC / lifecycle / terminal events MUST NEVER be dropped:
+    for non_droppable in [
+        ext_ev(notice::UI_REQUEST),
+        ext_ev(notice::UI_CANCEL),
+        ext_ev(notice::ACTION_INVOKE),
+        ext_ev("com.example.custom-rpc"),
+        ServerMessage::Event(Event::SizeOwner {
+            pane: 1,
+            yours: true,
+        }),
+        ServerMessage::Event(Event::PaneClosed { pane: 1 }),
+        ServerMessage::Event(Event::Compressed {
+            data: vec![1, 2, 3],
+        }),
+        ServerMessage::Event(Event::Attach {
+            pane: 1,
+            size: PaneSize::default(),
+            state: vec![],
+        }),
+        ServerMessage::Event(Event::Resized {
+            pane: 1,
+            size: PaneSize::default(),
+        }),
+        ServerMessage::Event(Event::EventDropped { count: 1 }),
+        ServerMessage::Response {
+            id: 1,
+            result: Ok(Response::Ok),
+        },
+    ] {
+        assert!(
+            !is_droppable_event(&non_droppable),
+            "must NOT drop critical message: {non_droppable:?}"
+        );
+    }
+
+    let dir = test_dir("event-dropped-order-cap");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // 1. max_queued_events(0) clamps safely to >= 1 instead of wedging/dropping everything.
+    let (clamped, clamped_rx) = daemon.add_client();
+    clamped.set_max_queued_events(0);
+    clamped.send(ServerMessage::Event(Event::Bell { pane: 1 }));
+    clamped.send(ServerMessage::Event(Event::Bell { pane: 2 }));
+    let mut batch = Vec::new();
+    assert!(clamped_rx.pop_batch(&mut batch, 8));
+    assert_eq!(batch.len(), 2, "{batch:?}");
+    assert!(matches!(batch[0], ServerMessage::Event(Event::Bell { pane: 1 })));
+    assert!(matches!(
+        batch[1],
+        ServerMessage::Event(Event::EventDropped { count: 1 })
+    ));
+    for m in &batch {
+        clamped.mark_written(m);
+    }
+
+    // 2. max_queued_events > CLIENT_HIGH_BURST_FRAMES (24 > 16): EventDropped arrives strictly
+    // AFTER all 24 pre-drop Lane::High bells!
+    let (burst, burst_rx) = daemon.add_client();
+    burst.set_max_queued_events(24);
+    for i in 1..=30u64 {
+        burst.send(ServerMessage::Event(Event::Bell { pane: i }));
+    }
+    let mut delivered = Vec::new();
+    burst_rx.pop_batch(&mut delivered, 64);
+    assert_eq!(delivered.len(), 25, "{delivered:?}");
+    for (idx, msg) in delivered[..24].iter().enumerate() {
+        assert!(
+            matches!(msg, ServerMessage::Event(Event::Bell { pane }) if *pane == idx as u64 + 1),
+            "expected Bell({}), got {msg:?}",
+            idx + 1
+        );
+    }
+    assert!(
+        matches!(
+            delivered[24],
+            ServerMessage::Event(Event::EventDropped { count: 6 })
+        ),
+        "{delivered:?}"
+    );
+    for m in &delivered {
+        burst.mark_written(m);
+    }
+
+    // 3. Critical non-droppable messages (e.g. PaneClosed) still bypass the droppable event cap,
+    // dropped droppable events NEVER trigger slow-reader eviction, and queued EventDropped weight
+    // is accounted for in `exceeded` when critical messages arrive.
+    let (tight, tight_rx) = daemon.add_client();
+    tight.set_max_non_output_bytes(5 * 256);
+    tight.set_max_queued_events(3);
+    for i in 1..=10u64 {
+        tight.send(ServerMessage::Event(Event::Bell { pane: i }));
+    }
+    assert!(
+        !tight.evicted.load(Ordering::Acquire),
+        "dropping droppable events must never trigger slow-reader eviction"
+    );
+    tight.send(ServerMessage::Event(Event::PaneClosed { pane: 99 }));
+    assert!(!tight.evicted.load(Ordering::Acquire));
+
+    let mut tight_msgs = Vec::new();
+    while let Ok(msg) = tight_rx.try_recv() {
+        tight.mark_written(&msg);
+        tight_msgs.push(msg);
+    }
+    // 3 queued bells, PaneClosed, then EventDropped(7) at tail.
+    assert_eq!(tight_msgs.len(), 5, "{tight_msgs:?}");
+    assert!(matches!(
+        tight_msgs[3],
+        ServerMessage::Event(Event::PaneClosed { pane: 99 })
+    ));
+    assert!(matches!(
+        tight_msgs[4],
+        ServerMessage::Event(Event::EventDropped { count: 7 })
+    ));
+
+    // Pending EventDropped weight (256B) is counted toward `max_non_output_bytes` on non-droppable sends:
+    // headroom 3*256 fits 2 bells (512B) + dropped_events (256B) across arbitrarily many drops,
+    // and then a 256B non-droppable message crosses 3*256 (512 + 256 + 256 > 768) cleanly.
+    let (capped, _capped_rx) = daemon.add_client();
+    capped.set_max_non_output_bytes(3 * 256);
+    capped.set_max_queued_events(2);
+    for i in 1..=10u64 {
+        capped.send(ServerMessage::Event(Event::Bell { pane: i }));
+    }
+    assert!(!capped.evicted.load(Ordering::Acquire));
+    capped.send(ServerMessage::Event(Event::PaneClosed { pane: 100 }));
+    assert!(capped.evicted.load(Ordering::Acquire));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -8335,25 +8609,14 @@ fn subscriber_overflow_delivers_event_dropped_over_unix_socket() {
         Arc::new(AtomicBool::new(false)),
     );
 
-    let (server_end, _) = {
-        let s = std::os::unix::net::UnixStream::connect(&sock);
-        let accepted = listener.accept();
-        (accepted.unwrap().0, s.unwrap())
-    };
-    let _ = std::fs::remove_file(&sock);
-    let _ = server_end;
-
-    // Bind fresh listener + client with real writer thread and low event cap.
-    let sock2 = dir.join("s2.sock");
-    let listener2 = std::os::unix::net::UnixListener::bind(&sock2).unwrap();
     let daemon_srv = daemon.clone();
     let srv = std::thread::spawn(move || {
-        let (stream, _) = listener2.accept().unwrap();
+        let (stream, _) = listener.accept().unwrap();
         crate::server::serve_one_for_test(daemon_srv, stream);
     });
 
     let (ev_tx, ev_rx) = crossbeam_channel::unbounded();
-    let client_stream = std::os::unix::net::UnixStream::connect(&sock2).unwrap();
+    let client_stream = std::os::unix::net::UnixStream::connect(&sock).unwrap();
     let client = thurm_client::Client::from_stream(
         client_stream,
         "ui",
@@ -8366,7 +8629,6 @@ fn subscriber_overflow_delivers_event_dropped_over_unix_socket() {
     )
     .unwrap();
 
-    // Wait for client registration, set cap=2, and drop 3 events while queue holds 2.
     let srv_client = daemon
         .clients
         .lock()
@@ -8376,44 +8638,24 @@ fn subscriber_overflow_delivers_event_dropped_over_unix_socket() {
         .expect("registered client");
     srv_client.set_max_queued_events(2);
 
-    // Pause writer delivery via lanes lock while flooding 5 events, then release!
-    {
-        let mut lanes = srv_client.queue.lanes.lock();
-        for i in 1..=5u64 {
-            let msg = ServerMessage::Event(Event::Bell { pane: i });
-            let is_droppable = is_droppable_event(&msg);
-            if is_droppable && lanes.queued_droppable_events >= 2 {
-                lanes.dropped_events += 1;
-            } else {
-                srv_client.non_output_queued.fetch_add(256, Ordering::Relaxed);
-                srv_client.non_output_msgs.fetch_add(1, Ordering::Relaxed);
-                srv_client.unflushed.fetch_add(1, Ordering::AcqRel);
-                lanes.push(
-                    Lane::High,
-                    QueuedMsg {
-                        msg,
-                        is_output: false,
-                        is_droppable_event: is_droppable,
-                        weight: 256,
-                        bulk_pane: None,
-                    },
-                );
-            }
-        }
-        srv_client.queue.cv.notify_one();
+    // Deterministically pause the socket writer so real `daemon.broadcast` hits the cap.
+    srv_client.set_writer_paused_for_test(true);
+    for i in 1..=5u64 {
+        daemon.broadcast(Event::Bell { pane: i }, false);
     }
+    srv_client.set_writer_paused_for_test(false);
 
-    let mut got_dropped = None;
+    let mut received = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if let Ok(ev) = ev_rx.recv_timeout(Duration::from_millis(100))
-            && let Event::EventDropped { count } = ev
-        {
-            got_dropped = Some(count);
-            break;
+    while received.len() < 3 && Instant::now() < deadline {
+        if let Ok(ev) = ev_rx.recv_timeout(Duration::from_millis(200)) {
+            received.push(ev);
         }
     }
-    assert_eq!(got_dropped, Some(3));
+    assert_eq!(received.len(), 3, "{received:?}");
+    assert!(matches!(received[0], Event::Bell { pane: 1 }));
+    assert!(matches!(received[1], Event::Bell { pane: 2 }));
+    assert!(matches!(received[2], Event::EventDropped { count: 3 }));
 
     drop(client);
     srv.join().unwrap();

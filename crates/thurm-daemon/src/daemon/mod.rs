@@ -671,6 +671,7 @@ struct SendLanes {
     non_output_msgs: usize,
     queued_droppable_events: usize,
     dropped_events: u64,
+    has_queued_event_dropped: bool,
     high_run_frames: usize,
     high_run_bytes: usize,
     normal_run_frames: usize,
@@ -696,6 +697,7 @@ impl SendLanes {
         self.non_output_msgs = 0;
         self.queued_droppable_events = 0;
         self.dropped_events = 0;
+        self.has_queued_event_dropped = false;
         self.high_run_frames = 0;
         self.high_run_bytes = 0;
         self.normal_run_frames = 0;
@@ -830,6 +832,9 @@ impl SendLanes {
         if item.is_droppable_event {
             self.queued_droppable_events = self.queued_droppable_events.saturating_sub(1);
         }
+        if matches!(item.msg, ServerMessage::Event(Event::EventDropped { .. })) {
+            self.has_queued_event_dropped = false;
+        }
         if let Some(pane) = item.bulk_pane
             && let Some(count) = self.bulk_pane_counts.get_mut(&pane)
         {
@@ -842,6 +847,8 @@ impl SendLanes {
     }
 }
 
+const EVENT_DROPPED_WEIGHT: usize = 256;
+
 pub(super) struct ClientSendQueue {
     lanes: Mutex<SendLanes>,
     cv: Condvar,
@@ -849,6 +856,10 @@ pub(super) struct ClientSendQueue {
     non_output_msgs: Arc<AtomicUsize>,
     unflushed: Arc<AtomicUsize>,
     max_queued_events: Arc<AtomicUsize>,
+    #[cfg(test)]
+    test_paused_flag: AtomicBool,
+    #[cfg(test)]
+    test_paused: (Mutex<bool>, Condvar),
 }
 
 impl ClientSendQueue {
@@ -860,32 +871,33 @@ impl ClientSendQueue {
             non_output_msgs: Arc::new(AtomicUsize::new(0)),
             unflushed: Arc::new(AtomicUsize::new(0)),
             max_queued_events: Arc::new(AtomicUsize::new(DEFAULT_MAX_QUEUED_EVENTS)),
+            #[cfg(test)]
+            test_paused_flag: AtomicBool::new(false),
+            #[cfg(test)]
+            test_paused: (Mutex::new(false), Condvar::new()),
         })
     }
 
     fn enqueue_dropped_locked(&self, lanes: &mut SendLanes) {
+        if lanes.has_queued_event_dropped {
+            return;
+        }
         let count = std::mem::take(&mut lanes.dropped_events);
         if count == 0 {
             return;
         }
-        for queued in lanes.normal.iter_mut().rev() {
-            if let ServerMessage::Event(Event::EventDropped { count: prev }) = &mut queued.msg {
-                *prev = prev.saturating_add(count);
-                return;
-            }
-        }
-        const DROPPED_WEIGHT: usize = 256;
         self.non_output_queued
-            .fetch_add(DROPPED_WEIGHT, Ordering::Relaxed);
+            .fetch_add(EVENT_DROPPED_WEIGHT, Ordering::Relaxed);
         self.non_output_msgs.fetch_add(1, Ordering::Relaxed);
         self.unflushed.fetch_add(1, Ordering::AcqRel);
+        lanes.has_queued_event_dropped = true;
         lanes.push(
             Lane::Normal,
             QueuedMsg {
                 msg: ServerMessage::Event(Event::EventDropped { count }),
                 is_output: false,
                 is_droppable_event: false,
-                weight: DROPPED_WEIGHT,
+                weight: EVENT_DROPPED_WEIGHT,
                 bulk_pane: None,
             },
         );
@@ -894,19 +906,32 @@ impl ClientSendQueue {
     fn pop_next_tracked(&self, lanes: &mut SendLanes) -> Option<(Lane, usize, ServerMessage)> {
         let popped = lanes.pop_next_tracked();
         if popped.is_some() {
-            if lanes.dropped_events > 0 {
-                let max_events = self.max_queued_events.load(Ordering::Relaxed);
-                if lanes.queued_droppable_events < max_events || lanes.is_empty() {
-                    self.enqueue_dropped_locked(lanes);
-                }
+            if lanes.dropped_events > 0
+                && lanes.queued_droppable_events == 0
+                && !lanes.has_queued_event_dropped
+            {
+                self.enqueue_dropped_locked(lanes);
             }
             return popped;
         }
-        if lanes.dropped_events > 0 {
+        if lanes.dropped_events > 0 && !lanes.has_queued_event_dropped {
             self.enqueue_dropped_locked(lanes);
             return lanes.pop_next_tracked();
         }
         None
+    }
+
+    #[cfg(test)]
+    fn wait_while_paused(&self, lanes: &mut parking_lot::MutexGuard<'_, SendLanes>) {
+        if !self.test_paused_flag.load(Ordering::Acquire) {
+            return;
+        }
+        parking_lot::MutexGuard::unlocked(lanes, || {
+            let mut paused = self.test_paused.0.lock();
+            while *paused {
+                self.test_paused.1.wait(&mut paused);
+            }
+        });
     }
 
     fn close_graceful(&self) {
@@ -1036,6 +1061,8 @@ impl ClientReceiver {
         out.clear();
         let mut lanes = self.queue.lanes.lock();
         loop {
+            #[cfg(test)]
+            self.queue.wait_while_paused(&mut lanes);
             if let Some((lane, weight, first)) = self.queue.pop_next_tracked(&mut lanes) {
                 let mut bulk_bytes = if lane == Lane::Bulk { weight } else { 0 };
                 out.push(first);
@@ -1293,7 +1320,18 @@ impl Client {
     #[cfg(test)]
     #[doc(hidden)]
     pub fn set_max_queued_events(&self, max: usize) {
-        self.max_queued_events.store(max, Ordering::Relaxed);
+        self.max_queued_events.store(max.max(1), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    #[doc(hidden)]
+    pub fn set_writer_paused_for_test(&self, paused: bool) {
+        self.queue.test_paused_flag.store(paused, Ordering::Release);
+        let mut guard = self.queue.test_paused.0.lock();
+        *guard = paused;
+        if !paused {
+            self.queue.test_paused.1.notify_all();
+        }
     }
 
     pub(super) fn set_focus(&self, pane: PaneId, focused: bool) {
@@ -1436,50 +1474,73 @@ impl Client {
             }
             let max_non_out = self.max_non_output_bytes.load(Ordering::Relaxed);
             let max_total = self.max_total_bytes.load(Ordering::Relaxed);
-            let max_events = self.max_queued_events.load(Ordering::Relaxed);
-            let exceeded = (!is_output
-                && (lanes.non_output_bytes.saturating_add(weight) > max_non_out
-                    || lanes.non_output_msgs >= MAX_CLIENT_NON_OUTPUT_MSGS))
-                || lanes
-                    .output_bytes
-                    .saturating_add(lanes.non_output_bytes)
-                    .saturating_add(weight)
-                    > max_total;
-            if exceeded {
-                let drained = lanes.clear_all();
-                self.queue.cv.notify_all();
-                Some(drained)
-            } else if is_droppable_event && lanes.queued_droppable_events >= max_events {
+            let max_events = self.max_queued_events.load(Ordering::Relaxed).max(1);
+            if is_droppable_event
+                && (lanes.queued_droppable_events >= max_events
+                    || (lanes.dropped_events > 0 && lanes.queued_droppable_events > 0))
+            {
                 lanes.dropped_events = lanes.dropped_events.saturating_add(1);
-                None
-            } else {
-                let was_empty = lanes.is_empty();
-                if lanes.dropped_events > 0 && lanes.queued_droppable_events < max_events {
-                    self.queue.enqueue_dropped_locked(&mut lanes);
-                }
-                if is_output {
-                    self.queued.fetch_add(weight, Ordering::Relaxed);
-                    self.output_msgs.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    self.non_output_queued.fetch_add(weight, Ordering::Relaxed);
-                    self.non_output_msgs.fetch_add(1, Ordering::Relaxed);
-                }
-                self.clip_queued.fetch_add(clip, Ordering::SeqCst);
-                self.unflushed.fetch_add(1, Ordering::AcqRel);
-                lanes.push(
-                    lane,
-                    QueuedMsg {
-                        msg,
-                        is_output,
-                        is_droppable_event,
-                        weight,
-                        bulk_pane: None,
-                    },
-                );
-                if was_empty {
+                if lanes.queued_droppable_events == 0 && !lanes.has_queued_event_dropped {
                     self.queue.cv.notify_one();
                 }
                 None
+            } else {
+                let (drop_bytes, drop_msgs) =
+                    if lanes.dropped_events > 0 && !lanes.has_queued_event_dropped {
+                        (EVENT_DROPPED_WEIGHT, 1usize)
+                    } else {
+                        (0, 0)
+                    };
+                let exceeded = (!is_output
+                    && (lanes
+                        .non_output_bytes
+                        .saturating_add(weight)
+                        .saturating_add(drop_bytes)
+                        > max_non_out
+                        || lanes.non_output_msgs.saturating_add(drop_msgs)
+                            >= MAX_CLIENT_NON_OUTPUT_MSGS))
+                    || lanes
+                        .output_bytes
+                        .saturating_add(lanes.non_output_bytes)
+                        .saturating_add(weight)
+                        .saturating_add(drop_bytes)
+                        > max_total;
+                if exceeded {
+                    let drained = lanes.clear_all();
+                    self.queue.cv.notify_all();
+                    Some(drained)
+                } else {
+                    let was_empty = lanes.is_empty();
+                    if lanes.dropped_events > 0
+                        && lanes.queued_droppable_events == 0
+                        && !lanes.has_queued_event_dropped
+                    {
+                        self.queue.enqueue_dropped_locked(&mut lanes);
+                    }
+                    if is_output {
+                        self.queued.fetch_add(weight, Ordering::Relaxed);
+                        self.output_msgs.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        self.non_output_queued.fetch_add(weight, Ordering::Relaxed);
+                        self.non_output_msgs.fetch_add(1, Ordering::Relaxed);
+                    }
+                    self.clip_queued.fetch_add(clip, Ordering::SeqCst);
+                    self.unflushed.fetch_add(1, Ordering::AcqRel);
+                    lanes.push(
+                        lane,
+                        QueuedMsg {
+                            msg,
+                            is_output,
+                            is_droppable_event,
+                            weight,
+                            bulk_pane: None,
+                        },
+                    );
+                    if was_empty {
+                        self.queue.cv.notify_one();
+                    }
+                    None
+                }
             }
         };
 
@@ -1724,19 +1785,44 @@ pub(crate) fn deflate_mode_from(
 fn is_droppable_event(msg: &ServerMessage) -> bool {
     match msg {
         ServerMessage::Response { .. } => false,
-        ServerMessage::Event(ev) => !matches!(
-            ev,
+        ServerMessage::Event(ev) => match ev {
+            Event::PaneInfo(_)
+            | Event::PaneActivity(_)
+            | Event::PaneTitles(_)
+            | Event::PaneExited { .. }
+            | Event::Bell { .. }
+            | Event::Notify { .. }
+            | Event::NotifyPrompt { .. }
+            | Event::PaneRead { .. }
+            | Event::AgentStream(_)
+            | Event::PortsChanged { .. }
+            | Event::TodoChanged { .. }
+            | Event::LayoutChanged
+            | Event::ConfigReloaded
+            | Event::TailscaleStatusChanged(_)
+            | Event::ClipboardStore { .. }
+            | Event::ClipboardSpoolReady { .. } => true,
+            Event::Ext { name, .. } => matches!(
+                name.as_str(),
+                thurm_proto::ext::notice::EVENT
+                    | thurm_proto::ext::notice::SCRIPT_LOG
+                    | thurm_proto::ext::notice::ACTIONS_CHANGED
+                    | thurm_proto::ext::notice::PLUGINS_CHANGED
+            ),
             Event::Attach { .. }
-                | Event::AttachChunk { .. }
-                | Event::AttachDelta { .. }
-                | Event::Output { .. }
-                | Event::Resized { .. }
-                | Event::EventDropped { .. }
-                | Event::ClipboardQuery { .. }
-                | Event::ClipboardWrite { .. }
-                | Event::ClipboardRequest { .. }
-                | Event::Ui(thurm_proto::UiCommand::OpenLayout { .. })
-        ),
+            | Event::AttachChunk { .. }
+            | Event::AttachDelta { .. }
+            | Event::Output { .. }
+            | Event::Resized { .. }
+            | Event::PaneClosed { .. }
+            | Event::ClipboardRequest { .. }
+            | Event::Ui(_)
+            | Event::Compressed { .. }
+            | Event::SizeOwner { .. }
+            | Event::ClipboardQuery { .. }
+            | Event::ClipboardWrite { .. }
+            | Event::EventDropped { .. } => false,
+        },
     }
 }
 
@@ -3138,6 +3224,7 @@ impl Daemon {
             spool_bytes: Arc::default(),
             idempotency: idempotency::IdempotencyCache::new(
                 idempotency::IDEMPOTENCY_MAX_ENTRIES,
+                idempotency::IDEMPOTENCY_MAX_ENTRIES_PER_SCOPE,
                 idempotency::IDEMPOTENCY_TTL,
             ),
         });

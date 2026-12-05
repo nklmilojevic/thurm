@@ -2088,8 +2088,11 @@ impl Daemon {
         };
         thurm_proto::validate_idempotency_key(&key).map_err(str::to_owned)?;
         let cache_key = idempotency::IdempotencyCacheKey::for_client(client, "create_pane", key);
+        let fingerprint = idempotency::CreatePaneFingerprint::from_request(&req);
         self.idempotency
-            .execute(cache_key, || self.create_pane(req, None).map_err(|e| e.to_string()))
+            .execute(cache_key, fingerprint, || {
+                self.create_pane(req, None).map_err(|e| e.to_string())
+            })
     }
 
     /// [`Request::Ext`]: a method of the extension API, its parameters and result as JSON text.
