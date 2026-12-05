@@ -843,6 +843,7 @@ final class SessionManager: NSObject, CoreDelegate {
         currentController?.syncTodoInspectorFocus()
         refreshSidebars()
         Extensions.shared.setActiveHost(currentController?.focusedPane.host ?? currentController?.host ?? localHost)
+        HandoffCoordinator.shared.refreshFromSession()
     }
 
     /// On screen in the active window's tab counts as read, as for the Dock badge: those

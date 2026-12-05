@@ -191,6 +191,7 @@ for f in "$APP/Contents/MacOS/Thurm" "$DAEMON_BIN" \
     fi
 done
 cp "$HERE/Resources/Info.plist" "$APP/Contents/Info.plist"
+cp "$HERE/Resources/Thurm.sdef" "$APP/Contents/Resources/Thurm.sdef"
 plist() { /usr/libexec/PlistBuddy -c "$1" "$APP/Contents/Info.plist"; }
 plist "Set :CFBundleShortVersionString $VERSION"
 plist "Set :CFBundleVersion $BUILD_NUMBER"
