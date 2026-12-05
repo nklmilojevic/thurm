@@ -452,6 +452,19 @@ struct SearchState {
     focused: Option<Match>,
 }
 
+struct CopyModeSession {
+    mode: CopyMode,
+    cursor_pin: Option<vt::Tracked>,
+    viewport_pin: Option<vt::Tracked>,
+    anchor_pin: Option<vt::Tracked>,
+    search_origin_pin: Option<vt::Tracked>,
+    /// Tracks the last row prior to a VT mutation so top-eviction count is known even when
+    /// libghostty-vt clamps pinned cells on row 0 (`scrollback: 0`).
+    ref_pin: Option<vt::Tracked>,
+    last_cols: usize,
+    last_total_rows: usize,
+}
+
 /// Resolved colors for a frame.
 struct Colors {
     palette: [u32; 256],
@@ -543,7 +556,7 @@ pub struct Terminal {
     /// Monotonic sequence number for `scroll_hint` (0 = none).
     scroll_hint_seq: u64,
     /// Active keyboard Copy Mode session, if entered.
-    copy_mode: Option<CopyMode>,
+    copy_mode: Option<CopyModeSession>,
     #[cfg(test)]
     modify_other_keys_probes: usize,
 }
@@ -980,6 +993,7 @@ impl Terminal {
         let scheme_changed = cfg.dark != self.cfg.dark;
         if cfg.scrollback != self.cfg.scrollback {
             self.vt.set_scrollback(cfg.scrollback);
+            self.sync_copy_mode_after_vt_change();
         }
         self.cfg = cfg;
         // Programs that asked (mode 2031) hear about appearance changes.
@@ -1135,11 +1149,8 @@ impl Terminal {
             if let Some(s) = &mut self.search {
                 s.focused = None;
             }
-        } else if let Some(mut cm) = self.copy_mode.take() {
-            cm.clamp_to_grid(self);
-            let target_offset = self.vt.history().saturating_sub(cm.viewport_top_row());
-            self.set_display_offset(target_offset as i64);
-            self.copy_mode = Some(cm);
+        } else {
+            self.sync_copy_mode_after_vt_change();
         }
     }
 
@@ -1833,26 +1844,14 @@ impl Terminal {
 
         let display_offset = self.display_offset();
         let history = self.vt.history();
-        let copy_view = self.copy_mode.as_ref().map(|cm| cm.view(self));
+        let has_peek = (display_offset > 0 || view.smooth_scrolling) && display_offset < history;
+        let copy_view = self.copy_mode.as_ref().map(|s| s.mode.view(self));
         let (selection, matches, focused_match, copy_spans) = if let Some(cv) = &copy_view {
             let mut spans = cv.selection_spans.clone();
-            let peek_line = -(display_offset as i32) - 1;
-            if let Some(cm) = &self.copy_mode
-                && let Some(abs_peek) = usize::try_from(history as i64 + peek_line as i64).ok()
-                && let Some(span) = cm.selection_span_for_row(self, abs_peek)
-            {
-                spans.push(span);
-            }
             let conv = |m: CopySearchMatch| -> Match {
                 let start_line = m.start.row as i32 - history as i32;
                 let end_line = m.end.row as i32 - history as i32;
-                let end_row = self.copy_row(m.end.row);
-                let end_col = if end_row
-                    .cells
-                    .get(m.end.col)
-                    .is_some_and(|c| c.width == CopyCellWidth::Wide)
-                    && m.end.col + 1 < cols
-                {
+                let end_col = if m.end_wide && m.end.col + 1 < cols {
                     m.end.col + 1
                 } else {
                     m.end.col
@@ -1862,7 +1861,21 @@ impl Terminal {
                     Point::new(end_line, end_col),
                 )
             };
-            let m: Vec<Match> = cv.visible_matches.iter().copied().map(conv).collect();
+            let mut m: Vec<Match> = cv.visible_matches.iter().copied().map(conv).collect();
+            if has_peek && let Some(session) = &self.copy_mode {
+                let peek_line = -(display_offset as i32) - 1;
+                if let Ok(abs_peek) = usize::try_from(history as i64 + peek_line as i64) {
+                    if let Some(span) = session.mode.selection_span_for_row(self, abs_peek) {
+                        spans.push(span);
+                    }
+                    for pm in session.mode.matches_for_row(abs_peek) {
+                        let converted = conv(pm);
+                        if !m.contains(&converted) {
+                            m.push(converted);
+                        }
+                    }
+                }
+            }
             let fm = cv.focused_match.map(conv);
             (None, m, fm, spans)
         } else {
@@ -1903,7 +1916,7 @@ impl Terminal {
                 &copy_spans,
                 &matches,
                 focused_match,
-                copy_view.as_ref().map(|cv| cv.cursor),
+                copy_view.is_some(),
             )
                 .hash(&mut h);
             (colors.palette, colors.fg, colors.bg).hash(&mut h);
@@ -1974,7 +1987,6 @@ impl Terminal {
             .map(|c| &c.as_ref().expect("filled above").row)
             .collect();
 
-        let has_peek = (display_offset > 0 || view.smooth_scrolling) && display_offset < history;
         let mut peek = None;
         if has_peek {
             let line = -(display_offset as i32) - 1;
@@ -2277,6 +2289,11 @@ impl Terminal {
     ) -> EncodedRow {
         let abs_row = usize::try_from(hl.history as i64 + line as i64).ok();
         let copy_span = abs_row.and_then(|r| hl.copy_spans.iter().find(|s| s.row == r));
+        let row_matches: Vec<&Match> = hl
+            .matches
+            .iter()
+            .filter(|m| m.0.line <= line && m.1.line >= line)
+            .collect();
         let mut cells = Vec::with_capacity(row.cells.len());
         let mut clusters = Vec::new();
         for (col, cell) in row.cells.iter().enumerate() {
@@ -2293,7 +2310,7 @@ impl Terminal {
             {
                 out.flags |= cf::SELECTED;
             }
-            if hl.matches.iter().any(|m| match_contains(m, point)) {
+            if row_matches.iter().any(|m| match_contains(m, point)) {
                 out.flags |= cf::SEARCH_MATCH;
                 if hl.focused_match.is_some_and(|m| match_contains(m, point)) {
                     out.flags |= cf::SEARCH_FOCUS;
@@ -2463,6 +2480,7 @@ impl Terminal {
     pub fn scroll_to_bottom_if_needed(&mut self) -> bool {
         if self.display_offset() != 0 {
             self.vt.scroll_bottom();
+            self.sync_copy_mode_viewport_from_vt();
             self.generation += 1;
             true
         } else {
@@ -2555,6 +2573,7 @@ impl Terminal {
             return b;
         }
         self.scroll_lines(lines as i64);
+        self.sync_copy_mode_viewport_from_vt();
         self.generation += 1;
         Vec::new()
     }
@@ -2571,6 +2590,7 @@ impl Terminal {
             ScrollCmd::NextPrompt => self.jump_prompt(false),
             ScrollCmd::Offset(n) => self.set_display_offset(n as i64),
         }
+        self.sync_copy_mode_viewport_from_vt();
         self.generation += 1;
     }
 
@@ -3221,13 +3241,142 @@ impl Terminal {
     // Copy Mode
     // -----------------------------------------------------------------------------------------
 
+    fn track_copy_point(&self, p: CopyPoint) -> Option<vt::Tracked> {
+        let x = u16::try_from(p.col).ok()?;
+        let y = u32::try_from(p.row).ok()?;
+        self.vt.track(x, y)
+    }
+
+    fn build_copy_session(&self, mode: CopyMode) -> CopyModeSession {
+        let total = self.total_rows();
+        let ref_pin = total
+            .checked_sub(1)
+            .and_then(|r| self.track_copy_point(CopyPoint::new(r, 0)));
+        CopyModeSession {
+            cursor_pin: self.track_copy_point(mode.cursor()),
+            viewport_pin: self.track_copy_point(CopyPoint::new(mode.viewport_top_row(), 0)),
+            anchor_pin: mode.selection_anchor().and_then(|a| self.track_copy_point(a)),
+            search_origin_pin: mode.search_origin().and_then(|o| self.track_copy_point(o)),
+            ref_pin,
+            last_cols: self.cols,
+            last_total_rows: total,
+            mode,
+        }
+    }
+
+    fn sync_copy_mode_viewport_from_vt(&mut self) {
+        let history = self.vt.history();
+        let top = history.saturating_sub(self.display_offset());
+        if let Some(mut session) = self.copy_mode.take() {
+            session.mode.set_viewport_top(self, top);
+            session.viewport_pin =
+                self.track_copy_point(CopyPoint::new(session.mode.viewport_top_row(), 0));
+            self.copy_mode = Some(session);
+        }
+    }
+
+    fn sync_copy_mode_after_vt_change(&mut self) {
+        let Some(mut session) = self.copy_mode.take() else {
+            return;
+        };
+        let old_cursor = session.mode.cursor();
+        let old_top = session.mode.viewport_top_row();
+        let old_anchor = session.mode.selection_anchor();
+        let new_total = self.total_rows();
+        let evicted = if self.cols == session.last_cols && session.last_total_rows > 0 {
+            let old_ref = session.last_total_rows - 1;
+            match session.ref_pin.as_ref().and_then(|p| p.screen_point()) {
+                Some((_, y)) => old_ref.saturating_sub(y as usize),
+                None => session.last_total_rows,
+            }
+        } else {
+            0
+        };
+
+        let (new_cursor, cursor_changed) = match session
+            .cursor_pin
+            .as_ref()
+            .and_then(|p| p.screen_point())
+        {
+            Some((x, y)) => {
+                let p = CopyPoint::new(y as usize, x as usize);
+                (p, p != old_cursor)
+            }
+            None => (CopyPoint::new(0, 0), true),
+        };
+        let (new_top, top_changed) = match session
+            .viewport_pin
+            .as_ref()
+            .and_then(|p| p.screen_point())
+        {
+            Some((_, y)) => {
+                let t = y as usize;
+                (t, t != old_top)
+            }
+            None => (0, true),
+        };
+        let (new_anchor, drop_selection, anchor_changed) = if let Some(prev_a) = old_anchor {
+            if prev_a.row < evicted {
+                (None, true, true)
+            } else {
+                match session
+                    .anchor_pin
+                    .as_ref()
+                    .and_then(|p| p.screen_point())
+                {
+                    Some((x, y)) => {
+                        let a = CopyPoint::new(y as usize, x as usize);
+                        (Some(a), false, a != prev_a)
+                    }
+                    None => (None, true, true),
+                }
+            }
+        } else {
+            (None, false, false)
+        };
+        let new_search_origin = if session.mode.search_origin().is_some() {
+            Some(
+                session
+                    .search_origin_pin
+                    .as_ref()
+                    .and_then(|p| p.screen_point())
+                    .map_or(CopyPoint::new(0, 0), |(x, y)| {
+                        CopyPoint::new(y as usize, x as usize)
+                    }),
+            )
+        } else {
+            None
+        };
+
+        let recompute_search = self.cols != session.last_cols
+            || new_total != session.last_total_rows
+            || cursor_changed
+            || top_changed
+            || anchor_changed;
+
+        session.mode.reanchor(
+            self,
+            new_cursor,
+            new_top,
+            new_anchor,
+            drop_selection,
+            new_search_origin,
+            recompute_search,
+        );
+        let target_offset = self.vt.history().saturating_sub(session.mode.viewport_top_row());
+        self.set_display_offset(target_offset as i64);
+        self.copy_mode = Some(self.build_copy_session(session.mode));
+    }
+
     /// Enters keyboard Copy Mode (or returns the current snapshot if already active), placing
     /// the copy cursor at the terminal cursor when visible or at the bottom of the viewport.
     pub fn enter_copy_mode(&mut self) -> CopyModeSnapshot {
-        if let Some(mut cm) = self.copy_mode.take() {
-            cm.clamp_to_grid(self);
-            let snap = cm.snapshot(self);
-            self.copy_mode = Some(cm);
+        if let Some(mut session) = self.copy_mode.take() {
+            session.mode.clamp_to_grid(self);
+            let target_offset = self.vt.history().saturating_sub(session.mode.viewport_top_row());
+            self.set_display_offset(target_offset as i64);
+            let snap = session.mode.snapshot(self);
+            self.copy_mode = Some(self.build_copy_session(session.mode));
             return snap;
         }
         let history = self.vt.history();
@@ -3245,7 +3394,7 @@ impl Terminal {
         let target_offset = history.saturating_sub(cm.viewport_top_row());
         self.set_display_offset(target_offset as i64);
         let snap = cm.snapshot(self);
-        self.copy_mode = Some(cm);
+        self.copy_mode = Some(self.build_copy_session(cm));
         self.generation += 1;
         snap
     }
@@ -3265,32 +3414,32 @@ impl Terminal {
     }
 
     pub fn copy_mode(&self) -> Option<&CopyMode> {
-        self.copy_mode.as_ref()
+        self.copy_mode.as_ref().map(|s| &s.mode)
     }
 
     pub fn copy_mode_view(&self) -> Option<CopyModeView> {
-        self.copy_mode.as_ref().map(|cm| cm.view(self))
+        self.copy_mode.as_ref().map(|s| s.mode.view(self))
     }
 
     pub fn copy_mode_snapshot(&self) -> Option<CopyModeSnapshot> {
-        self.copy_mode.as_ref().map(|cm| cm.snapshot(self))
+        self.copy_mode.as_ref().map(|s| s.mode.snapshot(self))
     }
 
     /// Dispatches a [`CopyKey`] to the active Copy Mode session and syncs viewport scroll.
     pub fn copy_mode_key(&mut self, key: CopyKey) -> CopyOutcome {
-        let Some(mut cm) = self.copy_mode.take() else {
+        let Some(mut session) = self.copy_mode.take() else {
             return CopyOutcome::Ignored;
         };
-        let outcome = cm.handle_key(self, key);
+        let outcome = session.mode.handle_key(self, key);
         match &outcome {
             CopyOutcome::Ignored => {
-                self.copy_mode = Some(cm);
+                self.copy_mode = Some(session);
             }
             CopyOutcome::Handled => {
                 let history = self.vt.history();
-                let target_offset = history.saturating_sub(cm.viewport_top_row());
+                let target_offset = history.saturating_sub(session.mode.viewport_top_row());
                 self.set_display_offset(target_offset as i64);
-                self.copy_mode = Some(cm);
+                self.copy_mode = Some(self.build_copy_session(session.mode));
                 self.generation += 1;
             }
             CopyOutcome::Exit | CopyOutcome::Yank(_) => {

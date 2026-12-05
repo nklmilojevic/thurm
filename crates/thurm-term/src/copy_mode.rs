@@ -19,6 +19,9 @@ pub const MAX_SEARCH_QUERY_BYTES: usize = 1024;
 /// Maximum number of search matches retained per query.
 pub const MAX_SEARCH_MATCHES: usize = 10_000;
 
+/// Maximum number of search matches projected into a single viewport frame.
+pub const MAX_VIEWPORT_MATCHES: usize = 1000;
+
 /// Maximum compiled regex size for Copy Mode search (bytes).
 const MAX_REGEX_SIZE_BYTES: usize = 64 * 1024;
 
@@ -130,6 +133,21 @@ impl CopyRow {
         c
     }
 
+    /// Expands a block-selection left boundary one cell left when it lands on the trailing
+    /// `Spacer` half of a wide character (never snapping `LeadingSpacer`).
+    fn expand_wide_start(&self, col: usize) -> usize {
+        if col > 0
+            && self
+                .cells
+                .get(col)
+                .is_some_and(|c| c.width == CopyCellWidth::Spacer)
+        {
+            col - 1
+        } else {
+            col
+        }
+    }
+
     /// Exclusive end column that includes the trailing spacer when `col` is a wide leader.
     fn expand_wide_end(&self, col: usize) -> usize {
         if self.cells.is_empty() {
@@ -238,6 +256,8 @@ pub struct CopySearchMatch {
     pub start: CopyPoint,
     /// Leading cell of the last character in the match.
     pub end: CopyPoint,
+    /// True when `end` is a wide (2-column) character whose spacer sits at `end.col + 1`.
+    pub end_wide: bool,
 }
 
 /// Multi-key prefix or input mode currently awaiting completion.
@@ -279,14 +299,13 @@ impl CopyKey {
         if ev.action == KeyAction::Release {
             return None;
         }
-        if ev.mods & (mods::SUPER | mods::HYPER | mods::META) != 0 {
+        if ev.mods & (mods::SUPER | mods::HYPER | mods::META | mods::ALT) != 0 {
             return None;
         }
         let has_ctrl = ev.mods & mods::CTRL != 0;
-        let has_alt = ev.mods & mods::ALT != 0;
         match ev.key {
             Key::Named(named) => {
-                if has_ctrl || has_alt {
+                if has_ctrl {
                     return None;
                 }
                 match named {
@@ -301,12 +320,29 @@ impl CopyKey {
                     NamedKey::PageDown | NamedKey::KpPageDown => Some(Self::PageDown),
                     NamedKey::Home | NamedKey::KpHome => Some(Self::Home),
                     NamedKey::End | NamedKey::KpEnd => Some(Self::End),
+                    NamedKey::Kp0 => Some(Self::Char('0')),
+                    NamedKey::Kp1 => Some(Self::Char('1')),
+                    NamedKey::Kp2 => Some(Self::Char('2')),
+                    NamedKey::Kp3 => Some(Self::Char('3')),
+                    NamedKey::Kp4 => Some(Self::Char('4')),
+                    NamedKey::Kp5 => Some(Self::Char('5')),
+                    NamedKey::Kp6 => Some(Self::Char('6')),
+                    NamedKey::Kp7 => Some(Self::Char('7')),
+                    NamedKey::Kp8 => Some(Self::Char('8')),
+                    NamedKey::Kp9 => Some(Self::Char('9')),
+                    NamedKey::KpDecimal => Some(Self::Char('.')),
+                    NamedKey::KpDivide => Some(Self::Char('/')),
+                    NamedKey::KpMultiply => Some(Self::Char('*')),
+                    NamedKey::KpSubtract => Some(Self::Char('-')),
+                    NamedKey::KpAdd => Some(Self::Char('+')),
+                    NamedKey::KpEqual => Some(Self::Char('=')),
+                    NamedKey::KpSeparator => Some(Self::Char(',')),
                     _ => None,
                 }
             }
             Key::Char(c) => {
                 if has_ctrl {
-                    if has_alt {
+                    if c.is_ascii_alphabetic() && ev.mods & mods::SHIFT != 0 {
                         return None;
                     }
                     let lower = c.to_ascii_lowercase();
@@ -316,14 +352,10 @@ impl CopyKey {
                         Some(Self::Ctrl(lower))
                     };
                 }
-                // Let Alt/Option-produced text (e.g. non-US layouts) through if `text` is
-                // printable, while rejecting unmapped Alt combos with empty text.
                 let ch = if let Some(t) = ev.text.chars().next()
                     && !t.is_control()
                 {
                     t
-                } else if has_alt {
-                    return None;
                 } else if ev.mods & mods::SHIFT != 0 {
                     ev.shifted.unwrap_or_else(|| {
                         if c.is_ascii_alphabetic() {
@@ -438,6 +470,8 @@ pub struct CopyMode {
     pending: PendingKey,
     last_find: Option<LastCharFind>,
     search: SearchState,
+    /// Snapshot of `search` saved when entering `/`/`?`, restored on `Escape`/`Ctrl-c`.
+    search_backup: Option<SearchState>,
     /// Active query buffer while `PendingKey::Search` is active.
     search_input: String,
     /// Cursor position before typing `/`/`?`, restored on `Escape`.
@@ -458,11 +492,13 @@ impl CopyMode {
             pending: PendingKey::None,
             last_find: None,
             search: SearchState::default(),
+            search_backup: None,
             search_input: String::new(),
             search_origin: None,
             search_origin_viewport_top: None,
         };
         cm.clamp_to_grid(grid);
+        cm.sync_viewport(grid.total_rows(), grid.viewport_rows().max(1));
         cm
     }
 
@@ -498,7 +534,66 @@ impl CopyMode {
         }
     }
 
-    /// Clamps cursor, anchor, and viewport to `grid`'s current dimensions and scrollback.
+    pub(crate) fn search_origin(&self) -> Option<CopyPoint> {
+        self.search_origin
+    }
+
+    /// Updates `viewport_top_row` from an external scroll (`wheel()` / `scroll()`), clamped to
+    /// valid scrollback bounds without snapping back to the cursor.
+    pub fn set_viewport_top(&mut self, grid: &impl CopyGrid, viewport_top_row: usize) {
+        let total = grid.total_rows();
+        let vrows = grid.viewport_rows().max(1);
+        let max_top = total.saturating_sub(vrows);
+        self.viewport_top_row = viewport_top_row.min(max_top);
+    }
+
+    /// Re-anchors tracked coordinates after scrollback eviction, resize reflow, or config
+    /// scrollback changes, optionally dropping an evicted selection and recomputing search.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reanchor(
+        &mut self,
+        grid: &impl CopyGrid,
+        cursor: CopyPoint,
+        viewport_top_row: usize,
+        anchor: Option<CopyPoint>,
+        drop_selection: bool,
+        search_origin: Option<CopyPoint>,
+        recompute_search: bool,
+    ) {
+        self.cursor = cursor;
+        self.preferred_col = cursor.col;
+        self.viewport_top_row = viewport_top_row;
+        if drop_selection {
+            self.selection = None;
+        } else if let (Some(sel), Some(new_anchor)) = (&mut self.selection, anchor) {
+            sel.anchor = new_anchor;
+        }
+        if self.search_origin.is_some()
+            && let Some(orig) = search_origin
+        {
+            self.search_origin = Some(orig);
+        }
+        self.clamp_to_grid(grid);
+        if recompute_search {
+            if !self.search.query.is_empty() {
+                self.search.matches = find_grid_matches(grid, &self.search.query);
+                self.search.focused_index = self
+                    .search
+                    .matches
+                    .iter()
+                    .position(|m| m.start == self.cursor);
+            }
+            if let Some(backup) = &mut self.search_backup
+                && !backup.query.is_empty()
+            {
+                backup.matches = find_grid_matches(grid, &backup.query);
+                backup.focused_index = None;
+            }
+        }
+    }
+
+    /// Clamps cursor, anchor, search origin, and viewport to `grid`'s current bounds without
+    /// pulling a wheel-scrolled viewport back to the cursor.
     pub fn clamp_to_grid(&mut self, grid: &impl CopyGrid) {
         let total = grid.total_rows();
         let cols = grid.cols();
@@ -510,6 +605,12 @@ impl CopyMode {
             if let Some(sel) = &mut self.selection {
                 sel.anchor = CopyPoint::default();
             }
+            if let Some(orig) = &mut self.search_origin {
+                *orig = CopyPoint::default();
+            }
+            self.search_origin_viewport_top = self.search_origin_viewport_top.map(|_| 0);
+            self.search.matches.clear();
+            self.search.focused_index = None;
             return;
         }
         self.cursor.row = self.cursor.row.min(total - 1);
@@ -523,6 +624,12 @@ impl CopyMode {
             sel.anchor.col = arow.snap_leading_col(sel.anchor.col.min(cols - 1));
         }
 
+        if let Some(orig) = &mut self.search_origin {
+            orig.row = orig.row.min(total - 1);
+            let orow = grid.copy_row(orig.row);
+            orig.col = orow.snap_leading_col(orig.col.min(cols - 1));
+        }
+
         self.search.matches.retain(|m| {
             m.start.row < total && m.end.row < total && m.start.col < cols && m.end.col < cols
         });
@@ -534,7 +641,9 @@ impl CopyMode {
 
         let max_top = total.saturating_sub(vrows);
         self.viewport_top_row = self.viewport_top_row.min(max_top);
-        self.sync_viewport(total, vrows);
+        if let Some(top) = &mut self.search_origin_viewport_top {
+            *top = (*top).min(max_top);
+        }
     }
 
     /// Processes a [`KeyEvent`] inside Copy Mode.
@@ -679,12 +788,12 @@ impl CopyMode {
             }
             CopyKey::Char('k') | CopyKey::Up => {
                 let n = self.take_count();
-                self.move_vertical(grid, -(n as isize));
+                self.move_vertical(grid, false, n);
                 CopyOutcome::Handled
             }
             CopyKey::Char('j') | CopyKey::Down => {
                 let n = self.take_count();
-                self.move_vertical(grid, n as isize);
+                self.move_vertical(grid, true, n);
                 CopyOutcome::Handled
             }
             CopyKey::Char('^') => {
@@ -774,25 +883,25 @@ impl CopyMode {
             CopyKey::Ctrl('u') => {
                 let n = self.take_count();
                 let half = (grid.viewport_rows().max(1) / 2).max(1);
-                self.scroll_viewport_and_cursor(grid, -(n.saturating_mul(half) as isize));
+                self.scroll_viewport_and_cursor(grid, false, n.saturating_mul(half));
                 CopyOutcome::Handled
             }
             CopyKey::Ctrl('d') => {
                 let n = self.take_count();
                 let half = (grid.viewport_rows().max(1) / 2).max(1);
-                self.scroll_viewport_and_cursor(grid, n.saturating_mul(half) as isize);
+                self.scroll_viewport_and_cursor(grid, true, n.saturating_mul(half));
                 CopyOutcome::Handled
             }
             CopyKey::Ctrl('b') | CopyKey::PageUp => {
                 let n = self.take_count();
                 let page = grid.viewport_rows().max(1);
-                self.scroll_viewport_and_cursor(grid, -(n.saturating_mul(page) as isize));
+                self.scroll_viewport_and_cursor(grid, false, n.saturating_mul(page));
                 CopyOutcome::Handled
             }
             CopyKey::Ctrl('f') | CopyKey::PageDown => {
                 let n = self.take_count();
                 let page = grid.viewport_rows().max(1);
-                self.scroll_viewport_and_cursor(grid, n.saturating_mul(page) as isize);
+                self.scroll_viewport_and_cursor(grid, true, n.saturating_mul(page));
                 CopyOutcome::Handled
             }
             CopyKey::Char('v') => {
@@ -866,9 +975,11 @@ impl CopyMode {
             false
         };
 
-        let viewport_cursor = if self.cursor.row >= self.viewport_top_row
-            && self.cursor.row < self.viewport_top_row + vrows
+        let viewport_cursor = if total > 0
             && cols > 0
+            && self.cursor.row < total
+            && self.cursor.row >= self.viewport_top_row
+            && self.cursor.row < self.viewport_top_row + vrows
         {
             Some((
                 self.cursor.col.min(cols - 1) as u16,
@@ -883,12 +994,15 @@ impl CopyMode {
 
         let vis_start = self.viewport_top_row;
         let vis_end = (self.viewport_top_row + vrows).min(total);
-        let visible_matches = self
+        let start_idx = self
             .search
             .matches
+            .partition_point(|m| m.end.row < vis_start);
+        let visible_matches = self.search.matches[start_idx..]
             .iter()
             .copied()
-            .filter(|m| m.end.row >= vis_start && m.start.row < vis_end)
+            .take_while(|m| m.start.row < vis_end)
+            .take(MAX_VIEWPORT_MATCHES)
             .collect();
         let focused_match = self
             .search
@@ -981,9 +1095,11 @@ impl CopyMode {
                 if abs_row < min_row || abs_row > max_row {
                     return None;
                 }
-                let start_col = min(sel.anchor.col, self.cursor.col);
+                let min_col = min(sel.anchor.col, self.cursor.col);
                 let max_col = max(sel.anchor.col, self.cursor.col);
-                let end_col = grid.copy_row(abs_row).expand_wide_end(max_col);
+                let row = grid.copy_row(abs_row);
+                let start_col = row.expand_wide_start(min_col);
+                let end_col = row.expand_wide_end(max_col);
                 (start_col < end_col).then_some(CopySelectionSpan {
                     row: abs_row,
                     start_col,
@@ -991,6 +1107,17 @@ impl CopyMode {
                 })
             }
         }
+    }
+
+    /// Returns search matches overlapping `abs_row` (capped at [`MAX_VIEWPORT_MATCHES`]).
+    pub fn matches_for_row(&self, abs_row: usize) -> Vec<CopySearchMatch> {
+        let start_idx = self.search.matches.partition_point(|m| m.end.row < abs_row);
+        self.search.matches[start_idx..]
+            .iter()
+            .copied()
+            .take_while(|m| m.start.row <= abs_row)
+            .take(MAX_VIEWPORT_MATCHES)
+            .collect()
     }
 
     /// Returns selection highlight spans for every selected row currently visible in the viewport.
@@ -1038,13 +1165,13 @@ impl CopyMode {
                 self.move_to_row_col_zero(grid, target_row);
                 CopyOutcome::Handled
             }
-            CopyKey::Escape => {
+            CopyKey::Escape | CopyKey::Ctrl('c') => {
                 self.count = None;
                 CopyOutcome::Handled
             }
             _ => {
                 self.count = None;
-                CopyOutcome::Ignored
+                CopyOutcome::Handled
             }
         }
     }
@@ -1064,13 +1191,13 @@ impl CopyMode {
                 self.run_char_find(grid, ch, forward, till, n, false);
                 CopyOutcome::Handled
             }
-            CopyKey::Escape => {
+            CopyKey::Escape | CopyKey::Ctrl('c') => {
                 self.count = None;
                 CopyOutcome::Handled
             }
             _ => {
                 self.count = None;
-                CopyOutcome::Ignored
+                CopyOutcome::Handled
             }
         }
     }
@@ -1079,6 +1206,7 @@ impl CopyMode {
         self.count = None;
         self.pending = PendingKey::Search { forward };
         self.search_input.clear();
+        self.search_backup = Some(self.search.clone());
         self.search_origin = Some(self.cursor);
         self.search_origin_viewport_top = Some(self.viewport_top_row);
     }
@@ -1093,6 +1221,7 @@ impl CopyMode {
             CopyKey::Escape | CopyKey::Ctrl('c') => {
                 self.pending = PendingKey::None;
                 self.search_input.clear();
+                self.search = self.search_backup.take().unwrap_or_default();
                 if let Some(origin) = self.search_origin.take() {
                     self.cursor = origin;
                     self.preferred_col = origin.col;
@@ -1106,9 +1235,12 @@ impl CopyMode {
             CopyKey::Enter => {
                 self.pending = PendingKey::None;
                 let query = std::mem::take(&mut self.search_input);
+                self.search_backup = None;
                 self.search_origin = None;
                 self.search_origin_viewport_top = None;
-                if !query.is_empty() && self.search.query != query {
+                if query.is_empty() {
+                    self.search = SearchState::default();
+                } else if self.search.query != query {
                     self.apply_search_query(grid, &query, forward, self.cursor, true);
                 }
                 CopyOutcome::Handled
@@ -1116,6 +1248,7 @@ impl CopyMode {
             CopyKey::Backspace => {
                 self.search_input.pop();
                 if self.search_input.is_empty() {
+                    self.search.query.clear();
                     self.search.matches.clear();
                     self.search.focused_index = None;
                     if let Some(origin) = self.search_origin {
@@ -1221,17 +1354,14 @@ impl CopyMode {
         self.preferred_col = col;
     }
 
-    fn move_vertical(&mut self, grid: &impl CopyGrid, delta: isize) {
+    fn move_vertical(&mut self, grid: &impl CopyGrid, down: bool, lines: usize) {
         let total = grid.total_rows();
         let cols = grid.cols();
         let vrows = grid.viewport_rows().max(1);
-        let target_row = if delta < 0 {
-            self.cursor.row.saturating_sub(delta.unsigned_abs())
+        let target_row = if down {
+            self.cursor.row.saturating_add(lines).min(total - 1)
         } else {
-            self.cursor
-                .row
-                .saturating_add(delta as usize)
-                .min(total - 1)
+            self.cursor.row.saturating_sub(lines)
         };
         self.cursor.row = target_row;
         let row = grid.copy_row(target_row);
@@ -1239,20 +1369,18 @@ impl CopyMode {
         self.sync_viewport(total, vrows);
     }
 
-    fn scroll_viewport_and_cursor(&mut self, grid: &impl CopyGrid, delta: isize) {
+    fn scroll_viewport_and_cursor(&mut self, grid: &impl CopyGrid, down: bool, lines: usize) {
         let total = grid.total_rows();
         let cols = grid.cols();
         let vrows = grid.viewport_rows().max(1);
         let max_top = total.saturating_sub(vrows);
 
-        if delta < 0 {
-            let d = delta.unsigned_abs();
-            self.viewport_top_row = self.viewport_top_row.saturating_sub(d);
-            self.cursor.row = self.cursor.row.saturating_sub(d);
+        if down {
+            self.viewport_top_row = self.viewport_top_row.saturating_add(lines).min(max_top);
+            self.cursor.row = self.cursor.row.saturating_add(lines).min(total - 1);
         } else {
-            let d = delta as usize;
-            self.viewport_top_row = self.viewport_top_row.saturating_add(d).min(max_top);
-            self.cursor.row = self.cursor.row.saturating_add(d).min(total - 1);
+            self.viewport_top_row = self.viewport_top_row.saturating_sub(lines);
+            self.cursor.row = self.cursor.row.saturating_sub(lines);
         }
         let row = grid.copy_row(self.cursor.row);
         self.cursor.col = row.snap_leading_col(self.preferred_col.min(cols - 1));
@@ -1554,8 +1682,9 @@ impl CopyMode {
                 let mut lines = Vec::with_capacity(max_row - min_row + 1);
                 for r in min_row..=max_row {
                     let row = grid.copy_row(r);
+                    let start = row.expand_wide_start(min_col);
                     let end = row.expand_wide_end(max_col);
-                    lines.push(row.extract_slice(min_col, end, true));
+                    lines.push(row.extract_slice(start, end, true));
                 }
                 lines.join("\n")
             }
@@ -1564,15 +1693,35 @@ impl CopyMode {
 
     fn yank_to_line_end(&self, grid: &impl CopyGrid) -> String {
         let total = grid.total_rows();
-        if total == 0 || grid.cols() == 0 {
+        let cols = grid.cols();
+        if total == 0 || cols == 0 {
             return String::new();
         }
-        let row = grid.copy_row(self.cursor.row.min(total - 1));
-        let end = row.trimmed_end_col();
-        if self.cursor.col >= end {
-            return String::new();
+        let mut r = self.cursor.row.min(total - 1);
+        let mut out = String::new();
+        let mut first_row = true;
+        loop {
+            let row = grid.copy_row(r);
+            let start = if first_row { self.cursor.col } else { 0 };
+            let end = if row.wrapped {
+                cols
+            } else {
+                row.trimmed_end_col()
+            };
+            if start < end {
+                out.push_str(&row.extract_slice(start, end, false));
+            }
+            if !row.wrapped || r + 1 >= total {
+                if !row.wrapped {
+                    let trimmed_len = out.trim_end_matches(' ').len();
+                    out.truncate(trimmed_len);
+                }
+                break;
+            }
+            first_row = false;
+            r += 1;
         }
-        row.extract_slice(self.cursor.col, end, !row.wrapped)
+        out
     }
 }
 
@@ -1759,16 +1908,18 @@ fn build_search_regex(query: &str) -> Option<regex::Regex> {
         return None;
     }
     let has_upper = query.chars().any(char::is_uppercase);
-    let pattern = if regex::Regex::new(query).is_ok() {
-        query.to_owned()
-    } else {
-        regex::escape(query)
+    let compile = |pat: &str| {
+        regex::RegexBuilder::new(pat)
+            .case_insensitive(!has_upper)
+            .size_limit(MAX_REGEX_SIZE_BYTES)
+            .dfa_size_limit(MAX_REGEX_SIZE_BYTES)
+            .build()
     };
-    regex::RegexBuilder::new(&pattern)
-        .case_insensitive(!has_upper)
-        .size_limit(MAX_REGEX_SIZE_BYTES)
-        .build()
-        .ok()
+    match compile(query) {
+        Ok(re) => Some(re),
+        Err(regex::Error::Syntax(_)) => compile(&regex::escape(query)).ok(),
+        Err(_) => None,
+    }
 }
 
 fn find_grid_matches(grid: &impl CopyGrid, query: &str) -> Vec<CopySearchMatch> {
@@ -1781,14 +1932,18 @@ fn find_grid_matches(grid: &impl CopyGrid, query: &str) -> Vec<CopySearchMatch> 
 
     while abs_row < total && out.len() < MAX_SEARCH_MATCHES {
         let mut text = String::new();
-        let mut at: Vec<(usize, CopyPoint)> = Vec::new();
+        let mut at: Vec<(usize, CopyPoint, bool)> = Vec::new();
         loop {
             let row = grid.copy_row(abs_row);
             for (col, c) in row.cells.iter().enumerate() {
                 if c.is_spacer() {
                     continue;
                 }
-                at.push((text.len(), CopyPoint::new(abs_row, col)));
+                at.push((
+                    text.len(),
+                    CopyPoint::new(abs_row, col),
+                    c.width == CopyCellWidth::Wide,
+                ));
                 c.push_text(&mut text, true);
             }
             abs_row += 1;
@@ -1799,17 +1954,20 @@ fn find_grid_matches(grid: &impl CopyGrid, query: &str) -> Vec<CopySearchMatch> 
         if at.is_empty() {
             continue;
         }
-        let point_at = |byte: usize| -> CopyPoint {
-            let i = at.partition_point(|(b, _)| *b <= byte).saturating_sub(1);
-            at[i].1
+        let point_at = |byte: usize| -> (CopyPoint, bool) {
+            let i = at.partition_point(|(b, _, _)| *b <= byte).saturating_sub(1);
+            (at[i].1, at[i].2)
         };
         for m in re.find_iter(&text) {
             if m.start() == m.end() {
                 continue;
             }
+            let (start, _) = point_at(m.start());
+            let (end, end_wide) = point_at(m.end() - 1);
             out.push(CopySearchMatch {
-                start: point_at(m.start()),
-                end: point_at(m.end() - 1),
+                start,
+                end,
+                end_wide,
             });
             if out.len() >= MAX_SEARCH_MATCHES {
                 break;
@@ -2446,5 +2604,398 @@ mod tests {
         assert!(t.copy_mode().unwrap().selection_kind().is_none());
         assert_eq!(t.copy_mode_key(CopyKey::Char('q')), CopyOutcome::Exit);
         assert!(!t.is_copy_mode());
+    }
+
+    #[test]
+    fn key_event_rejects_alt_and_ctrl_shift_and_maps_keypad() {
+        let alt_q = KeyEvent {
+            key: Key::Char('q'),
+            mods: mods::ALT,
+            action: KeyAction::Press,
+            text: "q".into(),
+            shifted: None,
+            base_layout: None,
+        };
+        assert_eq!(CopyKey::from_key_event(&alt_q), None);
+
+        let ctrl_shift_c = KeyEvent {
+            key: Key::Char('c'),
+            mods: mods::CTRL | mods::SHIFT,
+            action: KeyAction::Press,
+            text: "".into(),
+            shifted: Some('C'),
+            base_layout: None,
+        };
+        assert_eq!(CopyKey::from_key_event(&ctrl_shift_c), None);
+
+        let ctrl_shift_v = KeyEvent {
+            key: Key::Char('v'),
+            mods: mods::CTRL | mods::SHIFT,
+            action: KeyAction::Press,
+            text: "".into(),
+            shifted: Some('V'),
+            base_layout: None,
+        };
+        assert_eq!(CopyKey::from_key_event(&ctrl_shift_v), None);
+
+        for (named, expected) in [
+            (NamedKey::Kp0, '0'),
+            (NamedKey::Kp1, '1'),
+            (NamedKey::Kp2, '2'),
+            (NamedKey::Kp3, '3'),
+            (NamedKey::Kp4, '4'),
+            (NamedKey::Kp5, '5'),
+            (NamedKey::Kp6, '6'),
+            (NamedKey::Kp7, '7'),
+            (NamedKey::Kp8, '8'),
+            (NamedKey::Kp9, '9'),
+            (NamedKey::KpDivide, '/'),
+            (NamedKey::KpMultiply, '*'),
+            (NamedKey::KpSubtract, '-'),
+            (NamedKey::KpAdd, '+'),
+            (NamedKey::KpDecimal, '.'),
+            (NamedKey::KpEqual, '='),
+            (NamedKey::KpSeparator, ','),
+        ] {
+            let ev = KeyEvent {
+                key: Key::Named(named),
+                mods: 0,
+                action: KeyAction::Press,
+                text: "".into(),
+                shifted: None,
+                base_layout: None,
+            };
+            assert_eq!(
+                CopyKey::from_key_event(&ev),
+                Some(CopyKey::Char(expected)),
+                "{named:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn block_selection_straddles_wide_chars_on_left_and_right() {
+        let mut t = term(12, 3);
+        t.advance("abcd\r\na中b".as_bytes());
+        t.enter_copy_mode();
+
+        // Anchor on row 0 col 2 ('c'), move to row 1 col 3 ('b').
+        // Row 1 col 2 is the Spacer half of '中' at col 1 -> left edge expands to col 1!
+        feed_term(&mut t, &chars("gg02l"));
+        assert_eq!(t.copy_mode_key(CopyKey::Ctrl('v')), CopyOutcome::Handled);
+        feed_term(&mut t, &chars("j$"));
+
+        let view = t.copy_mode_view().unwrap();
+        assert_eq!(
+            view.selection_spans,
+            vec![
+                CopySelectionSpan {
+                    row: 0,
+                    start_col: 2,
+                    end_col: 4,
+                },
+                CopySelectionSpan {
+                    row: 1,
+                    start_col: 1,
+                    end_col: 4,
+                },
+            ]
+        );
+        let mut client = crate::ClientView::new();
+        let frame = t.snapshot(1, &mut client).unwrap().frame;
+        let row1_sel: Vec<usize> = frame.lines[1]
+            .cells
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.flags & thurm_proto::cell_flags::SELECTED != 0)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(row1_sel, vec![1, 2, 3]);
+
+        assert_eq!(
+            t.copy_mode_key(CopyKey::Char('y')),
+            CopyOutcome::Yank("cd\n中b".to_owned())
+        );
+
+        // Also test right boundary landing on a wide leader: anchor (0, 0), cursor (1, 1) -> 'ab' / 'a中'.
+        t.enter_copy_mode();
+        feed_term(&mut t, &chars("gg"));
+        assert_eq!(t.copy_mode_key(CopyKey::Ctrl('v')), CopyOutcome::Handled);
+        feed_term(&mut t, &chars("jl"));
+        assert_eq!(
+            t.copy_mode_key(CopyKey::Char('y')),
+            CopyOutcome::Yank("ab\na中".to_owned())
+        );
+    }
+
+    #[test]
+    fn incremental_search_cancel_backspace_regex_limits_and_literal_fallback() {
+        let mut t = term(30, 3);
+        t.advance(b"alpha foo[ bar\r\nbeta");
+        t.enter_copy_mode();
+
+        // Esc cancels incremental search, clearing search_query & match_count.
+        feed_term(&mut t, &chars("gg/alpha"));
+        assert_eq!(t.copy_mode_snapshot().unwrap().match_count, 1);
+        assert_eq!(t.copy_mode_key(CopyKey::Escape), CopyOutcome::Handled);
+        let after_esc = t.copy_mode_snapshot().unwrap();
+        assert!(after_esc.search_query.is_empty());
+        assert_eq!(after_esc.match_count, 0);
+
+        // Ctrl-c cancels incremental search too.
+        feed_term(&mut t, &chars("?beta"));
+        assert_eq!(t.copy_mode_snapshot().unwrap().match_count, 1);
+        assert_eq!(t.copy_mode_key(CopyKey::Ctrl('c')), CopyOutcome::Handled);
+        let after_ctrl_c = t.copy_mode_snapshot().unwrap();
+        assert!(after_ctrl_c.search_query.is_empty());
+        assert_eq!(after_ctrl_c.match_count, 0);
+
+        // Backspace to empty clears search state, and Enter with empty query keeps it cleared.
+        feed_term(&mut t, &chars("/b"));
+        assert_eq!(t.copy_mode_snapshot().unwrap().match_count, 2);
+        assert_eq!(t.copy_mode_key(CopyKey::Backspace), CopyOutcome::Handled);
+        assert!(t.copy_mode_snapshot().unwrap().search_query.is_empty());
+        assert_eq!(t.copy_mode_snapshot().unwrap().match_count, 0);
+        assert_eq!(t.copy_mode_key(CopyKey::Enter), CopyOutcome::Handled);
+        assert!(t.copy_mode_snapshot().unwrap().search_query.is_empty());
+        assert_eq!(t.copy_mode_snapshot().unwrap().match_count, 0);
+
+        // Invalid regex syntax falls back to literal match.
+        feed_term(&mut t, &chars("gg/foo["));
+        assert_eq!(t.copy_mode_key(CopyKey::Enter), CopyOutcome::Handled);
+        let lit = t.copy_mode_snapshot().unwrap();
+        assert_eq!(lit.match_count, 1);
+        assert_eq!(lit.cursor, CopyPoint::new(0, 6));
+
+        // CompiledTooBig regex is rejected cleanly (never treated as literal).
+        let mut t2 = term(30, 3);
+        t2.advance(b"a{1000}{1000} normal");
+        t2.enter_copy_mode();
+        feed_term(&mut t2, &chars("gg/a{1000}{1000}"));
+        assert_eq!(t2.copy_mode_key(CopyKey::Enter), CopyOutcome::Handled);
+        assert_eq!(t2.copy_mode_snapshot().unwrap().match_count, 0);
+    }
+
+    #[test]
+    fn yank_to_line_end_follows_soft_wraps_and_trims_final_row() {
+        let mut t = term(10, 4);
+        t.advance(b"hello-world-wrap   \r\nnext");
+        t.enter_copy_mode();
+        feed_term(&mut t, &chars("gg06l"));
+        assert_eq!(
+            t.copy_mode_key(CopyKey::Char('Y')),
+            CopyOutcome::Yank("world-wrap".to_owned())
+        );
+    }
+
+    #[test]
+    fn pending_prefix_cancel_returns_handled_and_bumps_generation() {
+        let mut t = term(20, 3);
+        t.advance(b"abc");
+        t.enter_copy_mode();
+
+        let gen0 = t.generation();
+        assert_eq!(t.copy_mode_key(CopyKey::Char('g')), CopyOutcome::Handled);
+        assert_eq!(t.copy_mode().unwrap().pending(), PendingKey::G);
+        assert_eq!(t.copy_mode_key(CopyKey::Escape), CopyOutcome::Handled);
+        assert_eq!(t.copy_mode().unwrap().pending(), PendingKey::None);
+        assert!(t.generation() > gen0);
+
+        let gen1 = t.generation();
+        assert_eq!(t.copy_mode_key(CopyKey::Char('f')), CopyOutcome::Handled);
+        assert_eq!(t.copy_mode_key(CopyKey::Ctrl('c')), CopyOutcome::Handled);
+        assert_eq!(t.copy_mode().unwrap().pending(), PendingKey::None);
+        assert!(t.generation() > gen1);
+
+        let gen2 = t.generation();
+        assert_eq!(t.copy_mode_key(CopyKey::Char('f')), CopyOutcome::Handled);
+        assert_eq!(t.copy_mode_key(CopyKey::Enter), CopyOutcome::Handled);
+        assert_eq!(t.copy_mode().unwrap().pending(), PendingKey::None);
+        assert!(t.generation() > gen2);
+    }
+
+    #[test]
+    fn scrollback_eviction_and_set_config_reanchor_cursor_selection_and_search() {
+        // 1. scrollback: 0 eviction drops selection if anchor evicted, shifts cursor & search.
+        let cfg = crate::EngineConfig {
+            scrollback: 0,
+            ..Default::default()
+        };
+        let mut t = crate::Terminal::new(
+            thurm_proto::PaneSize {
+                cols: 20,
+                rows: 3,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            cfg,
+        );
+        t.advance(b"zero\r\none-needle\r\ntwo");
+        t.enter_copy_mode();
+        feed_term(&mut t, &chars("gg/needle"));
+        assert_eq!(t.copy_mode_key(CopyKey::Enter), CopyOutcome::Handled);
+        assert_eq!(t.copy_mode().unwrap().cursor(), CopyPoint::new(1, 4));
+        // Anchor on row 0, cursor on row 1.
+        feed_term(&mut t, &chars("ggvjl"));
+        assert!(t.copy_mode().unwrap().selection_kind().is_some());
+
+        // Evict row 0 off the top (`scrollback: 0`).
+        t.advance(b"\r\nthree");
+        let snap = t.copy_mode_snapshot().unwrap();
+        // Selection anchor was on row 0 (evicted), so selection must drop cleanly.
+        assert_eq!(snap.selection_kind, None);
+        // Cursor moved up from row 1 -> row 0 (tracking "one-needle"), search recomputed!
+        assert_eq!(snap.cursor, CopyPoint::new(0, 1));
+        assert_eq!(snap.match_count, 1);
+        assert_eq!(snap.view.visible_matches[0].start, CopyPoint::new(0, 4));
+
+        // 2. Full scrollback prune & set_config scrollback reduction.
+        let mut cfg2 = crate::EngineConfig {
+            scrollback: 5,
+            ..Default::default()
+        };
+        let mut t2 = crate::Terminal::new(
+            thurm_proto::PaneSize {
+                cols: 20,
+                rows: 3,
+                cell_width: 10,
+                cell_height: 20,
+            },
+            cfg2.clone(),
+        );
+        for i in 0..8 {
+            t2.advance(format!("hit-{i:02}\r\n").as_bytes());
+        }
+        t2.enter_copy_mode();
+        feed_term(&mut t2, &chars("ggj/hit-"));
+        assert_eq!(t2.copy_mode_key(CopyKey::Enter), CopyOutcome::Handled);
+        let before = t2.copy_mode_snapshot().unwrap();
+        assert_eq!(before.cursor.row, 1);
+
+        // Append more lines, pruning oldest scrollback rows while Copy Mode is active.
+        for i in 0..800 {
+            t2.advance(format!("more-{i:04}\r\n").as_bytes());
+        }
+        let after_prune = t2.copy_mode_snapshot().unwrap();
+        assert!(after_prune.cursor.row < after_prune.total_rows);
+        assert_eq!(after_prune.viewport_top_row, 0);
+
+        // Reduce scrollback to 0 via set_config: coordinates clamp cleanly.
+        cfg2.scrollback = 0;
+        t2.set_config(cfg2);
+        let after_shrink = t2.copy_mode_snapshot().unwrap();
+        assert!(after_shrink.cursor.row < after_shrink.total_rows);
+        assert!(after_shrink.viewport_top_row <= after_shrink.total_rows.saturating_sub(3));
+    }
+
+    #[test]
+    fn wheel_scroll_alt_screen_clear_reset_resize_reflow_and_clusters() {
+        let mut t = term(12, 3);
+        for i in 0..8 {
+            t.advance(format!("hit-{i:02} end\r\n").as_bytes());
+        }
+        t.advance(b"tail");
+
+        // Normal selection & search are preserved across enter -> exit Copy Mode.
+        t.selection(thurm_proto::SelectionOp::Start {
+            col: 0,
+            row: 0,
+            right_half: false,
+            kind: thurm_proto::SelectionKind::Line,
+        });
+        assert!(t.has_selection());
+        let saved_sel = t.selection_text();
+        t.search(Some("hit-00"), thurm_proto::SearchDirection::Forward);
+        t.enter_copy_mode();
+        // Search for `hit-`, jump to bottom (`G`), then wheel up 2 lines so `0 < display_offset < history`
+        // and the peek row is emitted with SEARCH_MATCH highlights.
+        feed_term(&mut t, &chars("/hit-"));
+        assert_eq!(t.copy_mode_key(CopyKey::Enter), CopyOutcome::Handled);
+        feed_term(&mut t, &chars("G"));
+        t.wheel(2, 0, 0, 0);
+        assert!(t.copy_mode_view().unwrap().viewport_cursor.is_none());
+        let mut client = crate::ClientView::new();
+        let snap_peek = t.snapshot(1, &mut client).unwrap();
+        assert!(snap_peek.frame.has_peek);
+        let peek = snap_peek.frame.peek.expect("peek frame");
+        assert!(
+            peek.cells
+                .iter()
+                .any(|c| c.flags & thurm_proto::cell_flags::SEARCH_MATCH != 0),
+            "peek row should highlight Copy Mode search match"
+        );
+
+        // scroll_to_bottom_if_needed syncs Copy Mode viewport_top_row back to bottom.
+        assert!(t.scroll_to_bottom_if_needed());
+        assert_eq!(
+            t.copy_mode().unwrap().viewport_top_row(),
+            t.total_rows() - 3
+        );
+
+        // Scrolling via ScrollCmd syncs Copy Mode viewport_top_row too.
+        t.scroll(thurm_proto::ScrollCmd::Top);
+        assert_eq!(t.copy_mode().unwrap().viewport_top_row(), 0);
+
+        // h/j/k/l movement without selection keeps frame_deco unchanged (metadata-only update).
+        feed_term(&mut t, &chars("H"));
+        let _ = t.snapshot(1, &mut client);
+        feed_term(&mut t, &chars("l"));
+        let step_snap = t.snapshot(1, &mut client).unwrap();
+        assert!(step_snap.frame.lines.is_empty());
+
+        // Exiting Copy Mode preserves pre-existing normal Terminal search and selection.
+        assert!(t.exit_copy_mode());
+        assert!(t.has_selection());
+        assert_eq!(t.selection_text(), saved_sel);
+        let after_exit = t.snapshot(1, &mut client).unwrap();
+        assert!(
+            after_exit.frame.lines[0]
+                .cells
+                .iter()
+                .any(|c| c.flags & thurm_proto::cell_flags::SEARCH_FOCUS != 0),
+            "normal Terminal search focus should be preserved after exiting Copy Mode"
+        );
+        t.scroll_to_bottom_if_needed();
+        let at_bottom = t.snapshot(1, &mut client).unwrap();
+        assert_ne!(
+            at_bottom.frame.cursor.shape,
+            thurm_proto::CursorShape::Hidden
+        );
+
+        // Resize reflow recomputes active search matches accurately.
+        t.enter_copy_mode();
+        feed_term(&mut t, &chars("/hit-"));
+        assert_eq!(t.copy_mode_key(CopyKey::Enter), CopyOutcome::Handled);
+        t.resize(thurm_proto::PaneSize {
+            cols: 6,
+            rows: 3,
+            cell_width: 10,
+            cell_height: 20,
+        });
+        assert!(t.copy_mode_snapshot().unwrap().match_count >= 8);
+        assert!(t.exit_copy_mode());
+
+        // Alt-screen transition exits Copy Mode cleanly.
+        t.enter_copy_mode();
+        t.advance(b"\x1b[?1049h");
+        assert!(!t.is_copy_mode());
+        t.advance(b"\x1b[?1049l");
+
+        // clear_scrollback and reset exit Copy Mode cleanly.
+        t.enter_copy_mode();
+        t.clear_scrollback();
+        assert!(!t.is_copy_mode());
+        t.enter_copy_mode();
+        t.reset();
+        assert!(!t.is_copy_mode());
+
+        // Combining marks / ZWJ emoji clusters extract cleanly via Copy Mode.
+        let mut tc = term(20, 2);
+        tc.advance("e\u{0301} 👍🏽 ok".as_bytes());
+        tc.enter_copy_mode();
+        assert_eq!(
+            feed_term(&mut tc, &chars("ggv$y")),
+            CopyOutcome::Yank("e\u{0301} 👍🏽 ok".to_owned())
+        );
     }
 }
