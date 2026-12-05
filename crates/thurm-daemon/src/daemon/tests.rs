@@ -9243,7 +9243,7 @@ fn undo_close_ttl_expiry_capacity_eviction_and_shutdown_cleanup() {
     let (client, _rx) = daemon.add_client();
     *client.principal.lock() = Some(thurm_proto::Principal {
         kind: thurm_proto::PrincipalKind::Peer,
-        uid: Some(501),
+        uid: Some(unsafe { libc::getuid() }),
         ..Default::default()
     });
 
