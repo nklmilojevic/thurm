@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.35.0 - 2026-12-05
+
+This release adds a todo checklist, remote plugin support, and theme-based icons. It also fixes blank panes and clipboard copies for desktop apps on the tailnet.
+
+### New features
+
+- Adds a native todo checklist for agents and users, with a drawer in the macOS app and web client. Agents learn to use `thurm todo` from the thurm skill.
+- Adds plugin actions over SSH and Tailscale. Focused remote panes show that host's plugin actions in the Command Palette.
+- Adds the Leaf plugin, which is built in and turns on when the `leaf` binary exists. Cmd-click opens web links in the browser, and Cmd-Option-click opens them and file previews in Leaf.
+- Adds `colors.theme_icons`, which is on by default. Shell and process icons now use the colors of the active theme.
+- Removes the divider lines beside the sidebar and adds Antigravity (`agy`) usage limits. Set `window.sidebar_usage_agy` to `true` to show them.
+- Adds more detail to Live Activity updates, such as branch, diff counts, progress, and turn time.
+- Plugins can now accept typed text in a pick and use search text and action keywords. Plugins can also remove actions with `thurm.unaction`.
+- Adds smoother scroll for full-screen terminal apps on iOS. The macOS app does not change.
+
+### Fixes
+
+- Panes no longer stay blank until you type after resize, sidebar, or window changes.
+- Panes no longer stay blank after a notification click or on the first draw with Display P3.
+- Desktop apps attached over the tailnet again receive clipboard copies from the host. Copy-on-select and OSC 52 copies now reach them.
+- Mobile apps now receive plugin action updates after they connect.
+- Nix package builds no longer fail on the bundled Leaf plugin.
+
 ## v0.34.1 - 2026-12-04
 
 This release gives thurm TLS connections a hybrid post-quantum key exchange. No action is needed to keep working.
