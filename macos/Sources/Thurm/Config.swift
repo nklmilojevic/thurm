@@ -207,6 +207,8 @@ final class AppConfig {
     // [window]
     var paddingX: CGFloat = 8
     var paddingY: CGFloat = 6
+    var paddingExtend: PaddingExtendMode = .automatic
+    var programHeaderColor = false
     var opacity: CGFloat = 1
     var optionAsAlt: OptionAsAlt = .none
     var columns = 110
@@ -252,6 +254,8 @@ final class AppConfig {
     var scrollMultiplier: CGFloat = 3
     var smoothScroll = true
     var tabCompletion = true
+    var selectionCornerRadius: Float = 3.0
+    var copyPulse = true
 
     // [session]
     var quitTerminates = false
@@ -305,6 +309,7 @@ final class AppConfig {
     var themePalette = false
     var blendBackgrounds = false
     var displayP3 = false
+    var linearBlending = false
     var themeIcons = true
 
     /// What the renderer does to cell colors. The theme palette implies better contrast.
@@ -424,6 +429,10 @@ final class AppConfig {
         if let w = c["window"] as? [String: Any] {
             paddingX = CGFloat(clamped(w["padding_x"], 0, 200) ?? Double(paddingX))
             paddingY = CGFloat(clamped(w["padding_y"], 0, 200) ?? Double(paddingY))
+            if let ext = jsonString(w["padding_extend"]).flatMap(PaddingExtendMode.init(rawValue:)) {
+                paddingExtend = ext
+            }
+            programHeaderColor = jsonBool(w["program_header_color"]) ?? programHeaderColor
             opacity = CGFloat(min(1, max(0.05, jsonDouble(w["opacity"]) ?? Double(opacity))))
             if let o = jsonString(w["option_as_alt"]), let v = OptionAsAlt(rawValue: o) { optionAsAlt = v }
             columns = min(1000, max(10, jsonInt(w["columns"]) ?? columns))
@@ -459,6 +468,7 @@ final class AppConfig {
             themePalette = jsonBool(colors["theme_palette"]) ?? themePalette
             blendBackgrounds = jsonBool(colors["blend_backgrounds"]) ?? blendBackgrounds
             displayP3 = jsonBool(colors["display_p3"]) ?? displayP3
+            linearBlending = jsonBool(colors["linear_blending"]) ?? linearBlending
             themeIcons = jsonBool(colors["theme_icons"]) ?? themeIcons
         }
         themeColorsAreDisplayP3 = displayP3
@@ -470,6 +480,9 @@ final class AppConfig {
             smoothScroll = jsonBool(term["smooth_scroll"]) ?? smoothScroll
             tabCompletion = jsonBool(term["tab_completion"]) ?? tabCompletion
             scrollMultiplier = CGFloat(clamped(term["scroll_multiplier"], 0.1, 100) ?? Double(scrollMultiplier))
+            selectionCornerRadius = Float(clamped(term["selection_corner_radius"], 0, 32)
+                ?? Double(selectionCornerRadius))
+            copyPulse = jsonBool(term["copy_pulse"]) ?? copyPulse
         }
         if let session = c["session"] as? [String: Any] {
             quitTerminates = (jsonString(session["quit"]) ?? "detach") == "terminate"

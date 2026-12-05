@@ -216,7 +216,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private var lastBlinkOn = true
     private var flashStart: CFTimeInterval = 0
     private var copyPulseStart: CFTimeInterval = 0
-    private var pasteboardCountBeforeCopy: Int?
     /// The unfocused-split dim, eased in and out as focus moves between the panes of a tab.
     private var dimTween = Tween(0)
     private(set) var dimDrawn: Float = 0
@@ -409,9 +408,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         nc.removeObserver(self, name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         nc.removeObserver(self, name: NSWindow.didChangeScreenNotification, object: nil)
         nc.removeObserver(self, name: NSWindow.didDeminiaturizeNotification, object: nil)
-        nc.removeObserver(self, name: NSMenu.willSendActionNotification, object: nil)
-        nc.removeObserver(self, name: NSMenu.didSendActionNotification, object: nil)
-        pasteboardCountBeforeCopy = nil
     }
 
     private func installWindowObservers(for window: NSWindow) {
@@ -427,29 +423,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                        name: NSWindow.didChangeScreenNotification, object: window)
         nc.addObserver(self, selector: #selector(windowDeminiaturized(_:)),
                        name: NSWindow.didDeminiaturizeNotification, object: window)
-        nc.addObserver(self, selector: #selector(menuWillSendAction(_:)),
-                       name: NSMenu.willSendActionNotification, object: nil)
-        nc.addObserver(self, selector: #selector(menuDidSendAction(_:)),
-                       name: NSMenu.didSendActionNotification, object: nil)
-    }
-
-    @objc private func menuWillSendAction(_ note: Notification) {
-        guard !isDetached, window?.firstResponder === self,
-              let item = note.userInfo?["MenuItem"] as? NSMenuItem,
-              item.action == #selector(TerminalView.copy(_:))
-        else { return }
-        pasteboardCountBeforeCopy = NSPasteboard.general.changeCount
-    }
-
-    @objc private func menuDidSendAction(_ note: Notification) {
-        guard let before = pasteboardCountBeforeCopy else { return }
-        pasteboardCountBeforeCopy = nil
-        guard !isDetached, window?.firstResponder === self,
-              let item = note.userInfo?["MenuItem"] as? NSMenuItem,
-              item.action == #selector(TerminalView.copy(_:)),
-              NSPasteboard.general.changeCount != before
-        else { return }
-        triggerCopyPulse()
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
@@ -582,7 +555,6 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     func detach() {
         isDetached = true
         copyPulseStart = 0
-        pasteboardCountBeforeCopy = nil
         pendingFallbackTab = nil
         closeCompletion()
         if smoothScroll.active {
@@ -1151,13 +1123,17 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         }
         var copyPulseProgress: Float = -1
         if copyPulseStart > 0 {
-            if let p = TerminalRenderer.copyPulseProgress(elapsed: frameNow - copyPulseStart) {
+            let pulseDuration = Motion.duration(TerminalRenderer.copyPulseDuration * config.animationSpeed.scale)
+            if !config.copyPulse || Motion.reduced || !hasActiveSelection || pulseDuration <= 0 {
+                copyPulseStart = 0
+            } else if let p = TerminalRenderer.copyPulseProgress(elapsed: frameNow - copyPulseStart,
+                                                                 duration: pulseDuration) {
                 copyPulseProgress = p
             } else {
                 copyPulseStart = 0
             }
         }
-        let copyPulseIntensity: Float = (copyPulseProgress >= 0 && config.copyPulse && !Motion.reduced) ? 1 : 0
+        let copyPulseIntensity: Float = copyPulseProgress >= 0 ? 1 : 0
         let dim = dimValue(at: frameNow)
         let opacity = Float((window?.windowController as? TerminalWindowController)?.opacity ?? config.opacity)
         let opaqueLayer = opacity >= 1.0
@@ -1333,12 +1309,16 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         wakeLink()
     }
 
+    private var hasActiveSelection: Bool {
+        renderer.snapshot.valid && renderer.snapshot.cells.contains {
+            ($0.flags & CellFlag.selected) != 0
+                && ($0.flags & (CellFlag.searchFocus | CellFlag.searchMatch)) == 0
+        }
+    }
+
     /// Brief glossy specular highlight sweep across the active selection on copy.
     func triggerCopyPulse(at now: CFTimeInterval = CACurrentMediaTime()) {
-        guard !isDetached, config.copyPulse, !Motion.reduced else { return }
-        guard renderer.snapshot.valid,
-              renderer.snapshot.cells.contains(where: { ($0.flags & CellFlag.selected) != 0 })
-        else { return }
+        guard !isDetached, config.copyPulse, !Motion.reduced, hasActiveSelection else { return }
         copyPulseStart = now
         needsRender = true
         wakeLink()

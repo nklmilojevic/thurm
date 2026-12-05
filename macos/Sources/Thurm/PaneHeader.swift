@@ -41,7 +41,6 @@ final class PaneHeader: NSView {
     struct ProgramBackground: Equatable {
         let rgb: UInt32
         let color: NSColor
-        let isDark: Bool
     }
 
     /// Top-edge program background tint when `window.program_header_color` is active.
@@ -163,9 +162,8 @@ final class PaneHeader: NSView {
         }
 
         let prog = cfg.programHeaderColor ? programBackground : nil
-        let hasProgramTint = prog != nil && prog?.rgb != cfg.theme.background
         let fg: NSColor
-        if let prog, hasProgramTint {
+        if let prog {
             let contrastedRGB = ColorAdjuster.contrasted(cfg.theme.foreground, over: prog.rgb,
                                                          minimum: 4.5, p3: cfg.displayP3)
             fg = colorFromRGB(contrastedRGB)
@@ -177,16 +175,22 @@ final class PaneHeader: NSView {
             statusLabel.textColor = info?.blockedKind == .permission ? cfg.chrome.warning : cfg.chrome.contentTertiary
         }
         let floats = content?.isFloating(pane) ?? false
-        if let prog, hasProgramTint, floats {
+        if let prog, floats {
             if !wantsLayer { wantsLayer = true }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            layer?.backgroundColor = prog.color.cgColor
+            layer?.cornerRadius = TabContentView.cardRadius - 1
+            layer?.cornerCurve = .continuous
+            layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+            layer?.masksToBounds = true
+            layer?.backgroundColor = prog.color.withAlphaComponent(1).cgColor
             CATransaction.commit()
         } else if layer?.backgroundColor != nil {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer?.backgroundColor = nil
+            layer?.cornerRadius = 0
+            layer?.masksToBounds = false
             CATransaction.commit()
         }
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)

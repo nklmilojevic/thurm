@@ -767,11 +767,7 @@ final class TabContentView: NSView {
         }
         for (id, header) in headers {
             let nextProg: PaneHeader.ProgramBackground? = headerTint(id).map {
-                PaneHeader.ProgramBackground(
-                    rgb: $0.rgb,
-                    color: $0.color,
-                    isDark: ColorAdjuster.luminance($0.rgb, p3: cfg.displayP3) < 0.5
-                )
+                PaneHeader.ProgramBackground(rgb: $0.rgb, color: $0.color)
             }
             if header.programBackground != nextProg {
                 header.programBackground = nextProg

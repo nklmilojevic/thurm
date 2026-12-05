@@ -138,6 +138,7 @@ extension TerminalView {
     @objc func copy(_ sender: Any?) {
         guard let text = selectedText() else { return }
         PasteboardCache.shared.writeString(text)
+        triggerCopyPulse()
     }
 
     @objc func insertPath(_ sender: Any?) {

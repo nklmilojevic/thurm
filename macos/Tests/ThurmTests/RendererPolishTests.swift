@@ -31,7 +31,7 @@ private final class PolishMetalLayer: CAMetalLayer {
     }
 
     required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+        fatalError("init(coder:) is not supported")
     }
 
     override func nextDrawable() -> (any CAMetalDrawable)? {
@@ -47,6 +47,17 @@ private final class PolishMetalLayer: CAMetalLayer {
         let drawable = PolishDrawable(texture: texture, layer: self)
         lastDrawable = drawable
         return drawable
+    }
+}
+
+private struct PixelBuffer {
+    let width: Int
+    let height: Int
+    let bytes: [UInt8]
+
+    func bgra(x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+        let i = (y * width + x) * 4
+        return (r: bytes[i + 2], g: bytes[i + 1], b: bytes[i], a: bytes[i + 3])
     }
 }
 
@@ -95,11 +106,13 @@ final class RendererPolishTests: XCTestCase {
         return try XCTUnwrap(FontShaper(config: cfg, fontSize: 16, scale: 2, device: device))
     }
 
-    private func readBGRA(_ texture: MTLTexture, x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8, a: UInt8) {
+    private func readTexture(_ texture: MTLTexture) -> PixelBuffer {
         MetalContext.shared?.waitForGPU()
-        var px = [UInt8](repeating: 0, count: 4)
-        texture.getBytes(&px, bytesPerRow: 4, from: MTLRegionMake2D(x, y, 1, 1), mipmapLevel: 0)
-        return (r: px[2], g: px[1], b: px[0], a: px[3])
+        let w = texture.width
+        let h = texture.height
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        texture.getBytes(&buf, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        return PixelBuffer(width: w, height: h, bytes: buf)
     }
 
     private func makeCell(ch: UInt32 = 32, fg: UInt32 = 0xFFFFFF, bg: UInt32 = 0x000000,
@@ -115,6 +128,11 @@ final class RendererPolishTests: XCTestCase {
 
     private func makeParams(shaper: FontShaper, vw: Int, vh: Int,
                             padX: Int = 0, padY: Int = 0,
+                            focused: Bool = true,
+                            dim: Float = 0,
+                            dimFill: Float = 0.3,
+                            scrollY: Float = 0,
+                            bandScroll: BandScrollParams? = nil,
                             paddingExtend: PaddingExtendMode = .automatic,
                             linearBlending: Bool = false,
                             selectionCornerRadius: Float = 0,
@@ -128,24 +146,25 @@ final class RendererPolishTests: XCTestCase {
             padY: padY,
             viewportWidth: vw,
             viewportHeight: vh,
-            focused: true,
+            focused: focused,
             cursorOn: true,
             cursorThickness: 2,
-            dim: 0,
-            dimFill: 0.3,
+            dim: dim,
+            dimFill: dimFill,
             flash: 0,
             opacity: 1,
             themeBackground: 0x000000,
             themeForeground: 0xFFFFFF,
             hoverLink: 0,
             hoverSpan: nil,
-            scrollY: 0,
+            scrollY: scrollY,
             colors: ColorAdjustments(displayP3: displayP3),
             paddingExtend: paddingExtend,
             linearBlending: linearBlending,
             selectionCornerRadius: selectionCornerRadius,
             copyPulseProgress: copyPulseProgress,
-            copyPulseIntensity: copyPulseIntensity
+            copyPulseIntensity: copyPulseIntensity,
+            bandScroll: bandScroll
         )
     }
 
@@ -161,9 +180,9 @@ final class RendererPolishTests: XCTestCase {
         XCTAssertTrue(pulse === ctx.selectionPulsePipeline())
     }
 
-    // MARK: - 2. Per-pixel Block Cursor Ligature Recoloring
+    // MARK: - 2. Per-pixel Block Cursor Recoloring
 
-    func testPerPixelBlockCursorRecolorsOnlyCursorHalfOfLigature() throws {
+    func testPerPixelBlockCursorRecolorsOnlyCursorSliceAndHonorsShapeAndColorGlyphs() throws {
         let ctx = try requireMetal()
         let shaper = try makeShaper(device: ctx.device, ligatures: true)
         let renderer = TerminalRenderer()
@@ -175,7 +194,16 @@ final class RendererPolishTests: XCTestCase {
         let vh = ch * 2
         layer.drawableSize = CGSize(width: vw, height: vh)
 
-        // Row 0: "->" ligature across cols 0..1, block cursor sitting ONLY on col 1 ('>').
+        // Check actual ligature span width for "->" in JetBrains Mono.
+        let ligatureCells = [
+            makeCell(ch: 0x2D, fg: 0xFFFFFF, bg: 0x000000), // '-'
+            makeCell(ch: 0x3E, fg: 0xFFFFFF, bg: 0x000000), // '>'
+            makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000),
+            makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000),
+        ]
+        let shapedLig = ligatureCells.withUnsafeBufferPointer { shaper.shapeRow($0, clusters: [:]) }
+        XCTAssertFalse(shapedLig.isEmpty)
+
         var info = thurm_grid_info()
         info.cols = 4
         info.rows = 1
@@ -188,46 +216,204 @@ final class RendererPolishTests: XCTestCase {
         info.cursor_color = 0xFFFFFF
         info.cursor_text_color = 0x000000
 
-        let cells = [
-            makeCell(ch: 0x2D, fg: 0xFFFFFF, bg: 0x000000), // '-'
-            makeCell(ch: 0x3E, fg: 0xFFFFFF, bg: 0x000000), // '>'
+        // 1. Wide 2-cell grayscale glyph (U+4E2D) emitted as a single glyph quad wider than 1 cell,
+        //    with single-cell cursor on col 0: only col 0 inside cursorRect inverts; col 1 stays white.
+        let wideCells = [
+            makeCell(ch: 0x4E2D, fg: 0xFFFFFF, bg: 0x000000, flags: CellFlag.defaultBackground | CellFlag.wide),
+            makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000, flags: CellFlag.defaultBackground | CellFlag.wideSpacer),
             makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000),
             makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000),
         ]
-        // Verify with cursor on col 1 AND with cursor on col 0 so whichever cell CoreText anchors
-        // the wide '->' ligature glyph to, only pixels inside cursorRect invert.
+        let shapedWide = wideCells.withUnsafeBufferPointer { shaper.shapeRow($0, clusters: [:]) }
+        XCTAssertEqual(shapedWide.count, 1)
+        let wideGlyph = try XCTUnwrap(shapedWide.first)
+        let wideEntry = try XCTUnwrap(shaper.glyphs.lookup(
+            for: GlyphKey(font: wideGlyph.font, glyph: wideGlyph.glyph, span: wideGlyph.span),
+            font: shaper.font(wideGlyph.font), isColor: wideGlyph.color,
+            cell: CellBox(width: cw, height: ch, baseline: shaper.baseline)
+        ))
+        XCTAssertGreaterThan(wideEntry.w, Float(cw), "wide CJK glyph must emit a single multi-cell glyph quad")
+
+        info.cursor_col = 0
+        info.cursor_wide = false
+        renderer.snapshot.applyTestFrame(info: info, cells: wideCells)
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh)))
+        let halfPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        var curMin = 255
+        var curMax = 0
+        var rightMax = 0
+        for y in 0..<ch {
+            for x in 0..<cw {
+                let r = Int(halfPix.bgra(x: x, y: y).r)
+                curMin = min(curMin, r)
+                curMax = max(curMax, r)
+            }
+            for x in cw..<(2 * cw) {
+                rightMax = max(rightMax, Int(halfPix.bgra(x: x, y: y).r))
+            }
+        }
+        XCTAssertGreaterThan(curMax, 240, "cursor cell background should be white")
+        XCTAssertLessThan(curMin, 80, "cursor half of 2-cell glyph should invert to dark cursor_text_color")
+        XCTAssertGreaterThan(rightMax, 180, "non-cursor half of single 2-cell glyph must remain white")
+
+        // 2. Same 2-cell glyph with cursor_wide = true: BOTH halves invert.
+        info.cursor_wide = true
+        renderer.snapshot.applyTestFrame(info: info, cells: wideCells)
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh)))
+        let fullPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        var rightMinWide = 255
+        var rightMaxWide = 0
+        for y in 0..<ch {
+            for x in cw..<(2 * cw) {
+                let r = Int(fullPix.bgra(x: x, y: y).r)
+                rightMinWide = min(rightMinWide, r)
+                rightMaxWide = max(rightMaxWide, r)
+            }
+        }
+        XCTAssertGreaterThan(rightMaxWide, 240)
+        XCTAssertLessThan(rightMinWide, 80, "cursor_wide should expand per-pixel inversion to second cell")
+
+        // 3. Ligature "->" with cursor on col 0 and col 1.
+        info.cursor_wide = false
         for cursorCol in [UInt16(0), UInt16(1)] {
             info.cursor_col = cursorCol
-            renderer.snapshot.applyTestFrame(info: info, cells: cells)
-
-            let params = makeParams(shaper: shaper, vw: vw, vh: vh)
-            XCTAssertTrue(renderer.draw(layer: layer, params: params))
-            let tex = try XCTUnwrap(layer.lastDrawable?.texture)
+            renderer.snapshot.applyTestFrame(info: info, cells: ligatureCells)
+            XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh)))
+            let pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
 
             let otherCol = Int(cursorCol == 0 ? 1 : 0)
-            let curX0 = Int(cursorCol) * cw
-            let otherX0 = otherCol * cw
-
-            var otherMaxLuma = 0
+            var otherMax = 0
+            var curMinL = 255
             for y in 0..<ch {
-                for x in otherX0..<(otherX0 + cw) {
-                    otherMaxLuma = max(otherMaxLuma, Int(readBGRA(tex, x: x, y: y).r))
+                for x in (otherCol * cw)..<((otherCol + 1) * cw) {
+                    otherMax = max(otherMax, Int(pix.bgra(x: x, y: y).r))
+                }
+                for x in (Int(cursorCol) * cw)..<((Int(cursorCol) + 1) * cw) {
+                    curMinL = min(curMinL, Int(pix.bgra(x: x, y: y).r))
                 }
             }
-            XCTAssertGreaterThan(otherMaxLuma, 180, "non-cursor half of '->' (cursorCol=\(cursorCol)) must stay bright")
-
-            var curMinLuma = 255
-            var curMaxLuma = 0
-            for y in 0..<ch {
-                for x in curX0..<(curX0 + cw) {
-                    let r = Int(readBGRA(tex, x: x, y: y).r)
-                    curMinLuma = min(curMinLuma, r)
-                    curMaxLuma = max(curMaxLuma, r)
-                }
-            }
-            XCTAssertGreaterThan(curMaxLuma, 240, "block cursor background must be white (cursorCol=\(cursorCol))")
-            XCTAssertLessThan(curMinLuma, 80, "cursor half of '->' must invert per-pixel (cursorCol=\(cursorCol))")
+            XCTAssertGreaterThan(otherMax, 180, "non-cursor cell of '->' must stay bright")
+            XCTAssertLessThan(curMinL, 80, "cursor cell of '->' must invert")
         }
+
+        // 4. Negative cases: unfocused hollow block & beam cursor do NOT trigger block inversion.
+        info.cursor_col = 0
+        renderer.snapshot.applyTestFrame(info: info, cells: ligatureCells)
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh, focused: false)))
+        let unfocusedPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        var unfocusedMax = 0
+        for y in 0..<ch {
+            for x in 0..<cw {
+                unfocusedMax = max(unfocusedMax, Int(unfocusedPix.bgra(x: x, y: y).r))
+            }
+        }
+        XCTAssertGreaterThan(unfocusedMax, 180)
+
+        info.cursor_shape = CursorShapeCode.beam
+        renderer.snapshot.applyTestFrame(info: info, cells: ligatureCells)
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh, focused: true)))
+        let beamPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        var centerMax = 0
+        for y in 0..<ch {
+            for x in (cw / 2)..<cw {
+                centerMax = max(centerMax, Int(beamPix.bgra(x: x, y: y).r))
+            }
+        }
+        XCTAssertGreaterThan(centerMax, 180)
+
+        // 5. Color emoji glyph (QuadKind.colorGlyph) is NOT overwritten with black cursorTextColor.
+        info.cursor_shape = CursorShapeCode.block
+        info.cursor_color = 0x102030
+        info.cursor_text_color = 0x000000
+        let emojiCells = [
+            makeCell(ch: 0x1F600, fg: 0xFFFFFF, bg: 0x000000), // 😀 color glyph
+            makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000),
+            makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000),
+            makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000),
+        ]
+        renderer.snapshot.applyTestFrame(info: info, cells: emojiCells)
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh)))
+        let emojiPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        var maxYellowRed = 0
+        for y in 0..<ch {
+            for x in 0..<cw {
+                maxYellowRed = max(maxYellowRed, Int(emojiPix.bgra(x: x, y: y).r))
+            }
+        }
+        XCTAssertGreaterThan(maxYellowRed, 150, "colorGlyph must preserve color channels instead of inverting to black")
+    }
+
+    func testBandScrollBlockCursorClampsInsideBandScissor() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer()
+        let layer = PolishMetalLayer()
+        layer.device = ctx.device
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let cols = 4
+        let rows = 4
+        let vw = cols * cw
+        let vh = rows * ch
+        layer.drawableSize = CGSize(width: vw, height: vh)
+
+        // Clamp helper never leaves band bounds.
+        let bandScissor = TerminalRenderer.bandScissorRect(
+            viewportWidth: vw, viewportHeight: vh,
+            drawableWidth: vw, drawableHeight: vh,
+            padX: 0, padY: 0, cellWidth: cw, cellHeight: ch,
+            leftCol: 0, rightCol: 4, topRow: 1, bottomRow: 3
+        )
+        let clamped = TerminalRenderer.clampCursorRect(
+            SIMD4<Float>(0, Float(ch) - 4, Float(cw), Float(ch)), to: bandScissor
+        )
+        XCTAssertEqual(clamped, SIMD4<Float>(0, Float(ch), Float(cw), Float(ch - 4)))
+        XCTAssertEqual(
+            TerminalRenderer.clampCursorRect(SIMD4<Float>(0, Float(3 * ch), Float(cw), Float(ch)), to: bandScissor),
+            .zero
+        )
+
+        // Cursor is at row 1, col 0 inside the scroll band (rows 1..<3), shifted up by -ch/2
+        // so its top half reaches row 0 outside the band; row 0's 'X' must remain bright.
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(rows)
+        info.cursor_col = 0
+        info.cursor_row = 1
+        info.cursor_shape = CursorShapeCode.block
+        info.modes = TermMode.showCursor
+        info.foreground = 0xFFFFFF
+        info.background = 0x000000
+        info.cursor_color = 0xFFFFFF
+        info.cursor_text_color = 0x000000
+
+        var cells = (0..<(cols * rows)).map { _ in makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000) }
+        cells[0] = makeCell(ch: 0x4D, fg: 0xFFFFFF, bg: 0x000000) // 'M' in row 0, col 0 (outside band)
+        cells[cols] = makeCell(ch: 0x4D, fg: 0xFFFFFF, bg: 0x000000) // 'M' in row 1, col 0 (inside band)
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        let band = BandScrollParams(topRow: 1, bottomRow: 3,
+                                    leftCol: 0, rightCol: 4,
+                                    offsetY: Float(-ch / 2), edgeRows: [])
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
+                                                                     bandScroll: band)))
+        let pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        var row0Min = 255
+        var row0Max = 0
+        for y in 0..<ch {
+            for x in 0..<cw {
+                let r = Int(pix.bgra(x: x, y: y).r)
+                row0Min = min(row0Min, r)
+                row0Max = max(row0Max, r)
+            }
+        }
+        // Outside the band scissor, row 0 has black background (so pixel near glyph edge is < 240
+        // and white glyph strokes stay bright, not solid white cursor box!).
+        let topCorner = pix.bgra(x: 0, y: ch - 1)
+        XCTAssertLessThan(topCorner.r, 40, "cursor background must not leak into row 0 above band")
+        XCTAssertGreaterThan(row0Max, 180, "non-band glyph above cursor band must stay white")
+        _ = row0Min
     }
 
     // MARK: - 3. Padding Extend Modes
@@ -262,54 +448,43 @@ final class RendererPolishTests: XCTestCase {
         info.rows = UInt16(rows)
         info.foreground = 0xFFFFFF
         info.background = 0x101010
-
-        // Distinct colors in the 4 corners, plus selection flag on top-left to ensure selection
-        // does not leak into extended padding.
-        let cells = [
-            makeCell(bg: 0xE03030, flags: CellFlag.selected), // (0,0) red content + selected
-            makeCell(bg: 0x30E030, flags: 0),                 // (1,0) green
-            makeCell(bg: 0x3030E0, flags: 0),                 // (0,1) blue
-            makeCell(bg: 0xE0E030, flags: 0),                 // (1,1) yellow
-        ]
         info.selection_bg = 0xFF00FF
 
-        // 1. Automatic without altScreen -> no extension (theme bg 0x101010).
+        let cells = [
+            makeCell(bg: 0xE03030, flags: CellFlag.selected),
+            makeCell(bg: 0x30E030, flags: 0),
+            makeCell(bg: 0x3030E0, flags: 0),
+            makeCell(bg: 0xE0E030, flags: 0),
+        ]
+
         info.modes = 0
         renderer.snapshot.applyTestFrame(info: info, cells: cells)
         XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
                                                                      padX: padX, padY: padY, paddingExtend: .automatic)))
-        var tex = try XCTUnwrap(layer.lastDrawable?.texture)
-        XCTAssertEqual(readBGRA(tex, x: 4, y: 4).r, 0x10)
+        var pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(pix.bgra(x: 4, y: 4).r, 0x10)
 
-        // 2. Automatic WITH altScreen -> extends all 4 edges & corners from content bg.
         info.modes = TermMode.altScreen
         renderer.snapshot.applyTestFrame(info: info, cells: cells)
         XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
                                                                      padX: padX, padY: padY, paddingExtend: .automatic)))
-        tex = try XCTUnwrap(layer.lastDrawable?.texture)
-        let tl = readBGRA(tex, x: 4, y: 4)
+        pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        let tl = pix.bgra(x: 4, y: 4)
         XCTAssertEqual(tl.r, 0xE0, "top-left corner must extend content bg, not selection_bg")
         XCTAssertEqual(tl.g, 0x30)
         XCTAssertEqual(tl.b, 0x30)
+        XCTAssertEqual(pix.bgra(x: vw - 4, y: 4).g, 0xE0)
+        XCTAssertEqual(pix.bgra(x: 4, y: vh - 4).b, 0xE0)
+        XCTAssertEqual(pix.bgra(x: vw - 4, y: vh - 4).r, 0xE0)
+        XCTAssertEqual(pix.bgra(x: vw - 4, y: vh - 4).g, 0xE0)
 
-        let topRight = readBGRA(tex, x: vw - 4, y: 4)
-        XCTAssertEqual(topRight.g, 0xE0)
-
-        let botLeft = readBGRA(tex, x: 4, y: vh - 4)
-        XCTAssertEqual(botLeft.b, 0xE0)
-
-        let botRight = readBGRA(tex, x: vw - 4, y: vh - 4)
-        XCTAssertEqual(botRight.r, 0xE0)
-        XCTAssertEqual(botRight.g, 0xE0)
-
-        // 3. Off even in altScreen -> stays theme bg.
         XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
                                                                      padX: padX, padY: padY, paddingExtend: .off)))
-        tex = try XCTUnwrap(layer.lastDrawable?.texture)
-        XCTAssertEqual(readBGRA(tex, x: 4, y: 4).r, 0x10)
+        pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(pix.bgra(x: 4, y: 4).r, 0x10)
     }
 
-    // MARK: - 4. Rounded Selection Corners & Concave Fillets
+    // MARK: - 4. Rounded Selection Corners, Concave Fillets & Fractional Scroll
 
     func testSelectionCornerRadiusClamping() {
         XCTAssertEqual(TerminalRenderer.clampedSelectionCornerRadius(6, cellWidth: 16, cellHeight: 32), 6)
@@ -318,14 +493,14 @@ final class RendererPolishTests: XCTestCase {
         XCTAssertEqual(TerminalRenderer.clampedSelectionCornerRadius(.nan, cellWidth: 16, cellHeight: 32), 0)
     }
 
-    func testSelectionQuadsConvexAndConcaveFilletGeometry() {
+    func testSelectionQuadsConvexConcaveFilletAndOuterEdgeMasks() {
         let color = SIMD4<Float>(0.2, 0.4, 0.8, 1)
         let r: Float = 6
         let ch: Float = 20
 
         // Multi-line wrapped selection:
         // Row 0: [40, 100]
-        // Row 1: [0, 100]
+        // Row 1: [0, 100] -> splits into [0, 34] (top open), [34, 56] (interior), [56, 100] (bot open)
         // Row 2: [0, 50]
         let wrapped = TerminalRenderer.selectionQuads(
             spansPerRow: [[(40, 100)], [(0, 100)], [(0, 50)]],
@@ -336,15 +511,22 @@ final class RendererPolishTests: XCTestCase {
         )
         let rects = wrapped.quads.filter { $0.kind == QuadKind.roundedRect }
         let fillets = wrapped.quads.filter { $0.kind == QuadKind.concaveCorner }
-        XCTAssertEqual(rects.count, 3)
-        // Row 0: TL=6, TR=6, BR=0, BL=0
+        XCTAssertEqual(rects.count, 5)
+        XCTAssertEqual(rects[0].rect, SIMD4<Float>(40, 0, 60, ch))
         XCTAssertEqual(rects[0].uv, SIMD4<Float>(r, r, 0, 0))
-        // Row 1: TL=6, TR=0, BR=6, BL=0
-        XCTAssertEqual(rects[1].uv, SIMD4<Float>(r, 0, r, 0))
-        // Row 2: TL=0, TR=0, BR=6, BL=6
-        XCTAssertEqual(rects[2].uv, SIMD4<Float>(0, 0, r, r))
+        // Row 1 split sub-spans:
+        XCTAssertEqual(rects[1].rect, SIMD4<Float>(0, ch, 34, ch))
+        XCTAssertEqual(rects[1].uv, SIMD4<Float>(r, 0, 0, 0))
+        XCTAssertEqual(rects[1].pad0 & 15, 1 | 4, "row 1 left wing has left+top outer edges")
+        XCTAssertEqual(rects[2].rect, SIMD4<Float>(34, ch, 22, ch))
+        XCTAssertEqual(rects[2].pad0 & 15, 0, "row 1 middle bridge has zero outer horizontal edges")
+        XCTAssertEqual(rects[3].rect, SIMD4<Float>(56, ch, 44, ch))
+        XCTAssertEqual(rects[3].uv, SIMD4<Float>(0, 0, r, 0))
+        XCTAssertEqual(rects[3].pad0 & 15, 2 | 8, "row 1 right wing has right+bottom outer edges")
+        XCTAssertEqual(rects[4].rect, SIMD4<Float>(0, 2 * ch, 50, ch))
+        XCTAssertEqual(rects[4].uv, SIMD4<Float>(0, 0, r, r))
 
-        // Concave fillets: Row 0 bottom-left (at x=40-6, y=20-6) and Row 2 top-right (at x=50, y=40).
+        // Concave fillets: Row 0 bottom-left and Row 2 top-right.
         XCTAssertEqual(fillets.count, 2)
         XCTAssertEqual(fillets[0].rect, SIMD4<Float>(34, 14, r, r))
         XCTAssertEqual(fillets[0].uv, SIMD4<Float>(r, 0, 0, 0))
@@ -352,7 +534,7 @@ final class RendererPolishTests: XCTestCase {
         XCTAssertEqual(fillets[1].uv, SIMD4<Float>(r, r, r, 0))
         XCTAssertEqual(wrapped.bounds, SIMD4<Float>(0, 0, 100, 60))
 
-        // Rectangular block selection: no concave fillets, only outer 4 corners rounded.
+        // Rectangular block selection: no splits, no concave fillets, only outer perimeter bits.
         let block = TerminalRenderer.selectionQuads(
             spansPerRow: [[(20, 60)], [(20, 60)], [(20, 60)]],
             rowY: { Float($0) * ch },
@@ -361,10 +543,14 @@ final class RendererPolishTests: XCTestCase {
             color: color
         )
         let blockRects = block.quads.filter { $0.kind == QuadKind.roundedRect }
+        XCTAssertEqual(blockRects.count, 3)
         XCTAssertEqual(block.quads.filter { $0.kind == QuadKind.concaveCorner }.count, 0)
         XCTAssertEqual(blockRects[0].uv, SIMD4<Float>(r, r, 0, 0))
+        XCTAssertEqual(blockRects[0].pad0 & 15, 1 | 2 | 4)
         XCTAssertEqual(blockRects[1].uv, SIMD4<Float>(0, 0, 0, 0))
+        XCTAssertEqual(blockRects[1].pad0 & 15, 1 | 2)
         XCTAssertEqual(blockRects[2].uv, SIMD4<Float>(0, 0, r, r))
+        XCTAssertEqual(blockRects[2].pad0 & 15, 1 | 2 | 8)
     }
 
     func testRoundedSelectionAndConcaveFilletGPURender() throws {
@@ -389,7 +575,6 @@ final class RendererPolishTests: XCTestCase {
         info.selection_bg = 0x0080FF
         info.selection_fg = 0xFFFFFF
 
-        // Row 0: cols 2..3 selected; Row 1: cols 0..3 selected -> concave fillet at (2*cw - r, ch - r).
         var cells: [thurm_cell] = []
         for r in 0..<rows {
             for c in 0..<cols {
@@ -400,27 +585,65 @@ final class RendererPolishTests: XCTestCase {
         }
         renderer.snapshot.applyTestFrame(info: info, cells: cells)
 
-        let radius: Float = 8
         XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
-                                                                     selectionCornerRadius: radius)))
-        let tex = try XCTUnwrap(layer.lastDrawable?.texture)
+                                                                     selectionCornerRadius: 8)))
+        let pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
 
-        // Convex top-left of Row 0 selection at (2*cw, 0) should be cut away (near black, not solid blue).
-        let convexCorner = readBGRA(tex, x: 2 * cw, y: 0)
-        XCTAssertLessThan(convexCorner.b, 64, "convex corner pixel should be rounded off")
-
-        // Interior of Row 0 selection should be solid selection_bg (0x0080FF).
-        let interior = readBGRA(tex, x: 3 * cw, y: ch / 2)
+        XCTAssertLessThan(pix.bgra(x: 2 * cw, y: 0).b, 64, "convex corner pixel should be rounded off")
+        let interior = pix.bgra(x: 3 * cw, y: ch / 2)
         XCTAssertEqual(interior.b, 0xFF)
         XCTAssertEqual(interior.g, 0x80)
+        XCTAssertGreaterThan(pix.bgra(x: 2 * cw - 1, y: ch - 1).b, 200, "concave fillet elbow must be filled")
+        XCTAssertLessThan(pix.bgra(x: max(0, 2 * cw - 8), y: max(0, ch - 8)).b, 64)
+    }
 
-        // Concave fillet near the inner elbow (2*cw - 1, ch - 1) should be filled with selection_bg.
-        let filletElbow = readBGRA(tex, x: 2 * cw - 1, y: ch - 1)
-        XCTAssertGreaterThan(filletElbow.b, 200, "concave fillet elbow must be filled")
+    func testFractionalScrollYAndPeekCellsSelectionHasNoSeam() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer()
+        let layer = PolishMetalLayer()
+        layer.device = ctx.device
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let cols = 4
+        let rows = 3
+        let padY = 6
+        let vw = cw * cols
+        let vh = padY * 2 + ch * rows
+        layer.drawableSize = CGSize(width: vw, height: vh)
 
-        // Far corner of the fillet square (2*cw - 8, ch - 8) should stay background black.
-        let filletOuter = readBGRA(tex, x: max(0, 2 * cw - 8), y: max(0, ch - 8))
-        XCTAssertLessThan(filletOuter.b, 64, "concave fillet outer corner must stay background")
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(rows)
+        info.foreground = 0xFFFFFF
+        info.background = 0x000000
+        info.selection_bg = 0x2080FF
+        info.selection_fg = 0xFFFFFF
+
+        let peekCells = (0..<cols).map { _ in
+            makeCell(fg: 0xFFFFFF, bg: 0x000000, flags: CellFlag.defaultBackground | CellFlag.selected)
+        }
+        let cells = (0..<(cols * rows)).map { _ in
+            makeCell(fg: 0xFFFFFF, bg: 0x000000, flags: CellFlag.defaultBackground | CellFlag.selected)
+        }
+        renderer.snapshot.applyTestFrame(info: info, cells: cells, peekCells: peekCells)
+
+        // Smooth fractional scrollY = 4.35: peekCells slide down into top clip [padY, padY + 4],
+        // and joined interior boundary between row 0 and row 1 must have zero dark/AA seam.
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
+                                                                     padX: 0, padY: padY,
+                                                                     scrollY: 4.35,
+                                                                     selectionCornerRadius: 6)))
+        let pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        let peekPx = pix.bgra(x: cw * 2, y: padY + 1)
+        XCTAssertGreaterThan(peekPx.b, 240, "peekCells selection must render inside top clip")
+
+        let boundaryY = padY + ch + 4
+        for y in (boundaryY - 2)...(boundaryY + 2) {
+            let p = pix.bgra(x: cw * 2, y: y)
+            XCTAssertEqual(p.b, 0xFF, "fractional scroll boundary y=\(y) must not bleed dark seam")
+            XCTAssertEqual(p.g, 0x80)
+        }
     }
 
     // MARK: - 5. Copy Pulse & Linear Blending
@@ -436,7 +659,7 @@ final class RendererPolishTests: XCTestCase {
         XCTAssertEqual(TerminalRenderer.copyPulseEnvelope(at: 1), 0, accuracy: 1e-5)
     }
 
-    func testCopyPulseFlankDeepeningOnLightSelectionGPURender() throws {
+    func testCopyPulseFlankDeepeningAndMultiLineRimWithoutInteriorStripe() throws {
         let ctx = try requireMetal()
         let shaper = try makeShaper(device: ctx.device)
         let renderer = TerminalRenderer()
@@ -445,39 +668,60 @@ final class RendererPolishTests: XCTestCase {
         let cw = shaper.cellWidth
         let ch = shaper.cellHeight
         let cols = 12
+        let rows = 2
         let vw = cw * cols
-        let vh = ch
+        let vh = ch * rows
         layer.drawableSize = CGSize(width: vw, height: vh)
 
         var info = thurm_grid_info()
         info.cols = UInt16(cols)
-        info.rows = 1
+        info.rows = UInt16(rows)
         info.foreground = 0x111111
         info.background = 0xFFFFFF
-        info.selection_bg = 0xD8E2F0 // Light selection fill
+        info.selection_bg = 0x8098B8
         info.selection_fg = 0x111111
-        let cells = (0..<cols).map { _ in
+        let cells = (0..<(cols * rows)).map { _ in
             makeCell(fg: 0x111111, bg: 0xFFFFFF, flags: CellFlag.defaultBackground | CellFlag.selected)
         }
         renderer.snapshot.applyTestFrame(info: info, cells: cells)
 
-        // Draw mid-pulse at progress=0.5 (beam centered at x = vw / 2).
         XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
+                                                                     selectionCornerRadius: 6,
+                                                                     copyPulseProgress: 0.5,
+                                                                     copyPulseIntensity: 1.0)))
+        let pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        // Outer top rim at the slanted pulse beam's top intersection (norm.x ~ 0.64) brightens
+        // significantly above the pixel 5px below it, whereas the joined row 0 / row 1 seam at
+        // y = ch shows no rim stripe spike relative to adjacent interior rows.
+        let topBeamX = Int(Float(vw) * 0.64)
+        let outerTopRim = pix.bgra(x: topBeamX, y: 0)
+        let topInterior = pix.bgra(x: topBeamX, y: 5)
+        XCTAssertGreaterThan(Int(outerTopRim.r), Int(topInterior.r) + 15,
+                             "outer perimeter must have rim highlight")
+
+        let midCenter = pix.bgra(x: vw / 2, y: ch / 2)
+        XCTAssertGreaterThan(midCenter.r, 0xA0)
+        let joinedAbove = pix.bgra(x: vw / 2, y: ch - 3)
+        let joinedInterior = pix.bgra(x: vw / 2, y: ch)
+        XCTAssertLessThan(abs(Int(joinedInterior.r) - Int(joinedAbove.r)), 15,
+                          "joined interior row boundary must not show a horizontal rim stripe")
+
+        // Flank deepening test on a very light fill (#D8E2F0).
+        info.rows = 1
+        info.selection_bg = 0xD8E2F0
+        layer.drawableSize = CGSize(width: vw, height: ch)
+        renderer.snapshot.applyTestFrame(info: info, cells: Array(cells.prefix(cols)))
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: ch,
                                                                      selectionCornerRadius: 0,
                                                                      copyPulseProgress: 0.5,
                                                                      copyPulseIntensity: 1.0)))
-        let tex = try XCTUnwrap(layer.lastDrawable?.texture)
-
-        let center = readBGRA(tex, x: vw / 2, y: ch / 2)
-        // Beam core brightens toward white (> base 0xD8).
-        XCTAssertGreaterThan(center.r, 0xE0)
-
-        // Flank around norm.x ~ 0.30 (dist ~ -0.20) deepens below base 0xD8 on light fills.
-        let flank = readBGRA(tex, x: Int(Float(vw) * 0.28), y: ch / 2)
-        XCTAssertLessThan(flank.r, 0xD6, "light fill flank should deepen around the specular core")
+        let lightPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertGreaterThan(lightPix.bgra(x: vw / 2, y: ch / 2).r, 0xE0)
+        XCTAssertLessThan(lightPix.bgra(x: Int(Float(vw) * 0.28), y: ch / 2).r, 0xD6)
     }
 
-    func testLinearBlendingAdjustsGlyphEdgeCoverage() throws {
+    func testLinearBlendingLightAndDarkPolarityAndP3Weights() throws {
         let ctx = try requireMetal()
         let shaper = try makeShaper(device: ctx.device)
         let renderer = TerminalRenderer()
@@ -489,126 +733,97 @@ final class RendererPolishTests: XCTestCase {
         let vh = ch
         layer.drawableSize = CGSize(width: vw, height: vh)
 
-        var info = thurm_grid_info()
-        info.cols = 2
-        info.rows = 1
-        info.foreground = 0xFFFFFF
-        info.background = 0x000000
-        let cells = [
-            makeCell(ch: 0x41, fg: 0xFFFFFF, bg: 0x000000), // 'A' (diagonal edges have fractional coverage)
-            makeCell(ch: 0x20, fg: 0xFFFFFF, bg: 0x000000),
-        ]
-        renderer.snapshot.applyTestFrame(info: info, cells: cells)
-
-        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
-                                                                     linearBlending: false)))
-        let offTex = try XCTUnwrap(layer.lastDrawable?.texture)
-        var offSum = 0
-        for y in 0..<ch {
-            for x in 0..<cw {
-                offSum += Int(readBGRA(offTex, x: x, y: y).r)
+        func sumRed(fg: UInt32, bg: UInt32, linear: Bool, p3: Bool = false) throws -> Int {
+            var info = thurm_grid_info()
+            info.cols = 2
+            info.rows = 1
+            info.foreground = fg
+            info.background = bg
+            let cells = [
+                makeCell(ch: 0x41, fg: fg, bg: bg, flags: 0), // 'A'
+                makeCell(ch: 0x20, fg: fg, bg: bg, flags: 0),
+            ]
+            renderer.snapshot.applyTestFrame(info: info, cells: cells)
+            XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
+                                                                         linearBlending: linear,
+                                                                         displayP3: p3)))
+            let pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+            var sum = 0
+            for y in 0..<ch {
+                for x in 0..<cw {
+                    sum += Int(pix.bgra(x: x, y: y).r)
+                }
             }
+            return sum
         }
 
-        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
-                                                                     linearBlending: true)))
-        let onTex = try XCTUnwrap(layer.lastDrawable?.texture)
-        var onSum = 0
-        for y in 0..<ch {
-            for x in 0..<cw {
-                onSum += Int(readBGRA(onTex, x: x, y: y).r)
-            }
-        }
-        // White-on-black linear blending raises fractional sRGB alpha, increasing total glyph luminance.
-        XCTAssertGreaterThan(onSum, offSum)
+        // White-on-black: linear blending increases fractional coverage brightness.
+        let wobOff = try sumRed(fg: 0xFFFFFF, bg: 0x000000, linear: false)
+        let wobOn = try sumRed(fg: 0xFFFFFF, bg: 0x000000, linear: true)
+        let wobP3 = try sumRed(fg: 0xFFFFFF, bg: 0x000000, linear: true, p3: true)
+        XCTAssertGreaterThan(wobOn, wobOff)
+        XCTAssertGreaterThan(wobP3, wobOff)
 
-        // Display P3 + linearBlending also renders cleanly through the P3 WCAG luminance weights branch.
-        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(shaper: shaper, vw: vw, vh: vh,
-                                                                     linearBlending: true, displayP3: true)))
-        let p3Tex = try XCTUnwrap(layer.lastDrawable?.texture)
-        var p3Sum = 0
-        for y in 0..<ch {
-            for x in 0..<cw {
-                p3Sum += Int(readBGRA(p3Tex, x: x, y: y).r)
-            }
-        }
-        XCTAssertGreaterThan(p3Sum, offSum)
+        // Dark-on-light (black text on white bg): linear blending lowers dark ink alpha, raising pixel brightness
+        // and lowering effective dark-ink sum (cw*ch*255 - pixelSum).
+        let totalWhite = cw * ch * 255
+        let dowOffInk = totalWhite - (try sumRed(fg: 0x000000, bg: 0xFFFFFF, linear: false))
+        let dowOnInk = totalWhite - (try sumRed(fg: 0x000000, bg: 0xFFFFFF, linear: true))
+        XCTAssertLessThan(dowOnInk, dowOffInk, "dark-on-light linear blending must thin fractional dark edge ink")
     }
 
-    func testTerminalViewCopyPulseRespectsConfigAndSelection() {
+    func testTerminalViewCopyPulseLifecycleWithoutTouchingGeneralPasteboard() {
         let cfg = SessionManager.shared.config
         let view = TerminalView(pane: .local(1))
+        let layer = PolishMetalLayer()
+        layer.device = MetalContext.shared?.device
+        layer.contentsScale = 2
+        view.layer = layer
+        view.frame = NSRect(x: 0, y: 0, width: 240, height: 120)
+        view.metricsChanged()
         defer { view.detach() }
 
-        // Empty / unselected grid: never pulses.
+        // Empty / unselected grid or search-only cells: never pulses.
         view.accessibilitySnapshot.show(lines: ["hello"], cols: 10)
         view.triggerCopyPulse(at: 10.0)
         XCTAssertFalse(view.isCopyPulseActiveForTesting)
 
-        // Selected grid with copyPulse = false: never pulses.
-        let info = view.accessibilitySnapshot.info
+        var info = view.accessibilitySnapshot.info
         var cells = view.accessibilitySnapshot.cells
-        cells[0].flags |= CellFlag.selected
+        cells[0].flags |= CellFlag.selected | CellFlag.searchMatch
         view.accessibilitySnapshot.applyTestFrame(info: info, cells: cells)
+        view.triggerCopyPulse(at: 10.0)
+        XCTAssertFalse(view.isCopyPulseActiveForTesting, "searchMatch cells do not count as selection")
 
+        // Real selected cell with copyPulse = false: never pulses.
+        cells[0].flags &= ~CellFlag.searchMatch
+        view.accessibilitySnapshot.applyTestFrame(info: info, cells: cells)
         cfg.copyPulse = false
         view.triggerCopyPulse(at: 10.0)
         XCTAssertFalse(view.isCopyPulseActiveForTesting)
 
+        // copyPulse = true: activates pulse, then renderNow cancels it when selection clears or config disables it.
         cfg.copyPulse = true
         view.triggerCopyPulse(at: 10.0)
         XCTAssertEqual(view.isCopyPulseActiveForTesting, !Motion.reduced)
 
-        // Menu copy notification path: only triggers when first responder & pasteboard changes.
-        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
-                           styleMask: [.titled], backing: .buffered, defer: false)
-        win.contentView = view
-        win.makeFirstResponder(view)
-        let menuItem = NSMenuItem(title: "Copy", action: #selector(TerminalView.copy(_:)), keyEquivalent: "c")
-        view.triggerCopyPulse(at: 0) // clear
-        // Reset via detach/reattach is overkill; test menu notification on a fresh view.
-        let menuView = TerminalView(pane: .local(2))
-        defer { menuView.detach() }
-        win.contentView = menuView
-        win.makeFirstResponder(menuView)
-        menuView.accessibilitySnapshot.applyTestFrame(info: info, cells: cells)
-        NotificationCenter.default.post(name: NSMenu.willSendActionNotification, object: nil,
-                                        userInfo: ["MenuItem": menuItem])
-        PasteboardCache.shared.writeString("copied")
-        NotificationCenter.default.post(name: NSMenu.didSendActionNotification, object: nil,
-                                        userInfo: ["MenuItem": menuItem])
-        XCTAssertEqual(menuView.isCopyPulseActiveForTesting, !Motion.reduced)
+        cfg.copyPulse = false
+        view.renderNow()
+        XCTAssertFalse(view.isCopyPulseActiveForTesting, "disabling copyPulse cancels active pulse during renderNow")
+
+        cfg.copyPulse = true
+        view.triggerCopyPulse(at: 10.0)
+        XCTAssertEqual(view.isCopyPulseActiveForTesting, !Motion.reduced)
+        info.dirty_rows = UInt64.max
+        cells[0].flags &= ~CellFlag.selected
+        view.accessibilitySnapshot.applyTestFrame(info: info, cells: cells)
+        view.renderNow()
+        XCTAssertFalse(view.isCopyPulseActiveForTesting, "clearing selection cancels active pulse during renderNow")
     }
 
-    // MARK: - 6. SettingsModel & Program Header Tinting
+    // MARK: - 6. AppConfig Decoding & Program Header Tinting
 
-    func testSettingsModelDecodesRendererPolishConfig() throws {
-        let json = """
-        {
-          "config_path": "/tmp/config.toml",
-          "overlay_path": "/tmp/settings.toml",
-          "config_read_only": false,
-          "overlay_exists": false,
-          "sections": [{"id": "window", "label": "Window"}, {"id": "appearance", "label": "Appearance"}, {"id": "terminal", "label": "Terminal"}],
-          "settings": [
-            {"key": "window.padding_extend", "section": "window", "label": "Extend padding colors", "kind": "enum", "value": "always", "default": "automatic", "source": "file", "doc": "", "options": ["off", "automatic", "always"]},
-            {"key": "window.program_header_color", "section": "window", "label": "Tint pane headers", "kind": "bool", "value": true, "default": false, "source": "overlay", "doc": ""},
-            {"key": "colors.linear_blending", "section": "appearance", "label": "Linear glyph blending", "kind": "bool", "value": true, "default": false, "source": "overlay", "doc": ""},
-            {"key": "terminal.selection_corner_radius", "section": "terminal", "label": "Selection corner radius", "kind": "float", "value": 6.5, "default": 3.0, "source": "overlay", "doc": "", "min": 0.0, "max": 32.0},
-            {"key": "terminal.copy_pulse", "section": "terminal", "label": "Pulse selection on copy", "kind": "bool", "value": false, "default": true, "source": "overlay", "doc": ""}
-          ],
-          "warnings": [],
-          "error": null
-        }
-        """
-        let doc = try XCTUnwrap(SettingsDocument(json: json))
-        let polish = doc.rendererPolishConfig
-        XCTAssertEqual(polish.paddingExtend, .always)
-        XCTAssertTrue(polish.programHeaderColor)
-        XCTAssertTrue(polish.linearBlending)
-        XCTAssertEqual(polish.selectionCornerRadius, 6.5, accuracy: 0.001)
-        XCTAssertFalse(polish.copyPulse)
-
+    func testAppConfigDecodesRendererPolishSettings() {
         let cfg = AppConfig()
         XCTAssertEqual(cfg.paddingExtend, .automatic)
         XCTAssertFalse(cfg.programHeaderColor)
@@ -616,19 +831,35 @@ final class RendererPolishTests: XCTestCase {
         XCTAssertEqual(cfg.selectionCornerRadius, 3.0, accuracy: 0.001)
         XCTAssertTrue(cfg.copyPulse)
 
-        cfg.paddingExtend = .off
-        cfg.programHeaderColor = true
-        cfg.linearBlending = true
-        cfg.selectionCornerRadius = 9.0
-        cfg.copyPulse = false
-        XCTAssertEqual(cfg.paddingExtend, .off)
+        cfg.apply(["config": [
+            "window": [
+                "padding_extend": "always",
+                "program_header_color": true,
+            ],
+            "colors": [
+                "linear_blending": true,
+            ],
+            "terminal": [
+                "selection_corner_radius": 7.5,
+                "copy_pulse": false,
+            ],
+        ]])
+        XCTAssertEqual(cfg.paddingExtend, .always)
         XCTAssertTrue(cfg.programHeaderColor)
         XCTAssertTrue(cfg.linearBlending)
-        XCTAssertEqual(cfg.selectionCornerRadius, 9.0, accuracy: 0.001)
+        XCTAssertEqual(cfg.selectionCornerRadius, 7.5, accuracy: 0.001)
         XCTAssertFalse(cfg.copyPulse)
+
+        // Clamping + invalid enum preservation.
+        cfg.apply(["config": [
+            "window": ["padding_extend": "bogus"],
+            "terminal": ["selection_corner_radius": 99.0],
+        ]])
+        XCTAssertEqual(cfg.paddingExtend, .always)
+        XCTAssertEqual(cfg.selectionCornerRadius, 32.0, accuracy: 0.001)
     }
 
-    func testProgramHeaderColorTintsSplitHeaderWhenPaddingExtends() throws {
+    func testProgramHeaderColorTintsSplitHeaderMatchesDimAndClearsOnAltScreenExit() throws {
         let ctx = try requireMetal()
         let shaper = try makeShaper(device: ctx.device)
         let cfg = SessionManager.shared.config
@@ -659,12 +890,11 @@ final class RendererPolishTests: XCTestCase {
         info.modes = TermMode.altScreen
         info.foreground = 0xCDD6F4
         info.background = 0x1E1E2E
-        // Dominant top-edge program background = 0x2A3B4C.
         let cells = [
-            makeCell(bg: 0x2A3B4C, flags: 0),
-            makeCell(bg: 0x2A3B4C, flags: 0),
-            makeCell(bg: 0x2A3B4C, flags: 0),
-            makeCell(bg: 0x2A3B4C, flags: 0),
+            makeCell(bg: 0x2A80C0, flags: 0),
+            makeCell(bg: 0x2A80C0, flags: 0),
+            makeCell(bg: 0x2A80C0, flags: 0),
+            makeCell(bg: 0x2A80C0, flags: 0),
             makeCell(bg: 0x1E1E2E, flags: CellFlag.defaultBackground),
             makeCell(bg: 0x1E1E2E, flags: CellFlag.defaultBackground),
             makeCell(bg: 0x1E1E2E, flags: CellFlag.defaultBackground),
@@ -674,22 +904,38 @@ final class RendererPolishTests: XCTestCase {
         viewA.renderNow()
 
         let drawnHeader = try XCTUnwrap(viewA.programHeaderColorDrawn)
-        XCTAssertEqual(drawnHeader.rgb, 0x2A3B4C)
+        XCTAssertEqual(drawnHeader.rgb, 0x2A80C0)
 
-        // Top edge color helper matches when padding extends and returns nil when off.
-        let renderer = viewA.renderer
-        XCTAssertNotNil(renderer.topEdgeBackgroundColor(params: makeParams(shaper: shaper, vw: 100, vh: 100,
-                                                                           paddingExtend: .automatic)))
-        XCTAssertNil(renderer.topEdgeBackgroundColor(params: makeParams(shaper: shaper, vw: 100, vh: 100,
-                                                                        paddingExtend: .off)))
-
-        // Backdrop header strip for pane A matches the program header color.
         let headerPoint = CGPoint(x: viewA.frame.midX, y: viewA.frame.minY - 10)
         let headerFills = content.subviews.first?.layer?.sublayers?.filter {
             !$0.isHidden && $0.frame.contains(headerPoint)
         } ?? []
         XCTAssertEqual(headerFills.count, 1)
         XCTAssertEqual(headerFills.first?.backgroundColor, drawnHeader.color.cgColor)
+
+        // Dimmed topEdgeBackgroundColor matches actual Metal top padding pixel via coverPipeline.
+        let renderer = viewA.renderer
+        let dimLayer = PolishMetalLayer()
+        dimLayer.device = ctx.device
+        let dimVW = 120
+        let dimVH = 80
+        dimLayer.drawableSize = CGSize(width: dimVW, height: dimVH)
+        let dimParams = makeParams(shaper: shaper, vw: dimVW, vh: dimVH, padX: 10, padY: 10,
+                                   dim: 0.4, dimFill: 0.5, paddingExtend: .automatic)
+        let dimmedEdge = try XCTUnwrap(renderer.topEdgeBackgroundColor(params: dimParams))
+        XCTAssertEqual(dimmedEdge.color.w, 1.0, accuracy: 1e-4)
+        XCTAssertTrue(renderer.draw(layer: dimLayer, params: dimParams))
+        let dimPix = readTexture(try XCTUnwrap(dimLayer.lastDrawable?.texture)).bgra(x: 20, y: 4)
+        XCTAssertEqual(Int(dimPix.r), Int((dimmedEdge.color.x * 255).rounded()), accuracy: 2)
+        XCTAssertEqual(Int(dimPix.g), Int((dimmedEdge.color.y * 255).rounded()), accuracy: 2)
+        XCTAssertEqual(Int(dimPix.b), Int((dimmedEdge.color.z * 255).rounded()), accuracy: 2)
+
+        // Exiting alt-screen clears programHeaderColorDrawn under paddingExtend = .automatic.
+        info.modes = 0
+        info.dirty_rows = UInt64.max
+        viewA.accessibilitySnapshot.applyTestFrame(info: info, cells: cells)
+        viewA.renderNow()
+        XCTAssertNil(viewA.programHeaderColorDrawn)
     }
 
     // MARK: - 7. Shared-Source iOS Safety Guard

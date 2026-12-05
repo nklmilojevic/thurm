@@ -18,11 +18,14 @@ struct QuadInstance: Sendable {
     var pad1: UInt32 = 0
     var pad2: UInt32 = 0
 
-    init(rect: SIMD4<Float>, uv: SIMD4<Float> = SIMD4<Float>(0, 0, 0, 0), color: SIMD4<Float>, kind: UInt32) {
+    init(rect: SIMD4<Float>, uv: SIMD4<Float> = SIMD4<Float>(0, 0, 0, 0),
+         color: SIMD4<Float>, kind: UInt32, pad0: UInt32 = 0, pad1: UInt32 = 0) {
         self.rect = rect
         self.uv = uv
         self.color = color
         self.kind = kind
+        self.pad0 = pad0
+        self.pad1 = pad1
     }
 }
 
@@ -101,6 +104,8 @@ struct VOut {
     float4 color;
     float4 params;
     uint kind [[flat]];
+    uint flags [[flat]];
+    uint rimRadii [[flat]];
 };
 
 vertex VOut vs_main(uint vid [[vertex_id]],
@@ -118,6 +123,8 @@ vertex VOut vs_main(uint vid [[vertex_id]],
     o.color = q.color;
     o.params = q.uv;
     o.kind = q.kind;
+    o.flags = q.pad0;
+    o.rimRadii = q.pad1;
     return o;
 }
 
@@ -142,7 +149,7 @@ float wcag_luminance(float3 c, bool p3) {
     return clamp(dot(lin, weights), 0.0, 1.0);
 }
 
-float4 apply_selection_pulse(float4 c, float2 pos, float sdfDist, constant Uniforms &u) {
+float4 apply_selection_pulse(float4 c, float2 pos, float rimDist, constant Uniforms &u) {
     float2 bMin = u.pulseBounds.xy;
     float2 bSize = max(u.pulseBounds.zw - bMin, float2(1.0));
     float2 norm = clamp((pos - bMin) / bSize, 0.0, 1.0);
@@ -160,7 +167,7 @@ float4 apply_selection_pulse(float4 c, float2 pos, float sdfDist, constant Unifo
     c.rgb = mix(c.rgb, c.rgb * (1.0 - 0.30 * lightFactor * env), flank);
     float spec = (core * 0.62 + bloom * 0.18) * env;
     c.rgb = mix(c.rgb, float3(1.0), clamp(spec * mix(1.0, 0.85, lightFactor), 0.0, 0.95));
-    float rim = smoothstep(2.0, 0.0, -sdfDist) * step(sdfDist, 0.5);
+    float rim = (1.0 - smoothstep(0.0, 2.0, rimDist)) * step(0.0, rimDist + 0.5);
     float rimBoost = rim * (0.28 + 0.55 * bloom) * env;
     c.rgb = mix(c.rgb, float3(1.0), clamp(rimBoost, 0.0, 0.85));
     return c;
@@ -238,19 +245,51 @@ fragment float4 fs_main(VOut in [[stage_in]],
         return float4(c.rgb * a, a);
     }
     case 8u: {
-        // Rounded selection rectangle: params = (rTL, rTR, rBR, rBL) in pixels.
+        // Rounded selection rectangle: params = (rTL, rTR, rBR, rBL) in pixels; flags = outer edge bitmask.
         float maxR = min(u.cellSize.x, u.cellSize.y) * 0.5;
         float4 radii = clamp(in.params, 0.0, maxR);
-        float2 halfSize = in.size * 0.5;
-        float2 p = in.local - halfSize;
-        float rTop = (p.x < 0.0) ? radii.x : radii.y;
-        float rBot = (p.x < 0.0) ? radii.w : radii.z;
-        float r = (p.y < 0.0) ? rTop : rBot;
-        float2 q = abs(p) - halfSize + float2(r);
-        float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-        float a = clamp(0.5 - d, 0.0, 1.0) * c.a;
+        float a = c.a;
+        bool inCorner = false;
+        float cornerR = 0.0;
+        float cornerLen = 0.0;
+        if (radii.x >= 0.5 && in.local.x < radii.x && in.local.y < radii.x) {
+            inCorner = true; cornerR = radii.x;
+            cornerLen = length(float2(radii.x - in.local.x, radii.x - in.local.y));
+        } else if (radii.y >= 0.5 && in.local.x > in.size.x - radii.y && in.local.y < radii.y) {
+            inCorner = true; cornerR = radii.y;
+            cornerLen = length(float2(in.local.x - (in.size.x - radii.y), radii.y - in.local.y));
+        } else if (radii.z >= 0.5 && in.local.x > in.size.x - radii.z && in.local.y > in.size.y - radii.z) {
+            inCorner = true; cornerR = radii.z;
+            cornerLen = length(float2(in.local.x - (in.size.x - radii.z), in.local.y - (in.size.y - radii.z)));
+        } else if (radii.w >= 0.5 && in.local.x < radii.w && in.local.y > in.size.y - radii.w) {
+            inCorner = true; cornerR = radii.w;
+            cornerLen = length(float2(radii.w - in.local.x, in.local.y - (in.size.y - radii.w)));
+        }
+        if (inCorner) {
+            a = clamp(0.5 - (cornerLen - cornerR), 0.0, 1.0) * c.a;
+        }
         if (selection_pulse_enabled && u.pulseIntensity > 0.0 && u.pulseProgress >= 0.0) {
-            c = apply_selection_pulse(c, in.position.xy, d, u);
+            float rimDist = 1e6;
+            if (inCorner) {
+                rimDist = cornerR - cornerLen;
+            } else {
+                uint mask = in.flags;
+                float fTL = float(in.rimRadii & 0xFFu) * 0.25;
+                float fTR = float((in.rimRadii >> 8) & 0xFFu) * 0.25;
+                float fBR = float((in.rimRadii >> 16) & 0xFFu) * 0.25;
+                float fBL = float((in.rimRadii >> 24) & 0xFFu) * 0.25;
+                if ((mask & 1u) != 0u) {
+                    bool inF = ((mask & 16u) != 0u && in.local.y < fTL) || ((mask & 128u) != 0u && in.local.y > in.size.y - fBL);
+                    if (!inF) rimDist = min(rimDist, in.local.x);
+                }
+                if ((mask & 2u) != 0u) {
+                    bool inF = ((mask & 32u) != 0u && in.local.y < fTR) || ((mask & 64u) != 0u && in.local.y > in.size.y - fBR);
+                    if (!inF) rimDist = min(rimDist, in.size.x - in.local.x);
+                }
+                if ((mask & 4u) != 0u) rimDist = min(rimDist, in.local.y);
+                if ((mask & 8u) != 0u) rimDist = min(rimDist, in.size.y - in.local.y);
+            }
+            c = apply_selection_pulse(c, in.position.xy, rimDist, u);
         }
         return float4(c.rgb * a, a);
     }
@@ -262,7 +301,7 @@ fragment float4 fs_main(VOut in [[stage_in]],
         float d = r - length(in.local - in.params.yz);
         float a = clamp(0.5 - d, 0.0, 1.0) * c.a;
         if (selection_pulse_enabled && u.pulseIntensity > 0.0 && u.pulseProgress >= 0.0) {
-            c = apply_selection_pulse(c, in.position.xy, d, u);
+            c = apply_selection_pulse(c, in.position.xy, -d, u);
         }
         return float4(c.rgb * a, a);
     }
@@ -1530,6 +1569,7 @@ final class TerminalRenderer: MacOSMainActor {
     private var bandCursorOver: [QuadInstance] = []
     private var overlay: [QuadInstance] = []
     private var activeCursorRect: SIMD4<Float> = .zero
+    private var activeCursorInBand = false
     private var activeCursorTextColor: SIMD4<Float> = .zero
     private var activeSelectionBounds: SIMD4<Float> = .zero
 
@@ -1642,6 +1682,7 @@ final class TerminalRenderer: MacOSMainActor {
         bandCursorOver.removeAll(keepingCapacity: true)
         overlay.removeAll(keepingCapacity: true)
         activeCursorRect = .zero
+        activeCursorInBand = false
         activeCursorTextColor = .zero
         activeSelectionBounds = .zero
         allQuads.removeAll(keepingCapacity: true)
@@ -1666,8 +1707,9 @@ final class TerminalRenderer: MacOSMainActor {
         return adjustedSurfaceColor(background, params: p)
     }
 
-    /// The top-edge program background (with dim, flash, and opacity) when padding extension is
-    /// active and row 0's dominant background differs from the pane's default background.
+    /// The top-edge program background (with dim, flash, and opacity = 1) when padding
+    /// extension is active and the top visible row's dominant background differs from the pane's
+    /// default background.
     func topEdgeBackgroundColor(params p: RenderParams) -> (rgb: UInt32, color: SIMD4<Float>)? {
         guard Self.shouldExtendPadding(mode: p.paddingExtend, modes: snapshot.info.modes, valid: snapshot.valid),
               snapshot.cols > 0, snapshot.rows > 0, snapshot.cells.count >= snapshot.cols else {
@@ -1679,9 +1721,10 @@ final class TerminalRenderer: MacOSMainActor {
         var counts: [UInt32: Int] = [:]
         var dominantRGB = info.background
         var dominantCount = 0
+        let usePeek = p.scrollY > 0 && snapshot.peekCells.count == cols
+        let topCells = usePeek ? snapshot.peekCells : snapshot.cells
         for c in 0..<cols {
-            let cell = snapshot.cells[c]
-            let bg = contentBackgroundColor(cell, info) ?? info.background
+            let bg = resolvedCellBackground(in: topCells, offset: 0, col: c, info: info) ?? info.background
             let count = (counts[bg] ?? 0) + 1
             counts[bg] = count
             if count > dominantCount {
@@ -1690,7 +1733,40 @@ final class TerminalRenderer: MacOSMainActor {
             }
         }
         guard dominantRGB != info.background else { return nil }
-        return (dominantRGB, adjustedSurfaceColor(dominantRGB, params: p))
+        return (dominantRGB, adjustedPaddingColor(dominantRGB, defaultBg: info.background,
+                                                   foreground: info.foreground, params: p))
+    }
+
+    private func resolvedCellBackground(in cells: [thurm_cell],
+                                        offset: Int, col: Int, info: thurm_grid_info) -> UInt32? {
+        var cell = cells[offset + col]
+        if (cell.flags & CellFlag.wideSpacer) != 0 && col > 0 {
+            cell = cells[offset + col - 1]
+        }
+        return contentBackgroundColor(cell, info)
+    }
+
+    private func adjustedPaddingColor(_ rgb: UInt32, defaultBg: UInt32, foreground: UInt32,
+                                      params p: RenderParams) -> SIMD4<Float> {
+        // Explicit padding fills and row background quads are always opaque (alpha = 1), and
+        // `coverPipeline` dims/flashes them toward `defaultBg * dimFill` and `foreground`.
+        var color = rgba(rgb, 1)
+        if p.dim > 0.001 {
+            let dimTarget = rgba(defaultBg)
+            let d = p.dim
+            let k = p.dimFill * d
+            color.x = color.x * (1 - d) + dimTarget.x * k
+            color.y = color.y * (1 - d) + dimTarget.y * k
+            color.z = color.z * (1 - d) + dimTarget.z * k
+        }
+        if p.flash > 0.001 {
+            let fg = rgba(foreground)
+            let amount = 0.22 * p.flash
+            color.x = color.x * (1 - amount) + fg.x * amount
+            color.y = color.y * (1 - amount) + fg.y * amount
+            color.z = color.z * (1 - amount) + fg.z * amount
+        }
+        return color
     }
 
     private func adjustedSurfaceColor(_ rgb: UInt32, params p: RenderParams) -> SIMD4<Float> {
@@ -1709,6 +1785,20 @@ final class TerminalRenderer: MacOSMainActor {
             color.z = color.z * (1 - amount) + foreground.z * amount
         }
         return color
+    }
+
+    nonisolated static func clampCursorRect(_ rect: SIMD4<Float>, to scissor: MTLScissorRect) -> SIMD4<Float> {
+        guard rect.z > 0, rect.w > 0, scissor.width > 0, scissor.height > 0 else { return .zero }
+        let sx0 = Float(scissor.x)
+        let sy0 = Float(scissor.y)
+        let sx1 = Float(scissor.x + scissor.width)
+        let sy1 = Float(scissor.y + scissor.height)
+        let x0 = max(rect.x, sx0)
+        let y0 = max(rect.y, sy0)
+        let x1 = min(rect.x + rect.z, sx1)
+        let y1 = min(rect.y + rect.w, sy1)
+        guard x1 > x0, y1 > y0 else { return .zero }
+        return SIMD4<Float>(x0, y0, x1 - x0, y1 - y0)
     }
 
     /// Clamps `full` and smooth-scroll `clip` scissor rects strictly inside
@@ -1859,6 +1949,32 @@ final class TerminalRenderer: MacOSMainActor {
         encoder.setViewport(MTLViewport(originX: 0, originY: 0,
                                         width: Double(drawableWidth), height: Double(drawableHeight),
                                         znear: 0, zfar: 1))
+        let rects = Self.scissorRects(viewportWidth: p.viewportWidth,
+                                      viewportHeight: p.viewportHeight,
+                                      drawableWidth: drawableWidth,
+                                      drawableHeight: drawableHeight,
+                                      padY: p.padY,
+                                      scrollY: snapshot.valid ? p.scrollY : 0,
+                                      gridHeight: snapshot.valid ? snapshot.rows * p.shaper.cellHeight : 0)
+        let bandRect: MTLScissorRect
+        if let band = activeBand {
+            bandRect = Self.bandScissorRect(viewportWidth: p.viewportWidth,
+                                            viewportHeight: p.viewportHeight,
+                                            drawableWidth: drawableWidth,
+                                            drawableHeight: drawableHeight,
+                                            padX: p.padX,
+                                            padY: p.padY,
+                                            cellWidth: p.shaper.cellWidth,
+                                            cellHeight: p.shaper.cellHeight,
+                                            leftCol: band.leftCol,
+                                            rightCol: band.rightCol,
+                                            topRow: band.topRow,
+                                            bottomRow: band.bottomRow)
+        } else {
+            bandRect = rects.clip
+        }
+        let nonBandCursorRect = activeCursorInBand ? .zero : Self.clampCursorRect(activeCursorRect, to: rects.clip)
+        let bandCursorRect = activeCursorInBand ? Self.clampCursorRect(activeCursorRect, to: bandRect) : .zero
         let pulseActive = p.copyPulseProgress >= 0 && p.copyPulseProgress < 1
             && p.copyPulseIntensity > 0 && (!selectionQuads.isEmpty || !bandSelectionQuads.isEmpty)
         let selectionPipeline: MTLRenderPipelineState = pulseActive
@@ -1867,7 +1983,7 @@ final class TerminalRenderer: MacOSMainActor {
         var uniforms = ShaderUniforms(
             viewport: SIMD2<Float>(Float(drawableWidth), Float(drawableHeight)),
             cellSize: SIMD2<Float>(Float(p.shaper.cellWidth), Float(p.shaper.cellHeight)),
-            cursorRect: activeCursorRect,
+            cursorRect: nonBandCursorRect,
             cursorTextColor: activeCursorTextColor,
             pulseBounds: activeSelectionBounds,
             pulseProgress: pulseActive ? p.copyPulseProgress : -1,
@@ -1890,33 +2006,17 @@ final class TerminalRenderer: MacOSMainActor {
                 let inFlight = self.inFlight
                 commands.addCompletedHandler { _ in inFlight.signal() }
                 encoder.setVertexBuffer(buffer, offset: 0, index: 0)
-                // While smooth scrolling, clip the shifted grid to the padded text area.
-                let rects = Self.scissorRects(viewportWidth: p.viewportWidth,
-                                              viewportHeight: p.viewportHeight,
-                                              drawableWidth: drawableWidth,
-                                              drawableHeight: drawableHeight,
-                                              padY: p.padY,
-                                              scrollY: snapshot.valid ? p.scrollY : 0,
-                                              gridHeight: snapshot.valid ? snapshot.rows * p.shaper.cellHeight : 0)
-                let bandRect: MTLScissorRect
-                if let band = activeBand {
-                    bandRect = Self.bandScissorRect(viewportWidth: p.viewportWidth,
-                                                    viewportHeight: p.viewportHeight,
-                                                    drawableWidth: drawableWidth,
-                                                    drawableHeight: drawableHeight,
-                                                    padX: p.padX,
-                                                    padY: p.padY,
-                                                    cellWidth: p.shaper.cellWidth,
-                                                    cellHeight: p.shaper.cellHeight,
-                                                    leftCol: band.leftCol,
-                                                    rightCol: band.rightCol,
-                                                    topRow: band.topRow,
-                                                    bottomRow: band.bottomRow)
-                } else {
-                    bandRect = rects.clip
-                }
                 var activePipeline: MTLRenderPipelineState = ctx.pipeline
+                var uniformsInBand = false
                 for (i, seg) in segments.enumerated() {
+                    if activeCursorInBand {
+                        let wantBand = (seg.clip == .band)
+                        if wantBand != uniformsInBand {
+                            uniforms.cursorRect = wantBand ? bandCursorRect : nonBandCursorRect
+                            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ShaderUniforms>.stride, index: 0)
+                            uniformsInBand = wantBand
+                        }
+                    }
                     let wantPipeline: MTLRenderPipelineState
                     if i >= overlayStart {
                         wantPipeline = ctx.coverPipeline
@@ -1994,6 +2094,7 @@ final class TerminalRenderer: MacOSMainActor {
         bandCursorOver.removeAll(keepingCapacity: true)
         overlay.removeAll(keepingCapacity: true)
         activeCursorRect = .zero
+        activeCursorInBand = false
         activeCursorTextColor = .zero
         activeSelectionBounds = .zero
 
@@ -2459,7 +2560,7 @@ final class TerminalRenderer: MacOSMainActor {
                 for edge in band.edgeRows where edge.cells.count == cols {
                     let edgeY = padY + Float(edge.row) * fch + bandOffsetY
                     edge.cells.withUnsafeBufferPointer { edgeCells in
-                        _ = buildRowQuads(
+                        let res = buildRowQuads(
                             row: edge.row,
                             rowCells: edgeCells,
                             clusters: edge.clusters,
@@ -2477,6 +2578,7 @@ final class TerminalRenderer: MacOSMainActor {
                             into: &bandGlyphQuads,
                             into: &bandDecorations
                         )
+                        if res.hasSelection { anySelected = true }
                     }
                 }
             } else {
@@ -2535,6 +2637,7 @@ final class TerminalRenderer: MacOSMainActor {
                     ? info.background
                     : info.cursor_text_color
                 activeCursorRect = SIMD4<Float>(x, y, w, fch)
+                activeCursorInBand = cursorInBand
                 activeCursorTextColor = rgba(cursorTextRGB)
                 let quad = QuadInstance(rect: activeCursorRect, color: color, kind: QuadKind.solid)
                 if cursorInBand { bandCursorUnder.append(quad) } else { cursorUnder.append(quad) }
@@ -2564,14 +2667,15 @@ final class TerminalRenderer: MacOSMainActor {
         }
     }
 
-    private func edgeCellBackground(row r: Int, col c: Int, cols: Int, info: thurm_grid_info) -> UInt32? {
-        let idx = r * cols + c
-        guard idx >= 0, idx < snapshot.cells.count else { return nil }
-        var cell = snapshot.cells[idx]
-        if (cell.flags & CellFlag.wideSpacer) != 0 && c > 0 {
-            cell = snapshot.cells[idx - 1]
-        }
-        return contentBackgroundColor(cell, info)
+    private enum SelectionEdgeMask {
+        static let left: UInt32 = 1 << 0
+        static let right: UInt32 = 1 << 1
+        static let top: UInt32 = 1 << 2
+        static let bottom: UInt32 = 1 << 3
+        static let filletTL: UInt32 = 1 << 4
+        static let filletTR: UInt32 = 1 << 5
+        static let filletBR: UInt32 = 1 << 6
+        static let filletBL: UInt32 = 1 << 7
     }
 
     private func buildPaddingQuads(_ p: RenderParams, info: thurm_grid_info,
@@ -2584,6 +2688,7 @@ final class TerminalRenderer: MacOSMainActor {
         let gridX1 = padX + Float(cols) * fcw
         let gridY0 = padY
         let gridY1 = padY + Float(rows) * fch
+        let usePeek = p.scrollY > 0 && snapshot.peekCells.count == cols
 
         func appendClamped(_ x: Float, _ y: Float, _ w: Float, _ h: Float, color: UInt32) {
             let x0 = max(0, min(vw, x))
@@ -2598,15 +2703,14 @@ final class TerminalRenderer: MacOSMainActor {
             ))
         }
 
-        // Top band (above row 0).
-        if gridY0 > 0 {
+        func emitHorizontalBand(y: Float, height: Float, cells: [thurm_cell], offset: Int) {
             var runStart = -1
             var runColor: UInt32 = 0
             for c in 0...cols {
-                let color: UInt32? = c < cols ? contentBackgroundColor(snapshot.cells[c], info) : nil
+                let color: UInt32? = c < cols ? resolvedCellBackground(in: cells, offset: offset, col: c, info: info) : nil
                 if let color, runStart >= 0, color == runColor { continue }
                 if runStart >= 0 {
-                    appendClamped(gridX0 + Float(runStart) * fcw, 0, Float(c - runStart) * fcw, gridY0, color: runColor)
+                    appendClamped(gridX0 + Float(runStart) * fcw, y, Float(c - runStart) * fcw, height, color: runColor)
                     runStart = -1
                 }
                 if let color {
@@ -2616,24 +2720,16 @@ final class TerminalRenderer: MacOSMainActor {
             }
         }
 
+        let topCells = usePeek ? snapshot.peekCells : snapshot.cells
+
+        // Top band (above row 0, or peekCells while smooth scrolling).
+        if gridY0 > 0 {
+            emitHorizontalBand(y: 0, height: gridY0, cells: topCells, offset: 0)
+        }
+
         // Bottom band (below row rows - 1).
         if gridY1 < vh {
-            let bottomH = vh - gridY1
-            let base = (rows - 1) * cols
-            var runStart = -1
-            var runColor: UInt32 = 0
-            for c in 0...cols {
-                let color: UInt32? = c < cols ? contentBackgroundColor(snapshot.cells[base + c], info) : nil
-                if let color, runStart >= 0, color == runColor { continue }
-                if runStart >= 0 {
-                    appendClamped(gridX0 + Float(runStart) * fcw, gridY1, Float(c - runStart) * fcw, bottomH, color: runColor)
-                    runStart = -1
-                }
-                if let color {
-                    runStart = c
-                    runColor = color
-                }
-            }
+            emitHorizontalBand(y: gridY1, height: vh - gridY1, cells: snapshot.cells, offset: (rows - 1) * cols)
         }
 
         // Left and right edge bands (merging vertical runs of the same edge color).
@@ -2643,21 +2739,18 @@ final class TerminalRenderer: MacOSMainActor {
             var runColor: UInt32 = 0
             let yClampMin = p.scrollY > 0 ? max(0, gridY0) : gridY0
             let yClampMax = p.scrollY > 0 ? min(vh, gridY1) : gridY1
-            if p.scrollY > 0 && snapshot.peekCells.count == cols {
-                var peekCell = snapshot.peekCells[col]
-                if (peekCell.flags & CellFlag.wideSpacer) != 0 && col > 0 {
-                    peekCell = snapshot.peekCells[col - 1]
-                }
-                if let color = contentBackgroundColor(peekCell, info) {
-                    let py0 = max(yClampMin, gridY0 - fch + p.scrollY)
-                    let py1 = min(yClampMax, gridY0 + p.scrollY)
-                    if py1 > py0 {
-                        appendClamped(bandX, py0, bandW, py1 - py0, color: color)
-                    }
+            if usePeek,
+               let color = resolvedCellBackground(in: snapshot.peekCells, offset: 0, col: col, info: info) {
+                let py0 = max(yClampMin, gridY0 - fch + p.scrollY)
+                let py1 = min(yClampMax, gridY0 + p.scrollY)
+                if py1 > py0 {
+                    appendClamped(bandX, py0, bandW, py1 - py0, color: color)
                 }
             }
             for r in 0...rows {
-                let color: UInt32? = r < rows ? edgeCellBackground(row: r, col: col, cols: cols, info: info) : nil
+                let color: UInt32? = r < rows
+                    ? resolvedCellBackground(in: snapshot.cells, offset: r * cols, col: col, info: info)
+                    : nil
                 if let color, runStart >= 0, color == runColor { continue }
                 if runStart >= 0 {
                     let ry0 = max(yClampMin, gridY0 + Float(runStart) * fch + p.scrollY)
@@ -2678,17 +2771,22 @@ final class TerminalRenderer: MacOSMainActor {
         if gridX1 < vw { emitVerticalEdge(col: cols - 1, bandX: gridX1, bandW: vw - gridX1) }
 
         // Corner bands.
-        if gridX0 > 0 && gridY0 > 0, let c = edgeCellBackground(row: 0, col: 0, cols: cols, info: info) {
-            appendClamped(0, 0, gridX0, gridY0, color: c)
+        if gridY0 > 0 {
+            if gridX0 > 0, let c = resolvedCellBackground(in: topCells, offset: 0, col: 0, info: info) {
+                appendClamped(0, 0, gridX0, gridY0, color: c)
+            }
+            if gridX1 < vw, let c = resolvedCellBackground(in: topCells, offset: 0, col: cols - 1, info: info) {
+                appendClamped(gridX1, 0, vw - gridX1, gridY0, color: c)
+            }
         }
-        if gridX1 < vw && gridY0 > 0, let c = edgeCellBackground(row: 0, col: cols - 1, cols: cols, info: info) {
-            appendClamped(gridX1, 0, vw - gridX1, gridY0, color: c)
-        }
-        if gridX0 > 0 && gridY1 < vh, let c = edgeCellBackground(row: rows - 1, col: 0, cols: cols, info: info) {
-            appendClamped(0, gridY1, gridX0, vh - gridY1, color: c)
-        }
-        if gridX1 < vw && gridY1 < vh, let c = edgeCellBackground(row: rows - 1, col: cols - 1, cols: cols, info: info) {
-            appendClamped(gridX1, gridY1, vw - gridX1, vh - gridY1, color: c)
+        if gridY1 < vh {
+            let base = (rows - 1) * cols
+            if gridX0 > 0, let c = resolvedCellBackground(in: snapshot.cells, offset: base, col: 0, info: info) {
+                appendClamped(0, gridY1, gridX0, vh - gridY1, color: c)
+            }
+            if gridX1 < vw, let c = resolvedCellBackground(in: snapshot.cells, offset: base, col: cols - 1, info: info) {
+                appendClamped(gridX1, gridY1, vw - gridX1, vh - gridY1, color: c)
+            }
         }
     }
 
@@ -2699,48 +2797,46 @@ final class TerminalRenderer: MacOSMainActor {
         let radius = Self.clampedSelectionCornerRadius(p.selectionCornerRadius, cellWidth: fcw, cellHeight: fch)
         let color = rgba(info.selection_bg)
 
-        func rowSpans(colStart: Int, colEnd: Int) -> [[(x0: Float, x1: Float)]] {
-            var perRow: [[(x0: Float, x1: Float)]] = Array(repeating: [], count: rows)
-            snapshot.cells.withUnsafeBufferPointer { allCells in
-                for r in 0..<rows {
-                    let rowBase = r * cols
-                    var runStart = -1
-                    for c in colStart...colEnd {
-                        let selected = c < colEnd && Self.isCellSelected(allCells[rowBase + c])
-                        if selected {
-                            if runStart < 0 { runStart = c }
-                        } else if runStart >= 0 {
-                            perRow[r].append((x0: padX + Float(runStart) * fcw, x1: padX + Float(c) * fcw))
-                            runStart = -1
-                        }
-                    }
+        func collectRowSpans(from cells: UnsafeBufferPointer<thurm_cell>, offset: Int,
+                             colStart: Int, colEnd: Int) -> [(x0: Float, x1: Float)] {
+            var spans: [(x0: Float, x1: Float)] = []
+            var runStart = -1
+            for c in colStart...colEnd {
+                let selected = c < colEnd && Self.isCellSelected(cells[offset + c])
+                if selected {
+                    if runStart < 0 { runStart = c }
+                } else if runStart >= 0 {
+                    spans.append((x0: padX + Float(runStart) * fcw, x1: padX + Float(c) * fcw))
+                    runStart = -1
                 }
             }
-            return perRow
+            return spans
         }
 
         if let band = activeBand {
             let partialWidth = band.leftCol > 0 || band.rightCol < cols
-            var nonBandSpans = rowSpans(colStart: 0, colEnd: cols)
-            var bandSpans: [[(x0: Float, x1: Float)]] = Array(repeating: [], count: rows)
-            for r in band.topRow..<band.bottomRow {
-                if partialWidth {
-                    snapshot.cells.withUnsafeBufferPointer { allCells in
-                        let rowBase = r * cols
-                        var runStart = -1
-                        for c in band.leftCol...band.rightCol {
-                            let selected = c < band.rightCol && Self.isCellSelected(allCells[rowBase + c])
-                            if selected {
-                                if runStart < 0 { runStart = c }
-                            } else if runStart >= 0 {
-                                bandSpans[r].append((x0: padX + Float(runStart) * fcw, x1: padX + Float(c) * fcw))
-                                runStart = -1
-                            }
-                        }
+            var nonBandSpans: [[(x0: Float, x1: Float)]] = Array(repeating: [], count: rows)
+            let minBandRow = min(band.topRow, band.edgeRows.map(\.row).min() ?? band.topRow)
+            let maxBandRow = max(band.bottomRow, band.edgeRows.map { $0.row + 1 }.max() ?? band.bottomRow)
+            var bandSpans: [[(x0: Float, x1: Float)]] = maxBandRow > minBandRow
+                ? Array(repeating: [], count: maxBandRow - minBandRow)
+                : []
+            snapshot.cells.withUnsafeBufferPointer { allCells in
+                for r in 0..<rows {
+                    let inBand = r >= band.topRow && r < band.bottomRow
+                    if !inBand || partialWidth {
+                        nonBandSpans[r] = collectRowSpans(from: allCells, offset: r * cols, colStart: 0, colEnd: cols)
                     }
-                } else {
-                    bandSpans[r] = nonBandSpans[r]
-                    nonBandSpans[r] = []
+                    if inBand && !bandSpans.isEmpty {
+                        bandSpans[r - minBandRow] = collectRowSpans(from: allCells, offset: r * cols,
+                                                                    colStart: band.leftCol, colEnd: band.rightCol)
+                    }
+                }
+            }
+            for edge in band.edgeRows where edge.cells.count == cols && edge.row >= minBandRow && edge.row < maxBandRow {
+                edge.cells.withUnsafeBufferPointer { edgeCells in
+                    bandSpans[edge.row - minBandRow] = collectRowSpans(from: edgeCells, offset: 0,
+                                                                       colStart: band.leftCol, colEnd: band.rightCol)
                 }
             }
             let main = Self.selectionQuads(spansPerRow: nonBandSpans,
@@ -2748,7 +2844,7 @@ final class TerminalRenderer: MacOSMainActor {
                                            cellHeight: fch, radius: radius, color: color)
             selectionQuads.append(contentsOf: main.quads)
             let shifted = Self.selectionQuads(spansPerRow: bandSpans,
-                                              rowY: { padY + Float($0) * fch + band.offsetY },
+                                              rowY: { padY + Float(minBandRow + $0) * fch + band.offsetY },
                                               cellHeight: fch, radius: radius, color: color)
             bandSelectionQuads.append(contentsOf: shifted.quads)
             if let b = Self.unionBounds(main.bounds, shifted.bounds) {
@@ -2757,9 +2853,21 @@ final class TerminalRenderer: MacOSMainActor {
             return
         }
 
-        let spans = rowSpans(colStart: 0, colEnd: cols)
+        let hasPeek = p.scrollY > 0 && snapshot.peekCells.count == cols
+        var spans: [[(x0: Float, x1: Float)]] = []
+        spans.reserveCapacity(rows + (hasPeek ? 1 : 0))
+        if hasPeek {
+            snapshot.peekCells.withUnsafeBufferPointer { peekCells in
+                spans.append(collectRowSpans(from: peekCells, offset: 0, colStart: 0, colEnd: cols))
+            }
+        }
+        snapshot.cells.withUnsafeBufferPointer { allCells in
+            for r in 0..<rows {
+                spans.append(collectRowSpans(from: allCells, offset: r * cols, colStart: 0, colEnd: cols))
+            }
+        }
         let built = Self.selectionQuads(spansPerRow: spans,
-                                        rowY: { padY + Float($0) * fch + p.scrollY },
+                                        rowY: { padY + Float(hasPeek ? $0 - 1 : $0) * fch + p.scrollY },
                                         cellHeight: fch, radius: radius, color: color)
         selectionQuads.append(contentsOf: built.quads)
         if let b = built.bounds {
@@ -2813,8 +2921,9 @@ final class TerminalRenderer: MacOSMainActor {
         return smoothstep(0, 0.18, u) * (1 - smoothstep(0.45, 1, u))
     }
 
-    /// Builds selection highlight quads with per-corner convex rounding and concave inner fillets
-    /// between adjacent rows of differing widths.
+    /// Builds selection highlight quads with per-corner convex rounding, concave inner fillets
+    /// between adjacent rows of differing widths, and open outer-edge bitmasks (`pad0`) so
+    /// interior joined seams never show horizontal rim stripes.
     nonisolated static func selectionQuads(spansPerRow: [[(x0: Float, x1: Float)]],
                                            rowY: (Int) -> Float,
                                            cellHeight: Float,
@@ -2822,83 +2931,167 @@ final class TerminalRenderer: MacOSMainActor {
                                            color: SIMD4<Float>) -> (quads: [QuadInstance], bounds: SIMD4<Float>?) {
         var quads: [QuadInstance] = []
         var bounds: SIMD4<Float>? = nil
-        let rows = spansPerRow.count
+        let normalizedSpans = spansPerRow.map { $0.count > 1 ? $0.sorted { $0.x0 < $1.x0 } : $0 }
+        let rows = normalizedSpans.count
         let rMax = max(0, min(radius, cellHeight * 0.5))
+        let eps: Float = 1e-4
+
+        @inline(__always)
+        func packFilletRadii(_ tl: Float, _ tr: Float, _ br: Float, _ bl: Float) -> UInt32 {
+            let q = { (v: Float) -> UInt32 in UInt32(min(255, max(0, Int((v * 4.0).rounded())))) }
+            return q(tl) | (q(tr) << 8) | (q(br) << 16) | (q(bl) << 24)
+        }
 
         for r in 0..<rows {
-            let rowSpans = spansPerRow[r]
+            let rowSpans = normalizedSpans[r]
             guard !rowSpans.isEmpty else { continue }
-            let above = r > 0 ? spansPerRow[r - 1] : []
-            let below = r + 1 < rows ? spansPerRow[r + 1] : []
+            let above = r > 0 ? normalizedSpans[r - 1] : []
+            let below = r + 1 < rows ? normalizedSpans[r + 1] : []
             let y0 = rowY(r)
             let y1 = y0 + cellHeight
+            var aboveCursor = 0
+            var belowCursor = 0
 
             for span in rowSpans {
                 let x0 = span.x0
                 let x1 = span.x1
                 guard x1 > x0 else { continue }
                 let spanR = min(rMax, (x1 - x0) * 0.5)
-                let rTL: Float = above.contains(where: { $0.x0 <= x0 && x0 < $0.x1 }) ? 0 : spanR
-                let rTR: Float = above.contains(where: { $0.x0 < x1 && x1 <= $0.x1 }) ? 0 : spanR
-                let rBL: Float = below.contains(where: { $0.x0 <= x0 && x0 < $0.x1 }) ? 0 : spanR
-                let rBR: Float = below.contains(where: { $0.x0 < x1 && x1 <= $0.x1 }) ? 0 : spanR
+                var fillets: [QuadInstance] = []
 
-                quads.append(QuadInstance(
-                    rect: SIMD4<Float>(x0, y0, x1 - x0, cellHeight),
-                    uv: SIMD4<Float>(rTL, rTR, rBR, rBL),
-                    color: color,
-                    kind: QuadKind.roundedRect
-                ))
-
-                if rMax > 0 {
-                    if let adj = above.first(where: { $0.x0 < x0 && x0 < $0.x1 }) {
-                        let fR = min(rMax, min(x0 - adj.x0, adj.x1 - x0))
-                        if fR > 0 {
-                            quads.append(QuadInstance(
-                                rect: SIMD4<Float>(x0 - fR, y0, fR, fR),
-                                uv: SIMD4<Float>(fR, 0, fR, 0),
-                                color: color,
-                                kind: QuadKind.concaveCorner
-                            ))
+                func scanAdjacent(_ adj: [(x0: Float, x1: Float)],
+                                  cursor: inout Int,
+                                  isAbove: Bool) -> (coveredStart: Bool, coveredEnd: Bool, fLeft: Float, fRight: Float, covered: [(x0: Float, x1: Float)]) {
+                    while cursor < adj.count && adj[cursor].x1 <= x0 { cursor += 1 }
+                    var j = cursor
+                    var coveredStart = false
+                    var coveredEnd = false
+                    var fLeft: Float = 0
+                    var fRight: Float = 0
+                    var covered: [(x0: Float, x1: Float)] = []
+                    while j < adj.count && adj[j].x0 < x1 {
+                        let a = adj[j]
+                        if a.x0 <= x0 && x0 < a.x1 { coveredStart = true }
+                        if a.x0 < x1 && x1 <= a.x1 { coveredEnd = true }
+                        var covStart = a.x0
+                        var covEnd = a.x1
+                        if rMax > 0 {
+                            if a.x0 < x0 && x0 < a.x1 {
+                                let fR = min(rMax, min(x0 - a.x0, a.x1 - x0))
+                                if fR > 0 {
+                                    fLeft = max(fLeft, fR)
+                                    let fy = isAbove ? y0 : (y1 - fR)
+                                    let fcy = isAbove ? fR : 0
+                                    fillets.append(QuadInstance(
+                                        rect: SIMD4<Float>(x0 - fR, fy, fR, fR),
+                                        uv: SIMD4<Float>(fR, 0, fcy, 0),
+                                        color: color,
+                                        kind: QuadKind.concaveCorner
+                                    ))
+                                }
+                            } else if x0 < a.x0 && a.x0 < x1 {
+                                let fR = min(rMax, min(a.x0 - x0, x1 - a.x0))
+                                covStart = a.x0 - fR
+                            }
+                            if a.x0 < x1 && x1 < a.x1 {
+                                let fR = min(rMax, min(x1 - a.x0, a.x1 - x1))
+                                if fR > 0 {
+                                    fRight = max(fRight, fR)
+                                    let fy = isAbove ? y0 : (y1 - fR)
+                                    let fcy = isAbove ? fR : 0
+                                    fillets.append(QuadInstance(
+                                        rect: SIMD4<Float>(x1, fy, fR, fR),
+                                        uv: SIMD4<Float>(fR, fR, fcy, 0),
+                                        color: color,
+                                        kind: QuadKind.concaveCorner
+                                    ))
+                                }
+                            } else if x0 < a.x1 && a.x1 < x1 {
+                                let fR = min(rMax, min(a.x1 - x0, x1 - a.x1))
+                                covEnd = a.x1 + fR
+                            }
                         }
-                    }
-                    if let adj = above.first(where: { $0.x0 < x1 && x1 < $0.x1 }) {
-                        let fR = min(rMax, min(x1 - adj.x0, adj.x1 - x1))
-                        if fR > 0 {
-                            quads.append(QuadInstance(
-                                rect: SIMD4<Float>(x1, y0, fR, fR),
-                                uv: SIMD4<Float>(fR, fR, fR, 0),
-                                color: color,
-                                kind: QuadKind.concaveCorner
-                            ))
+                        let c0 = max(x0, covStart)
+                        let c1 = min(x1, covEnd)
+                        if c1 > c0 + eps {
+                            if let last = covered.last, c0 <= last.x1 + eps {
+                                covered[covered.count - 1].x1 = max(last.x1, c1)
+                            } else {
+                                covered.append((x0: c0, x1: c1))
+                            }
                         }
+                        j += 1
                     }
-                    if let adj = below.first(where: { $0.x0 < x0 && x0 < $0.x1 }) {
-                        let fR = min(rMax, min(x0 - adj.x0, adj.x1 - x0))
-                        if fR > 0 {
-                            quads.append(QuadInstance(
-                                rect: SIMD4<Float>(x0 - fR, y1 - fR, fR, fR),
-                                uv: SIMD4<Float>(fR, 0, 0, 0),
-                                color: color,
-                                kind: QuadKind.concaveCorner
-                            ))
-                        }
-                    }
-                    if let adj = below.first(where: { $0.x0 < x1 && x1 < $0.x1 }) {
-                        let fR = min(rMax, min(x1 - adj.x0, adj.x1 - x1))
-                        if fR > 0 {
-                            quads.append(QuadInstance(
-                                rect: SIMD4<Float>(x1, y1 - fR, fR, fR),
-                                uv: SIMD4<Float>(fR, fR, 0, 0),
-                                color: color,
-                                kind: QuadKind.concaveCorner
-                            ))
-                        }
-                    }
+                    if j > cursor { cursor = j - 1 }
+                    return (coveredStart, coveredEnd, fLeft, fRight, covered)
                 }
 
-                let spanBounds = SIMD4<Float>(x0, y0, x1, y1)
-                bounds = unionBounds(bounds, spanBounds)
+                let top = scanAdjacent(above, cursor: &aboveCursor, isAbove: true)
+                let bot = scanAdjacent(below, cursor: &belowCursor, isAbove: false)
+
+                let rTL: Float = top.coveredStart ? 0 : spanR
+                let rTR: Float = top.coveredEnd ? 0 : spanR
+                let rBL: Float = bot.coveredStart ? 0 : spanR
+                let rBR: Float = bot.coveredEnd ? 0 : spanR
+
+                var splits: [Float] = [x0]
+                for seg in top.covered {
+                    if seg.x0 > x0 + eps && seg.x0 < x1 - eps { splits.append(seg.x0) }
+                    if seg.x1 > x0 + eps && seg.x1 < x1 - eps { splits.append(seg.x1) }
+                }
+                for seg in bot.covered {
+                    if seg.x0 > x0 + eps && seg.x0 < x1 - eps { splits.append(seg.x0) }
+                    if seg.x1 > x0 + eps && seg.x1 < x1 - eps { splits.append(seg.x1) }
+                }
+                if splits.count > 1 {
+                    splits.sort()
+                    var unique: [Float] = []
+                    unique.reserveCapacity(splits.count + 1)
+                    for pt in splits {
+                        if let last = unique.last, pt <= last + eps { continue }
+                        unique.append(pt)
+                    }
+                    splits = unique
+                }
+                splits.append(x1)
+
+                var ti = 0
+                var bi = 0
+                for k in 0..<(splits.count - 1) {
+                    let sx0 = splits[k]
+                    let sx1 = splits[k + 1]
+                    guard sx1 > sx0 + eps else { continue }
+                    while ti < top.covered.count && top.covered[ti].x1 <= sx0 + eps { ti += 1 }
+                    while bi < bot.covered.count && bot.covered[bi].x1 <= sx0 + eps { bi += 1 }
+                    let topOpen = !(ti < top.covered.count && top.covered[ti].x0 <= sx0 + eps && sx1 <= top.covered[ti].x1 + eps)
+                    let botOpen = !(bi < bot.covered.count && bot.covered[bi].x0 <= sx0 + eps && sx1 <= bot.covered[bi].x1 + eps)
+                    let isFirst = k == 0
+                    let isLast = k + 1 == splits.count - 1
+                    var mask: UInt32 = 0
+                    if isFirst { mask |= SelectionEdgeMask.left }
+                    if isLast { mask |= SelectionEdgeMask.right }
+                    if topOpen { mask |= SelectionEdgeMask.top }
+                    if botOpen { mask |= SelectionEdgeMask.bottom }
+                    let fTL = isFirst ? top.fLeft : 0
+                    let fTR = isLast ? top.fRight : 0
+                    let fBR = isLast ? bot.fRight : 0
+                    let fBL = isFirst ? bot.fLeft : 0
+                    if fTL > 0 { mask |= SelectionEdgeMask.filletTL }
+                    if fTR > 0 { mask |= SelectionEdgeMask.filletTR }
+                    if fBR > 0 { mask |= SelectionEdgeMask.filletBR }
+                    if fBL > 0 { mask |= SelectionEdgeMask.filletBL }
+                    quads.append(QuadInstance(
+                        rect: SIMD4<Float>(sx0, y0, sx1 - sx0, cellHeight),
+                        uv: SIMD4<Float>(isFirst ? rTL : 0, isLast ? rTR : 0, isLast ? rBR : 0, isFirst ? rBL : 0),
+                        color: color,
+                        kind: QuadKind.roundedRect,
+                        pad0: mask,
+                        pad1: packFilletRadii(fTL, fTR, fBR, fBL)
+                    ))
+                }
+
+                quads.append(contentsOf: fillets)
+                bounds = unionBounds(bounds, SIMD4<Float>(x0, y0, x1, y1))
             }
         }
         return (quads, bounds)
