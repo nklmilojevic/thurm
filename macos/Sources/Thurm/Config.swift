@@ -249,10 +249,13 @@ final class AppConfig {
     // [cursor]
     var cursorBlink = false
     var cursorThickness: CGFloat = 2
+    var cursorShader: CursorShaderPreset = .none
+    var cursorShaderCustomPath = ""
 
     // [terminal]
     var scrollMultiplier: CGFloat = 3
     var smoothScroll = true
+    var smoothResize = true
     var tabCompletion = true
     var selectionCornerRadius: Float = 3.0
     var copyPulse = true
@@ -475,9 +478,16 @@ final class AppConfig {
         if let cur = c["cursor"] as? [String: Any] {
             cursorBlink = jsonBool(cur["blink"]) ?? cursorBlink
             cursorThickness = CGFloat(clamped(cur["thickness"], 0, 20) ?? Double(cursorThickness))
+            if let s = jsonString(cur["shader"]).flatMap(CursorShaderPreset.init(rawValue:)) {
+                cursorShader = s
+            }
+            if let p = jsonString(cur["shader_custom_path"]) {
+                cursorShaderCustomPath = p
+            }
         }
         if let term = c["terminal"] as? [String: Any] {
             smoothScroll = jsonBool(term["smooth_scroll"]) ?? smoothScroll
+            smoothResize = jsonBool(term["smooth_resize"]) ?? smoothResize
             tabCompletion = jsonBool(term["tab_completion"]) ?? tabCompletion
             scrollMultiplier = CGFloat(clamped(term["scroll_multiplier"], 0.1, 100) ?? Double(scrollMultiplier))
             selectionCornerRadius = Float(clamped(term["selection_corner_radius"], 0, 32)

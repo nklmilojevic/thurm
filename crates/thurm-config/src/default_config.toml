@@ -122,6 +122,11 @@ style = "block"   # block | beam | underline
 blink = false
 # Beam and underline thickness in points.
 thickness = 2.0
+# Animated cursor trail shader preset: "none", "warp", "sweep", "comet", "blaze",
+# "blaze_tapered", "blaze_no_trail", "rainbow", "gradient", or "frozen".
+shader = "none"
+# Optional path to a custom Shadertoy-compatible GLSL fragment shader (.glsl).
+shader_custom_path = ""
 
 [colors]
 # Built-in: thurm, thurm-light, tokyo-night, catppuccin-mocha, catppuccin-latte,
@@ -189,6 +194,8 @@ copy_pulse = true
 scroll_multiplier = 3.0
 # Trackpad scrolling moves by fractions of a line (primary screen, no mouse reporting).
 smooth_scroll = true
+# Smoothly animate reflowed rows and cross-fade from the previous frame during resize.
+smooth_resize = true
 # Tab at a prompt opens Thurm's completion menu (needs shell integration); otherwise the
 # shell's own completion runs.
 tab_completion = true

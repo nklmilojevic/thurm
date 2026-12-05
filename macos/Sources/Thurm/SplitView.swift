@@ -317,6 +317,9 @@ final class TabContentView: NSView {
         }
         set(minimizedBar, 40_000)
         for chip in placedChips.values { set(chip, 40_001) }
+        if let overlay = controller?.cursorEffectOverlay, overlay.superview === self {
+            set(overlay, 49_000)
+        }
         set(dockIndicator, 50_000)
         withUnsafeMutablePointer(to: &rank) { ranks in
             sortSubviews({ a, b, context in
@@ -460,6 +463,9 @@ final class TabContentView: NSView {
         }
         layoutBottomRight(in: full)
         updateBackdrop()
+        if controller?.selectedTab.content === self {
+            controller?.layoutCursorOverlay()
+        }
     }
 
     private func layoutBottomRight(in full: NSRect) {

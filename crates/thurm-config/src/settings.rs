@@ -103,6 +103,18 @@ const OPTION_AS_ALT: &[&str] = &["none", "left", "right", "both"];
 const TAB_STYLE: &[&str] = &["native", "sidebar"];
 const ANIMATION_SPEED: &[&str] = &["normal", "slow", "slower"];
 const CURSOR_STYLE: &[&str] = &["block", "beam", "underline"];
+const CURSOR_SHADER: &[&str] = &[
+    "none",
+    "warp",
+    "sweep",
+    "comet",
+    "blaze",
+    "blaze_tapered",
+    "blaze_no_trail",
+    "rainbow",
+    "gradient",
+    "frozen",
+];
 const OSC52: &[&str] = &["disabled", "copy", "paste", "copy-paste"];
 const QUIT: &[&str] = &["detach", "terminate"];
 const RESUME_PROGRAMS: &[&str] = &["off", "rules", "all"];
@@ -248,6 +260,12 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "Beam and underline thickness",
         Kind::Float(Some((0.0, 20.0))),
     ),
+    ("cursor.shader", "Cursor shader", Kind::Enum(CURSOR_SHADER)),
+    (
+        "cursor.shader_custom_path",
+        "Custom cursor shader path",
+        Kind::Text,
+    ),
     ("colors.theme", "Theme", Kind::Theme),
     ("colors.foreground", "Text color", Kind::Color),
     ("colors.background", "Background color", Kind::Color),
@@ -342,6 +360,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         Kind::Float(Some((0.01, 100.0))),
     ),
     ("terminal.smooth_scroll", "Smooth scrolling", Kind::Bool),
+    ("terminal.smooth_resize", "Smooth resize", Kind::Bool),
     ("terminal.tab_completion", "Tab completion", Kind::Bool),
     ("session.persist", "Restore layout and agents", Kind::Bool),
     (

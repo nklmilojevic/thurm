@@ -55,10 +55,11 @@ pub use resume::{
 };
 pub use schema::{
     AgentsConfig, AiConfig, AnimationSpeed, ColorConfig, CommandConfig, ConfigError, CursorConfig,
-    CursorStyle, EventHook, FontConfig, HookEvent, OptionAsAlt, Osc52Mode, PaddingExtend,
-    PluginsConfig, ProgramsConfig, PushConfig, QuickTerminalConfig, QuickTerminalPosition,
-    QuickTerminalScreen, QuitBehavior, SecurityConfig, SessionConfig, TabStyle, TailscaleConfig,
-    TerminalConfig, UpdateChannel, UpdatesConfig, WindowConfig, WindowMaterial,
+    CursorShader, CursorStyle, EventHook, FontConfig, HookEvent, OptionAsAlt, Osc52Mode,
+    PaddingExtend, PluginsConfig, ProgramsConfig, PushConfig, QuickTerminalConfig,
+    QuickTerminalPosition, QuickTerminalScreen, QuitBehavior, SecurityConfig, SessionConfig,
+    TabStyle, TailscaleConfig, TerminalConfig, UpdateChannel, UpdatesConfig, WindowConfig,
+    WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
 #[cfg(unix)]

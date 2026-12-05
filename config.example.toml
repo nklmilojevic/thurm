@@ -90,6 +90,11 @@ style = "block"
 blink = false
 # Beam and underline thickness in points.
 thickness = 2.0
+# Animated cursor trail shader preset: "none", "warp", "sweep", "comet", "blaze",
+# "blaze_tapered", "blaze_no_trail", "rainbow", "gradient", or "frozen".
+shader = "none"
+# Optional path to a custom Shadertoy-compatible GLSL fragment shader (.glsl).
+shader_custom_path = ""
 
 [colors]
 # Use a theme name or a path to a theme file. `thurm theme` lists names.
@@ -139,6 +144,8 @@ copy_pulse = true
 # Lines moved per line of wheel or trackpad input.
 scroll_multiplier = 3.0
 smooth_scroll = true
+# Smoothly animate reflowed rows and cross-fade from the previous frame during resize.
+smooth_resize = true
 # Show completion choices at a shell prompt. Requires shell integration.
 tab_completion = true
 

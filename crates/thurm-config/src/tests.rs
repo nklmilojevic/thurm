@@ -470,3 +470,93 @@ fn renderer_polish_settings_defaults_parse_and_roundtrip() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn smooth_resize_and_cursor_shader_settings_parse_and_roundtrip() {
+    let def = Config::default();
+    assert!(def.terminal.smooth_resize);
+    assert_eq!(def.cursor.shader, CursorShader::None);
+    assert!(def.cursor.shader_custom_path.is_empty());
+
+    let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..shipped
+        },
+        def
+    );
+
+    let example = Config::parse_strict(include_str!("../../../config.example.toml")).unwrap();
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..example
+        },
+        def
+    );
+
+    for (raw, expected) in [
+        ("none", CursorShader::None),
+        ("warp", CursorShader::Warp),
+        ("sweep", CursorShader::Sweep),
+        ("comet", CursorShader::Comet),
+        ("blaze", CursorShader::Blaze),
+        ("blaze_tapered", CursorShader::BlazeTapered),
+        ("blaze_no_trail", CursorShader::BlazeNoTrail),
+        ("rainbow", CursorShader::Rainbow),
+        ("gradient", CursorShader::Gradient),
+        ("frozen", CursorShader::Frozen),
+    ] {
+        let cfg = Config::parse(&format!("[cursor]\nshader = \"{raw}\"\n")).unwrap();
+        assert_eq!(cfg.cursor.shader, expected);
+    }
+    assert!(Config::parse("[cursor]\nshader = \"invalid_shader\"\n").is_err());
+    assert!(Config::parse("[cursor]\nshader_custom_path = \"bad\\u0000path\"\n").is_err());
+
+    let parsed = Config::parse(
+        "[terminal]\nsmooth_resize = false\n\
+         [cursor]\nshader = \"blaze_tapered\"\nshader_custom_path = \"~/.config/thurm/cursor.glsl\"\n",
+    )
+    .unwrap();
+    assert!(!parsed.terminal.smooth_resize);
+    assert_eq!(parsed.cursor.shader, CursorShader::BlazeTapered);
+    assert_eq!(
+        parsed.cursor.shader_custom_path,
+        "~/.config/thurm/cursor.glsl"
+    );
+
+    let dir = std::env::temp_dir().join(format!("thurm-cursor-shader-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    settings::set_at(&cfg_path, "terminal.smooth_resize", &serde_json::json!(false)).unwrap();
+    settings::set_at(&cfg_path, "cursor.shader", &serde_json::json!("comet")).unwrap();
+    settings::set_at(
+        &cfg_path,
+        "cursor.shader_custom_path",
+        &serde_json::json!("/tmp/custom_cursor.glsl"),
+    )
+    .unwrap();
+
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!reloaded.terminal.smooth_resize);
+    assert_eq!(reloaded.cursor.shader, CursorShader::Comet);
+    assert_eq!(reloaded.cursor.shader_custom_path, "/tmp/custom_cursor.glsl");
+
+    let view = settings::view_at(&cfg_path);
+    let items = view["settings"].as_array().unwrap();
+    for key in [
+        "terminal.smooth_resize",
+        "cursor.shader",
+        "cursor.shader_custom_path",
+    ] {
+        let item = items.iter().find(|s| s["key"] == key).unwrap();
+        assert_eq!(item["source"], "overlay", "{key}");
+        assert!(!item["doc"].as_str().unwrap().is_empty(), "{key}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
