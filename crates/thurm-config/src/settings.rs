@@ -385,6 +385,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         Kind::Bool,
     ),
     (
+        "session.resume_detect_foreground",
+        "Detect foreground programs for resume",
+        Kind::Bool,
+    ),
+    (
         "session.resume_rules",
         "Program resume trust rules",
         Kind::Table,

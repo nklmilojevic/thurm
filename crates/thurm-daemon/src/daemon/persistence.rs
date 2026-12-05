@@ -36,8 +36,12 @@ pub(super) fn is_cli_executable(exe: &std::path::Path) -> bool {
 /// rules): a ticket issued under one policy is not redeemed under another.
 pub(crate) fn resume_policy(cfg: &Config) -> String {
     use sha2::Digest;
-    let json =
-        serde_json::to_vec(&(cfg.session.resume_programs, cfg.resume_rules())).unwrap_or_default();
+    let json = serde_json::to_vec(&(
+        cfg.session.resume_programs,
+        cfg.session.resume_detect_foreground,
+        cfg.resume_rules(),
+    ))
+    .unwrap_or_default();
     sha2::Sha256::digest(&json)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -140,9 +144,13 @@ impl Daemon {
             }
         }
         saving.sort_by_key(|p| p.id);
-        let (resume_mode, resume_rules) = {
+        let (resume_mode, resume_rules, detect_foreground) = {
             let cfg = self.config.read();
-            (cfg.session.resume_programs, cfg.resume_rules())
+            (
+                cfg.session.resume_programs,
+                cfg.resume_rules(),
+                cfg.session.resume_detect_foreground,
+            )
         };
         for pane in saving {
             let mut st = pane.state.lock();
@@ -152,9 +160,12 @@ impl Daemon {
                 continue;
             }
             let foreground = st.pty.foreground_pgrp();
-            let program_resume = st
-                .resume
-                .chosen_for_save(foreground, resume_mode, &resume_rules);
+            let program_resume = st.resume.chosen_for_save(
+                foreground,
+                resume_mode,
+                &resume_rules,
+                detect_foreground,
+            );
             panes.push(PaneSnapshot {
                 id: pane.id,
                 cwd: st.info.cwd.clone(),
@@ -572,9 +583,13 @@ impl Daemon {
                 }
                 other => other.flatten(),
             };
+            let matched_rule =
+                program_resume::matching_rule(&rec.argv, rec.detected, &resume_rules);
+            let sanitized_argv =
+                program_resume::sanitize_record_argv(&rec.argv, rec.detected, matched_rule, false);
             let trust = program_resume::evaluate_trust(
                 &TrustSubject {
-                    argv: &rec.argv,
+                    argv: &sanitized_argv,
                     cwd: resolved_cwd.as_deref(),
                     process_exe: &rec.process_exe,
                     launch: program_resume::Launch::Saved {
@@ -582,10 +597,12 @@ impl Daemon {
                         key: evidence_key.as_ref(),
                     },
                     wrapped: rec.wrapped,
+                    detected: rec.detected,
                 },
                 cfg.session.resume_programs,
                 &resume_rules,
                 true,
+                cfg.session.resume_detect_foreground,
             );
             let (rule, dir_restricted, pin_exe) = match trust {
                 TrustVerdict::Trusted {
@@ -677,22 +694,34 @@ impl Daemon {
             } else {
                 Vec::new()
             };
+            let final_argv = program_resume::sanitize_record_argv(
+                &sanitized_argv,
+                rec.detected,
+                matched_rule,
+                true,
+            );
+            if !program_resume::validate_argv(&final_argv) {
+                skip("invalid_argv");
+                plans.push(None);
+                continue;
+            }
+            let final_env = program_resume::filter_record_env(&rec.env, matched_rule);
             rec.attempted = true;
             marked_attempted = true;
-            let title = rec
-                .argv
+            let title = final_argv
                 .first()
                 .map(|a| program_resume::escape_display(a.rsplit('/').next().unwrap_or(a)))
                 .unwrap_or_else(|| "shell".into());
             plans.push(Some(PlannedResume {
                 spec: ResumeExecSpec {
-                    argv: rec.argv.clone(),
+                    argv: final_argv,
                     // Entered by the helper itself, after the shell's startup files (which may
                     // change directory) ran.
                     cwd: spec_cwd,
                     require_cwd,
                     cwd_id,
                     exe_dirs,
+                    env: final_env,
                 },
                 cwd: resolved_cwd,
                 first_process: rec.first_process,
@@ -768,15 +797,21 @@ impl Daemon {
                                 // holds the terminal and nobody typed (see `pending_input`). A
                                 // leading space keeps it out of history where configured; only
                                 // the helper's path and the ticket are typed, never `argv`.
-                                let line = format!(
-                                    " {} --exec-resume {}\r",
-                                    shell::shell_quote(&exe.display().to_string()),
-                                    ticket,
-                                );
-                                pane.state.lock().pending_input = Some((
-                                    Instant::now() + Duration::from_millis(2500),
-                                    line.into_bytes(),
-                                ));
+                                if let Ok(quoted_exe) = shell::try_quote_for_shell(
+                                    &shell_prog,
+                                    &exe.display().to_string(),
+                                ) {
+                                    let line = format!(" {quoted_exe} --exec-resume {ticket}\r");
+                                    pane.state.lock().pending_input = Some((
+                                        Instant::now() + Duration::from_millis(2500),
+                                        line.into_bytes(),
+                                    ));
+                                } else {
+                                    self.resume_tickets.lock().retain(|t| t.pane != p.id);
+                                    log::warn!(
+                                        "pane {id}: cannot quote resume helper for {shell_prog}"
+                                    );
+                                }
                             }
                             continue;
                         }
@@ -888,15 +923,19 @@ impl Daemon {
                                 _ => d.resume.clone(),
                             });
                         if let (Some(cmd), Some(pane)) = (resume, self.pane(id)) {
-                            let line = cmd
+                            if let Ok(quoted) = cmd
                                 .iter()
-                                .map(|a| shell::shell_quote(a))
-                                .collect::<Vec<_>>()
-                                .join(" ");
-                            pane.state.lock().pending_input = Some((
-                                Instant::now() + Duration::from_millis(2500),
-                                format!("{line}\r").into_bytes(),
-                            ));
+                                .map(|a| shell::try_quote_for_shell(&shell_prog, a))
+                                .collect::<Result<Vec<_>, _>>()
+                            {
+                                let line = quoted.join(" ");
+                                pane.state.lock().pending_input = Some((
+                                    Instant::now() + Duration::from_millis(2500),
+                                    format!("{line}\r").into_bytes(),
+                                ));
+                            } else {
+                                log::warn!("pane {id}: agent resume command contains NUL byte");
+                            }
                         }
                     }
                 }

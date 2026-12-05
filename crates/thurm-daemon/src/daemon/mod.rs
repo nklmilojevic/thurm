@@ -2265,6 +2265,7 @@ pub(super) fn resume_records_weight(list: &[thurm_proto::PaneResumeRecords]) -> 
             256 + r.process_name.len()
                 + r.cwd.as_ref().map_or(0, String::len)
                 + r.argv.iter().map(|a| a.len() + 8).sum::<usize>()
+                + r.env_keys.iter().map(|k| k.len() + 4).sum::<usize>()
         })
         .sum::<usize>()
         .max(256)
@@ -3810,6 +3811,7 @@ impl Daemon {
             }
             cfg.session.resume_programs != prev.session.resume_programs
                 || cfg.session.resume_default_rules != prev.session.resume_default_rules
+                || cfg.session.resume_detect_foreground != prev.session.resume_detect_foreground
                 || cfg.session.resume_rules != prev.session.resume_rules
         };
         *self.engine.write() = EngineConfig::from_config(&cfg, self.dark.load(Ordering::Relaxed));
@@ -3826,6 +3828,9 @@ impl Daemon {
             let mut st = pane.state.lock();
             st.term.set_config(engine.clone());
             st.agent.titles = session_titles;
+            if resume_changed {
+                st.resume.clear_foreground_probe();
+            }
             drop(st);
         }
         if resume_changed {

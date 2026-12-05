@@ -10,7 +10,9 @@ use thurm_proto::ResumeRecordInfo;
 use crate::persist::{self, SavedProgramResume};
 use crate::procinfo;
 
-use super::trust::{interpreter_script, is_interpreter};
+use super::trust::{
+    interpreter_script, is_interpreter, launch_args_start, matching_rule, process_matches_command,
+};
 use super::*;
 
 /// Maximum replay timestamps remembered per pane (independent of the record count).
@@ -321,14 +323,139 @@ pub struct ResumeRecord {
     pub exited_at_ms: Option<u64>,
     /// Monotonic counter so ties prefer the most recently reported record.
     pub order: u64,
+    /// Allowlisted environment variables captured at accept/detect time.
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// True when synthesized from live foreground process detection (`detect = true`).
+    #[serde(default)]
+    pub detected: bool,
+}
+
+/// Sanitizes `argv` according to `rule` (stripping `drop_flags`/`drop_value_flags`/`keep_flags`,
+/// and optionally applying `replace_flags`).
+pub fn sanitize_record_argv(
+    argv: &[String],
+    detected: bool,
+    rule: Option<&ResumeRule>,
+    apply_replacements: bool,
+) -> Vec<String> {
+    let Some(r) = rule else {
+        return argv.to_vec();
+    };
+    if detected {
+        let after_prog = argv.get(1..).unwrap_or(&[]);
+        let raw_args = if !r.resume_args.is_empty() && after_prog.starts_with(&r.resume_args) {
+            &after_prog[r.resume_args.len()..]
+        } else {
+            after_prog
+        };
+        r.synthesize_detected_argv(raw_args, apply_replacements)
+    } else {
+        r.rewrite_osc_argv(argv, apply_replacements)
+    }
+}
+
+/// Filters captured `env` against `rule`'s `env_allowlist` (returns empty if no rule matches).
+pub fn filter_record_env(
+    env: &[(String, String)],
+    rule: Option<&ResumeRule>,
+) -> Vec<(String, String)> {
+    let Some(r) = rule else {
+        return Vec::new();
+    };
+    thurm_config::filter_allowed_env(
+        &r.env_allowlist,
+        env.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+}
+
+fn capture_allowed_env(pid: u32, rule: Option<&ResumeRule>) -> Vec<(String, String)> {
+    let Some(r) = rule.filter(|r| !r.env_allowlist.is_empty()) else {
+        return Vec::new();
+    };
+    let Some(vars) = procinfo::env_vars(pid) else {
+        return Vec::new();
+    };
+    thurm_config::filter_allowed_env(&r.env_allowlist, vars)
+}
+
+/// Fast in-memory check for whether a foreground process could match any enabled `detect = true` rule.
+pub fn has_detect_candidate(rules: &[ResumeRule], executable: &str, argv: &[String]) -> bool {
+    let exe_base = thurm_config::executable_name(executable);
+    let interp = is_interpreter(exe_base);
+    let arg0_base = argv.first().map(|a| thurm_config::executable_name(a));
+    rules.iter().any(|r| {
+        if !r.enabled || !r.detect || r.command.is_empty() {
+            return false;
+        }
+        let want_base = thurm_config::executable_name(&r.command[0]);
+        exe_base == want_base || interp || arg0_base == Some(want_base)
+    })
+}
+
+/// Inspects a live foreground process (`pid`) outside the pane lock and synthesizes a
+/// `ResumeRecord` if it matches an enabled `detect = true` rule and is not wrapped.
+pub fn detect_foreground_process(
+    pid: u32,
+    pane: &PaneContext,
+    rules: &[ResumeRule],
+) -> Option<ResumeRecord> {
+    if is_root() {
+        return None;
+    }
+    let owner = inspect_owner(pid, pane).ok()?;
+    if owner.wrapped {
+        return None;
+    }
+    let rule = rules.iter().find(|r| {
+        r.enabled
+            && r.detect
+            && !r.command.is_empty()
+            && process_matches_command(
+                &r.command[0],
+                &owner.process_exe,
+                owner.process_argv.first().map(String::as_str),
+                owner.script_target.as_deref(),
+            )
+    })?;
+    let start = launch_args_start(&owner.process_exe, &owner.process_argv);
+    let raw_args = owner.process_argv.get(start..).unwrap_or(&[]);
+    let argv = rule.synthesize_detected_argv(raw_args, false);
+    if !validate_argv(&argv) {
+        return None;
+    }
+    let env = capture_allowed_env(owner.pid, Some(rule));
+    Some(ResumeRecord {
+        pid: owner.pid,
+        birth: owner.birth,
+        reported_at: persist::now_secs(),
+        argv,
+        cwd: owner.process_cwd,
+        cwd_from_report: false,
+        first_process: owner.first_process,
+        uid: owner.uid,
+        process_name: owner.process_name,
+        process_exe: owner.process_exe,
+        process_argv: owner.process_argv,
+        script_target: owner.script_target,
+        ancestors: owner.ancestors,
+        wrapped: owner.wrapped,
+        exited_at_ms: None,
+        order: 0,
+        env,
+        detected: true,
+    })
 }
 
 impl ResumeRecord {
     /// The record as saved in `session.json`, with only what `rules` need of its launch to
     /// re-check trust on restore (see [`launch_evidence`]), flag values digested with `key`.
     pub fn to_saved(&self, rules: &[ResumeRule], key: &[u8; 32]) -> SavedProgramResume {
+        let matched = matching_rule(&self.argv, self.detected, rules);
+        let argv = sanitize_record_argv(&self.argv, self.detected, matched, false);
+        let env = filter_record_env(&self.env, matched);
         SavedProgramResume {
-            argv: self.argv.clone(),
+            argv: argv.clone(),
             cwd: self.cwd.clone(),
             cwd_from_report: self.cwd_from_report,
             first_process: self.first_process,
@@ -340,7 +467,7 @@ impl ResumeRecord {
                 let mut launch = launch_evidence(
                     &self.process_exe,
                     &self.process_argv,
-                    &self.argv,
+                    &argv,
                     rules,
                     key,
                 );
@@ -349,6 +476,8 @@ impl ResumeRecord {
             }),
             wrapped: self.wrapped,
             attempted: false,
+            env,
+            detected: self.detected,
         }
     }
 }
@@ -374,6 +503,9 @@ pub struct ProgramResumeState {
     /// `(pid, birth)` of the record [`Self::chosen_for_save`] last picked (`None` when it
     /// picked none): a repeated report that changes the pick is still worth saving.
     pub(super) saved_winner: Option<(u32, u64)>,
+    /// Last foreground `(pid, argv)` probed by the monitor, to avoid redundant `/proc` or `sysctl`
+    /// inspections while the foreground process has not changed.
+    last_fg_probe: Option<(u32, Vec<String>)>,
 }
 
 impl ProgramResumeState {
@@ -384,6 +516,7 @@ impl ProgramResumeState {
             last_times: HashMap::new(),
             next_order: 1,
             saved_winner: None,
+            last_fg_probe: None,
         }
     }
 
@@ -423,9 +556,60 @@ impl ProgramResumeState {
         self.next_order = h.next_order.max(1);
     }
 
+    /// Whether `(fg_pid, fg_argv)` should be inspected by foreground detection (`detect = true`).
+    /// Skips if an OSC 7577 record already exists for `fg_pid` or if we already probed the same
+    /// `(fg_pid, fg_argv)`.
+    pub fn needs_foreground_probe(&self, fg_pid: u32, fg_argv: &[String]) -> bool {
+        if self
+            .records
+            .iter()
+            .any(|r| r.pid == fg_pid && !r.detected)
+        {
+            return false;
+        }
+        !self
+            .last_fg_probe
+            .as_ref()
+            .is_some_and(|(p, a)| *p == fg_pid && a == fg_argv)
+    }
+
+    pub fn mark_foreground_probed(&mut self, fg_pid: u32, fg_argv: Vec<String>) {
+        self.last_fg_probe = Some((fg_pid, fg_argv));
+    }
+
+    pub fn clear_foreground_probe(&mut self) {
+        self.last_fg_probe = None;
+    }
+
+    /// Inserts or updates a foreground-detected record (`detected = true`), never overwriting an
+    /// existing OSC 7577 record for the same `pid`.
+    pub fn upsert_detected(
+        &mut self,
+        mut rec: ResumeRecord,
+        foreground_pgrp: Option<u32>,
+    ) -> bool {
+        if self
+            .records
+            .iter()
+            .any(|r| r.pid == rec.pid && !r.detected)
+        {
+            return false;
+        }
+        rec.detected = true;
+        rec.order = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        self.accept(rec, foreground_pgrp)
+    }
+
     /// Processes a raw OSC 7577 report for this pane. Returns `true` if the stored records
     /// changed in a way worth persisting (a repeated identical report returns `false`).
-    pub fn handle_report(&mut self, body: &[u8], total_len: usize, pane: &PaneContext) -> bool {
+    pub fn handle_report(
+        &mut self,
+        body: &[u8],
+        total_len: usize,
+        pane: &PaneContext,
+        rules: &[ResumeRule],
+    ) -> bool {
         if is_root() {
             return false;
         }
@@ -480,13 +664,16 @@ impl ProgramResumeState {
                         Some(dir) => (Some(dir), true),
                         None => (owner.process_cwd.clone(), false),
                     };
+                    let matched = matching_rule(&argv, false, rules);
+                    let sanitized_argv = sanitize_record_argv(&argv, false, matched, false);
+                    let env = capture_allowed_env(owner.pid, matched);
                     let order = self.next_order;
                     self.next_order = self.next_order.saturating_add(1);
                     let rec = ResumeRecord {
                         pid: owner.pid,
                         birth: owner.birth,
                         reported_at: parsed.time,
-                        argv,
+                        argv: sanitized_argv,
                         cwd: resolved_cwd,
                         cwd_from_report,
                         first_process: owner.first_process,
@@ -499,6 +686,8 @@ impl ProgramResumeState {
                         wrapped: owner.wrapped,
                         exited_at_ms: None,
                         order,
+                        env,
+                        detected: false,
                     };
                     self.accept(rec, pane.foreground_pgrp)
                 }
@@ -646,31 +835,45 @@ impl ProgramResumeState {
         foreground_pgrp: Option<u32>,
         mode: ResumeProgramsMode,
         rules: &[ResumeRule],
+        detect_foreground: bool,
     ) -> Vec<ResumeRecordInfo> {
         let chosen_pid = self.chosen(foreground_pgrp).map(|r| r.pid);
         self.records
             .iter()
             .map(|r| {
+                let matched = matching_rule(&r.argv, r.detected, rules);
+                let argv_sanitized = sanitize_record_argv(&r.argv, r.detected, matched, false);
                 let trust = evaluate_trust(
                     &TrustSubject {
-                        argv: &r.argv,
+                        argv: &argv_sanitized,
                         cwd: r.cwd.as_deref(),
                         process_exe: &r.process_exe,
                         launch: Launch::Live(&r.process_argv),
                         wrapped: r.wrapped,
+                        detected: r.detected,
                     },
                     mode,
                     rules,
                     false,
+                    detect_foreground,
                 );
                 let (trusted, rule, untrusted_reason) = match trust {
                     TrustVerdict::Trusted { rule, .. } => (true, rule, None),
                     TrustVerdict::Untrusted(reason) => (false, None, Some(reason.to_owned())),
                 };
+                let display_argv = if trusted {
+                    sanitize_record_argv(&argv_sanitized, r.detected, matched, true)
+                } else {
+                    argv_sanitized
+                };
+                let env_keys = filter_record_env(&r.env, matched)
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect();
                 ResumeRecordInfo {
                     pid: r.pid,
                     process_name: r.process_name.clone(),
-                    argv: r.argv.clone(),
+                    argv: display_argv,
                     cwd: r.cwd.clone(),
                     cwd_from_report: r.cwd_from_report,
                     first_process: r.first_process,
@@ -679,6 +882,8 @@ impl ProgramResumeState {
                     trusted,
                     rule,
                     untrusted_reason,
+                    detected: r.detected,
+                    env_keys,
                 }
             })
             .collect()
@@ -690,23 +895,28 @@ impl ProgramResumeState {
         foreground_pgrp: Option<u32>,
         mode: ResumeProgramsMode,
         rules: &[ResumeRule],
+        detect_foreground: bool,
     ) -> Option<SavedProgramResume> {
         self.saved_winner = self.chosen(foreground_pgrp).map(|r| (r.pid, r.birth));
         if mode == ResumeProgramsMode::Off || is_root() {
             return None;
         }
         let chosen = self.chosen(foreground_pgrp)?;
+        let matched = matching_rule(&chosen.argv, chosen.detected, rules);
+        let argv_sanitized = sanitize_record_argv(&chosen.argv, chosen.detected, matched, false);
         let trust = evaluate_trust(
             &TrustSubject {
-                argv: &chosen.argv,
+                argv: &argv_sanitized,
                 cwd: chosen.cwd.as_deref(),
                 process_exe: &chosen.process_exe,
                 launch: Launch::Live(&chosen.process_argv),
                 wrapped: chosen.wrapped,
+                detected: chosen.detected,
             },
             mode,
             rules,
             false,
+            detect_foreground,
         );
         match trust {
             // Without the key, the evidence restore needs cannot be saved: nothing is.

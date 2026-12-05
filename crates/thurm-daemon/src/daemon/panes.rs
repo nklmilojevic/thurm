@@ -774,14 +774,20 @@ impl Daemon {
         if events.is_empty() {
             return;
         }
-        let (cfg, configured_shell) = {
+        let (cfg, configured_shell, resume_rules) = {
             let c = self.config.read();
-            let shell = events
+            let has_resume = events
                 .iter()
-                .any(|e| matches!(e, TermEvent::ProgramResume { .. }))
+                .any(|e| matches!(e, TermEvent::ProgramResume { .. }));
+            let shell = has_resume
                 .then(|| c.terminal.shell.as_ref().and_then(|s| s.first()).cloned())
                 .flatten();
-            (c.notifications.clone(), shell)
+            let rules = if has_resume {
+                c.resume_rules()
+            } else {
+                Vec::new()
+            };
+            (c.notifications.clone(), shell, rules)
         };
         enum TermBroadcast {
             Event(Box<Outgoing>),
@@ -994,7 +1000,10 @@ impl Daemon {
                                 configured_shell.as_deref(),
                             ),
                         };
-                        if !st.closed && st.resume.handle_report(&body, total_len, &ctx) && !quiet {
+                        if !st.closed
+                            && st.resume.handle_report(&body, total_len, &ctx, &resume_rules)
+                            && !quiet
+                        {
                             resume_changed = true;
                         }
                     }

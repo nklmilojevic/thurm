@@ -218,8 +218,12 @@ resume_agents = true
 # Re-run programs that reported a resume command with OSC 7577: "rules" (only commands matching
 # a trust rule), "all" (any verified report from an unwrapped process), or "off".
 resume_programs = "rules"
-# Include Thurm's built-in trust rules for OSC 7577 program resume (claude, codex, opencode, pi, agy).
+# Include Thurm's built-in trust rules for OSC 7577 program resume (claude, codex, gemini,
+# opencode, aider, pi, agy, nvim, vim, htop, btop, lazygit, ssh).
 resume_default_rules = true
+# Allow resuming programs whose resume rule sets `detect = true` from their live foreground
+# process when they did not emit an OSC 7577 report.
+resume_detect_foreground = true
 # Exit the daemon this many seconds after the last pane closed (0 = never).
 daemon_idle_exit_secs = 0
 
@@ -230,6 +234,12 @@ daemon_idle_exit_secs = 0
 # command = ["mytool", "resume", "<id>"]
 # dirs = ["~/code"]                 # optional: restrict where the program may resume
 # match_process = true              # require the owning process to match command[0]
+# drop_flags = ["--yolo"]           # strip dangerous or unwanted flags on resume
+# drop_value_flags = ["--token"]    # strip flag and its value (`--flag val` or `--flag=val`)
+# keep_flags = ["--model"]          # optional allowlist: keep only these extra flags
+# env_allowlist = ["LC_*"]          # bounded env vars / prefixes to preserve on resume
+# detect = false                    # also detect live foreground process without OSC 7577
+# resume_args = ["--continue"]      # extra args when resumed via foreground detection
 
 [security]
 # Enable Secure Keyboard Entry while a password prompt is detected (echo off).

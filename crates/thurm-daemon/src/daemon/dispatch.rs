@@ -1940,9 +1940,13 @@ impl Daemon {
                 if !client.is_local_cli() {
                     return Err("not allowed".into());
                 }
-                let (mode, rules) = {
+                let (mode, rules, detect_foreground) = {
                     let cfg = self.config.read();
-                    (cfg.session.resume_programs, cfg.resume_rules())
+                    (
+                        cfg.session.resume_programs,
+                        cfg.resume_rules(),
+                        cfg.session.resume_detect_foreground,
+                    )
                 };
                 let targets: Vec<Arc<Pane>> = match pane {
                     Some(id) => vec![self.pane(id).ok_or_else(|| format!("unknown pane {id}"))?],
@@ -1958,7 +1962,12 @@ impl Daemon {
                 for p in targets {
                     let records = {
                         let st = p.state.lock();
-                        st.resume.inspect(st.pty.foreground_pgrp(), mode, &rules)
+                        st.resume.inspect(
+                            st.pty.foreground_pgrp(),
+                            mode,
+                            &rules,
+                            detect_foreground,
+                        )
                     };
                     let entry = thurm_proto::PaneResumeRecords {
                         pane: p.id,

@@ -36,18 +36,21 @@ mod trust;
 
 #[allow(unused_imports)]
 pub use detect::{
-    OwnerSnapshot, PaneContext, ProgramResumeState, ResumeHandoff, ResumeRecord, inspect_owner,
+    OwnerSnapshot, PaneContext, ProgramResumeState, ResumeHandoff, ResumeRecord,
+    detect_foreground_process, filter_record_env, has_detect_candidate, inspect_owner,
+    sanitize_record_argv,
 };
 #[allow(unused_imports)]
 pub use parse::{ParseOutcome, ParsedReport, ReportKind, parse_report};
 #[allow(unused_imports)]
 pub use restore::{
     ResumeExecSpec, TICKET_TTL, dir_identity, exec_resume, generate_ticket, is_ticket, pin_dirs,
-    saved_pin_dirs, shell_supports_job_resume, ticket_eq,
+    saved_pin_dirs, shell_supports_job_resume, ticket_eq, validate_exec_env,
 };
 #[allow(unused_imports)]
 pub use trust::{
-    Launch, TrustSubject, TrustVerdict, digest_value, evaluate_trust, evidence_key, launch_evidence,
+    Launch, TrustSubject, TrustVerdict, digest_value, evaluate_trust, evidence_key,
+    launch_evidence, matching_rule,
 };
 
 use parse::{has_control_char, has_control_char_char, is_invisible_format};

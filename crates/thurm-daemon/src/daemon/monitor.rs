@@ -29,7 +29,17 @@ impl Daemon {
                     .lock()
                     .retain(|(_, at)| at.elapsed() < TEARDOWN_GRACE);
             }
-            let (idle_after, interval, detect, ai_cfg, programs) = {
+            let (
+                idle_after,
+                interval,
+                detect,
+                ai_cfg,
+                programs,
+                resume_mode,
+                resume_detect_fg,
+                resume_rules,
+                configured_shell,
+            ) = {
                 let c = self.config.read();
                 (
                     Duration::from_millis(c.agents.idle_after_ms),
@@ -37,10 +47,30 @@ impl Daemon {
                     c.agents.detect,
                     c.ai.clone(),
                     c.programs.clone(),
+                    c.session.resume_programs,
+                    c.session.resume_detect_foreground,
+                    c.resume_rules(),
+                    c.terminal.shell.as_ref().and_then(|s| s.first()).cloned(),
                 )
             };
             let defs = self.agent_defs.read().clone();
             let program_defs = self.program_defs.read().clone();
+            let can_detect_fg = resume_mode != thurm_config::ResumeProgramsMode::Off
+                && resume_detect_fg
+                && !program_resume::is_root()
+                && resume_rules.iter().any(|r| r.enabled && r.detect);
+            let trusted_shells = if can_detect_fg {
+                program_resume::PaneContext::resolve_trusted_shells(configured_shell.as_deref())
+            } else {
+                Vec::new()
+            };
+            struct FgProbe {
+                pane: Arc<Pane>,
+                fg_pid: u32,
+                fg_pgrp: u32,
+                ctx: program_resume::PaneContext,
+            }
+            let mut fg_probes: Vec<FgProbe> = Vec::new();
             let mut resume_expired = false;
             let resume_now_ms = program_resume::monotonic_ms();
             let daemon_stopping = self.stopping.load(Ordering::Relaxed);
@@ -230,6 +260,39 @@ impl Daemon {
                         };
                     st.shell_title = raw_shell_title(&st);
                     st.info.title = pane_title(&st, fg.as_ref());
+                    if !daemon_stopping
+                        && can_detect_fg
+                        && let Some(ref proc_info) = fg
+                        && let Some(fg_pgrp) = st.pty.foreground_pgrp()
+                        && !procinfo::is_shell(&proc_info.name)
+                    {
+                        let exe = executable.as_deref().unwrap_or("");
+                        if st.resume.needs_foreground_probe(proc_info.pid, &proc_info.argv)
+                            && program_resume::has_detect_candidate(
+                                &resume_rules,
+                                exe,
+                                &proc_info.argv,
+                            )
+                        {
+                            st.resume
+                                .mark_foreground_probed(proc_info.pid, proc_info.argv.clone());
+                            fg_probes.push(FgProbe {
+                                pane: pane.clone(),
+                                fg_pid: proc_info.pid,
+                                fg_pgrp,
+                                ctx: program_resume::PaneContext {
+                                    leader: st.pty.live_leader(),
+                                    tty_rdev: st.pty.slave_rdev(),
+                                    tty_session: st.pty.terminal_session(),
+                                    foreground_pgrp: Some(fg_pgrp),
+                                    has_explicit_command: st.command.is_some(),
+                                    trusted_shells: trusted_shells.clone(),
+                                },
+                            });
+                        }
+                    } else {
+                        st.resume.clear_foreground_probe();
+                    }
                     st.info.foreground = fg;
                     self.type_pending_input(&pane, &mut st);
                     // idle_ms changes every tick; only report it along with other changes, or
@@ -280,6 +343,21 @@ impl Daemon {
                     spool.purge_expired(Instant::now());
                 }
             }
+            let mut resume_detected_changed = false;
+            for probe in fg_probes {
+                if let Some(rec) =
+                    program_resume::detect_foreground_process(probe.fg_pid, &probe.ctx, &resume_rules)
+                {
+                    let mut st = probe.pane.state.lock();
+                    if !st.closed
+                        && st.info.alive
+                        && st.pty.foreground_pgrp() == Some(probe.fg_pgrp)
+                        && st.resume.upsert_detected(rec, Some(probe.fg_pgrp))
+                    {
+                        resume_detected_changed = true;
+                    }
+                }
+            }
             let resume_due = self.resume_save_due.swap(false, Ordering::Relaxed);
             let now = Instant::now();
             self.sweep_expired_undo_quarantine_at(now);
@@ -293,7 +371,7 @@ impl Daemon {
             if self.todo_save_pending.load(Ordering::Acquire) {
                 self.schedule_todo_save();
             }
-            if self.store.is_some() && (resume_expired || resume_due) {
+            if self.store.is_some() && (resume_expired || resume_due || resume_detected_changed) {
                 // A record came or went: saved now, and again a second later if that fails.
                 self.schedule_save(true);
                 last_save = Instant::now();

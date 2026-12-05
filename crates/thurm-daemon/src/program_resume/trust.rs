@@ -23,6 +23,9 @@ pub struct TrustSubject<'a> {
     pub process_exe: &'a str,
     pub launch: Launch<'a>,
     pub wrapped: bool,
+    /// True when synthesized from live foreground process detection (`detect = true`) rather than
+    /// an OSC 7577 report.
+    pub detected: bool,
 }
 
 /// The owner's launch command line, as trust rules see it.
@@ -53,7 +56,7 @@ pub enum TrustVerdict {
     Untrusted(&'static str),
 }
 
-/// Evaluates whether a resume record is trusted under `mode` and `rules`.
+/// Evaluates whether a resume record is trusted under `mode`, `rules`, and `detect_foreground`.
 /// When `verify_fs` is `true` (right before restore), `<under:DIR>` and `dirs` also canonicalize
 /// existing filesystem paths to block symlink escapes.
 pub fn evaluate_trust(
@@ -61,10 +64,12 @@ pub fn evaluate_trust(
     mode: ResumeProgramsMode,
     rules: &[ResumeRule],
     verify_fs: bool,
+    detect_foreground: bool,
 ) -> TrustVerdict {
-    evaluate_trust_with_root(subject, mode, rules, verify_fs, is_root())
+    evaluate_trust_with_options(subject, mode, rules, verify_fs, is_root(), detect_foreground)
 }
 
+#[cfg(test)]
 pub(super) fn evaluate_trust_with_root(
     subject: &TrustSubject<'_>,
     mode: ResumeProgramsMode,
@@ -72,15 +77,36 @@ pub(super) fn evaluate_trust_with_root(
     verify_fs: bool,
     running_as_root: bool,
 ) -> TrustVerdict {
+    evaluate_trust_with_options(
+        subject,
+        mode,
+        rules,
+        verify_fs,
+        running_as_root,
+        true,
+    )
+}
+
+pub(super) fn evaluate_trust_with_options(
+    subject: &TrustSubject<'_>,
+    mode: ResumeProgramsMode,
+    rules: &[ResumeRule],
+    verify_fs: bool,
+    running_as_root: bool,
+    detect_foreground: bool,
+) -> TrustVerdict {
     if running_as_root {
         return TrustVerdict::Untrusted("running_as_root");
     }
     if !validate_argv(subject.argv) {
         return TrustVerdict::Untrusted("invalid_argv");
     }
+    if subject.detected && !detect_foreground {
+        return TrustVerdict::Untrusted("detect_disabled");
+    }
     match mode {
         ResumeProgramsMode::Off => TrustVerdict::Untrusted("program_resume_off"),
-        ResumeProgramsMode::All => {
+        ResumeProgramsMode::All if !subject.detected => {
             if subject.wrapped {
                 TrustVerdict::Untrusted("wrapped")
             } else {
@@ -91,10 +117,13 @@ pub(super) fn evaluate_trust_with_root(
                 }
             }
         }
-        ResumeProgramsMode::Rules => {
+        ResumeProgramsMode::Rules | ResumeProgramsMode::All => {
             let mut best_reason: Option<&'static str> = None;
             for rule in rules {
                 if !rule.enabled || rule.command.is_empty() {
+                    continue;
+                }
+                if subject.detected && !rule.detect {
                     continue;
                 }
                 if rule.command[0] != subject.argv[0] {
@@ -163,17 +192,33 @@ fn evaluate_rule(
             return Err("program_differs");
         }
     }
-    if subject.argv.len() < rule.command.len() {
+    if subject.detected && !rule.detect {
         return Err("no_rule");
     }
-    for (pat, actual) in rule.command.iter().zip(subject.argv.iter()) {
-        if !match_element(pat, actual, verify_fs) {
+    let allowed = rule.all_checked_flags();
+    let reported = if subject.detected {
+        if subject.argv.first() != rule.command.first() {
             return Err("no_rule");
         }
-    }
-    let extra = &subject.argv[rule.command.len()..];
-    let allowed = rule.all_checked_flags();
-    let reported = parse_reported_flags(extra, &allowed)?;
+        let after_prog = &subject.argv[1..];
+        let extra = if !rule.resume_args.is_empty() && after_prog.starts_with(&rule.resume_args) {
+            &after_prog[rule.resume_args.len()..]
+        } else {
+            after_prog
+        };
+        extract_detected_flags(extra, &allowed)
+    } else {
+        if subject.argv.len() < rule.command.len() {
+            return Err("no_rule");
+        }
+        for (pat, actual) in rule.command.iter().zip(subject.argv.iter()) {
+            if !match_element(pat, actual, verify_fs) {
+                return Err("no_rule");
+            }
+        }
+        let extra = &subject.argv[rule.command.len()..];
+        parse_reported_flags(extra, &allowed)?
+    };
     // A relative path in a flag that names a file (`--settings ./s.json`) is only the same
     // file in the directory the program was launched in, which nothing records: the same text
     // proves nothing, so such a report isn't trusted.
@@ -1040,6 +1085,37 @@ fn known_interpreter_marker(want: &str, script: &str) -> bool {
     }
 }
 
+/// Finds the first enabled rule matching `argv` (full `command` prefix match, or fallback to
+/// `command[0]` when `detected` is false so `drop_flags` still sanitize untrusted records).
+pub fn matching_rule<'a>(
+    argv: &[String],
+    detected: bool,
+    rules: &'a [ResumeRule],
+) -> Option<&'a ResumeRule> {
+    let prog = argv.first()?;
+    if detected {
+        return rules
+            .iter()
+            .find(|r| r.enabled && r.detect && r.command.first() == Some(prog));
+    }
+    rules
+        .iter()
+        .find(|r| {
+            r.enabled
+                && !r.command.is_empty()
+                && argv.len() >= r.command.len()
+                && r.command
+                    .iter()
+                    .zip(argv.iter())
+                    .all(|(pat, actual)| match_element(pat, actual, false))
+        })
+        .or_else(|| {
+            rules
+                .iter()
+                .find(|r| r.enabled && r.command.first() == Some(prog))
+        })
+}
+
 /// Strictly parses extra reported flags against `allowed`. Rejects positional args, `--`,
 /// unlisted flags, or wrong value counts.
 pub(super) fn parse_reported_flags(
@@ -1053,7 +1129,7 @@ pub(super) fn parse_reported_flags(
         if tok == "--" || !tok.starts_with('-') || tok == "-" {
             return Err("flag_not_listed");
         }
-        let (flag, inline_val) = split_flag(tok, allowed);
+        let (flag, inline_val) = thurm_config::split_flag_token(tok, allowed);
         let Some(&arity) = allowed.get(flag) else {
             return Err("flag_not_listed");
         };
@@ -1102,7 +1178,7 @@ pub(super) fn parse_reported_flags(
 
 /// Where an owner's own arguments start in its launch `argv`: after an interpreter's script
 /// (none at all when it ran no script file Thurm can find).
-fn launch_args_start(process_exe: &str, process_argv: &[String]) -> usize {
+pub(super) fn launch_args_start(process_exe: &str, process_argv: &[String]) -> usize {
     let interpreted = is_interpreter(thurm_config::executable_name(process_exe))
         || process_argv
             .first()
@@ -1114,6 +1190,15 @@ fn launch_args_start(process_exe: &str, process_argv: &[String]) -> usize {
     }
 }
 
+/// Extracts occurrences of `allowed` flags from a detected foreground process's argument slice
+/// (stops at `--`, skips positional arguments).
+fn extract_detected_flags(
+    args: &[String],
+    allowed: &BTreeMap<String, FlagArity>,
+) -> Vec<(String, Vec<String>)> {
+    extract_flags_from_slice(args, 0, allowed)
+}
+
 /// Occurrences of the listed flags on the owning process's launch `argv`, in order, each with
 /// its values (empty for a flag without one).
 pub(super) fn extract_launch_flags(
@@ -1121,10 +1206,18 @@ pub(super) fn extract_launch_flags(
     process_argv: &[String],
     allowed: &BTreeMap<String, FlagArity>,
 ) -> Vec<(String, Vec<String>)> {
+    let start = launch_args_start(process_exe, process_argv);
+    extract_flags_from_slice(process_argv, start, allowed)
+}
+
+fn extract_flags_from_slice(
+    argv: &[String],
+    mut i: usize,
+    allowed: &BTreeMap<String, FlagArity>,
+) -> Vec<(String, Vec<String>)> {
     let mut out = Vec::new();
-    let mut i = launch_args_start(process_exe, process_argv);
-    while i < process_argv.len() {
-        let tok = &process_argv[i];
+    while i < argv.len() {
+        let tok = &argv[i];
         if tok == "--" {
             break;
         }
@@ -1132,7 +1225,7 @@ pub(super) fn extract_launch_flags(
         if !tok.starts_with('-') || tok == "-" {
             continue;
         }
-        let (flag, inline_val) = split_flag(tok, allowed);
+        let (flag, inline_val) = thurm_config::split_flag_token(tok, allowed);
         let Some(&arity) = allowed.get(flag) else {
             continue;
         };
@@ -1142,14 +1235,14 @@ pub(super) fn extract_launch_flags(
             (FlagArity::None, None) => {}
             (_, Some(v)) => vals.push(v.to_owned()),
             (FlagArity::One, None) => {
-                let Some(v) = process_argv.get(i) else {
+                let Some(v) = argv.get(i) else {
                     continue;
                 };
                 i += 1;
                 vals.push(v.clone());
             }
             (FlagArity::Optional, None) => {
-                if let Some(v) = process_argv.get(i)
+                if let Some(v) = argv.get(i)
                     && !v.starts_with('-')
                 {
                     i += 1;
@@ -1157,7 +1250,7 @@ pub(super) fn extract_launch_flags(
                 }
             }
             (FlagArity::Many, None) => {
-                while let Some(v) = process_argv.get(i) {
+                while let Some(v) = argv.get(i) {
                     if v.starts_with('-') {
                         break;
                     }
@@ -1247,28 +1340,6 @@ pub fn launch_evidence(
         script_target: None,
         flags,
     }
-}
-
-/// Splits a flag token into the flag and an inline value: `--flag=value`, or a short option
-/// glued to its value (`-sread-only`) when `allowed` lists the short option with a value.
-fn split_flag<'t>(
-    tok: &'t str,
-    allowed: &BTreeMap<String, FlagArity>,
-) -> (&'t str, Option<&'t str>) {
-    if tok.starts_with("--") {
-        if let Some((k, v)) = tok.split_once('=') {
-            return (k, Some(v));
-        }
-        return (tok, None);
-    }
-    if tok.len() > 2
-        && !allowed.contains_key(tok)
-        && let Some(short) = tok.get(..2)
-        && allowed.get(short).is_some_and(|&a| a != FlagArity::None)
-    {
-        return (short, Some(&tok[2..]));
-    }
-    (tok, None)
 }
 
 /// A keyed digest (HMAC-SHA256, hex) of a launch flag value, as saved in place of the value.

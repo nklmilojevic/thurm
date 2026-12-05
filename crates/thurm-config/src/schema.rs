@@ -507,6 +507,9 @@ pub struct SessionConfig {
     pub resume_programs: ResumeProgramsMode,
     /// Include Thurm's built-in trust rules for OSC 7577 program resume.
     pub resume_default_rules: bool,
+    /// Allow resuming programs whose rule enables foreground process detection (`detect = true`)
+    /// even when they did not emit an OSC 7577 report.
+    pub resume_detect_foreground: bool,
     /// User trust rules for OSC 7577 program resume (`[[session.resume_rules]]`).
     pub resume_rules: Vec<ResumeRule>,
     /// Exit the daemon this many seconds after the last pane closed (0 = never).
@@ -523,6 +526,7 @@ impl Default for SessionConfig {
             resume_agents: true,
             resume_programs: ResumeProgramsMode::Rules,
             resume_default_rules: true,
+            resume_detect_foreground: true,
             resume_rules: Vec::new(),
             daemon_idle_exit_secs: 0,
         }

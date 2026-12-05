@@ -1304,6 +1304,13 @@ pub struct ResumeRecordInfo {
     pub rule: Option<String>,
     /// Why this record is not currently trusted (e.g. `no_rule`, `wrapped`, `dir_not_allowed`).
     pub untrusted_reason: Option<String>,
+    /// True when synthesized from live foreground process detection (`detect = true`) rather
+    /// than an OSC 7577 escape report.
+    #[serde(default)]
+    pub detected: bool,
+    /// Names of allowlisted environment variables captured for restoration (values omitted).
+    #[serde(default)]
+    pub env_keys: Vec<String>,
 }
 
 /// A pane that had keyboard focus in a UI (the Mac app, the iOS app).

@@ -1561,3 +1561,234 @@ fn records_and_token_survive_in_place_upgrade() {
     wait_match(&c, pane, "UPGRADE_CLEARED");
     wait_records(&c, pane, "cleared after upgrade", |r| r.is_empty());
 }
+
+#[test]
+fn v2_osc_flag_rewriting_and_env_allowlist_across_restart() {
+    if running_as_root() {
+        return;
+    }
+    let Some(python) = find_shell("python3") else {
+        return;
+    };
+    let env = Env::new("resume-v2-osc");
+    let prog = env.dir.join("bin/myagent");
+    let args_out = env.dir.join("resumed-args");
+    let env_out = env.dir.join("resumed-env");
+    write_config(
+        &env,
+        &format!(
+            "[terminal]\nshell = [\"/bin/sh\"]\n\
+             [session]\nsnapshot_interval_secs = 60\nresume_programs = \"rules\"\n\
+             [[session.resume_rules]]\n\
+             name = \"myagent\"\n\
+             command = [\"{}\", \"--resume\", \"<id>\"]\n\
+             drop_flags = [\"--dangerously-skip-permissions\"]\n\
+             drop_value_flags = [\"--secret-flag\"]\n\
+             env_allowlist = [\"SAFE_CTX\", \"LC_*\", \"E2E_OSC_ARGS_OUT\", \"E2E_OSC_ENV_OUT\"]\n\
+             [session.resume_rules.flags]\n\
+             \"--model\" = \"one\"\n\
+             \"--dangerously-skip-permissions\" = \"none\"\n\
+             [session.resume_rules.preserve_flags]\n\
+             \"--permission-mode\" = \"one\"\n",
+            prog.display(),
+        ),
+    );
+    let enc = b64_argv(&[
+        &prog.display().to_string(),
+        "--resume",
+        "sess-42",
+        "--dangerously-skip-permissions",
+        "--secret-flag",
+        "top-secret",
+        "--model",
+        "opus",
+        "--permission-mode",
+        "plan",
+    ]);
+    let script = format!(
+        "#!{py}\n\
+import base64, hashlib, os, sys, time\n\
+if len(sys.argv) > 1 and sys.argv[1] == '--resume':\n    \
+    with open(os.environ['E2E_OSC_ARGS_OUT'], 'w') as f:\n        \
+        for a in sys.argv[1:]:\n            \
+            f.write(f'[{{a}}]\\n')\n    \
+    with open(os.environ['E2E_OSC_ENV_OUT'], 'w') as f:\n        \
+        f.write(f\"SAFE_CTX={{os.environ.get('SAFE_CTX', '')}}\\nSECRET_KEY={{os.environ.get('SECRET_KEY', '')}}\\nAWS_SECRET_ACCESS_KEY={{os.environ.get('AWS_SECRET_ACCESS_KEY', '')}}\\n\")\n    \
+    print('V2_OSC_RESUMED', flush=True)\n    \
+    sys.exit(0)\n\
+tok = os.environ['OSC7577_TOKEN']\n\
+body = f'pid={{os.getpid()}}:time={{int(time.time())}}:argv={enc}'\n\
+mac = hashlib.sha256(f'{{body}}:{{tok}}'.encode()).hexdigest()\n\
+sys.stdout.write(f'\\033]7577;{{body}}:mac={{mac}}\\033\\\\')\n\
+sys.stdout.flush()\n\
+print('V2_OSC_READY', flush=True)\n\
+time.sleep(60)\n",
+        py = python.display(),
+        enc = enc,
+    );
+    write_exec(&prog, &script);
+
+    let mut daemon = env.start();
+    let (c, _) = env.connect();
+    // Non-CLI client must still be refused by Request::ResumeRecords (fail closed).
+    assert!(c.request(Request::ResumeRecords { pane: None }).is_err());
+
+    let pane = create(&c, &env.dir);
+    run_line(
+        &c,
+        pane,
+        &format!(
+            "E2E_OSC_ARGS_OUT='{}' E2E_OSC_ENV_OUT='{}' SAFE_CTX=hello SECRET_KEY=never AWS_SECRET_ACCESS_KEY=aws-secret '{}' '{}' \
+             --dangerously-skip-permissions --secret-flag top-secret --model opus --permission-mode plan",
+            args_out.display(),
+            env_out.display(),
+            python.display(),
+            prog.display(),
+        ),
+    );
+    wait_match(&c, pane, "V2_OSC_READY");
+
+    let recs = wait_records(&c, pane, "v2 osc record", |r| r.len() == 1 && r[0].trusted);
+    assert!(!recs[0].detected);
+    assert_eq!(
+        recs[0].argv,
+        vec![
+            prog.display().to_string(),
+            "--resume".into(),
+            "sess-42".into(),
+            "--model".into(),
+            "opus".into(),
+            "--permission-mode".into(),
+            "plan".into(),
+        ]
+    );
+    assert!(recs[0].env_keys.contains(&"SAFE_CTX".to_owned()));
+    assert!(!recs[0].env_keys.iter().any(|k| k == "SECRET_KEY"));
+    assert!(!recs[0].env_keys.iter().any(|k| k == "AWS_SECRET_ACCESS_KEY"));
+
+    wait_snapshot(&env, "v2 osc record saved", |snap| {
+        !snap["panes"][0]["program_resume"].is_null()
+    });
+    // Plaintext env secrets must not appear in session.json.
+    let snap_text = std::fs::read_to_string(env.dir.join("state/session.json")).unwrap();
+    assert!(!snap_text.contains("SAFE_CTX"));
+    assert!(!snap_text.contains("top-secret"));
+    assert!(!snap_text.contains("dangerously-skip-permissions"));
+
+    c.request(Request::Shutdown { kill_panes: true }).unwrap();
+    daemon.wait_exit();
+    drop(c);
+
+    let _daemon2 = env.start();
+    let (c2, _) = env.connect();
+    wait_match(&c2, pane, "V2_OSC_RESUMED");
+    let got_args = std::fs::read_to_string(&args_out).unwrap();
+    assert_eq!(
+        got_args,
+        "[--resume]\n[sess-42]\n[--model]\n[opus]\n[--permission-mode]\n[plan]\n"
+    );
+    let got_env = std::fs::read_to_string(&env_out).unwrap();
+    assert!(got_env.contains("SAFE_CTX=hello\n"), "{got_env}");
+    assert!(got_env.contains("SECRET_KEY=\n"), "{got_env}");
+    assert!(got_env.contains("AWS_SECRET_ACCESS_KEY=\n"), "{got_env}");
+}
+
+#[test]
+fn v2_foreground_detection_resumes_with_resume_args_rewriting_and_env() {
+    if running_as_root() {
+        return;
+    }
+    let Some(python) = find_shell("python3") else {
+        return;
+    };
+    let env = Env::new("resume-v2-detect");
+    let prog = env.dir.join("bin/myfg");
+    let args_out = env.dir.join("fg-resumed-args");
+    let env_out = env.dir.join("fg-resumed-env");
+    write_config(
+        &env,
+        &format!(
+            "[terminal]\nshell = [\"/bin/sh\"]\n\
+             [session]\nsnapshot_interval_secs = 60\n\
+             resume_programs = \"rules\"\n\
+             resume_detect_foreground = true\n\
+             [[session.resume_rules]]\n\
+             name = \"myfg\"\n\
+             command = [\"{}\"]\n\
+             detect = true\n\
+             resume_args = [\"--continue\"]\n\
+             drop_flags = [\"--yolo\"]\n\
+             env_allowlist = [\"FG_OK\", \"E2E_FG_ARGS_OUT\", \"E2E_FG_ENV_OUT\"]\n\
+             [session.resume_rules.flags]\n\
+             \"--model\" = \"one\"\n",
+            prog.display(),
+        ),
+    );
+    let script = [
+        format!("#!{}", python.display()),
+        "import os, sys, time".into(),
+        "if len(sys.argv) > 1 and sys.argv[1] == '--continue':".into(),
+        "    with open(os.environ['E2E_FG_ARGS_OUT'], 'w') as f:".into(),
+        "        for a in sys.argv[1:]:".into(),
+        "            f.write(f'[{a}]\\n')".into(),
+        "    with open(os.environ['E2E_FG_ENV_OUT'], 'w') as f:".into(),
+        "        f.write(f\"FG_OK={os.environ.get('FG_OK', '')}\\nFG_SECRET={os.environ.get('FG_SECRET', '')}\\n\")".into(),
+        "    print('V2_FG_RESUMED', flush=True)".into(),
+        "    sys.exit(0)".into(),
+        "print('V2_FG_UP', flush=True)".into(),
+        "time.sleep(60)".into(),
+    ]
+    .join("\n")
+        + "\n";
+    write_exec(&prog, &script);
+
+    let mut daemon = env.start();
+    let (c, _) = env.connect();
+    let pane = create(&c, &env.dir);
+    run_line(
+        &c,
+        pane,
+        &format!(
+            "E2E_FG_ARGS_OUT='{}' E2E_FG_ENV_OUT='{}' FG_OK=yes FG_SECRET=nope \
+             '{}' '{}' --yolo --model fast -- --yolo",
+            args_out.display(),
+            env_out.display(),
+            python.display(),
+            prog.display(),
+        ),
+    );
+    wait_match(&c, pane, "V2_FG_UP");
+
+    let recs = wait_records(&c, pane, "foreground detected record", |r| {
+        r.len() == 1 && r[0].detected && r[0].trusted
+    });
+    assert_eq!(
+        recs[0].argv,
+        vec![
+            prog.display().to_string(),
+            "--continue".into(),
+            "--model".into(),
+            "fast".into(),
+            "--".into(),
+            "--yolo".into(),
+        ]
+    );
+    assert!(recs[0].env_keys.contains(&"FG_OK".to_owned()));
+
+    wait_snapshot(&env, "v2 fg record saved", |snap| {
+        !snap["panes"][0]["program_resume"].is_null()
+    });
+
+    c.request(Request::Shutdown { kill_panes: true }).unwrap();
+    daemon.wait_exit();
+    drop(c);
+
+    let _daemon2 = env.start();
+    let (c2, _) = env.connect();
+    wait_match(&c2, pane, "V2_FG_RESUMED");
+    let got_args = std::fs::read_to_string(&args_out).unwrap();
+    assert_eq!(got_args, "[--continue]\n[--model]\n[fast]\n[--]\n[--yolo]\n");
+    let got_env = std::fs::read_to_string(&env_out).unwrap();
+    assert!(got_env.contains("FG_OK=yes\n"), "{got_env}");
+    assert!(got_env.contains("FG_SECRET=\n"), "{got_env}");
+}
