@@ -140,4 +140,38 @@ final class ChromeTests: XCTestCase {
             }
         }
     }
+
+    /// Themed neutral icon tiles keep the theme hue and separate cleanly from both the sidebar
+    /// surface and the selected pill in dark, light, and extreme themes.
+    func testIconTileOnDarkAndLightThemes() {
+        let mocha = ChromeColors(background: 0x1e1e2e, foreground: 0xcdd6f4, cursor: 0xf5e0dc, palette: [],
+                                 isDark: true)
+        assertRGB(mocha.iconTile, 0x292939, "Catppuccin Mocha icon tile")
+        XCTAssertGreaterThan(mocha.iconTile.blue, mocha.iconTile.red)
+        XCTAssertGreaterThan(mocha.iconTile.blue, mocha.surface.blue)
+        XCTAssertLessThan(mocha.iconTile.blue, mocha.selected.blue)
+
+        // Pure black still lifts to a visible dark tile instead of blending into the sidebar.
+        let black = ChromeColors(background: 0x000000, foreground: 0xffffff, cursor: 0xffffff, palette: [],
+                                 isDark: true)
+        XCTAssertGreaterThan(black.iconTile.red, 0.1)
+        XCTAssertEqual(black.iconTile.red, black.iconTile.blue, accuracy: 1e-6)
+
+        // Light themes shade slightly off the canvas so the tile reads on both surface and pill.
+        let latte = ChromeColors(background: 0xeff1f5, foreground: 0x4c4f69, cursor: 0xdc8a78, palette: [],
+                                 isDark: false)
+        assertRGB(latte.iconTile, 0xdddfe3, "Catppuccin Latte icon tile")
+        XCTAssertLessThan(latte.iconTile.red, latte.surface.red)
+        XCTAssertLessThan(latte.iconTile.red, latte.selected.red)
+        XCTAssertGreaterThanOrEqual(latte.iconTile.blue, latte.iconTile.red)
+
+        // Display P3 near-greys match sRGB.
+        let p3 = ChromeColors(background: 0x1e1e22, foreground: 0xcccccc, cursor: 0xcccccc, palette: [],
+                              isDark: true, p3: true)
+        let srgb = ChromeColors(background: 0x1e1e22, foreground: 0xcccccc, cursor: 0xcccccc, palette: [],
+                                isDark: true)
+        let want = UInt32((srgb.iconTile.red * 255).rounded()) << 16
+            | UInt32((srgb.iconTile.green * 255).rounded()) << 8 | UInt32((srgb.iconTile.blue * 255).rounded())
+        assertRGB(p3.iconTile, want, "Display P3 dark icon tile")
+    }
 }

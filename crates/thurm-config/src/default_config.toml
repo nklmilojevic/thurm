@@ -148,6 +148,8 @@ theme_palette = false
 blend_backgrounds = false
 # Read theme and program colors as wide-gamut Display P3 instead of sRGB (macOS).
 display_p3 = false
+# Theme neutral terminal and process icon tiles to match the active color theme.
+theme_icons = true
 
 [terminal]
 # Scrollback lines kept per pane.

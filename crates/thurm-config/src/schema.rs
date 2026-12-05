@@ -310,7 +310,7 @@ impl Default for CursorConfig {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct ColorConfig {
     /// Built-in theme name or path to a TOML theme file, or `light:NAME,dark:NAME` to follow
@@ -334,6 +334,29 @@ pub struct ColorConfig {
     pub blend_backgrounds: bool,
     /// Read theme and program colors as Display P3 instead of sRGB.
     pub display_p3: bool,
+    /// Theme neutral terminal and process icon tiles to match the active color theme.
+    pub theme_icons: bool,
+}
+
+impl Default for ColorConfig {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            foreground: None,
+            background: None,
+            cursor: None,
+            cursor_text: None,
+            selection_foreground: None,
+            selection_background: None,
+            palette: Vec::new(),
+            bold_is_bright: false,
+            improve_contrast: false,
+            theme_palette: false,
+            blend_backgrounds: false,
+            display_p3: false,
+            theme_icons: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]

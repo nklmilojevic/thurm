@@ -13,6 +13,8 @@ struct ChromePalette {
     let surface: NSColor
     /// A step toward the content: popups, the find bar and toasts.
     let surfaceRaised: NSColor
+    /// The fill of themed neutral terminal and process icon tiles.
+    let iconTile: NSColor
     /// The thin lines between split panes.
     let divider: NSColor
     /// Hover, pressed and selected fills: content color at low alpha.
@@ -48,6 +50,7 @@ struct ChromePalette {
         canvas = NSColor(chrome: c.canvas)
         surface = NSColor(chrome: c.surface)
         surfaceRaised = NSColor(chrome: c.surfaceRaised)
+        iconTile = NSColor(chrome: c.iconTile)
         divider = NSColor(chrome: c.divider)
         control = NSColor(chrome: c.control)
         controlHover = NSColor(chrome: c.controlHover)

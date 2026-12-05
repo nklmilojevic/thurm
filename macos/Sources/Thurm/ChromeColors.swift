@@ -74,6 +74,9 @@ struct ChromeColors: Equatable, Sendable {
     let surface: ChromeRGBA
     /// A step toward the content: popups, the find bar and toasts.
     let surfaceRaised: ChromeRGBA
+    /// The fill of themed neutral terminal and process icon tiles: a slight step off the canvas in
+    /// Oklab with the theme hue kept, readable against both `surface` and `selected`.
+    let iconTile: ChromeRGBA
     /// The thin lines between split panes.
     let divider: ChromeRGBA
     /// Hover, pressed and selected fills: content color at low alpha.
@@ -118,6 +121,7 @@ struct ChromeColors: Equatable, Sendable {
         canvas = bg
         surface = bg.mixed(Self.surfaceShade(isDark: isDark), with: ChromeRGBA(0))
         surfaceRaised = mix(0.05)
+        iconTile = Self.iconTileFill(background, isDark: isDark, p3: p3)
         divider = mix(0.25)
         control = ink(0.035)
         controlHover = ink(0.07)
@@ -166,6 +170,18 @@ struct ChromeColors: Equatable, Sendable {
     static func raised(_ background: UInt32, isDark: Bool, p3: Bool) -> ChromeRGBA {
         let lab = ColorAdjuster.oklab(background, p3: p3)
         let lightness = lab.x + (isDark ? 0.07 : 0.035)
+        let chroma = max(1 - 2 * abs(lightness - 0.5) * 0.16, 0.72)
+        return ChromeRGBA(oklab: SIMD3(lightness, lab.y * chroma, lab.z * chroma), p3: p3)
+    }
+
+    /// The fill of themed neutral terminal and process icon tiles: lifted slightly in Oklab on
+    /// dark themes (clamped so near-black themes keep a distinct tile) and shaded slightly on
+    /// light ones, with the canvas hue preserved.
+    static func iconTileFill(_ background: UInt32, isDark: Bool, p3: Bool) -> ChromeRGBA {
+        let lab = ColorAdjuster.oklab(background, p3: p3)
+        let lightness = isDark
+            ? min(max(lab.x + 0.045, 0.24), 0.40)
+            : max(min(lab.x - 0.055, 0.91), 0.74)
         let chroma = max(1 - 2 * abs(lightness - 0.5) * 0.16, 0.72)
         return ChromeRGBA(oklab: SIMD3(lightness, lab.y * chroma, lab.z * chroma), p3: p3)
     }
