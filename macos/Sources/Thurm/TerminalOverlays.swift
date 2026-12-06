@@ -299,9 +299,18 @@ extension TerminalView {
         )
     }
 
+    private func hidePermissionDockOverlay() {
+        guard let overlay = permissionDockOverlay else { return }
+        let heldFocus = (window?.firstResponder as? NSView)?.isDescendant(of: overlay) == true
+        overlay.isHidden = true
+        if heldFocus {
+            restoreFocusAfterPermissionDockInput()
+        }
+    }
+
     func updatePermissionDockOverlay() {
         guard !isDetached, !isOffline, !isHiddenOrHasHiddenAncestor else {
-            permissionDockOverlay?.isHidden = true
+            hidePermissionDockOverlay()
             layoutOverlays()
             return
         }
@@ -313,7 +322,7 @@ extension TerminalView {
             && info?.agent?.status == .working
             && store.supportsAgentInterrupt(pane.host)
         guard prompt != nil || isWorkingPill else {
-            permissionDockOverlay?.isHidden = true
+            hidePermissionDockOverlay()
             layoutOverlays()
             return
         }

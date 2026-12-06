@@ -550,12 +550,17 @@ final class AgentAttentionInboxController: NSObject, NSWindowDelegate {
     private var panel: InboxPanel?
     private var hostingController: NSHostingController<AgentAttentionInboxView>?
     let model = AgentAttentionInboxModel()
-    private weak var sourceController: TerminalWindowController?
+    private(set) weak var sourceController: TerminalWindowController?
     private nonisolated(unsafe) var refreshTimer: Timer?
     private nonisolated(unsafe) var captureTimer: Timer?
     private var storeObserver: AnyCancellable?
 
     var isVisible: Bool { panel?.isVisible ?? false }
+    var inboxPanelForTesting: NSPanel? { panel }
+
+    override init() {
+        super.init()
+    }
 
     deinit {
         refreshTimer?.invalidate()
@@ -571,7 +576,10 @@ final class AgentAttentionInboxController: NSObject, NSWindowDelegate {
     }
 
     func show() {
-        let host = SessionManager.shared.currentController
+        show(from: SessionManager.shared.currentController)
+    }
+
+    func show(from host: TerminalWindowController?) {
         sourceController = host
 
         model.onJumpToPane = { [weak self] pane in
@@ -608,7 +616,7 @@ final class AgentAttentionInboxController: NSObject, NSWindowDelegate {
         controller.content.focus(controller.content.focusedPane)
     }
 
-    private func closeWithoutRestoringFocus() {
+    func closeWithoutRestoringFocus() {
         stopPollingTimers()
         model.exitDenialReasonMode()
         model.statusMessage = nil
@@ -688,13 +696,16 @@ final class AgentAttentionInboxController: NSObject, NSWindowDelegate {
         panel.contentView = host.view
         self.hostingController = host
 
-        panel.onKeyEvent = { [weak self] event in
+        panel.onKeyEvent = { [weak self, weak panel] event in
             guard let self, event.type == .keyDown else { return false }
             let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
             if mods == [.command, .shift],
                event.charactersIgnoringModifiers?.lowercased() == "i" {
                 self.closeAndRestoreFocus()
                 return true
+            }
+            if let tv = panel?.firstResponder as? NSTextView, tv.hasMarkedText() {
+                return false
             }
             guard let input = Self.keyInput(for: event) else { return false }
             return self.model.handleKey(input)
@@ -722,7 +733,7 @@ final class AgentAttentionInboxController: NSObject, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         if isVisible {
-            closeAndRestoreFocus()
+            closeWithoutRestoringFocus()
         }
     }
 }

@@ -21,6 +21,7 @@ final class PermissionDockAndInboxTests: XCTestCase {
 
     override func setUp() async throws {
         try await super.setUp()
+        _ = NSApplication.shared
         savedPanes = SessionManager.shared.panes
         savedConfig = SessionManager.shared.config
         let store = PendingPermissionStore.shared
@@ -674,5 +675,119 @@ final class PermissionDockAndInboxTests: XCTestCase {
             MainMenu.keyedItem("i", [.command, .option], in: main)?.identifier,
             MainMenu.actionIdentifier("secure_keyboard_entry")
         )
+    }
+
+    func testWindowDidResignKeyClosesInboxWithoutStealingFocusToSourceController() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(802)
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 802, status: "NeedsInput", permission: 55)
+
+        let tab = TabItem(root: .leaf(p1), focused: p1, zoomed: nil)
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 800, height: 500))
+        defer { wc.keySequenceController.teardown(); tab.content.detachAll(); wc.close() }
+
+        let tv = try XCTUnwrap(tab.content.views[p1])
+        let sourceWindow = try XCTUnwrap(wc.window)
+        let otherWindow = NSWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 400, height: 300),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        otherWindow.isReleasedWhenClosed = false
+        defer { otherWindow.close() }
+
+        let inbox = AgentAttentionInboxController()
+        defer { inbox.closeWithoutRestoringFocus() }
+
+        inbox.show(from: wc)
+        let panel = try XCTUnwrap(inbox.inboxPanelForTesting)
+        XCTAssertTrue(inbox.isVisible)
+        XCTAssertTrue(inbox.sourceController === wc)
+
+        // Simulate user clicking another window / switching apps: source window loses focus.
+        sourceWindow.makeFirstResponder(nil)
+        otherWindow.orderFront(nil)
+        inbox.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: panel))
+
+        XCTAssertFalse(inbox.isVisible)
+        XCTAssertNil(inbox.sourceController)
+        XCTAssertFalse(sourceWindow.firstResponder === tv, "windowDidResignKey must not restore/steal focus back to sourceController")
+
+        // Explicit closeAndRestoreFocus() (e.g. Esc / q / Cmd+Shift+I) MUST still restore focus.
+        inbox.show(from: wc)
+        XCTAssertTrue(inbox.isVisible)
+        sourceWindow.makeFirstResponder(nil)
+        inbox.closeAndRestoreFocus()
+        XCTAssertFalse(inbox.isVisible)
+        XCTAssertTrue(sourceWindow.firstResponder === tv)
+    }
+
+    func testInboxPanelDefersReturnDuringIMECompositionAndDockRestoresFocusWhenClearedExternally() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(803)
+        let store = PendingPermissionStore.shared
+        store.isConnected = { _ in true }
+        store.supportsPendingPrompt = { _ in true }
+        store.supportsPermissionActions = { _ in true }
+        store.supportsAgentInterrupt = { _ in true }
+
+        let info = try makePaneInfo(id: 803, status: "NeedsInput", permission: 77)
+        SessionManager.shared.panes[p1] = info
+        store.recordNotifyPrompt(pane: p1, title: "Claude", body: "Needs Bash", permission: 77, request: "Bash: pwd")
+
+        // 1. IME marked-text composition in InboxPanel must not be intercepted on Return.
+        let inbox = AgentAttentionInboxController()
+        defer { inbox.closeWithoutRestoringFocus() }
+        inbox.show(from: nil)
+        let built = AgentAttentionInboxBuilder.buildItems(
+            panes: [p1: info],
+            orderedKeys: [p1],
+            prompts: store.prompts
+        )
+        inbox.model.reconcileItems(primary: built.primary, working: built.working)
+        inbox.model.enterDenialReasonMode()
+        XCTAssertTrue(inbox.model.isEditingDenialReason)
+
+        let panel = try XCTUnwrap(inbox.inboxPanelForTesting)
+        let imeView = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 30))
+        panel.contentView = imeView
+        panel.makeFirstResponder(imeView)
+        imeView.setMarkedText("あ", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(imeView.hasMarkedText())
+
+        let returnEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            characters: "\r",
+            charactersIgnoringModifiers: "\r",
+            isARepeat: false,
+            keyCode: 36
+        ))
+        XCTAssertFalse(panel.performKeyEquivalent(with: returnEvent))
+        XCTAssertTrue(inbox.model.isEditingDenialReason)
+
+        // 2. External clearing of prompt while dock child holds first responder restores focus to TerminalView.
+        let tab = TabItem(root: .leaf(p1), focused: p1, zoomed: nil)
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 800, height: 500))
+        defer { wc.keySequenceController.teardown(); tab.content.detachAll(); wc.close() }
+        tab.content.layoutPanes()
+        let tv = try XCTUnwrap(tab.content.views[p1])
+        tv.updatePermissionDockOverlay()
+        let dock = try XCTUnwrap(tv.permissionDockOverlay)
+        let dockEditor = NSTextView(frame: NSRect(x: 0, y: 0, width: 100, height: 24))
+        dock.addSubview(dockEditor)
+        wc.window?.makeFirstResponder(dockEditor)
+        XCTAssertTrue(wc.window?.firstResponder === dockEditor)
+
+        store.evictPane(p1)
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 803, status: "Idle", permission: nil)
+        tv.updatePermissionDockOverlay()
+        XCTAssertTrue(dock.isHidden)
+        XCTAssertTrue(wc.window?.firstResponder === tv)
     }
 }
