@@ -1525,6 +1525,31 @@ fn interpreter_options_and_modes() {
     );
     assert_eq!(idx("/usr/bin/python3", &["python3", "-m", "mod"]), None);
     assert_eq!(idx("/usr/bin/python3", &["python3", "-uc", "code"]), None);
+    // macOS Framework / Homebrew Python execs `.../Python.app/Contents/MacOS/Python`.
+    let macos_framework_py =
+        "/Library/Frameworks/Python.framework/Versions/3.12/Resources/Python.app/Contents/MacOS/Python";
+    assert!(is_interpreter(thurm_config::executable_name(
+        macos_framework_py
+    )));
+    assert_eq!(
+        idx(macos_framework_py, &["python3", "-W", "ignore", "/x.py"]),
+        Some(3)
+    );
+    assert_eq!(idx(macos_framework_py, &["python3", "-m", "mod"]), None);
+    let tmp_dir =
+        std::env::temp_dir().join(format!("thurm-resume-macos-py-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let script_file = tmp_dir.join("myagent");
+    std::fs::write(&script_file, "#!/usr/bin/env python3\n").unwrap();
+    let script_str = script_file.display().to_string();
+    assert!(process_matches_command(
+        &script_str,
+        macos_framework_py,
+        Some("/Library/Frameworks/Python.framework/Versions/3.12/bin/python3"),
+        Some(&script_str),
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
     assert_eq!(
         idx("/usr/bin/ruby", &["ruby", "-I", "lib", "/x.rb"]),
         Some(3)
