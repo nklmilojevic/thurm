@@ -157,6 +157,91 @@ final class UsageLimitsTests: XCTestCase {
         XCTAssertEqual(ok, Data("hello\n".utf8))
     }
 
+    func testBoundedProcessPipeSetsCloseOnExecAndDoesNotHangUnderConcurrentSpawns() {
+        let pipe = BoundedProcess.makeCloseOnExecPipe()
+        defer {
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
+        }
+        let readFlags = Darwin.fcntl(pipe.fileHandleForReading.fileDescriptor, F_GETFD)
+        let writeFlags = Darwin.fcntl(pipe.fileHandleForWriting.fileDescriptor, F_GETFD)
+        XCTAssertGreaterThanOrEqual(readFlags, 0)
+        XCTAssertGreaterThanOrEqual(writeFlags, 0)
+        XCTAssertNotEqual(readFlags & FD_CLOEXEC, 0, "pipe read FD must have FD_CLOEXEC set")
+        XCTAssertNotEqual(writeFlags & FD_CLOEXEC, 0, "pipe write FD must have FD_CLOEXEC set")
+
+        // Spawn long-lived sibling subprocesses concurrently with BoundedProcess.run: without
+        // FD_CLOEXEC on Pipe(), a sibling spawned between Pipe() and Process.run() inherits the
+        // write end and keeps Darwin.read() blocked until timeout even after /bin/echo exits.
+        final class SiblingStore: @unchecked Sendable {
+            private let lock = NSLock()
+            private var processes: [Process] = []
+            func append(_ process: Process) -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                processes.append(process)
+                return processes.count
+            }
+            func drain() -> [Process] {
+                lock.lock()
+                defer { lock.unlock() }
+                let out = processes
+                processes.removeAll()
+                return out
+            }
+        }
+        let siblings = SiblingStore()
+        let stop = DispatchSemaphore(value: 0)
+        let spawnerDone = DispatchGroup()
+        spawnerDone.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { spawnerDone.leave() }
+            while stop.wait(timeout: .now()) == .timedOut {
+                let sleeper = Process()
+                sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+                sleeper.arguments = ["10"]
+                sleeper.standardInput = FileHandle.nullDevice
+                sleeper.standardOutput = FileHandle.nullDevice
+                sleeper.standardError = FileHandle.nullDevice
+                if (try? sleeper.run()) != nil {
+                    if siblings.append(sleeper) >= 24 {
+                        break
+                    }
+                }
+                usleep(5_000)
+            }
+        }
+        defer {
+            stop.signal()
+            spawnerDone.wait()
+            for proc in siblings.drain() {
+                if proc.isRunning {
+                    proc.terminate()
+                }
+                proc.waitUntilExit()
+            }
+        }
+
+        for i in 0..<25 {
+            let out = UsageLimits.runProcessOutput(
+                executable: "/bin/echo",
+                arguments: ["ok-\(i)"],
+                timeout: 1.5
+            )
+            XCTAssertEqual(out, Data("ok-\(i)\n".utf8), "iteration \(i) timed out or lost output")
+        }
+
+        if case .launchFailed = BoundedProcess.run(
+            executable: "/nonexistent/thurm-bounded-process-test",
+            arguments: [],
+            timeout: 1.0
+        ) {
+            // expected
+        } else {
+            XCTFail("missing executable must report launchFailed")
+        }
+    }
+
     func testAgyUsageParsesGroupsAndSelectsTightestWindows() throws {
         let json = """
         {
