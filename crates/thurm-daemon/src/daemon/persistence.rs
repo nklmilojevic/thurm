@@ -791,7 +791,7 @@ impl Daemon {
                                 // holds the terminal and nobody typed (see `pending_input`). A
                                 // leading space keeps it out of history where configured; only
                                 // the helper's path and the ticket are typed, never `argv`.
-                                if let Ok(quoted_exe) = shell::try_quote_for_shell(
+                                if let Ok(quoted_exe) = shell::try_quote_for_shell_strict(
                                     &shell_prog,
                                     &exe.display().to_string(),
                                 ) {
@@ -923,7 +923,7 @@ impl Daemon {
                                 );
                             } else if let Ok(quoted) = cmd
                                 .iter()
-                                .map(|a| shell::try_quote_for_shell(&shell_prog, a))
+                                .map(|a| shell::try_quote_for_shell_strict(&shell_prog, a))
                                 .collect::<Result<Vec<_>, _>>()
                             {
                                 let line = quoted.join(" ");

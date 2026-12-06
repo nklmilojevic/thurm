@@ -774,7 +774,7 @@ impl Daemon {
         if events.is_empty() {
             return;
         }
-        let (cfg, configured_shell, resume_mode, resume_rules) = {
+        let (cfg, configured_shell, resume_mode, resume_rules, has_resume) = {
             let c = self.config.read();
             let has_resume = events
                 .iter()
@@ -792,13 +792,10 @@ impl Daemon {
                 shell,
                 c.session.resume_programs,
                 rules,
+                has_resume,
             )
         };
-        let trusted_shells = if !resume_rules.is_empty()
-            || events
-                .iter()
-                .any(|e| matches!(e, TermEvent::ProgramResume { .. }))
-        {
+        let trusted_shells = if has_resume {
             program_resume::PaneContext::resolve_trusted_shells(configured_shell.as_deref())
         } else {
             Vec::new()

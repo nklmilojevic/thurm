@@ -469,7 +469,17 @@ impl ResumeRecord {
     /// re-check trust on restore (see [`launch_evidence`]), flag values digested with `key`.
     #[cfg(test)]
     pub fn to_saved(&self, rules: &[ResumeRule], key: &[u8; 32]) -> SavedProgramResume {
-        let trusting_rule = match evaluate_trust(
+        self.to_saved_with_root(rules, key, is_root())
+    }
+
+    #[cfg(test)]
+    pub(super) fn to_saved_with_root(
+        &self,
+        rules: &[ResumeRule],
+        key: &[u8; 32],
+        running_as_root: bool,
+    ) -> SavedProgramResume {
+        let trusting_rule = match super::trust::evaluate_trust_with_options(
             &TrustSubject {
                 argv: &self.argv,
                 cwd: self.cwd.as_deref(),
@@ -481,6 +491,7 @@ impl ResumeRecord {
             ResumeProgramsMode::Rules,
             rules,
             false,
+            running_as_root,
             true,
         ) {
             TrustVerdict::Trusted { rule_idx, .. } => rule_idx.and_then(|i| rules.get(i)),
@@ -1056,11 +1067,40 @@ impl ProgramResumeState {
         rules: &[ResumeRule],
         detect_foreground: bool,
     ) -> Vec<ResumeRecordInfoV2> {
+        self.inspect_v2_with_root_opt(foreground_pgrp, mode, rules, detect_foreground, is_root())
+    }
+
+    #[cfg(test)]
+    pub(super) fn inspect_v2_with_root(
+        &self,
+        foreground_pgrp: Option<u32>,
+        mode: ResumeProgramsMode,
+        rules: &[ResumeRule],
+        detect_foreground: bool,
+        running_as_root: bool,
+    ) -> Vec<ResumeRecordInfoV2> {
+        self.inspect_v2_with_root_opt(
+            foreground_pgrp,
+            mode,
+            rules,
+            detect_foreground,
+            running_as_root,
+        )
+    }
+
+    fn inspect_v2_with_root_opt(
+        &self,
+        foreground_pgrp: Option<u32>,
+        mode: ResumeProgramsMode,
+        rules: &[ResumeRule],
+        detect_foreground: bool,
+        running_as_root: bool,
+    ) -> Vec<ResumeRecordInfoV2> {
         let chosen_pid = self.chosen(foreground_pgrp).map(|r| r.pid);
         self.records
             .iter()
             .map(|r| {
-                let trust = evaluate_trust(
+                let trust = super::trust::evaluate_trust_with_options(
                     &TrustSubject {
                         argv: &r.argv,
                         cwd: r.cwd.as_deref(),
@@ -1072,6 +1112,7 @@ impl ProgramResumeState {
                     mode,
                     rules,
                     false,
+                    running_as_root,
                     detect_foreground,
                 );
                 let (trusted, rule, rule_idx, untrusted_reason) = match trust {

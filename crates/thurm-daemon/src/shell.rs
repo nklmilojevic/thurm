@@ -799,6 +799,15 @@ fn has_unsafe_shell_scalar(s: &str) -> bool {
 }
 
 pub fn try_shell_quote(s: &str) -> Result<String, &'static str> {
+    if s.contains('\0') {
+        return Err("shell argument contains NUL byte");
+    }
+    Ok(shell_quote(s))
+}
+
+/// Strictly validates and POSIX-quotes `s` before typing into an interactive PTY, rejecting all
+/// control, invisible-format, and U+2028/U+2029 scalars.
+pub fn try_shell_quote_strict(s: &str) -> Result<String, &'static str> {
     if has_unsafe_shell_scalar(s) {
         return Err("shell argument contains unsafe control or format character");
     }
@@ -826,6 +835,15 @@ pub fn fish_quote(s: &str) -> String {
 }
 
 pub fn try_fish_quote(s: &str) -> Result<String, &'static str> {
+    if s.contains('\0') {
+        return Err("shell argument contains NUL byte");
+    }
+    Ok(fish_quote(s))
+}
+
+/// Strictly validates and fish-quotes `s` before typing into an interactive PTY, rejecting all
+/// control, invisible-format, and U+2028/U+2029 scalars.
+pub fn try_fish_quote_strict(s: &str) -> Result<String, &'static str> {
     if has_unsafe_shell_scalar(s) {
         return Err("shell argument contains unsafe control or format character");
     }
@@ -849,6 +867,15 @@ pub fn try_quote_for_shell(shell: &str, s: &str) -> Result<String, &'static str>
         try_fish_quote(s)
     } else {
         try_shell_quote(s)
+    }
+}
+
+/// Strictly validates and quotes `s` for `shell` before typing into an interactive PTY.
+pub fn try_quote_for_shell_strict(shell: &str, s: &str) -> Result<String, &'static str> {
+    if is_fish(shell) {
+        try_fish_quote_strict(s)
+    } else {
+        try_shell_quote_strict(s)
     }
 }
 
@@ -1447,9 +1474,32 @@ mod tests {
         assert!(try_shell_quote("a\0b").is_err());
         assert!(try_quote_for_shell("/usr/bin/fish", "a\0b").is_err());
         assert!(try_quote_for_shell("/bin/sh", "a\0b").is_err());
-        for bad in ["a\nb", "a\rb", "a\u{202E}b", "a\u{2028}b", "a\u{2029}b", "a\u{200B}b"] {
-            assert!(try_fish_quote(bad).is_err(), "{bad:?}");
-            assert!(try_shell_quote(bad).is_err(), "{bad:?}");
+        for ok in [
+            "line1\nline2",
+            "👨\u{200D}👩\u{200D}👧",
+            "می\u{200C}خواهم",
+        ] {
+            assert!(try_fish_quote(ok).is_ok(), "{ok:?}");
+            assert!(try_shell_quote(ok).is_ok(), "{ok:?}");
+            assert!(try_quote_for_shell("/usr/bin/fish", ok).is_ok(), "{ok:?}");
+            assert!(try_quote_for_shell("/bin/sh", ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            "a\0b",
+            "a\nb",
+            "a\rb",
+            "a\u{202E}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{200B}b",
+        ] {
+            assert!(try_fish_quote_strict(bad).is_err(), "{bad:?}");
+            assert!(try_shell_quote_strict(bad).is_err(), "{bad:?}");
+            assert!(
+                try_quote_for_shell_strict("/usr/bin/fish", bad).is_err(),
+                "{bad:?}"
+            );
+            assert!(try_quote_for_shell_strict("/bin/sh", bad).is_err(), "{bad:?}");
         }
         assert_eq!(quote_for_shell("/usr/bin/fish", "%self"), "'%self'");
         assert_eq!(quote_for_shell("/bin/sh", "%self"), "%self");

@@ -2542,7 +2542,8 @@ fn p0_multi_rule_selection_uses_exact_trusting_rule_and_all_mode_grants_no_env()
     let mut state = ProgramResumeState::with_token(Some(SPEC_TOKEN.into()));
     assert!(state.upsert(rec.clone()));
 
-    let inspected = state.inspect_v2(None, ResumeProgramsMode::Rules, &rules, false);
+    let inspected =
+        state.inspect_v2_with_root(None, ResumeProgramsMode::Rules, &rules, false, false);
     assert_eq!(inspected.len(), 1);
     assert!(inspected[0].trusted);
     assert_eq!(inspected[0].rule.as_deref(), Some("claude-b"));
@@ -2553,7 +2554,7 @@ fn p0_multi_rule_selection_uses_exact_trusting_rule_and_all_mode_grants_no_env()
     );
 
     let key = [7u8; 32];
-    let saved = rec.to_saved(&rules, &key);
+    let saved = rec.to_saved_with_root(&rules, &key, false);
     assert_eq!(saved.env, vec![("ENV_B".into(), "ok_b".into())]);
     assert_eq!(
         saved.argv,
@@ -2561,7 +2562,8 @@ fn p0_multi_rule_selection_uses_exact_trusting_rule_and_all_mode_grants_no_env()
     );
 
     // Under `resume_programs = "all"` (`rule_idx = None`), no rule's env is ever granted.
-    let inspected_all = state.inspect_v2(None, ResumeProgramsMode::All, &rules, false);
+    let inspected_all =
+        state.inspect_v2_with_root(None, ResumeProgramsMode::All, &rules, false, false);
     assert!(inspected_all[0].trusted);
     assert_eq!(inspected_all[0].rule, None);
     assert!(inspected_all[0].env_keys.is_empty());
