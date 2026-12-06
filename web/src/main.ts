@@ -1,10 +1,21 @@
 // Thurm in the browser (specs/web.md): the daemon's layout, panes drawn from local terminal
 // copies, typing, scrollback and agent notices.
+import { Osc52Fallback } from "./clipboard";
 import { Conn, type Hello, type Incoming } from "./conn";
-import { Input } from "./input";
+import { formatCopyModePill, type CopyModeKeyResult, type CopyModeSnapshot } from "./copy-mode";
+import { DEFAULT_UNSUBSCRIBE_GRACE_MS, UnsubscribeGrace } from "./grace";
+import { Input, isMac } from "./input";
 import { type Rect, type Tab, leaves, place, tabsOf } from "./layout";
 import { type Notice, addNotice } from "./notices";
-import { PaneView, measure, type DrawMeta, type Metrics } from "./render";
+import {
+  FONT_PRESETS,
+  type FontPrefs,
+  clampFontSize,
+  loadFontPrefs,
+  resetFontPrefs,
+  saveFontPrefs,
+} from "./prefs";
+import { type DrawMeta, type Metrics, PaneView, cssColor, measure } from "./render";
 import {
   TodoClientStore,
   fuzzyMatchIndices,
@@ -183,24 +194,14 @@ export function tabAgentState(
 
 const $ = (id: string) => document.getElementById(id)!;
 let panesEl: HTMLElement;
-const FONT_FAMILY = '"JetBrains Mono", ui-monospace, monospace';
 
-const prefs = (() => {
-  try {
-    return {
-      family: localStorage.getItem("thurm.font.family") || FONT_FAMILY,
-      size: Number(localStorage.getItem("thurm.font.size")) || 13,
-    };
-  } catch {
-    return { family: FONT_FAMILY, size: 13 };
-  }
-})();
+let prefs: FontPrefs = loadFontPrefs();
 
 let metrics: Metrics;
 let tabs: Tab[] = [];
 let selected = 0;
 let focusedPane: number | null = null;
-const views = new Map<number, { view: PaneView; el: HTMLElement; cols: number; rows: number }>();
+const views = new Map<number, { view: PaneView; el: HTMLElement; cols: number; rows: number; hidden: boolean }>();
 const infos = new Map<number, PaneInfo>();
 let notices: Notice[] = [];
 const dirty = new Set<number>();
@@ -211,6 +212,22 @@ let sessions = 0;
 
 let conn: Conn;
 let input: Input;
+let osc52: Osc52Fallback;
+const copyStates = new Map<number, CopyModeSnapshot>();
+const unsubscribeGrace = new UnsubscribeGrace((pane) => {
+  const v = views.get(pane);
+  if (!v || !v.hidden) return;
+  conn.with((c) => c.unsubscribe(pane));
+  copyStates.delete(pane);
+  v.el.remove();
+  views.delete(pane);
+  dirty.delete(pane);
+}, DEFAULT_UNSUBSCRIBE_GRACE_MS);
+
+let findOpen = false;
+let findPane: number | null = null;
+let findSeq = 0;
+let fontSeq = 0;
 let todoSupported = false;
 let todoDrawerOpen = false;
 let todoPinnedList: TodoListKey | null = null;
@@ -792,7 +809,7 @@ function renderProgramStatus() {
   }
 }
 
-/** Lays the selected tab out, subscribing its panes and dropping the others'. */
+/** Lays the selected tab out, subscribing its panes and dropping the others' after a grace delay. */
 function showTab() {
   const tab = tabs[selected];
   const rects = new Map<number, Rect>();
@@ -808,14 +825,17 @@ function showTab() {
     panesEl.append(el);
   }
   for (const [pane, v] of views) {
-    if (!rects.has(pane)) {
-      conn.with((c) => c.unsubscribe(pane));
+    if (!rects.has(pane) && !v.hidden) {
+      v.hidden = true;
+      v.view.focused = false;
+      v.el.classList.remove("focused");
       v.el.remove();
-      views.delete(pane);
+      unsubscribeGrace.schedule(pane);
     }
   }
   const { cw, ch, dpr } = metrics;
   for (const [pane, r] of rects) {
+    unsubscribeGrace.cancel(pane);
     const cols = Math.max(2, Math.floor((r.w * dpr) / cw));
     const rows = Math.max(1, Math.floor((r.h * dpr) / ch));
     let v = views.get(pane);
@@ -827,11 +847,19 @@ function showTab() {
       el.append(view.canvas);
       panesEl.append(el);
       input.attach(pane, view, () => focusPane(pane));
-      v = { view, el, cols: 0, rows: 0 };
+      v = { view, el, cols: 0, rows: 0, hidden: false };
       views.set(pane, v);
       conn.with((c) => c.subscribe(pane, cols, rows, Math.round(cw / dpr), Math.round(ch / dpr)));
-    } else if (v.cols !== cols || v.rows !== rows) {
-      conn.with((c) => c.resize(pane, cols, rows, Math.round(cw / dpr), Math.round(ch / dpr)));
+    } else {
+      if (v.hidden) {
+        v.hidden = false;
+        panesEl.append(v.el);
+        dirty.add(pane);
+        queueFrame();
+      }
+      if (v.cols !== cols || v.rows !== rows) {
+        conn.with((c) => c.resize(pane, cols, rows, Math.round(cw / dpr), Math.round(ch / dpr)));
+      }
     }
     v.cols = cols;
     v.rows = rows;
@@ -841,6 +869,7 @@ function showTab() {
   if (want !== undefined && want !== focusedPane) focusPane(want);
   if (want === undefined) {
     focusedPane = null;
+    syncCopyModeUi(null);
     renderProgramStatus();
   }
 }
@@ -862,10 +891,148 @@ function focusPane(pane: number) {
     conn.with((c) => c.focus(pane, visible));
     document.title = infos.get(pane)?.title || "Thurm";
   }
+  if (findOpen && findPane !== null && findPane !== pane) {
+    const prev = findPane;
+    findPane = pane;
+    void conn.request({ Search: { pane: prev, query: null, direction: "Backward" } }).catch(() => {});
+    const q = (document.getElementById("find-input") as HTMLInputElement | null)?.value ?? "";
+    if (q) void runSearch(pane, q, "Backward");
+  }
+  syncCopyModeUi(pane);
   renderProgramStatus();
   syncTodoToggle();
   renderTodoDrawer();
   input.focus();
+}
+
+function syncCopyModeUi(pane: number | null) {
+  const toggleBtn = document.getElementById("copy-mode-toggle") as HTMLButtonElement | null;
+  const activeSnap = pane !== null ? copyStates.get(pane) : undefined;
+  if (toggleBtn) {
+    toggleBtn.disabled = pane === null;
+    toggleBtn.setAttribute("aria-pressed", String(Boolean(activeSnap)));
+  }
+  for (const [id, v] of views) {
+    const snap = copyStates.get(id);
+    let pill = v.el.querySelector<HTMLElement>(".copy-mode-pill");
+    if (!snap) {
+      pill?.remove();
+      continue;
+    }
+    if (!pill) {
+      pill = document.createElement("div");
+      pill.className = "copy-mode-pill";
+      pill.setAttribute("aria-live", "polite");
+      v.el.append(pill);
+    }
+    pill.textContent = formatCopyModePill(snap);
+  }
+}
+
+function toggleCopyMode(pane: number) {
+  if (copyStates.has(pane)) {
+    conn.with((c) => c.copy_mode_exit(pane));
+    copyStates.delete(pane);
+  } else {
+    closeFindBar(false);
+    const raw = conn.with((c) => c.copy_mode_enter(pane));
+    if (raw) {
+      copyStates.set(pane, JSON.parse(raw) as CopyModeSnapshot);
+    }
+  }
+  syncCopyModeUi(focusedPane);
+  input.focus();
+}
+
+function handleCopyModeResult(pane: number, res: CopyModeKeyResult) {
+  if (res.outcome === "exit") {
+    copyStates.delete(pane);
+  } else if (res.outcome === "yank") {
+    copyStates.delete(pane);
+    if (res.yanked !== undefined) void osc52.handleStore(res.yanked);
+  } else if (res.snapshot) {
+    copyStates.set(pane, res.snapshot);
+  }
+  syncCopyModeUi(focusedPane);
+}
+
+async function runSearch(pane: number, query: string, direction: "Backward" | "Forward") {
+  const seq = ++findSeq;
+  const statusEl = document.getElementById("find-status");
+  if (!query) {
+    if (statusEl) {
+      statusEl.textContent = "";
+      statusEl.classList.remove("empty");
+    }
+    await conn.request({ Search: { pane, query: null, direction } }).catch(() => {});
+    return;
+  }
+  try {
+    const r = (await conn.request({ Search: { pane, query, direction } })) as { Search?: { found?: boolean } };
+    if (seq !== findSeq) return;
+    const found = Boolean(r?.Search?.found);
+    if (statusEl) {
+      statusEl.textContent = found ? "" : "No matches";
+      statusEl.classList.toggle("empty", !found);
+    }
+  } catch {
+    // Ignore on disconnect.
+  }
+}
+
+function openFindBar(pane: number) {
+  if (copyStates.has(pane)) {
+    conn.with((c) => c.copy_mode_exit(pane));
+    copyStates.delete(pane);
+    syncCopyModeUi(focusedPane);
+  }
+  findOpen = true;
+  findPane = pane;
+  const bar = $("find-bar");
+  const findInput = $("find-input") as HTMLInputElement;
+  bar.hidden = false;
+  $("find-toggle").setAttribute("aria-expanded", "true");
+  findInput.focus();
+  findInput.select();
+  if (findInput.value) void runSearch(pane, findInput.value, "Backward");
+}
+
+function closeFindBar(restoreFocus = true) {
+  if (!findOpen) return;
+  const prevPane = findPane ?? focusedPane;
+  findOpen = false;
+  findPane = null;
+  findSeq++;
+  $("find-bar").hidden = true;
+  $("find-toggle").setAttribute("aria-expanded", "false");
+  const statusEl = document.getElementById("find-status");
+  if (statusEl) {
+    statusEl.textContent = "";
+    statusEl.classList.remove("empty");
+  }
+  if (prevPane !== null) {
+    void conn.request({ Search: { pane: prevPane, query: null, direction: "Backward" } }).catch(() => {});
+  }
+  if (restoreFocus) input.focus();
+}
+
+async function applyFontPrefs(next: FontPrefs) {
+  const seq = ++fontSeq;
+  prefs = saveFontPrefs(next);
+  const familyInput = document.getElementById("font-family-input") as HTMLInputElement | null;
+  const sizeInput = document.getElementById("font-size-input") as HTMLInputElement | null;
+  if (familyInput) familyInput.value = prefs.family;
+  if (sizeInput) sizeInput.value = String(prefs.size);
+  const measured = await measure(prefs.family, prefs.size);
+  if (seq !== fontSeq) return;
+  metrics = measured;
+  for (const [pane, v] of views) {
+    v.view.metrics = metrics;
+    conn.client?.invalidate(pane);
+    if (!v.hidden) dirty.add(pane);
+  }
+  if (compatible) showTab();
+  queueFrame();
 }
 
 /** The page gained or lost the user: the focused pane follows (and is read when it's back). */
@@ -899,6 +1066,13 @@ function queueFrame() {
         continue;
       }
       v.view.paint(meta, cells);
+      v.el.style.backgroundColor = cssColor(meta.colors.background);
+      if (copyStates.has(pane)) {
+        const raw = conn.client?.copy_mode_state(pane);
+        if (raw) copyStates.set(pane, JSON.parse(raw) as CopyModeSnapshot);
+        else copyStates.delete(pane);
+        syncCopyModeUi(focusedPane);
+      }
       if (pane === focusedPane) {
         const c = v.view.cursorRect();
         const box = v.el.getBoundingClientRect();
@@ -952,8 +1126,17 @@ function event(ev: Record<string, any> | string) {
       if (p.id === focusedPane) renderProgramStatus();
     }
   } else if (ev.PaneClosed) {
-    infos.delete(ev.PaneClosed.pane);
-    if (ev.PaneClosed.pane === focusedPane) renderProgramStatus();
+    const closedPane = ev.PaneClosed.pane as number;
+    unsubscribeGrace.cancel(closedPane);
+    copyStates.delete(closedPane);
+    const closedView = views.get(closedPane);
+    if (closedView) {
+      closedView.el.remove();
+      views.delete(closedPane);
+    }
+    if (findPane === closedPane) closeFindBar(false);
+    infos.delete(closedPane);
+    if (closedPane === focusedPane) renderProgramStatus();
     void loadLayout();
   } else if (ev.Notify) {
     const n = ev.Notify;
@@ -973,7 +1156,7 @@ function event(ev: Record<string, any> | string) {
     renderTodoDrawer();
   } else if (ev.ClipboardStore) {
     // OSC 52 copy, allowed by the host's osc52 setting before it got here.
-    void navigator.clipboard?.writeText(ev.ClipboardStore.text).catch(() => banner("A program copied text, but the browser refused it without a click."));
+    void osc52.handleStore(ev.ClipboardStore.text);
   } else if (ev.ClipboardRequest) {
     // A page never hands the clipboard to a program unasked.
     void conn.request({ ClipboardReply: { pane: ev.ClipboardRequest.pane, text: "" } }).catch(() => {});
@@ -1047,6 +1230,26 @@ function renderNotices() {
 
 async function main() {
   panesEl = $("panes");
+  const clipToast = $("clipboard-toast");
+  const clipCopyBtn = $("clipboard-copy-btn") as HTMLButtonElement;
+  const clipDismissBtn = $("clipboard-dismiss-btn") as HTMLButtonElement;
+  osc52 = new Osc52Fallback(
+    {
+      show: (onCopy, onDismiss) => {
+        clipCopyBtn.onclick = onCopy;
+        clipDismissBtn.onclick = onDismiss;
+        clipToast.hidden = false;
+      },
+      hide: () => {
+        clipCopyBtn.onclick = null;
+        clipDismissBtn.onclick = null;
+        clipToast.hidden = true;
+      },
+    },
+    undefined,
+    () => input?.focus(),
+  );
+
   conn = new Conn(incoming, (state, detail) => {
     if (state === "connected") sessions++;
     const s = $("status");
@@ -1054,31 +1257,156 @@ async function main() {
     s.className = `status ${state === "connected" ? "ok" : state === "closed" ? "error" : ""}`;
     if (state === "closed") {
       // A new session subscribes again, and focuses again.
+      unsubscribeGrace.cancelAll();
+      copyStates.clear();
+      closeFindBar(false);
+      osc52.clear();
       for (const [pane, v] of views) {
         v.el.remove();
         views.delete(pane);
       }
       focusedPane = null;
+      syncCopyModeUi(null);
       todoStore.clear();
       syncTodoToggle();
       renderProgramStatus();
       renderTodoDrawer();
     }
   });
-  input = new Input(
-    conn,
-    () => {
+  input = new Input(conn, {
+    target: () => {
       const v = focusedPane === null ? undefined : views.get(focusedPane);
       return v && focusedPane !== null ? { pane: focusedPane, view: v.view } : null;
     },
-    () => {},
-    (text) => showPreedit(text),
-  );
+    onActivity: () => {},
+    preedit: (text) => showPreedit(text),
+    isCopyMode: (pane) => copyStates.has(pane),
+    onToggleCopyMode: (pane) => toggleCopyMode(pane),
+    onCopyModeResult: (pane, res) => handleCopyModeResult(pane, res),
+    onOpenFind: (pane) => openFindBar(pane),
+  });
   await Conn.load();
   metrics = await measure(prefs.family, prefs.size);
   const clock = new Worker(__CLOCK_URL__, { type: "module" });
   clock.onmessage = () => conn.tick();
   clock.postMessage(5000);
+
+  // Font popover wiring
+  const fontPresets = $("font-family-presets");
+  for (const preset of FONT_PRESETS) {
+    const opt = document.createElement("option");
+    opt.value = preset;
+    fontPresets.append(opt);
+  }
+  const fontToggle = $("font-toggle");
+  const fontPopover = $("font-popover");
+  const fontFamilyInput = $("font-family-input") as HTMLInputElement;
+  const fontSizeInput = $("font-size-input") as HTMLInputElement;
+  fontFamilyInput.value = prefs.family;
+  fontSizeInput.value = String(prefs.size);
+  const syncFontPopoverOpen = (open: boolean) => {
+    fontToggle.setAttribute("aria-expanded", String(open));
+    fontPopover.classList.toggle("open", open);
+  };
+  const closeFontPopover = () => {
+    const pop = fontPopover as HTMLElement & { hidePopover?: () => void };
+    if (typeof pop.hidePopover === "function") {
+      try {
+        pop.hidePopover();
+      } catch {
+        syncFontPopoverOpen(false);
+      }
+    } else {
+      syncFontPopoverOpen(false);
+    }
+    input.focus();
+  };
+  fontPopover.addEventListener("toggle", (e) => {
+    const open = (e as ToggleEvent).newState === "open";
+    syncFontPopoverOpen(open);
+    if (!open) input.focus();
+  });
+  fontToggle.onclick = () => {
+    const pop = fontPopover as HTMLElement & { togglePopover?: () => void };
+    if (typeof pop.togglePopover === "function") {
+      pop.togglePopover();
+    } else {
+      syncFontPopoverOpen(!fontPopover.classList.contains("open"));
+    }
+  };
+  fontFamilyInput.onchange = () => {
+    void applyFontPrefs({ family: fontFamilyInput.value, size: prefs.size });
+  };
+  fontFamilyInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      void applyFontPrefs({ family: fontFamilyInput.value, size: prefs.size });
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      closeFontPopover();
+    }
+  });
+  fontSizeInput.onchange = () => {
+    void applyFontPrefs({ family: prefs.family, size: clampFontSize(fontSizeInput.value) });
+  };
+  $("font-size-dec").onclick = () => {
+    void applyFontPrefs({ family: prefs.family, size: clampFontSize(prefs.size - 1) });
+  };
+  $("font-size-inc").onclick = () => {
+    void applyFontPrefs({ family: prefs.family, size: clampFontSize(prefs.size + 1) });
+  };
+  $("font-reset").onclick = () => {
+    void applyFontPrefs(resetFontPrefs());
+  };
+  $("font-close").onclick = () => closeFontPopover();
+
+  // Find bar wiring
+  const findInput = $("find-input") as HTMLInputElement;
+  $("find-toggle").onclick = () => {
+    if (findOpen) closeFindBar(true);
+    else if (focusedPane !== null) openFindBar(focusedPane);
+  };
+  $("copy-mode-toggle").onclick = () => {
+    if (focusedPane !== null) toggleCopyMode(focusedPane);
+  };
+  findInput.oninput = () => {
+    const targetPane = findPane ?? focusedPane;
+    if (targetPane !== null) void runSearch(targetPane, findInput.value, "Backward");
+  };
+  findInput.addEventListener("keydown", (e) => {
+    const k = e.key.toLowerCase();
+    const targetPane = findPane ?? focusedPane;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      closeFindBar(true);
+    } else if (e.key === "Enter" && targetPane !== null) {
+      e.preventDefault();
+      void runSearch(targetPane, findInput.value, e.shiftKey ? "Forward" : "Backward");
+    } else if (((isMac && e.metaKey && !e.shiftKey) || (!isMac && e.ctrlKey && e.shiftKey)) && k === "f") {
+      e.preventDefault();
+      findInput.select();
+    }
+  });
+  $("find-prev").onclick = () => {
+    const targetPane = findPane ?? focusedPane;
+    if (targetPane !== null) void runSearch(targetPane, findInput.value, "Backward");
+  };
+  $("find-next").onclick = () => {
+    const targetPane = findPane ?? focusedPane;
+    if (targetPane !== null) void runSearch(targetPane, findInput.value, "Forward");
+  };
+  $("find-close").onclick = () => closeFindBar(true);
+
+  // Reactive light/dark appearance sync
+  const darkMql = window.matchMedia?.("(prefers-color-scheme: dark)");
+  if (darkMql) {
+    document.documentElement.dataset.theme = darkMql.matches ? "dark" : "light";
+    darkMql.addEventListener?.("change", (ev) => {
+      document.documentElement.dataset.theme = ev.matches ? "dark" : "light";
+      conn.with((c) => c.set_appearance(ev.matches));
+    });
+  }
+
   $("todo-toggle").onclick = () => setTodoDrawerOpen(!todoDrawerOpen);
   $("disconnect").onclick = () => {
     if (conn.open) {
@@ -1113,7 +1441,10 @@ async function main() {
   addEventListener("beforeunload", (e) => {
     if (conn.open) e.preventDefault();
   });
-  panesEl.addEventListener("pointerdown", () => input.focus());
+  panesEl.addEventListener("pointerdown", (e) => {
+    if ((e.target as HTMLElement | null)?.closest("#find-bar")) return;
+    input.focus();
+  });
   conn.connect();
 }
 
@@ -1122,12 +1453,13 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
   (window as any).__thurmTest = {
     text: (pane?: number) => views.get(pane ?? focusedPane ?? -1)?.view.text.join("\n") ?? "",
     focusedPane: () => focusedPane,
-    panes: () => [...views.keys()],
+    panes: () => [...views.entries()].filter(([, v]) => !v.hidden).map(([id]) => id),
     notices: () => notices.map((n) => ({ ...n })),
     programs: (pane?: number) => infos.get(pane ?? focusedPane ?? -1)?.programs ?? [],
     connected: () => conn.open,
     sessions: () => sessions,
     selection: () => (focusedPane === null ? "" : (conn.client?.selection_text(focusedPane) ?? "")),
+    copyMode: (pane?: number) => copyStates.get(pane ?? focusedPane ?? -1) ?? null,
     cell: () => ({ w: metrics.cw / metrics.dpr, h: metrics.ch / metrics.dpr }),
   };
 

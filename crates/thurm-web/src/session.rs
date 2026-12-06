@@ -3,16 +3,19 @@
 //! Subscribed panes have a local copy, as in the apps (`thurm-ffi`): `Attach` and `Output`
 //! feed it, it answers viewport and selection locally, and encodes keys and mice into bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use serde_json::json;
 use thurm_proto::{
-    CAP_DEFLATE, CAP_MOBILE, Envelope, Event, KeyAction, MouseButton, MouseEvent, MouseKind,
-    PROTOCOL_VERSION, PaneId, PaneSize, Request, Response, ScrollCmd, ServerMessage, codec,
-    hello_compatible,
+    CAP_DEFLATE, CAP_DELTA_ATTACH, CAP_MOBILE, Envelope, Event, KeyAction, MouseButton, MouseEvent,
+    MouseKind, PROTOCOL_VERSION, PaneId, PaneSize, Request, Response, ScrollCmd, ServerMessage,
+    codec, hello_compatible,
 };
-use thurm_term::{ClientView, EngineConfig, MouseOutcome, Terminal};
+use thurm_term::{
+    ClientView, CopyKey, CopyModeSnapshot, CopyOutcome, CopySelectionKind, EngineConfig,
+    MouseOutcome, PendingKey, Terminal,
+};
 use web_time::Instant;
 
 use crate::grid::{Draw, Grid};
@@ -21,6 +24,9 @@ use crate::keys;
 /// The daemon drops a mobile client after 45 s without a message.
 const PING_EVERY: Duration = Duration::from_secs(15);
 
+/// Maximum number of recently unsubscribed panes retained for `SubscribeSince` delta attach.
+const MAX_RETAINED_PANES: usize = 16;
+
 /// The client name in `Hello` (shown in the daemon's log).
 pub const CLIENT: &str = "thurm-web";
 
@@ -28,6 +34,7 @@ struct LocalPane {
     term: Terminal,
     view: ClientView,
     grid: Grid,
+    seq: Option<u64>,
 }
 
 impl LocalPane {
@@ -51,7 +58,13 @@ pub struct Session {
     next_id: u64,
     hello_id: u64,
     panes: HashMap<PaneId, LocalPane>,
+    retained: HashMap<PaneId, LocalPane>,
+    retained_order: VecDeque<PaneId>,
+    retained_pending: HashMap<PaneId, LocalPane>,
+    pending_subscribe_reqs: HashMap<u64, PaneId>,
     pending_attach_chunks: HashMap<PaneId, AttachChunks>,
+    daemon_delta_attach: bool,
+    dark: bool,
     engine: EngineConfig,
     last_sent: Instant,
 }
@@ -64,6 +77,58 @@ pub enum KeyResult {
     Ignored,
 }
 
+fn copy_mode_snapshot_json(snap: &CopyModeSnapshot) -> serde_json::Value {
+    let selection_kind = snap.selection_kind.map(|k| match k {
+        CopySelectionKind::Char => "char",
+        CopySelectionKind::Line => "line",
+        CopySelectionKind::Block => "block",
+    });
+    let pending = match snap.pending {
+        PendingKey::None => "none",
+        PendingKey::G => "g",
+        PendingKey::Find {
+            forward: true,
+            till: false,
+        } => "f",
+        PendingKey::Find {
+            forward: false,
+            till: false,
+        } => "F",
+        PendingKey::Find {
+            forward: true,
+            till: true,
+        } => "t",
+        PendingKey::Find {
+            forward: false,
+            till: true,
+        } => "T",
+        PendingKey::Search { forward: true } => "search_forward",
+        PendingKey::Search { forward: false } => "search_backward",
+    };
+    json!({
+        "active": true,
+        "selection_kind": selection_kind,
+        "pending": pending,
+        "count": snap.count,
+        "search_query": snap.search_query,
+        "search_forward": snap.search_forward,
+        "match_count": snap.match_count,
+        "focused_match_index": snap.focused_match_index,
+        "cursor_row": snap.cursor.row,
+        "cursor_col": snap.cursor.col,
+        "total_rows": snap.total_rows,
+        "viewport_top_row": snap.viewport_top_row,
+        "viewport_rows": snap.viewport_rows,
+        "cols": snap.cols,
+    })
+}
+
+fn default_web_config() -> thurm_config::Config {
+    let mut cfg = thurm_config::Config::default();
+    cfg.colors.theme = Some("light:thurm-light,dark:thurm".into());
+    cfg
+}
+
 impl Session {
     /// `dark`: the page's color scheme, which picks the default theme's dark or light side.
     pub fn new(dark: bool) -> Session {
@@ -74,8 +139,14 @@ impl Session {
             next_id: 1,
             hello_id: 0,
             panes: HashMap::new(),
+            retained: HashMap::new(),
+            retained_order: VecDeque::new(),
+            retained_pending: HashMap::new(),
+            pending_subscribe_reqs: HashMap::new(),
             pending_attach_chunks: HashMap::new(),
-            engine: EngineConfig::from_config(&thurm_config::Config::default(), dark),
+            daemon_delta_attach: false,
+            dark,
+            engine: EngineConfig::from_config(&default_web_config(), dark),
             last_sent: Instant::now(),
         };
         s.hello_id = s.request(Request::Hello {
@@ -88,6 +159,7 @@ impl Session {
                 CAP_DEFLATE.into(),
                 thurm_proto::CAP_DEFLATE_V2.into(),
                 thurm_proto::CAP_TODO.into(),
+                CAP_DELTA_ATTACH.into(),
             ],
         });
         s
@@ -127,6 +199,22 @@ impl Session {
     pub fn request(&mut self, request: Request) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        if let Request::Search {
+            pane,
+            ref query,
+            direction,
+        } = request
+            && let Some(p) = self.panes.get_mut(&pane)
+        {
+            let found = p.term.search(query.as_deref(), direction);
+            self.frame_event(pane);
+            self.events.push(json!({
+                "kind": "response",
+                "id": id,
+                "ok": Response::Search { found },
+            }));
+            return id;
+        }
         self.send(id, request);
         id
     }
@@ -155,6 +243,10 @@ impl Session {
             // A newer daemon's response: fail the request waiting for it. A newer event: skip.
             Err(_) => {
                 if let Some(id) = codec::response_id(frame) {
+                    if let Some(pane) = self.pending_subscribe_reqs.remove(&id) {
+                        self.fallback_subscribe(pane);
+                        return;
+                    }
                     self.events.push(json!({"kind": "response", "id": id,
                         "error": "the daemon answered in a form this page does not know"}));
                 }
@@ -163,10 +255,18 @@ impl Session {
         };
         match msg {
             ServerMessage::Response { id, result } if id == self.hello_id => self.hello(result),
-            ServerMessage::Response { id, result } => self.events.push(match result {
-                Ok(r) => json!({"kind": "response", "id": id, "ok": r}),
-                Err(e) => json!({"kind": "response", "id": id, "error": e}),
-            }),
+            ServerMessage::Response { id, result } => {
+                if let Some(pane) = self.pending_subscribe_reqs.remove(&id) {
+                    if result.is_err() {
+                        self.fallback_subscribe(pane);
+                    }
+                    return;
+                }
+                self.events.push(match result {
+                    Ok(r) => json!({"kind": "response", "id": id, "ok": r}),
+                    Err(e) => json!({"kind": "response", "id": id, "error": e}),
+                });
+            }
             ServerMessage::Event(ev) => self.event(ev),
         }
     }
@@ -178,20 +278,53 @@ impl Session {
                 build,
                 capabilities,
                 ..
-            }) => json!({
-                "kind": "hello",
-                "version": version,
-                "build": build,
-                "compatible": hello_compatible(version, &capabilities),
-                "newer": version > PROTOCOL_VERSION,
-                "capabilities": capabilities,
-            }),
+            }) => {
+                self.daemon_delta_attach = capabilities
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_DELTA_ATTACH);
+                json!({
+                    "kind": "hello",
+                    "version": version,
+                    "build": build,
+                    "compatible": hello_compatible(version, &capabilities),
+                    "newer": version > PROTOCOL_VERSION,
+                    "capabilities": capabilities,
+                })
+            }
             Ok(other) => json!({"kind": "hello", "error": format!("unexpected answer {other:?}")}),
             Err(e) => json!({"kind": "hello", "error": e}),
         });
     }
 
+    fn remove_retained(&mut self, pane: PaneId) -> Option<LocalPane> {
+        self.retained_order.retain(|&p| p != pane);
+        self.retained.remove(&pane)
+    }
+
+    fn stash_retained(&mut self, pane: PaneId, entry: LocalPane) {
+        self.retained_order.retain(|&p| p != pane);
+        while self.retained.len() >= MAX_RETAINED_PANES {
+            if let Some(oldest) = self.retained_order.pop_front() {
+                self.retained.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.retained.insert(pane, entry);
+        self.retained_order.push_back(pane);
+    }
+
+    fn fallback_subscribe(&mut self, pane: PaneId) {
+        self.retained_pending.remove(&pane);
+        self.remove_retained(pane);
+        if !self.panes.contains_key(&pane) {
+            self.notify(Request::Subscribe { pane });
+        }
+    }
+
     fn apply_attach(&mut self, pane: PaneId, size: PaneSize, state: &[u8]) {
+        self.retained_pending.remove(&pane);
+        self.remove_retained(pane);
         let mut term = Terminal::new(size, self.engine.clone());
         // A browser reads no files; the daemon has replaced the pane's own media.
         term.set_reads_media(false);
@@ -203,6 +336,7 @@ impl Session {
                 term,
                 view: ClientView::new(),
                 grid: Grid::default(),
+                seq: None,
             },
         );
         self.frame_event(pane);
@@ -221,10 +355,7 @@ impl Session {
                 total,
                 data,
             } => {
-                if total == 0
-                    || seq >= total
-                    || data.len() > codec::MAX_ATTACH_BYTES
-                {
+                if total == 0 || seq >= total || data.len() > codec::MAX_ATTACH_BYTES {
                     self.pending_attach_chunks.remove(&pane);
                     return;
                 }
@@ -265,12 +396,59 @@ impl Session {
                     self.apply_attach(pane, entry.size, &entry.data);
                 }
             }
+            Event::AttachDelta { pane, seq, data } => {
+                if let Some(p) = self.panes.get_mut(&pane) {
+                    if data.is_empty() && (p.seq.is_none() || p.seq == Some(seq)) {
+                        p.seq = Some(seq);
+                        return;
+                    }
+                    if p.seq
+                        .is_some_and(|s| s.checked_add(data.len() as u64) == Some(seq))
+                    {
+                        p.term.advance(&data);
+                        p.drain();
+                        p.seq = Some(seq);
+                        if p.term.sync_deadline().is_none() {
+                            self.frame_event(pane);
+                        }
+                        return;
+                    }
+                    p.seq = None;
+                    self.notify(Request::Subscribe { pane });
+                    return;
+                }
+                if let Some(mut p) = self.retained_pending.remove(&pane) {
+                    let empty_anchor = data.is_empty() && p.seq == Some(seq);
+                    let contiguous = !data.is_empty()
+                        && p.seq
+                            .is_some_and(|s| s.checked_add(data.len() as u64) == Some(seq));
+                    if empty_anchor || contiguous {
+                        if contiguous {
+                            p.term.advance(&data);
+                            p.drain();
+                        }
+                        p.seq = Some(seq);
+                        p.view.invalidate();
+                        p.grid.invalidate();
+                        let draw_now = p.term.sync_deadline().is_none();
+                        self.panes.insert(pane, p);
+                        if draw_now {
+                            self.frame_event(pane);
+                        }
+                    } else {
+                        self.notify(Request::Subscribe { pane });
+                    }
+                }
+            }
             // Inside a synchronized update, or at a prompt waiting for the shell's redraw after
             // a resize, the frame waits for its end or `tick` at the deadline.
             Event::Output { pane, data } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.term.advance(&data);
                     p.drain();
+                    if let Some(s) = p.seq {
+                        p.seq = s.checked_add(data.len() as u64);
+                    }
                     if p.term.sync_deadline().is_none() {
                         self.frame_event(pane);
                     }
@@ -279,12 +457,32 @@ impl Session {
             Event::Resized { pane, size } => {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.term.resize(size);
+                    if self.daemon_delta_attach {
+                        p.seq = p.seq.and_then(|s| s.checked_add(1));
+                    }
                     if p.term.sync_deadline().is_none() {
                         self.frame_event(pane);
+                    }
+                } else if let Some(p) = self.retained_pending.get_mut(&pane) {
+                    p.term.resize(size);
+                    if self.daemon_delta_attach {
+                        p.seq = p.seq.and_then(|s| s.checked_add(1));
+                        if p.seq.is_none() {
+                            self.fallback_subscribe(pane);
+                        }
                     }
                 }
             }
             Event::EventDropped { count } => {
+                for p in self.panes.values_mut() {
+                    p.seq = None;
+                }
+                for p in self.retained.values_mut() {
+                    p.seq = None;
+                }
+                for p in self.retained_pending.values_mut() {
+                    p.seq = None;
+                }
                 self.events
                     .push(json!({"kind": "event", "event": {"EventDropped": {"count": count}}}));
             }
@@ -292,6 +490,8 @@ impl Session {
                 if let Event::PaneClosed { pane } = &other {
                     self.panes.remove(pane);
                     self.pending_attach_chunks.remove(pane);
+                    self.retained_pending.remove(pane);
+                    self.remove_retained(*pane);
                 }
                 self.events.push(json!({"kind": "event", "event": other}));
             }
@@ -305,18 +505,183 @@ impl Session {
     }
 
     pub fn subscribe(&mut self, pane: PaneId, size: PaneSize) {
+        if self.panes.contains_key(&pane) {
+            self.notify(Request::Resize { pane, size });
+            return;
+        }
+        if self.daemon_delta_attach
+            && let Some(mut p) = self.remove_retained(pane)
+            && let Some(since_seq) = p.seq
+        {
+            p.view = ClientView::new();
+            p.grid = Grid::default();
+            self.retained_pending.insert(pane, p);
+            let id = self.next_id;
+            self.next_id += 1;
+            self.pending_subscribe_reqs.insert(id, pane);
+            self.send(id, Request::SubscribeSince { pane, since_seq });
+            self.notify(Request::Resize { pane, size });
+            return;
+        }
+        self.retained_pending.remove(&pane);
+        self.remove_retained(pane);
         self.notify(Request::Subscribe { pane });
         self.notify(Request::Resize { pane, size });
     }
 
     pub fn unsubscribe(&mut self, pane: PaneId) {
-        self.panes.remove(&pane);
         self.pending_attach_chunks.remove(&pane);
+        self.retained_pending.remove(&pane);
+        if let Some(p) = self.panes.remove(&pane)
+            && self.daemon_delta_attach
+            && p.seq.is_some()
+        {
+            self.stash_retained(pane, p);
+        }
         self.notify(Request::Unsubscribe { pane });
     }
 
     pub fn resize(&mut self, pane: PaneId, size: PaneSize) {
         self.notify(Request::Resize { pane, size });
+    }
+
+    pub fn set_appearance(&mut self, dark: bool) {
+        if self.dark == dark {
+            return;
+        }
+        self.dark = dark;
+        self.engine = EngineConfig::from_config(&default_web_config(), dark);
+        let mut active = Vec::new();
+        for (&pane, p) in &mut self.panes {
+            p.term.set_config(self.engine.clone());
+            p.view.invalidate();
+            p.grid.invalidate();
+            active.push(pane);
+        }
+        for p in self.retained.values_mut() {
+            p.term.set_config(self.engine.clone());
+            p.view.invalidate();
+            p.grid.invalidate();
+        }
+        for p in self.retained_pending.values_mut() {
+            p.term.set_config(self.engine.clone());
+            p.view.invalidate();
+            p.grid.invalidate();
+        }
+        for pane in active {
+            self.frame_event(pane);
+        }
+    }
+
+    pub fn copy_mode_enter(&mut self, pane: PaneId) -> Option<serde_json::Value> {
+        let p = self.panes.get_mut(&pane)?;
+        let snap = p.term.enter_copy_mode();
+        self.frame_event(pane);
+        Some(copy_mode_snapshot_json(&snap))
+    }
+
+    pub fn copy_mode_exit(&mut self, pane: PaneId) -> bool {
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return false;
+        };
+        let exited = p.term.exit_copy_mode();
+        if exited {
+            self.frame_event(pane);
+        }
+        exited
+    }
+
+    pub fn copy_mode_state(&self, pane: PaneId) -> Option<serde_json::Value> {
+        self.panes
+            .get(&pane)
+            .and_then(|p| p.term.copy_mode_snapshot())
+            .map(|s| copy_mode_snapshot_json(&s))
+    }
+
+    pub fn copy_mode_key(
+        &mut self,
+        pane: PaneId,
+        code: &str,
+        key: &str,
+        mods: u8,
+        action: KeyAction,
+    ) -> serde_json::Value {
+        let Some(ev) = keys::key_event(code, key, mods, action) else {
+            let snap = self.copy_mode_state(pane);
+            return match snap {
+                Some(s) => json!({ "outcome": "ignored", "snapshot": s }),
+                None => json!({ "outcome": "ignored" }),
+            };
+        };
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return json!({ "outcome": "ignored" });
+        };
+        let outcome = p.term.copy_mode_key_event(&ev);
+        let snap = match &outcome {
+            CopyOutcome::Handled | CopyOutcome::Ignored => p
+                .term
+                .copy_mode_snapshot()
+                .map(|s| copy_mode_snapshot_json(&s)),
+            CopyOutcome::Exit | CopyOutcome::Yank(_) => None,
+        };
+        if !matches!(outcome, CopyOutcome::Ignored) {
+            self.frame_event(pane);
+        }
+        match outcome {
+            CopyOutcome::Ignored => match snap {
+                Some(s) => json!({ "outcome": "ignored", "snapshot": s }),
+                None => json!({ "outcome": "ignored" }),
+            },
+            CopyOutcome::Handled => match snap {
+                Some(s) => json!({ "outcome": "handled", "snapshot": s }),
+                None => json!({ "outcome": "handled" }),
+            },
+            CopyOutcome::Exit => json!({ "outcome": "exit" }),
+            CopyOutcome::Yank(text) => json!({ "outcome": "yank", "yanked": text }),
+        }
+    }
+
+    pub fn copy_mode_text(&mut self, pane: PaneId, text: &str) -> serde_json::Value {
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return json!({ "outcome": "ignored" });
+        };
+        if !p.term.is_copy_mode() {
+            return json!({ "outcome": "ignored" });
+        }
+        let mut last = CopyOutcome::Ignored;
+        let mut changed = false;
+        for ch in text.chars().filter(|c| !c.is_control()) {
+            let outcome = p.term.copy_mode_key(CopyKey::Char(ch));
+            if !matches!(outcome, CopyOutcome::Ignored) {
+                changed = true;
+            }
+            last = outcome;
+            if matches!(last, CopyOutcome::Exit | CopyOutcome::Yank(_)) {
+                break;
+            }
+        }
+        let snap = match &last {
+            CopyOutcome::Handled | CopyOutcome::Ignored => p
+                .term
+                .copy_mode_snapshot()
+                .map(|s| copy_mode_snapshot_json(&s)),
+            CopyOutcome::Exit | CopyOutcome::Yank(_) => None,
+        };
+        if changed {
+            self.frame_event(pane);
+        }
+        match last {
+            CopyOutcome::Ignored => match snap {
+                Some(s) => json!({ "outcome": "ignored", "snapshot": s }),
+                None => json!({ "outcome": "ignored" }),
+            },
+            CopyOutcome::Handled => match snap {
+                Some(s) => json!({ "outcome": "handled", "snapshot": s }),
+                None => json!({ "outcome": "handled" }),
+            },
+            CopyOutcome::Exit => json!({ "outcome": "exit" }),
+            CopyOutcome::Yank(yanked) => json!({ "outcome": "yank", "yanked": yanked }),
+        }
     }
 
     pub fn focus(&mut self, pane: PaneId, focused: bool) {
@@ -341,6 +706,7 @@ impl Session {
             return KeyResult::Ignored;
         };
         match self.panes.get_mut(&pane) {
+            Some(p) if p.term.is_copy_mode() => return KeyResult::Ignored,
             Some(p) => {
                 let bytes = p.term.key(&ev);
                 if !bytes.is_empty() {
@@ -360,6 +726,9 @@ impl Session {
             return;
         }
         if let Some(p) = self.panes.get_mut(&pane) {
+            if p.term.is_copy_mode() {
+                return;
+            }
             p.term.scroll(ScrollCmd::Bottom);
             p.term.clear_selection();
             self.frame_event(pane);
@@ -611,6 +980,7 @@ mod tests {
                         CAP_DEFLATE.to_owned(),
                         thurm_proto::CAP_DEFLATE_V2.to_owned(),
                         thurm_proto::CAP_TODO.to_owned(),
+                        CAP_DELTA_ATTACH.to_owned(),
                     ]
                 );
             }
@@ -956,5 +1326,320 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["kind"], "event");
         assert_eq!(events[0]["event"]["EventDropped"]["count"], 9);
+    }
+
+    #[test]
+    fn delta_attach_tracks_sequences_and_resumes_via_subscribe_since() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        assert!(s.daemon_delta_attach);
+        sent(&mut s);
+        s.take_events();
+
+        attach(&mut s, 1, b"hello\r\n");
+        // Empty anchor right after Attach establishes seq = 100.
+        s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+            pane: 1,
+            seq: 100,
+            data: Vec::new(),
+        })))
+        .unwrap();
+        assert_eq!(s.panes.get(&1).unwrap().seq, Some(100));
+
+        // Output (5 bytes) advances seq to 105; Resized advances seq to 106.
+        s.receive(&server(&ServerMessage::Event(Event::Output {
+            pane: 1,
+            data: b"world".to_vec(),
+        })))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Event(Event::Resized {
+            pane: 1,
+            size: size(),
+        })))
+        .unwrap();
+        assert_eq!(s.panes.get(&1).unwrap().seq, Some(106));
+
+        // Unsubscribe retains pane for delta attach; resubscribing sends SubscribeSince(106).
+        s.unsubscribe(1);
+        assert!(!s.panes.contains_key(&1));
+        assert!(s.retained.contains_key(&1));
+        let out = sent(&mut s);
+        assert!(matches!(out[0].request, Request::Unsubscribe { pane: 1 }));
+
+        s.take_events();
+        s.subscribe(1, size());
+        let out = sent(&mut s);
+        assert!(matches!(
+            out[0].request,
+            Request::SubscribeSince {
+                pane: 1,
+                since_seq: 106
+            }
+        ));
+        assert!(matches!(out[1].request, Request::Resize { pane: 1, .. }));
+
+        // Daemon replays missed bytes via AttachDelta(111, "!\r\nok").
+        s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+            pane: 1,
+            seq: 111,
+            data: b"!\r\nok".to_vec(),
+        })))
+        .unwrap();
+        assert!(s.panes.contains_key(&1));
+        assert!(!s.retained_pending.contains_key(&1));
+        assert_eq!(s.panes.get(&1).unwrap().seq, Some(111));
+        assert!(
+            s.take_events()
+                .iter()
+                .any(|e| e["kind"] == "frame" && e["pane"] == 1)
+        );
+        assert_eq!(screen(&mut s, 1), ["hello", "world!", "ok", ""]);
+    }
+
+    #[test]
+    fn delta_attach_falls_back_safely_on_mismatch_error_and_eviction() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        sent(&mut s);
+
+        // 1. Sequence mismatch on retained_pending triggers full Subscribe.
+        attach(&mut s, 1, b"first");
+        s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+            pane: 1,
+            seq: 50,
+            data: Vec::new(),
+        })))
+        .unwrap();
+        s.unsubscribe(1);
+        sent(&mut s);
+        s.subscribe(1, size());
+        sent(&mut s);
+        s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+            pane: 1,
+            seq: 999, // mismatch: expected 50 + 3 = 53
+            data: b"abc".to_vec(),
+        })))
+        .unwrap();
+        let out = sent(&mut s);
+        assert!(
+            out.iter()
+                .any(|e| matches!(e.request, Request::Subscribe { pane: 1 }))
+        );
+        assert!(!s.retained_pending.contains_key(&1));
+
+        // 2. SubscribeSince error response falls back to Subscribe without leaking response to page.
+        attach(&mut s, 2, b"two");
+        s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+            pane: 2,
+            seq: 10,
+            data: Vec::new(),
+        })))
+        .unwrap();
+        s.unsubscribe(2);
+        sent(&mut s);
+        s.take_events();
+        s.subscribe(2, size());
+        let out = sent(&mut s);
+        let sub_id = out[0].id;
+        assert!(matches!(
+            out[0].request,
+            Request::SubscribeSince {
+                pane: 2,
+                since_seq: 10
+            }
+        ));
+        s.receive(&server(&ServerMessage::Response {
+            id: sub_id,
+            result: Err("unsupported".into()),
+        }))
+        .unwrap();
+        let evs = s.take_events();
+        assert!(!evs.iter().any(|e| e["kind"] == "response"));
+        let out = sent(&mut s);
+        assert!(
+            out.iter()
+                .any(|e| matches!(e.request, Request::Subscribe { pane: 2 }))
+        );
+
+        // 3. EventDropped clears retained sequences so stale seq is never sent.
+        attach(&mut s, 3, b"three");
+        s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+            pane: 3,
+            seq: 20,
+            data: Vec::new(),
+        })))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Event(Event::EventDropped {
+            count: 1,
+        })))
+        .unwrap();
+        assert_eq!(s.panes.get(&3).unwrap().seq, None);
+        s.unsubscribe(3);
+        assert!(!s.retained.contains_key(&3));
+
+        // 4. Daemon without CAP_DELTA_ATTACH uses plain Subscribe.
+        let mut legacy = Session::new(true);
+        legacy
+            .receive(&server(&ServerMessage::Response {
+                id: legacy.hello_id,
+                result: Ok(Response::Hello {
+                    version: PROTOCOL_VERSION,
+                    daemon_pid: 1,
+                    restored: false,
+                    build: "legacy".into(),
+                    capabilities: vec!["active-size".into()],
+                }),
+            }))
+            .unwrap();
+        sent(&mut legacy);
+        attach(&mut legacy, 1, b"legacy");
+        legacy.unsubscribe(1);
+        assert!(legacy.retained.is_empty());
+        sent(&mut legacy);
+        legacy.subscribe(1, size());
+        assert!(matches!(
+            sent(&mut legacy)[0].request,
+            Request::Subscribe { pane: 1 }
+        ));
+    }
+
+    #[test]
+    fn retained_panes_are_bounded() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        for id in 1..=(MAX_RETAINED_PANES as u64 + 4) {
+            attach(&mut s, id, b"hi");
+            s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+                pane: id,
+                seq: 1,
+                data: Vec::new(),
+            })))
+            .unwrap();
+            s.unsubscribe(id);
+        }
+        assert_eq!(s.retained.len(), MAX_RETAINED_PANES);
+        assert!(!s.retained.contains_key(&1));
+        assert!(s.retained.contains_key(&(MAX_RETAINED_PANES as u64 + 4)));
+    }
+
+    #[test]
+    fn copy_mode_navigation_visual_search_and_sgr8_blanking() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        attach(&mut s, 1, b"user \x1b[8mhunter2\x1b[m ok\r\nalpha beta\r\n");
+        sent(&mut s);
+        s.take_events();
+
+        let snap = s.copy_mode_enter(1).expect("entered copy mode");
+        assert_eq!(snap["active"], true);
+        assert_eq!(snap["selection_kind"], serde_json::Value::Null);
+        assert!(s.take_events().iter().any(|e| e["kind"] == "frame"));
+
+        // Keys while in Copy Mode must NOT forward to PTY.
+        assert!(matches!(
+            s.key(1, "KeyJ", "j", 0, KeyAction::Press),
+            KeyResult::Ignored
+        ));
+        s.text(1, "abc");
+        assert!(sent(&mut s).is_empty());
+
+        // Move to top row, toggle line visual selection (`V`), and yank (`y`) — SGR 8 blanked.
+        s.copy_mode_key(1, "KeyG", "g", 0, KeyAction::Press);
+        let g2 = s.copy_mode_key(1, "KeyG", "g", 0, KeyAction::Press);
+        assert_eq!(g2["snapshot"]["cursor_row"], 0);
+        let vis = s.copy_mode_key(1, "KeyV", "V", thurm_proto::mods::SHIFT, KeyAction::Press);
+        assert_eq!(vis["snapshot"]["selection_kind"], "line");
+        let yanked = s.copy_mode_key(1, "KeyY", "y", 0, KeyAction::Press);
+        assert_eq!(yanked["outcome"], "yank");
+        assert_eq!(yanked["yanked"], "user         ok");
+        assert!(s.copy_mode_state(1).is_none());
+
+        // Search inside Copy Mode ignores concealed SGR 8 text and finds visible text.
+        s.copy_mode_enter(1);
+        s.copy_mode_key(1, "KeyG", "g", 0, KeyAction::Press);
+        s.copy_mode_key(1, "KeyG", "g", 0, KeyAction::Press);
+        s.copy_mode_key(1, "Slash", "/", 0, KeyAction::Press);
+        let mid = s.copy_mode_text(1, "hunter2");
+        assert_eq!(mid["snapshot"]["match_count"], 0);
+        assert_eq!(
+            s.copy_mode_key(1, "Escape", "Escape", 0, KeyAction::Press)["outcome"],
+            "handled"
+        );
+        s.copy_mode_key(1, "Slash", "/", 0, KeyAction::Press);
+        let hit = s.copy_mode_text(1, "beta");
+        assert_eq!(hit["snapshot"]["match_count"], 1);
+        assert_eq!(
+            s.copy_mode_key(1, "Enter", "Enter", 0, KeyAction::Press)["snapshot"]["cursor_row"],
+            1
+        );
+        assert!(s.copy_mode_exit(1));
+        assert!(!s.copy_mode_exit(1));
+    }
+
+    #[test]
+    fn local_search_request_emits_highlights_and_response() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        attach(&mut s, 1, b"one match\r\ntwo match\r\n");
+        sent(&mut s);
+        s.take_events();
+
+        let id = s.request(Request::Search {
+            pane: 1,
+            query: Some("match".into()),
+            direction: thurm_proto::SearchDirection::Backward,
+        });
+        // Answered locally without sending Request::Search to daemon.
+        assert!(sent(&mut s).is_empty());
+        let evs = s.take_events();
+        assert!(evs.iter().any(|e| e["kind"] == "frame" && e["pane"] == 1));
+        assert!(evs.iter().any(|e| {
+            e["kind"] == "response" && e["id"] == id && e["ok"]["Search"]["found"] == true
+        }));
+
+        let p = s.panes.get_mut(&1).unwrap();
+        p.grid.invalidate();
+        let draw = s.draw(1).unwrap();
+        let has_match_flag = draw
+            .cells
+            .chunks(crate::grid::CELL_WORDS)
+            .any(|c| (c[4] as u16) & thurm_proto::cell_flags::SEARCH_MATCH != 0);
+        let has_focus_flag = draw
+            .cells
+            .chunks(crate::grid::CELL_WORDS)
+            .any(|c| (c[4] as u16) & thurm_proto::cell_flags::SEARCH_FOCUS != 0);
+        assert!(has_match_flag);
+        assert!(has_focus_flag);
+
+        // Clearing search clears highlights.
+        s.request(Request::Search {
+            pane: 1,
+            query: None,
+            direction: thurm_proto::SearchDirection::Backward,
+        });
+        let p = s.panes.get_mut(&1).unwrap();
+        p.grid.invalidate();
+        let cleared = s.draw(1).unwrap();
+        assert!(
+            !cleared
+                .cells
+                .chunks(crate::grid::CELL_WORDS)
+                .any(|c| (c[4] as u16) & thurm_proto::cell_flags::SEARCH_MATCH != 0)
+        );
+    }
+
+    #[test]
+    fn set_appearance_updates_theme_and_requests_repaint() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        attach(&mut s, 1, b"hi");
+        let dark_bg = s.draw(1).unwrap().meta.colors.background;
+        s.take_events();
+
+        s.set_appearance(false);
+        let evs = s.take_events();
+        assert!(evs.iter().any(|e| e["kind"] == "frame" && e["pane"] == 1));
+        let light_bg = s.draw(1).unwrap().meta.colors.background;
+        assert_ne!(dark_bg, light_bg);
     }
 }

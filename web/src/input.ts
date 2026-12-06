@@ -1,10 +1,12 @@
-// Keyboard, IME, clipboard and mouse for the focused pane. Keys go to a hidden textarea at the
-// cursor, so the browser's text input (layouts, dead keys, IME candidates) works as usual;
+// Keyboard, IME, clipboard, links and mouse for the focused pane. Keys go to a hidden textarea
+// at the cursor, so the browser's text input (layouts, dead keys, IME candidates) works as usual;
 // the wasm session encodes keys like the apps do.
 import type { Conn } from "./conn";
+import type { CopyModeKeyResult } from "./copy-mode";
+import { isLinkModifier, openSafeUrl } from "./links";
 import type { PaneView } from "./render";
 
-export const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+export const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 // thurm_proto::mods
 const SHIFT = 1;
@@ -26,6 +28,16 @@ export function mods(e: KeyboardEvent | MouseEvent): number {
 }
 
 export type Target = { pane: number; view: PaneView } | null;
+
+export type InputCallbacks = {
+  target: () => Target;
+  onActivity: () => void;
+  preedit: (text: string) => void;
+  isCopyMode?: (pane: number) => boolean;
+  onToggleCopyMode?: (pane: number) => void;
+  onCopyModeResult?: (pane: number, result: CopyModeKeyResult) => void;
+  onOpenFind?: (pane: number) => void;
+};
 
 // thurm_proto::MouseButton as the session takes it: left, middle, right, back, forward; 255 none.
 const NO_BUTTON = 255;
@@ -52,23 +64,27 @@ export class Input {
   readonly area = document.getElementById("input") as HTMLTextAreaElement;
   private composing = false;
   private wheelPx = 0;
+  private hovered: { pane: number; view: PaneView; clientX: number; clientY: number } | null = null;
+  private pendingLinkClick: { pane: number; url: string } | null = null;
 
   constructor(
     private conn: Conn,
-    private target: () => Target,
-    private onActivity: () => void,
-    private preedit: (text: string) => void,
+    private cb: InputCallbacks,
   ) {
     const a = this.area;
     a.addEventListener("keydown", (e) => this.keydown(e));
-    a.addEventListener("keyup", (e) => this.key(e, 2));
+    a.addEventListener("keyup", (e) => {
+      const t = this.cb.target();
+      if (t && this.cb.isCopyMode?.(t.pane)) return;
+      this.key(e, 2);
+    });
     a.addEventListener("compositionstart", () => {
       this.composing = true;
     });
-    a.addEventListener("compositionupdate", (e) => this.preedit(e.data));
+    a.addEventListener("compositionupdate", (e) => this.cb.preedit(e.data));
     a.addEventListener("compositionend", (e) => {
       this.composing = false;
-      this.preedit("");
+      this.cb.preedit("");
       this.text(e.data);
     });
     a.addEventListener("input", (e) => {
@@ -80,16 +96,32 @@ export class Input {
     a.addEventListener("paste", (e) => {
       e.preventDefault();
       const text = e.clipboardData?.getData("text/plain") ?? "";
-      const t = this.target();
-      if (t && text) this.conn.with((c) => c.paste(t.pane, text));
+      const t = this.cb.target();
+      if (t && text && !this.cb.isCopyMode?.(t.pane)) this.conn.with((c) => c.paste(t.pane, text));
     });
     document.addEventListener("copy", (e) => {
-      const t = this.target();
-      const text = t ? (this.conn.client?.selection_text(t.pane) ?? "") : "";
+      const t = this.cb.target();
+      if (!t) return;
+      if (this.cb.isCopyMode?.(t.pane)) {
+        const raw = this.conn.with((c) => c.copy_mode_key(t.pane, "KeyY", "y", 0, 0));
+        if (raw) {
+          const parsed = JSON.parse(raw) as CopyModeKeyResult;
+          if (parsed.outcome === "yank" && parsed.yanked !== undefined) {
+            e.preventDefault();
+            e.clipboardData?.setData("text/plain", parsed.yanked);
+          }
+          this.cb.onCopyModeResult?.(t.pane, parsed);
+        }
+        return;
+      }
+      const text = this.conn.client?.selection_text(t.pane) ?? "";
       if (!text) return;
       e.preventDefault();
       e.clipboardData?.setData("text/plain", text);
     });
+    window.addEventListener("keydown", (e) => this.syncModifierHover(e));
+    window.addEventListener("keyup", (e) => this.syncModifierHover(e));
+    window.addEventListener("blur", () => this.clearHover());
   }
 
   focus() {
@@ -103,12 +135,72 @@ export class Input {
     this.area.style.height = `${h}px`;
   }
 
+  private clearHover() {
+    if (this.hovered) {
+      this.hovered.view.setHover(null);
+      this.hovered = null;
+    }
+  }
+
+  private syncModifierHover(e: KeyboardEvent) {
+    if (!this.hovered) return;
+    const { view, clientX, clientY } = this.hovered;
+    this.updateViewHover(view, clientX, clientY, isLinkModifier(e, isMac));
+  }
+
+  private updateViewHover(view: PaneView, clientX: number, clientY: number, modHeld: boolean) {
+    if (!modHeld) {
+      view.setHover(null);
+      return;
+    }
+    const r = view.canvas.getBoundingClientRect();
+    const cell = view.cellAt(clientX - r.left, clientY - r.top);
+    view.setHover(view.linkAt(cell.col, cell.row));
+  }
+
   private keydown(e: KeyboardEvent) {
     if (this.composing || e.isComposing || e.keyCode === 229) return;
-    const copyCombo = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && e.shiftKey;
+    const t = this.cb.target();
     const k = e.key.toLowerCase();
+
+    // Find bar: Cmd+F on Mac, Ctrl+Shift+F elsewhere.
+    const findCombo = isMac
+      ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey
+      : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey;
+    if (findCombo && k === "f" && t) {
+      e.preventDefault();
+      this.cb.onOpenFind?.(t.pane);
+      return;
+    }
+
+    // Copy Mode toggle: Cmd+Shift+C on Mac, Ctrl+Shift+C elsewhere (when no mouse selection is waiting to copy).
+    const copyModeCombo = isMac
+      ? e.metaKey && e.shiftKey && !e.ctrlKey && !e.altKey
+      : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey;
+    if (copyModeCombo && k === "c" && t) {
+      if (!isMac && !this.cb.isCopyMode?.(t.pane)) {
+        const text = this.conn.client?.selection_text(t.pane) ?? "";
+        if (text) {
+          e.preventDefault();
+          void navigator.clipboard?.writeText(text).catch(() => document.execCommand("copy"));
+          return;
+        }
+      }
+      e.preventDefault();
+      this.cb.onToggleCopyMode?.(t.pane);
+      return;
+    }
+
+    const copyCombo = isMac ? e.metaKey && !e.shiftKey && !e.ctrlKey && !e.altKey : e.ctrlKey && e.shiftKey;
     if (copyCombo && k === "c") {
-      const t = this.target();
+      if (t && this.cb.isCopyMode?.(t.pane)) {
+        const raw = this.conn.with((c) => c.copy_mode_key(t.pane, "KeyY", "y", 0, 0));
+        if (raw) {
+          e.preventDefault();
+          this.cb.onCopyModeResult?.(t.pane, JSON.parse(raw) as CopyModeKeyResult);
+        }
+        return;
+      }
       const text = t ? this.conn.client?.selection_text(t.pane) : "";
       if (text) {
         e.preventDefault();
@@ -119,28 +211,60 @@ export class Input {
     // Paste comes as a paste event; Cmd shortcuts belong to the browser on a Mac.
     if (copyCombo && k === "v") return;
     if (isMac && e.metaKey) return;
+
+    if (t && this.cb.isCopyMode?.(t.pane)) {
+      const m = this.keyMods(e);
+      const action = e.repeat ? 1 : 0;
+      const raw = this.conn.with((c) => c.copy_mode_key(t.pane, e.code, e.key, m, action));
+      if (raw) {
+        const parsed = JSON.parse(raw) as CopyModeKeyResult;
+        if (parsed.outcome !== "ignored") {
+          e.preventDefault();
+          this.cb.onCopyModeResult?.(t.pane, parsed);
+          return;
+        }
+      }
+      if (e.key.length > 1 || e.ctrlKey || e.altKey || e.metaKey) {
+        e.preventDefault();
+      }
+      return;
+    }
+
     this.key(e, e.repeat ? 1 : 0);
   }
 
-  private key(e: KeyboardEvent, action: number) {
-    const t = this.target();
-    if (!t || this.composing) return;
+  private keyMods(e: KeyboardEvent): number {
     let m = mods(e);
     // Option composes characters on a Mac (é, ∑): the character is the key, without Alt.
     if (isMac && e.altKey && [...e.key].length === 1 && !e.ctrlKey) m &= ~ALT;
+    return m;
+  }
+
+  private key(e: KeyboardEvent, action: number) {
+    const t = this.cb.target();
+    if (!t || this.composing) return;
+    const m = this.keyMods(e);
     const sent = this.conn.with((c) => c.key(t.pane, e.code, e.key, m, action));
     if (sent) {
       e.preventDefault();
-      if (action !== 2) this.onActivity();
+      if (action !== 2) this.cb.onActivity();
     }
   }
 
   private text(text: string) {
-    const t = this.target();
+    const t = this.cb.target();
     if (!t || !text) return;
+    if (this.cb.isCopyMode?.(t.pane)) {
+      const raw = this.conn.with((c) => c.copy_mode_text(t.pane, text));
+      this.area.value = "";
+      if (raw) {
+        this.cb.onCopyModeResult?.(t.pane, JSON.parse(raw) as CopyModeKeyResult);
+      }
+      return;
+    }
     this.conn.with((c) => c.text(t.pane, text));
     this.area.value = "";
-    this.onActivity();
+    this.cb.onActivity();
   }
 
   /** Mouse handling on a pane's canvas. */
@@ -157,14 +281,55 @@ export class Input {
       );
     };
     c.addEventListener("pointerdown", (e) => {
+      this.hovered = { pane, view, clientX: e.clientX, clientY: e.clientY };
+      if (e.button === 0 && isLinkModifier(e, isMac)) {
+        const r = c.getBoundingClientRect();
+        const cell = view.cellAt(e.clientX - r.left, e.clientY - r.top);
+        const hit = view.linkAt(cell.col, cell.row);
+        if (hit) {
+          this.pendingLinkClick = { pane, url: hit.url };
+          focus();
+          e.preventDefault();
+          this.focus();
+          return;
+        }
+      }
+      this.pendingLinkClick = null;
       focus();
       c.setPointerCapture(e.pointerId);
       send(e, 0);
       e.preventDefault();
       this.focus();
     });
-    c.addEventListener("pointermove", (e) => send(e, 2));
-    c.addEventListener("pointerup", (e) => send(e, 1));
+    c.addEventListener("pointermove", (e) => {
+      this.hovered = { pane, view, clientX: e.clientX, clientY: e.clientY };
+      this.updateViewHover(view, e.clientX, e.clientY, isLinkModifier(e, isMac));
+      if (this.pendingLinkClick?.pane === pane) return;
+      send(e, 2);
+    });
+    c.addEventListener("pointerup", (e) => {
+      const pending = this.pendingLinkClick;
+      if (pending?.pane === pane) {
+        this.pendingLinkClick = null;
+        if (isLinkModifier(e, isMac)) {
+          const r = c.getBoundingClientRect();
+          const cell = view.cellAt(e.clientX - r.left, e.clientY - r.top);
+          const hit = view.linkAt(cell.col, cell.row);
+          if (hit && hit.url === pending.url) {
+            openSafeUrl(hit.url);
+          }
+        }
+        e.preventDefault();
+        return;
+      }
+      send(e, 1);
+    });
+    c.addEventListener("pointerleave", () => {
+      if (this.hovered?.pane === pane) {
+        this.hovered = null;
+      }
+      view.setHover(null);
+    });
     c.addEventListener("contextmenu", (e) => e.preventDefault());
     c.addEventListener(
       "wheel",
