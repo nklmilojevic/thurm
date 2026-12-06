@@ -57,8 +57,12 @@ enum MainMenu {
             for (spec, action) in bindings.sorted(by: { $0.key < $1.key }) {
                 let name = action.trimmingCharacters(in: .whitespaces)
                 if KeySequenceParser.splitSteps(spec).count > 1 {
-                    guard KeySequenceParser.parse(spec) != nil else {
+                    guard let steps = KeySequenceParser.parse(spec) else {
                         warnings.append("keybindings: cannot read \"\(spec)\"")
+                        continue
+                    }
+                    guard steps.first?.hasPrimaryModifierOrFunctionKey == true else {
+                        warnings.append("keybindings: \"\(spec)\" requires cmd, ctrl, alt, or a function key")
                         continue
                     }
                     if name != "none",
@@ -71,6 +75,10 @@ enum MainMenu {
                 }
                 guard let (key, mods) = keyEquivalent(spec) else {
                     warnings.append("keybindings: cannot read \"\(spec)\"")
+                    continue
+                }
+                if let chord = KeySequenceParser.parseChord(spec), !chord.hasPrimaryModifierOrFunctionKey {
+                    warnings.append("keybindings: \"\(spec)\" requires cmd, ctrl, alt, or a function key")
                     continue
                 }
                 var target: NSMenuItem?
@@ -98,7 +106,15 @@ enum MainMenu {
         let host = commandsItem?.menu ?? main?.items.first(where: { $0.submenu != nil })?.submenu
         var submenus: [String: NSMenu] = [:]
         for command in commands {
-            let (key, mods) = keyEquivalent(command.key) ?? ("", [])
+            let (key, mods): (String, NSEvent.ModifierFlags)
+            if !command.key.isEmpty,
+               let chord = KeySequenceParser.parseChord(command.key),
+               !chord.hasPrimaryModifierOrFunctionKey {
+                warnings.append("commands: \"\(command.key)\" requires cmd, ctrl, alt, or a function key")
+                (key, mods) = ("", [])
+            } else {
+                (key, mods) = keyEquivalent(command.key) ?? ("", [])
+            }
             if !key.isEmpty, let main { displace(chord(key, mods), in: main) }
             let entry = item(command.displayTitle, #selector(AppDelegate.runUserCommand(_:)), key, mods)
             let searchExtras = command.searchExtras

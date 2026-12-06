@@ -827,8 +827,15 @@ enum KeybindingCatalog {
         var byChord: [String: LayerRecord] = [:]
         var layerRecords: [LayerRecord] = []
 
+        func parseTopLevel(_ spec: String) -> [KeyChord]? {
+            guard let steps = KeySequenceParser.parse(spec),
+                  steps.first?.hasPrimaryModifierOrFunctionKey == true
+            else { return nil }
+            return steps
+        }
+
         for d in defaults where !d.spec.isEmpty {
-            if let steps = KeySequenceParser.parse(d.spec) {
+            if let steps = parseTopLevel(d.spec) {
                 let norm = steps.map(\.canonical).joined(separator: ">")
                 let rec = LayerRecord(spec: norm, steps: steps, action: d.action, layer: .default,
                                       sourceDetail: "Built-in", args: nil, host: nil)
@@ -840,7 +847,7 @@ enum KeybindingCatalog {
         }
 
         for c in commands where !c.key.isEmpty {
-            if let steps = KeySequenceParser.parse(c.key) {
+            if let steps = parseTopLevel(c.key) {
                 let norm = steps.map(\.canonical).joined(separator: ">")
                 let rec = LayerRecord(spec: norm, steps: steps, action: c.name, layer: .config,
                                       sourceDetail: "[[commands]]", args: c.args, host: c.host)
@@ -852,7 +859,7 @@ enum KeybindingCatalog {
         let normalizedOverlay: Set<String> = Set(overlayKeybindings.keys.compactMap(KeySequenceParser.normalize))
         for (rawKey, rawAction) in configKeybindings.sorted(by: { $0.key < $1.key }) {
             let action = rawAction.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !action.isEmpty, let steps = KeySequenceParser.parse(rawKey) else { continue }
+            guard !action.isEmpty, let steps = parseTopLevel(rawKey) else { continue }
             let norm = steps.map(\.canonical).joined(separator: ">")
             let inOverlay = normalizedOverlay.contains(norm)
             let rec = LayerRecord(spec: norm, steps: steps, action: action, layer: .config,
@@ -865,7 +872,7 @@ enum KeybindingCatalog {
         for b in luaBindings where !(b.source == "config" && (b.host == nil || b.host == localHost)) {
             let isLuaSource = b.source.hasPrefix("plugin:")
             let layer: KeybindingLayer = isLuaSource ? .lua : .config
-            guard let steps = KeySequenceParser.parse(b.key) else { continue }
+            guard let steps = parseTopLevel(b.key) else { continue }
             let norm = steps.map(\.canonical).joined(separator: ">")
             let rec = LayerRecord(spec: norm, steps: steps, action: b.action, layer: layer,
                                   sourceDetail: b.source.isEmpty ? "Lua" : b.source,

@@ -390,15 +390,21 @@ final class KeySequenceTests: XCTestCase {
         let fsDefault = try XCTUnwrap(defaults.first { $0.action == "toggle_fullscreen" })
         XCTAssertEqual(fsDefault.spec, "ctrl+cmd+f")
 
-        let (_, engineBindings, _) = KeybindingCatalog.build(
+        let (entries, engineBindings, _) = KeybindingCatalog.build(
             defaults: defaults,
-            configKeybindings: [:],
+            configKeybindings: ["f": "toggle_fullscreen", "shift+g>x": "new_tab"],
             overlayKeybindings: [:],
             commands: [],
-            luaBindings: [],
+            luaBindings: [Extensions.Binding(key: "j", action: "close_pane", args: nil, source: "plugin:test", host: localHost)],
             luaActions: []
         )
         XCTAssertFalse(engineBindings.contains { $0.rawSpec == "f" || $0.sequence.first?.hasPrimaryModifierOrFunctionKey == false })
+        let invalidSpecs: Set<String> = ["f", "shift+g>x", "j"]
+        XCTAssertFalse(entries.contains { invalidSpecs.contains($0.spec) })
+
+        let warnings = MainMenu.applyKeys(["f": "toggle_fullscreen", "shift+g>x": "new_tab"], commands: [], in: menu)
+        XCTAssertEqual(warnings.count, 2)
+        XCTAssertTrue(warnings.allSatisfy { $0.contains("requires cmd, ctrl, alt, or a function key") })
 
         // 3. KeySequenceEngine.configure refuses bare unmodified top-level chords even if supplied
         //    directly, while preserving modal bare-letter bindings and top-level function keys.
