@@ -143,6 +143,77 @@ enum AgentChatDraftRestorePolicy: Sendable {
     }
 }
 
+enum AgentChatAttachmentError: LocalizedError, Equatable, Sendable {
+    case unsupportedExtension(String)
+    case unreadable(String)
+    case emptyOrTooLarge(String)
+    case invalidRasterImage(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .unsupportedExtension:
+            return "Only PNG, JPEG, WebP, GIF, and HEIC images can be attached."
+        case .unreadable(let name):
+            return "Could not read \(name)."
+        case .emptyOrTooLarge(let name):
+            return "\(name) exceeds the 24 MiB limit or is empty."
+        case .invalidRasterImage(let name):
+            return "\(name) is not a valid raster image."
+        }
+    }
+}
+
+enum AgentChatAttachmentBuilder: Sendable {
+    static func loadFileAttachment(at url: URL) -> Result<AgentPendingAttachment, AgentChatAttachmentError> {
+        let name = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        guard AgentMediaPolicy.allowedExtensions.contains(ext),
+              let declaredMime = AgentMediaPolicy.mimeType(forPathOrURL: url.path) else {
+            return .failure(.unsupportedExtension(name))
+        }
+        guard let data = AgentStreamStore.readRegularFileNoFollow(at: url) else {
+            return .failure(.unreadable(name))
+        }
+        guard !data.isEmpty, UInt64(data.count) <= AgentMediaPolicy.maxBytes else {
+            return .failure(.emptyOrTooLarge(name))
+        }
+        guard let validatedMime = try? AgentMediaLoader.validateRasterPayload(data, declaredMime: declaredMime) else {
+            return .failure(.invalidRasterImage(name))
+        }
+        let thumb = AgentMediaLoader.decodeThumbnailCGImage(from: data, maxPixelSize: 160)
+        return .success(AgentPendingAttachment(
+            filename: name,
+            mimeType: validatedMime,
+            localURL: url,
+            imageData: nil,
+            pixelWidth: thumb?.width,
+            pixelHeight: thumb?.height,
+            byteCount: UInt64(data.count),
+            thumbnail: thumb
+        ))
+    }
+
+    static func loadMemoryAttachment(data: Data, filename: String) -> Result<AgentPendingAttachment, AgentChatAttachmentError> {
+        guard !data.isEmpty, UInt64(data.count) <= AgentMediaPolicy.maxBytes else {
+            return .failure(.emptyOrTooLarge(filename))
+        }
+        guard let validatedMime = try? AgentMediaLoader.validateRasterPayload(data, declaredMime: "image/png") else {
+            return .failure(.invalidRasterImage(filename))
+        }
+        let thumb = AgentMediaLoader.decodeThumbnailCGImage(from: data, maxPixelSize: 160)
+        return .success(AgentPendingAttachment(
+            filename: filename,
+            mimeType: validatedMime,
+            localURL: nil,
+            imageData: data,
+            pixelWidth: thumb?.width,
+            pixelHeight: thumb?.height,
+            byteCount: UInt64(data.count),
+            thumbnail: thumb
+        ))
+    }
+}
+
 enum AgentChatSearchMatcher: Sendable {
     static func matchingItemIDs(query: String, in displayItems: [AgentChatDisplayItem]) -> [String] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1135,15 +1206,10 @@ struct AgentChatPaneView: View {
     private func runCommandInSiblingSplit(_ command: String) {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let looksDangerous = trimmed.contains("rm -rf")
-            || trimmed.contains("sudo ")
-            || trimmed.contains("git reset --hard")
-            || trimmed.contains("mkfs")
-            || trimmed.contains("dd if=")
         let alert = NSAlert()
         alert.messageText = "Run command in a shell split?"
         alert.informativeText = trimmed
-        alert.alertStyle = looksDangerous ? .warning : .informational
+        alert.alertStyle = .warning
         alert.addButton(withTitle: "Run")
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -1210,60 +1276,29 @@ struct AgentChatPaneView: View {
     }
 
     private func appendAttachment(fromFileURL url: URL) {
-        let ext = url.pathExtension.lowercased()
-        guard AgentMediaPolicy.allowedExtensions.contains(ext),
-              let mime = AgentMediaPolicy.mimeType(forPathOrURL: url.path) else {
-            viewModel.composerBannerError = "Only PNG, JPEG, WebP, GIF, and HEIC images can be attached."
-            return
-        }
-        let size = TerminalView.regularFileSize(url) ?? 0
-        guard size > 0, size <= AgentMediaPolicy.maxBytes else {
-            viewModel.composerBannerError = "Image exceeds the 24 MiB limit or is not a regular file."
-            return
-        }
         Task.detached(priority: .userInitiated) {
-            guard let data = AgentStreamStore.readRegularFileNoFollow(at: url) else {
-                await MainActor.run {
-                    viewModel.composerBannerError = "Could not read \(url.lastPathComponent)."
-                }
-                return
-            }
-            let thumb = AgentMediaLoader.decodeThumbnailCGImage(from: data, maxPixelSize: 160)
-            let item = AgentPendingAttachment(
-                filename: url.lastPathComponent,
-                mimeType: mime,
-                localURL: url,
-                imageData: nil,
-                pixelWidth: thumb?.width,
-                pixelHeight: thumb?.height,
-                byteCount: UInt64(data.count),
-                thumbnail: thumb
-            )
+            let outcome = AgentChatAttachmentBuilder.loadFileAttachment(at: url)
             await MainActor.run {
-                viewModel.attachments.append(item)
+                switch outcome {
+                case .success(let item):
+                    viewModel.attachments.append(item)
+                case .failure(let error):
+                    viewModel.composerBannerError = error.localizedDescription
+                }
             }
         }
     }
 
     private func appendAttachment(fromPNGData data: Data, filename: String) {
-        guard UInt64(data.count) <= AgentMediaPolicy.maxBytes else {
-            viewModel.composerBannerError = "Image exceeds the 24 MiB limit."
-            return
-        }
         Task.detached(priority: .userInitiated) {
-            let thumb = AgentMediaLoader.decodeThumbnailCGImage(from: data, maxPixelSize: 160)
-            let item = AgentPendingAttachment(
-                filename: filename,
-                mimeType: "image/png",
-                localURL: nil,
-                imageData: data,
-                pixelWidth: thumb?.width,
-                pixelHeight: thumb?.height,
-                byteCount: UInt64(data.count),
-                thumbnail: thumb
-            )
+            let outcome = AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
             await MainActor.run {
-                viewModel.attachments.append(item)
+                switch outcome {
+                case .success(let item):
+                    viewModel.attachments.append(item)
+                case .failure(let error):
+                    viewModel.composerBannerError = error.localizedDescription
+                }
             }
         }
     }
@@ -3558,54 +3593,29 @@ private struct AgentMacComposerView: View {
 
     private func attachPasted(dataList: [Data], urls: [URL]) {
         for url in urls where url.isFileURL {
-            let ext = url.pathExtension.lowercased()
-            guard AgentMediaPolicy.allowedExtensions.contains(ext),
-                  let mime = AgentMediaPolicy.mimeType(forPathOrURL: url.path) else {
-                onError("Only PNG, JPEG, WebP, GIF, and HEIC images can be attached.")
-                continue
-            }
             Task.detached(priority: .userInitiated) {
-                guard let data = AgentStreamStore.readRegularFileNoFollow(at: url) else {
-                    await MainActor.run {
-                        onError("Could not read \(url.lastPathComponent).")
-                    }
-                    return
-                }
-                let thumb = AgentMediaLoader.decodeThumbnailCGImage(from: data, maxPixelSize: 160)
-                let item = AgentPendingAttachment(
-                    filename: url.lastPathComponent,
-                    mimeType: mime,
-                    localURL: url,
-                    imageData: nil,
-                    pixelWidth: thumb?.width,
-                    pixelHeight: thumb?.height,
-                    byteCount: UInt64(data.count),
-                    thumbnail: thumb
-                )
+                let outcome = AgentChatAttachmentBuilder.loadFileAttachment(at: url)
                 await MainActor.run {
-                    attachments.append(item)
+                    switch outcome {
+                    case .success(let item):
+                        attachments.append(item)
+                    case .failure(let error):
+                        onError(error.localizedDescription)
+                    }
                 }
             }
         }
         for data in dataList {
-            guard UInt64(data.count) <= AgentMediaPolicy.maxBytes else {
-                onError("Pasted image exceeds the 24 MiB limit.")
-                continue
-            }
             Task.detached(priority: .userInitiated) {
-                let thumb = AgentMediaLoader.decodeThumbnailCGImage(from: data, maxPixelSize: 160)
-                let item = AgentPendingAttachment(
-                    filename: "paste-\(UUID().uuidString.prefix(6)).png",
-                    mimeType: "image/png",
-                    localURL: nil,
-                    imageData: data,
-                    pixelWidth: thumb?.width,
-                    pixelHeight: thumb?.height,
-                    byteCount: UInt64(data.count),
-                    thumbnail: thumb
-                )
+                let filename = "paste-\(UUID().uuidString.prefix(6)).png"
+                let outcome = AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
                 await MainActor.run {
-                    attachments.append(item)
+                    switch outcome {
+                    case .success(let item):
+                        attachments.append(item)
+                    case .failure(let error):
+                        onError(error.localizedDescription)
+                    }
                 }
             }
         }

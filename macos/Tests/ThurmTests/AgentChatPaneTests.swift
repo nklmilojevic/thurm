@@ -740,4 +740,66 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertEqual(draft2, "First message\n\nAlready typing next prompt")
         XCTAssertEqual(att2, [failedShot, newShot])
     }
+
+    func testAttachmentLoaderValidatesNoFollowSizeAndRasterMagicBytesAfterReading() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-attach-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Valid PNG loads cleanly.
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 8,
+            height: 8,
+            bitsPerComponent: 8,
+            bytesPerRow: 32,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cg = try XCTUnwrap(ctx.makeImage())
+        let rep = NSBitmapImageRep(cgImage: cg)
+        let pngData = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let validURL = dir.appendingPathComponent("valid.png")
+        try pngData.write(to: validURL)
+
+        switch AgentChatAttachmentBuilder.loadFileAttachment(at: validURL) {
+        case .success(let item):
+            XCTAssertEqual(item.filename, "valid.png")
+            XCTAssertEqual(item.mimeType, "image/png")
+            XCTAssertEqual(item.byteCount, UInt64(pngData.count))
+        case .failure(let err):
+            XCTFail("Expected valid PNG attachment, got \(err)")
+        }
+
+        // 2. Symlink to valid PNG MUST fail closed via O_NOFOLLOW.
+        let symlinkURL = dir.appendingPathComponent("link.png")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: validURL)
+        XCTAssertEqual(AgentChatAttachmentBuilder.loadFileAttachment(at: symlinkURL), .failure(.unreadable("link.png")))
+
+        // 3. Empty file MUST fail closed after reading.
+        let emptyURL = dir.appendingPathComponent("empty.png")
+        try Data().write(to: emptyURL)
+        XCTAssertEqual(AgentChatAttachmentBuilder.loadFileAttachment(at: emptyURL), .failure(.emptyOrTooLarge("empty.png")))
+
+        // 4. Oversized (> 24 MiB) file MUST fail closed via fstat / readRegularFileNoFollow.
+        let hugeURL = dir.appendingPathComponent("huge.png")
+        FileManager.default.createFile(atPath: hugeURL.path, contents: nil)
+        let fh = try FileHandle(forWritingTo: hugeURL)
+        try fh.truncate(atOffset: AgentMediaPolicy.maxBytes + 1)
+        try fh.close()
+        XCTAssertEqual(AgentChatAttachmentBuilder.loadFileAttachment(at: hugeURL), .failure(.unreadable("huge.png")))
+
+        // 5. Spoofed non-raster payload with .png extension MUST fail closed after magic-byte check.
+        let spoofURL = dir.appendingPathComponent("spoof.png")
+        try Data("<svg><script>alert(1)</script></svg>".utf8).write(to: spoofURL)
+        XCTAssertEqual(AgentChatAttachmentBuilder.loadFileAttachment(at: spoofURL), .failure(.invalidRasterImage("spoof.png")))
+
+        // 6. Memory paste rejects spoofed/empty payloads cleanly.
+        XCTAssertEqual(
+            AgentChatAttachmentBuilder.loadMemoryAttachment(data: Data("not-png".utf8), filename: "paste.png"),
+            .failure(.invalidRasterImage("paste.png"))
+        )
+    }
 }
