@@ -1,5 +1,12 @@
 // Thurm in the browser (specs/web.md): the daemon's layout, panes drawn from local terminal
 // copies, typing, scrollback and agent notices.
+import {
+  type AgentPaneMeta,
+  ChatPaneController,
+  MediaBlobCache,
+  isAgentChatSupported,
+  unwrapAgentStreamEvent,
+} from "./chat";
 import { Osc52Fallback } from "./clipboard";
 import { Conn, type Hello, type Incoming } from "./conn";
 import { formatCopyModePill, type CopyModeKeyResult, type CopyModeSnapshot } from "./copy-mode";
@@ -42,16 +49,7 @@ export type ProgramRecord = {
   seen?: boolean;
 };
 
-export type PaneInfo = {
-  id: number;
-  title: string;
-  agent?: {
-    status: string;
-    name: string;
-    permission?: number | null;
-    message?: string | null;
-    topic?: string | null;
-  } | null;
+export type PaneInfo = AgentPaneMeta & {
   programs?: ProgramRecord[];
 };
 
@@ -202,7 +200,11 @@ let tabs: Tab[] = [];
 let selected = 0;
 let focusedPane: number | null = null;
 const views = new Map<number, { view: PaneView; el: HTMLElement; cols: number; rows: number; hidden: boolean }>();
+const chatPanes = new Set<number>();
+const chatControllers = new Map<number, { host: HTMLElement; ctrl: ChatPaneController }>();
+const mediaBlobCache = new MediaBlobCache();
 const infos = new Map<number, PaneInfo>();
+let daemonCapabilities: string[] = [];
 let notices: Notice[] = [];
 const dirty = new Set<number>();
 let frameQueued = false;
@@ -272,6 +274,7 @@ async function hello(h: Hello) {
     return;
   }
   connectedOnce = true;
+  daemonCapabilities = Array.isArray(h.capabilities) ? [...h.capabilities] : [];
   conn
     .request("Whoami")
     .then((r: any) => {
@@ -667,6 +670,21 @@ async function loadPanes() {
     const r = (await conn.request("ListPanes")) as { Panes?: PaneInfo[] };
     infos.clear();
     for (const p of r.Panes ?? []) infos.set(p.id, p);
+    for (const pane of [...chatPanes]) {
+      const info = infos.get(pane);
+      if (!isAgentChatSupported(info, daemonCapabilities)) {
+        chatPanes.delete(pane);
+        const entry = chatControllers.get(pane);
+        if (entry) {
+          entry.ctrl.dispose(true);
+          entry.host.remove();
+          chatControllers.delete(pane);
+        }
+      } else {
+        chatControllers.get(pane)?.ctrl.updatePaneInfo(info);
+      }
+    }
+    for (const [pane, v] of views) syncPaneChatToggle(pane, v.el);
     renderProgramStatus();
   } catch {
     // Shown as a closed connection.
@@ -809,6 +827,85 @@ function renderProgramStatus() {
   }
 }
 
+function syncPaneChatToggle(pane: number, paneEl: HTMLElement) {
+  const supported = isAgentChatSupported(infos.get(pane), daemonCapabilities);
+  let pill = paneEl.querySelector<HTMLButtonElement>(".pane-chat-pill");
+  if (!supported) {
+    pill?.remove();
+    return;
+  }
+  if (!pill) {
+    pill = document.createElement("button");
+    pill.type = "button";
+    pill.className = "pane-chat-pill";
+    pill.textContent = "Chat";
+    pill.title = "Switch pane to Agent Chat view";
+    pill.setAttribute("aria-pressed", "false");
+    pill.addEventListener("pointerdown", (e) => e.stopPropagation());
+    pill.onclick = (e) => {
+      e.stopPropagation();
+      togglePaneChat(pane);
+    };
+    paneEl.append(pill);
+  }
+}
+
+function togglePaneChat(pane: number) {
+  if (chatPanes.has(pane)) {
+    chatPanes.delete(pane);
+    const entry = chatControllers.get(pane);
+    if (entry) {
+      entry.ctrl.dispose(true);
+      entry.host.remove();
+      chatControllers.delete(pane);
+    }
+    if (compatible) showTab();
+    if (focusedPane === pane) input.focus();
+    return;
+  }
+  if (!isAgentChatSupported(infos.get(pane), daemonCapabilities)) return;
+  if (findOpen && findPane === pane) closeFindBar(false);
+  if (copyStates.has(pane)) {
+    conn.with((c) => c.copy_mode_exit(pane));
+    copyStates.delete(pane);
+    syncCopyModeUi(focusedPane);
+  }
+  unsubscribeGrace.cancel(pane);
+  const existingView = views.get(pane);
+  if (existingView) {
+    conn.with((c) => c.unsubscribe(pane));
+    existingView.el.remove();
+    views.delete(pane);
+    dirty.delete(pane);
+  }
+  chatPanes.add(pane);
+  if (compatible) showTab();
+  if (focusedPane === pane) chatControllers.get(pane)?.ctrl.focus();
+}
+
+function makeChatEntry(pane: number): { host: HTMLElement; ctrl: ChatPaneController } {
+  const host = document.createElement("div");
+  host.className = "pane";
+  host.dataset.pane = String(pane);
+  const ctrl = new ChatPaneController({
+    pane,
+    transport: {
+      request: (req) => conn.request(req),
+      capabilities: () => daemonCapabilities,
+    },
+    mediaCache: mediaBlobCache,
+    onToggleTerminal: () => togglePaneChat(pane),
+    onFocusPane: () => focusPane(pane),
+  });
+  host.append(ctrl.root);
+  panesEl.append(host);
+  const entry = { host, ctrl };
+  chatControllers.set(pane, entry);
+  ctrl.updatePaneInfo(infos.get(pane));
+  void ctrl.subscribe();
+  return entry;
+}
+
 /** Lays the selected tab out, subscribing its panes and dropping the others' after a grace delay. */
 function showTab() {
   const tab = tabs[selected];
@@ -825,6 +922,14 @@ function showTab() {
     panesEl.append(el);
   }
   for (const [pane, v] of views) {
+    if (chatPanes.has(pane)) {
+      unsubscribeGrace.cancel(pane);
+      conn.with((c) => c.unsubscribe(pane));
+      v.el.remove();
+      views.delete(pane);
+      dirty.delete(pane);
+      continue;
+    }
     if (!rects.has(pane) && !v.hidden) {
       v.hidden = true;
       v.view.focused = false;
@@ -833,9 +938,27 @@ function showTab() {
       unsubscribeGrace.schedule(pane);
     }
   }
+  for (const [pane, entry] of chatControllers) {
+    if (!rects.has(pane) || !chatPanes.has(pane)) {
+      entry.ctrl.dispose(true);
+      entry.host.remove();
+      chatControllers.delete(pane);
+    }
+  }
   const { cw, ch, dpr } = metrics;
   for (const [pane, r] of rects) {
     unsubscribeGrace.cancel(pane);
+    if (chatPanes.has(pane)) {
+      let entry = chatControllers.get(pane);
+      if (!entry) {
+        entry = makeChatEntry(pane);
+      } else if (!entry.host.isConnected) {
+        panesEl.append(entry.host);
+      }
+      entry.host.classList.toggle("focused", pane === focusedPane);
+      Object.assign(entry.host.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
+      continue;
+    }
     const cols = Math.max(2, Math.floor((r.w * dpr) / cw));
     const rows = Math.max(1, Math.floor((r.h * dpr) / ch));
     let v = views.get(pane);
@@ -863,6 +986,7 @@ function showTab() {
     }
     v.cols = cols;
     v.rows = rows;
+    syncPaneChatToggle(pane, v.el);
     Object.assign(v.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
   }
   const want = tab && rects.has(tab.focused) ? tab.focused : [...rects.keys()][0];
@@ -879,38 +1003,59 @@ function focusPane(pane: number) {
   const had = focusedPane;
   focusedPane = pane;
   const visible = document.visibilityState === "visible" && document.hasFocus();
-  if (had !== null && views.has(had)) {
-    views.get(had)!.view.focused = false;
-    views.get(had)!.el.classList.remove("focused");
-    conn.with((c) => c.focus(had, false));
+  if (had !== null) {
+    if (views.has(had)) {
+      views.get(had)!.view.focused = false;
+      views.get(had)!.el.classList.remove("focused");
+      conn.with((c) => c.focus(had, false));
+    } else if (chatControllers.has(had)) {
+      chatControllers.get(had)!.host.classList.remove("focused");
+      conn.with((c) => c.focus(had, false));
+    }
   }
   const v = views.get(pane);
+  const chatEntry = chatControllers.get(pane);
   if (v) {
     v.view.focused = visible;
     v.el.classList.add("focused");
     conn.with((c) => c.focus(pane, visible));
     document.title = infos.get(pane)?.title || "Thurm";
+  } else if (chatEntry) {
+    chatEntry.host.classList.add("focused");
+    conn.with((c) => c.focus(pane, visible));
+    document.title = infos.get(pane)?.title || "Thurm";
   }
   if (findOpen && findPane !== null && findPane !== pane) {
-    const prev = findPane;
-    findPane = pane;
-    void conn.request({ Search: { pane: prev, query: null, direction: "Backward" } }).catch(() => {});
-    const q = (document.getElementById("find-input") as HTMLInputElement | null)?.value ?? "";
-    if (q) void runSearch(pane, q, "Backward");
+    if (chatPanes.has(pane)) {
+      closeFindBar(false);
+    } else {
+      const prev = findPane;
+      findPane = pane;
+      void conn.request({ Search: { pane: prev, query: null, direction: "Backward" } }).catch(() => {});
+      const q = (document.getElementById("find-input") as HTMLInputElement | null)?.value ?? "";
+      if (q) void runSearch(pane, q, "Backward");
+    }
   }
   syncCopyModeUi(pane);
   renderProgramStatus();
   syncTodoToggle();
   renderTodoDrawer();
-  input.focus();
+  if (!chatPanes.has(pane)) {
+    input.focus();
+  }
 }
 
 function syncCopyModeUi(pane: number | null) {
   const toggleBtn = document.getElementById("copy-mode-toggle") as HTMLButtonElement | null;
-  const activeSnap = pane !== null ? copyStates.get(pane) : undefined;
+  const findToggle = document.getElementById("find-toggle") as HTMLButtonElement | null;
+  const inChat = pane !== null && chatPanes.has(pane);
+  const activeSnap = pane !== null && !inChat ? copyStates.get(pane) : undefined;
   if (toggleBtn) {
-    toggleBtn.disabled = pane === null;
+    toggleBtn.disabled = pane === null || inChat;
     toggleBtn.setAttribute("aria-pressed", String(Boolean(activeSnap)));
+  }
+  if (findToggle) {
+    findToggle.disabled = pane === null || inChat;
   }
   for (const [id, v] of views) {
     const snap = copyStates.get(id);
@@ -981,6 +1126,7 @@ async function runSearch(pane: number, query: string, direction: "Backward" | "F
 }
 
 function openFindBar(pane: number) {
+  if (chatPanes.has(pane)) return;
   if (copyStates.has(pane)) {
     conn.with((c) => c.copy_mode_exit(pane));
     copyStates.delete(pane);
@@ -1039,10 +1185,14 @@ async function applyFontPrefs(next: FontPrefs) {
 function syncFocus() {
   if (focusedPane === null) return;
   const visible = document.visibilityState === "visible" && document.hasFocus();
-  const v = views.get(focusedPane);
+  const pane = focusedPane;
+  if (chatControllers.has(pane)) {
+    conn.with((c) => c.focus(pane, visible));
+    return;
+  }
+  const v = views.get(pane);
   if (!v || v.view.focused === visible) return;
   v.view.focused = visible;
-  const pane = focusedPane;
   conn.with((c) => c.focus(pane, visible));
 }
 
@@ -1119,6 +1269,13 @@ function event(ev: Record<string, any> | string) {
     const p = ev.PaneInfo as PaneInfo;
     const known = infos.has(p.id);
     infos.set(p.id, p);
+    if (chatPanes.has(p.id) && !isAgentChatSupported(p, daemonCapabilities)) {
+      togglePaneChat(p.id);
+    } else {
+      chatControllers.get(p.id)?.ctrl.updatePaneInfo(p);
+    }
+    const v = views.get(p.id);
+    if (v) syncPaneChatToggle(p.id, v.el);
     // A pane new to this page: with no saved layout (no desktop app) it is a tab of its own.
     if (!known && !tabs.some((t) => leaves(t.root).includes(p.id))) void loadLayout();
     else {
@@ -1129,6 +1286,14 @@ function event(ev: Record<string, any> | string) {
     const closedPane = ev.PaneClosed.pane as number;
     unsubscribeGrace.cancel(closedPane);
     copyStates.delete(closedPane);
+    chatPanes.delete(closedPane);
+    const closedChat = chatControllers.get(closedPane);
+    if (closedChat) {
+      closedChat.ctrl.dispose(false);
+      closedChat.host.remove();
+      chatControllers.delete(closedPane);
+    }
+    mediaBlobCache.revokePane(closedPane);
     const closedView = views.get(closedPane);
     if (closedView) {
       closedView.el.remove();
@@ -1138,6 +1303,9 @@ function event(ev: Record<string, any> | string) {
     infos.delete(closedPane);
     if (closedPane === focusedPane) renderProgramStatus();
     void loadLayout();
+  } else if (ev.AgentStream || ev.AgentStreamV2) {
+    const delta = unwrapAgentStreamEvent(ev);
+    if (delta) chatControllers.get(delta.pane)?.ctrl.applyDelta(delta);
   } else if (ev.Notify) {
     const n = ev.Notify;
     const pending = infos.get(n.pane)?.agent?.permission ?? null;
@@ -1265,6 +1433,13 @@ async function main() {
         v.el.remove();
         views.delete(pane);
       }
+      for (const [pane, entry] of chatControllers) {
+        entry.ctrl.dispose(false);
+        entry.host.remove();
+        chatControllers.delete(pane);
+      }
+      mediaBlobCache.revokeAll();
+      daemonCapabilities = [];
       focusedPane = null;
       syncCopyModeUi(null);
       todoStore.clear();
@@ -1275,8 +1450,9 @@ async function main() {
   });
   input = new Input(conn, {
     target: () => {
-      const v = focusedPane === null ? undefined : views.get(focusedPane);
-      return v && focusedPane !== null ? { pane: focusedPane, view: v.view } : null;
+      if (focusedPane === null || chatPanes.has(focusedPane)) return null;
+      const v = views.get(focusedPane);
+      return v ? { pane: focusedPane, view: v.view } : null;
     },
     onActivity: () => {},
     preedit: (text) => showPreedit(text),
@@ -1442,7 +1618,8 @@ async function main() {
     if (conn.open) e.preventDefault();
   });
   panesEl.addEventListener("pointerdown", (e) => {
-    if ((e.target as HTMLElement | null)?.closest("#find-bar")) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("#find-bar, .chat-pane, .pane-chat-pill")) return;
     input.focus();
   });
   conn.connect();
@@ -1454,6 +1631,13 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
     text: (pane?: number) => views.get(pane ?? focusedPane ?? -1)?.view.text.join("\n") ?? "",
     focusedPane: () => focusedPane,
     panes: () => [...views.entries()].filter(([, v]) => !v.hidden).map(([id]) => id),
+    chatPanes: () => [...chatPanes],
+    activeChatPanes: () => [...chatControllers.keys()],
+    toggleChat: (pane?: number) => {
+      const target = pane ?? focusedPane;
+      if (target !== null) togglePaneChat(target);
+    },
+    chatItems: (pane?: number) => chatControllers.get(pane ?? focusedPane ?? -1)?.ctrl.stream.items ?? [],
     notices: () => notices.map((n) => ({ ...n })),
     programs: (pane?: number) => infos.get(pane ?? focusedPane ?? -1)?.programs ?? [],
     connected: () => conn.open,

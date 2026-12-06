@@ -1,0 +1,361 @@
+import { describe, expect, test } from "bun:test";
+import {
+  AGENT_MEDIA_MAX_BYTES,
+  MediaBlobCache,
+  PaneChatStream,
+  activityHeadline,
+  buildTimelineEntries,
+  classifyComposerKeydown,
+  escapeHtml,
+  extractImageReferences,
+  formatTurnSummary,
+  groupDisplayItems,
+  isAgentChatSupported,
+  isAllowedLocalImageSource,
+  normalizeAllowedMime,
+  parseInlineTokens,
+  sanitizeMediaRef,
+  scanMarkdownImages,
+  shouldCollapseUserPrompt,
+  splitMarkdownBlocks,
+  unwrapAgentStreamEvent,
+  unwrapAgentStreamResponse,
+  type AgentItem,
+  type AgentMediaChunk,
+  type AgentMediaRef,
+} from "./chat";
+
+describe("agent chat support & media policy", () => {
+  test("requires agent-stream capability and supported agent", () => {
+    expect(isAgentChatSupported(undefined, ["agent-stream"])).toBe(false);
+    expect(isAgentChatSupported({ id: 1, title: "zsh", agent: null }, ["agent-stream"])).toBe(false);
+    expect(
+      isAgentChatSupported({ id: 1, title: "Claude", agent: { status: "Idle", name: "Claude", kind: "claude" } }, []),
+    ).toBe(false);
+    expect(
+      isAgentChatSupported(
+        { id: 1, title: "Claude", agent: { status: "Working", name: "Claude", kind: "claude" } },
+        ["agent-stream"],
+      ),
+    ).toBe(true);
+    expect(
+      isAgentChatSupported(
+        { id: 1, title: "Unknown", agent: { status: "Idle", name: "Custom", kind: "unknown-tool" } },
+        ["agent-stream"],
+      ),
+    ).toBe(false);
+  });
+
+  test("strictly allowlists raster MIMEs and rejects SVG and remote URLs", () => {
+    expect(normalizeAllowedMime("image/png")).toBe("image/png");
+    expect(normalizeAllowedMime("IMAGE/JPEG; charset=binary")).toBe("image/jpeg");
+    expect(normalizeAllowedMime("image/webp")).toBe("image/webp");
+    expect(normalizeAllowedMime("image/gif")).toBe("image/gif");
+    expect(normalizeAllowedMime("image/heic")).toBe("image/heic");
+    expect(normalizeAllowedMime("image/svg+xml")).toBeNull();
+    expect(normalizeAllowedMime("text/html")).toBeNull();
+
+    expect(isAllowedLocalImageSource("/tmp/shot.png")).toBe(true);
+    expect(isAllowedLocalImageSource("./assets/diagram.JPG?v=1#top")).toBe(true);
+    expect(isAllowedLocalImageSource("file:///Users/test/pic.webp")).toBe(true);
+
+    expect(isAllowedLocalImageSource("/tmp/vector.svg")).toBe(false);
+    expect(isAllowedLocalImageSource("/tmp/vector.SVGZ")).toBe(false);
+    expect(isAllowedLocalImageSource("https://evil.example/tracker.png")).toBe(false);
+    expect(isAllowedLocalImageSource("http://evil.example/tracker.png")).toBe(false);
+    expect(isAllowedLocalImageSource("data:image/svg+xml,<svg/>")).toBe(false);
+    expect(isAllowedLocalImageSource("data:image/png;base64,AAAA")).toBe(false);
+    expect(isAllowedLocalImageSource("javascript:alert(1)//.png")).toBe(false);
+    expect(isAllowedLocalImageSource("file://")).toBe(false);
+    expect(isAllowedLocalImageSource("/tmp/a.png\n")).toBe(false);
+  });
+
+  test("sanitizeMediaRef drops SVG, oversized, and malformed refs", () => {
+    const validId = "a".repeat(64);
+    expect(
+      sanitizeMediaRef({
+        Inline: { id: validId, mime: "image/png", byte_len: 1024, width: 100, height: 50, alt: "ok" },
+      }),
+    ).toEqual({
+      Inline: { id: validId, mime: "image/png", byte_len: 1024, width: 100, height: 50, alt: "ok" },
+    });
+    expect(
+      sanitizeMediaRef({
+        Inline: { id: validId, mime: "image/svg+xml", byte_len: 128 },
+      }),
+    ).toBeNull();
+    expect(
+      sanitizeMediaRef({
+        Inline: { id: validId, mime: "image/png", byte_len: AGENT_MEDIA_MAX_BYTES + 1 },
+      }),
+    ).toBeNull();
+    expect(
+      sanitizeMediaRef({
+        Path: { id: validId, path: "https://example.com/a.png", mime: "image/png" },
+      }),
+    ).toBeNull();
+    expect(
+      sanitizeMediaRef({
+        Path: { id: validId, path: "/tmp/icon.svg" },
+      }),
+    ).toBeNull();
+    expect(
+      sanitizeMediaRef({
+        Path: { id: "../bad", path: "/tmp/ok.png" },
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("markdown parsing & XSS defense", () => {
+  test("escapes HTML metacharacters", () => {
+    expect(escapeHtml(`<script>alert("xss"&'1')</script>`)).toBe(
+      "&lt;script&gt;alert(&quot;xss&quot;&amp;&#39;1&#39;)&lt;/script&gt;",
+    );
+  });
+
+  test("blocks javascript/data/vbscript links and leaves raw HTML as plain text", () => {
+    const tokens = parseInlineTokens(
+      `Click [safe](https://thurm.sh/docs) or [xss](javascript:alert(1)) and <img src=x onerror=alert(1)>`,
+    );
+    expect(tokens).toEqual([
+      { kind: "text", text: "Click " },
+      { kind: "link", label: "safe", url: "https://thurm.sh/docs" },
+      { kind: "text", text: " or xss (javascript:alert(1)) and <img src=x onerror=alert(1)>" },
+    ]);
+  });
+
+  test("scans markdown images while ignoring inline code and unsafe URLs", () => {
+    const md = [
+      "Look at `![ignored](inside.png)` and ![ok](./img/out.png) and ![svg](bad.svg)",
+      "and ![remote](https://example.com/pixel.png)",
+    ].join("\n");
+    const imgs = scanMarkdownImages(md);
+    expect(imgs.map((m) => ({ alt: m.alt, source: m.source }))).toEqual([{ alt: "ok", source: "./img/out.png" }]);
+
+    const refs = extractImageReferences("[Image: /tmp/shot.jpg]\n![a](https://x/y.png)\n/tmp/b.webp");
+    expect(refs).toEqual([
+      { alt: null, source: "/tmp/shot.jpg" },
+      { alt: null, source: "/tmp/b.webp" },
+    ]);
+  });
+
+  test("splits headings, fenced code, GFM tables, lists, blockquotes, and raster images", () => {
+    const md = [
+      "# Heading",
+      "",
+      "| Col A | Col B |",
+      "| :--- | ---: |",
+      "| one | 2 |",
+      "",
+      "- [x] Done",
+      "- [ ] Todo",
+      "",
+      "> Quoted line",
+      "",
+      "```ts",
+      "const x = 1;",
+      "```",
+      "",
+      "![diagram](assets/arch.png)",
+    ].join("\n");
+    const blocks = splitMarkdownBlocks(md);
+    expect(blocks).toEqual([
+      { kind: "heading", level: 1, text: "Heading" },
+      {
+        kind: "table",
+        headers: ["Col A", "Col B"],
+        alignments: ["left", "right"],
+        rows: [["one", "2"]],
+      },
+      {
+        kind: "list",
+        ordered: false,
+        items: [
+          { indent: 0, ordered: false, checked: true, text: "Done" },
+          { indent: 0, ordered: false, checked: false, text: "Todo" },
+        ],
+      },
+      { kind: "blockquote", blocks: [{ kind: "prose", text: "Quoted line" }] },
+      { kind: "code", language: "ts", body: "const x = 1;" },
+      { kind: "image", alt: "diagram", source: "assets/arch.png" },
+    ]);
+  });
+});
+
+describe("V1/V2 transcript grouping & collapsible prompts", () => {
+  test("groups V1 and V2 items, pairs tool runs, and computes turn summaries", () => {
+    const validId = "c".repeat(64);
+    const items: AgentItem[] = [
+      {
+        seq: 1,
+        timestamp_ms: 1000,
+        kind: { User: { text: "Check screenshot" } },
+        attachments: [{ Inline: { id: validId, mime: "image/png", byte_len: 100, alt: "shot" } } as AgentMediaRef],
+      },
+      { seq: 2, timestamp_ms: 1100, kind: { Thinking: { text: "Reading file" } } },
+      {
+        seq: 3,
+        timestamp_ms: 1200,
+        kind: { ToolCall: { call_id: "c1", name: "read", summary: "/repo/src/main.ts", is_diff: false } },
+      },
+      {
+        seq: 4,
+        timestamp_ms: 1300,
+        kind: { ToolResult: { call_id: "c1", output: "ok", is_error: false, truncated: false } },
+      },
+      {
+        seq: 5,
+        timestamp_ms: 1400,
+        kind: {
+          ToolCall: {
+            call_id: "c2",
+            name: "edit",
+            summary: "/repo/src/chat.ts",
+            detail: "-old\n+new",
+            is_diff: true,
+          },
+        },
+      },
+      {
+        seq: 6,
+        timestamp_ms: 1500,
+        kind: { ToolResult: { call_id: "c2", output: "edited", is_error: false, truncated: false } },
+      },
+      { seq: 7, timestamp_ms: 5200, kind: { Assistant: { text: "Updated chat.ts." } } },
+    ];
+
+    const entries = buildTimelineEntries(items);
+    const display = groupDisplayItems(entries, "/repo", "/repo");
+    expect(display).toHaveLength(3);
+    expect(display[0].kind).toBe("user");
+    if (display[0].kind === "user") {
+      expect(display[0].attachments).toHaveLength(1);
+    }
+    expect(display[1].kind).toBe("activity");
+    if (display[1].kind === "activity") {
+      expect(display[1].steps).toHaveLength(3);
+      expect(activityHeadline(display[1], false, "/repo", "/repo")).toBe("1 read · 1 edit");
+    }
+    expect(display[2].kind).toBe("assistant");
+    if (display[2].kind === "assistant") {
+      expect(display[2].summary).toEqual({
+        stepCount: 3,
+        elapsedMs: 4200,
+        editedFiles: ["src/chat.ts"],
+      });
+      expect(formatTurnSummary(display[2].summary!)).toBe("3 steps · 4s · 1 file");
+    }
+  });
+
+  test("unwraps V1 and V2 responses/events and merges deltas in PaneChatStream", () => {
+    const snap = unwrapAgentStreamResponse({
+      AgentStreamV2: {
+        pane: 5,
+        supported: true,
+        agent_kind: "claude",
+        session_id: "s1",
+        items: [{ seq: 1, kind: { User: { text: "hi" } }, attachments: [] }],
+        has_more: true,
+        total_items: 2,
+      },
+    });
+    expect(snap?.pane).toBe(5);
+    const delta = unwrapAgentStreamEvent({
+      AgentStream: {
+        pane: 5,
+        supported: true,
+        reset: false,
+        items: [{ seq: 2, kind: { Assistant: { text: "hello" } } }],
+        has_more: true,
+        total_items: 2,
+      },
+    });
+    expect(delta?.pane).toBe(5);
+
+    const stream = new PaneChatStream(5);
+    stream.applySnapshot(snap!);
+    stream.applyDelta(delta!);
+    expect(stream.items.map((i) => i.seq)).toEqual([1, 2]);
+  });
+
+  test("collapses long pastes over 8 lines or 600 chars", () => {
+    expect(shouldCollapseUserPrompt("short\nprompt").collapsed).toBe(false);
+    const tenLines = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n");
+    const c = shouldCollapseUserPrompt(tenLines);
+    expect(c.collapsed).toBe(true);
+    expect(c.totalLines).toBe(10);
+    expect(c.preview.split("\n")).toHaveLength(6);
+
+    const longSingle = "a".repeat(650);
+    expect(shouldCollapseUserPrompt(longSingle).collapsed).toBe(true);
+  });
+});
+
+describe("MediaBlobCache chunk assembly & Blob URL lifecycle", () => {
+  test("assembles multi-chunk Uint8Array into Blob URL and revokes on eviction/pane close", async () => {
+    const created: Array<{ url: string; blob: Blob }> = [];
+    const revoked: string[] = [];
+    let nextId = 1;
+    const cache = new MediaBlobCache(
+      {
+        createObjectURL: (blob) => {
+          const url = `blob:test/${nextId++}`;
+          created.push({ url, blob });
+          return url;
+        },
+        revokeObjectURL: (url) => {
+          revoked.push(url);
+        },
+      },
+      2,
+      1024,
+    );
+
+    const id1 = "a".repeat(64);
+    const id2 = "b".repeat(64);
+    const id3 = "c".repeat(64);
+
+    const entry1 = await cache.load(7, id1, async (_pane, _id, offset): Promise<AgentMediaChunk> => {
+      if (offset === 0) {
+        return { mime: "image/png", data: [137, 80, 78, 71], total_bytes: 6, eof: false };
+      }
+      return { mime: "image/png", data: [13, 10], total_bytes: 6, eof: true };
+    });
+    expect(entry1.url).toBe("blob:test/1");
+    expect(entry1.bytes).toBe(6);
+    expect(created[0].blob.type).toBe("image/png");
+    expect(new Uint8Array(await created[0].blob.arrayBuffer())).toEqual(new Uint8Array([137, 80, 78, 71, 13, 10]));
+
+    // Disallowed MIME is rejected before creating a Blob URL.
+    await expect(
+      cache.load(7, id2, async () => ({ mime: "image/svg+xml", data: [60, 115, 118, 103, 62], total_bytes: 5, eof: true })),
+    ).rejects.toThrow("disallowed media mime");
+
+    // Load two more entries so LRU maxEntries=2 evicts id1 and revokes blob:test/1.
+    await cache.load(7, id2, async () => ({ mime: "image/jpeg", data: [255, 216, 255], total_bytes: 3, eof: true }));
+    await cache.load(8, id3, async () => ({ mime: "image/webp", data: [82, 73, 70, 70], total_bytes: 4, eof: true }));
+    expect(revoked).toEqual(["blob:test/1"]);
+
+    // Pane close revokes only pane 7's URLs.
+    cache.revokePane(7);
+    expect(revoked).toEqual(["blob:test/1", "blob:test/2"]);
+    expect(cache.size).toBe(1);
+
+    // Full disconnect revokes remaining URLs.
+    cache.revokeAll();
+    expect(revoked).toEqual(["blob:test/1", "blob:test/2", "blob:test/3"]);
+    expect(cache.size).toBe(0);
+    expect(cache.bytes).toBe(0);
+  });
+});
+
+describe("composer key handling", () => {
+  test("Enter sends, Shift+Enter inserts newline, IME and autocomplete guard Enter", () => {
+    expect(classifyComposerKeydown({ key: "Enter", shiftKey: false }, false)).toBe("send");
+    expect(classifyComposerKeydown({ key: "Enter", shiftKey: true }, false)).toBe("newline");
+    expect(classifyComposerKeydown({ key: "Enter", shiftKey: false, isComposing: true }, false)).toBe("passthrough");
+    expect(classifyComposerKeydown({ key: "Enter", shiftKey: false, keyCode: 229 }, false)).toBe("passthrough");
+    expect(classifyComposerKeydown({ key: "Enter", shiftKey: false }, true)).toBe("autocomplete");
+  });
+});

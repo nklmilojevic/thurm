@@ -160,6 +160,8 @@ impl Session {
                 thurm_proto::CAP_DEFLATE_V2.into(),
                 thurm_proto::CAP_TODO.into(),
                 CAP_DELTA_ATTACH.into(),
+                thurm_proto::CAP_AGENT_STREAM.into(),
+                thurm_proto::CAP_AGENT_MEDIA.into(),
             ],
         });
         s
@@ -987,6 +989,8 @@ mod tests {
                         thurm_proto::CAP_DEFLATE_V2.to_owned(),
                         thurm_proto::CAP_TODO.to_owned(),
                         CAP_DELTA_ATTACH.to_owned(),
+                        thurm_proto::CAP_AGENT_STREAM.to_owned(),
+                        thurm_proto::CAP_AGENT_MEDIA.to_owned(),
                     ]
                 );
             }
@@ -1763,5 +1767,256 @@ mod tests {
             s.key(1, "KeyA", "a", 0, KeyAction::Press),
             KeyResult::Sent
         ));
+    }
+
+    #[test]
+    fn agent_stream_v1_v2_and_media_chunk_messages_round_trip() {
+        use thurm_proto::{
+            AgentItem, AgentItemKind, AgentItemV2, AgentMediaChunk, AgentMediaRef,
+            AgentStreamDelta, AgentStreamSnapshot, AgentStreamV2Delta, AgentStreamV2Snapshot,
+        };
+
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        sent(&mut s);
+        s.take_events();
+
+        // Outgoing agent chat requests encode cleanly.
+        let sub_v2_id = s.request(Request::SubscribeAgentV2 {
+            pane: 7,
+            limit: Some(50),
+        });
+        let sub_v1_id = s.request(Request::SubscribeAgent {
+            pane: 7,
+            limit: Some(25),
+        });
+        let page_v2_id = s.request(Request::AgentStreamPageV2 {
+            pane: 7,
+            before_seq: Some(10),
+            limit: Some(20),
+        });
+        let page_v1_id = s.request(Request::AgentStreamPage {
+            pane: 7,
+            before_seq: Some(10),
+            limit: Some(20),
+        });
+        let media_id = s.request(Request::ReadAgentMedia {
+            pane: 7,
+            id: "a".repeat(64),
+            offset: 0,
+            max_bytes: 262_144,
+        });
+        let prompt_id = s.request(Request::AgentPrompt {
+            pane: 7,
+            text: "hello".into(),
+            wait: false,
+            timeout_ms: 0,
+        });
+        let int_id = s.request(Request::InterruptAgent { pane: 7 });
+        let search_id = s.request(Request::SearchPaths {
+            pane: 7,
+            query: "src/".into(),
+        });
+        let unsub_id = s.request(Request::UnsubscribeAgent { pane: 7 });
+
+        let out = sent(&mut s);
+        assert_eq!(out.len(), 9);
+        assert!(matches!(
+            out[0].request,
+            Request::SubscribeAgentV2 {
+                pane: 7,
+                limit: Some(50)
+            }
+        ));
+        assert!(matches!(
+            out[1].request,
+            Request::SubscribeAgent {
+                pane: 7,
+                limit: Some(25)
+            }
+        ));
+        assert!(matches!(
+            out[2].request,
+            Request::AgentStreamPageV2 {
+                pane: 7,
+                before_seq: Some(10),
+                limit: Some(20)
+            }
+        ));
+        assert!(matches!(
+            out[3].request,
+            Request::AgentStreamPage {
+                pane: 7,
+                before_seq: Some(10),
+                limit: Some(20)
+            }
+        ));
+        assert!(matches!(
+            out[4].request,
+            Request::ReadAgentMedia {
+                pane: 7,
+                offset: 0,
+                max_bytes: 262_144,
+                ..
+            }
+        ));
+        assert!(matches!(out[5].request, Request::AgentPrompt { pane: 7, .. }));
+        assert!(matches!(out[6].request, Request::InterruptAgent { pane: 7 }));
+        assert!(matches!(out[7].request, Request::SearchPaths { pane: 7, .. }));
+        assert!(matches!(
+            out[8].request,
+            Request::UnsubscribeAgent { pane: 7 }
+        ));
+
+        // Incoming V2 snapshot response with inline + path attachments.
+        let snap_v2 = AgentStreamV2Snapshot {
+            pane: 7,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("sess-1".into()),
+            items: vec![AgentItemV2 {
+                seq: 1,
+                timestamp_ms: Some(1_700_000_000_000),
+                kind: AgentItemKind::User {
+                    text: "look at this".into(),
+                },
+                attachments: vec![
+                    AgentMediaRef::Inline {
+                        id: "b".repeat(64),
+                        mime: "image/png".into(),
+                        width: Some(120),
+                        height: Some(80),
+                        byte_len: 4,
+                        alt: Some("shot".into()),
+                    },
+                    AgentMediaRef::Path {
+                        id: "c".repeat(64),
+                        path: "/tmp/img.png".into(),
+                        cwd: Some("/repo".into()),
+                        mime: Some("image/png".into()),
+                        alt: None,
+                    },
+                ],
+            }],
+            has_more: false,
+            total_items: 1,
+        };
+        s.receive(&server(&ServerMessage::Response {
+            id: sub_v2_id,
+            result: Ok(Response::AgentStreamV2(snap_v2)),
+        }))
+        .unwrap();
+
+        // Incoming V1 snapshot response.
+        s.receive(&server(&ServerMessage::Response {
+            id: sub_v1_id,
+            result: Ok(Response::AgentStream(AgentStreamSnapshot {
+                pane: 7,
+                supported: true,
+                agent_kind: Some("claude".into()),
+                session_id: Some("sess-1".into()),
+                items: vec![AgentItem {
+                    seq: 2,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::Assistant { text: "ok".into() },
+                }],
+                has_more: false,
+                total_items: 2,
+            })),
+        }))
+        .unwrap();
+
+        // Incoming AgentMediaChunk response (compressed via V2 deflate as well).
+        let chunk = AgentMediaChunk {
+            mime: "image/png".into(),
+            data: vec![137, 80, 78, 71],
+            total_bytes: 4,
+            eof: true,
+        };
+        s.receive(
+            &codec::encode_frame_mode(
+                &ServerMessage::Response {
+                    id: media_id,
+                    result: Ok(Response::AgentMediaChunk(chunk)),
+                },
+                codec::DeflateMode::V2,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Incoming V2 and V1 delta events.
+        s.receive(&server(&ServerMessage::Event(Event::AgentStreamV2(
+            AgentStreamV2Delta {
+                pane: 7,
+                supported: true,
+                agent_kind: Some("claude".into()),
+                session_id: Some("sess-1".into()),
+                reset: false,
+                items: vec![AgentItemV2 {
+                    seq: 3,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::Assistant {
+                        text: "done".into(),
+                    },
+                    attachments: vec![],
+                }],
+                has_more: false,
+                total_items: 3,
+            },
+        ))))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Event(Event::AgentStream(
+            AgentStreamDelta {
+                pane: 7,
+                supported: true,
+                agent_kind: Some("claude".into()),
+                session_id: Some("sess-1".into()),
+                reset: false,
+                items: vec![AgentItem {
+                    seq: 4,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::Notice {
+                        text: "finished".into(),
+                        is_error: false,
+                    },
+                }],
+                has_more: false,
+                total_items: 4,
+            },
+        ))))
+        .unwrap();
+
+        // Quiet unused ids warning.
+        let _ = (page_v2_id, page_v1_id, prompt_id, int_id, search_id, unsub_id);
+
+        let evs = s.take_events();
+        assert_eq!(evs.len(), 5);
+        assert_eq!(evs[0]["kind"], "response");
+        assert_eq!(evs[0]["id"], sub_v2_id);
+        assert_eq!(evs[0]["ok"]["AgentStreamV2"]["pane"], 7);
+        assert_eq!(
+            evs[0]["ok"]["AgentStreamV2"]["items"][0]["attachments"][0]["Inline"]["mime"],
+            "image/png"
+        );
+        assert_eq!(
+            evs[0]["ok"]["AgentStreamV2"]["items"][0]["attachments"][1]["Path"]["path"],
+            "/tmp/img.png"
+        );
+        assert_eq!(evs[1]["kind"], "response");
+        assert_eq!(evs[1]["id"], sub_v1_id);
+        assert_eq!(evs[1]["ok"]["AgentStream"]["items"][0]["seq"], 2);
+        assert_eq!(evs[2]["kind"], "response");
+        assert_eq!(evs[2]["id"], media_id);
+        assert_eq!(evs[2]["ok"]["AgentMediaChunk"]["mime"], "image/png");
+        assert_eq!(
+            evs[2]["ok"]["AgentMediaChunk"]["data"],
+            serde_json::json!([137, 80, 78, 71])
+        );
+        assert_eq!(evs[2]["ok"]["AgentMediaChunk"]["eof"], true);
+        assert_eq!(evs[3]["kind"], "event");
+        assert_eq!(evs[3]["event"]["AgentStreamV2"]["pane"], 7);
+        assert_eq!(evs[4]["kind"], "event");
+        assert_eq!(evs[4]["event"]["AgentStream"]["pane"], 7);
     }
 }
