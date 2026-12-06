@@ -420,7 +420,11 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
-        isRelaunchingForUpdate = false
+        // Only clear on error: a normal relaunch finishes with `error == nil` right before
+        // Sparkle terminates the app, and clearing here would undo the relaunch guard.
+        if error != nil {
+            isRelaunchingForUpdate = false
+        }
     }
 
     // MARK: SPUStandardUserDriverDelegate
