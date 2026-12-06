@@ -14,8 +14,9 @@
 //!   -> push_admission
 //!     -> client.exit (ReentrantMutex)
 //!       -> pane.agent_stream
-//!         -> pane.state
-//!           -> { clients, unread, focus, resume_tickets, config/agent_defs reads, ext, state_notify.epoch }
+//!         -> pane.wake_lock
+//!           -> pane.state
+//!             -> { clients, unread, focus, resume_tickets, config/agent_defs reads, ext, state_notify.epoch }
 //! ```
 //!
 //! - `focus -> panes`: `Request::FocusHistory` locks `focus` and checks pane existence via
@@ -89,6 +90,7 @@ mod monitor;
 mod panes;
 mod persistence;
 mod plugins;
+mod suspend;
 mod terminal_attach;
 mod todos;
 mod undo;
@@ -2363,6 +2365,9 @@ pub struct Pane {
     /// Lock ordering: always acquire `agent_stream` BEFORE `state` (never `state` before
     /// `agent_stream`; `sweep_expired_agent_stream` only uses `try_lock`).
     pub(super) agent_stream: Mutex<Option<CachedAgentStream>>,
+    /// Single-flight lock serializing transparent scrollback wake for this pane.
+    /// Lock ordering: always acquire `wake_lock` BEFORE `state`.
+    pub(super) wake_lock: Mutex<()>,
     /// Deduplicates background `TitleReader::poll()` offload tasks per pane on `agent_stream_pool`.
     pub(super) transcript_poll_queued: AtomicBool,
     /// Deduplicates background `push_agent_stream_delta` offload tasks per pane on `agent_stream_pool`.
@@ -2373,6 +2378,7 @@ pub struct Pane {
     pub(super) attachment_owner: Arc<AtomicU64>,
     pub(super) size_owner: Arc<AtomicU64>,
     pub(super) typed_flag: AtomicBool,
+    pub(super) suspended_flag: Arc<AtomicBool>,
     pub(super) pending_meta: Mutex<Option<PendingInputMeta>>,
     pub(super) meta_flush_queued: AtomicBool,
     /// Read from the PTY, not parsed yet.
@@ -2847,6 +2853,18 @@ pub struct PaneState {
     pub(super) compress_done: bool,
     pub(super) next_attach_gen: u64,
     pub(super) ring: OutputRing,
+    /// Last user/PTY activity timestamp for idle scrollback suspension.
+    pub(super) last_activity: Instant,
+    /// Monotonic generation bumped on any terminal/activity mutation to race-guard idle parking.
+    pub(super) suspend_epoch: u64,
+    /// Idle scrollback suspension state (`Active`, `Suspending`, or `Suspended`).
+    pub(super) suspend: suspend::SuspendState,
+    /// Atomic mirror of `matches!(suspend, SuspendState::Suspended(_))` for lock-free fast paths.
+    pub(super) suspended_flag: Arc<AtomicBool>,
+    /// Consecutive off-lock `seal()` failures since last activity/reload (for backoff).
+    pub(super) suspend_failures: u32,
+    /// Earliest instant another idle suspend attempt may be queued after failures.
+    pub(super) suspend_retry_after: Option<Instant>,
 }
 
 impl PaneState {
@@ -3097,7 +3115,10 @@ pub struct Daemon {
     pub(super) hook_pool: WorkerPool,
     pub(super) agent_stream_pool: WorkerPool,
     pub(super) save_pool: WorkerPool,
+    pub(super) suspend_pool: WorkerPool,
     pub(super) push_pool: WorkerPool,
+    /// Ephemeral AES-256-GCM store for parked pane scrollback (`<state_dir>/suspend`).
+    pub(super) seal_store: Option<Arc<crate::sealfile::SealStore>>,
     /// Agent notices to paired phones (declared AFTER worker pools so `push_pool` drains and
     /// joins its worker before `Daemon`'s `Arc<Pusher>` field drops).
     pub(super) push: Arc<crate::push::Pusher>,
@@ -3177,7 +3198,11 @@ impl Drop for Daemon {
         self.hook_pool.shutdown();
         self.agent_stream_pool.shutdown();
         self.save_pool.shutdown();
+        self.suspend_pool.shutdown();
         self.push_pool.shutdown();
+        if let Some(store) = &self.seal_store {
+            let _ = store.sweep_stale_files();
+        }
     }
 }
 
@@ -3192,6 +3217,18 @@ impl Daemon {
             .map_err(|e| log::warn!("shell integration unavailable: {e}"))
             .ok();
         persist::remove_old_scrollback(&state_dir);
+        let seal_store = match crate::sealfile::SealStore::new(state_dir.join("suspend")) {
+            Ok(store) => {
+                if let Err(e) = store.sweep_stale_files() {
+                    log::warn!("failed to sweep stale suspended scrollback files: {e}");
+                }
+                Some(Arc::new(store))
+            }
+            Err(e) => {
+                log::warn!("scrollback suspension unavailable: {e}");
+                None
+            }
+        };
         let store = config
             .session
             .persist
@@ -3242,7 +3279,9 @@ impl Daemon {
             hook_pool: WorkerPool::new("hook", 16, 48),
             agent_stream_pool: WorkerPool::new("agent-stream-bg", 4, 64),
             save_pool: WorkerPool::new("session-save", 1, 2),
+            suspend_pool: WorkerPool::new("idle-suspend", 1, 64),
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
+            seal_store,
             push,
             tailnet,
             unread: Mutex::new(HashSet::new()),
@@ -3305,6 +3344,13 @@ impl Daemon {
         self.shutdown.store(true, Ordering::Release);
         self.shutting_down.store(true, Ordering::Release);
         self.drain_undo_quarantine();
+        for pane in self.all_panes() {
+            let stale = pane.state.lock().take_suspended_file();
+            self.remove_sealed_file(stale);
+        }
+        if let Some(store) = &self.seal_store {
+            let _ = store.sweep_stale_files();
+        }
         self.wake_shutdown_waiters();
         self.state_notify.notify();
     }
@@ -3846,6 +3892,9 @@ impl Daemon {
             let mut st = pane.state.lock();
             st.term.set_config(engine.clone());
             st.agent.titles = session_titles;
+            st.suspend_failures = 0;
+            st.suspend_retry_after = None;
+            st.cancel_suspending();
             if resume_changed {
                 st.resume.clear_foreground_probe();
             }
@@ -3876,6 +3925,8 @@ impl Daemon {
                 let mut st = pane.state.lock();
                 // A ticket's pane gets no other typed line: this one is the helper's.
                 st.pending_input = None;
+                st.note_activity();
+                st.cancel_suspending();
                 st.term
                     .print("\r\n[automatic resume skipped: resume settings changed]\r\n");
                 st.invalidate_ring();

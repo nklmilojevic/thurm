@@ -32,6 +32,7 @@ impl Daemon {
             let (
                 idle_after,
                 interval,
+                idle_suspend_secs,
                 detect,
                 ai_cfg,
                 programs,
@@ -44,6 +45,7 @@ impl Daemon {
                 (
                     Duration::from_millis(c.agents.idle_after_ms),
                     Duration::from_secs(c.session.snapshot_interval_secs.max(1)),
+                    c.session.idle_suspend_secs,
                     c.agents.detect,
                     c.ai.clone(),
                     c.programs.clone(),
@@ -94,7 +96,11 @@ impl Daemon {
                         }
                         continue;
                     }
-                    if st.term.last_output.elapsed() >= Duration::from_millis(250) {
+                    if (matches!(st.suspend, suspend::SuspendState::Active)
+                        || (matches!(st.suspend, suspend::SuspendState::Suspended(_))
+                            && st.term.scrollback_rows() > 0))
+                        && st.term.last_output.elapsed() >= Duration::from_millis(250)
+                    {
                         let act = st.term.compression_activity();
                         if !st.compress_done || st.compress_activity != act {
                             st.compress_activity = act;
@@ -340,6 +346,7 @@ impl Daemon {
                 if let Some(mut spool) = pane.clip_spool.try_lock() {
                     spool.purge_expired(Instant::now());
                 }
+                self.try_queue_idle_suspend(&pane, idle_suspend_secs);
             }
             let mut resume_detected_changed = false;
             if !fg_probes.is_empty() {
@@ -432,6 +439,8 @@ impl Daemon {
                 st.pending_input = Some((Instant::now() + Duration::from_secs(1), input));
             } else {
                 self.resume_tickets.lock().retain(|t| t.pane != pane.id);
+                st.note_activity();
+                st.cancel_suspending();
                 st.term
                     .print("\r\n[automatic resume skipped: the terminal was busy]\r\n");
                 st.invalidate_ring();

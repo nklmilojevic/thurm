@@ -514,6 +514,9 @@ pub struct SessionConfig {
     pub resume_rules: Vec<ResumeRule>,
     /// Exit the daemon this many seconds after the last pane closed (0 = never).
     pub daemon_idle_exit_secs: u64,
+    /// Park idle detached panes and suspend scrollback to encrypted temp files after this many
+    /// seconds without activity (0 = never, max 86400).
+    pub idle_suspend_secs: u64,
 }
 
 impl Default for SessionConfig {
@@ -529,6 +532,7 @@ impl Default for SessionConfig {
             resume_detect_foreground: true,
             resume_rules: Vec::new(),
             daemon_idle_exit_secs: 0,
+            idle_suspend_secs: 1800,
         }
     }
 }

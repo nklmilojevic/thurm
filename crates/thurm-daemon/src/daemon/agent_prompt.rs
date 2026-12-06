@@ -48,7 +48,7 @@ impl Daemon {
         } else {
             None
         };
-        self.with_pane(pane, |p, st| {
+        self.with_awake_pane(pane, |p, st| {
             if !st.info.alive || st.pending_input.is_some() || st.terminal_attachment.is_some() {
                 return Err("pane is not ready for an agent prompt".into());
             }

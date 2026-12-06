@@ -544,7 +544,7 @@ impl Vt {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn memory_usage(&self) -> ffi::TerminalMemoryUsage {
         let mut out = ffi::TerminalMemoryUsage {
             size: std::mem::size_of::<ffi::TerminalMemoryUsage>(),

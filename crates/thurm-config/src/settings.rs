@@ -409,6 +409,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         Kind::Int(None),
     ),
     (
+        "session.idle_suspend_secs",
+        "Suspend idle scrollback (seconds, 0 = never)",
+        Kind::Int(Some((0.0, 86400.0))),
+    ),
+    (
         "security.auto_secure_input",
         "Secure keyboard entry at password prompts",
         Kind::Bool,

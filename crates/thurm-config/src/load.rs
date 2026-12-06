@@ -257,6 +257,7 @@ impl Config {
                 t.image_memory_mib as u64,
                 16_384,
             ),
+            ("session.idle_suspend_secs", self.session.idle_suspend_secs, 86_400),
         ] {
             if value > hi {
                 return Err(format!("{key} = {value} is out of range (at most {hi})"));

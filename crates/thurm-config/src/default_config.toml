@@ -233,6 +233,8 @@ resume_default_rules = true
 resume_detect_foreground = true
 # Exit the daemon this many seconds after the last pane closed (0 = never).
 daemon_idle_exit_secs = 0
+# Park idle detached panes and suspend scrollback to encrypted temp files after this many seconds (0 = never).
+idle_suspend_secs = 1800
 
 # Trust an OSC 7577 resume command, or override/disable a built-in rule by `name`:
 # [[session.resume_rules]]

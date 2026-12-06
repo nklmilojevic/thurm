@@ -21,13 +21,31 @@ impl Daemon {
         })?
     }
 
+    pub(super) fn with_awake_input_pane<T>(
+        &self,
+        client: u64,
+        pane: PaneId,
+        f: impl FnOnce(&Arc<Pane>, &mut PaneState) -> T,
+    ) -> Result<T, String> {
+        self.with_awake_pane(pane, |p, st| {
+            if st
+                .terminal_attachment
+                .is_some_and(|(owner, _)| owner != client)
+            {
+                return Err("pane input belongs to an attached terminal".into());
+            }
+            self.flush_pending_meta(p, st);
+            Ok(f(p, st))
+        })?
+    }
+
     pub(super) fn attach_terminal(
         &self,
         client: &Arc<Client>,
         pane: PaneId,
         size: PaneSize,
     ) -> Result<Response, String> {
-        let pending = self.with_pane(pane, |p, st| -> Result<Option<PendingAttach>, String> {
+        let pending = self.with_awake_pane(pane, |p, st| -> Result<Option<PendingAttach>, String> {
             self.flush_pending_meta(p, st);
             if !st.info.alive {
                 return Err("cannot attach: the pane process has exited".into());
@@ -46,6 +64,8 @@ impl Daemon {
             st.agent.prompt.interrupted();
             st.terminal_attachment = Some((client.id, original));
             st.attachment_owner_atomic.store(client.id, Ordering::Release);
+            st.note_activity();
+            st.cancel_suspending();
             st.term.resize(size);
             st.info.size = size;
             st.ring.push_resize(size);
@@ -70,6 +90,8 @@ impl Daemon {
             if let Err(e) = st.pty.resize(size) {
                 log::warn!("restore pane size after detach: {e}");
             }
+            st.note_activity();
+            st.cancel_suspending();
             st.term.resize(size);
             st.info.size = size;
             st.ring.push_resize(size);

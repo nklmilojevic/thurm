@@ -214,6 +214,53 @@ impl Daemon {
         self.state_notify.notify();
     }
 
+    /// Runs `act` on `pane`'s agent state after checking authorization and preconditions
+    /// (`check`), waking a parked pane only if `check` succeeds and retrying cleanly if state
+    /// changed across the wake.
+    pub(super) fn update_awake_agent(
+        &self,
+        client_id: u64,
+        pane: PaneId,
+        mut check: impl FnMut(&PaneState) -> Result<(), String>,
+        mut act: impl FnMut(&Arc<Pane>, &mut PaneState) -> Result<Vec<Outgoing>, String>,
+    ) -> Result<(), String> {
+        loop {
+            let p = self
+                .pane(pane)
+                .ok_or_else(|| format!("no such pane: {pane}"))?;
+            {
+                let mut st = p.state.lock();
+                if st.is_hidden() {
+                    return Err(format!("no such pane: {pane}"));
+                }
+                self.flush_pending_meta(&p, &mut st);
+                if st
+                    .terminal_attachment
+                    .is_some_and(|(owner, _)| owner != client_id)
+                {
+                    return Err("pane input belongs to an attached terminal".into());
+                }
+                check(&st)?;
+                if !matches!(st.suspend, suspend::SuspendState::Suspended(_)) {
+                    st.cancel_suspending();
+                    st.note_activity();
+                    let events = act(&p, &mut st)?;
+                    if let Some(new) = st.agent.refresh() {
+                        st.info.agent = new;
+                        st.info.title = pane_title(&st, st.info.foreground.as_ref());
+                        self.broadcast_pane_info(&mut st, false);
+                    }
+                    for ev in events {
+                        self.broadcast_outgoing(ev, true);
+                    }
+                    self.state_notify.notify();
+                    return Ok(());
+                }
+            }
+            self.wake_pane(&p);
+        }
+    }
+
     /// Queues what the model should look at for the pane's agent (see `AgentTracker::ai_wants`).
     pub(super) fn queue_ai(
         &self,
@@ -268,7 +315,7 @@ impl Daemon {
                     .into(),
             );
         }
-        let (output, exit) = self.with_pane(pane, |_, st| {
+        let (output, exit) = self.with_awake_pane(pane, |_, st| {
             (st.term.last_command(150), st.info.last_exit_status)
         })?;
         let output = output.ok_or(
