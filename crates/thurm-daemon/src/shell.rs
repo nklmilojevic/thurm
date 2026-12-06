@@ -41,18 +41,49 @@ pub fn install_integration(state_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
+/// Thread-safe `getpwuid_r` lookup for the current user's passwd record. Never calls the
+/// non-reentrant `getpwuid`, which shares a process-global static buffer across threads and can
+/// corrupt strings when called concurrently.
+fn lookup_passwd_field(extract: impl Fn(&libc::passwd) -> *const libc::c_char) -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf_len = 4096usize;
+    loop {
+        let mut buf = vec![0u8; buf_len];
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut pwd,
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 1024 * 1024 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let field = extract(&pwd);
+        if field.is_null() {
+            return None;
+        }
+        return unsafe { std::ffi::CStr::from_ptr(field) }
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+}
+
 /// The user's login shell: the account database first (like Terminal.app and Ghostty), since
 /// `$SHELL` is whatever the process that started the app or daemon happened to run in.
 pub fn user_shell() -> String {
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null()
-            && !(*pw).pw_shell.is_null()
-            && let Ok(s) = std::ffi::CStr::from_ptr((*pw).pw_shell).to_str()
-            && !s.is_empty()
-        {
-            return s.to_owned();
-        }
+    if let Some(s) = lookup_passwd_field(|pw| pw.pw_shell) {
+        return s;
     }
     if let Ok(s) = std::env::var("SHELL")
         && !s.is_empty()
@@ -63,19 +94,12 @@ pub fn user_shell() -> String {
 }
 
 fn user_name() -> Option<String> {
-    if let Ok(u) = std::env::var("USER") {
+    if let Ok(u) = std::env::var("USER")
+        && !u.is_empty()
+    {
         return Some(u);
     }
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if pw.is_null() {
-            return None;
-        }
-        std::ffi::CStr::from_ptr((*pw).pw_name)
-            .to_str()
-            .ok()
-            .map(str::to_owned)
-    }
+    lookup_passwd_field(|pw| pw.pw_name)
 }
 
 pub struct PaneLaunch<'a> {
@@ -1921,5 +1945,29 @@ mod tests {
         assert!(!leftover.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_user_shell_and_name_lookups_never_corrupt() {
+        let expected_shell = user_shell();
+        let expected_name = lookup_passwd_field(|pw| pw.pw_name);
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let expected_shell = expected_shell.clone();
+                let expected_name = expected_name.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        let sh = user_shell();
+                        assert_eq!(sh, expected_shell);
+                        assert!(!sh.contains('\0'));
+                        let name = lookup_passwd_field(|pw| pw.pw_name);
+                        assert_eq!(name, expected_name);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
