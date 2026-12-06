@@ -4,6 +4,7 @@ use crate::Config;
 use crate::notifications::notification_keys;
 use crate::overlay;
 use crate::paths::config_path;
+use crate::policy::PolicyAction;
 use crate::remote::{validate_remote_icon, validate_remote_name};
 use crate::resume::{ResumeProgramsMode, resume_rule_warnings};
 use crate::schema::{ConfigError, HookEvent};
@@ -125,10 +126,15 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(fail(e.to_string())),
         };
+        let file_policy = Self::parse_with_warnings(&text)
+            .map_err(fail)?
+            .0
+            .agents
+            .policy;
         let overlay_path = overlay::path_beside(&path);
         // Whether program resume settings in the overlay may have been lost: it could not be
         // read or parsed, or one of them was left out.
-        let (text, mut warnings, resume_lost) = match overlay::read_for_load(&overlay_path) {
+        let (merged_text, mut warnings, resume_lost) = match overlay::read_for_load(&overlay_path) {
             Ok(overlay) => {
                 let merged = overlay::merge(&text, &overlay).map_err(fail)?;
                 let lost = merged
@@ -139,8 +145,27 @@ impl Config {
             }
             Err(e) => (text, vec![format!("{}: {e}", overlay_path.display())], true),
         };
-        let (mut cfg, unknown) = Self::parse_with_warnings(&text).map_err(fail)?;
+        let (mut cfg, unknown) = Self::parse_with_warnings(&merged_text).map_err(fail)?;
         warnings.extend(unknown);
+        // Defense-in-depth: never let an overlay relax `config.toml`'s `[agents.policy]` floor or
+        // drop `config.toml` `deny` rules.
+        cfg.agents.policy.default = std::cmp::max(file_policy.default, cfg.agents.policy.default);
+        let file_deny_rules: Vec<_> = file_policy
+            .rules
+            .iter()
+            .filter(|r| r.action == PolicyAction::Deny)
+            .cloned()
+            .collect();
+        if !file_deny_rules.is_empty()
+            && (cfg.agents.policy.rules.len() < file_deny_rules.len()
+                || cfg.agents.policy.rules[..file_deny_rules.len()] != file_deny_rules[..])
+        {
+            cfg.agents.policy = file_policy;
+            warnings.push(format!(
+                "{}: agents.policy overlay ignored to preserve config.toml guardrails",
+                overlay_path.display()
+            ));
+        }
         // It may have been the overlay that turned program resume off: the base config (or the
         // defaults) must not run a saved command the user meant to stop.
         if resume_lost && cfg.session.resume_programs != ResumeProgramsMode::Off {
@@ -269,6 +294,7 @@ impl Config {
         if self.cursor.shader_custom_path.contains('\0') {
             return Err("cursor.shader_custom_path must not contain NUL bytes".to_owned());
         }
+        self.agents.policy.validate()?;
         crate::ssh_agent::validate_ssh_agent_socket_str(&self.ssh_agent_socket)?;
         if t.trusted_url_schemes.len() > MAX_TRUSTED_URL_SCHEMES {
             return Err(format!(

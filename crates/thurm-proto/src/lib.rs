@@ -112,6 +112,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_UNDO_CLOSE,
     CAP_PROGRAM_RESUME_V2,
     CAP_AGENT_MEDIA,
+    CAP_AGENT_POLICY,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -355,6 +356,12 @@ pub const CAP_PANE_TITLES: &str = "pane-titles";
 /// [`Event::Notify`] to clients that advertise this capability. Older clients receive
 /// [`Event::Notify`]; older daemons ignore this capability and send [`Event::Notify`].
 pub const CAP_PENDING_PROMPT: &str = "pending-prompt";
+
+/// The daemon evaluates declarative `[agents.policy]` rules on agent permission prompts,
+/// answers [`Request::GetPolicyAudit`], [`Request::ClearPolicyAudit`], and
+/// [`Request::GetPendingPromptV2`], and pushes [`Event::NotifyPromptV2`] and
+/// [`Event::PolicyAuditAdded`].
+pub const CAP_AGENT_POLICY: &str = "agent-policy";
 
 /// Sent only by remote clients (the iOS app over ssh or the tailnet, the web client): the daemon
 /// deflates the events it sends them, as [`Event::Compressed`] (see [`codec::encode_frame`]).
@@ -1056,6 +1063,17 @@ pub enum Request {
         offset: u64,
         max_bytes: u32,
     },
+    /// Query recorded `[agents.policy]` permission evaluation decisions (local peer only).
+    /// Answers [`Response::PolicyAudit`]. Requires [`CAP_AGENT_POLICY`].
+    GetPolicyAudit(PolicyAuditQuery),
+    /// Clear all recorded `[agents.policy]` permission audit entries (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_AGENT_POLICY`].
+    ClearPolicyAudit,
+    /// The pane's current untouched permission prompt with policy escalation metadata, if any.
+    /// Answers [`Response::PendingPromptV2`]. Requires [`CAP_AGENT_POLICY`].
+    GetPendingPromptV2 {
+        pane: PaneId,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1350,6 +1368,11 @@ pub enum Response {
     AgentStreamV2(AgentStreamV2Snapshot),
     /// Chunk of a raster image read via [`Request::ReadAgentMedia`] ([`CAP_AGENT_MEDIA`]).
     AgentMediaChunk(AgentMediaChunk),
+    /// Recorded `[agents.policy]` permission evaluation entries ([`Request::GetPolicyAudit`]).
+    PolicyAudit(Vec<PolicyAuditEntry>),
+    /// The answer to [`Request::GetPendingPromptV2`]: the pane's active untouched permission
+    /// prompt with escalation/rule metadata, or `None` when none is waiting.
+    PendingPromptV2(Option<PendingPromptV2>),
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1364,6 +1387,60 @@ pub struct PendingPrompt {
     /// Never populated from generic fallback strings or model paraphrases.
     #[serde(default)]
     pub request: Option<String>,
+}
+
+/// An agent's untouched permission prompt with policy escalation metadata, as returned by
+/// [`Request::GetPendingPromptV2`] ([`CAP_AGENT_POLICY`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PendingPromptV2 {
+    pub pane: PaneId,
+    pub prompt: u64,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub request: Option<String>,
+    #[serde(default)]
+    pub escalated: bool,
+    #[serde(default)]
+    pub policy_rule: Option<String>,
+}
+
+/// Decision outcome recorded for a `[agents.policy]` permission evaluation.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyDecisionKind {
+    Allow,
+    Deny,
+    Escalate,
+    Ask,
+}
+
+/// One recorded `[agents.policy]` permission evaluation decision.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PolicyAuditEntry {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub pane: PaneId,
+    pub agent: String,
+    pub workspace: Option<String>,
+    pub repo_root: Option<String>,
+    pub tool: Option<String>,
+    pub verbatim_request: Option<String>,
+    pub decision: PolicyDecisionKind,
+    pub rule_name: Option<String>,
+    pub safety_override: Option<String>,
+    pub escalated: bool,
+}
+
+/// Filter parameters for [`Request::GetPolicyAudit`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PolicyAuditQuery {
+    #[serde(default)]
+    pub pane: Option<PaneId>,
+    #[serde(default)]
+    pub decision: Option<PolicyDecisionKind>,
+    #[serde(default)]
+    pub limit: Option<u32>,
 }
 
 /// Program Resume Protocol (OSC 7577) records currently held for one pane.
@@ -1664,6 +1741,25 @@ pub enum Event {
     /// Structured v2 agent transcript update for a pane subscribed via [`Request::SubscribeAgentV2`].
     /// Sent only to clients with [`CAP_AGENT_MEDIA`] for V2 subscriptions.
     AgentStreamV2(AgentStreamV2Delta),
+    /// Like [`Event::NotifyPrompt`], carrying policy escalation and rule metadata.
+    /// Sent only to clients with [`CAP_AGENT_POLICY`].
+    NotifyPromptV2 {
+        pane: PaneId,
+        title: String,
+        body: String,
+        permission: Option<u64>,
+        #[serde(default)]
+        sound: Option<String>,
+        #[serde(default)]
+        request: Option<String>,
+        #[serde(default)]
+        escalated: bool,
+        #[serde(default)]
+        policy_rule: Option<String>,
+    },
+    /// A new `[agents.policy]` audit entry was recorded. Sent only to local UI clients with
+    /// [`CAP_AGENT_POLICY`].
+    PolicyAuditAdded(PolicyAuditEntry),
 }
 
 /// An extended pane snapshot carrying the raw terminal/shell title separately from
@@ -4072,5 +4168,162 @@ mod tests {
         let back_ev: Event = postcard::from_bytes(&ev_bytes).unwrap();
         assert_eq!(to_json(&back_ev), to_json(&ev_v2));
         assert_eq!(delta_v2.into_v1().items.len(), 1);
+    }
+
+    #[test]
+    fn agent_policy_postcard_index_and_json() {
+        assert_eq!(CAP_AGENT_POLICY, "agent-policy");
+        assert!(CAPABILITIES.contains(&CAP_AGENT_POLICY));
+
+        // Existing boundary indices stay frozen.
+        assert_eq!(
+            postcard::to_allocvec(&Request::ReadAgentMedia {
+                pane: 1,
+                id: "0".into(),
+                offset: 0,
+                max_bytes: 0,
+            })
+            .unwrap()[0],
+            112
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Response::AgentMediaChunk(AgentMediaChunk {
+                mime: "image/png".into(),
+                data: Vec::new(),
+                total_bytes: 0,
+                eof: true,
+            }))
+            .unwrap()[0],
+            44
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Event::AgentStreamV2(AgentStreamV2Delta::default())).unwrap()[0],
+            30
+        );
+
+        // Request indices 113..=115.
+        let reqs = [
+            (
+                113u8,
+                Request::GetPolicyAudit(PolicyAuditQuery {
+                    pane: Some(5),
+                    decision: Some(PolicyDecisionKind::Escalate),
+                    limit: Some(25),
+                }),
+                r#"{"GetPolicyAudit":{"pane":5,"decision":"escalate","limit":25}}"#,
+            ),
+            (114u8, Request::ClearPolicyAudit, r#""ClearPolicyAudit""#),
+            (
+                115u8,
+                Request::GetPendingPromptV2 { pane: 5 },
+                r#"{"GetPendingPromptV2":{"pane":5}}"#,
+            ),
+        ];
+        for (idx, req, expected_json) in reqs {
+            assert_eq!(to_json(&req), expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).unwrap();
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 88,
+                request: parsed,
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), expected_json);
+        }
+
+        // JSON default for omitted PolicyAuditQuery fields.
+        let query_default: Request =
+            serde_json::from_str(r#"{"GetPolicyAudit":{}}"#).expect("decodes query default");
+        assert!(matches!(
+            query_default,
+            Request::GetPolicyAudit(PolicyAuditQuery {
+                pane: None,
+                decision: None,
+                limit: None,
+            })
+        ));
+
+        let entry = PolicyAuditEntry {
+            id: 7,
+            timestamp_ms: 1_700_000_000_123,
+            pane: 5,
+            agent: "claude".into(),
+            workspace: Some("prod".into()),
+            repo_root: Some("/repo".into()),
+            tool: Some("Bash".into()),
+            verbatim_request: Some("Bash: git status".into()),
+            decision: PolicyDecisionKind::Allow,
+            rule_name: Some("allow-git-status".into()),
+            safety_override: None,
+            escalated: false,
+        };
+        let prompt_v2 = PendingPromptV2 {
+            pane: 5,
+            prompt: 42,
+            title: "Claude Code".into(),
+            body: "Bash: rm -rf /tmp/x".into(),
+            request: Some("Bash: rm -rf /tmp/x".into()),
+            escalated: true,
+            policy_rule: Some("escalate-rm".into()),
+        };
+
+        // Response indices 45..=46.
+        let resp_audit = Response::PolicyAudit(vec![entry.clone()]);
+        let audit_bytes = postcard::to_allocvec(&resp_audit).unwrap();
+        assert_eq!(audit_bytes[0], 45);
+        let back_audit: Response = postcard::from_bytes(&audit_bytes).unwrap();
+        assert_eq!(to_json(&back_audit), to_json(&resp_audit));
+
+        let resp_prompt = Response::PendingPromptV2(Some(prompt_v2.clone()));
+        let prompt_bytes = postcard::to_allocvec(&resp_prompt).unwrap();
+        assert_eq!(prompt_bytes[0], 46);
+        let back_prompt: Response = postcard::from_bytes(&prompt_bytes).unwrap();
+        assert_eq!(to_json(&back_prompt), to_json(&resp_prompt));
+
+        let prompt_default: PendingPromptV2 = serde_json::from_str(
+            r#"{"pane":5,"prompt":42,"title":"Claude","body":"Bash: ls"}"#,
+        )
+        .unwrap();
+        assert_eq!(prompt_default.request, None);
+        assert!(!prompt_default.escalated);
+        assert_eq!(prompt_default.policy_rule, None);
+
+        // Event indices 31..=32.
+        let ev_notify = Event::NotifyPromptV2 {
+            pane: 5,
+            title: "Claude Code".into(),
+            body: "needs permission".into(),
+            permission: Some(42),
+            sound: Some("Glass".into()),
+            request: Some("Bash: rm -rf /".into()),
+            escalated: true,
+            policy_rule: Some("escalate-destructive".into()),
+        };
+        let notify_bytes = postcard::to_allocvec(&ev_notify).unwrap();
+        assert_eq!(notify_bytes[0], 31);
+        let back_notify: Event = postcard::from_bytes(&notify_bytes).unwrap();
+        assert_eq!(to_json(&back_notify), to_json(&ev_notify));
+
+        let ev_notify_default: Event = serde_json::from_str(
+            r#"{"NotifyPromptV2":{"pane":5,"title":"Claude","body":"Ask","permission":42}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            ev_notify_default,
+            Event::NotifyPromptV2 {
+                escalated: false,
+                request: None,
+                sound: None,
+                policy_rule: None,
+                ..
+            }
+        ));
+
+        let ev_audit = Event::PolicyAuditAdded(entry);
+        let ev_audit_bytes = postcard::to_allocvec(&ev_audit).unwrap();
+        assert_eq!(ev_audit_bytes[0], 32);
+        let back_ev_audit: Event = postcard::from_bytes(&ev_audit_bytes).unwrap();
+        assert_eq!(to_json(&back_ev_audit), to_json(&ev_audit));
     }
 }

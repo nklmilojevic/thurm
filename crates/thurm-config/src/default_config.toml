@@ -318,6 +318,31 @@ install_hooks = true
 # launch = ["mybot"]
 # resume = ["mybot", "--continue"]
 
+# Declarative permission policy for coding agents (defaults to "ask" with no auto-allow rules).
+# [agents.policy]
+# What happens when no rule matches: "ask", "escalate", or "deny".
+# default = "ask"
+# Record permission policy decisions in the local audit log.
+# audit_enabled = true
+# Maximum number of permission audit log entries retained on disk (10 to 10000).
+# audit_max_entries = 1000
+
+# Ordered first-match permission policy rules for coding agents:
+# [[agents.policy.rules]]
+# name = "allow-cargo-test"
+# action = "allow"                  # "allow", "deny", "escalate", or "ask"
+# agents = ["claude"]               # optional: agent kinds (e.g. "claude", "codex")
+# tools = ["Bash"]                  # optional: tool name globs (e.g. "Bash", "Edit", "Read")
+# command_glob = "cargo test*"      # optional: shell command glob
+# command_regex = ""                # optional: bounded regex on command
+# path_glob = "src/**/*.rs"         # optional: path glob (repo-relative when within_repo = true)
+# workspace = "*"                   # optional: Thurm workspace name glob
+# repo = "*"                        # optional: git repo directory name glob
+# within_repo = true                # optional: defaults to true for "allow" rules
+# allow_outside_repo = false        # opt-in: allow paths outside the git repo
+# allow_shell_operators = false     # opt-in: allow pipes, &&, ;, redirections, subshells
+# allow_destructive = false         # opt-in: allow destructive commands or wrappers
+
 [programs]
 # Show known programs (Neovim, Node, htop…) with an icon for their kind in pane headers and
 # the sidebar.

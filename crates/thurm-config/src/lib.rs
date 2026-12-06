@@ -16,6 +16,7 @@ mod overlay;
 mod paths;
 #[cfg(unix)]
 pub mod plugins;
+mod policy;
 mod programs;
 mod remote;
 mod resume;
@@ -52,6 +53,13 @@ pub use paths::{
     config_dir, config_path, daemon_id, expand_home, mark_remote_added, plugins_dir, remote_added,
     remote_added_path, remote_dir, remote_socket_path, remote_state_path, resume_key_dir,
     state_dir, take_remote_added, themes_dir, which,
+};
+pub use overlay::save_agent_policy;
+pub use policy::{
+    AgentPolicyConfig, AgentPolicyRule, DEFAULT_POLICY_AUDIT_ENTRIES, MAX_POLICY_AUDIT_ENTRIES,
+    MAX_POLICY_NAME_LEN, MAX_POLICY_PATTERN_LEN, MAX_POLICY_RULES, MAX_POLICY_SELECTOR_LIST_LEN,
+    MIN_POLICY_AUDIT_ENTRIES, POLICY_REGEX_SIZE_LIMIT, PolicyAction, PolicyDefault,
+    build_policy_regex, compile_glob_regex, compile_path_glob_regex,
 };
 pub use programs::{CATEGORIES, ProgramDef, builtin_programs, executable_name, identify, marks};
 pub use remote::{
