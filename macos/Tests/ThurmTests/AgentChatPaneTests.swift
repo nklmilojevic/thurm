@@ -49,7 +49,12 @@ final class AgentChatPaneTests: XCTestCase {
         _ = try XCTUnwrap(MetalContext.shared, "Metal pipeline initialization failed")
     }
 
-    private func makePaneInfo(id: UInt64, agentKind: String?, status: String = "Working") throws -> PaneInfo {
+    private func makePaneInfo(
+        id: UInt64,
+        agentKind: String?,
+        status: String = "Working",
+        permission: UInt64? = nil
+    ) throws -> PaneInfo {
         var json: [String: Any] = [
             "id": id,
             "title": "Pane \(id)",
@@ -57,12 +62,16 @@ final class AgentChatPaneTests: XCTestCase {
             "cwd": "/tmp",
         ]
         if let agentKind {
-            json["agent"] = [
+            var agent: [String: Any] = [
                 "kind": agentKind,
                 "name": agentKind.capitalized,
                 "status": status,
                 "message": "Working",
             ]
+            if let permission {
+                agent["permission"] = permission
+            }
+            json["agent"] = agent
         }
         return try XCTUnwrap(PaneInfo(json: json))
     }
@@ -659,5 +668,76 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertFalse(composed.contains("evil"))
         XCTAssertFalse(composed.contains("bidi"))
         XCTAssertTrue(composed.contains("/tmp/good.png"))
+    }
+
+    // MARK: 8. Kritika PR #621 Regression Tests
+
+    func testQueuedPromptOnlyDrainsOnIdleOrDoneWithoutPermission() throws {
+        let p1 = PaneKey.local(9001)
+        var submittedTexts: [String] = []
+
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any],
+               let payload = dict["AgentPrompt"] as? [String: Any],
+               let text = payload["text"] as? String {
+                submittedTexts.append(text)
+                completion(["AgentPrompt": "Submitted"])
+                return
+            }
+            completion(nil)
+        }
+
+        AgentStreamStore.shared.queuePrompt(pane: p1, text: "Queued follow-up", attachments: [])
+        XCTAssertEqual(AgentStreamStore.shared.queuedPrompts[p1]?.text, "Queued follow-up")
+
+        // Must NOT drain while waiting for input, pending permission, working, or exited to shell.
+        AgentStreamStore.shared.notePaneInfoUpdated(try makePaneInfo(id: 9001, agentKind: "claude", status: "Working"))
+        AgentStreamStore.shared.notePaneInfoUpdated(try makePaneInfo(id: 9001, agentKind: "claude", status: "NeedsInput"))
+        AgentStreamStore.shared.notePaneInfoUpdated(try makePaneInfo(id: 9001, agentKind: "claude", status: "Idle", permission: 77))
+        AgentStreamStore.shared.notePaneInfoUpdated(try makePaneInfo(id: 9001, agentKind: nil))
+        XCTAssertTrue(submittedTexts.isEmpty)
+        XCTAssertNotNil(AgentStreamStore.shared.queuedPrompts[p1])
+
+        // Drains cleanly once Idle with permission == nil.
+        AgentStreamStore.shared.notePaneInfoUpdated(try makePaneInfo(id: 9001, agentKind: "claude", status: "Idle", permission: nil))
+        XCTAssertEqual(submittedTexts, ["Queued follow-up"])
+        XCTAssertNil(AgentStreamStore.shared.queuedPrompts[p1])
+
+        // Also drains cleanly on Done with permission == nil.
+        AgentStreamStore.shared.queuePrompt(pane: p1, text: "Second queued", attachments: [])
+        AgentStreamStore.shared.notePaneInfoUpdated(try makePaneInfo(id: 9001, agentKind: "claude", status: "Done", permission: nil))
+        XCTAssertEqual(submittedTexts, ["Queued follow-up", "Second queued"])
+        XCTAssertNil(AgentStreamStore.shared.queuedPrompts[p1])
+    }
+
+    func testFailedSendRestoresDraftTextAndAttachmentsWithoutDroppingNewDraft() {
+        let failedShot = AgentPendingAttachment(filename: "failed.png", mimeType: "image/png", byteCount: 64)
+        let newShot = AgentPendingAttachment(filename: "new.png", mimeType: "image/png", byteCount: 32)
+
+        // Empty current draft: restores failed text and attachments verbatim.
+        var draft1 = ""
+        var att1: [AgentPendingAttachment] = []
+        AgentChatDraftRestorePolicy.restore(
+            failedText: "First message",
+            failedAttachments: [failedShot],
+            intoDraft: &draft1,
+            attachments: &att1
+        )
+        XCTAssertEqual(draft1, "First message")
+        XCTAssertEqual(att1, [failedShot])
+
+        // User already started typing/attaching a second prompt while first was failing:
+        // failed prompt + attachments are preserved ahead of the new content.
+        var draft2 = "Already typing next prompt"
+        var att2: [AgentPendingAttachment] = [newShot]
+        AgentChatDraftRestorePolicy.restore(
+            failedText: "First message",
+            failedAttachments: [failedShot],
+            intoDraft: &draft2,
+            attachments: &att2
+        )
+        XCTAssertEqual(draft2, "First message\n\nAlready typing next prompt")
+        XCTAssertEqual(att2, [failedShot, newShot])
     }
 }

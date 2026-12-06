@@ -123,6 +123,26 @@ enum AgentUserPasteCollapsePolicy: Sendable {
     }
 }
 
+enum AgentChatDraftRestorePolicy: Sendable {
+    static func restore(
+        failedText: String,
+        failedAttachments: [AgentPendingAttachment],
+        intoDraft draftText: inout String,
+        attachments: inout [AgentPendingAttachment]
+    ) {
+        let trimmedCurrent = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedFailed = failedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedCurrent.isEmpty {
+            draftText = failedText
+        } else if !trimmedFailed.isEmpty {
+            draftText = "\(failedText)\n\n\(draftText)"
+        }
+        if !failedAttachments.isEmpty {
+            attachments = failedAttachments + attachments
+        }
+    }
+}
+
 enum AgentChatSearchMatcher: Sendable {
     static func matchingItemIDs(query: String, in displayItems: [AgentChatDisplayItem]) -> [String] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1096,10 +1116,12 @@ struct AgentChatPaneView: View {
         store.sendPrompt(pane: pane, text: text, attachments: attachments) { result in
             if case .failure(let err) = result {
                 viewModel.composerBannerError = err.message
-                if viewModel.draftText.isEmpty {
-                    viewModel.draftText = text
-                    viewModel.attachments = attachments
-                }
+                AgentChatDraftRestorePolicy.restore(
+                    failedText: text,
+                    failedAttachments: attachments,
+                    intoDraft: &viewModel.draftText,
+                    attachments: &viewModel.attachments
+                )
             }
         }
     }
@@ -1113,17 +1135,18 @@ struct AgentChatPaneView: View {
     private func runCommandInSiblingSplit(_ command: String) {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        let isMultiline = trimmed.contains("\n")
-        let looksDangerous = trimmed.contains("rm -rf") || trimmed.contains("sudo ") || trimmed.contains("git reset --hard")
-        if isMultiline || looksDangerous {
-            let alert = NSAlert()
-            alert.messageText = "Run command in a shell split?"
-            alert.informativeText = trimmed
-            alert.alertStyle = looksDangerous ? .warning : .informational
-            alert.addButton(withTitle: "Run")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
-        }
+        let looksDangerous = trimmed.contains("rm -rf")
+            || trimmed.contains("sudo ")
+            || trimmed.contains("git reset --hard")
+            || trimmed.contains("mkfs")
+            || trimmed.contains("dd if=")
+        let alert = NSAlert()
+        alert.messageText = "Run command in a shell split?"
+        alert.informativeText = trimmed
+        alert.alertStyle = looksDangerous ? .warning : .informational
+        alert.addButton(withTitle: "Run")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
         guard let tab = SessionManager.shared.tab(for: pane) else { return }
         let sibling = tab.content.paneIds.first { candidate in
             candidate != pane
@@ -1199,7 +1222,12 @@ struct AgentChatPaneView: View {
             return
         }
         Task.detached(priority: .userInitiated) {
-            guard let data = AgentStreamStore.readRegularFileNoFollow(at: url) else { return }
+            guard let data = AgentStreamStore.readRegularFileNoFollow(at: url) else {
+                await MainActor.run {
+                    viewModel.composerBannerError = "Could not read \(url.lastPathComponent)."
+                }
+                return
+            }
             let thumb = AgentMediaLoader.decodeThumbnailCGImage(from: data, maxPixelSize: 160)
             let item = AgentPendingAttachment(
                 filename: url.lastPathComponent,
@@ -3537,7 +3565,12 @@ private struct AgentMacComposerView: View {
                 continue
             }
             Task.detached(priority: .userInitiated) {
-                guard let data = AgentStreamStore.readRegularFileNoFollow(at: url) else { return }
+                guard let data = AgentStreamStore.readRegularFileNoFollow(at: url) else {
+                    await MainActor.run {
+                        onError("Could not read \(url.lastPathComponent).")
+                    }
+                    return
+                }
                 let thumb = AgentMediaLoader.decodeThumbnailCGImage(from: data, maxPixelSize: 160)
                 let item = AgentPendingAttachment(
                     filename: url.lastPathComponent,

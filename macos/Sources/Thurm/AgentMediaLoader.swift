@@ -293,7 +293,7 @@ final class AgentMediaLoader: @unchecked Sendable {
                                 fetched.data,
                                 declaredMime: fetched.mime ?? scope.media.mimeType
                             )
-                            let diskURL = try await self.writeDiskCache(
+                            let diskURL = try? await self.writeDiskCache(
                                 data: fetched.data,
                                 hostDirName: hostDir,
                                 digest: digest,

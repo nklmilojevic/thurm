@@ -515,4 +515,30 @@ final class AgentStreamModelsTests: XCTestCase {
         XCTAssertEqual(loaded.data, pngData)
         XCTAssertEqual(gate.fetchCalls, 1)
     }
+
+    func testMediaLoaderDeliversInMemoryImageWhenDiskCacheWriteFails() async throws {
+        // Place a regular file at `cacheRoot` so creating a cache directory/file inside it fails.
+        let blockingFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-media-blocked-\(UUID().uuidString)")
+        try Data("not-a-directory".utf8).write(to: blockingFile)
+        defer { try? FileManager.default.removeItem(at: blockingFile) }
+
+        let loader = AgentMediaLoader(cacheRoot: blockingFile)
+        let pngData = try makeTestPNGData(width: 10, height: 10)
+        let media = AgentMediaRef.inline(
+            id: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+            mime: "image/png",
+            width: 10,
+            height: 10,
+            byteLen: UInt64(pngData.count),
+            alt: nil
+        )
+        let scope = AgentMediaLoader.Scope(hostId: "host-a", daemonIdOrEpoch: "d1", paneId: 3, media: media)
+        let loaded = try await loader.loadOriginalData(scope: scope) { _, _ in
+            ("image/png", pngData)
+        }
+        XCTAssertEqual(loaded.data, pngData)
+        XCTAssertEqual(loaded.mimeType, "image/png")
+        XCTAssertNil(loaded.diskURL, "Disk write error must not prevent delivering validated in-memory payload")
+    }
 }

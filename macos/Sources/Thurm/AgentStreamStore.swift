@@ -203,7 +203,9 @@ final class AgentStreamStore: ObservableObject {
         } else {
             pendingPrompts.removeValue(forKey: key)
         }
-        if info.agent?.status != .working, queuedPrompts[key] != nil {
+        if let agent = info.agent, agent.permission == nil,
+           agent.status == .idle || agent.status == .done,
+           queuedPrompts[key] != nil {
             drainQueuedPromptIfReady(for: key)
         }
     }
