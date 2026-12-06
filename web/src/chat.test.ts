@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   AGENT_MEDIA_MAX_BYTES,
   ChatPaneController,
+  DEFAULT_PROMPT_TIMEOUT_MS,
   MAX_CHAT_ITEMS,
   MediaBlobCache,
   PaneChatStream,
@@ -16,6 +17,7 @@ import {
   isAllowedLocalImageSource,
   matchAttachmentForMarkdown,
   normalizeAllowedMime,
+  normalizePromptText,
   normalizeSafePosixPath,
   parseInlineTokens,
   sanitizeMediaRef,
@@ -820,5 +822,171 @@ describe("assistant markdown image matching", () => {
     expect(matchAttachmentForMarkdown("file:///repo/assets/chart.webp", [att])).toEqual(att);
     expect(matchAttachmentForMarkdown("../repo/assets/chart.webp", [att])).toBeNull();
     expect(matchAttachmentForMarkdown("assets/../assets/chart.webp", [att])).toBeNull();
+  });
+});
+
+describe("prompt submission timeout & newline normalization", () => {
+  test("submitPrompt sends valid timeout_ms (10_000) and normalizes CR/CRLF to LF", async () => {
+    expect(DEFAULT_PROMPT_TIMEOUT_MS).toBe(10_000);
+    expect(normalizePromptText("a\r\nb\rc")).toBe("a\nb\nc");
+
+    type StubEl = {
+      tagName: string;
+      className: string;
+      dataset: Record<string, string>;
+      style: Record<string, string>;
+      children: StubEl[];
+      attributes: Record<string, string>;
+      hidden: boolean;
+      disabled: boolean;
+      open: boolean;
+      isConnected: boolean;
+      rows: number;
+      tabIndex: number;
+      placeholder: string;
+      value: string;
+      scrollHeight: number;
+      scrollTop: number;
+      clientHeight: number;
+      draggable: boolean;
+      returnValue: string;
+      _text: string;
+      onclick: (() => void) | null;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: () => void;
+      removeEventListener: () => void;
+      append: (...nodes: Array<StubEl | string>) => void;
+      replaceChildren: (...nodes: Array<StubEl | string>) => void;
+      remove: () => void;
+      showModal: () => void;
+      close: () => void;
+      focus: () => void;
+      setSelectionRange: () => void;
+      getBoundingClientRect: () => { left: number; right: number; top: number; bottom: number };
+      classList: { toggle: () => void; add: () => void; remove: () => void };
+      textContent: string;
+    };
+
+    const makeEl = (tag: string): StubEl => {
+      const el: StubEl = {
+        tagName: tag.toUpperCase(),
+        className: "",
+        dataset: {},
+        style: {},
+        children: [],
+        attributes: {},
+        hidden: false,
+        disabled: false,
+        open: false,
+        isConnected: true,
+        rows: 1,
+        tabIndex: 0,
+        placeholder: "",
+        value: "",
+        scrollHeight: 0,
+        scrollTop: 0,
+        clientHeight: 0,
+        draggable: false,
+        returnValue: "",
+        _text: "",
+        onclick: null,
+        setAttribute: (k, v) => {
+          el.attributes[k] = v;
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        append: (...nodes) => {
+          for (const n of nodes) if (typeof n !== "string") el.children.push(n);
+        },
+        replaceChildren: (...nodes) => {
+          el.children = [];
+          for (const n of nodes) if (typeof n !== "string") el.children.push(n);
+        },
+        remove: () => {
+          el.isConnected = false;
+        },
+        showModal: () => {
+          el.open = true;
+        },
+        close: () => {
+          el.open = false;
+        },
+        focus: () => {},
+        setSelectionRange: () => {},
+        getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
+        classList: { toggle: () => {}, add: () => {}, remove: () => {} },
+        get textContent() {
+          return el._text;
+        },
+        set textContent(v: string) {
+          el._text = v;
+        },
+      };
+      return el;
+    };
+
+    const findByClass = (node: StubEl, cls: string): StubEl | null => {
+      if (node.className.split(/\s+/).includes(cls)) return node;
+      for (const c of node.children) {
+        const hit = findByClass(c, cls);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevDlg = (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement;
+    (globalThis as { document?: unknown }).document = {
+      createElement: (tag: string) => makeEl(tag),
+      createTextNode: (t: string) => t,
+      body: makeEl("body"),
+    };
+    (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement = { prototype: { closedBy: true } };
+
+    try {
+      const requests: unknown[] = [];
+      const cache = new MediaBlobCache({ createObjectURL: () => "blob:1", revokeObjectURL: () => {} });
+      const ctrl = new ChatPaneController({
+        pane: 12,
+        transport: {
+          request: async (payload) => {
+            requests.push(payload);
+            return { AgentPrompt: "Submitted" };
+          },
+          capabilities: () => ["agent-stream"],
+        },
+        mediaCache: cache,
+        onToggleTerminal: () => {},
+        onFocusPane: () => {},
+      });
+
+      const root = ctrl.root as unknown as StubEl;
+      const textarea = findByClass(root, "chat-input")!;
+      const sendBtn = findByClass(root, "chat-send-btn")!;
+      textarea.value = "  hello\r\nworld\rline3  ";
+      sendBtn.onclick?.();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(requests).toEqual([
+        {
+          AgentPrompt: {
+            pane: 12,
+            text: "hello\nworld\nline3",
+            wait: false,
+            timeout_ms: 10_000,
+          },
+        },
+      ]);
+      const sent = (requests[0] as { AgentPrompt: { timeout_ms: number } }).AgentPrompt;
+      expect(sent.timeout_ms).toBeGreaterThanOrEqual(1);
+      expect(sent.timeout_ms).toBeLessThanOrEqual(86_400_000);
+
+      ctrl.dispose(false);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+      if (prevDlg === undefined) delete (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement;
+      else (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement = prevDlg;
+    }
   });
 });

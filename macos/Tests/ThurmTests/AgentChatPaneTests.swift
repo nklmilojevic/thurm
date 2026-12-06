@@ -802,4 +802,99 @@ final class AgentChatPaneTests: XCTestCase {
             .failure(.invalidRasterImage("paste.png"))
         )
     }
+
+    // MARK: 9. AgentPrompt Timeout, Newline Normalization & Chat Typography
+
+    func testMakeAgentPromptPayloadUsesValidTimeoutAndNormalizesNewlines() throws {
+        XCTAssertEqual(AgentStreamStore.defaultPromptTimeoutMs, 10_000)
+        XCTAssertTrue((1...86_400_000).contains(AgentStreamStore.defaultPromptTimeoutMs))
+
+        let payload = AgentStreamStore.makeAgentPromptPayload(
+            pane: 42,
+            text: "first\r\nsecond\rthird"
+        )
+        let inner = try XCTUnwrap(payload["AgentPrompt"] as? [String: Any])
+        XCTAssertEqual((inner["pane"] as? NSNumber)?.uint64Value, 42)
+        XCTAssertEqual(inner["text"] as? String, "first\nsecond\nthird")
+        XCTAssertEqual(inner["wait"] as? Bool, false)
+        let timeoutMs = try XCTUnwrap((inner["timeout_ms"] as? NSNumber)?.uint64Value)
+        XCTAssertEqual(timeoutMs, 10_000)
+        XCTAssertTrue((1...86_400_000).contains(timeoutMs))
+    }
+
+    func testSendPromptSendsValidTimeoutAndNormalizedText() throws {
+        let p1 = PaneKey.local(9001)
+        var capturedPayload: [String: Any]?
+
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any],
+               let payload = dict["AgentPrompt"] as? [String: Any] {
+                capturedPayload = payload
+                completion(["AgentPrompt": "Submitted"])
+                return
+            }
+            completion(nil)
+        }
+
+        let exp = expectation(description: "sendPrompt completion")
+        var observedOutcome: AgentPromptSubmitOutcome?
+        AgentStreamStore.shared.sendPrompt(
+            pane: p1,
+            text: "  line1\r\nline2\rline3  ",
+            attachments: []
+        ) { result in
+            if case .success(let outcome) = result {
+                observedOutcome = outcome
+            }
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+
+        XCTAssertEqual(observedOutcome, .submitted)
+        let inner = try XCTUnwrap(capturedPayload)
+        XCTAssertEqual((inner["pane"] as? NSNumber)?.uint64Value, 9001)
+        XCTAssertEqual(inner["text"] as? String, "line1\nline2\nline3")
+        XCTAssertEqual(inner["wait"] as? Bool, false)
+        let timeoutMs = try XCTUnwrap((inner["timeout_ms"] as? NSNumber)?.uint64Value)
+        XCTAssertEqual(timeoutMs, 10_000)
+        XCTAssertTrue((1...86_400_000).contains(timeoutMs))
+    }
+
+    func testAgentChatTypographyClampsBaseSizeAndScalesProportionally() throws {
+        let tooSmall = AgentChatTypography(baseSize: 4)
+        XCTAssertEqual(tooSmall.baseSize, 10)
+        XCTAssertEqual(tooSmall.scale, 10.0 / 13.0, accuracy: 0.0001)
+
+        let baseline = AgentChatTypography(baseSize: 13)
+        XCTAssertEqual(baseline.baseSize, 13)
+        XCTAssertEqual(baseline.scale, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(baseline.body, 13.5)
+        XCTAssertEqual(baseline.heading1, 17)
+        XCTAssertEqual(baseline.codeBlock, 12)
+        XCTAssertEqual(baseline.composer, 13.5)
+
+        let doubled = AgentChatTypography(baseSize: 26)
+        XCTAssertEqual(doubled.baseSize, 26)
+        XCTAssertEqual(doubled.scale, 2.0, accuracy: 0.0001)
+        XCTAssertEqual(doubled.body, 27)
+        XCTAssertEqual(doubled.heading1, 34)
+        XCTAssertEqual(doubled.codeBlock, 24)
+        XCTAssertEqual(doubled.composer, 27)
+
+        let tooLarge = AgentChatTypography(baseSize: 99)
+        XCTAssertEqual(tooLarge.baseSize, 28)
+
+        let invalid = AgentChatTypography(baseSize: .nan)
+        XCTAssertEqual(invalid.baseSize, 13)
+
+        let cfg = AppConfig()
+        let blocks = MarkdownBlock.split("Hello `code`")
+        let attrDefault = SelectableProseTextView.buildAttributedString(blocks: blocks, chrome: cfg.chrome, typography: baseline)
+        let attrLarge = SelectableProseTextView.buildAttributedString(blocks: blocks, chrome: cfg.chrome, typography: doubled)
+        let fDefault = try XCTUnwrap(attrDefault.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        let fLarge = try XCTUnwrap(attrLarge.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        XCTAssertEqual(fDefault.pointSize, 13.5)
+        XCTAssertEqual(fLarge.pointSize, 27)
+    }
 }

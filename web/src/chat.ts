@@ -7,6 +7,11 @@ export const MAX_CHAT_ITEMS = 1500;
 export const LONG_PROMPT_LINE_LIMIT = 8;
 export const LONG_PROMPT_CHAR_LIMIT = 600;
 export const LONG_PROMPT_PREVIEW_LINES = 6;
+export const DEFAULT_PROMPT_TIMEOUT_MS = 10_000;
+
+export function normalizePromptText(text: string): string {
+  return text.replace(/\r\n?/g, "\n");
+}
 
 export const ALLOWED_MEDIA_MIMES = new Set([
   "image/png",
@@ -2154,7 +2159,7 @@ export class ChatPaneController {
   }
 
   private async submitPrompt() {
-    const text = this.textarea.value.trim();
+    const text = normalizePromptText(this.textarea.value).trim();
     if (!text) return;
     this.textarea.value = "";
     this.closeAutocomplete();
@@ -2162,7 +2167,12 @@ export class ChatPaneController {
     this.stickToBottom = true;
     try {
       await this.opts.transport.request({
-        AgentPrompt: { pane: this.opts.pane, text, wait: false, timeout_ms: 0 },
+        AgentPrompt: {
+          pane: this.opts.pane,
+          text,
+          wait: false,
+          timeout_ms: DEFAULT_PROMPT_TIMEOUT_MS,
+        },
       });
     } catch (err) {
       if (!this.disposed) {
