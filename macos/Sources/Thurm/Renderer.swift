@@ -47,6 +47,100 @@ enum PaddingExtendMode: String, Sendable {
     case off, automatic, always
 }
 
+/// Vertical anchor for primary-screen terminal output (`[terminal] terminal_anchor`).
+enum TerminalAnchorMode: String, Sendable {
+    case top, bottom
+}
+
+/// Pure vertical row/pixel offset calculation for `terminal_anchor = "bottom"`.
+enum TerminalAnchorLayout {
+    static func isActive(
+        anchorBottom: Bool,
+        modes: UInt32,
+        displayOffset: UInt32,
+        scrollY: Float
+    ) -> Bool {
+        anchorBottom
+            && (modes & TermMode.altScreen) == 0
+            && displayOffset == 0
+            && scrollY == 0
+    }
+
+    static func lastNonEmptyRow(
+        cells: [thurm_cell],
+        rowClusters: [[Int: String]],
+        cols: Int,
+        rows: Int
+    ) -> Int {
+        guard cols > 0, rows > 0, cells.count >= cols * rows else { return -1 }
+        for r in stride(from: rows - 1, through: 0, by: -1) {
+            let base = r * cols
+            let clusters = r < rowClusters.count ? rowClusters[r] : [:]
+            if !clusters.isEmpty { return r }
+            for c in 0..<cols {
+                let cell = cells[base + c]
+                if (cell.flags & CellFlag.wideSpacer) != 0 { continue }
+                let hidden = (cell.flags & CellFlag.hidden) != 0
+                let hasChar = !hidden && cell.ch > 32
+                let hasCustomBg = (cell.flags & CellFlag.defaultBackground) == 0
+                let isSelected = (cell.flags & CellFlag.selected) != 0
+                if hasChar || hasCustomBg || isSelected {
+                    return r
+                }
+            }
+        }
+        return -1
+    }
+
+    static func emptyTopRows(
+        anchorBottom: Bool,
+        modes: UInt32,
+        displayOffset: UInt32,
+        scrollY: Float,
+        cols: Int,
+        rows: Int,
+        cursorRow: Int,
+        cells: [thurm_cell],
+        rowClusters: [[Int: String]]
+    ) -> Int {
+        guard rows > 0, isActive(anchorBottom: anchorBottom, modes: modes, displayOffset: displayOffset, scrollY: scrollY) else {
+            return 0
+        }
+        let lastRow = lastNonEmptyRow(cells: cells, rowClusters: rowClusters, cols: cols, rows: rows)
+        let cursorBound = max(0, min(rows, cursorRow + 1))
+        let contentBound = max(0, min(rows, lastRow + 1))
+        let usedRows = max(1, max(cursorBound, contentBound))
+        return max(0, rows - usedRows)
+    }
+
+    static func pixelOffsetY(
+        anchorBottom: Bool,
+        modes: UInt32,
+        displayOffset: UInt32,
+        scrollY: Float,
+        cols: Int,
+        rows: Int,
+        cursorRow: Int,
+        cellHeight: Int,
+        cells: [thurm_cell],
+        rowClusters: [[Int: String]]
+    ) -> Int {
+        guard cellHeight > 0 else { return 0 }
+        let empty = emptyTopRows(
+            anchorBottom: anchorBottom,
+            modes: modes,
+            displayOffset: displayOffset,
+            scrollY: scrollY,
+            cols: cols,
+            rows: rows,
+            cursorRow: cursorRow,
+            cells: cells,
+            rowClusters: rowClusters
+        )
+        return empty * cellHeight
+    }
+}
+
 /// Uniforms shared by vertex and fragment stages (80 bytes, 16-byte aligned).
 struct ShaderUniforms {
     var viewport: SIMD2<Float> = .zero
@@ -1521,6 +1615,8 @@ struct RenderParams: MacOSMainActor {
     var cursorShapeOverride: UInt8? = nil
     /// Optional clipped sub-region vertical scroll easing for TUI apps (iOS).
     var bandScroll: BandScrollParams? = nil
+    /// Anchor primary-screen output to the bottom of the viewport when fewer rows are used.
+    var terminalAnchorBottom: Bool = false
     #if os(macOS)
     var onSubmit: (@MainActor (_ commands: MTLCommandBuffer, _ drawable: any CAMetalDrawable) -> Void)? = nil
     #else
@@ -2142,6 +2238,7 @@ final class TerminalRenderer: MacOSMainActor {
         var oldCellHeight: Float
         var oldPadX: Int
         var oldPadY: Int
+        var oldAnchorOffsetY: Float
         var prevWidth: Int
         var prevHeight: Int
         var cachedNewRevision: UInt64 = 0
@@ -2662,6 +2759,28 @@ final class TerminalRenderer: MacOSMainActor {
         return true
     }
 
+    func anchorOffsetPixels(anchorBottom: Bool, scrollY: Float, cellHeight: Int) -> Int {
+        guard snapshot.valid else { return 0 }
+        return TerminalAnchorLayout.pixelOffsetY(
+            anchorBottom: anchorBottom,
+            modes: snapshot.info.modes,
+            displayOffset: snapshot.info.display_offset,
+            scrollY: scrollY,
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            cursorRow: Int(snapshot.info.cursor_row),
+            cellHeight: cellHeight,
+            cells: snapshot.cells,
+            rowClusters: snapshot.rowClusters
+        )
+    }
+
+    private func anchorOffsetY(_ p: RenderParams) -> Float {
+        Float(anchorOffsetPixels(anchorBottom: p.terminalAnchorBottom,
+                                 scrollY: p.scrollY,
+                                 cellHeight: p.shaper.cellHeight))
+    }
+
     @discardableResult
     func draw(layer: CAMetalLayer, params p: RenderParams) -> Bool {
         guard let ctx = MetalContext.shared else { return false }
@@ -2741,6 +2860,18 @@ final class TerminalRenderer: MacOSMainActor {
                                                       rowClusters: prevGrid.rowClusters,
                                                       cols: oldCols,
                                                       rows: oldRows)
+            let oldAnchorOffsetY = Float(TerminalAnchorLayout.pixelOffsetY(
+                anchorBottom: prevParams.terminalAnchorBottom,
+                modes: prevGrid.info.modes,
+                displayOffset: prevGrid.info.display_offset,
+                scrollY: prevParams.scrollY,
+                cols: oldCols,
+                rows: oldRows,
+                cursorRow: Int(prevGrid.info.cursor_row),
+                cellHeight: prevParams.shaper.cellHeight,
+                cells: prevGrid.cells,
+                rowClusters: prevGrid.rowClusters
+            ))
             snapshot.swapResizeData(&prevGrid)
             cachedConfig = nil
             snapshot.markFullRebuildForResize()
@@ -2762,6 +2893,7 @@ final class TerminalRenderer: MacOSMainActor {
                     oldCellHeight: Float(prevParams.shaper.cellHeight),
                     oldPadX: prevParams.padX,
                     oldPadY: prevParams.padY,
+                    oldAnchorOffsetY: oldAnchorOffsetY,
                     prevWidth: prevTex.width,
                     prevHeight: prevTex.height
                 )
@@ -2823,14 +2955,15 @@ final class TerminalRenderer: MacOSMainActor {
             resizeState = state
         }
 
+        let newAnchorOffsetY = anchorOffsetY(p)
         let strips = RowReflowPlanner.plan(
             oldRows: state.oldSignatures,
             newRows: state.cachedNewSignatures,
             matched: state.cachedMatchedRows,
             oldCellHeight: state.oldCellHeight,
             newCellHeight: Float(p.shaper.cellHeight),
-            oldPadY: Float(state.oldPadY),
-            newPadY: Float(p.padY),
+            oldPadY: Float(state.oldPadY) + state.oldAnchorOffsetY,
+            newPadY: Float(p.padY) + newAnchorOffsetY,
             viewportHeight: Float(drawableHeight),
             progress: p.smoothResizeProgress
         )
@@ -3150,6 +3283,7 @@ final class TerminalRenderer: MacOSMainActor {
         let fch = Float(ch)
         let padX = Float(p.padX)
         let padY = Float(p.padY)
+        let anchorY = anchorOffsetY(p)
 
         // Cursor geometry.
         let cursorRow = Int(info.cursor_row)
@@ -3272,7 +3406,7 @@ final class TerminalRenderer: MacOSMainActor {
                         info: info,
                         shaper: shaper,
                         padX: padX,
-                        y: padY + Float(r) * fch + scrollY,
+                        y: padY + Float(r) * fch + scrollY + anchorY,
                         blockCursor: blockCursor,
                         cursorRow: cursorRow,
                         cursorCol: cursorCol,
@@ -3335,7 +3469,7 @@ final class TerminalRenderer: MacOSMainActor {
                 let partialWidth = band.leftCol > 0 || band.rightCol < cols
                 if partialWidth {
                     let bx = padX + Float(band.leftCol) * fcw
-                    let by = padY + Float(band.topRow) * fch
+                    let by = padY + Float(band.topRow) * fch + anchorY
                     let bw = Float(band.rightCol - band.leftCol) * fcw
                     let bh = Float(band.bottomRow - band.topRow) * fch
                     bandBackgrounds.append(QuadInstance(
@@ -3348,7 +3482,7 @@ final class TerminalRenderer: MacOSMainActor {
                     let row = cachedRows[r]
                     let inBand = r >= band.topRow && r < band.bottomRow
                     if !inBand || partialWidth {
-                        let rowY = padY + Float(r) * fch
+                        let rowY = padY + Float(r) * fch + anchorY
                         for var q in row.backgrounds {
                             q.rect.y += rowY
                             backgrounds.append(q)
@@ -3363,7 +3497,7 @@ final class TerminalRenderer: MacOSMainActor {
                         }
                     }
                     if inBand {
-                        let shiftedY = padY + Float(r) * fch + bandOffsetY
+                        let shiftedY = padY + Float(r) * fch + anchorY + bandOffsetY
                         for var q in row.backgrounds {
                             q.rect.y += shiftedY
                             bandBackgrounds.append(q)
@@ -3382,7 +3516,7 @@ final class TerminalRenderer: MacOSMainActor {
                     }
                 }
                 for edge in band.edgeRows where edge.cells.count == cols {
-                    let edgeY = padY + Float(edge.row) * fch + bandOffsetY
+                    let edgeY = padY + Float(edge.row) * fch + anchorY + bandOffsetY
                     edge.cells.withUnsafeBufferPointer { edgeCells in
                         let res = buildRowQuads(
                             row: edge.row,
@@ -3407,7 +3541,7 @@ final class TerminalRenderer: MacOSMainActor {
                 }
             } else {
                 for r in 0..<rows {
-                    let rowY = padY + Float(r) * fch + scrollY
+                    let rowY = padY + Float(r) * fch + scrollY + anchorY
                     let row = cachedRows[r]
                     for var q in row.backgrounds {
                         q.rect.y += rowY
@@ -3432,12 +3566,12 @@ final class TerminalRenderer: MacOSMainActor {
 
         if Self.shouldExtendPadding(mode: p.paddingExtend, modes: info.modes, valid: true) {
             buildPaddingQuads(p, info: info, cols: cols, rows: rows,
-                              fcw: fcw, fch: fch, padX: padX, padY: padY)
+                              fcw: fcw, fch: fch, padX: padX, padY: padY + anchorY)
         }
 
         if anySelected {
             buildSelectionQuads(p, info: info, cols: cols, rows: rows,
-                                fcw: fcw, fch: fch, padX: padX, padY: padY,
+                                fcw: fcw, fch: fch, padX: padX, padY: padY + anchorY,
                                 activeBand: activeBand)
         }
 
@@ -3452,7 +3586,7 @@ final class TerminalRenderer: MacOSMainActor {
                 cursorRow >= $0.topRow && cursorRow < $0.bottomRow
                     && cursorCol >= $0.leftCol && cursorCol < $0.rightCol
             } ?? false
-            let y = padY + Float(cursorRow) * fch + scrollY + (cursorInBand ? (activeBand?.offsetY ?? 0) : 0)
+            let y = padY + Float(cursorRow) * fch + scrollY + anchorY + (cursorInBand ? (activeBand?.offsetY ?? 0) : 0)
             let w = info.cursor_wide ? fcw * 2 : fcw
             let t = Float(max(1, p.cursorThickness))
             switch shape {
@@ -3992,9 +4126,10 @@ final class TerminalRenderer: MacOSMainActor {
                 return row >= band.topRow && row < band.bottomRow
                     && col >= band.leftCol && col < band.rightCol
             } ?? false
+            let anchorY = anchorOffsetY(p)
             let x = Float(p.padX) + Float(placement.col) * cw + Float(placement.x_offset)
             let y = Float(p.padY) + Float(placement.row) * ch + Float(placement.y_offset)
-                + p.scrollY + (inBand ? (activeBand?.offsetY ?? 0) : 0)
+                + p.scrollY + anchorY + (inBand ? (activeBand?.offsetY ?? 0) : 0)
             let u0 = Float(placement.src_x) * scaleX
             let v0 = Float(placement.src_y) * scaleY
             let quad = QuadInstance(rect: SIMD4<Float>(x, y, dstW, dstH),

@@ -407,6 +407,34 @@ enum SplitLayoutGeometry {
     }
 }
 
+/// Pure hit-testing policy for `window.pane_headers = "hover"`.
+enum PaneHeaderHoverPolicy {
+    static let revealBandHeight: CGFloat = 34
+
+    /// Returns which tiled pane (if any) should show its hover-reveal header at `point`
+    /// (in `TabContentView` coordinates). Floating cards and interactive overlays occlude
+    /// the tiled panes underneath so hovering them does not reveal a background header.
+    static func hoveredPane(
+        mode: PaneHeadersMode,
+        point: CGPoint?,
+        tiledFrames: [(PaneKey, CGRect)],
+        occludingFrames: [CGRect],
+        currentHovered: PaneKey?,
+        headerHeight: CGFloat = 30
+    ) -> PaneKey? {
+        guard mode == .hover, let point else { return nil }
+        if occludingFrames.contains(where: { $0.contains(point) }) {
+            return nil
+        }
+        guard let hit = tiledFrames.first(where: { $0.1.contains(point) }) else {
+            return nil
+        }
+        let bandHeight = currentHovered == hit.0 ? max(revealBandHeight, headerHeight + 4) : revealBandHeight
+        let band = CGRect(x: hit.1.minX, y: hit.1.minY, width: hit.1.width, height: min(bandHeight, hit.1.height))
+        return band.contains(point) ? hit.0 : nil
+    }
+}
+
 /// The split cards' shapes, apart from `CardChrome` for tests.
 enum CardPath {
     /// The pane area with the cards cut out. Cards are cut out of their union rather than with an

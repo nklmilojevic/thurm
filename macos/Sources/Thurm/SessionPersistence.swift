@@ -732,6 +732,39 @@ extension SessionManager {
     func previewTheme(_ name: String?) {
         guard let json = Core.shared.previewTheme(name),
               let t = JSON.decode(json) as? [String: Any] else { return }
+        applyPreviewThemeJSON(t)
+    }
+
+    /// Shows an in-memory `Theme` draft across every open pane without writing to disk (`nil`
+    /// restores the active configured theme).
+    func previewCustomTheme(_ draft: Theme?) {
+        guard let draft else {
+            previewTheme(nil)
+            return
+        }
+        if let raw = Core.shared.previewCustomTheme(draft),
+           let t = JSON.decode(raw) as? [String: Any] {
+            applyPreviewThemeJSON(t)
+        } else {
+            applyPreviewThemeJSON(draft.jsonObject())
+        }
+    }
+
+    /// Writes `draft` to `<config_dir>/themes/<name>.toml` atomically, reloads themes, and
+    /// activates it as the configured theme. Returns an error string on failure.
+    func saveAndSelectCustomTheme(_ draft: Theme) -> String? {
+        if let err = Core.shared.saveCustomTheme(draft) {
+            return err
+        }
+        _ = Core.shared.previewCustomTheme(nil)
+        config = AppConfig.load()
+        let selected = chooseTheme(draft.name)
+        reloadConfig(notifyDaemon: selected)
+        SettingsWindow.shared.reload()
+        return nil
+    }
+
+    private func applyPreviewThemeJSON(_ t: [String: Any]) {
         config.theme = Theme(json: t)
         configGeneration &+= 1
         for c in liveControllers {
@@ -851,6 +884,7 @@ extension SessionManager {
         updateDockBadge()
         updateSecureInput()
         MenuBarController.shared.applyConfig(config)
+        SettingsWindow.shared.reload()
     }
 
     /// Converts multi-tab live windows cleanly between single-window hosted tabs
@@ -1006,8 +1040,41 @@ extension SessionManager {
 
     // MARK: - Command palette
 
+    /// Cached `SettingsDocument` keyed by `configGeneration` so opening the Command Palette or
+    /// filtering settings never performs synchronous disk I/O per keystroke.
+    func cachedSettingsDoc() -> SettingsDocument? {
+        if let cached = cachedSettingsDocument, cachedSettingsDocGeneration == configGeneration {
+            return cached
+        }
+        let raw = thurm_settings_json()
+        let text = raw.map { String(cString: $0) } ?? ""
+        if let raw { thurm_string_free(raw) }
+        guard let doc = SettingsDocument(json: text) else { return cachedSettingsDocument }
+        cachedSettingsDocument = doc
+        cachedSettingsDocGeneration = configGeneration
+        return doc
+    }
+
+    private func applyPaletteSetting(key: String, tomlValue: String, fallbackJSON: Any? = nil) {
+        if Core.shared.setSetting(key: key, tomlValue: tomlValue) {
+            cachedSettingsDocGeneration = .max
+            reloadConfig(notifyDaemon: false)
+            return
+        }
+        if let fallbackJSON, let err = Core.shared.setSetting(key, value: fallbackJSON) {
+            currentController?.content.focusedView?.showToast("\(key): \(err)", duration: 5)
+            return
+        }
+        if fallbackJSON != nil {
+            cachedSettingsDocGeneration = .max
+            return
+        }
+        currentController?.content.focusedView?.showToast("Could not update \(key)", duration: 5)
+    }
+
     /// ⌘⇧P: every command of the main menu (as enabled for the front window, with its
-    /// shortcut), plus agent launch presets and forking the focused agent's session.
+    /// shortcut), action-unified Settings toggles/pickers, live Theme Tweaker, plus agent launch
+    /// presets and forking the focused agent's session.
     func showCommandPalette() {
         var items = CommandPalette.menuCommands(NSApp.mainMenu)
         if let c = currentController, let agent = panes[c.focusedPane]?.agent, agent.sessionId != nil {
@@ -1015,6 +1082,13 @@ extension SessionManager {
                 SessionManager.shared.splitFocused(in: c, direction: .right, fork: true)
             })
         }
+        items.append(CommandPalette.Item(
+            title: "Customize Theme\u{2026}",
+            detail: "Appearance \u{00B7} Live Theme Tweaker",
+            searchText: "Customize Theme Live Theme Tweaker Colors Custom TOML",
+            navigate: { SettingsWindow.shared.open(highlighting: "colors.theme") },
+            action: { ThemeTweakerWindowController.shared.show() }
+        ))
         items += remotePaletteItems()
         for preset in presets(for: currentHost) {
             let name = preset.name
@@ -1030,7 +1104,42 @@ extension SessionManager {
                 }
             })
         }
-        CommandPalette.shared.show(items: items, over: currentController?.window)
+        if let doc = cachedSettingsDoc() {
+            for desc in SettingsPaletteActions.generate(from: doc) {
+                switch desc.operation {
+                case .setTOML(let key, let tomlValue):
+                    let fallbackJSON: Any
+                    if tomlValue == "true" {
+                        fallbackJSON = true
+                    } else if tomlValue == "false" {
+                        fallbackJSON = false
+                    } else {
+                        fallbackJSON = tomlValue.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                    }
+                    items.append(CommandPalette.Item(
+                        title: desc.title,
+                        detail: desc.detail,
+                        searchText: desc.searchText,
+                        shortcut: desc.shortcut,
+                        navigate: { SettingsWindow.shared.open(highlighting: key) },
+                        action: { [weak self] in
+                            self?.applyPaletteSetting(key: key, tomlValue: tomlValue, fallbackJSON: fallbackJSON)
+                        }
+                    ))
+                case .openInSettings(let key):
+                    items.append(CommandPalette.Item(
+                        title: desc.title,
+                        detail: desc.detail,
+                        searchText: desc.searchText,
+                        shortcut: desc.shortcut,
+                        navigate: { SettingsWindow.shared.open(highlighting: key) },
+                        action: { SettingsWindow.shared.open(highlighting: key) }
+                    ))
+                }
+            }
+        }
+        CommandPalette.shared.show(items: items, over: currentController?.window,
+                                   footer: "\u{21A9} run \u{00B7} \u{2318}, open setting")
     }
 
     /// View > Tabs in Sidebar: switch `window.tab_style` (every window follows). Saved to the

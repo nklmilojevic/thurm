@@ -119,6 +119,8 @@ pub mod method {
     pub const FORWARDS_OPEN: &str = "forwards.open";
     /// `{id}`: the app closes that forward. The result is its [`super::ForwardInfo`].
     pub const FORWARDS_CLOSE: &str = "forwards.close";
+    /// `{key}`: returns `{value}` for a configuration setting (local-only).
+    pub const SETTINGS_GET: &str = "settings.get";
 }
 
 /// What the daemon sends on its own: the `name` of an [`crate::Event::Ext`], or the method of

@@ -181,6 +181,81 @@ pub enum OptionAsAlt {
     Left,
     Right,
     Both,
+    Automatic,
+}
+
+/// How split pane header strips are shown (`[window] pane_headers`).
+///
+/// Accepts legacy booleans (`true` -> `always`, `false` -> `hidden`) when deserializing
+/// existing config files.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PaneHeadersMode {
+    #[default]
+    Always,
+    Hover,
+    Hidden,
+}
+
+impl<'de> serde::Deserialize<'de> for PaneHeadersMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = PaneHeadersMode;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("`always`, `hover`, `hidden`, or a boolean")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(if v {
+                    PaneHeadersMode::Always
+                } else {
+                    PaneHeadersMode::Hidden
+                })
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match v {
+                    "always" => Ok(PaneHeadersMode::Always),
+                    "hover" => Ok(PaneHeadersMode::Hover),
+                    "hidden" => Ok(PaneHeadersMode::Hidden),
+                    _ => Err(E::unknown_variant(v, &["always", "hover", "hidden"])),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// How the top toolbar / tab strip is shown (`[window] toolbar_visibility`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolbarVisibility {
+    #[default]
+    Always,
+    Hover,
+    Hidden,
+}
+
+/// Vertical anchor for primary-screen terminal output (`[terminal] terminal_anchor`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalAnchor {
+    #[default]
+    Top,
+    Bottom,
 }
 
 /// Whether edge cells' background colors extend into window padding.
@@ -233,10 +308,16 @@ pub struct WindowConfig {
     pub active_pane_border: bool,
     /// Rebalance a tab's splits (as View > Equalize Splits does) when a pane opens or closes.
     pub auto_balance: bool,
-    /// Show the per-pane header strip with agent status in splits.
-    pub pane_headers: bool,
+    /// Show the per-pane header strip with agent status in splits (`always`, `hover`, or `hidden`).
+    pub pane_headers: PaneHeadersMode,
+    /// Show the top toolbar and tab strip (`always`, `hover`, or `hidden`).
+    pub toolbar_visibility: ToolbarVisibility,
     /// Space between split panes (and around them) when pane headers show, in points.
     pub pane_gap: f64,
+    /// Focus a split pane automatically when the mouse pointer moves into it.
+    pub focus_follows_mouse: bool,
+    /// Allow trackpad pinch gestures to zoom the terminal font size.
+    pub pinch_to_zoom: bool,
     /// How fast panes open, close, move and zoom, and the chrome eases.
     pub animation_speed: AnimationSpeed,
     pub tab_style: TabStyle,
@@ -292,8 +373,11 @@ impl Default for WindowConfig {
             unfocused_split_dim: 0.25,
             active_pane_border: false,
             auto_balance: true,
-            pane_headers: true,
+            pane_headers: PaneHeadersMode::Always,
+            toolbar_visibility: ToolbarVisibility::Always,
             pane_gap: 6.0,
+            focus_follows_mouse: false,
+            pinch_to_zoom: true,
             animation_speed: AnimationSpeed::Normal,
             tab_style: TabStyle::Sidebar,
             sidebar_width: 240.0,
@@ -478,6 +562,8 @@ pub struct TerminalConfig {
     pub custom_url_schemes: CustomUrlSchemesMode,
     /// Custom URL schemes allowed without prompting even when `custom_url_schemes = "ask"`.
     pub trusted_url_schemes: Vec<String>,
+    /// Where primary-screen output anchors when fewer lines are used (`top` or `bottom`).
+    pub terminal_anchor: TerminalAnchor,
 }
 
 impl Default for TerminalConfig {
@@ -502,6 +588,7 @@ impl Default for TerminalConfig {
             tab_completion: true,
             custom_url_schemes: CustomUrlSchemesMode::Ask,
             trusted_url_schemes: Vec::new(),
+            terminal_anchor: TerminalAnchor::Top,
         }
     }
 }

@@ -69,9 +69,12 @@ final class TabContentView: NSView {
     private var leaving: [PaneKey: (view: TerminalView, header: PaneHeader?, to: CGRect)] = [:]
     /// Path of the divider under the pointer or being dragged, and how far its highlight has
     /// eased in.
+    /// Highlighted divider & hover header reveal state.
     private var highlightedPath: [Bool]?
     private var dividerEmphasis = Tween(0)
     private let dividerMotion = MotionDriver()
+    private(set) var hoveredHeaderPane: PaneKey?
+    var lastHoverPointerPoint: NSPoint?
 
     static let gap: CGFloat = 1
     /// With pane headers, splits are rounded cards this far apart (and from the window edges):
@@ -79,17 +82,17 @@ final class TabContentView: NSView {
     private var cardGap: CGFloat { SessionManager.shared.config.paneGap }
     static let cardRadius: CGFloat = ChromeRadius.pane
 
-    /// With vertical tabs and pane headers the panes run the full height of the window, under
-    /// the (empty) titlebar: each pane's header takes the place of the window title.
+    /// With vertical tabs and `window.pane_headers == "always"`, the panes run the full height of
+    /// the window under the (empty) titlebar: each pane's header takes the place of the window title.
     var fullHeight: Bool {
         let cfg = SessionManager.shared.config
-        return cfg.paneHeaders && controller?.tabSplit != nil
+        return cfg.paneHeaders == .always && controller?.tabSplit != nil
     }
 
-    /// Pane headers show while more than one pane is on screen (`window.pane_headers`), and
-    /// always in `fullHeight` mode or under the horizontal tab strip.
+    /// Persistent pane headers show while more than one pane is on screen (`window.pane_headers == "always"`),
+    /// and always in `fullHeight` mode or under the horizontal tab strip.
     var showsHeaders: Bool {
-        SessionManager.shared.config.paneHeaders
+        SessionManager.shared.config.paneHeaders == .always
             && ((zoomedPane == nil && root.panes.count > 1) || fullHeight
                 || (window as? TerminalWindow)?.tabStrip != nil)
     }
@@ -302,8 +305,11 @@ final class TabContentView: NSView {
         func set(_ view: NSView?, _ r: Int) { if let view { rank[ObjectIdentifier(view)] = r } }
         for (i, view) in subviews.enumerated() { rank[ObjectIdentifier(view)] = 100_000 + i }
         set(backdrop, 0)
-        for (i, view) in subviews.enumerated() where view is TerminalView || view is PaneHeader {
+        for (i, view) in subviews.enumerated() where view is TerminalView {
             set(view, 100 + i)
+        }
+        for (i, view) in subviews.enumerated() where view is PaneHeader {
+            set(view, 200 + i)
         }
         set(chrome, 10_000)
         set(focusRing, 10_001)
@@ -341,6 +347,49 @@ final class TabContentView: NSView {
         // A move's frames were laid out for the old size: settle it at the new one.
         if resized && isMoving { finishLayoutMove() }
         layoutPanes()
+    }
+
+    /// Forwards pointer coordinates (in window space) from either `TabContentView` or child
+    /// `TerminalView`s to drive `window.pane_headers = "hover"`.
+    func handlePointerMoved(inWindow windowPoint: NSPoint) {
+        let local = convert(windowPoint, from: nil)
+        lastHoverPointerPoint = bounds.contains(local) ? local : nil
+        updateHeaderHover(at: lastHoverPointerPoint)
+    }
+
+    /// Evaluates hover-reveal pane headers at `localPoint` (in `TabContentView` coordinates).
+    func updateHeaderHover(at localPoint: CGPoint?) {
+        let mode = SessionManager.shared.config.paneHeaders
+        guard mode == .hover else {
+            if hoveredHeaderPane != nil {
+                hoveredHeaderPane = nil
+                layoutPanes()
+            }
+            return
+        }
+        let frames = visibleFrames
+        let tiled = frames.filter { cardParts[$0.0] == nil }
+        var occluding = frames.filter { cardParts[$0.0] != nil }.map(\.1)
+        if let bar = findBar, !bar.isHidden { occluding.append(bar.frame) }
+        if !minimizedBar.isHidden { occluding.append(minimizedBar.frame) }
+        for chip in placedChips.values where !chip.isHidden { occluding.append(chip.frame) }
+        let next = PaneHeaderHoverPolicy.hoveredPane(
+            mode: mode,
+            point: localPoint,
+            tiledFrames: tiled,
+            occludingFrames: occluding,
+            currentHovered: hoveredHeaderPane,
+            headerHeight: PaneHeader.height
+        )
+        guard next != hoveredHeaderPane else { return }
+        hoveredHeaderPane = next
+        layoutPanes()
+    }
+
+    /// Test helper: the active header view for `pane` if visible on screen.
+    func headerForTesting(_ pane: PaneKey) -> PaneHeader? {
+        guard let h = headers[pane], !h.isHidden else { return nil }
+        return h
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -405,6 +454,19 @@ final class TabContentView: NSView {
             guard cards else {
                 leaving[id]?.header?.isHidden = true
                 view.frame = rect
+                if SessionManager.shared.config.paneHeaders == .hover, id == hoveredHeaderPane, leaving[id] == nil {
+                    let h = header(for: id)
+                    h.isHoverOverlay = true
+                    h.isHidden = false
+                    h.alphaValue = opacity
+                    let height = min(PaneHeader.height, rect.height)
+                    h.frame = NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: height)
+                    h.leadingInset = PaneHeader.leading
+                    h.update(focused: id == focusedPane)
+                } else {
+                    headers[id]?.isHoverOverlay = false
+                    headers[id]?.isHidden = true
+                }
                 continue
             }
             // Inside the card's 1pt border: the header, then the terminal. Not `insetBy`: a
@@ -412,6 +474,7 @@ final class TabContentView: NSView {
             let inner = CGRect(x: rect.minX + 1, y: rect.minY + 1, width: max(0, rect.width - 2),
                                height: max(0, rect.height - 2))
             let header = header(for: id)
+            header.isHoverOverlay = false
             header.isHidden = false
             header.alphaValue = opacity
             header.frame = NSRect(x: inner.minX, y: inner.minY, width: inner.width, height: PaneHeader.height)
@@ -446,7 +509,8 @@ final class TabContentView: NSView {
                 header.update(focused: id == focusedPane)
             }
         } else {
-            for (id, header) in headers where cardParts[id] == nil {
+            let keepHover = SessionManager.shared.config.paneHeaders == .hover ? hoveredHeaderPane : nil
+            for (id, header) in headers where cardParts[id] == nil && id != keepHover {
                 header.removeFromSuperview()
                 headers.removeValue(forKey: id)
             }
@@ -507,7 +571,7 @@ final class TabContentView: NSView {
         h.content = self
         headers[id] = h
         addSubview(h, positioned: .below, relativeTo: chrome)
-        if cardParts[id] != nil { restack() }
+        if cardParts[id] != nil || !showsHeaders { restack() }
         return h
     }
 
@@ -1167,6 +1231,9 @@ final class TabContentView: NSView {
 
     /// After a config reload: headers turned on or off, or the theme changed.
     func applyConfig() {
+        if SessionManager.shared.config.paneHeaders != .hover {
+            hoveredHeaderPane = nil
+        }
         for badge in noticeBadges { badge.applyTheme() }
         minimizedBar.refresh()
         placedChips.values.forEach { $0.refresh() }

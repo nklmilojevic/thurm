@@ -2105,6 +2105,46 @@ fn tailnet_principal_is_denied_privileged_requests_but_allowed_safe_requests() {
         Ok(Response::Whoami(p)) if p.kind == thurm_proto::PrincipalKind::Tailscale
     ));
 
+    // Extension API settings.get and SetSetting via ext request must fail closed over tailnet.
+    assert!(
+        daemon
+            .ext_call(
+                &client,
+                thurm_proto::ext::method::SETTINGS_GET,
+                serde_json::json!({ "key": "window.focus_follows_mouse" })
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .ext_call(
+                &client,
+                thurm_proto::ext::method::REQUEST,
+                serde_json::json!({ "request": { "SetSetting": { "key": "window.focus_follows_mouse", "value": "true" } } })
+            )
+            .is_err()
+    );
+
+    // Local client succeeds for settings.get and fails cleanly on invalid key.
+    let (local_client, _) = daemon.add_client();
+    let got = daemon
+        .ext_call(
+            &local_client,
+            thurm_proto::ext::method::SETTINGS_GET,
+            serde_json::json!({ "key": "window.focus_follows_mouse" }),
+        )
+        .unwrap();
+    assert_eq!(got["value"], serde_json::json!(false));
+    assert!(
+        daemon
+            .ext_call(
+                &local_client,
+                thurm_proto::ext::method::SETTINGS_GET,
+                serde_json::json!({ "key": "window.does_not_exist" }),
+            )
+            .is_err()
+    );
+
     // Tailnet caller cannot register arbitrary loopback HTTP relays even in test mode.
     daemon.push.set_enabled(true);
     assert!(

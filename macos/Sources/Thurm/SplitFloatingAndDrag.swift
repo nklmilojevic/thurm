@@ -84,10 +84,13 @@ extension TabContentView {
 
     override func mouseMoved(with event: NSEvent) {
         setDividerHighlight(dividerAt(convert(event.locationInWindow, from: nil))?.path)
+        handlePointerMoved(inWindow: event.locationInWindow)
     }
 
     override func mouseExited(with event: NSEvent) {
         if dragging == nil { setDividerHighlight(nil) }
+        lastHoverPointerPoint = nil
+        updateHeaderHover(at: nil)
     }
 
     override func updateTrackingAreas() {

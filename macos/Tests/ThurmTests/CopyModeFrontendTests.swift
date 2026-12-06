@@ -420,7 +420,7 @@ final class CopyModeFrontendTests: XCTestCase {
     func testCopyModeOverlayAdaptsToZoomAndFloatingHeaders() throws {
         let cfg = SessionManager.shared.config
         let prevPaneHeaders = cfg.paneHeaders
-        cfg.paneHeaders = true
+        cfg.paneHeaders = .always
         defer { cfg.paneHeaders = prevPaneHeaders }
 
         let p1 = PaneKey.local(1)

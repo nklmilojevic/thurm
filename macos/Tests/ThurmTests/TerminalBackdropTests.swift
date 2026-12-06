@@ -112,7 +112,7 @@ final class TerminalBackdropTests: XCTestCase {
     /// completion and the replacement image. The background must never double the opacity.
     func testHeldPaneKeepsItsBackgroundUntilTheResizedFrame() throws {
         try requireMetal()
-        for headers in [false, true] {
+        for headers in [PaneHeadersMode.hidden, .always] {
             SessionManager.shared.config.paneHeaders = headers
             let key = PaneKey.local(1)
             let content = TabContentView(root: .leaf(key), focused: key, zoomed: nil)
@@ -151,7 +151,7 @@ final class TerminalBackdropTests: XCTestCase {
     func testCardRimFollowsPaneSurfaceWithoutDoublingTerminalOpacity() throws {
         try requireMetal()
         let config = SessionManager.shared.config
-        config.paneHeaders = true
+        config.paneHeaders = .always
         for background: UInt32 in [0x1E1E2E, 0xEFF1F5] {
             config.theme.background = background
             for opacity: CGFloat in [1, 0.6] {

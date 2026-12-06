@@ -607,6 +607,15 @@ char *thurm_theme_json(const char *name);
  * NULL for an unknown theme (nothing changes). Free the result. */
 char *thurm_preview_theme(thurm_client *client, const char *name);
 
+/* Show every pane in the in-memory Theme JSON without saving to disk; NULL restores the
+ * configured theme. Returns the active theme JSON, or NULL if `theme_json` is invalid. Free
+ * the result. */
+char *thurm_preview_theme_json(thurm_client *client, const char *theme_json);
+
+/* Atomically save a custom Theme JSON into `<config_dir>/themes/<name>.toml`. Returns NULL on
+ * success, or an error string (free with thurm_string_free()). */
+char *thurm_save_custom_theme(const char *theme_json);
+
 /* Use theme `spec` (a name or "light:NAME,dark:NAME") in place of the config file's for the rest
  * of this process, when the file cannot record it; NULL goes back to the file's. Reload the
  * config and the engines afterwards. Returns NULL, or why `spec` is not a theme. Free the

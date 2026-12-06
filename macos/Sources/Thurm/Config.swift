@@ -61,7 +61,17 @@ enum RemoteIcon {
 
 /// `config.window.option_as_alt`.
 enum OptionAsAlt: String, Sendable {
-    case none, left, right, both
+    case none, left, right, both, automatic
+}
+
+/// `config.window.pane_headers`: how per-pane header strips are displayed.
+enum PaneHeadersMode: String, Sendable {
+    case always, hover, hidden
+}
+
+/// `config.window.toolbar_visibility`: how the top toolbar and tab strip are displayed.
+enum ToolbarVisibility: String, Sendable {
+    case always, hover, hidden
 }
 
 /// `config.window.app_icon_visibility`: where Thurm shows its icon on macOS.
@@ -123,6 +133,27 @@ extension Theme {
             theme.palette = palette.map { UInt32(truncatingIfNeeded: jsonUInt64($0) ?? 0) }
         }
         self = theme
+    }
+
+    func jsonObject() -> [String: Any] {
+        var pal = Array(palette.prefix(16))
+        while pal.count < 16 {
+            pal.append(pal.last ?? foreground)
+        }
+        return [
+            "name": name,
+            "foreground": foreground,
+            "background": background,
+            "cursor": cursor,
+            "cursor_text": cursorText,
+            "selection_foreground": selectionForeground,
+            "selection_background": selectionBackground,
+            "palette": pal,
+        ]
+    }
+
+    func toJSONString() -> String {
+        JSON.encode(jsonObject())
     }
 }
 
@@ -231,8 +262,11 @@ final class AppConfig {
     var activePaneBorder = false
     /// `window.auto_balance`: even out a tab's splits when a pane opens or closes.
     var autoBalance = true
-    var paneHeaders = true
+    var paneHeaders: PaneHeadersMode = .always
+    var toolbarVisibility: ToolbarVisibility = .always
     var paneGap: CGFloat = 6
+    var focusFollowsMouse = false
+    var pinchToZoom = true
     var animationSpeed = AnimationSpeed.normal
     /// `window.tab_style == "sidebar"`: vertical tabs instead of the native tab bar.
     var sidebarTabs = true
@@ -272,6 +306,7 @@ final class AppConfig {
     var tabCompletion = true
     var selectionCornerRadius: Float = 3.0
     var copyPulse = true
+    var terminalAnchor: TerminalAnchorMode = .top
     var customURLSchemes: CustomURLSchemesPolicy = .ask
     var trustedURLSchemes: [String] = []
 
@@ -461,8 +496,17 @@ final class AppConfig {
                 ?? Double(unfocusedSplitDim))))
             activePaneBorder = jsonBool(w["active_pane_border"]) ?? activePaneBorder
             autoBalance = jsonBool(w["auto_balance"]) ?? autoBalance
-            paneHeaders = jsonBool(w["pane_headers"]) ?? paneHeaders
+            if let ph = jsonString(w["pane_headers"]).flatMap(PaneHeadersMode.init(rawValue:)) {
+                paneHeaders = ph
+            } else if let legacy = jsonBool(w["pane_headers"]) {
+                paneHeaders = legacy ? .always : .hidden
+            }
+            if let tv = jsonString(w["toolbar_visibility"]).flatMap(ToolbarVisibility.init(rawValue:)) {
+                toolbarVisibility = tv
+            }
             paneGap = CGFloat(clamped(w["pane_gap"], 0, 64) ?? Double(paneGap))
+            focusFollowsMouse = jsonBool(w["focus_follows_mouse"]) ?? focusFollowsMouse
+            pinchToZoom = jsonBool(w["pinch_to_zoom"]) ?? pinchToZoom
             if let a = jsonString(w["animation_speed"]).flatMap(AnimationSpeed.init(rawValue:)) { animationSpeed = a }
             if let style = jsonString(w["tab_style"]) { sidebarTabs = style == "sidebar" }
             blur = min(100, max(0, jsonInt(w["blur"]) ?? blur))
@@ -512,6 +556,9 @@ final class AppConfig {
             selectionCornerRadius = Float(clamped(term["selection_corner_radius"], 0, 32)
                 ?? Double(selectionCornerRadius))
             copyPulse = jsonBool(term["copy_pulse"]) ?? copyPulse
+            if let anchor = jsonString(term["terminal_anchor"]).flatMap(TerminalAnchorMode.init(rawValue:)) {
+                terminalAnchor = anchor
+            }
             if let policy = jsonString(term["custom_url_schemes"]).flatMap(CustomURLSchemesPolicy.init(rawValue:)) {
                 customURLSchemes = policy
             }

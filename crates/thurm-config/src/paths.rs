@@ -45,6 +45,11 @@ pub fn plugins_dir() -> PathBuf {
     config_dir().join("plugins")
 }
 
+/// The directory custom themes are saved in: `themes/` in the config directory.
+pub fn themes_dir() -> PathBuf {
+    config_dir().join("themes")
+}
+
 /// `<state>-keys`, next to the state directory `state` and never inside it: a trailing
 /// separator (`/srv/thurm/state/`) would otherwise make it `<state>/-keys`, which copies of the
 /// state directory carry along with the evidence the key signs.

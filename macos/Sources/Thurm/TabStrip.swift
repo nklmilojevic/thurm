@@ -13,10 +13,16 @@ final class TabStrip: NSView {
     private let palette = TabStrip.button("command", "Command Palette (⇧⌘P)", #selector(AppDelegate.showCommandPalette(_:)))
     private let newTab = TabStrip.button("plus", "New Tab (⌘T)", #selector(AppDelegate.newTab(_:)))
 
+    var isDraggingTab: Bool { track.isDragging }
+    var onDragStateChanged: ((Bool) -> Void)?
+
     static let height: CGFloat = 32
 
     init() {
         super.init(frame: .zero)
+        track.onDragStateChanged = { [weak self] dragging in
+            self?.onDragStateChanged?(dragging)
+        }
         for v in [workspace, track, palette, newTab] as [NSView] {
             addSubview(v)
         }
@@ -326,7 +332,17 @@ private final class TabTrack: NSView {
 
     /// The pill being dragged, its slot among the shown pills, where the pointer holds it, the
     /// slot it would drop into, and whether it is currently past the vertical tear-off threshold.
-    private var drag: (pill: TabPill, from: Int, grabX: CGFloat, to: Int, tornOff: Bool, screenPoint: NSPoint)?
+    private var drag: (pill: TabPill, from: Int, grabX: CGFloat, to: Int, tornOff: Bool, screenPoint: NSPoint)? {
+        didSet {
+            let wasDragging = oldValue != nil
+            let isNowDragging = drag != nil
+            if wasDragging != isNowDragging {
+                onDragStateChanged?(isNowDragging)
+            }
+        }
+    }
+    var isDragging: Bool { drag != nil }
+    var onDragStateChanged: ((Bool) -> Void)?
 
     init() {
         super.init(frame: .zero)

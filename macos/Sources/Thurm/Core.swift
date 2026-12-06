@@ -919,6 +919,33 @@ final class Core {
         return String(cString: raw)
     }
 
+    /// Shows every pane in an in-memory `Theme` without writing to disk (`nil` restores the
+    /// configured theme). Returns the theme JSON now shown.
+    func previewCustomTheme(_ theme: Theme?) -> String? {
+        let json = theme?.toJSONString()
+        for (host, c) in clients where host != localHost {
+            if let raw = thurm_preview_theme_json(c, json) { thurm_string_free(raw) }
+        }
+        guard let c = client, let raw = thurm_preview_theme_json(c, json) else { return nil }
+        defer { thurm_string_free(raw) }
+        return String(cString: raw)
+    }
+
+    /// Atomically saves `theme` as `<config_dir>/themes/<name>.toml`. Returns `nil` on success,
+    /// or an error message if validation or file write fails.
+    func saveCustomTheme(_ theme: Theme) -> String? {
+        guard let raw = thurm_save_custom_theme(theme.toJSONString()) else { return nil }
+        defer { thurm_string_free(raw) }
+        return String(cString: raw)
+    }
+
+    /// Persists a single setting through the daemon (`SetSetting`), returning `true` if saved.
+    @discardableResult
+    func setSetting(key: String, tomlValue: String) -> Bool {
+        let resp = request(object: ["SetSetting": ["key": key, "value": tomlValue]])
+        return JSON.variant(resp)?.name == "Text"
+    }
+
     /// This Mac's config changed: remote connections re-read it (the local daemon's
     /// ConfigReloaded does that for its own).
     func reloadRemoteEngines() {

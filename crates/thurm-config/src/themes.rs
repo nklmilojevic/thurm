@@ -1,7 +1,7 @@
 //! Color themes: Thurm's own, plus a collection of several hundred (from iTerm2-Color-Schemes,
 //! MIT, as Ghostty bundles them) embedded from `themes/`. Colors are `0xRRGGBB`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -51,11 +51,15 @@ impl Theme {
     /// A theme file: Thurm's TOML, or the collection's `key = value` format.
     pub fn load_file(path: &Path) -> Result<Theme, String> {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let f: ThemeFile = match toml::from_str(&text) {
+        let fallback_name = path.display().to_string();
+        Self::parse_toml_or_collection(&text, &fallback_name)
+    }
+
+    fn parse_toml_or_collection(text: &str, fallback_name: &str) -> Result<Theme, String> {
+        let f: ThemeFile = match toml::from_str(text) {
             Ok(f) => f,
             Err(e) => {
-                let name = path.display().to_string();
-                return Theme::parse_collection(&name, &text).map_err(|_| e.to_string());
+                return Theme::parse_collection(fallback_name, text).map_err(|_| e.to_string());
             }
         };
         let c = |s: &str| parse_color(s).ok_or_else(|| format!("bad color {s:?}"));
@@ -71,7 +75,7 @@ impl Theme {
         let opt =
             |s: &Option<String>, d: u32| s.as_deref().map(c).transpose().map(|v| v.unwrap_or(d));
         Ok(Theme {
-            name: f.name.unwrap_or_else(|| path.display().to_string()),
+            name: f.name.unwrap_or_else(|| fallback_name.to_owned()),
             foreground: fg,
             background: bg,
             cursor: opt(&f.cursor, fg)?,
@@ -313,13 +317,319 @@ impl std::fmt::Display for ThemeSpec {
     }
 }
 
-/// A built-in theme by name, or a theme file by path.
+/// A built-in theme by name, a saved custom theme in `<config_dir>/themes/<name>.toml`,
+/// or a theme file by path.
 pub fn load_theme(name: &str) -> Result<Theme, String> {
+    if validate_custom_theme_name(name).is_ok()
+        && let Ok(t) = load_custom_theme_in(&crate::paths::themes_dir(), name)
+    {
+        return Ok(t);
+    }
     if let Some(t) = builtin_theme(name) {
         return Ok(t);
     }
     Theme::load_file(&crate::paths::expand_home(name))
         .map_err(|e| format!("unknown theme {name:?}: {e}"))
+}
+
+pub const MAX_CUSTOM_THEME_NAME_LEN: usize = 64;
+#[cfg(unix)]
+const MAX_THEME_FILE_BYTES: usize = 256 * 1024;
+
+/// Strictly validates a custom theme name: non-empty, `<= 64` chars, `[A-Za-z0-9 _.-]`,
+/// must not start with `.`, and must not contain `/`, `\`, `..`, NUL, or control characters.
+pub fn validate_custom_theme_name(name: &str) -> Result<&str, String> {
+    if name.is_empty() || name.trim().is_empty() {
+        return Err("theme name cannot be empty".into());
+    }
+    if name.trim() != name {
+        return Err("theme name must not have leading or trailing whitespace".into());
+    }
+    if name.len() > MAX_CUSTOM_THEME_NAME_LEN {
+        return Err(format!(
+            "theme name must be at most {MAX_CUSTOM_THEME_NAME_LEN} characters"
+        ));
+    }
+    if name.starts_with('.') {
+        return Err("theme name must not start with '.'".into());
+    }
+    if name.contains("..") {
+        return Err("theme name must not contain '..'".into());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | '.' | '-'))
+    {
+        return Err("theme name may only contain letters, numbers, spaces, '_', '.', and '-'".into());
+    }
+    Ok(name)
+}
+
+#[derive(Serialize)]
+struct ThemeFileOut<'a> {
+    name: &'a str,
+    foreground: String,
+    background: String,
+    cursor: String,
+    cursor_text: String,
+    selection_foreground: String,
+    selection_background: String,
+    palette: Vec<String>,
+}
+
+fn format_hex_rgb(rgb: u32) -> String {
+    format!("#{:06x}", rgb & 0x00ff_ffff)
+}
+
+/// Serializes `theme` as valid Thurm TOML after strictly validating `theme.name`.
+pub fn format_theme_toml(theme: &Theme) -> Result<String, String> {
+    let name = validate_custom_theme_name(&theme.name)?;
+    let out = ThemeFileOut {
+        name,
+        foreground: format_hex_rgb(theme.foreground),
+        background: format_hex_rgb(theme.background),
+        cursor: format_hex_rgb(theme.cursor),
+        cursor_text: format_hex_rgb(theme.cursor_text),
+        selection_foreground: format_hex_rgb(theme.selection_foreground),
+        selection_background: format_hex_rgb(theme.selection_background),
+        palette: theme.palette.iter().copied().map(format_hex_rgb).collect(),
+    };
+    toml::to_string_pretty(&out).map_err(|e| e.to_string())
+}
+
+/// Atomically writes `theme` into `<config_dir>/themes/<name>.toml`.
+pub fn save_custom_theme(theme: &Theme) -> Result<PathBuf, String> {
+    save_custom_theme_in(&crate::paths::themes_dir(), theme)
+}
+
+/// Atomically writes `theme` into `dir/<name>.toml` with `0o700` dir, `O_NOFOLLOW`, `0o600` temp
+/// file, `fsync`, and `renameat` (on Unix).
+pub fn save_custom_theme_in(dir: &Path, theme: &Theme) -> Result<PathBuf, String> {
+    let name = validate_custom_theme_name(&theme.name)?;
+    let toml_text = format_theme_toml(theme)?;
+    // Verify round-trip parse before touching disk.
+    let _ = Theme::parse_toml_or_collection(&toml_text, name)?;
+    let dst_name = format!("{name}.toml");
+    let dst_path = dir.join(&dst_name);
+    write_theme_file_atomic(dir, &dst_name, toml_text.as_bytes())?;
+    Ok(dst_path)
+}
+
+/// Loads `<name>.toml` from `dir` without following symlinks.
+pub fn load_custom_theme_in(dir: &Path, name: &str) -> Result<Theme, String> {
+    let name = validate_custom_theme_name(name)?;
+    let file_name = format!("{name}.toml");
+    let text = read_theme_file_nofollow(dir, &file_name)?;
+    Theme::parse_toml_or_collection(&text, name)
+}
+
+/// Custom themes saved in `dir` (`*.toml` regular non-symlink files with valid names).
+pub fn custom_themes_in(dir: &Path) -> Vec<Theme> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(fname) = file_name.to_str() else {
+            continue;
+        };
+        let Some(stem) = fname.strip_suffix(".toml") else {
+            continue;
+        };
+        if validate_custom_theme_name(stem).is_err() {
+            continue;
+        }
+        if let Ok(mut theme) = load_custom_theme_in(dir, stem) {
+            theme.name = stem.to_owned();
+            out.push(theme);
+        }
+    }
+    out.sort_by_key(|a| a.name.to_ascii_lowercase());
+    out
+}
+
+#[cfg(unix)]
+struct OwnedFd(libc::c_int);
+
+#[cfg(unix)]
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe { libc::close(self.0) };
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_dir_nofollow(dir: &Path) -> Result<OwnedFd, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c_dir = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| "invalid directory path (contains NUL)".to_owned())?;
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "{}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(OwnedFd(fd))
+}
+
+#[cfg(unix)]
+fn write_theme_file_atomic(dir: &Path, file_name: &str, contents: &[u8]) -> Result<(), String> {
+    use std::ffi::CString;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    }
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!("{}: not a regular directory", dir.display()));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = std::fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder
+                .create(dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    // Enforce 0o700 on themes directory.
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+
+    let dir_fd = open_dir_nofollow(dir)?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}-{seq}", std::process::id());
+    let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| "invalid temp name".to_owned())?;
+    let c_dst = CString::new(file_name.as_bytes()).map_err(|_| "invalid theme file name".to_owned())?;
+
+    let tmp_fd = unsafe {
+        libc::openat(
+            dir_fd.0,
+            c_tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if tmp_fd < 0 {
+        return Err(format!(
+            "{}: {}",
+            dir.join(&tmp_name).display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut guard = OwnedFd(tmp_fd);
+        let mut written = 0usize;
+        while written < contents.len() {
+            let n = unsafe {
+                libc::write(
+                    guard.0,
+                    contents[written..].as_ptr().cast(),
+                    contents.len() - written,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            written += n as usize;
+        }
+        if unsafe { libc::fsync(guard.0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let fd = guard.0;
+        guard.0 = -1;
+        if unsafe { libc::close(fd) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe { libc::renameat(dir_fd.0, c_tmp.as_ptr(), dir_fd.0, c_dst.as_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _ = unsafe { libc::fsync(dir_fd.0) };
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        unsafe { libc::unlinkat(dir_fd.0, c_tmp.as_ptr(), 0) };
+        return Err(format!("{}: {e}", dir.join(file_name).display()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn read_theme_file_nofollow(dir: &Path, file_name: &str) -> Result<String, String> {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::unix::io::FromRawFd;
+
+    let dir_fd = open_dir_nofollow(dir)?;
+    let c_name = CString::new(file_name.as_bytes()).map_err(|_| "invalid theme file name".to_owned())?;
+    let fd = unsafe {
+        libc::openat(
+            dir_fd.0,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "{}: {}",
+            dir.join(file_name).display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{}: not a regular file", dir.join(file_name).display()));
+    }
+    if meta.len() > MAX_THEME_FILE_BYTES as u64 {
+        return Err("theme file exceeds size limit".into());
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take((MAX_THEME_FILE_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() > MAX_THEME_FILE_BYTES {
+        return Err("theme file exceeds size limit".into());
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
+#[cfg(not(unix))]
+fn write_theme_file_atomic(_dir: &Path, _file_name: &str, _contents: &[u8]) -> Result<(), String> {
+    Err("saving custom themes is not supported on this platform".into())
+}
+
+#[cfg(not(unix))]
+fn read_theme_file_nofollow(dir: &Path, file_name: &str) -> Result<String, String> {
+    std::fs::read_to_string(dir.join(file_name)).map_err(|e| e.to_string())
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -330,17 +640,34 @@ pub struct ThemeInfo {
     pub own: bool,
 }
 
-/// Built-in themes (Thurm's own, then the collection) with their light/dark classification.
+/// Built-in themes (Thurm's own, then the collection), plus valid custom themes from `themes/`.
 pub fn theme_list() -> Vec<ThemeInfo> {
-    builtin_theme_names()
-        .into_iter()
-        .filter_map(|n| builtin_theme(&n))
-        .map(|t| ThemeInfo {
-            dark: t.is_dark(),
-            own: is_own_theme(&t.name),
-            name: t.name,
-        })
-        .collect()
+    let custom = custom_themes_in(&crate::paths::themes_dir());
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for t in custom {
+        let key = t.name.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(ThemeInfo {
+                dark: t.is_dark(),
+                own: false,
+                name: t.name,
+            });
+        }
+    }
+    for n in builtin_theme_names() {
+        if let Some(t) = builtin_theme(&n) {
+            let key = t.name.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(ThemeInfo {
+                    dark: t.is_dark(),
+                    own: is_own_theme(&t.name),
+                    name: t.name,
+                });
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -411,5 +738,98 @@ mod tests {
         assert_eq!(parse_color("0x0a0b0c"), Some(0x0a0b0c));
         assert_eq!(parse_color("#fff"), Some(0xffffff));
         assert_eq!(parse_color("nope"), None);
+    }
+
+    #[test]
+    fn custom_theme_name_validation_rejects_traversal_and_bad_chars() {
+        for ok in [
+            "my-theme",
+            "Ocean Blue 2",
+            "catppuccin_custom.v1",
+            "a",
+            &"x".repeat(MAX_CUSTOM_THEME_NAME_LEN),
+        ] {
+            assert!(validate_custom_theme_name(ok).is_ok(), "expected ok: {ok:?}");
+        }
+        let too_long = "x".repeat(MAX_CUSTOM_THEME_NAME_LEN + 1);
+        for bad in [
+            "",
+            "   ",
+            " leading",
+            "trailing ",
+            ".hidden",
+            "..",
+            "../evil",
+            "a/../b",
+            "foo..bar",
+            "/etc/passwd",
+            "sub/theme",
+            "sub\\theme",
+            "bad\0name",
+            "bad\nname",
+            "theme!",
+            &too_long,
+        ] {
+            assert!(validate_custom_theme_name(bad).is_err(), "expected err: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn save_and_load_custom_theme_atomically_and_reject_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("thurm-custom-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let themes_dir = dir.join("themes");
+
+        let mut theme = builtin_theme("thurm").unwrap();
+        theme.name = "My Custom Theme".into();
+        theme.background = 0x112233;
+        theme.foreground = 0xddeeff;
+        theme.palette[1] = 0xaa3344;
+
+        let saved_path = save_custom_theme_in(&themes_dir, &theme).unwrap();
+        assert_eq!(saved_path, themes_dir.join("My Custom Theme.toml"));
+        assert!(saved_path.is_file());
+
+        let dir_mode = std::fs::metadata(&themes_dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&saved_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        let loaded = load_custom_theme_in(&themes_dir, "My Custom Theme").unwrap();
+        assert_eq!(loaded.name, "My Custom Theme");
+        assert_eq!(loaded.background, 0x112233);
+        assert_eq!(loaded.foreground, 0xddeeff);
+        assert_eq!(loaded.palette[1], 0xaa3344);
+
+        let listed = custom_themes_in(&themes_dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "My Custom Theme");
+
+        // Reject path traversal when saving.
+        let mut evil = theme.clone();
+        evil.name = "../evil".into();
+        assert!(save_custom_theme_in(&themes_dir, &evil).is_err());
+        assert!(!dir.join("evil.toml").exists());
+
+        // Reject symlink target in load_custom_theme_in and custom_themes_in.
+        let outside = dir.join("outside.toml");
+        std::fs::write(&outside, format_theme_toml(&theme).unwrap()).unwrap();
+        let sym_path = themes_dir.join("symlinked.toml");
+        std::os::unix::fs::symlink(&outside, &sym_path).unwrap();
+        assert!(load_custom_theme_in(&themes_dir, "symlinked").is_err());
+        assert!(
+            custom_themes_in(&themes_dir)
+                .iter()
+                .all(|t| t.name != "symlinked")
+        );
+
+        // Reject symlinked themes directory.
+        let sym_dir = dir.join("sym_themes");
+        std::os::unix::fs::symlink(&themes_dir, &sym_dir).unwrap();
+        assert!(save_custom_theme_in(&sym_dir, &theme).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

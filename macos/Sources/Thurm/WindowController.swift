@@ -791,7 +791,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         (window as? TerminalWindow)?.applyTitleColor()
         dot.applyTheme()
         applyTabStyle()
-        (window as? TerminalWindow)?.hidesTitle = cfg.sidebarTabs && cfg.paneHeaders
+        (window as? TerminalWindow)?.hidesTitle = cfg.sidebarTabs && cfg.paneHeaders == .always
+        (window as? TerminalWindow)?.toolbarVisibility = cfg.toolbarVisibility
+        (window as? TerminalWindow)?.syncToolbarVisibility()
         (window as? TerminalWindow)?.sidebarActiveOnly = cfg.sidebarActiveOnly
         sidebar?.backgroundColor = cfg.sidebarColor
         sidebar?.syncAgeTimer()

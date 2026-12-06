@@ -291,14 +291,23 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
         panel.onKeyEquivalent = { [weak self] event in
             guard let self, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                  event.charactersIgnoringModifiers == "r", let table = self.table,
-                  table.selectedRow >= 0, table.selectedRow < self.filtered.count,
-                  let rename = self.filtered[table.selectedRow].rename
+                  let table = self.table,
+                  table.selectedRow >= 0, table.selectedRow < self.filtered.count
             else { return false }
-            self.close()
-            self.targetWindow?.makeKeyAndOrderFront(nil)
-            rename()
-            return true
+            let item = self.filtered[table.selectedRow]
+            if event.charactersIgnoringModifiers == "r", let rename = item.rename {
+                self.close()
+                self.targetWindow?.makeKeyAndOrderFront(nil)
+                rename()
+                return true
+            }
+            if event.charactersIgnoringModifiers == ",", let navigate = item.navigate {
+                self.onCancel = nil
+                self.close()
+                navigate()
+                return true
+            }
+            return false
         }
         self.panel = panel
         self.field = field

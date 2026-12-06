@@ -53,7 +53,7 @@ opacity = 1.0
 blur = 0
 # Backdrop of the chrome when opacity is below 1: "theme", "system", "blend" or "modern".
 material = "theme"
-# Treat the Option key as Alt: "none", "left", "right", or "both".
+# Treat the Option key as Alt: "none", "left", "right", "both", or "automatic".
 option_as_alt = "none"
 # Initial window size in terminal cells.
 columns = 110
@@ -68,9 +68,16 @@ unfocused_split_dim = 0.25
 active_pane_border = false
 # Even out a tab's splits when a pane opens or closes. A dragged divider holds until then.
 auto_balance = true
-pane_headers = true
+# Show per-pane header strips in splits: "always", "hover", or "hidden".
+pane_headers = "always"
+# Show the top toolbar and tab strip: "always", "hover", or "hidden".
+toolbar_visibility = "always"
 # Space between split panes (and around them) when pane headers show, in points.
 pane_gap = 6.0
+# Focus the split pane under the mouse pointer inside the active window.
+focus_follows_mouse = false
+# Zoom the terminal font size with trackpad pinch gestures.
+pinch_to_zoom = true
 # Animation speed for panes and the chrome: "normal", "slow" or "slower".
 animation_speed = "normal"
 # Tab location: "native" or "sidebar".
@@ -160,6 +167,8 @@ tab_completion = true
 custom_url_schemes = "ask"
 # Custom URL schemes allowed without prompting even when `custom_url_schemes = "ask"`.
 trusted_url_schemes = []
+# Where primary-screen output anchors when there are empty rows: "top" or "bottom".
+terminal_anchor = "top"
 
 [terminal.env]
 # Set environment variables for shell processes.

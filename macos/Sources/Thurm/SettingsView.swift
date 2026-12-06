@@ -105,43 +105,74 @@ private struct DetailPane: View {
                     ContentUnavailableView.search(text: store.query)
                 }
             } else {
-                Form {
-                    ForEach(groups) { formGroup in
-                        Section {
-                            if formGroup.group.isMatrix {
-                                NotificationMatrix(items: formGroup.group.items, store: store)
-                            } else {
-                                ForEach(formGroup.group.items, id: \.key) { item in
-                                    if item.kind == .theme {
-                                        ThemeRow(item: item, store: store, slot: .light)
-                                        ThemeRow(item: item, store: store, slot: .dark)
-                                    } else if item.key == "remote" {
-                                        RemoteHostRows(item: item, store: store)
-                                    } else if item.key == "ssh_agent" {
-                                        SshAgentRows(item: item, store: store)
-                                    } else if item.key == "ssh_agent_socket" {
-                                        if store.setting("ssh_agent")?.text == SshAgentKind.custom.rawValue
-                                            || !item.text.isEmpty
-                                            || !store.query.isEmpty {
+                ScrollViewReader { proxy in
+                    Form {
+                        ForEach(groups) { formGroup in
+                            Section {
+                                if formGroup.group.isMatrix {
+                                    NotificationMatrix(items: formGroup.group.items, store: store)
+                                        .id(matrixAnchorId(for: formGroup.group.items))
+                                        .settingSpotlight(isSpotlit: formGroup.group.items.contains { $0.key == store.spotlightKey })
+                                } else {
+                                    ForEach(formGroup.group.items, id: \.key) { item in
+                                        if item.kind == .theme {
+                                            ThemeRow(item: item, store: store, slot: .light)
+                                                .id(item.key)
+                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
+                                            ThemeRow(item: item, store: store, slot: .dark)
+                                            CustomizeThemeButtonRow(item: item, store: store)
+                                        } else if item.key == "remote" {
+                                            RemoteHostRows(item: item, store: store)
+                                                .id(item.key)
+                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
+                                        } else if item.key == "ssh_agent" {
+                                            SshAgentRows(item: item, store: store)
+                                                .id(item.key)
+                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
+                                        } else if item.key == "ssh_agent_socket" {
+                                            if store.setting("ssh_agent")?.text == SshAgentKind.custom.rawValue
+                                                || !item.text.isEmpty
+                                                || !store.query.isEmpty
+                                                || store.spotlightKey == item.key {
+                                                SettingRow(item: item, store: store)
+                                                    .id(item.key)
+                                                    .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
+                                            }
+                                        } else if item.key == "tailscale.enabled" {
+                                            TailscaleRows(item: item, store: store)
+                                                .id(item.key)
+                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
+                                        } else if item.key == "keybindings" {
+                                            KeybindingsRows(item: item, store: store)
+                                                .id(item.key)
+                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
+                                        } else if item.key == "terminal.trusted_url_schemes" {
+                                            TrustedURLSchemesRow(item: item, store: store)
+                                                .id(item.key)
+                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
+                                        } else {
                                             SettingRow(item: item, store: store)
+                                                .id(item.key)
+                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
                                         }
-                                    } else if item.key == "tailscale.enabled" {
-                                        TailscaleRows(item: item, store: store)
-                                    } else if item.key == "keybindings" {
-                                        KeybindingsRows(item: item, store: store)
-                                    } else if item.key == "terminal.trusted_url_schemes" {
-                                        TrustedURLSchemesRow(item: item, store: store)
-                                    } else {
-                                        SettingRow(item: item, store: store)
                                     }
                                 }
+                            } header: {
+                                if let title = formGroup.title { Text(title) }
                             }
-                        } header: {
-                            if let title = formGroup.title { Text(title) }
                         }
                     }
+                    .formStyle(.grouped)
+                    .onAppear {
+                        scrollToSpotlight(using: proxy)
+                    }
+                    .onChange(of: store.spotlightKey) { _, _ in
+                        scrollToSpotlight(using: proxy)
+                    }
+                    .onChange(of: store.selectedSection) { _, _ in
+                        scrollToSpotlight(using: proxy)
+                    }
                 }
-                .formStyle(.grouped)
             }
         }
         .remoteHostSheets(store: store)
@@ -168,6 +199,42 @@ private struct DetailPane: View {
                 return FormGroup(id: "\(entry.section.id)/\(group.heading ?? "")", title: title, group: group)
             }
         }
+    }
+
+    private func matrixAnchorId(for items: [SettingItem]) -> String {
+        if let key = store.spotlightKey, items.contains(where: { $0.key == key }) {
+            return key
+        }
+        return "notifications.matrix"
+    }
+
+    private func scrollToSpotlight(using proxy: ScrollViewProxy) {
+        guard let key = store.spotlightKey, store.query.isEmpty else { return }
+        DispatchQueue.main.async {
+            if Motion.reduced {
+                proxy.scrollTo(key, anchor: .center)
+            } else {
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(key, anchor: .center)
+                }
+            }
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func settingSpotlight(isSpotlit: Bool) -> some View {
+        self
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isSpotlit ? Color.accentColor.opacity(0.12) : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(isSpotlit ? Color.accentColor.opacity(0.85) : Color.clear, lineWidth: 1.5)
+            )
+            .animation(Motion.reduced ? nil : .easeInOut(duration: 0.2), value: isSpotlit)
     }
 }
 
@@ -199,7 +266,9 @@ private struct NoticeBar: View {
 }
 
 /// A row: the label with its description on the left, the control in a column of its own on the
-/// right, and Reset (when settings.toml sets the value) after it.
+/// right, and Reset (when settings.toml sets the value) after it. For supported options, also
+/// shows a live vector pictogram picker beneath the row, and in Search mode clicking the label
+/// jumps straight to that row in its section with Search Spotlight.
 struct SettingRow: View {
     let item: SettingItem
     let store: SettingsStore
@@ -208,22 +277,52 @@ struct SettingRow: View {
         (store.setting("updates.download_automatically")?.value as? NSNumber)?.boolValue == true
     }
 
+    private var pictograms: [SettingPictogramOption]? {
+        item.row == nil ? SettingsPictogramCatalog.options(for: item.key) : nil
+    }
+
     var body: some View {
-        LabeledContent {
-            HStack(spacing: 8) {
-                SettingControl(item: item, store: store)
-                    .frame(width: 230, alignment: .trailing)
-                    .disabled(item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled)
-                ResetSlot(item: item, store: store)
-            }
-        } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                RowLabel(item: item)
-                if item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled {
-                    Text("Requires Download automatically")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 10) {
+            LabeledContent {
+                HStack(spacing: 8) {
+                    if !store.query.isEmpty {
+                        Button {
+                            store.selectSearchResult(item)
+                        } label: {
+                            Image(systemName: "arrow.right.circle")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
+                    }
+                    SettingControl(item: item, store: store)
+                        .frame(width: 230, alignment: .trailing)
+                        .disabled(item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled)
+                    ResetSlot(item: item, store: store)
                 }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    RowLabel(item: item)
+                    if item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled {
+                        Text("Requires Download automatically")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if !store.query.isEmpty {
+                        store.selectSearchResult(item)
+                    }
+                }
+            }
+
+            if let pictograms {
+                SettingPictogramPicker(
+                    options: pictograms,
+                    selectedValue: item.text,
+                    onSelect: { store.commit(item.key, $0) }
+                )
             }
         }
     }
@@ -897,10 +996,18 @@ private struct ThemeRow: View {
                 Color.clear.frame(width: 16)
             }
         } label: {
-            if slot == .light {
-                RowLabel(item: item, title: "Light")
-            } else {
-                Text("Dark")
+            Group {
+                if slot == .light {
+                    RowLabel(item: item, title: "Light")
+                } else {
+                    Text("Dark")
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if !store.query.isEmpty {
+                    store.selectSearchResult(item)
+                }
             }
         }
     }
@@ -914,6 +1021,37 @@ private struct ThemeRow: View {
 
     private func displayName(_ name: String) -> String {
         name.contains("/") ? URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent : name
+    }
+}
+
+/// Opens the interactive in-app live Theme Tweaker directly from Settings › Appearance › Theme.
+private struct CustomizeThemeButtonRow: View {
+    let item: SettingItem
+    let store: SettingsStore
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                Button("Customize Theme\u{2026}") {
+                    ThemeTweakerWindowController.shared.show()
+                }
+                .controlSize(.small)
+                Color.clear.frame(width: 16)
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Custom Theme")
+                Text("Tweak palette, cursor, and selection colors live and save as TOML.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                if !store.query.isEmpty {
+                    store.selectSearchResult(item)
+                }
+            }
+        }
     }
 }
 

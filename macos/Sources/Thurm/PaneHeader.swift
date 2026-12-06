@@ -48,6 +48,8 @@ final class PaneHeader: NSView {
 
     /// Top-edge program background tint when `window.program_header_color` is active.
     var programBackground: ProgramBackground? = nil
+    /// Hover-reveal overlay header (`window.pane_headers = "hover"`): paints its own opaque/tinted surface over the terminal grid.
+    var isHoverOverlay = false
 
     static let leading: CGFloat = 10
 
@@ -208,7 +210,21 @@ final class PaneHeader: NSView {
             statusLabel.textColor = info?.blockedKind == .permission ? cfg.chrome.warning : cfg.chrome.contentTertiary
         }
         let floats = content?.isFloating(pane) ?? false
-        if let prog, floats {
+        if isHoverOverlay && !floats {
+            if !wantsLayer { wantsLayer = true }
+            let surface = prog?.color ?? cfg.chrome.surfaceRaised.withAlphaComponent(0.96)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.cornerRadius = 0
+            layer?.masksToBounds = false
+            layer?.backgroundColor = surface.cgColor
+            layer?.borderWidth = 0
+            layer?.shadowColor = NSColor.black.cgColor
+            layer?.shadowOpacity = cfg.chrome.isDark ? 0.3 : 0.14
+            layer?.shadowRadius = 4
+            layer?.shadowOffset = NSSize(width: 0, height: -1)
+            CATransaction.commit()
+        } else if let prog, floats {
             if !wantsLayer { wantsLayer = true }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
@@ -217,13 +233,15 @@ final class PaneHeader: NSView {
             layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
             layer?.masksToBounds = true
             layer?.backgroundColor = prog.color.withAlphaComponent(1).cgColor
+            layer?.shadowOpacity = 0
             CATransaction.commit()
-        } else if layer?.backgroundColor != nil {
+        } else if layer?.backgroundColor != nil || (layer?.shadowOpacity ?? 0) != 0 {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             layer?.backgroundColor = nil
             layer?.cornerRadius = 0
             layer?.masksToBounds = false
+            layer?.shadowOpacity = 0
             CATransaction.commit()
         }
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)

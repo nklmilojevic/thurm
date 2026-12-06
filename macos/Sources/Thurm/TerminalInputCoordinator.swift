@@ -197,8 +197,9 @@ extension TerminalView {
         let info = renderer.snapshot.info
         let cell = cellSizePoints
         let scale = backingScale
+        let anchorY = CGFloat(terminalAnchorOffsetPixels) / scale
         let x = CGFloat(padXPixels) / scale + CGFloat(info.cursor_col) * cell.width
-        let y = CGFloat(padYPixels) / scale + CGFloat(info.cursor_row) * cell.height
+        let y = CGFloat(padYPixels) / scale + CGFloat(info.cursor_row) * cell.height + anchorY
         return NSRect(x: x, y: y, width: cell.width, height: cell.height)
     }
 
@@ -759,7 +760,8 @@ extension TerminalView {
             cellWidth: s.cellWidth,
             cellHeight: s.cellHeight,
             gridCols: gridCols,
-            gridRows: gridRows
+            gridRows: gridRows,
+            anchorYOffsetPixels: terminalAnchorOffsetPixels
         )
     }
 
@@ -902,6 +904,24 @@ extension TerminalView {
     override func mouseMoved(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         lastMouseLocation = point
+        if let c = container {
+            c.handlePointerMoved(inWindow: event.locationInWindow)
+            if FocusFollowsMousePolicy.shouldFocus(FocusFollowsMouseInput(
+                enabled: config.focusFollowsMouse,
+                appIsActive: NSApp.isActive,
+                windowIsKey: window?.isKeyWindow == true,
+                hasModalWindow: NSApp.modalWindow != nil,
+                isMenuTracking: MenuTrackingMonitor.shared.isTracking,
+                hasPressedMouseButtons: NSEvent.pressedMouseButtons != 0,
+                isInteractivelyResizing: c.isInteractivelyResizing,
+                isPaletteVisible: CommandPalette.shared.isVisible,
+                isCompletionVisible: completion.isVisible,
+                targetIsHitView: window?.contentView?.hitTest(event.locationInWindow) === self,
+                isAlreadyFocused: c.focusedPane == pane
+            )) {
+                c.focus(pane)
+            }
+        }
         if let c = container, c.dividerAt(convert(point, to: c)) != nil {
             // The divider shows its own cursor.
         } else if !event.modifierFlags.contains(.command) {
@@ -910,6 +930,20 @@ extension TerminalView {
         updateHover(modifiers: event.modifierFlags)
         if !isInCopyMode, (snapshotModes & TermMode.mouseMotion) != 0 {
             sendMouse(event, kind: MouseKindCode.move, button: MouseButtonCode.none)
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        guard config.pinchToZoom else { return }
+        if event.phase == .began || event.phase == .mayBegin {
+            pinchZoom.reset()
+        }
+        let steps = pinchZoom.consume(magnification: event.magnification)
+        if steps != 0 {
+            SessionManager.shared.changeFontSize(by: CGFloat(steps))
+        }
+        if event.phase == .ended || event.phase == .cancelled {
+            pinchZoom.reset()
         }
     }
 

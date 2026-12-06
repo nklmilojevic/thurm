@@ -32,7 +32,7 @@ final class PaneDragTests: XCTestCase {
         try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "Metal is unavailable")
         _ = NSApplication.shared
         let savedConfig = SessionManager.shared.config
-        SessionManager.shared.config.paneHeaders = headers
+        SessionManager.shared.config.paneHeaders = headers ? .always : .hidden
         defer { SessionManager.shared.config = savedConfig }
         let root: SplitNode = single ? .leaf(first) :
             .split(axis: .horizontal, ratio: 0.5, first: .leaf(first), second: .leaf(second))
