@@ -539,7 +539,7 @@ private struct DetailPane: View {
     private func groupCard(_ formGroup: FormGroup) -> some View {
         let items = visibleItems(in: formGroup.group.items)
         if !items.isEmpty {
-            if formGroup.group.heading == "SSH Agent" {
+            if items.contains(where: { $0.key == "ssh_agent" || $0.key == "ssh_agent_socket" }) {
                 SshAgentGroupView(
                     title: formGroup.title,
                     group: formGroup.group,

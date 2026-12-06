@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import XCTest
 @testable import Thurm
 
@@ -831,9 +832,30 @@ final class SettingsPerfAndThemeTests: XCTestCase {
         )
 
         // Daemon connection notification updates SettingsStore.isDaemonConnected
-        let initialConnected = navStore.isDaemonConnected
+        var stubConnected = false
+        let daemonStore = SettingsStore(isDaemonConnectedProvider: { stubConnected })
+        XCTAssertFalse(daemonStore.isDaemonConnected)
+
+        let becameConnected = expectation(description: "daemon connected notification flips state to true")
+        let connectSub = daemonStore.$isDaemonConnected
+            .dropFirst()
+            .first(where: { $0 })
+            .sink { _ in becameConnected.fulfill() }
+        stubConnected = true
         NotificationCenter.default.post(name: Core.localDaemonConnectionDidChangeNotification, object: nil)
-        XCTAssertEqual(navStore.isDaemonConnected, Core.shared.isConnected)
-        XCTAssertEqual(navStore.isDaemonConnected, initialConnected)
+        wait(for: [becameConnected], timeout: 2.0)
+        connectSub.cancel()
+        XCTAssertTrue(daemonStore.isDaemonConnected)
+
+        let becameDisconnected = expectation(description: "daemon disconnected notification flips state to false")
+        let disconnectSub = daemonStore.$isDaemonConnected
+            .dropFirst()
+            .first(where: { !$0 })
+            .sink { _ in becameDisconnected.fulfill() }
+        stubConnected = false
+        NotificationCenter.default.post(name: Core.localDaemonConnectionDidChangeNotification, object: nil)
+        wait(for: [becameDisconnected], timeout: 2.0)
+        disconnectSub.cancel()
+        XCTAssertFalse(daemonStore.isDaemonConnected)
     }
 }

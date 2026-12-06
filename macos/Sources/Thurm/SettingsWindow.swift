@@ -75,7 +75,7 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var doc: SettingsDocument?
     @Published private(set) var theme: SettingsTheme = SettingsTheme.from(theme: .fallback)
     @Published private(set) var systemSounds: [String] = []
-    @Published private(set) var isDaemonConnected: Bool = Core.shared.isConnected
+    @Published private(set) var isDaemonConnected: Bool
     @Published private(set) var backStack: [String] = []
     @Published private(set) var forwardStack: [String] = []
     @Published private(set) var revealedKeysInSection: Set<String> = []
@@ -132,18 +132,22 @@ final class SettingsStore: ObservableObject {
     private var soundsLoaded = false
     private var soundsTask: Task<Void, Never>?
     private var colorDebouncers: [String: ColorCommitDebouncer] = [:]
+    private let isDaemonConnectedProvider: () -> Bool
     var colorDebounceScheduler: ColorCommitDebouncer.Scheduler = ColorCommitDebouncer.defaultScheduler
     var onCommitForTesting: ((String, Any) -> Void)?
     weak var window: NSWindow?
 
-    init() {
+    init(isDaemonConnectedProvider: @escaping () -> Bool = { Core.shared.isConnected }) {
+        self.isDaemonConnectedProvider = isDaemonConnectedProvider
+        self.isDaemonConnected = isDaemonConnectedProvider()
         daemonObserver = NotificationCenter.default.addObserver(
             forName: Core.localDaemonConnectionDidChangeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.isDaemonConnected = Core.shared.isConnected
+                guard let self else { return }
+                self.isDaemonConnected = self.isDaemonConnectedProvider()
             }
         }
     }
@@ -270,7 +274,7 @@ final class SettingsStore: ObservableObject {
 
     /// Re-reads the settings from Rust and shows them again.
     func reload(initialSection: String? = nil, initialHighlightKey: String? = nil) {
-        isDaemonConnected = Core.shared.isConnected
+        isDaemonConnected = isDaemonConnectedProvider()
         let raw = thurm_settings_json()
         let text = raw.map { String(cString: $0) } ?? ""
         if let raw { thurm_string_free(raw) }
