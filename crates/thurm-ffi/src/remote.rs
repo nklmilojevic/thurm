@@ -1566,38 +1566,11 @@ fn wireguard_import_conf_impl(
     conf_path: &str,
     reference_file: bool,
 ) -> Result<(), String> {
-    thurm_config::validate_wireguard_name(name)?;
-    let trimmed_path = conf_path.trim();
-    if trimmed_path.is_empty() {
-        return Err("WireGuard .conf path cannot be empty".into());
-    }
-    if trimmed_path.contains('\0') {
-        return Err("WireGuard .conf path must not contain NUL bytes".into());
-    }
-
-    let profile = if reference_file {
-        let contents = thurm_remote::wireguard::read_secret_file(
-            trimmed_path,
-            thurm_wg::config::MAX_CONF_BYTES,
-        )?;
-        thurm_wg::WgConfig::from_wg_quick(&contents).map_err(|e| format!("wireguard: {e}"))?;
-        let _ = thurm_config::parse_wg_quick_conf(&contents)?;
-        thurm_config::WireGuardConfig {
-            config_file: Some(trimmed_path.to_owned()),
-            ..Default::default()
-        }
-    } else {
-        let contents = thurm_remote::wireguard::read_conf_file_for_import(trimmed_path)?;
-        thurm_wg::WgConfig::from_wg_quick(&contents).map_err(|e| format!("wireguard: {e}"))?;
-        thurm_config::parse_wg_quick_conf(&contents)?
-    };
-
-    thurm_config::upsert_wireguard_profile_with_validator(
+    thurm_remote::wireguard::import_wg_quick_conf_file(
         &thurm_config::config_path(),
         name,
-        &profile,
-        false,
-        |resolved| thurm_remote::wireguard::resolve_wg_config(name, resolved).map(|_| ()),
+        conf_path,
+        reference_file,
     )?;
     refresh_wireguard_profile(name, true);
     Ok(())

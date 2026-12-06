@@ -20,6 +20,7 @@ mod remote;
 mod skill;
 mod tailscale;
 mod todo;
+mod wireguard;
 
 use std::io::{IsTerminal, Read, Write};
 use std::process::ExitCode;
@@ -99,6 +100,9 @@ enum RemoteCmd {
         /// Sidebar icon for this host (e.g. mac-studio, mac-mini, macbook, server, or an SF Symbol).
         #[arg(long, value_name = "ICON")]
         icon: Option<String>,
+        /// Route SSH connections to this host through a `[wireguard.<profile>]` tunnel.
+        #[arg(long, value_name = "PROFILE", conflicts_with = "tailnet")]
+        wireguard: Option<String>,
         /// Answer yes to every question.
         #[arg(long, short = 'y', conflicts_with = "no")]
         yes: bool,
@@ -112,15 +116,38 @@ enum RemoteCmd {
     /// Forget a host (its daemon and panes keep running there).
     #[command(alias = "rm")]
     Remove { name: String },
-    /// Change a host's ssh target or sidebar icon.
+    /// Change a host's ssh target, sidebar icon, or WireGuard tunnel profile.
     Edit {
         name: String,
         /// The ssh target: a Host alias, user@host, or ssh://user@host:port.
-        #[arg(long, value_name = "TARGET", required_unless_present = "icon")]
+        #[arg(
+            long,
+            value_name = "TARGET",
+            required_unless_present_any = ["icon", "wireguard", "clear_wireguard"]
+        )]
         ssh: Option<String>,
         /// Sidebar icon (e.g. mac-studio, mac-mini, macbook, server, an SF Symbol, or "" for default).
-        #[arg(long, value_name = "ICON", required_unless_present = "ssh")]
+        #[arg(
+            long,
+            value_name = "ICON",
+            required_unless_present_any = ["ssh", "wireguard", "clear_wireguard"]
+        )]
         icon: Option<String>,
+        /// Route SSH connections through a `[wireguard.<profile>]` tunnel.
+        #[arg(
+            long,
+            value_name = "PROFILE",
+            conflicts_with = "clear_wireguard",
+            required_unless_present_any = ["ssh", "icon", "clear_wireguard"]
+        )]
+        wireguard: Option<String>,
+        /// Detach the host's WireGuard tunnel profile.
+        #[arg(
+            long,
+            conflicts_with = "wireguard",
+            required_unless_present_any = ["ssh", "icon", "wireguard"]
+        )]
+        clear_wireguard: bool,
     },
     /// Connection state of one host (or all).
     Status { name: Option<String> },
@@ -614,6 +641,12 @@ enum Cmd {
     Remote {
         #[command(subcommand)]
         action: RemoteCmd,
+    },
+    /// Userspace WireGuard tunnel profiles (`[wireguard.<name>]`): list, inspect, import, remove.
+    #[command(alias = "wg")]
+    Wireguard {
+        #[command(subcommand)]
+        action: wireguard::WireguardCmd,
     },
     /// Hand the repository here to an agent on a remote host: pushes a snapshot (uncommitted
     /// changes included) to a worktree there and opens a tab running PRESET in it. Committed
@@ -1114,6 +1147,7 @@ fn run(cli: Cli) -> R {
                 | Cmd::Hooks { .. }
                 | Cmd::Skill { .. }
                 | Cmd::Remote { .. }
+                | Cmd::Wireguard { .. }
                 | Cmd::Cp { .. }
                 | Cmd::Pair { .. }
                 | Cmd::Theme { .. }
@@ -1161,6 +1195,7 @@ fn run(cli: Cli) -> R {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::RemoteInfo => remote::remote_info(),
+        Cmd::Wireguard { action } => wireguard::run(action, json),
         Cmd::Remote { action } => match action {
             RemoteCmd::Add {
                 name,
@@ -1168,6 +1203,7 @@ fn run(cli: Cli) -> R {
                 socket,
                 tailnet,
                 icon,
+                wireguard,
                 yes,
                 no,
             } => remote::add(remote::AddOptions {
@@ -1176,6 +1212,7 @@ fn run(cli: Cli) -> R {
                 socket,
                 tailnet,
                 icon,
+                wireguard,
                 assume: if yes {
                     Some(true)
                 } else if no {
@@ -1186,9 +1223,19 @@ fn run(cli: Cli) -> R {
             }),
             RemoteCmd::List => remote::list(json),
             RemoteCmd::Remove { name } => remote::remove(&name),
-            RemoteCmd::Edit { name, ssh, icon } => {
-                remote::edit(&name, ssh.as_deref(), icon.as_deref())
-            }
+            RemoteCmd::Edit {
+                name,
+                ssh,
+                icon,
+                wireguard,
+                clear_wireguard,
+            } => remote::edit(remote::EditOptions {
+                name,
+                ssh,
+                icon,
+                wireguard,
+                clear_wireguard,
+            }),
             RemoteCmd::Status { name } => remote::status(name.as_deref(), json),
             RemoteCmd::Install { name, yes, no } => {
                 remote::install_cmd(&name, if yes { Some(true) } else { no.then_some(false) })
@@ -2628,6 +2675,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Completion { .. }
         | Cmd::RemoteInfo
         | Cmd::Remote { .. }
+        | Cmd::Wireguard { .. }
         | Cmd::Handoff { .. }
         | Cmd::Notify { .. }
         | Cmd::Daemon { .. }
@@ -3122,6 +3170,18 @@ mod tests {
         assert!(parse(&["remote", "edit", "box"]).is_err());
         assert!(parse(&["remote", "edit", "box", "--icon", "mac-studio"]).is_ok());
         assert!(parse(&["remote", "edit", "box", "--ssh", "me@box"]).is_ok());
+        assert!(parse(&["remote", "edit", "box", "--wireguard", "home"]).is_ok());
+        assert!(parse(&["remote", "edit", "box", "--clear-wireguard"]).is_ok());
+        assert!(parse(&["remote", "edit", "box", "--wireguard", "home", "--clear-wireguard"]).is_err());
+        assert!(parse(&["remote", "add", "box", "me@10.0.10.5", "--wireguard", "home"]).is_ok());
+        assert!(parse(&["remote", "add", "box", "me@10.0.10.5", "--wireguard", "home", "--tailnet"]).is_err());
+        assert!(parse(&["wireguard", "list"]).is_ok());
+        assert!(parse(&["wg", "ls", "--json"]).is_ok());
+        assert!(parse(&["wg", "show", "home", "--json"]).is_ok());
+        assert!(parse(&["wg", "import", "home", "/tmp/home.conf"]).is_ok());
+        assert!(parse(&["wg", "import", "home", "-", "--json"]).is_ok());
+        assert!(parse(&["wg", "remove", "home"]).is_ok());
+        assert!(parse(&["wg", "rm", "home", "--force"]).is_ok());
     }
 
     #[test]
