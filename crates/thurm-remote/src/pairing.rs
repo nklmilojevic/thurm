@@ -326,11 +326,13 @@ const EDIT: &str = concat!(
     // every editor of the file, from any host sharing it: a symlink to the holder,
     // `<pid>@<host>`, taken by `ln -s` atomically and removed by its holder's exit traps.
     // Where `flock` exists the editor also holds a kernel lock on a file beside it, and only
-    // then reclaims a link whose holder on this host is gone: other such editors wait on the
-    // flock, others never remove a link not theirs, so the link can't change between the
-    // check and the removal. Without `flock`, a link is never taken over; one left by a holder
-    // killed outright fails the edit, naming it. Waits THURM_PAIR_LOCK_WAIT seconds;
-    // THURM_PAIR_LOCK=link skips flock (tests).
+    // then reclaims a link whose holder on this host is gone: other flock editors wait on the
+    // flock, while link-only editors can still release and re-acquire the link concurrently.
+    // Re-checking `readlink` *after* `! kill -0` proves the holder died without releasing its
+    // own link (a clean exit always removes `$K` before the PID disappears), so we never
+    // unlink a fresh lock acquired by another link-only editor in the meantime. Without `flock`,
+    // a link is never taken over; one left by a holder killed outright fails the edit, naming
+    // it. Waits THURM_PAIR_LOCK_WAIT seconds; THURM_PAIR_LOCK=link skips flock (tests).
     "W=\"${THURM_PAIR_LOCK_WAIT:-30}\"; I=0; H=\"$(uname -n)\"; K=\"$D/.authorized_keys.thurm-lk\"; FL=; ",
     "busy() { echo \"authorized_keys is being changed by another Thurm$1\" >&2; exit 5; }; ",
     "if [ \"${THURM_PAIR_LOCK:-}\" != link ] && command -v flock >/dev/null 2>&1; then ",
@@ -338,7 +340,7 @@ const EDIT: &str = concat!(
     "until flock -n 9; do I=$((I+1)); [ \"$I\" -lt \"$W\" ] || busy; sleep 1; done; FL=1; fi; ",
     "until ln -s \"$$@$H\" \"$K\" 2>/dev/null; do O=\"$(readlink \"$K\" 2>/dev/null)\"; I=$((I+1)); ",
     "[ \"$I\" -lt \"$W\" ] || busy \"; if none is, remove $K\"; ",
-    "if [ -n \"$FL\" ] && [ -n \"$O\" ] && [ \"${O#*@}\" = \"$H\" ] && ! kill -0 \"${O%%@*}\" 2>/dev/null; then ",
+    "if [ -n \"$FL\" ] && [ -n \"$O\" ] && [ \"${O#*@}\" = \"$H\" ] && case \"${O%%@*}\" in \"\"|*[!0-9]*) false ;; *) ! kill -0 \"${O%%@*}\" 2>/dev/null ;; esac && [ \"$(readlink \"$K\" 2>/dev/null)\" = \"$O\" ]; then ",
     "rm -f \"$K\"; continue; fi; sleep 1; done; ",
     "unlock() { [ \"$(readlink \"$K\" 2>/dev/null)\" = \"$$@$H\" ] && rm -f \"$K\"; }; ",
     "trap unlock EXIT; trap \"exit 1\" INT TERM HUP; ",
@@ -1036,9 +1038,9 @@ mod tests {
 
     /// The edit script, run by `/bin/sh` on a scratch home (the loopback tests run it over ssh).
     /// The home, and environment the remote script would get from sshd.
-    struct Local(std::path::PathBuf, Vec<(&'static str, &'static str)>);
+    struct Local<'a>(std::path::PathBuf, Vec<(&'a str, &'a str)>);
 
-    impl RemoteExec for Local {
+    impl RemoteExec for Local<'_> {
         fn run(
             &self,
             script: &str,
@@ -1278,6 +1280,113 @@ mod tests {
             assert!(listed("flocked"));
         }
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Reproducing the mixed flock + link-only TOCTOU race deterministically:
+    /// if a flock editor reads an exiting link-only holder's PID (`O = <dead>@<host>`),
+    /// and a new live link-only editor replaces `$K` before reclaim runs, the flock editor
+    /// must re-check `readlink` after `! kill -0` and leave the new live lock untouched.
+    /// Non-numeric PID targets are likewise never blindly unlinked.
+    #[test]
+    fn reclaim_rechecks_link_target_after_dead_pid_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("thurm-pair-toctou-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ssh = home.join(".ssh");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        let host = hostname();
+        let link = ssh.join(".authorized_keys.thurm-lk");
+        let key = |name: &str| DeviceKey::parse(&KEY.replace("iPhone", name)).unwrap();
+
+        let mut gone = Command::new("true").spawn().unwrap();
+        let dead_pid = gone.id();
+        gone.wait().unwrap();
+        let live_pid = std::process::id();
+
+        let write_exec = |name: &str, body: &str| {
+            let p = bin.join(name);
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // Shim `flock` so this deterministic test runs on both macOS and Linux.
+        write_exec("flock", "#!/bin/sh\nexit 0\n");
+
+        // Shim `readlink`: first call returns `<dead_pid>@<host>` (simulating reading an exiting
+        // link-only holder just before it unlinks `$K` and another live editor acquires `$K`);
+        // subsequent calls return the real symlink target (`<live_pid>@<host>`).
+        let real_readlink = String::from_utf8(
+            Command::new("/bin/sh")
+                .args(["-c", "command -v readlink"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_owned();
+        let state_file = base.join("readlink-called");
+        write_exec(
+            "readlink",
+            &format!(
+                "#!/bin/sh\nif [ ! -f \"{}\" ]; then\n  : > \"{}\"\n  printf '%s\\n' \"{dead_pid}@{host}\"\n  exit 0\nfi\nexec \"{real_readlink}\" \"$@\"\n",
+                state_file.display(),
+                state_file.display(),
+            ),
+        );
+
+        let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+        let test_path = format!("{}:{orig_path}", bin.display());
+
+        // Case 1: `$K` actually belongs to a live holder, while first `readlink` saw a dead PID.
+        // The flock editor must NOT unlink `$K` and must fail with busy.
+        std::os::unix::fs::symlink(format!("{live_pid}@{host}"), &link).unwrap();
+        let env = vec![
+            ("PATH", test_path.as_str()),
+            ("THURM_PAIR_LOCK_WAIT", "2"),
+        ];
+        let err = authorize(&Local(home.clone(), env.clone()), &key("raced"))
+            .unwrap_err()
+            .to_string();
+        assert!(state_file.exists(), "shim readlink must have executed on line 341");
+        assert!(err.contains("being changed by another Thurm"), "{err}");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap().to_string_lossy(),
+            format!("{live_pid}@{host}"),
+            "live holder's lock must never be deleted when target changed before reclaim"
+        );
+        std::fs::remove_file(&link).unwrap();
+
+        // Case 2: Non-numeric PID target must not be blindly reclaimed.
+        let _ = std::fs::remove_file(bin.join("readlink"));
+        std::os::unix::fs::symlink(format!("notapid@{host}"), &link).unwrap();
+        let err = authorize(&Local(home.clone(), env.clone()), &key("badpid"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("being changed by another Thurm"), "{err}");
+        assert_eq!(
+            std::fs::read_link(&link).unwrap().to_string_lossy(),
+            format!("notapid@{host}"),
+            "corrupted non-numeric lock target must not be deleted"
+        );
+        std::fs::remove_file(&link).unwrap();
+
+        // Case 3: Genuine stale lock (`<dead_pid>@<host>` unchanged across both reads) IS reclaimed.
+        std::os::unix::fs::symlink(format!("{dead_pid}@{host}"), &link).unwrap();
+        authorize(&Local(home.clone(), env), &key("reclaimed")).unwrap();
+        assert!(
+            devices(&Local(home.clone(), vec![]))
+                .unwrap()
+                .contains(&"reclaimed".to_owned())
+        );
+        assert!(link.symlink_metadata().is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
