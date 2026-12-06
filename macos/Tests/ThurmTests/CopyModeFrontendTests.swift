@@ -111,6 +111,27 @@ final class CopyModeFrontendTests: XCTestCase {
         let altEv = try makeKeyEvent(characters: "f", ignoringModifiers: "f", modifiers: [.option], keyCode: 0x03)
         let altObj = try XCTUnwrap(JSON.decode(try XCTUnwrap(CopyModeKeyTranslator.keyEventJSON(from: altEv, optionAsAlt: .both))) as? [String: Any])
         XCTAssertEqual(altObj["mods"] as? Int, Int(KeyMods.alt))
+
+        // Option dead-key (option_as_alt = .none with empty characters) is dropped cleanly.
+        let optDeadEv = try makeKeyEvent(characters: "", ignoringModifiers: "e", modifiers: [.option], keyCode: 0x0E)
+        XCTAssertNil(CopyModeKeyTranslator.keyEventJSON(from: optDeadEv, optionAsAlt: .none))
+
+        // Normal-mode dead key ('^' on Shift+6) resolves via deadKeyDisplayProvider, never leaking '6'.
+        let prevProvider = CopyModeKeyTranslator.deadKeyDisplayProvider
+        defer { CopyModeKeyTranslator.deadKeyDisplayProvider = prevProvider }
+        CopyModeKeyTranslator.deadKeyDisplayProvider = { keyCode, flags in
+            (keyCode == 0x16 && flags.contains(.shift)) ? "^" : nil
+        }
+        let deadCaretEv = try makeKeyEvent(characters: "", ignoringModifiers: "6", modifiers: [.shift], keyCode: 0x16)
+        let deadCaretJSON = try XCTUnwrap(CopyModeKeyTranslator.keyEventJSON(from: deadCaretEv, optionAsAlt: .none))
+        let deadCaretObj = try XCTUnwrap(JSON.decode(deadCaretJSON) as? [String: Any])
+        XCTAssertEqual((deadCaretObj["key"] as? [String: Any])?["Char"] as? String, "^")
+        XCTAssertEqual(deadCaretObj["text"] as? String, "^")
+
+        // Non-printable shifted scalar (C1 / AppKit function-key PUA) is excluded from shifted field.
+        XCTAssertFalse(CopyModeKeyTranslator.isPrintableScalar(0x85))
+        XCTAssertFalse(CopyModeKeyTranslator.isPrintableScalar(0xF700))
+        XCTAssertTrue(CopyModeKeyTranslator.isPrintableScalar(0x41))
     }
 
     func testHeaderBadgeAndSearchStatusPillFormatting() {
@@ -224,24 +245,64 @@ final class CopyModeFrontendTests: XCTestCase {
         XCTAssertNotNil(view.copyModePill)
         XCTAssertFalse(view.copyModePill?.isHidden ?? true)
 
-        // Cmd+ shortcut bypasses Copy Mode key interception (e.g. Cmd+X passes through as Super key).
+        // Unbound Cmd+X and Cmd+Backspace must NOT dispatch Copy Mode keys AND must NOT leak to PTY.
         let cmdEv = try makeKeyEvent(characters: "x", ignoringModifiers: "x", modifiers: [.command], keyCode: 0x07)
         view.keyDown(with: cmdEv)
+        let cmdBackspaceEv = try makeKeyEvent(characters: "\u{08}", ignoringModifiers: "\u{08}", modifiers: [.command], keyCode: 0x33)
+        view.keyDown(with: cmdBackspaceEv)
         XCTAssertEqual(copyModeKeys.count, 1, "Cmd+ shortcuts must bypass Copy Mode key dispatch")
-        XCTAssertEqual(ptyKeys.count, 1)
+        XCTAssertTrue(ptyKeys.isEmpty, "Cmd+ keys must not leak to PTY while in Copy Mode")
+        XCTAssertTrue(ptyInputs.isEmpty, "Cmd+Backspace line-edit sequence must not leak to PTY while in Copy Mode")
 
-        // Select a cell in the snapshot so triggerCopyPulse() also engages when Reduce Motion is off.
+        // Dictation / Character Viewer insertText outside keyDown feeds search when pending, never PTY.
+        view.insertText("ab", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertEqual(copyModeKeys.count, 3)
+        XCTAssertTrue(ptyInputs.isEmpty, "insertText in Copy Mode must never leak to PTY")
+
+        // copy(_:) during pending search must NOT synthesize 'y' or fall through to selectedText.
+        view.copy(nil)
+        XCTAssertEqual(copyModeKeys.count, 3)
+        XCTAssertTrue(copiedTexts.isEmpty)
+
+        // Mouse down/drag/up and scrollWheel in Copy Mode never arm mouse tracking or leak to PTY.
+        let mouseDownEv = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 10, y: 10),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        view.mouseDown(with: mouseDownEv)
+        XCTAssertNil(view.pressedButton)
+
+        // Reset pending to .none with selection, verify copy pulse survives renderNow()!
         let info = view.accessibilitySnapshot.info
         var cells = view.accessibilitySnapshot.cells
         cells[0].flags |= CellFlag.selected
         view.accessibilitySnapshot.applyTestFrame(info: info, cells: cells)
+        view.reduceMotionOverrideForTesting = false
+        let layer = CALayer()
+        view.layer = layer
+        view.metricsChanged()
 
-        // Yank ('y'): writes injected clipboard, triggers copy pulse, clears Copy Mode & pill.
+        let visualState = CopyModeState(selectionKind: .char, cursorRow: 0, cursorCol: 0, totalRows: 1)
+        view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .handled, snapshot: visualState))
+
+        // Yank ('y'): writes injected clipboard, captures transient spans, survives renderNow().
         let yEv = try makeKeyEvent(characters: "y", keyCode: 0x10)
         view.keyDown(with: yEv)
         XCTAssertEqual(copiedTexts, ["hello"])
         XCTAssertEqual(pulseHooks, 1)
-        XCTAssertEqual(view.isCopyPulseActiveForTesting, !Motion.reduced)
+        XCTAssertFalse(view.transientCopyPulseSpans.isEmpty)
+        // Clear CellFlag.selected in snapshot (simulating post-exit Rust grid) and run renderNow().
+        cells[0].flags &= ~CellFlag.selected
+        view.accessibilitySnapshot.applyTestFrame(info: info, cells: cells)
+        view.renderNow()
+        XCTAssertTrue(view.isCopyPulseActiveForTesting, "Copy pulse must remain active across renderNow() after Copy Mode yank")
         XCTAssertFalse(view.isInCopyMode)
         XCTAssertNil(view.copyModePill)
 
@@ -255,18 +316,85 @@ final class CopyModeFrontendTests: XCTestCase {
         XCTAssertEqual(pulseHooks, 2)
         XCTAssertFalse(view.isInCopyMode)
 
+        // Empty yank must NOT clobber clipboard or trigger copy pulse.
+        view.enterCopyMode(nil)
+        view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .yank, yanked: ""))
+        XCTAssertEqual(copiedTexts, ["hello", "hello"])
+        XCTAssertEqual(pulseHooks, 2)
+        XCTAssertFalse(view.isInCopyMode)
+
+        // .ignored / .handled with snapshot == nil recovers UI immediately instead of trapping user.
+        view.enterCopyMode(nil)
+        XCTAssertTrue(view.isInCopyMode)
+        view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .ignored, snapshot: nil))
+        XCTAssertFalse(view.isInCopyMode)
+
+        view.enterCopyMode(nil)
+        XCTAssertTrue(view.isInCopyMode)
+        view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .handled, snapshot: nil))
+        XCTAssertFalse(view.isInCopyMode)
+
+        // Going offline clears Copy Mode cleanly.
+        view.enterCopyMode(nil)
+        XCTAssertTrue(view.isInCopyMode)
+        view.setOffline("Reconnecting")
+        XCTAssertFalse(view.isInCopyMode)
+        view.setOffline(nil)
+
         // Re-enter and simulate external core exit (e.g. alt-screen transition).
         view.enterCopyMode(nil)
         XCTAssertTrue(view.isInCopyMode)
         activeCoreState = nil
         view.syncCopyModeStateFromCore()
         XCTAssertFalse(view.isInCopyMode)
+
+        // Normal-mode insertText outside keyDown is dropped and never leaks to PTY.
+        view.enterCopyMode(nil)
+        view.insertText("dictated", replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(ptyInputs.isEmpty)
+    }
+
+    func testCopyModeOverlayAdaptsToZoomAndFloatingHeaders() throws {
+        let p1 = PaneKey.local(1)
+        let p2 = PaneKey.local(2)
+        let p3 = PaneKey.local(3)
+        let root = SplitNode.split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2))
+        let content = TabContentView(root: root, focused: p1, zoomed: nil,
+                                     floating: [FloatingPane(pane: p3, frame: [0.2, 0.2, 0.4, 0.4])])
+        content.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        content.layoutPanes()
+        defer { content.detachAll() }
+
+        let v1 = try XCTUnwrap(content.views[p1])
+        let v3 = try XCTUnwrap(content.views[p3])
+        v1.copyModeEnterForTesting = { _ in CopyModeState() }
+        v3.copyModeEnterForTesting = { _ in CopyModeState() }
+
+        // Multi-pane with headers: plain COPY mode lives in PaneHeader, no duplicate bottom pill.
+        v1.enterCopyMode(nil)
+        if content.showsHeaders {
+            XCTAssertNil(v1.copyModePill)
+        }
+
+        // Zooming hides tiled headers (`showsHeaders == false`): bottom pill appears with "COPY"!
+        content.zoomedPane = p1
+        content.layoutPanes()
+        if !content.showsHeaders {
+            XCTAssertNotNil(v1.copyModePill)
+        }
+
+        // Floating pane ALWAYS has a header even when zoomed/headerless: no duplicate bottom pill!
+        v3.enterCopyMode(nil)
+        XCTAssertNil(v3.copyModePill)
     }
 
     func testMainMenuAndValidationExposeEnterCopyMode() throws {
         _ = NSApplication.shared
         let main = MainMenu.build()
         let item = try XCTUnwrap(MainMenu.item(forAction: "enter_copy_mode", in: main))
+        let pasteItem = try XCTUnwrap(MainMenu.item(forAction: "paste", in: main))
+        let selectAllItem = try XCTUnwrap(MainMenu.item(forAction: "select_all", in: main))
+        let copyItem = try XCTUnwrap(MainMenu.item(forAction: "copy", in: main))
         XCTAssertEqual(item.title, "Enter Copy Mode")
         XCTAssertEqual(item.keyEquivalent, "c")
         XCTAssertEqual(item.keyEquivalentModifierMask, [.command, .shift])
@@ -274,11 +402,16 @@ final class CopyModeFrontendTests: XCTestCase {
         let view = TerminalView(pane: .local(1))
         defer { view.detach() }
         XCTAssertTrue(view.validateMenuItem(item))
+        XCTAssertTrue(view.validateMenuItem(pasteItem))
+        XCTAssertTrue(view.validateMenuItem(selectAllItem))
         XCTAssertEqual(item.title, "Enter Copy Mode")
 
         view.copyModeEnterForTesting = { _ in CopyModeState() }
         view.enterCopyMode(nil)
         XCTAssertTrue(view.validateMenuItem(item))
+        XCTAssertFalse(view.validateMenuItem(pasteItem))
+        XCTAssertFalse(view.validateMenuItem(selectAllItem))
+        XCTAssertFalse(view.validateMenuItem(copyItem), "Copy disabled without visual selection in Copy Mode")
         XCTAssertEqual(item.title, "Exit Copy Mode")
     }
 }

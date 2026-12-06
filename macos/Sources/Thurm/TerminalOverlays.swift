@@ -152,6 +152,7 @@ extension TerminalView {
         offlineOverlay?.frame = bounds
         var bottomY = bounds.height - 10
         if let pill = copyModePill, !pill.isHidden {
+            pill.refit(maxWidth: max(44, bounds.width - 24))
             let size = pill.frame.size
             pill.setFrameOrigin(NSPoint(x: max(10, (bounds.width - size.width) / 2), y: bottomY - size.height))
             bottomY -= size.height + 6
@@ -169,7 +170,8 @@ extension TerminalView {
             layoutOverlays()
             return
         }
-        let includeModeBadge = container?.showsHeaders != true
+        let hasHeader = container.map { $0.showsHeaders || $0.isFloating(pane) } ?? false
+        let includeModeBadge = !hasHeader
         guard let text = CopyModeStatusPresentation.bottomPillText(for: state, includeModeBadge: includeModeBadge) else {
             copyModePill?.removeFromSuperview()
             copyModePill = nil
@@ -183,7 +185,7 @@ extension TerminalView {
             return p
         }()
         pill.isHidden = false
-        pill.update(text: text, maxWidth: max(80, bounds.width - 24))
+        pill.update(text: text, maxWidth: max(44, bounds.width - 24))
         layoutOverlays()
     }
 
@@ -225,6 +227,7 @@ extension TerminalView {
             offlineOverlay = nil
             return
         }
+        clearCopyModeUI()
         let overlay = offlineOverlay ?? OfflineOverlay()
         overlay.message = message
         if overlay.superview !== self {

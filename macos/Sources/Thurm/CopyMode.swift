@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import QuartzCore
 
 /// Visual selection mode active inside keyboard Copy Mode.
@@ -203,6 +204,59 @@ enum CopyModeKeyTranslator {
         return nil
     }
 
+    static var deadKeyDisplayProvider: (UInt16, NSEvent.ModifierFlags) -> String? = { keyCode, flags in
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
+              let rawLayout = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
+            return nil
+        }
+        let data = Unmanaged<CFData>.fromOpaque(rawLayout).takeUnretainedValue() as Data
+        return data.withUnsafeBytes { rawBuf -> String? in
+            guard let ptr = rawBuf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else {
+                return nil
+            }
+            var modifierKeyState: UInt32 = 0
+            if flags.contains(.shift) { modifierKeyState |= UInt32(shiftKey >> 8) }
+            if flags.contains(.capsLock) { modifierKeyState |= UInt32(alphaLock >> 8) }
+            var deadKeyState: UInt32 = 0
+            var chars = [UniChar](repeating: 0, count: 8)
+            var actualLen = 0
+            let status = UCKeyTranslate(
+                ptr,
+                keyCode,
+                UInt16(kUCKeyActionDisplay),
+                modifierKeyState,
+                UInt32(LMGetKbdType()),
+                OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                &deadKeyState,
+                chars.count,
+                &actualLen,
+                &chars
+            )
+            guard status == noErr, actualLen > 0 else { return nil }
+            let s = String(utf16CodeUnits: chars, count: actualLen)
+            return KeyMapping.isPrintable(s) ? s : nil
+        }
+    }
+
+    static func isPrintableScalar(_ v: UInt32) -> Bool {
+        v >= 0x20 && v != 0x7F && !(0x80...0x9F).contains(v) && !(0xF700...0xF8FF).contains(v)
+    }
+
+    static func charKeyEventJSON(_ ch: Character, mods: UInt8 = 0, action: String = "Press",
+                                 shifted: Character? = nil, baseLayout: Character? = nil) -> String {
+        let lower = String(ch).lowercased()
+        let keyChar = lower.unicodeScalars.first.map { String($0) } ?? String(ch)
+        let obj: [String: Any] = [
+            "key": ["Char": keyChar],
+            "mods": Int(mods),
+            "action": action,
+            "text": mods & KeyMods.ctrl == 0 ? String(ch) : "",
+            "shifted": shifted.map(String.init) ?? NSNull(),
+            "base_layout": baseLayout.map(String.init) ?? NSNull(),
+        ]
+        return JSON.encode(obj)
+    }
+
     /// Converts a `.keyDown` `NSEvent` into a serialized `thurm_proto::KeyEvent` JSON string.
     /// Returns `nil` if the event cannot be represented as a key press/repeat.
     static func keyEventJSON(from event: NSEvent, optionAsAlt: OptionAsAlt) -> String? {
@@ -243,16 +297,37 @@ enum CopyModeKeyTranslator {
             text = chars
         }
 
-        let code = KeyMapping.lowercasedScalar(event.characters(byApplyingModifiers: []))
-            ?? KeyMapping.lowercasedScalar(event.charactersIgnoringModifiers)
+        var resolvedDeadKey = false
+        if !flags.contains(.control), !optionIsAlt, text.isEmpty {
+            // Drop Option dead keys (e.g., Option+e/n/u when option_as_alt = none) instead of
+            // falling back to the un-optioned base letter.
+            if flags.contains(.option) {
+                return nil
+            }
+            // Normal-mode dead keys (`^`, `~`, etc.) arrive with empty `event.characters`;
+            // resolve their standalone display glyph instead of leaking the underlying digit/letter.
+            if event.characters?.isEmpty == true {
+                guard let display = deadKeyDisplayProvider(keyCode, flags), !display.isEmpty else {
+                    return nil
+                }
+                text = display
+                resolvedDeadKey = true
+            }
+        }
+
+        let code = (resolvedDeadKey ? KeyMapping.lowercasedScalar(text) : nil)
+            ?? (text.isEmpty ? nil : KeyMapping.lowercasedScalar(event.characters(byApplyingModifiers: [])))
             ?? KeyMapping.lowercasedScalar(text.isEmpty ? nil : text)
-            ?? base
+            ?? (event.characters?.isEmpty == true && !flags.contains(.control)
+                ? nil
+                : KeyMapping.lowercasedScalar(event.charactersIgnoringModifiers))
+            ?? (flags.contains(.control) ? base : 0)
         guard code != 0, let scalar = UnicodeScalar(code) else { return nil }
 
         let shiftedVal: Any
         if let s = event.characters(byApplyingModifiers: .shift),
            let first = s.unicodeScalars.first,
-           first.value >= 0x20, first.value != 0x7F {
+           isPrintableScalar(first.value) {
             shiftedVal = String(first)
         } else {
             shiftedVal = NSNull()
@@ -374,6 +449,10 @@ final class CopyModeStatusPillView: NSView {
     func update(text: String, maxWidth: CGFloat) {
         label.stringValue = text
         applyTheme()
+        refit(maxWidth: maxWidth)
+    }
+
+    func refit(maxWidth: CGFloat) {
         let natural = label.intrinsicContentSize
         let clampedW = max(44, min(maxWidth, ceil(natural.width) + 20))
         let height = max(24, ceil(natural.height) + 10)

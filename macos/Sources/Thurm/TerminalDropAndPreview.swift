@@ -136,20 +136,12 @@ extension TerminalView {
     }
 
     @objc func copy(_ sender: Any?) {
-        if isInCopyMode, copyModeState?.selectionKind != nil {
-            let yankJSON = JSON.encode([
-                "key": ["Char": "y"],
-                "mods": 0,
-                "action": "Press",
-                "text": "y",
-                "shifted": NSNull(),
-                "base_layout": NSNull(),
-            ])
-            if let result = copyModeKeyForTesting?(pane, yankJSON) ?? Core.shared.handleCopyModeKey(pane, keyJSON: yankJSON),
-               result.outcome == .yank {
-                applyCopyModeKeyResult(result)
+        if isInCopyMode {
+            guard let state = copyModeState, state.pending == .none, state.selectionKind != nil else {
                 return
             }
+            dispatchCopyModeKeyJSON(CopyModeKeyTranslator.charKeyEventJSON("y"))
+            return
         }
         guard let text = selectedText() else { return }
         PasteboardCache.shared.writeString(text)
@@ -176,6 +168,7 @@ extension TerminalView {
     }
 
     @objc func paste(_ sender: Any?) {
+        if isInCopyMode { return }
         closeCompletion()
         paste(from: NSPasteboard.general)
     }
@@ -203,7 +196,7 @@ extension TerminalView {
     }
 
     func paste(from pb: NSPasteboard) {
-        if isOffline { return }
+        if isOffline || isInCopyMode { return }
         if hostTakesFiles {
             switch Self.uploadPlan(pb, pasting: true) {
             case .none: break
@@ -965,6 +958,7 @@ extension TerminalView {
     }
 
     @objc override func selectAll(_ sender: Any?) {
+        if isInCopyMode { return }
         Core.shared.send(object: ["Selection": ["pane": pane.number, "op": "SelectAll"]], host: pane.host)
     }
 
@@ -1213,6 +1207,22 @@ extension TerminalView: NSMenuItemValidation {
         if menuItem.action == #selector(enterCopyMode(_:)) {
             menuItem.title = isInCopyMode ? "Exit Copy Mode" : "Enter Copy Mode"
             return !isDetached && !isOffline
+        }
+        if isInCopyMode {
+            switch menuItem.action {
+            case #selector(paste(_:)),
+                 #selector(selectAll(_:)),
+                 #selector(insertPath(_:)),
+                 #selector(insertFiles(_:)),
+                 #selector(insertPhotos(_:)),
+                 #selector(clearScreen(_:)),
+                 #selector(clearScrollback(_:)):
+                return false
+            case #selector(copy(_:)):
+                return copyModeState?.pending == CopyModePendingKey.none && copyModeState?.selectionKind != nil
+            default:
+                break
+            }
         }
         if menuItem.action == #selector(explainLastCommand(_:)) {
             return SessionManager.shared.config.aiExplain

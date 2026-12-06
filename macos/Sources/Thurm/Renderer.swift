@@ -1464,6 +1464,12 @@ struct BandScrollParams: Sendable {
     var edgeRows: [BandScrollEdgeRow] = []
 }
 
+struct CopyPulseSpan: Equatable, Sendable {
+    let row: Int
+    let startCol: Int
+    let endCol: Int
+}
+
 /// Everything besides the grid that affects a frame.
 struct RenderParams: MacOSMainActor {
     var pane: PaneKey
@@ -1504,6 +1510,8 @@ struct RenderParams: MacOSMainActor {
     var copyPulseProgress: Float = -1
     /// Copy pulse intensity (`1` when active, `0` when disabled or Reduce Motion is on).
     var copyPulseIntensity: Float = 0
+    /// Transient cell spans kept highlighted while a Copy Mode yank pulse animates.
+    var transientPulseSpans: [CopyPulseSpan] = []
     /// Normalized smooth-resize reflow progress (`0..<1` while transitioning, `< 0` when idle).
     var smoothResizeProgress: Float = -1
     /// The macOS layer supplies the base background, including outside a resizing drawable.
@@ -3670,6 +3678,9 @@ final class TerminalRenderer: MacOSMainActor {
         }
 
         let hasPeek = p.scrollY > 0 && snapshot.peekCells.count == cols
+        let pulseExtra = p.copyPulseProgress >= 0 && p.copyPulseProgress < 1 && p.copyPulseIntensity > 0
+            ? p.transientPulseSpans
+            : []
         var spans: [[(x0: Float, x1: Float)]] = []
         spans.reserveCapacity(rows + (hasPeek ? 1 : 0))
         if hasPeek {
@@ -3679,7 +3690,17 @@ final class TerminalRenderer: MacOSMainActor {
         }
         snapshot.cells.withUnsafeBufferPointer { allCells in
             for r in 0..<rows {
-                spans.append(collectRowSpans(from: allCells, offset: r * cols, colStart: 0, colEnd: cols))
+                var rowSpans = collectRowSpans(from: allCells, offset: r * cols, colStart: 0, colEnd: cols)
+                if !pulseExtra.isEmpty {
+                    for extra in pulseExtra where extra.row == r {
+                        let s = max(0, min(cols, extra.startCol))
+                        let e = max(s, min(cols, extra.endCol))
+                        if s < e {
+                            rowSpans.append((x0: padX + Float(s) * fcw, x1: padX + Float(e) * fcw))
+                        }
+                    }
+                }
+                spans.append(rowSpans)
             }
         }
         let built = Self.selectionQuads(spansPerRow: spans,

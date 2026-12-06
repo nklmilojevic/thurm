@@ -4088,15 +4088,19 @@ pub unsafe extern "C" fn thurm_mouse(
             send_checked(&c.client, Request::Mouse { pane, event });
             return;
         };
-        let had = l.term.has_selection();
-        let (outcome, bytes) = l.term.mouse(&event);
-        let copy = outcome == MouseOutcome::SelectionDone
-            && c.shared.engine.lock().cfg.terminal.copy_on_select;
-        let cleared = had && !l.term.has_selection();
-        let should_fire =
-            cleared || (outcome != MouseOutcome::None && outcome != MouseOutcome::Reported);
-        local.sync_key_state(&mut l.term);
-        (should_fire, copy.then(|| l.term.selection_text()), bytes)
+        if l.term.is_copy_mode() {
+            (false, None, Vec::new())
+        } else {
+            let had = l.term.has_selection();
+            let (outcome, bytes) = l.term.mouse(&event);
+            let copy = outcome == MouseOutcome::SelectionDone
+                && c.shared.engine.lock().cfg.terminal.copy_on_select;
+            let cleared = had && !l.term.has_selection();
+            let should_fire =
+                cleared || (outcome != MouseOutcome::None && outcome != MouseOutcome::Reported);
+            local.sync_key_state(&mut l.term);
+            (should_fire, copy.then(|| l.term.selection_text()), bytes)
+        }
     };
     if should_fire {
         fire_frame(c.on_frame, &c.ctx, pane);
@@ -4143,7 +4147,12 @@ pub unsafe extern "C" fn thurm_wheel(
                     );
                     return;
                 };
-                let bytes = l.term.wheel(lines, col, row, mods);
+                let bytes = if l.term.is_copy_mode() {
+                    l.term.scroll(thurm_proto::ScrollCmd::Lines(lines));
+                    Vec::new()
+                } else {
+                    l.term.wheel(lines, col, row, mods)
+                };
                 local.sync_key_state(&mut l.term);
                 bytes
             };
@@ -4662,6 +4671,8 @@ pub unsafe extern "C" fn thurm_pane_copy_mode_state(
     }
 }
 
+const MAX_COPY_MODE_KEY_JSON_BYTES: usize = 4096;
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_pane_copy_mode_key(
     client: *mut thurm_client,
@@ -4671,7 +4682,14 @@ pub unsafe extern "C" fn thurm_pane_copy_mode_key(
     let Some(c) = (unsafe { client_ref(client) }) else {
         return std::ptr::null_mut();
     };
-    let Some(raw) = (unsafe { opt_str(key_json) }) else {
+    if key_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw_bytes = unsafe { CStr::from_ptr(key_json) }.to_bytes();
+    if raw_bytes.len() > MAX_COPY_MODE_KEY_JSON_BYTES {
+        return std::ptr::null_mut();
+    }
+    let Ok(raw) = std::str::from_utf8(raw_bytes) else {
         return std::ptr::null_mut();
     };
     let Ok(input) = serde_json::from_str::<CopyModeKeyInput>(raw) else {
@@ -9984,6 +10002,7 @@ mod tests {
         }
 
         let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<Request>();
         let server = std::thread::spawn(move || {
             let mut peer = server_stream;
             let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
@@ -10001,7 +10020,9 @@ mod tests {
                 },
             )
             .unwrap();
-            while let Ok(Some(_)) = codec::read_message::<_, Envelope>(&mut peer) {}
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = req_tx.send(env.request);
+            }
         });
 
         struct FrameProbe {
@@ -10041,12 +10062,14 @@ mod tests {
             *(*probe_ptr).shared.lock().unwrap() = Some(Arc::clone(&c.shared));
         }
 
-        // Null key_json / invalid JSON / unknown pane return NULL or false.
+        // Null key_json / oversized key_json / invalid JSON / unknown pane return NULL or false.
+        let oversized = std::ffi::CString::new(format!("{{\"key\":{{\"Char\":\"a\"}},\"text\":\"{}\"}}", "x".repeat(5000))).unwrap();
         unsafe {
             assert!(thurm_pane_copy_mode_enter(client, 99).is_null());
             assert!(!thurm_pane_copy_mode_exit(client, 99));
             assert!(thurm_pane_copy_mode_state(client, 99).is_null());
             assert!(thurm_pane_copy_mode_key(client, 1, std::ptr::null()).is_null());
+            assert!(thurm_pane_copy_mode_key(client, 1, oversized.as_ptr()).is_null());
             assert!(thurm_pane_copy_mode_key(client, 1, c"not-json".as_ptr()).is_null());
         }
 
@@ -10057,7 +10080,12 @@ mod tests {
             cell_height: 16,
         };
         let mut term = Terminal::new(size, EngineConfig::default());
-        // Include SGR 8 concealed text ("SECRET") between visible words.
+        // Enable mouse reporting mode (1000) & scrollback lines, plus SGR 8 concealed text.
+        for i in 0..8 {
+            let line = format!("hist-{i}\r\n");
+            term.advance(line.as_bytes());
+        }
+        term.advance(b"\x1b[?1000h");
         term.advance(b"alpha \x1b[8mSECRET\x1b[28m omega\r\n");
         term.advance(b"needle one needle two\r\n");
         let entry = LocalEntry::new(LocalPane {
@@ -10121,6 +10149,43 @@ mod tests {
         assert_eq!(r["outcome"], "handled");
         assert_eq!(r["snapshot"]["focused_match_index"], 1);
 
+        // Start selection (`v`) + check `thurm_grid_lock` exposes block cursor &
+        // SELECTED / SEARCH_MATCH / SEARCH_FOCUS cell flags end-to-end.
+        let r = send_key(r#"{"key":{"Char":"v"},"mods":0,"action":"Press","text":"v","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["snapshot"]["selection_kind"], "char");
+        let top_before_wheel = r["snapshot"]["viewport_top_row"].as_u64().unwrap();
+        let mut grid_info = thurm_grid_info::default();
+        let mut cells_ptr: *const thurm_cell = std::ptr::null();
+        assert!(unsafe { thurm_grid_lock(client, 1, &mut grid_info, &mut cells_ptr) });
+        let cells = unsafe {
+            std::slice::from_raw_parts(cells_ptr, grid_info.cols as usize * grid_info.rows as usize)
+        };
+        assert_eq!(grid_info.cursor_shape, thurm_proto::CursorShape::Block as u8);
+        assert!(cells.iter().any(|c| c.flags & thurm_proto::cell_flags::SELECTED != 0));
+        assert!(cells.iter().any(|c| c.flags & thurm_proto::cell_flags::SEARCH_MATCH != 0));
+        assert!(cells.iter().any(|c| c.flags & thurm_proto::cell_flags::SEARCH_FOCUS != 0));
+        unsafe { thurm_grid_unlock(client, 1) };
+        let _ = send_key(r#"{"key":{"Named":"Escape"},"mods":0,"action":"Press","text":"","shifted":null,"base_layout":null}"#);
+
+        // Mouse and wheel while in Copy Mode: no PTY input bytes leaked, no VT selection started,
+        // and wheel scrolls the local viewport.
+        let mouse_ev = thurm_mouse_event {
+            kind: 0,
+            button: 0,
+            mods: 0,
+            clicks: 1,
+            col: 2,
+            row: 1,
+            right_half: false,
+            x: 16,
+            y: 16,
+        };
+        unsafe { thurm_mouse(client, 1, &mouse_ev) };
+        unsafe { thurm_wheel(client, 1, 2, 2, 1, 0) };
+        let after_wheel = take_json(unsafe { thurm_pane_copy_mode_state(client, 1) });
+        assert!(after_wheel["viewport_top_row"].as_u64().unwrap() < top_before_wheel);
+        assert!(req_rx.try_recv().is_err(), "mouse/wheel in Copy Mode must not send PTY input");
+
         // Count + pending `3g`: check count and pending fields before second `g`.
         let r = send_key(r#"{"key":{"Char":"3"},"mods":0,"action":"Press","text":"3","shifted":null,"base_layout":null}"#);
         assert_eq!(r["snapshot"]["count"], 3);
@@ -10129,9 +10194,9 @@ mod tests {
         let r = send_key(r#"{"key":{"Char":"g"},"mods":0,"action":"Press","text":"g","shifted":null,"base_layout":null}"#);
         assert_eq!(r["snapshot"]["pending"], "none");
 
-        // Jump to top (`gg`), select line (`V`), yank (`y`) -> blanks SGR 8 "SECRET".
-        let _ = send_key(r#"{"key":{"Char":"g"},"mods":0,"action":"Press","text":"g","shifted":null,"base_layout":null}"#);
-        let _ = send_key(r#"{"key":{"Char":"g"},"mods":0,"action":"Press","text":"g","shifted":null,"base_layout":null}"#);
+        // Jump to line with `alpha`, select line (`V`), yank (`y`) -> blanks SGR 8 "SECRET".
+        let _ = send_key(r#"{"key":{"Char":"9"},"mods":0,"action":"Press","text":"9","shifted":null,"base_layout":null}"#);
+        let _ = send_key(r#"{"key":{"Char":"G"},"mods":1,"action":"Press","text":"G","shifted":"G","base_layout":null}"#);
         let r = send_key(r#"{"key":{"Char":"V"},"mods":1,"action":"Press","text":"V","shifted":"V","base_layout":null}"#);
         assert_eq!(r["snapshot"]["selection_kind"], "line");
         let r = send_key(r#"{"key":{"Char":"y"},"mods":0,"action":"Press","text":"y","shifted":null,"base_layout":null}"#);

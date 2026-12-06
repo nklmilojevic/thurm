@@ -454,6 +454,9 @@ final class TabContentView: NSView {
         updateFocusRing(frames: tiled, cards: cards)
         for view in views.values {
             view.visibilityChanged()
+            if view.isInCopyMode {
+                view.updateCopyModeOverlay()
+            }
         }
         if let bar = findBar, !bar.isHidden {
             let size = bar.fittingSize
@@ -1153,6 +1156,9 @@ final class TabContentView: NSView {
     /// Re-reads titles and focus into the headers (pane info changed, focus moved, theme).
     func refreshHeaders() {
         for (id, header) in headers { header.update(focused: id == focusedPane) }
+        for view in views.values where view.isInCopyMode {
+            view.updateCopyModeOverlay()
+        }
         minimizedBar.refresh()
         placedChips.values.forEach { $0.refresh() }
         if !minimizedBar.isHidden || !placedChips.isEmpty { layoutBottomRight(in: paneArea) }
@@ -1165,7 +1171,10 @@ final class TabContentView: NSView {
         minimizedBar.refresh()
         placedChips.values.forEach { $0.refresh() }
         findBar?.applyTheme()
-        views.values.forEach { $0.needsRender = true }
+        views.values.forEach {
+            $0.needsRender = true
+            if $0.isInCopyMode { $0.updateCopyModeOverlay() }
+        }
         layoutPanes()
         refreshHeaders()
         window?.invalidateCursorRects(for: self)
