@@ -77,7 +77,8 @@ extension TabSidebarViewController {
                      proposedChildIndex index: Int) -> NSDragOperation {
         guard let moving = draggedTab(info) else { return [] }
         if let target = workspaceGroup(at: item) {
-            guard moveTarget(moving, into: target) != nil else { return [] }
+            guard moveTarget(moving, into: target) != nil
+                || openWindowTarget(moving, into: target) != nil else { return [] }
             outlineView.setDropItem(target, dropChildIndex: NSOutlineViewDropOnItemIndex)
             return .move
         }
@@ -128,15 +129,28 @@ extension TabSidebarViewController {
         SessionManager.shared.moveTargets(for: moving).first { $0.id == group.workspace }
     }
 
+    private func openWindowTarget(_ moving: TabItem, into group: SidebarGroup) -> TerminalWindowController? {
+        guard let wsID = group.workspace else { return nil }
+        return SessionManager.shared.openWindowMoveTargets(for: moving).first { $0.workspaceID == wsID }
+    }
+
     func outlineView(_ outlineView: NSOutlineView, acceptDrop info: NSDraggingInfo, item: Any?,
                      childIndex index: Int) -> Bool {
         guard let moving = draggedTab(info) else { return false }
         if let target = workspaceGroup(at: item) {
-            guard let ws = moveTarget(moving, into: target) else { return false }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { SessionManager.shared.moveTab(moving, to: ws) }
+            if let ws = moveTarget(moving, into: target) {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { SessionManager.shared.moveTab(moving, to: ws) }
+                }
+                return true
             }
-            return true
+            if let win = openWindowTarget(moving, into: target) {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { _ = SessionManager.shared.moveTab(moving, toWindow: win) }
+                }
+                return true
+            }
+            return false
         }
         guard allowsDrop(moving, into: item, at: index), let controller,
               let (target, index) = dropTarget(item, at: index) else { return false }
@@ -312,6 +326,10 @@ extension TabSidebarViewController {
         let close = NSMenuItem(title: "Close Tab", action: #selector(closeClicked(_:)), keyEquivalent: "")
         close.target = self
         menu.addItem(close)
+        let moveWindow = NSMenuItem(title: "Move Tab to New Window", action: #selector(moveToNewWindowClicked(_:)),
+                                    keyEquivalent: "")
+        moveWindow.target = self
+        menu.addItem(moveWindow)
         let move = NSMenuItem(title: "Move Tab to New Workspace", action: #selector(moveClicked(_:)), keyEquivalent: "")
         move.target = self
         menu.addItem(move)
@@ -319,6 +337,17 @@ extension TabSidebarViewController {
         moveTo.submenu = NSMenu(title: "Move Tab to Workspace")
         moveTo.submenu?.delegate = self
         menu.addItem(moveTo)
+        let moveToWin = NSMenuItem(title: "Move Tab to Window", action: nil, keyEquivalent: "")
+        moveToWin.submenu = NSMenu(title: "Move Tab to Window")
+        moveToWin.submenu?.delegate = self
+        menu.addItem(moveToWin)
+        menu.addItem(.separator())
+        let mute = NSMenuItem(title: "Mute Tab", action: #selector(muteClicked(_:)), keyEquivalent: "")
+        mute.target = self
+        menu.addItem(mute)
+        let unread = NSMenuItem(title: "Mark Tab as Unread", action: #selector(unreadClicked(_:)), keyEquivalent: "")
+        unread.target = self
+        menu.addItem(unread)
         let pin = NSMenuItem(title: "Pin Tab", action: #selector(pinClicked(_:)), keyEquivalent: "")
         pin.target = self
         menu.addItem(pin)
@@ -351,6 +380,18 @@ extension TabSidebarViewController {
         return tab.hidden.map(SessionManager.shared.isPinned)
     }
 
+    private func clickedRowMuted() -> Bool? {
+        guard let tab = clickedRow() else { return nil }
+        if let t = clickedTabItem() { return t.muted }
+        return tab.hidden.map(SessionManager.shared.isMuted)
+    }
+
+    private func clickedRowUnread() -> Bool? {
+        guard let tab = clickedRow() else { return nil }
+        if let t = clickedTabItem() { return t.unread }
+        return tab.hidden.map(SessionManager.shared.isUnread)
+    }
+
     @objc private func pinClicked(_ sender: Any?) {
         guard let tab = clickedRow() else { return }
         if let t = clickedTabItem() {
@@ -360,9 +401,32 @@ extension TabSidebarViewController {
         }
     }
 
+    @objc private func muteClicked(_ sender: Any?) {
+        guard let tab = clickedRow() else { return }
+        if let t = clickedTabItem() {
+            SessionManager.shared.toggleMute(t)
+        } else if let hidden = tab.hidden {
+            SessionManager.shared.toggleMute(hidden)
+        }
+    }
+
+    @objc private func unreadClicked(_ sender: Any?) {
+        guard let tab = clickedRow() else { return }
+        if let t = clickedTabItem() {
+            SessionManager.shared.toggleUnread(t)
+        } else if let hidden = tab.hidden {
+            SessionManager.shared.toggleUnread(hidden)
+        }
+    }
+
     @objc private func closeClicked(_ sender: Any?) {
         guard let t = clickedTabItem() else { return }
         SessionManager.shared.closeTab(t)
+    }
+
+    @objc private func moveToNewWindowClicked(_ sender: Any?) {
+        guard let t = clickedTabItem() else { return }
+        SessionManager.shared.tearOffTabToNewWindow(t)
     }
 
     @objc private func moveClicked(_ sender: Any?) {
@@ -428,8 +492,13 @@ extension TabSidebarViewController: NSMenuDelegate {
                 fillHostMenu(menu, for: host)
             } else {
                 fillTabMenu(menu)
-                menu.items.first { $0.submenu != nil }?.isHidden = clickedTabItem() == nil
+                let clicked = clickedTabItem()
+                menu.items.first { $0.title == "Move Tab to Workspace" }?.isHidden = clicked == nil
+                let hasWinTargets = clicked.map { !SessionManager.shared.openWindowMoveTargets(for: $0).isEmpty } ?? false
+                menu.items.first { $0.title == "Move Tab to Window" }?.isHidden = !hasWinTargets
             }
+        } else if menu.title == "Move Tab to Window" {
+            SessionManager.shared.fillMoveToWindowMenu(menu, forTab: clickedTabItem())
         } else {
             SessionManager.shared.fillMoveTabMenu(menu, forTab: clickedTabItem())
         }
@@ -439,6 +508,19 @@ extension TabSidebarViewController: NSMenuDelegate {
 extension TabSidebarViewController: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem.action == #selector(floatClicked(_:)) { return validateFloatItem(menuItem, forTab: clickedTabItem()) }
+        if menuItem.action == #selector(moveToNewWindowClicked(_:)) || menuItem.action == #selector(moveClicked(_:)) {
+            return clickedTabItem().map(SessionManager.shared.canTearOffTab) ?? false
+        }
+        if menuItem.action == #selector(muteClicked(_:)) {
+            guard let muted = clickedRowMuted() else { return false }
+            menuItem.title = muted ? "Unmute Tab" : "Mute Tab"
+            return clickedTabItem()?.isQuick != true
+        }
+        if menuItem.action == #selector(unreadClicked(_:)) {
+            guard let unread = clickedRowUnread() else { return false }
+            menuItem.title = unread ? "Mark Tab as Read" : "Mark Tab as Unread"
+            return clickedTabItem()?.isQuick != true
+        }
         guard menuItem.action == #selector(pinClicked(_:)) else { return clickedTabItem() != nil }
         guard let pinned = clickedRowPinned() else { return false }
         menuItem.title = pinned ? "Unpin Tab" : "Pin Tab"

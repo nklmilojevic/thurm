@@ -251,6 +251,7 @@ extension TerminalView {
 
     override func keyDown(with event: NSEvent) {
         if isOffline { return }
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
         if window?.firstResponder === self {
             reportFocus()
         }
@@ -575,6 +576,7 @@ extension TerminalView {
 
     override func mouseDown(with event: NSEvent) {
         closeCompletion()
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
         if window?.firstResponder !== self {
             window?.makeFirstResponder(self)
         }

@@ -107,6 +107,29 @@ final class TabItem {
         }
     }
 
+    var muted = false {
+        didSet {
+            if muted != oldValue {
+                SessionManager.shared.updateDockBadge()
+                SessionManager.shared.refreshSidebars()
+            }
+        }
+    }
+
+    var unread = false {
+        didSet {
+            if !unread { keepUnreadUntilFocusLeavesOrInteracted = false }
+            if unread != oldValue {
+                SessionManager.shared.updateDockBadge()
+                SessionManager.shared.refreshSidebars()
+            }
+        }
+    }
+
+    /// True when the user explicitly marked this tab unread while it was already active/focused,
+    /// keeping the unread indicator visible until focus leaves or the user interacts with a pane.
+    var keepUnreadUntilFocusLeavesOrInteracted = false
+
     var focusedPane: PaneKey { content.focusedPane }
     var host: HostId { content.host }
     var workspaceID: UInt64 { windowController?.workspaceID ?? 0 }
@@ -137,14 +160,21 @@ final class TabItem {
         adopt(tab)
     }
 
-    func adopt(_ tab: TabLayout) {
+    func adopt(_ tab: TabLayout, preserveLocalTabFlags: Bool = false) {
         handoffID = tab.handoff
         wall = tab.wall
         pinned = tab.pinned ?? false
+        if !preserveLocalTabFlags || tab.muted != nil {
+            muted = tab.muted ?? false
+        }
+        if !preserveLocalTabFlags || tab.unread != nil {
+            unread = tab.unread ?? false
+        }
     }
 
     func tabLayout() -> TabLayout {
-        content.tabLayout(title: titleOverride, handoff: handoffID, wall: wall, pinned: pinned)
+        content.tabLayout(title: titleOverride, handoff: handoffID, wall: wall,
+                          pinned: pinned, muted: muted, unread: unread)
     }
 
     func displayTitle(panes: [PaneKey: PaneInfo] = SessionManager.shared.panes) -> String {
@@ -233,6 +263,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var pinned: Bool {
         get { selectedTab.pinned }
         set { selectedTab.pinned = newValue }
+    }
+    var muted: Bool {
+        get { selectedTab.muted }
+        set { selectedTab.muted = newValue }
+    }
+    var unread: Bool {
+        get { selectedTab.unread }
+        set { selectedTab.unread = newValue }
     }
     /// The daemon of the selected tab's panes.
     var host: HostId { selectedTab.host }
@@ -453,6 +491,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             window.makeFirstResponder(view)
         }
         if changed {
+            previous.keepUnreadUntilFocusLeavesOrInteracted = false
             previous.content.focusedView?.reportFocus()
         }
         tab.content.focusedView?.reportFocus()
@@ -494,7 +533,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Removes `tab` from this window. Returns `true` without mutating when `tab` is the sole
     /// tab left (the caller then switches to another workspace or closes the window).
     @discardableResult
-    func removeTab(_ tab: TabItem, detach: Bool = true) -> Bool {
+    func removeTab(_ tab: TabItem, detach: Bool = true, notifySelection: Bool = true) -> Bool {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return false }
         if tabs.count == 1 { return true }
         let wasSelected = index == selectedTabIndex
@@ -525,7 +564,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             }
             next.content.focusedView?.reportFocus()
             updateTitle()
-            SessionManager.shared.tabSelected(next, in: self)
+            if notifySelection {
+                SessionManager.shared.tabSelected(next, in: self)
+            }
             sidebar?.reload()
         } else {
             updateTitle()
@@ -1207,6 +1248,22 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         SessionManager.shared.togglePin(selectedTab)
     }
 
+    @objc func toggleMuteTab(_ sender: Any?) {
+        SessionManager.shared.toggleMute(selectedTab)
+    }
+
+    @objc func toggleUnreadTab(_ sender: Any?) {
+        SessionManager.shared.toggleUnread(selectedTab)
+    }
+
+    @objc func moveTabToNewWindow(_ sender: Any?) {
+        SessionManager.shared.tearOffTabToNewWindow(selectedTab)
+    }
+
+    @objc func moveTabToNewWorkspace(_ sender: Any?) {
+        SessionManager.shared.moveTabToNewWorkspace(selectedTab)
+    }
+
     /// The "+" button of the native tab bar.
     @objc override func newWindowForTab(_ sender: Any?) {
         SessionManager.shared.newTab(from: self)
@@ -1231,6 +1288,14 @@ extension TerminalWindowController: NSMenuItemValidation {
         case #selector(togglePinTab(_:)):
             menuItem.title = pinned ? "Unpin Tab" : "Pin Tab"
             return !isQuick && SessionManager.shared.config.sidebarTabs
+        case #selector(toggleMuteTab(_:)):
+            menuItem.title = muted ? "Unmute Tab" : "Mute Tab"
+            return !isQuick
+        case #selector(toggleUnreadTab(_:)):
+            menuItem.title = unread ? "Mark Tab as Read" : "Mark Tab as Unread"
+            return !isQuick
+        case #selector(moveTabToNewWindow(_:)), #selector(moveTabToNewWorkspace(_:)):
+            return !isQuick && SessionManager.shared.canTearOffTab(selectedTab)
         case #selector(movePaneToEdge(_:)):
             return content.isFloating(content.focusedPane) || content.canMoveSplit(content.focusedPane)
         case #selector(minimizeFloatingPane(_:)):

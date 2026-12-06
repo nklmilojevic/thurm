@@ -30,6 +30,10 @@ struct SidebarTab {
     var hidden: HiddenTab?
     /// Something is going on in it (see `TabSidebarViewController.isActive`).
     var active = false
+    /// Tab is muted (notifications/sound/badge suppressed).
+    var muted = false
+    /// Tab is marked unread.
+    var unread = false
     /// The agent pane the row stands for, in the activity list; nil for a tab's row.
     var pane: PaneKey?
     /// The underlying `TabItem` when live or cached in a background workspace (keeps row identity
@@ -50,7 +54,7 @@ extension SidebarTab: Equatable {
             && a.branch == b.branch && a.added == b.added && a.removed == b.removed && a.status == b.status
             && a.shortcut == b.shortcut && a.trailingDetail == b.trailingDetail && a.selected == b.selected
             && a.icon == b.icon && a.behind == b.behind && a.progress == b.progress && a.hidden == b.hidden
-            && a.active == b.active && a.pane == b.pane
+            && a.active == b.active && a.muted == b.muted && a.unread == b.unread && a.pane == b.pane
     }
 }
 
@@ -610,6 +614,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         paneIds: [PaneKey],
         shortcut: Int?,
         selected: Bool,
+        muted: Bool = false,
+        unread: Bool = false,
         handoffID: String?,
         hidden: HiddenTab? = nil,
         info panes: [PaneKey: PaneInfo],
@@ -629,6 +635,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
                              icon: PaneIcon(info),
                              behind: behind,
                              hidden: hidden,
+                             muted: muted,
+                             unread: unread,
                              tab: tabItem)
         tab.progress = progress(focused: focused, panes: paneIds, info: panes)
         tab.active = isActive(paneIds, info: panes, progress: tab.progress)
@@ -652,6 +660,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
                    paneIds: t.content.paneIds,
                    shortcut: shortcut,
                    selected: selected,
+                   muted: t.muted,
+                   unread: t.unread,
                    handoffID: t.handoffID,
                    info: panes,
                    config: config)
@@ -676,6 +686,8 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
                           paneIds: t.panes,
                           shortcut: nil,
                           selected: false,
+                          muted: cachedTab?.muted ?? (t.muted == true),
+                          unread: cachedTab?.unread ?? (t.unread == true),
                           handoffID: t.handoff,
                           hidden: HiddenTab(workspace: ws.id, index: index),
                           info: panes,

@@ -3099,6 +3099,8 @@ mod tests {
                 .collect(),
             floating_hidden: false,
             pinned: false,
+            muted: false,
+            unread: false,
         };
         let layout = thurm_proto::Layout {
             windows: vec![thurm_proto::WindowLayout {

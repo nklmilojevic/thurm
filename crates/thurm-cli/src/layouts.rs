@@ -92,6 +92,8 @@ pub fn run(c: &Client, action: Option<LayoutCmd>) -> super::R {
                     floating: Vec::new(),
                     floating_hidden: false,
                     pinned: false,
+                    muted: false,
+                    unread: false,
                 };
                 // Once sent, only a confirmed pre-commit failure permits cleanup.
                 rollback = false;

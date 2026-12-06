@@ -741,9 +741,11 @@ struct TabLayout: Codable, Equatable, Sendable {
     /// The floating panes are hidden (their programs keep running); nil when shown.
     var floatingHidden: Bool? = nil
     var pinned: Bool? = nil
+    var muted: Bool? = nil
+    var unread: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case title, root, focused, zoomed, handoff, wall, floating, pinned
+        case title, root, focused, zoomed, handoff, wall, floating, pinned, muted, unread
         case floatingHidden = "floating_hidden"
     }
 

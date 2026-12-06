@@ -162,11 +162,13 @@ extension TerminalView {
 
     @objc func paste(_ sender: Any?) {
         closeCompletion()
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
         paste(from: NSPasteboard.general)
     }
 
     /// Types `text` into the pane as a paste.
     func type(_ text: String) {
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
         if pendingFallbackTab != nil {
             completionQuery &+= 1
             flushPendingFallbackTab()

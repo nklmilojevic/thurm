@@ -97,6 +97,9 @@ final class Workspace {
         let removedBeforeSelected = tabs.prefix(min(max(0, selected), tabs.count))
             .filter { $0.content.isEmpty }.count
         let kept = tabs.filter { !$0.content.isEmpty }
+        for tab in kept {
+            tab.keepUnreadUntilFocusLeavesOrInteracted = false
+        }
         syncingHiddenTabs = true
         hiddenTabs = kept.map { $0.tabLayout() }
         if kept.isEmpty {
@@ -142,16 +145,34 @@ final class Workspace {
         }
     }
 
-    /// Toggles pin at `index` in both `hiddenTabs` and `cachedTabs` without invalidating the cache.
-    func toggleHiddenPin(at index: Int) {
+    /// Toggles a boolean tab flag at `index` in both `hiddenTabs` and `cachedTabs` without
+    /// invalidating the cache.
+    private func toggleHiddenFlag(at index: Int,
+                                  layoutKeyPath: WritableKeyPath<TabLayout, Bool?>,
+                                  itemKeyPath: ReferenceWritableKeyPath<TabItem, Bool>) {
         guard hiddenTabs.indices.contains(index) else { return }
-        let next = hiddenTabs[index].pinned != true
+        let next = hiddenTabs[index][keyPath: layoutKeyPath] != true
         syncingHiddenTabs = true
-        hiddenTabs[index].pinned = next ? true : nil
+        hiddenTabs[index][keyPath: layoutKeyPath] = next ? true : nil
         if let cached = cachedTabs, cached.indices.contains(index) {
-            cached[index].pinned = next
+            cached[index][keyPath: itemKeyPath] = next
         }
         syncingHiddenTabs = false
+    }
+
+    /// Toggles pin at `index` in both `hiddenTabs` and `cachedTabs` without invalidating the cache.
+    func toggleHiddenPin(at index: Int) {
+        toggleHiddenFlag(at: index, layoutKeyPath: \.pinned, itemKeyPath: \.pinned)
+    }
+
+    /// Toggles mute at `index` in both `hiddenTabs` and `cachedTabs` without invalidating the cache.
+    func toggleHiddenMute(at index: Int) {
+        toggleHiddenFlag(at: index, layoutKeyPath: \.muted, itemKeyPath: \.muted)
+    }
+
+    /// Toggles unread at `index` in both `hiddenTabs` and `cachedTabs` without invalidating the cache.
+    func toggleHiddenUnread(at index: Int) {
+        toggleHiddenFlag(at: index, layoutKeyPath: \.unread, itemKeyPath: \.unread)
     }
 
     /// Updates `hiddenTabs[index]` from its live `cachedTabs[index]` without invalidating `cachedTabs`.
@@ -766,6 +787,119 @@ extension SessionManager {
         scheduleLayoutSave()
     }
 
+    func toggleMute(_ tab: TabItem) {
+        setMuted(tab, !tab.muted)
+    }
+
+    func setMuted(_ tab: TabItem, _ muted: Bool) {
+        guard tab.muted != muted else { return }
+        tab.muted = muted
+        if muted {
+            Notifications.shared.withdraw(panes: Set(tab.content.paneIds))
+        }
+        scheduleLayoutSave()
+    }
+
+    func isMuted(_ tab: HiddenTab) -> Bool {
+        guard let ws = workspace(tab.workspace), tab.index < ws.hiddenTabs.count else { return false }
+        return ws.hiddenTabs[tab.index].muted == true
+    }
+
+    func toggleMute(_ tab: HiddenTab) {
+        guard let ws = workspace(tab.workspace), tab.index < ws.hiddenTabs.count else { return }
+        ws.toggleHiddenMute(at: tab.index)
+        if ws.hiddenTabs[tab.index].muted == true {
+            Notifications.shared.withdraw(panes: Set(ws.hiddenTabs[tab.index].panes))
+        }
+        updateDockBadge()
+        refreshSidebars()
+        scheduleLayoutSave()
+    }
+
+    func toggleUnread(_ tab: TabItem) {
+        setUnread(tab, !tab.unread)
+    }
+
+    func markTabUnread(_ tab: TabItem) {
+        setUnread(tab, true)
+    }
+
+    func setUnread(_ tab: TabItem, _ unread: Bool) {
+        if unread {
+            tab.keepUnreadUntilFocusLeavesOrInteracted = isTabCurrentlyActive(tab)
+            tab.unread = true
+        } else {
+            tab.keepUnreadUntilFocusLeavesOrInteracted = false
+            tab.unread = false
+        }
+        scheduleLayoutSave()
+    }
+
+    func isUnread(_ tab: HiddenTab) -> Bool {
+        guard let ws = workspace(tab.workspace), tab.index < ws.hiddenTabs.count else { return false }
+        return ws.hiddenTabs[tab.index].unread == true
+    }
+
+    func toggleUnread(_ tab: HiddenTab) {
+        guard let ws = workspace(tab.workspace), tab.index < ws.hiddenTabs.count else { return }
+        ws.toggleHiddenUnread(at: tab.index)
+        updateDockBadge()
+        refreshSidebars()
+        scheduleLayoutSave()
+    }
+
+    /// True if `pane` belongs to a tab (live, cached, or hidden) whose `muted` flag is set.
+    func isPaneMuted(_ pane: PaneKey) -> Bool {
+        if let t = tab(for: pane) { return t.muted }
+        if let (ws, idx) = hiddenTabLocation(for: pane) {
+            if let cached = ws.cachedTabs, cached.indices.contains(idx) {
+                return cached[idx].muted
+            }
+            if ws.hiddenTabs.indices.contains(idx) {
+                return ws.hiddenTabs[idx].muted == true
+            }
+        }
+        return false
+    }
+
+    func unreadTabCount(in ws: Workspace) -> Int {
+        if let shownIn = controllerShowing(ws) {
+            return windowTabs(of: shownIn).filter(\.unread).count
+        }
+        if let cached = ws.cachedTabs {
+            return cached.filter(\.unread).count
+        }
+        return ws.hiddenTabs.filter { $0.unread == true }.count
+    }
+
+    func unreadTabsNotCoveredBy(_ alertPanes: Set<PaneKey>) -> Int {
+        var count = 0
+        var seenLive = Set<ObjectIdentifier>()
+        for t in regularTabs {
+            let oid = ObjectIdentifier(t)
+            guard seenLive.insert(oid).inserted, t.unread, !t.muted else { continue }
+            if !t.content.paneIds.contains(where: alertPanes.contains) {
+                count += 1
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            if let cached = ws.cachedTabs {
+                for t in cached where t.unread && !t.muted {
+                    if !t.content.paneIds.contains(where: alertPanes.contains) {
+                        count += 1
+                    }
+                }
+            } else {
+                for t in ws.hiddenTabs where t.unread == true && t.muted != true {
+                    if !t.panes.contains(where: alertPanes.contains) {
+                        count += 1
+                    }
+                }
+            }
+        }
+        return count
+    }
+
     /// Adds `pane` to hidden workspace `ws`. With `reveal`, select the new tab in `c`'s window,
     /// or open a window if there is none. Otherwise, keep the workspace hidden.
     func addHiddenTab(_ pane: PaneKey, handoff: String?, to ws: Workspace, in c: TerminalWindowController?,
@@ -790,6 +924,271 @@ extension SessionManager {
                 "New tab in workspace \(label) · ⇧⌘O to switch", duration: 5)
             refreshSidebars()
             scheduleLayoutSave()
+        }
+    }
+
+    func canTearOffTab(_ tab: TabItem) -> Bool {
+        guard let c = tab.windowController, !c.isQuick, !c.isClosed, !tab.isClosed,
+              tab.wall == nil, c.window != nil else { return false }
+        return windowTabs(of: c).count > 1
+    }
+
+    /// Detaches `tab` from its window into a new standalone window backed by its own workspace,
+    /// preserving all split/floating panes without restarting PTYs.
+    @discardableResult
+    func tearOffTabToNewWindow(_ tab: TabItem, at screenPoint: NSPoint? = nil) -> TerminalWindowController? {
+        guard let c = tab.windowController, canTearOffTab(tab) else {
+            NSSound.beep()
+            return nil
+        }
+        let host = workspace(c.workspaceID)?.host ?? tab.host
+        let newWS = makeWorkspace(host: host)
+        let sourceFrame = (c.window?.tabGroup?.selectedWindow ?? c.window)?.frame
+        let size = sourceFrame?.size ?? defaultContentSize()
+        let screens = NSScreen.screens.map(\.visibleFrame)
+        let preferredScreen = (c.window?.screen ?? NSScreen.main)?.visibleFrame
+        let targetFrame = SessionReconnectPolicy.tornOffWindowFrame(
+            size: size,
+            dropPoint: screenPoint,
+            sourceFrame: sourceFrame,
+            screens: screens,
+            preferredScreen: preferredScreen
+        )
+
+        if c.usesSingleWindowTabs && group(of: c).count == 1 {
+            guard !c.removeTab(tab, detach: false, notifySelection: false) else {
+                workspaces.removeAll { $0 === newWS }
+                return nil
+            }
+            let nc = makeController(tabs: [tab], selectedIndex: 0, frame: targetFrame)
+            nc.workspaceID = newWS.id
+            nc.tabSplit?.match(c.tabSplit)
+            showAsNewWindow(nc, frame: targetFrame)
+            if let view = tab.content.focusedView {
+                nc.window?.makeFirstResponder(view)
+                view.reportFocus()
+            }
+            for paneId in tab.content.visiblePaneIds {
+                tab.content.views[paneId]?.invalidatePresentedFrame()
+            }
+            if !tab.keepUnreadUntilFocusLeavesOrInteracted && tab.unread {
+                tab.unread = false
+            }
+            nc.updateTitle()
+            c.updateTitle()
+            refreshSidebars()
+            scheduleLayoutSave()
+            return nc
+        }
+
+        guard let w = c.window else {
+            workspaces.removeAll { $0 === newWS }
+            return nil
+        }
+        let oldSiblings = group(of: c).filter { $0 !== c }
+        c.workspaceID = newWS.id
+        withWorkspaceSwitchBatch {
+            w.tabGroup?.removeWindow(w)
+        }
+        showAsNewWindow(c, frame: targetFrame)
+        c.content.needsLayout = true
+        w.layoutIfNeeded()
+        if let view = c.content.focusedView {
+            w.makeFirstResponder(view)
+            view.reportFocus()
+        }
+        for paneId in c.content.visiblePaneIds {
+            c.content.views[paneId]?.invalidatePresentedFrame()
+        }
+        if !tab.keepUnreadUntilFocusLeavesOrInteracted && tab.unread {
+            tab.unread = false
+        }
+        for sibling in oldSiblings {
+            sibling.updateTitle()
+            (sibling.window as? TerminalWindow)?.tabStrip?.reload()
+        }
+        c.updateTitle()
+        (w as? TerminalWindow)?.tabStrip?.reload()
+        refreshSidebars()
+        scheduleLayoutSave()
+        return c
+    }
+
+    func openWindowMoveTargets(for tab: TabItem) -> [TerminalWindowController] {
+        guard let src = tab.windowController, !src.isQuick, !src.isClosed, !tab.isClosed,
+              src.window != nil, tab.wall == nil else { return [] }
+        let srcGroup = Set(group(of: src).map(ObjectIdentifier.init))
+        var seenGroups = Set<ObjectIdentifier>()
+        var targets: [TerminalWindowController] = []
+        for c in regularControllers where c.window != nil && !srcGroup.contains(ObjectIdentifier(c)) {
+            let g = group(of: c)
+            let rep = g.first { $0.window?.tabGroup?.selectedWindow === $0.window } ?? g[0]
+            let gid = ObjectIdentifier(rep)
+            guard seenGroups.insert(gid).inserted else { continue }
+            let targetHost = workspace(rep.workspaceID)?.host ?? rep.host
+            if targetHost == tab.host {
+                targets.append(rep)
+            }
+        }
+        return targets
+    }
+
+    func fillMoveToWindowMenu(_ menu: NSMenu, forTab tab: TabItem?) {
+        menu.removeAllItems()
+        let targets = tab.map(openWindowMoveTargets(for:)) ?? []
+        for target in targets {
+            let title = workspace(target.workspaceID).map(TabSidebarViewController.heading)
+                ?? target.window?.title
+                ?? "Window"
+            menu.addItem(BlockMenuItem(title) { [weak tab, weak target] in
+                guard let tab, let target else { return }
+                _ = SessionManager.shared.moveTab(tab, toWindow: target)
+            })
+        }
+        if targets.isEmpty {
+            let none = NSMenuItem(title: "No Other Windows", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            menu.addItem(none)
+        }
+    }
+
+    /// Moves `tab` live into another open regular window `target` on the same host, closing an
+    /// emptied single-tab source window and its workspace cleanly.
+    @discardableResult
+    func moveTab(_ tab: TabItem, toWindow target: TerminalWindowController, select: Bool = true) -> Bool {
+        guard let src = tab.windowController, !src.isQuick, !src.isClosed, !tab.isClosed,
+              !target.isQuick, !target.isClosed, src.window != nil, target.window != nil,
+              !group(of: target).contains(where: { $0 === src }),
+              tab.wall == nil,
+              (workspace(target.workspaceID)?.host ?? target.host) == tab.host
+        else { return false }
+
+        let oldSiblings = group(of: src).filter { $0 !== src }
+        let oldWsID = src.workspaceID
+        let srcIsSingleWindow = src.usesSingleWindowTabs && oldSiblings.isEmpty
+        let targetIsSingleWindow = target.usesSingleWindowTabs && group(of: target).count == 1
+
+        if targetIsSingleWindow {
+            if srcIsSingleWindow && src.tabs.count > 1 {
+                _ = src.removeTab(tab, detach: false, notifySelection: select)
+            } else {
+                src.markTabsTransferred()
+                tab.content.removeFromSuperview()
+                if !srcIsSingleWindow, let w = src.window {
+                    withWorkspaceSwitchBatch { w.tabGroup?.removeWindow(w) }
+                }
+                src.window?.close()
+                if oldSiblings.isEmpty {
+                    workspaces.removeAll { $0.id == oldWsID }
+                }
+            }
+            target.insertTab(tab, at: target.tabs.count, select: select)
+            if select {
+                target.window?.makeKeyAndOrderFront(nil)
+                if let view = tab.content.focusedView {
+                    target.window?.makeFirstResponder(view)
+                    view.reportFocus()
+                }
+            }
+            for paneId in tab.content.visiblePaneIds {
+                tab.content.views[paneId]?.invalidatePresentedFrame()
+            }
+        } else {
+            let anchor = group(of: target).last ?? target
+            let prevSelected = target.window?.tabGroup?.selectedWindow ?? target.window
+            if srcIsSingleWindow {
+                if src.tabs.count > 1 {
+                    _ = src.removeTab(tab, detach: false, notifySelection: select)
+                } else {
+                    src.markTabsTransferred()
+                    tab.content.removeFromSuperview()
+                    src.window?.close()
+                    workspaces.removeAll { $0.id == oldWsID }
+                }
+                let nc = makeController(tabs: [tab], selectedIndex: 0, frame: target.window?.frame)
+                if select {
+                    attachAsTab(nc, to: anchor)
+                    nc.window?.makeKeyAndOrderFront(nil)
+                    if let view = tab.content.focusedView {
+                        nc.window?.makeFirstResponder(view)
+                        view.reportFocus()
+                    }
+                } else {
+                    withWorkspaceSwitchBatch {
+                        attachAsTab(nc, to: anchor)
+                        prevSelected?.tabGroup?.selectedWindow = prevSelected
+                    }
+                }
+                for paneId in tab.content.visiblePaneIds {
+                    tab.content.views[paneId]?.invalidatePresentedFrame()
+                }
+                nc.updateTitle()
+            } else {
+                if select {
+                    if let w = src.window {
+                        withWorkspaceSwitchBatch { w.tabGroup?.removeWindow(w) }
+                    }
+                    if oldSiblings.isEmpty {
+                        workspaces.removeAll { $0.id == oldWsID }
+                    }
+                    attachAsTab(src, to: anchor)
+                    src.window?.makeKeyAndOrderFront(nil)
+                    if let view = src.content.focusedView {
+                        src.window?.makeFirstResponder(view)
+                        view.reportFocus()
+                    }
+                } else {
+                    withWorkspaceSwitchBatch {
+                        if let w = src.window {
+                            w.tabGroup?.removeWindow(w)
+                        }
+                        if oldSiblings.isEmpty {
+                            workspaces.removeAll { $0.id == oldWsID }
+                        }
+                        attachAsTab(src, to: anchor)
+                        prevSelected?.tabGroup?.selectedWindow = prevSelected
+                    }
+                }
+                for paneId in tab.content.visiblePaneIds {
+                    tab.content.views[paneId]?.invalidatePresentedFrame()
+                }
+                src.updateTitle()
+                (src.window as? TerminalWindow)?.tabStrip?.reload()
+            }
+            (target.window as? TerminalWindow)?.tabStrip?.reload()
+        }
+        for sibling in oldSiblings {
+            sibling.updateTitle()
+            (sibling.window as? TerminalWindow)?.tabStrip?.reload()
+        }
+        refreshSidebars()
+        updateDockBadge()
+        scheduleLayoutSave()
+        return true
+    }
+
+    func canMergeWindows(into target: TerminalWindowController?) -> Bool {
+        guard let anchor = target ?? currentRegularController, !anchor.isQuick, !anchor.isClosed else { return false }
+        let anchorGroup = Set(group(of: anchor).map(ObjectIdentifier.init))
+        let anchorHost = workspace(anchor.workspaceID)?.host ?? anchor.host
+        return regularControllers.contains { c in
+            c.window != nil
+                && !anchorGroup.contains(ObjectIdentifier(c))
+                && (workspace(c.workspaceID)?.host ?? c.host) == anchorHost
+                && c.tabs.contains { !$0.isClosed && $0.wall == nil }
+        }
+    }
+
+    func mergeAllWindows(into target: TerminalWindowController? = nil) {
+        guard let anchor = target ?? currentRegularController, canMergeWindows(into: anchor) else { return }
+        let anchorGroup = Set(group(of: anchor).map(ObjectIdentifier.init))
+        let anchorHost = workspace(anchor.workspaceID)?.host ?? anchor.host
+        let tabsToMove = regularControllers
+            .filter { $0.window != nil && !anchorGroup.contains(ObjectIdentifier($0)) && (workspace($0.workspaceID)?.host ?? $0.host) == anchorHost }
+            .flatMap(\.tabs)
+            .filter { !$0.isClosed && $0.wall == nil }
+        for tab in tabsToMove {
+            _ = moveTab(tab, toWindow: anchor, select: false)
         }
     }
 
@@ -886,9 +1285,9 @@ extension SessionManager {
         fillMoveTabMenu(menu, forTab: c?.selectedTab)
     }
 
-    /// Thurm has one window. Another one (a tab dragged out of the tab bar) goes into a
-    /// workspace in the background: the window with the most tabs stays, on a tie the one that
-    /// is not key (a dragged-out tab becomes key).
+    /// Folds extra window groups that share a duplicate or invalid `workspaceID` (for example, an
+    /// uncoordinated AppKit tab drag-out), while leaving independent standalone windows with their
+    /// own distinct workspaces intact.
     func foldExtraWindows() {
         var groups: [[TerminalWindowController]] = []
         for c in regularControllers where c.window != nil && !groups.contains(where: { $0.contains { $0 === c } }) {
@@ -899,22 +1298,44 @@ extension SessionManager {
         func rank(_ g: [TerminalWindowController]) -> (Int, Int) {
             (g.flatMap(\.tabs).count, g.contains { $0.window === key } ? 0 : 1)
         }
-        let keep = groups.indices.max { rank(groups[$0]) < rank(groups[$1]) } ?? 0
-        let keptWorkspace = groups[keep].first?.workspaceID
-        for (i, g) in groups.enumerated() where i != keep {
-            let tabs = g.flatMap(\.tabs).filter { !$0.content.isEmpty }
-            var ws = g.first.flatMap { workspace($0.workspaceID) }
-            if ws == nil || ws?.id == keptWorkspace {
-                ws = makeWorkspace(host: g.first?.host ?? localHost)
+        var byWorkspace: [UInt64: [Int]] = [:]
+        var orphanIndices: [Int] = []
+        for (i, g) in groups.enumerated() {
+            let wsID = g.first?.workspaceID ?? 0
+            if wsID == 0 || workspace(wsID) == nil {
+                orphanIndices.append(i)
+            } else {
+                byWorkspace[wsID, default: []].append(i)
             }
+        }
+        var indicesToFold: [Int] = []
+        for (_, idxs) in byWorkspace where idxs.count > 1 {
+            let keep = idxs.max { rank(groups[$0]) < rank(groups[$1]) } ?? idxs[0]
+            for i in idxs where i != keep {
+                indicesToFold.append(i)
+            }
+        }
+        if !orphanIndices.isEmpty {
+            let hasValidOwner = !byWorkspace.isEmpty
+            let keepOrphan = hasValidOwner ? nil : (orphanIndices.max { rank(groups[$0]) < rank(groups[$1]) })
+            for i in orphanIndices where i != keepOrphan {
+                indicesToFold.append(i)
+            }
+        }
+        guard !indicesToFold.isEmpty else { return }
+        let keptGroup = groups.enumerated().first { idx, _ in !indicesToFold.contains(idx) }?.element
+        for idx in indicesToFold {
+            let g = groups[idx]
+            let layouts = g.flatMap(\.tabs).filter { !$0.content.isEmpty }.map { $0.tabLayout() }
             for c in g {
                 c.closingWithoutConfirmation = true
                 c.window?.close()
             }
-            guard let ws, !tabs.isEmpty else { continue }
-            ws.hiddenTabs += tabs.map { $0.tabLayout() }
-            groups[keep].first?.content.focusedView?.showToast(
-                "\(tabs.count == 1 ? "Tab" : "Tabs") moved to workspace \(ws.name)", duration: 4)
+            guard !layouts.isEmpty else { continue }
+            let ws = makeWorkspace(host: g.first?.host ?? localHost)
+            ws.hiddenTabs += layouts
+            keptGroup?.first?.content.focusedView?.showToast(
+                "\(layouts.count == 1 ? "Tab" : "Tabs") moved to workspace \(ws.name)", duration: 4)
         }
         refreshSidebars()
         scheduleLayoutSave()
@@ -1086,6 +1507,10 @@ extension SessionManager {
         guard !isTerminating, !c.isQuick, !c.isClosed, windowTabs(of: c).count == 1 else {
             return false
         }
+        let closingGroup = Set(group(of: c).map(ObjectIdentifier.init))
+        if regularControllers.contains(where: { $0.window != nil && !closingGroup.contains(ObjectIdentifier($0)) }) {
+            return false
+        }
         let candidates = fallbackWorkspaceCandidates(excluding: oldID)
         guard !candidates.isEmpty else { return false }
         let removed = workspaces.filter { $0.id == oldID }
@@ -1117,6 +1542,10 @@ extension SessionManager {
                 detail += " · open"
             } else {
                 detail += " · \(Self.relative(ws.lastActive))"
+            }
+            let unread = unreadTabCount(in: ws)
+            if unread > 0 {
+                detail += " · \(unread) unread"
             }
             let rename = {
                 SessionManager.shared.renameWorkspace(ws)

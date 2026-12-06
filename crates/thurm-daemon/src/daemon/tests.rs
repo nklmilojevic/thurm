@@ -5825,6 +5825,8 @@ fn passive_ui_and_windowless_ui_are_ignored_for_layout_routing_but_still_receive
         floating: Vec::new(),
         floating_hidden: false,
         pinned: false,
+        muted: false,
+        unread: false,
     })
     .unwrap();
     let Response::LayoutResult(res) = daemon
@@ -6028,6 +6030,8 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 floating: Vec::new(),
                 floating_hidden: false,
                 pinned: false,
+                muted: false,
+                unread: false,
             }],
             workspace: 1,
             ..Default::default()
@@ -6085,6 +6089,8 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 floating: Vec::new(),
                 floating_hidden: false,
                 pinned: false,
+                muted: false,
+                unread: false,
             }],
             workspace: 1,
             ..Default::default()
@@ -6141,6 +6147,8 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 floating: Vec::new(),
                 floating_hidden: false,
                 pinned: false,
+                muted: false,
+                unread: false,
             }],
             workspace: 1,
             ..Default::default()

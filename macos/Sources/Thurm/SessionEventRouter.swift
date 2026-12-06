@@ -46,11 +46,16 @@ extension SessionManager {
             }
         case "Bell":
             if let id = key {
-                view(for: id)?.flash()
-                if !NSApp.isActive || !isPaneFocused(id) {
+                let effects = SessionNotificationPolicy.bellEffects(
+                    appActive: NSApp.isActive,
+                    paneFocused: isPaneFocused(id),
+                    tabMuted: isPaneMuted(id)
+                )
+                if effects.flash { view(for: id)?.flash() }
+                if effects.requestAttention {
                     NSApp.requestUserAttention(.informationalRequest)
                 }
-                if !isPaneFocused(id) {
+                if effects.tabAttention {
                     NotificationCenter.default.post(name: .tabAttention, object: controller(for: id)?.window)
                 }
             }
@@ -59,7 +64,12 @@ extension SessionManager {
                 var title = jsonString(dict?["title"]) ?? "Thurm"
                 if id.isRemote { title = "\(host) · \(title)" }
                 let body = jsonString(dict?["body"]) ?? ""
-                if config.notificationsEnabled && (!NSApp.isActive || !isPaneFocused(id)) {
+                if SessionNotificationPolicy.shouldPostNotification(
+                    enabled: config.notificationsEnabled,
+                    appActive: NSApp.isActive,
+                    paneFocused: isPaneFocused(id),
+                    tabMuted: isPaneMuted(id)
+                ) {
                     Notifications.shared.post(pane: id, title: title, body: body,
                                               sound: jsonString(dict?["sound"]) ?? "default",
                                               permission: jsonUInt64(dict?["permission"]))
@@ -136,7 +146,8 @@ extension SessionManager {
             sidebarByHost: config.sidebarByHost,
             sidebarActiveOnly: config.sidebarActiveOnly,
             isFocused: (old == nil && !info.alive) ? false : isPaneFocused(key),
-            iconChanged: PaneIcon(old) != PaneIcon(info)
+            iconChanged: PaneIcon(old) != PaneIcon(info),
+            isMuted: isPaneMuted(key)
         )
         if plan.shouldIgnore { return }
         panes[key] = info

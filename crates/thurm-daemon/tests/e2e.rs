@@ -394,6 +394,8 @@ fn panes_frames_persistence_and_restore() {
                 floating: Vec::new(),
                 floating_hidden: false,
                 pinned: false,
+                muted: false,
+                unread: false,
             }],
             selected_tab: 0,
             fullscreen: false,
