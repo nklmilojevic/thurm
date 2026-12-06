@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   AGENT_MEDIA_MAX_BYTES,
   ChatPaneController,
+  MAX_CHAT_ITEMS,
   MediaBlobCache,
   PaneChatStream,
   activityHeadline,
@@ -280,6 +281,56 @@ describe("V1/V2 transcript grouping & collapsible prompts", () => {
     stream.applySnapshot(snap!);
     stream.applyDelta(delta!);
     expect(stream.items.map((i) => i.seq)).toEqual([1, 2]);
+  });
+
+  test("preserves newly prepended older items when exceeding MAX_CHAT_ITEMS", () => {
+    const mkItems = (from: number, to: number): AgentItem[] =>
+      Array.from({ length: to - from + 1 }, (_, idx) => ({
+        seq: from + idx,
+        kind: { Assistant: { text: `msg ${from + idx}` } },
+      }));
+
+    const stream = new PaneChatStream(5);
+    stream.applySnapshot({
+      pane: 5,
+      supported: true,
+      items: mkItems(61, 60 + MAX_CHAT_ITEMS),
+      has_more: true,
+      total_items: 60 + MAX_CHAT_ITEMS,
+    });
+    expect(stream.items).toHaveLength(MAX_CHAT_ITEMS);
+    expect(stream.items[0].seq).toBe(61);
+
+    // Prepending 60 older items (seq 1..60) must keep seq 1..60 at the head instead of dropping them.
+    stream.applySnapshot(
+      {
+        pane: 5,
+        supported: true,
+        items: mkItems(1, 60),
+        has_more: false,
+        total_items: 60 + MAX_CHAT_ITEMS,
+      },
+      true,
+    );
+    expect(stream.items).toHaveLength(MAX_CHAT_ITEMS);
+    expect(stream.items[0].seq).toBe(1);
+    expect(stream.items[59].seq).toBe(60);
+    expect(stream.items[stream.items.length - 1].seq).toBe(MAX_CHAT_ITEMS);
+    expect(stream.hasMore).toBe(false);
+
+    // Live delta exceeding MAX_CHAT_ITEMS trims from the front and sets hasMore = true.
+    stream.applyDelta({
+      pane: 5,
+      supported: true,
+      reset: false,
+      items: mkItems(MAX_CHAT_ITEMS + 1, MAX_CHAT_ITEMS + 5),
+      has_more: false,
+      total_items: MAX_CHAT_ITEMS + 5,
+    });
+    expect(stream.items).toHaveLength(MAX_CHAT_ITEMS);
+    expect(stream.items[0].seq).toBe(6);
+    expect(stream.items[stream.items.length - 1].seq).toBe(MAX_CHAT_ITEMS + 5);
+    expect(stream.hasMore).toBe(true);
   });
 
   test("collapses long pastes over 8 lines or 600 chars", () => {

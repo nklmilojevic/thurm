@@ -1484,7 +1484,7 @@ export class PaneChatStream {
       this.items = [];
       this.itemIndex.clear();
     }
-    this.mergeItems(snap.items);
+    this.mergeItems(snap.items, prepend);
   }
 
   applyDelta(delta: AgentStreamDelta) {
@@ -1498,11 +1498,12 @@ export class PaneChatStream {
       this.items = [];
       this.itemIndex.clear();
     }
-    this.mergeItems(delta.items);
+    const trimmedFront = this.mergeItems(delta.items, false);
+    if (trimmedFront) this.hasMore = true;
   }
 
-  private mergeItems(incoming: AgentItem[]) {
-    if (incoming.length === 0) return;
+  private mergeItems(incoming: AgentItem[], prepend = false): boolean {
+    if (incoming.length === 0) return false;
     for (const item of incoming) {
       const idx = this.itemIndex.get(item.seq);
       if (idx !== undefined) {
@@ -1513,11 +1514,18 @@ export class PaneChatStream {
       }
     }
     this.items.sort((a, b) => a.seq - b.seq);
+    let trimmedFront = false;
     if (this.items.length > MAX_CHAT_ITEMS) {
-      this.items = this.items.slice(this.items.length - MAX_CHAT_ITEMS);
+      if (prepend) {
+        this.items = this.items.slice(0, MAX_CHAT_ITEMS);
+      } else {
+        this.items = this.items.slice(this.items.length - MAX_CHAT_ITEMS);
+        trimmedFront = true;
+      }
     }
     this.itemIndex.clear();
     this.items.forEach((it, idx) => this.itemIndex.set(it.seq, idx));
+    return trimmedFront;
   }
 }
 
