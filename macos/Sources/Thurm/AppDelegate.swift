@@ -423,6 +423,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.showAgentPicker()
     }
 
+    @objc func showAgentAttentionInbox(_ sender: Any?) {
+        SessionManager.shared.showAgentAttentionInbox()
+    }
+
     @objc func renameWorkspace(_ sender: Any?) {
         if let ws = SessionManager.shared.currentWorkspace { SessionManager.shared.renameWorkspace(ws) }
     }

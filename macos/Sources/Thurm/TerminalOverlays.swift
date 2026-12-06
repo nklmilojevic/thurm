@@ -1,5 +1,6 @@
 import AppKit
 import QuartzCore
+import SwiftUI
 
 /// "Disconnected — reconnecting…" over a remote pane whose host is not connected; the pane's
 /// last frame shows through.
@@ -141,8 +142,216 @@ private final class ToastButton: NSButton {
     @objc private func clicked() { run() }
 }
 
+private final class DockIntrinsicTrackingHostingView<Content: View>: NSHostingView<Content> {
+    var onIntrinsicSizeChanged: (() -> Void)?
+
+    override func invalidateIntrinsicContentSize() {
+        super.invalidateIntrinsicContentSize()
+        onIntrinsicSizeChanged?()
+    }
+}
+
+/// Non-resizing AppKit overlay hosting `InlinePermissionDock` at the bottom of `TerminalView`.
+/// Absorbs pointer and scroll events so interactions inside the dock never reach the PTY, and
+/// never alters `TerminalView.bounds` (no `SIGWINCH`).
+@MainActor
+final class PermissionDockOverlayView: NSView {
+    @MainActor
+    final class Model: ObservableObject {
+        let pane: PaneKey
+        @Published var dockState = InlinePermissionDock.DockState()
+        @Published var info: PaneInfo?
+        @Published var chrome: ChromeColors
+        @Published var maxWidth: CGFloat = 560
+
+        init(pane: PaneKey, info: PaneInfo?, chrome: ChromeColors) {
+            self.pane = pane
+            self.info = info
+            self.chrome = chrome
+        }
+    }
+
+    private struct HostContentView: View {
+        @ObservedObject var model: Model
+        @ObservedObject var store = PendingPermissionStore.shared
+        let onFocusRequested: (Bool) -> Void
+
+        var body: some View {
+            let prompt = store.effectivePrompt(for: model.pane, info: model.info)
+            let isWorking = model.info?.alive == true && model.info?.agent?.status == .working
+            let supportsActions = store.supportsPermissionActions(model.pane.host)
+            let supportsInterrupt = store.supportsAgentInterrupt(model.pane.host)
+            let isSubmitting = prompt.map { store.isSubmitting(model.pane, promptId: $0.id) } ?? false
+            let isInterrupting = store.isInterrupting(model.pane)
+            let errorMessage = store.lastErrors[model.pane]
+
+            InlinePermissionDock(
+                prompt: prompt,
+                agentName: model.info?.agent?.name,
+                agentStatus: model.info?.agent?.status,
+                supportsPermissionActions: supportsActions,
+                supportsInterrupt: supportsInterrupt,
+                showWorkingInterruptPill: true,
+                isSubmitting: isSubmitting,
+                isInterrupting: isInterrupting,
+                errorMessage: errorMessage,
+                chrome: model.chrome,
+                dockState: $model.dockState,
+                onAction: { action in
+                    guard let prompt else { return }
+                    store.answerPermission(pane: model.pane, promptId: prompt.id, action: action)
+                },
+                onInterrupt: {
+                    store.interruptAgent(pane: model.pane)
+                },
+                onDismissError: {
+                    store.clearError(for: model.pane)
+                },
+                onFocusRequested: onFocusRequested
+            )
+            .frame(maxWidth: model.maxWidth, alignment: prompt == nil && isWorking ? .trailing : .center)
+        }
+    }
+
+    let model: Model
+    private let hostingView: DockIntrinsicTrackingHostingView<HostContentView>
+    var onFocusRequested: ((Bool) -> Void)?
+    var onSizeChanged: (() -> Void)?
+
+    init(pane: PaneKey, info: PaneInfo?, chrome: ChromeColors) {
+        let model = Model(pane: pane, info: info, chrome: chrome)
+        self.model = model
+        var focusCallback: ((Bool) -> Void)?
+        let root = HostContentView(model: model, onFocusRequested: { wantsFocus in
+            focusCallback?(wantsFocus)
+        })
+        let hosting = DockIntrinsicTrackingHostingView(rootView: root)
+        hosting.sizingOptions = [.intrinsicContentSize]
+        hosting.translatesAutoresizingMaskIntoConstraints = true
+        self.hostingView = hosting
+        super.init(frame: .zero)
+        focusCallback = { [weak self] wantsFocus in
+            self?.onFocusRequested?(wantsFocus)
+        }
+        hosting.onIntrinsicSizeChanged = { [weak self] in
+            self?.onSizeChanged?()
+        }
+        wantsLayer = true
+        addSubview(hosting)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func layout() {
+        super.layout()
+        hostingView.frame = bounds
+    }
+
+    override func resetCursorRects() {
+        if !bounds.isEmpty {
+            addCursorRect(bounds, cursor: .arrow)
+        }
+    }
+
+    func refit(maxWidth: CGFloat, maxHeight: CGFloat) -> NSSize {
+        let clampedMaxWidth = max(120, maxWidth)
+        if abs(model.maxWidth - clampedMaxWidth) > 0.5 {
+            model.maxWidth = clampedMaxWidth
+        }
+        hostingView.frame = NSRect(x: 0, y: 0, width: clampedMaxWidth, height: max(40, maxHeight))
+        hostingView.layoutSubtreeIfNeeded()
+        let fit = hostingView.fittingSize
+        let width = min(clampedMaxWidth, max(0, ceil(fit.width)))
+        let height = min(max(40, maxHeight), max(0, ceil(fit.height)))
+        return NSSize(width: width, height: height)
+    }
+
+    // Absorb all pointer & scroll events so clicks/scrolls in the dock never reach `TerminalView`/PTY.
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func rightMouseDragged(with event: NSEvent) {}
+    override func rightMouseUp(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
+    override func otherMouseDragged(with event: NSEvent) {}
+    override func otherMouseUp(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
+}
+
 extension TerminalView {
     // MARK: Overlays
+
+    static func currentChromeColors() -> ChromeColors {
+        let t = SessionManager.shared.config.theme
+        return ChromeColors(
+            background: t.background,
+            foreground: t.foreground,
+            cursor: t.cursor,
+            palette: t.palette,
+            isDark: t.isDark,
+            p3: themeColorsAreDisplayP3
+        )
+    }
+
+    func updatePermissionDockOverlay() {
+        guard !isDetached, !isOffline, !isHiddenOrHasHiddenAncestor else {
+            permissionDockOverlay?.isHidden = true
+            layoutOverlays()
+            return
+        }
+        let info = SessionManager.shared.panes[pane]
+        let store = PendingPermissionStore.shared
+        let prompt = store.effectivePrompt(for: pane, info: info)
+        let isWorkingPill = prompt == nil
+            && info?.alive == true
+            && info?.agent?.status == .working
+            && store.supportsAgentInterrupt(pane.host)
+        guard prompt != nil || isWorkingPill else {
+            permissionDockOverlay?.isHidden = true
+            layoutOverlays()
+            return
+        }
+
+        let overlay = permissionDockOverlay ?? {
+            let v = PermissionDockOverlayView(pane: pane, info: info, chrome: Self.currentChromeColors())
+            v.onSizeChanged = { [weak self] in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { self?.layoutOverlays() }
+                }
+            }
+            v.onFocusRequested = { [weak self] wantsFocus in
+                guard let self else { return }
+                if !wantsFocus {
+                    self.restoreFocusAfterPermissionDockInput()
+                }
+            }
+            addSubview(v, positioned: .above, relativeTo: nil)
+            permissionDockOverlay = v
+            return v
+        }()
+        overlay.model.info = info
+        let nextChrome = Self.currentChromeColors()
+        if overlay.model.chrome != nextChrome {
+            overlay.model.chrome = nextChrome
+        }
+        overlay.isHidden = false
+        layoutOverlays()
+    }
+
+    func restoreFocusAfterPermissionDockInput() {
+        guard !isDetached, window != nil else { return }
+        if let container {
+            container.focus(pane)
+        } else if !isHiddenOrHasHiddenAncestor {
+            window?.makeFirstResponder(self)
+        }
+    }
 
     func layoutOverlays() {
         progressBar?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: ProgressBarView.height)
@@ -151,6 +360,23 @@ extension TerminalView {
         }
         offlineOverlay?.frame = bounds
         var bottomY = bounds.height - 10
+        if let dock = permissionDockOverlay, !dock.isHidden {
+            let maxWidth = min(560, max(160, bounds.width - 24))
+            let maxHeight = max(80, bounds.height - 24)
+            let size = dock.refit(maxWidth: maxWidth, maxHeight: maxHeight)
+            if size.width > 0 && size.height > 0 {
+                let info = dock.model.info
+                let hasPrompt = PendingPermissionStore.shared.effectivePrompt(for: pane, info: info) != nil
+                let originX: CGFloat
+                if hasPrompt {
+                    originX = max(12, floor((bounds.width - size.width) / 2))
+                } else {
+                    originX = max(12, bounds.width - size.width - 12)
+                }
+                dock.frame = NSRect(x: originX, y: bottomY - size.height, width: size.width, height: size.height)
+                bottomY -= size.height + 6
+            }
+        }
         if let pill = copyModePill, !pill.isHidden {
             pill.refit(maxWidth: max(44, bounds.width - 24))
             let size = pill.frame.size
@@ -225,6 +451,7 @@ extension TerminalView {
         guard let message else {
             offlineOverlay?.removeFromSuperview()
             offlineOverlay = nil
+            updatePermissionDockOverlay()
             return
         }
         if isInCopyMode {
@@ -238,7 +465,7 @@ extension TerminalView {
             addSubview(overlay, positioned: .above, relativeTo: nil)
             offlineOverlay = overlay
         }
-        layoutOverlays()
+        updatePermissionDockOverlay()
     }
 
     /// Input goes nowhere while the pane's host is disconnected.

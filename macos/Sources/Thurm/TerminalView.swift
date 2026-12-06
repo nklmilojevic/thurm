@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Metal
 import QuartzCore
 import QuickLookUI
@@ -265,6 +266,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var restoredToastShown = false
     var progressBar: ProgressBarView?
     var offlineOverlay: OfflineOverlay?
+    var permissionDockOverlay: PermissionDockOverlayView?
+    private var permissionStoreObserver: AnyCancellable?
 
     private func syncTeardownTransfers() {
         teardown.setTransfers(transfers, ownedURLs: uploadQueue.flatMap(\.owned))
@@ -461,6 +464,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         frameLink?.invalidate()
         frameLink = nil
         guard let window = window else {
+            permissionStoreObserver?.cancel()
+            permissionStoreObserver = nil
+            updatePermissionDockOverlay()
             smoothResizeStart = 0
             renderer.clearResizeTransition()
             removeWindowObservers()
@@ -470,6 +476,15 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             return
         }
         installWindowObservers(for: window)
+        permissionStoreObserver?.cancel()
+        permissionStoreObserver = PendingPermissionStore.shared.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.updatePermissionDockOverlay()
+                }
+            }
+        }
+        updatePermissionDockOverlay()
 
         let link = displayLink(target: self, selector: #selector(displayTick(_:)))
         link.add(to: .main, forMode: .common)
@@ -489,6 +504,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         lastDrawnStamp = nil
         updateSubscription()
         updateLinkState()
+        updatePermissionDockOverlay()
     }
 
     override func viewDidUnhide() {
@@ -498,6 +514,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         metalLayer?.setNeedsDisplay()
         updateSubscription()
         updateLinkState()
+        updatePermissionDockOverlay()
     }
 
     /// Called by Core Animation during the window's display commit pass (after AppKit has
@@ -587,6 +604,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     /// Stops rendering and unsubscribes (pane closed or tab closing).
     func detach() {
         isDetached = true
+        permissionStoreObserver?.cancel()
+        permissionStoreObserver = nil
+        permissionDockOverlay?.removeFromSuperview()
+        permissionDockOverlay = nil
         copyPulseStart = 0
         transientCopyPulseSpans = []
         transientCopyPulseGridSize = nil
@@ -634,6 +655,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     /// Called by the container after layout (zoom changes hide panes).
     func visibilityChanged() {
         refreshSubscription()
+        updatePermissionDockOverlay()
     }
 
     /// After reconnecting to the daemon: subscribe and report the size again.
@@ -655,6 +677,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         lastDrawnStamp = nil
         updateScale()
         updateMarkedTextOverlay()
+        updatePermissionDockOverlay()
     }
 
     private func updateScale() {

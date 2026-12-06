@@ -136,6 +136,7 @@ the defaults alone.
 | `new_workspace` | Shell > New Workspace |
 | `switch_workspace` | Shell > Switch Workspace… |
 | `switch_agent` | Shell > Switch to Agent… |
+| `agent_attention_inbox` | Shell > Agent Attention Inbox… |
 | `go_to_anything` | Shell > Go to Anything… |
 | `agent_wall` | Shell > Agent Wall |
 | `rename_workspace` | Shell > Rename Workspace… |

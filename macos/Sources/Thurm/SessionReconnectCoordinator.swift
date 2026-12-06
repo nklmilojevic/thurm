@@ -214,6 +214,7 @@ extension SessionManager {
         undoCloseManager.removeAll(host: host)
         suppressedCloseUntilSeq = suppressedCloseUntilSeq.filter { $0.key.host != host }
         clipboardSpool.cancel(host: host)
+        PendingPermissionStore.shared.evictHost(host)
         AgentStreamStore.shared.clearHost(host)
         TodoStore.shared.clearHost(host)
         if host != localHost {
@@ -263,6 +264,7 @@ extension SessionManager {
         }
         panes = panes.filter { $0.key.isRemote }
         for info in infos { panes[info.key] = info }
+        PendingPermissionStore.shared.syncFromPanes(Array(panes.values), hostFilter: localHost)
         TerminalView.withoutDaemonFocusReporting {
             for t in liveTabs {
                 for id in t.content.paneIds where !id.isRemote && panes[id] == nil {

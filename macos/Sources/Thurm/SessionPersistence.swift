@@ -80,6 +80,7 @@ extension SessionManager {
             }
         }
         sessionReady = true
+        PendingPermissionStore.shared.syncFromPanes(Array(panes.values), hostFilter: localHost)
         prewarmHiddenWorkspaces()
         TailscaleService.shared.refresh()
         TodoStore.shared.syncAll(host: localHost)

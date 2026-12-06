@@ -483,6 +483,7 @@ final class Remotes {
             host: host, state: .reconnecting, incrementReconnect: true
         )
         SessionManager.shared.clipboardSpool.cancel(host: host)
+        PendingPermissionStore.shared.evictHost(host)
         SessionManager.shared.resetRemoteLayoutState(for: host)
         Core.shared.disconnect(host)
         HandoffCoordinator.shared.refreshFromSession()
@@ -1051,6 +1052,7 @@ extension SessionManager {
             if panes[info.key] == nil { panes[info.key] = info }
             paneInfoUpdated(info)
         }
+        PendingPermissionStore.shared.syncFromPanes(infos, hostFilter: host)
         if let remoteLayout {
             reconcileRemoteLayout(remoteLayout.layout, revision: remoteLayout.rev, host: host, livePanes: listed)
             if !toClose.isEmpty {

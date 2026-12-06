@@ -1,0 +1,540 @@
+import AppKit
+import SwiftUI
+
+/// Collapsible, theme-reactive inline permission & agent interrupt dock shared between
+/// `TerminalView` (non-resizing bottom overlay) and `AgentChatPaneView` (pinned bottom stack).
+struct InlinePermissionDock: View {
+    /// Per-prompt UI state that automatically resets whenever `PromptIdentity` changes.
+    struct DockState: Equatable, Sendable {
+        private(set) var identity: PromptIdentity?
+        var isCollapsed: Bool = false
+        var denyReasonOpen: Bool = false
+        var denyReasonDraft: String = ""
+        var validationError: String? = nil
+
+        mutating func adopt(_ next: PromptIdentity?) {
+            guard identity != next else { return }
+            identity = next
+            isCollapsed = false
+            denyReasonOpen = false
+            denyReasonDraft = ""
+            validationError = nil
+        }
+    }
+
+    let prompt: PermissionPrompt?
+    let agentName: String?
+    let agentStatus: AgentStatus?
+    let supportsPermissionActions: Bool
+    let supportsInterrupt: Bool
+    var showWorkingInterruptPill: Bool = true
+    let isSubmitting: Bool
+    let isInterrupting: Bool
+    let errorMessage: String?
+    let chrome: ChromeColors
+    @Binding var dockState: DockState
+    let onAction: (PermissionAction) -> Void
+    let onInterrupt: () -> Void
+    var onDismissError: (() -> Void)? = nil
+    var onFocusRequested: ((Bool) -> Void)? = nil
+
+    @FocusState private var denyReasonFocused: Bool
+
+    /// Allow is permitted ONLY when exact un-summarized tool/command text is available.
+    nonisolated static func canAllow(_ prompt: PermissionPrompt) -> Bool {
+        prompt.hasVerbatimRequest
+    }
+
+    nonisolated static func canAllowForSession(
+        _ prompt: PermissionPrompt,
+        supportsPermissionActions: Bool
+    ) -> Bool {
+        supportsPermissionActions && prompt.hasVerbatimRequest
+    }
+
+    private func color(_ rgba: ChromeRGBA) -> Color {
+        Color(nsColor: NSColor(chrome: rgba))
+    }
+
+    private var accentColor: Color {
+        chrome.accent.map(color) ?? .accentColor
+    }
+
+    private var warningColor: Color {
+        chrome.warning.map(color) ?? .orange
+    }
+
+    private var dangerColor: Color {
+        chrome.danger.map(color) ?? .red
+    }
+
+    private func effectiveState(for prompt: PermissionPrompt) -> DockState {
+        if dockState.identity == prompt.identity {
+            return dockState
+        }
+        var fresh = DockState()
+        fresh.adopt(prompt.identity)
+        return fresh
+    }
+
+    private func resolvedAgentName(for prompt: PermissionPrompt) -> String {
+        if let agentName, !agentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return agentName
+        }
+        let title = prompt.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return title.isEmpty ? "Agent" : title
+    }
+
+    var body: some View {
+        Group {
+            if let prompt {
+                let state = effectiveState(for: prompt)
+                if state.isCollapsed {
+                    collapsedPill(for: prompt)
+                } else {
+                    expandedCard(for: prompt, state: state)
+                }
+            } else if showWorkingInterruptPill, agentStatus == .working, supportsInterrupt {
+                workingInterruptPill
+            }
+        }
+        .onAppear {
+            dockState.adopt(prompt?.identity)
+        }
+        .onChange(of: prompt?.identity) { _, next in
+            let wasEditing = dockState.denyReasonOpen
+            dockState.adopt(next)
+            if wasEditing && next == nil {
+                denyReasonFocused = false
+                onFocusRequested?(false)
+            }
+        }
+    }
+
+    // MARK: Collapsed Pill
+
+    private func collapsedPill(for prompt: PermissionPrompt) -> some View {
+        let name = resolvedAgentName(for: prompt)
+        return HStack(spacing: 8) {
+            Button {
+                dockState.adopt(prompt.identity)
+                dockState.isCollapsed = false
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(warningColor)
+                    Text("\(name) needs approval")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(color(chrome.contentPrimary))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(color(chrome.contentSecondary))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Expand permission prompt")
+
+            Divider()
+                .frame(height: 14)
+                .overlay(color(chrome.divider))
+
+            Button("Deny") {
+                onAction(.deny)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .semibold))
+            .foregroundStyle(dangerColor)
+            .disabled(isSubmitting)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+            Capsule(style: .continuous)
+                .fill(color(chrome.surfaceRaised).opacity(0.96))
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(warningColor.opacity(0.55), lineWidth: 0.75)
+        )
+        .shadow(color: .black.opacity(chrome.isDark ? 0.35 : 0.14), radius: 8, y: 3)
+    }
+
+    // MARK: Expanded Permission Card
+
+    private func expandedCard(for prompt: PermissionPrompt, state: DockState) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let activeError = state.validationError ?? errorMessage
+        let headerTitle = prompt.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? resolvedAgentName(for: prompt)
+            : prompt.title
+
+        return VStack(alignment: .leading, spacing: 8) {
+            // Header
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(warningColor)
+
+                Text("Permission needed")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(warningColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(warningColor.opacity(0.14))
+                    )
+
+                Text(headerTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(color(chrome.contentPrimary))
+                    .lineLimit(1)
+
+                if !prompt.hasVerbatimRequest {
+                    HStack(spacing: 3) {
+                        Image(systemName: "eye.slash")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("Unverified")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                    .foregroundStyle(color(chrome.contentSecondary))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(color(chrome.control))
+                    )
+                    .help("Exact tool command unavailable — Allow is disabled until details arrive.")
+                }
+
+                Spacer(minLength: 4)
+
+                Button {
+                    dockState.adopt(prompt.identity)
+                    if dockState.denyReasonOpen {
+                        dockState.denyReasonOpen = false
+                        denyReasonFocused = false
+                        onFocusRequested?(false)
+                    }
+                    dockState.isCollapsed = true
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(color(chrome.contentSecondary))
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Collapse permission dock")
+            }
+
+            // Inline error banner
+            if let activeError, !activeError.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(dangerColor)
+                    Text(activeError)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(color(chrome.contentPrimary))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        dockState.validationError = nil
+                        onDismissError?()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(color(chrome.contentTertiary))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(dangerColor.opacity(0.14))
+                )
+            }
+
+            // Verbatim Request Box (never uses AI summary or pane text for Allow context)
+            verbatimRequestBox(for: prompt)
+
+            // Inline Deny with Reason input
+            if supportsPermissionActions && state.denyReasonOpen {
+                denyReasonRow(for: prompt, state: state)
+            }
+
+            // Action Row
+            actionRow(for: prompt, state: state)
+        }
+        .padding(11)
+        .background(
+            shape.fill(color(chrome.surfaceRaised).opacity(0.97))
+        )
+        .overlay(
+            shape.strokeBorder(color(chrome.divider).opacity(0.9), lineWidth: 0.5)
+        )
+        .overlay(
+            shape.strokeBorder(warningColor.opacity(0.38), lineWidth: 0.5)
+        )
+        .shadow(color: .black.opacity(chrome.isDark ? 0.36 : 0.14), radius: 12, y: 4)
+        .frame(maxWidth: 560)
+    }
+
+    @ViewBuilder
+    private func verbatimRequestBox(for prompt: PermissionPrompt) -> some View {
+        let boxShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        if let verbatim = prompt.trimmedVerbatimRequest {
+            ScrollView(.vertical) {
+                Text(verbatim)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(color(chrome.contentPrimary))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+            }
+            .frame(maxHeight: 110)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(boxShape.fill(color(chrome.surface)))
+            .overlay(boxShape.strokeBorder(color(chrome.stroke), lineWidth: 0.5))
+        } else {
+            HStack(spacing: 6) {
+                Image(systemName: "eye")
+                    .font(.system(size: 11))
+                    .foregroundStyle(color(chrome.contentSecondary))
+                Text("Exact tool command unavailable — verify in terminal before approving")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(color(chrome.contentSecondary))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 7)
+            .background(boxShape.fill(color(chrome.surface)))
+            .overlay(boxShape.strokeBorder(color(chrome.stroke), lineWidth: 0.5))
+        }
+    }
+
+    private func denyReasonRow(for prompt: PermissionPrompt, state: DockState) -> some View {
+        let draftBinding = Binding<String>(
+            get: {
+                dockState.identity == prompt.identity ? dockState.denyReasonDraft : ""
+            },
+            set: { newValue in
+                dockState.adopt(prompt.identity)
+                dockState.denyReasonDraft = newValue
+                dockState.validationError = nil
+            }
+        )
+        let byteCount = state.denyReasonDraft.utf8.count
+        let fieldShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                TextField("Tell the agent why or what to do instead…", text: draftBinding)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(color(chrome.contentPrimary))
+                    .focused($denyReasonFocused)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(fieldShape.fill(color(chrome.canvas)))
+                    .overlay(fieldShape.strokeBorder(color(chrome.strokeStrong), lineWidth: 0.5))
+                    .onSubmit {
+                        submitDenyWithReason(for: prompt)
+                    }
+                    .onExitCommand {
+                        cancelDenyWithReason(for: prompt)
+                    }
+
+                if byteCount > 3500 {
+                    Text("\(byteCount)/\(PermissionAction.maxDenialReasonBytes)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(byteCount > PermissionAction.maxDenialReasonBytes ? dangerColor : color(chrome.contentSecondary))
+                }
+
+                Button("Send Denial") {
+                    submitDenyWithReason(for: prompt)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(dangerColor)
+                .controlSize(.small)
+                .disabled(isSubmitting)
+
+                Button("Cancel") {
+                    cancelDenyWithReason(for: prompt)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isSubmitting)
+            }
+        }
+        .onAppear {
+            denyReasonFocused = true
+            onFocusRequested?(true)
+        }
+    }
+
+    private func actionRow(for prompt: PermissionPrompt, state: DockState) -> some View {
+        let canAllow = Self.canAllow(prompt) && !isSubmitting
+        let canAllowSession = Self.canAllowForSession(prompt, supportsPermissionActions: supportsPermissionActions) && !isSubmitting
+
+        return HStack(spacing: 7) {
+            Button("Allow Once") {
+                onAction(.allowOnce)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(accentColor)
+            .controlSize(.small)
+            .disabled(!canAllow)
+            .help(prompt.hasVerbatimRequest ? "Allow this request once" : "Requires exact tool command from daemon")
+
+            if supportsPermissionActions {
+                Button("Allow for Session") {
+                    onAction(.allowForSession)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!canAllowSession)
+                .help(prompt.hasVerbatimRequest ? "Allow similar requests for this session" : "Requires exact tool command from daemon")
+            }
+
+            Button("Deny") {
+                onAction(.deny)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(isSubmitting)
+
+            if supportsPermissionActions {
+                Button(state.denyReasonOpen ? "Hide Reason" : "Deny with Reason…") {
+                    dockState.adopt(prompt.identity)
+                    dockState.denyReasonOpen.toggle()
+                    dockState.validationError = nil
+                    let open = dockState.denyReasonOpen
+                    denyReasonFocused = open
+                    onFocusRequested?(open)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(color(chrome.contentSecondary))
+                .disabled(isSubmitting)
+            }
+
+            Spacer(minLength: 4)
+
+            if supportsInterrupt {
+                Button {
+                    onInterrupt()
+                } label: {
+                    if isInterrupting {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Text("Interrupt")
+                    }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(dangerColor)
+                .disabled(isSubmitting || isInterrupting)
+            }
+        }
+    }
+
+    // MARK: Working Agent Interrupt Pill
+
+    private var workingInterruptPill: some View {
+        HStack(spacing: 6) {
+            if let errorMessage, !errorMessage.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(dangerColor)
+                    Text(errorMessage)
+                        .font(.system(size: 11))
+                        .foregroundStyle(color(chrome.contentPrimary))
+                        .lineLimit(1)
+                    Button {
+                        onDismissError?()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(color(chrome.contentTertiary))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(color(chrome.surfaceRaised).opacity(0.94))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(dangerColor.opacity(0.4), lineWidth: 0.5)
+                )
+            }
+
+            Button {
+                onInterrupt()
+            } label: {
+                HStack(spacing: 5) {
+                    if isInterrupting {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(dangerColor)
+                    }
+                    Text(isInterrupting ? "Interrupting…" : "Interrupt")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(color(chrome.contentPrimary))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(color(chrome.surfaceRaised).opacity(0.92))
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(color(chrome.divider), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(chrome.isDark ? 0.3 : 0.12), radius: 6, y: 2)
+            }
+            .buttonStyle(.plain)
+            .disabled(isInterrupting)
+        }
+    }
+
+    // MARK: Actions
+
+    private func submitDenyWithReason(for prompt: PermissionPrompt) {
+        dockState.adopt(prompt.identity)
+        switch PermissionAction.sanitizeDenialReason(dockState.denyReasonDraft) {
+        case .success(let clean):
+            dockState.validationError = nil
+            dockState.denyReasonOpen = false
+            dockState.denyReasonDraft = ""
+            denyReasonFocused = false
+            onFocusRequested?(false)
+            onAction(.denyWithReason(clean))
+        case .failure(let err):
+            dockState.validationError = err.localizedDescription
+        }
+    }
+
+    private func cancelDenyWithReason(for prompt: PermissionPrompt) {
+        dockState.adopt(prompt.identity)
+        dockState.denyReasonOpen = false
+        dockState.validationError = nil
+        denyReasonFocused = false
+        onFocusRequested?(false)
+    }
+}
