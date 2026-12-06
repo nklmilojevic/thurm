@@ -285,6 +285,11 @@ enum KeySequenceParser {
         if KeyMapping.modifierKeys[event.keyCode] != nil || event.keyCode == 0x39 {
             return nil
         }
+        // Ignore Globe/Fn shortcuts on non-function/non-nav keys (e.g. macOS 🌐F / 🌐E) so they
+        // never masquerade as bare letter presses after stripping `.function`.
+        if event.modifierFlags.contains(.function) && keyCodeToName[event.keyCode] == nil {
+            return nil
+        }
         let mods = KeyModifiers(flags: event.modifierFlags)
         let keyName: String
         if let named = keyCodeToName[event.keyCode] {
@@ -531,6 +536,9 @@ final class KeySequenceEngine {
     func configure(bindings: [ResolvedKeyBinding], modes modeList: [KeyModalMap]) {
         let root = KeyTrieNode()
         for b in bindings {
+            // Top-level (non-modal) bindings must never hijack unmodified typing keys
+            // (e.g. bare lowercase "f" or "shift+f"); only modal maps may bind bare keys.
+            guard b.sequence.first?.hasPrimaryModifierOrFunctionKey == true else { continue }
             root.insert(b.sequence, binding: b)
         }
         rootTrie = root
@@ -946,6 +954,9 @@ enum KeybindingCatalog {
         let activeForEngine = byChord.values.filter { $0.action != "none" }
         var engineBindings: [ResolvedKeyBinding] = []
         for rec in activeForEngine {
+            // Never register top-level unmodified typing keys (such as bare "f") into the
+            // root key sequence engine; they belong only inside modal keymaps.
+            guard rec.steps.first?.hasPrimaryModifierOrFunctionKey == true else { continue }
             let target = KeyBindingTarget.parse(rec.action, args: rec.args, host: rec.host,
                                                 title: actionMeta[rec.action]?.title)
             let isMultiStep = rec.steps.count > 1
