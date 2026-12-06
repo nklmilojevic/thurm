@@ -8,11 +8,13 @@
 #   THURM_SWIFT_BUILD_SYSTEM=native ./macos/build.sh
 #                               use Swift's native build system
 #   THURM_SIGN_IDENTITY="Apple Development: …" ./macos/build.sh
-#                               sign with that identity (see `security find-identity -v -p
-#                               codesigning`) instead of ad hoc. macOS then recognizes Thurm
-#                               across rebuilds, so privacy grants (e.g. access to other
-#                               apps' data, which 1Password's CLI needs) persist. Also read
-#                               from macos/.sign-identity (not committed).
+#                               override the signing identity (see `security find-identity
+#                               -v -p codesigning`). By default, local builds auto-detect
+#                               an unambiguous valid Developer ID Application or Apple
+#                               Development certificate from the keychain so macOS privacy
+#                               grants survive rebuilds; pass THURM_SIGN_IDENTITY=- to force
+#                               ad-hoc signing. Also read from macos/.sign-identity (not
+#                               committed).
 #   ./macos/build.sh --distribution
 #                               Developer ID signature with hardened runtime and secure
 #                               timestamps, ready for notarization (macos/release/).
@@ -60,15 +62,9 @@ unset MACOSX_DEPLOYMENT_TARGET
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 
-IDENTITY="${THURM_SIGN_IDENTITY:-}"
-if [[ -z "$IDENTITY" && -f "$HERE/.sign-identity" ]]; then
-    IDENTITY="$(head -n1 "$HERE/.sign-identity")"
-fi
-if [[ "$DISTRIBUTION" == 1 ]]; then
-    [[ -n "$IDENTITY" && "$IDENTITY" != - ]] || die "Set THURM_SIGN_IDENTITY to a Developer ID Application certificate"
-    security find-identity -v -p codesigning | grep -F "$IDENTITY" | grep -q '"Developer ID Application:' \
-        || die "Distribution requires a valid Developer ID Application identity"
-fi
+# shellcheck source=release/sign-identity.sh
+source "$HERE/release/sign-identity.sh"
+resolve_sign_identity "$HERE/.sign-identity" "$DISTRIBUTION"
 
 [[ "$(uname -s)" == "Darwin" ]] || die "Thurm.app can only be built on macOS"
 [[ "$(uname -m)" == "arm64" ]] || die "Thurm supports Apple silicon only; build on an arm64 Mac"
@@ -281,13 +277,24 @@ cp "$ROOT/LICENSE" "$ROOT/THIRD_PARTY_LICENSES" "$APP/Contents/Resources/"
 # ---------------------------------------------------------------------------------------
 # Resource access the hardened runtime otherwise denies to programs in the shells.
 ENTITLEMENTS="$HERE/Resources/Thurm.entitlements"
-if [[ -n "$IDENTITY" ]]; then
-    log "codesign ($IDENTITY)"
+if [[ -n "$SIGN_IDENTITY" ]]; then
+    case "$SIGN_IDENTITY_SOURCE" in
+        auto) log "codesign (auto: $SIGN_IDENTITY_LABEL)" ;;
+        file) log "codesign (macos/.sign-identity: $SIGN_IDENTITY_LABEL)" ;;
+        *)    log "codesign ($SIGN_IDENTITY_LABEL)" ;;
+    esac
     SIGN_FLAGS=(--timestamp=none --options runtime)
     if [[ "$DISTRIBUTION" == 1 ]]; then
         SIGN_FLAGS=(--timestamp --options runtime)
     fi
-    sign() { codesign --force "${SIGN_FLAGS[@]}" -s "$IDENTITY" "$@"; }
+    sign() {
+        if ! codesign --force "${SIGN_FLAGS[@]}" -s "$SIGN_IDENTITY" "$@"; then
+            if [[ "$SIGN_IDENTITY_SOURCE" == auto ]]; then
+                printf '\033[1;33mnote:\033[0m auto-detected signing failed; unlock your login keychain (`security unlock-keychain`) or pass THURM_SIGN_IDENTITY=- for an ad-hoc build\n' >&2
+            fi
+            return 1
+        fi
+    }
     # Inside out, without --deep (Sparkle's Downloader keeps its own entitlements).
     FW="$APP/Contents/Frameworks/Sparkle.framework/Versions/B"
     sign "$FW/XPCServices/Installer.xpc"
@@ -303,7 +310,11 @@ if [[ -n "$IDENTITY" ]]; then
     sign --entitlements "$ENTITLEMENTS" "$DAEMON_APP"
     sign --entitlements "$ENTITLEMENTS" "$APP"
 else
-    log "codesign (ad-hoc; set THURM_SIGN_IDENTITY for grants that survive rebuilds)"
+    if [[ -n "$SIGN_IDENTITY_NOTE" ]]; then
+        log "codesign (ad-hoc; $SIGN_IDENTITY_NOTE)"
+    else
+        log "codesign (ad-hoc; set THURM_SIGN_IDENTITY for grants that survive rebuilds)"
+    fi
     codesign --force --deep -s - "$APP"
     codesign --force -s - --entitlements "$ENTITLEMENTS" "$DAEMON_APP"
     codesign --force -s - --entitlements "$ENTITLEMENTS" "$APP"

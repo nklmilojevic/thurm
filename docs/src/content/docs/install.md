@@ -49,7 +49,11 @@ open macos/build/Thurm.app
 
 Without Nix, put Rust on `PATH`, then run the last two commands.
 The first build needs network access to download the prebuilt libghostty-vt
-(Ghostty's terminal engine) and Swift dependencies. The script signs local builds with an ad hoc signature.
+(Ghostty's terminal engine) and Swift dependencies. When your keychain has a single valid
+Developer ID Application or Apple Development certificate, the script signs local builds with it
+so macOS privacy permissions persist across rebuilds; otherwise it falls back to an ad hoc
+signature (override with `THURM_SIGN_IDENTITY` or `macos/.sign-identity`, or pass
+`THURM_SIGN_IDENTITY=-` to force ad hoc signing).
 
 To build, install, and open the app:
 
