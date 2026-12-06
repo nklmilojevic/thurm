@@ -425,9 +425,7 @@ final class AgentStreamModelsTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: tempRoot) }
         let loader = AgentMediaLoader(cacheRoot: tempRoot)
 
-        let img = NSImage(size: NSSize(width: 8, height: 8))
-        img.lockFocus(); NSColor.systemTeal.setFill(); NSRect(x: 0, y: 0, width: 8, height: 8).fill(); img.unlockFocus()
-        let pngData = try XCTUnwrap(img.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) })
+        let pngData = try makeTestPNGData(width: 8, height: 8)
 
         let media = AgentMediaRef.inline(
             id: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",

@@ -756,6 +756,17 @@ struct AgentChatPaneView: View {
 
     // MARK: Timeline Area
 
+    private var topScrollPadding: CGFloat {
+        switch (viewModel.showsFloatingTerminalPill, viewModel.isFindVisible) {
+        case (true, true):
+            return 84
+        case (true, false), (false, true):
+            return 48
+        case (false, false):
+            return 18
+        }
+    }
+
     private func timelineScrollArea(measureWidth: CGFloat, horizontalPad: CGFloat) -> some View {
         let summaries = AgentChatDisplayItem.turnSummaries(
             in: stream.displayItems,
@@ -838,7 +849,7 @@ struct AgentChatPaneView: View {
                     }
                     .frame(maxWidth: measureWidth, alignment: .leading)
                     .padding(.horizontal, horizontalPad)
-                    .padding(.top, viewModel.showsFloatingTerminalPill ? 40 : 18)
+                    .padding(.top, topScrollPadding)
                     .padding(.bottom, 16)
                     .frame(maxWidth: .infinity)
                 }
