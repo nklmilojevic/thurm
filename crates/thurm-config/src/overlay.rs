@@ -677,6 +677,7 @@ pub(crate) fn remove_wireguard_profile(config: &Path, name: &str) -> Result<(), 
     } else {
         text.clone()
     };
+    let orig_base_has_secrets = has_inline_wireguard_secrets(&base);
     let base_has_secrets = has_inline_wireguard_secrets(&new_base);
     let overlay_has_secrets = has_inline_wireguard_secrets(&new_overlay);
 
@@ -698,8 +699,12 @@ pub(crate) fn remove_wireguard_profile(config: &Path, name: &str) -> Result<(), 
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
-            write_file(&file, &new_overlay, overlay_has_secrets)
-                .map_err(|e| format!("{}: {e}", file.display()))?;
+            if let Err(e) = write_file(&file, &new_overlay, overlay_has_secrets) {
+                if in_base {
+                    let _ = write_file(config, &base, orig_base_has_secrets);
+                }
+                return Err(format!("{}: {e}", file.display()));
+            }
         }
         Ok(())
     })();
@@ -1699,5 +1704,49 @@ mod tests {
         assert_eq!(cfg.window.padding_x, 12.0);
 
         std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_wireguard_rolls_back_config_toml_if_overlay_write_fails() {
+        let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let valid_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let base_text = format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.10.2/24\"\n"
+        );
+        let config = temp_config("wg-remove-rollback", &base_text);
+        let dir = config.parent().unwrap();
+
+        // Point settings.toml at a symlink containing `home` plus another inline-secret profile so
+        // removing `home` still leaves inline secrets in settings.toml and triggers symlink refusal.
+        let overlay_target = dir.join("external-settings.toml");
+        let overlay_text = format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.11:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.10.2/24\"\n\
+             [wireguard.other]\n\
+             endpoint = \"203.0.113.12:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.11.2/24\"\n"
+        );
+        std::fs::write(&overlay_target, &overlay_text).unwrap();
+        let overlay_link = path_beside(&config);
+        std::os::unix::fs::symlink(&overlay_target, &overlay_link).unwrap();
+
+        let err = remove_wireguard_profile(&config, "home").unwrap_err();
+        assert!(err.contains("private_key_file"), "{err}");
+
+        // config.toml must be rolled back intact (still defining [wireguard.home]).
+        let after_base = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(after_base, base_text);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

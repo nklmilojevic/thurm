@@ -136,9 +136,10 @@ pub fn config_read_only(config: &Path) -> bool {
 }
 
 /// Rewrites the config file with `edit` applied to its text (created from the default if
-/// missing), atomically.
+/// missing), atomically, serialized with `.settings.toml.lock`.
 pub fn edit_config(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
     let path = ensure_default_config().map_err(|e| e.to_string())?;
+    let _lock = overlay::lock_beside(&path)?;
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let out = edit(&text)?;
     replace_file(&path, out.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
@@ -276,7 +277,7 @@ pub fn replace_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()>
         if (dst_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "refusing to write secrets through a symlink or non-regular file",
+                "refusing to write inline WireGuard secrets through a symlink or non-regular file; use a regular file or reference a 0600 private_key_file / config_file instead",
             ));
         }
     } else {
