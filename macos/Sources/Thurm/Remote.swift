@@ -1816,20 +1816,7 @@ final class RemoteHosts: ObservableObject {
             done("Could not encode WireGuard profile.")
             return
         }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let raw = thurm_wireguard_save(name, profileJSON, preserveExistingSecrets)
-            let error = raw.map { String(cString: $0) }
-            if let raw { thurm_string_free(raw) }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    if error == nil {
-                        SessionManager.shared.reloadConfig(notifyDaemon: false)
-                        SettingsWindow.shared.reload()
-                    }
-                    done(error)
-                }
-            }
-        }
+        runWireGuardCall({ thurm_wireguard_save(name, profileJSON, preserveExistingSecrets) }, done: done)
     }
 
     /// Imports a `wg-quick` `.conf` file into `[wireguard.<name>]` off `@MainActor`, then reloads.
@@ -1839,20 +1826,7 @@ final class RemoteHosts: ObservableObject {
         referenceFile: Bool,
         done: @escaping @MainActor @Sendable (String?) -> Void
     ) {
-        DispatchQueue.global(qos: .userInitiated).async {
-            let raw = thurm_wireguard_import_conf(name, path, referenceFile)
-            let error = raw.map { String(cString: $0) }
-            if let raw { thurm_string_free(raw) }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    if error == nil {
-                        SessionManager.shared.reloadConfig(notifyDaemon: false)
-                        SettingsWindow.shared.reload()
-                    }
-                    done(error)
-                }
-            }
-        }
+        runWireGuardCall({ thurm_wireguard_import_conf(name, path, referenceFile) }, done: done)
     }
 
     /// Removes `[wireguard.<name>]` off `@MainActor`, then reloads.
@@ -1860,8 +1834,17 @@ final class RemoteHosts: ObservableObject {
         name: String,
         done: @escaping @MainActor @Sendable (String?) -> Void
     ) {
+        runWireGuardCall({ thurm_wireguard_remove(name) }, done: done)
+    }
+
+    /// Runs a blocking WireGuard FFI mutation off `@MainActor`, frees any returned error string,
+    /// and reloads config + Settings on success before invoking `done`.
+    private func runWireGuardCall(
+        _ call: @escaping @Sendable () -> UnsafeMutablePointer<CChar>?,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let raw = thurm_wireguard_remove(name)
+            let raw = call()
             let error = raw.map { String(cString: $0) }
             if let raw { thurm_string_free(raw) }
             DispatchQueue.main.async {
