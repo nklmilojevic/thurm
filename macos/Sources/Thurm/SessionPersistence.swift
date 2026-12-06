@@ -778,6 +778,8 @@ extension SessionManager {
                 for view in tab.content.views.values { view.needsRender = true }
             }
         }
+        SettingsWindow.shared.applyTheme(config.theme, displayP3: config.displayP3)
+        ThemeTweakerWindowController.shared.applyTheme(config.theme, displayP3: config.displayP3)
     }
 
     /// View > Theme > Browse Themes…: every theme in a filterable list. Moving through it shows
@@ -835,10 +837,11 @@ extension SessionManager {
 
     // MARK: - Config, fonts, and sidebar settings
 
-    func reloadConfig(notifyDaemon: Bool) {
+    func reloadConfig(notifyDaemon: Bool, showToast: Bool? = nil) {
         if notifyDaemon {
-            Core.shared.request("\"ReloadConfig\"")
+            Core.shared.send("\"ReloadConfig\"")
         }
+        let previousConfig = config
         config = AppConfig.load()
         config.loadWarnings += applyKeys()
         if let o = sidebarTabsOverride { config.sidebarTabs = o }
@@ -848,7 +851,8 @@ extension SessionManager {
         for (p, on) in sidebarUsageOverride {
             if on { config.sidebarUsage.insert(p) } else { config.sidebarUsage.remove(p) }
         }
-        applyConfigToUI()
+        let impact = ConfigReloadImpact.diff(old: previousConfig, new: config)
+        applyConfigToUI(impact: impact)
         TodoStore.shared.bumpTheme()
         UsageLimits.shared.configChanged()
         Core.shared.reloadRemoteEngines()
@@ -857,28 +861,39 @@ extension SessionManager {
         TailscaleService.shared.configChanged()
         let quickError = QuickTerminal.shared.configChanged()
         let view = currentController?.content.focusedView
+        let shouldShowToast = showToast ?? notifyDaemon
         if let err = config.loadError {
             view?.showToast("Config error: \(err)", duration: 8)
         } else if let err = quickError {
             view?.showToast(err, duration: 8)
         } else if let warning = config.warningSummary {
             view?.showToast(warning, duration: 8)
-        } else if notifyDaemon {
+        } else if shouldShowToast {
             view?.showToast("Configuration reloaded")
         }
     }
 
-    func applyConfigToUI() {
-        FontShaper.invalidateAll()
-        PaneIcon.invalidateCache()
+    func applyConfigToUI(impact: ConfigReloadImpact = .all) {
+        if impact.invalidateFontShaper {
+            FontShaper.invalidateAll()
+        }
+        if impact.invalidatePaneIcons {
+            PaneIcon.invalidateCache()
+        }
         configGeneration &+= 1
         reconcileTabStyleMode()
         for c in liveControllers {
             c.applyConfig()
             for tab in c.tabs {
                 tab.appliedConfigGeneration = configGeneration
-                for view in tab.content.views.values {
-                    view.metricsChanged()
+                if impact.updatePaneMetrics {
+                    for view in tab.content.views.values {
+                        view.metricsChanged()
+                    }
+                } else {
+                    for view in tab.content.views.values {
+                        view.needsRender = true
+                    }
                 }
                 tab.content.needsDisplay = true
             }
@@ -888,6 +903,8 @@ extension SessionManager {
         updateDockBadge()
         updateSecureInput()
         MenuBarController.shared.applyConfig(config)
+        SettingsWindow.shared.applyTheme(config.theme, displayP3: config.displayP3)
+        ThemeTweakerWindowController.shared.applyTheme(config.theme, displayP3: config.displayP3)
         SettingsWindow.shared.reload()
     }
 

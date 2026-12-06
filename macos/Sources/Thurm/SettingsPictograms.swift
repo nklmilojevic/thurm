@@ -66,6 +66,7 @@ struct SettingPictogramPicker: View {
     let options: [SettingPictogramOption]
     let selectedValue: String
     let onSelect: (String) -> Void
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         HStack(spacing: 10) {
@@ -80,18 +81,18 @@ struct SettingPictogramPicker: View {
                         PictogramGraphic(kind: option.kind, selected: isSelected)
                             .frame(width: 64, height: 42)
                         Text(option.label)
-                            .font(.caption2.weight(isSelected ? .semibold : .regular))
-                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                            .font(.caption2.weight(isSelected ? .semibold : .medium))
+                            .foregroundStyle(isSelected ? theme.accent : theme.secondaryText)
                     }
                     .padding(6)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.primary.opacity(0.04))
+                            .fill(isSelected ? theme.accentSoft : theme.controlFill)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(isSelected ? Color.accentColor : Color.primary.opacity(0.12),
-                                    lineWidth: isSelected ? 1.5 : 0.75)
+                            .stroke(isSelected ? theme.accent : theme.cardBorder,
+                                    lineWidth: isSelected ? 1.5 : 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -106,16 +107,19 @@ struct SettingPictogramPicker: View {
 private struct PictogramGraphic: View {
     let kind: SettingPictogramKind
     let selected: Bool
+    @Environment(\.settingsTheme) private var theme
 
-    private var accent: Color { selected ? .accentColor : .secondary }
+    private var accent: Color { selected ? theme.accent : theme.secondaryText }
+    private var mutedFill: Color { theme.primaryText.opacity(theme.isDark ? 0.10 : 0.08) }
+    private var barFill: Color { theme.primaryText.opacity(theme.isDark ? 0.24 : 0.20) }
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .fill(Color.primary.opacity(0.05))
+                .fill(theme.windowBackground)
                 .overlay(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(Color.primary.opacity(0.16), lineWidth: 0.75)
+                        .stroke(theme.cardBorder, lineWidth: 1)
                 )
             content
                 .padding(5)
@@ -129,24 +133,24 @@ private struct PictogramGraphic: View {
             HStack(spacing: 3) {
                 VStack(spacing: 2) {
                     RoundedRectangle(cornerRadius: 1.5).fill(accent).frame(height: 5)
-                    RoundedRectangle(cornerRadius: 1.5).fill(Color.primary.opacity(0.18)).frame(height: 5)
+                    RoundedRectangle(cornerRadius: 1.5).fill(barFill).frame(height: 5)
                     Spacer(minLength: 0)
                 }
                 .frame(width: 14)
                 .padding(2)
-                .background(RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.08)))
+                .background(RoundedRectangle(cornerRadius: 3).fill(mutedFill))
                 RoundedRectangle(cornerRadius: 3)
-                    .fill(Color.primary.opacity(0.09))
+                    .fill(mutedFill)
             }
         case .tabStrip:
             VStack(spacing: 3) {
                 HStack(spacing: 2) {
                     RoundedRectangle(cornerRadius: 2).fill(accent).frame(width: 18, height: 6)
-                    RoundedRectangle(cornerRadius: 2).fill(Color.primary.opacity(0.18)).frame(width: 16, height: 6)
+                    RoundedRectangle(cornerRadius: 2).fill(barFill).frame(width: 16, height: 6)
                     Spacer(minLength: 0)
                 }
                 RoundedRectangle(cornerRadius: 3)
-                    .fill(Color.primary.opacity(0.09))
+                    .fill(mutedFill)
             }
         case .headersAlways:
             HStack(spacing: 3) {
@@ -166,31 +170,31 @@ private struct PictogramGraphic: View {
         case .toolbarAlways:
             VStack(spacing: 3) {
                 HStack(spacing: 2) {
-                    Circle().fill(accent.opacity(0.8)).frame(width: 4, height: 4)
-                    RoundedRectangle(cornerRadius: 1.5).fill(accent.opacity(0.7)).frame(height: 5)
+                    Circle().fill(accent.opacity(0.85)).frame(width: 4, height: 4)
+                    RoundedRectangle(cornerRadius: 1.5).fill(accent.opacity(0.75)).frame(height: 5)
                 }
-                RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.09))
+                RoundedRectangle(cornerRadius: 3).fill(mutedFill)
             }
         case .toolbarHover:
             VStack(spacing: 2) {
                 RoundedRectangle(cornerRadius: 2)
-                    .fill(accent.opacity(0.55))
+                    .fill(accent.opacity(0.45))
                     .overlay(
                         RoundedRectangle(cornerRadius: 2)
                             .strokeBorder(style: StrokeStyle(lineWidth: 0.75, dash: [2, 1.5]))
                             .foregroundStyle(accent)
                     )
                     .frame(height: 6)
-                RoundedRectangle(cornerRadius: 3).fill(Color.primary.opacity(0.09))
+                RoundedRectangle(cornerRadius: 3).fill(mutedFill)
             }
         case .toolbarHidden:
             RoundedRectangle(cornerRadius: 3)
-                .fill(Color.primary.opacity(0.1))
+                .fill(mutedFill)
         case .anchorTop:
             VStack(alignment: .leading, spacing: 2.5) {
                 promptLine(width: 30, color: accent)
-                promptLine(width: 42, color: Color.primary.opacity(0.28))
-                promptLine(width: 24, color: Color.primary.opacity(0.22))
+                promptLine(width: 42, color: barFill)
+                promptLine(width: 24, color: barFill.opacity(0.75))
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -198,8 +202,8 @@ private struct PictogramGraphic: View {
         case .anchorBottom:
             VStack(alignment: .leading, spacing: 2.5) {
                 Spacer(minLength: 0)
-                promptLine(width: 40, color: Color.primary.opacity(0.22))
-                promptLine(width: 28, color: Color.primary.opacity(0.28))
+                promptLine(width: 40, color: barFill.opacity(0.75))
+                promptLine(width: 28, color: barFill)
                 promptLine(width: 34, color: accent)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -212,11 +216,11 @@ private struct PictogramGraphic: View {
     private func paneBox(header: HeaderKind) -> some View {
         ZStack(alignment: .top) {
             RoundedRectangle(cornerRadius: 2.5)
-                .fill(Color.primary.opacity(0.09))
+                .fill(mutedFill)
             switch header {
             case .solid:
                 RoundedRectangle(cornerRadius: 1.5)
-                    .fill(accent.opacity(0.75))
+                    .fill(accent.opacity(0.8))
                     .frame(height: 7)
                     .padding(1.5)
             case .hover:

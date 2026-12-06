@@ -1,80 +1,238 @@
 import AppKit
 import SwiftUI
 
-/// The settings window's content: the sections in a sidebar, and the form of the chosen one (or
-/// the settings matching the search).
+/// The settings window's content: a themed sidebar on the left and a fast lazy-scrolled card
+/// canvas on the right (or search results across every section).
 @MainActor
 struct SettingsView: View {
     @ObservedObject var store: SettingsStore
+    @FocusState private var searchFocused: Bool
 
     var body: some View {
-        NavigationSplitView {
-            List(store.sections, selection: $store.selectedSection) { section in
-                Label {
-                    Text(section.label)
-                } icon: {
-                    SectionTile(section: section.id)
-                }
-                .tag(section.id)
-            }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 250)
-        } detail: {
+        let theme = store.theme
+        HStack(spacing: 0) {
+            SettingsSidebar(store: store, searchFocused: $searchFocused)
+                .frame(width: 224)
+            Rectangle()
+                .fill(theme.rowDivider)
+                .frame(width: 1)
             DetailPane(store: store)
-                .navigationSplitViewColumnWidth(min: 420, ideal: 540)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .searchable(text: $store.query, placement: .sidebar, prompt: "Search")
-        .toolbar {
-            ToolbarItem {
-                Menu {
-                    Button("Show Files in Finder") { store.revealFiles() }
-                    Button("Open settings.toml") { store.openOverlay() }
-                } label: {
-                    Label("Files", systemImage: "folder")
-                }
-                .help("Show config.toml and settings.toml")
-            }
+        .background(theme.windowBackground)
+        .foregroundStyle(theme.primaryText)
+        .environment(\.settingsTheme, theme)
+        .preferredColorScheme(theme.colorScheme)
+        .background {
+            Button("") { searchFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .hidden()
         }
     }
 }
 
-/// A section's icon in the sidebar: a white symbol on a coloured rounded square.
-private struct SectionTile: View {
-    let section: String
+// MARK: - Sidebar
+
+@MainActor
+private struct SettingsSidebar: View {
+    @ObservedObject var store: SettingsStore
+    var searchFocused: FocusState<Bool>.Binding
+    @Environment(\.settingsTheme) private var theme
+    @ObservedObject private var themeCatalog = ThemeCatalog.shared
+    @State private var hoveredSection: String?
+
+    private var activeTheme: Theme { SessionManager.shared.config.theme }
 
     var body: some View {
-        Image(systemName: symbol)
-            .font(.system(size: 12, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 22, height: 22)
-            .background(tint, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        VStack(spacing: 0) {
+            searchBar
+                .padding(.horizontal, 12)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
+
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(store.sections) { section in
+                        SidebarSectionRow(
+                            section: section,
+                            isSelected: store.query.isEmpty && store.selectedSection == section.id,
+                            isHovered: hoveredSection == section.id,
+                            hasOverrides: store.doc?.overriddenSections.contains(section.id) == true
+                        )
+                        .onHover { over in
+                            hoveredSection = over ? section.id : (hoveredSection == section.id ? nil : hoveredSection)
+                        }
+                        .onTapGesture {
+                            store.selectedSection = section.id
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            }
+
+            ThemedHairline()
+            footerBar
+        }
+        .background(theme.sidebarBackground)
     }
+
+    private var searchBar: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(searchFocused.wrappedValue ? theme.accent : theme.secondaryText)
+            TextField(
+                "",
+                text: $store.query,
+                prompt: Text("Search settings\u{2026}").foregroundColor(theme.tertiaryText)
+            )
+            .textFieldStyle(.plain)
+            .font(.callout)
+            .foregroundStyle(theme.primaryText)
+            .focused(searchFocused)
+            .onExitCommand {
+                if !store.query.isEmpty {
+                    store.query = ""
+                } else {
+                    searchFocused.wrappedValue = false
+                }
+            }
+            if !store.query.isEmpty {
+                Button {
+                    store.query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 12))
+                        .foregroundStyle(theme.secondaryText)
+                }
+                .buttonStyle(.plain)
+                .help("Clear search (Esc)")
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(theme.inputBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    searchFocused.wrappedValue ? theme.accent : theme.inputBorder,
+                    lineWidth: searchFocused.wrappedValue ? 1.5 : 1
+                )
+        )
+    }
+
+    private var footerBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                ThemeTweakerWindowController.shared.show()
+            } label: {
+                HStack(spacing: 7) {
+                    ThemeSwatchDots(
+                        swatch: themeCatalog.swatch(for: activeTheme.name) ?? ThemeCatalog.Swatch.from(activeTheme),
+                        fallbackDark: activeTheme.isDark
+                    )
+                    Text(activeTheme.name)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .background(theme.controlFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(theme.cardBorder, lineWidth: 0.75)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Customize active theme in Theme Tweaker")
+
+            Spacer(minLength: 4)
+
+            Button {
+                store.openOverlay()
+            } label: {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.secondaryText)
+                    .frame(width: 24, height: 24)
+                    .background(theme.controlFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Open settings.toml")
+
+            Button {
+                store.revealFiles()
+            } label: {
+                Image(systemName: "folder")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(theme.secondaryText)
+                    .frame(width: 24, height: 24)
+                    .background(theme.controlFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .help("Show config.toml and settings.toml in Finder")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+    }
+}
+
+@MainActor
+private struct SidebarSectionRow: View {
+    let section: SettingSection
+    let isSelected: Bool
+    let isHovered: Bool
+    let hasOverrides: Bool
+    @Environment(\.settingsTheme) private var theme
 
     private var symbol: String {
-        let name = SettingsSectionIcons.symbol(for: section)
-        return NSImage(systemSymbolName: name, accessibilityDescription: nil) == nil ? "brain" : name
+        SettingsSectionIcons.resolvedSymbol(for: section.id)
     }
 
-    private var tint: Color {
-        switch section {
-        case "appearance": return .purple
-        case "font": return .blue
-        case "window": return .teal
-        case "terminal": return .gray
-        case "session": return .orange
-        case "security": return .indigo
-        case "notifications": return .red
-        case "agents": return .pink
-        case "ai": return .mint
-        case "programs": return .green
-        case "updates": return .cyan
-        case "quick_terminal": return .blue
-        case "keys": return .gray
-        case "remotes": return .teal
-        default: return .gray
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: symbol)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isSelected ? theme.accent : theme.secondaryText)
+                .frame(width: 24, height: 24)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isSelected ? theme.accentSoft : theme.controlFill)
+                )
+            Text(section.label)
+                .font(.callout.weight(isSelected ? .semibold : .regular))
+                .foregroundStyle(isSelected ? theme.primaryText : theme.primaryText.opacity(0.88))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            if hasOverrides {
+                Circle()
+                    .fill(theme.accent)
+                    .frame(width: 5, height: 5)
+                    .help("Contains overrides in settings.toml")
+            }
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? theme.sidebarSelectionFill : (isHovered ? theme.sidebarHoverFill : Color.clear))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(isSelected ? theme.sidebarSelectionStroke : Color.clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
     }
 }
+
+// MARK: - Detail Canvas
 
 /// One group of rows: a section's rows, or the search results of one of its subgroups.
 private struct FormGroup: Identifiable {
@@ -83,86 +241,49 @@ private struct FormGroup: Identifiable {
     let group: SettingGroup
 }
 
+@MainActor
 private struct DetailPane: View {
     @ObservedObject var store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(title)
-                .font(.largeTitle.weight(.bold))
-                .padding(.horizontal, 24)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
+            detailHeader
             if let notice = store.doc?.notice {
                 NoticeBar(notice: notice, store: store)
             }
             if store.doc == nil {
-                ContentUnavailableView("Settings could not be read", systemImage: "exclamationmark.triangle")
+                emptyState(
+                    title: "Settings could not be read",
+                    subtitle: "Check that config.toml and settings.toml are readable.",
+                    symbol: "exclamationmark.triangle"
+                )
             } else if groups.isEmpty {
                 if store.query.isEmpty {
-                    ContentUnavailableView("No settings", systemImage: "gearshape")
+                    emptyState(
+                        title: "No settings",
+                        subtitle: "Select a section from the sidebar.",
+                        symbol: "gearshape"
+                    )
                 } else {
-                    ContentUnavailableView.search(text: store.query)
+                    emptyState(
+                        title: "No Results for \"\(store.query)\"",
+                        subtitle: "Try searching by setting name, key, or section.",
+                        symbol: "magnifyingglass"
+                    )
                 }
             } else {
                 ScrollViewReader { proxy in
-                    Form {
-                        ForEach(groups) { formGroup in
-                            Section {
-                                if formGroup.group.isMatrix {
-                                    NotificationMatrix(items: formGroup.group.items, store: store)
-                                        .id(matrixAnchorId(for: formGroup.group.items))
-                                        .settingSpotlight(isSpotlit: formGroup.group.items.contains { $0.key == store.spotlightKey })
-                                } else {
-                                    ForEach(formGroup.group.items, id: \.key) { item in
-                                        if item.kind == .theme {
-                                            ThemeRow(item: item, store: store, slot: .light)
-                                                .id(item.key)
-                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
-                                            ThemeRow(item: item, store: store, slot: .dark)
-                                            CustomizeThemeButtonRow(item: item, store: store)
-                                        } else if item.key == "remote" {
-                                            RemoteHostRows(item: item, store: store)
-                                                .id(item.key)
-                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
-                                        } else if item.key == "ssh_agent" {
-                                            SshAgentRows(item: item, store: store)
-                                                .id(item.key)
-                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
-                                        } else if item.key == "ssh_agent_socket" {
-                                            if store.setting("ssh_agent")?.text == SshAgentKind.custom.rawValue
-                                                || !item.text.isEmpty
-                                                || !store.query.isEmpty
-                                                || store.spotlightKey == item.key {
-                                                SettingRow(item: item, store: store)
-                                                    .id(item.key)
-                                                    .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
-                                            }
-                                        } else if item.key == "tailscale.enabled" {
-                                            TailscaleRows(item: item, store: store)
-                                                .id(item.key)
-                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
-                                        } else if item.key == "keybindings" {
-                                            KeybindingsRows(item: item, store: store)
-                                                .id(item.key)
-                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
-                                        } else if item.key == "terminal.trusted_url_schemes" {
-                                            TrustedURLSchemesRow(item: item, store: store)
-                                                .id(item.key)
-                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
-                                        } else {
-                                            SettingRow(item: item, store: store)
-                                                .id(item.key)
-                                                .settingSpotlight(isSpotlit: store.spotlightKey == item.key)
-                                        }
-                                    }
-                                }
-                            } header: {
-                                SearchableSectionHeader(title: formGroup.title, group: formGroup.group, store: store)
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 18) {
+                            ForEach(groups) { formGroup in
+                                groupCard(formGroup)
                             }
                         }
+                        .padding(.horizontal, 24)
+                        .padding(.top, 8)
+                        .padding(.bottom, 24)
                     }
-                    .formStyle(.grouped)
                     .onAppear {
                         scrollToSpotlight(using: proxy)
                     }
@@ -175,7 +296,170 @@ private struct DetailPane: View {
                 }
             }
         }
+        .background(theme.windowBackground)
         .remoteHostSheets(store: store)
+    }
+
+    private var detailHeader: some View {
+        HStack(spacing: 12) {
+            Image(systemName: headerSymbol)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(theme.accent)
+                .frame(width: 30, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.accentSoft)
+                )
+            Text(title)
+                .font(.title2.weight(.bold))
+                .foregroundStyle(theme.primaryText)
+            Spacer()
+            if !store.query.isEmpty {
+                let count = matchCount
+                Text("\(count) \(count == 1 ? "match" : "matches")")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(theme.secondaryText)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(theme.controlFill, in: Capsule())
+                    .overlay(Capsule().strokeBorder(theme.cardBorder, lineWidth: 0.75))
+            } else if let id = store.selectedSection,
+                      let overrides = store.doc?.overriddenCountBySection[id],
+                      overrides > 0 {
+                Text("\(overrides) customized")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.overridePillFg)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
+                    .background(theme.overridePillBg, in: Capsule())
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 16)
+        .padding(.bottom, 12)
+    }
+
+    private var headerSymbol: String {
+        if !store.query.isEmpty { return "magnifyingglass" }
+        guard let id = store.selectedSection else { return "gearshape" }
+        return SettingsSectionIcons.resolvedSymbol(for: id)
+    }
+
+    private func emptyState(title: String, subtitle: String, symbol: String) -> some View {
+        VStack(spacing: 10) {
+            Image(systemName: symbol)
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(theme.tertiaryText)
+            Text(title)
+                .font(.headline)
+                .foregroundStyle(theme.primaryText)
+            Text(subtitle)
+                .font(.callout)
+                .foregroundStyle(theme.secondaryText)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(32)
+    }
+
+    @ViewBuilder
+    private func groupCard(_ formGroup: FormGroup) -> some View {
+        let items = visibleItems(in: formGroup.group.items)
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                if formGroup.title != nil || !store.query.isEmpty {
+                    SearchableSectionHeader(title: formGroup.title, group: formGroup.group, store: store)
+                        .padding(.horizontal, 4)
+                }
+                SettingsCard {
+                    if formGroup.group.isMatrix {
+                        NotificationMatrix(items: items, store: store)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 12)
+                            .id(matrixAnchorId(for: items))
+                            .settingSpotlight(
+                                isSpotlit: items.contains { $0.key == store.spotlightKey },
+                                theme: theme
+                            )
+                    } else {
+                        ForEach(Array(items.enumerated()), id: \.element.key) { index, item in
+                            if index > 0 {
+                                ThemedHairline()
+                            }
+                            rowContent(for: item)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rowContent(for item: SettingItem) -> some View {
+        if item.kind == .theme {
+            VStack(alignment: .leading, spacing: 0) {
+                AppearanceThemeBanner(activeTheme: SessionManager.shared.config.theme)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 12)
+                ThemedHairline()
+                ThemeRow(item: item, store: store, slot: .light)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                    .id(item.key)
+                    .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
+                ThemedHairline()
+                ThemeRow(item: item, store: store, slot: .dark)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                ThemedHairline()
+                CustomizeThemeButtonRow(item: item, store: store)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+            }
+        } else if item.key == "remote" {
+            RemoteHostRows(item: item, store: store)
+                .id(item.key)
+                .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
+        } else if item.key == "ssh_agent" {
+            SshAgentRows(item: item, store: store)
+                .id(item.key)
+                .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
+        } else if item.key == "tailscale.enabled" {
+            TailscaleRows(item: item, store: store)
+                .id(item.key)
+                .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
+        } else if item.key == "keybindings" {
+            KeybindingsRows(item: item, store: store)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .id(item.key)
+                .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
+        } else if item.key == "terminal.trusted_url_schemes" {
+            TrustedURLSchemesRow(item: item, store: store)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .id(item.key)
+                .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
+        } else {
+            SettingRow(item: item, store: store)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .id(item.key)
+                .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
+        }
+    }
+
+    private func visibleItems(in items: [SettingItem]) -> [SettingItem] {
+        items.filter { item in
+            if item.key == "ssh_agent_socket" {
+                return store.setting("ssh_agent")?.text == SshAgentKind.custom.rawValue
+                    || !item.text.isEmpty
+                    || !store.query.isEmpty
+                    || store.spotlightKey == item.key
+            }
+            return true
+        }
     }
 
     private var title: String {
@@ -188,17 +472,22 @@ private struct DetailPane: View {
         guard let doc = store.doc else { return [] }
         if store.query.isEmpty {
             guard let id = store.selectedSection else { return [] }
-            return SettingGroups.split(doc.settings.filter { $0.section == id }).map { group in
+            return doc.groups(forSection: id).map { group in
                 FormGroup(id: "\(id)/\(group.heading ?? "")", title: group.heading, group: group)
             }
         }
         return doc.groups(matching: store.query).flatMap { entry in
             SettingGroups.split(entry.items).map { group in
-                let title = [doc.label(ofSection: entry.section.id), group.heading].compactMap { $0 }
+                let headingTitle = [doc.label(ofSection: entry.section.id), group.heading]
+                    .compactMap { $0 }
                     .joined(separator: " \u{00B7} ")
-                return FormGroup(id: "\(entry.section.id)/\(group.heading ?? "")", title: title, group: group)
+                return FormGroup(id: "\(entry.section.id)/\(group.heading ?? "")", title: headingTitle, group: group)
             }
         }
+    }
+
+    private var matchCount: Int {
+        groups.reduce(0) { $0 + $1.group.items.count }
     }
 
     private func matrixAnchorId(for items: [SettingItem]) -> String {
@@ -226,10 +515,16 @@ private struct SearchableSectionHeader: View {
     let title: String?
     let group: SettingGroup
     @ObservedObject var store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         HStack {
-            if let title { Text(title) }
+            if let title {
+                Text(title.uppercased())
+                    .font(.caption.weight(.semibold))
+                    .tracking(0.5)
+                    .foregroundStyle(theme.secondaryText)
+            }
             if !store.query.isEmpty, let target = group.items.first {
                 Spacer()
                 Button {
@@ -237,9 +532,10 @@ private struct SearchableSectionHeader: View {
                 } label: {
                     Label("Show in \(store.doc?.label(ofSection: target.section) ?? target.section)",
                           systemImage: "arrow.right.circle")
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(theme.accent)
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
             }
         }
     }
@@ -247,46 +543,60 @@ private struct SearchableSectionHeader: View {
 
 private extension View {
     @ViewBuilder
-    func settingSpotlight(isSpotlit: Bool) -> some View {
+    func settingSpotlight(isSpotlit: Bool, theme: SettingsTheme) -> some View {
         self
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSpotlit ? Color.accentColor.opacity(0.12) : Color.clear)
+                    .fill(isSpotlit ? theme.spotlightFill : Color.clear)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(isSpotlit ? Color.accentColor.opacity(0.85) : Color.clear, lineWidth: 1.5)
+                    .stroke(isSpotlit ? theme.spotlightStroke : Color.clear, lineWidth: 1.5)
             )
             .animation(Motion.reduced ? nil : .easeInOut(duration: 0.2), value: isSpotlit)
     }
 }
 
-/// The one-line note on config.toml and settings.toml, above the form.
+/// The one-line note on config.toml and settings.toml, above the cards.
 private struct NoticeBar: View {
     let notice: SettingsNotice
     let store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
+
+    private var tint: Color { notice.isError ? theme.danger : theme.warning }
 
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 10) {
             Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                .foregroundStyle(notice.isError ? Color.red : Color.secondary)
+                .foregroundStyle(tint)
             Text(notice.text)
                 .font(.callout)
-                .lineLimit(1)
+                .foregroundStyle(theme.primaryText)
+                .lineLimit(2)
                 .truncationMode(.tail)
                 .help(notice.text)
             Spacer(minLength: 12)
             Button("Show in Finder") { store.revealFiles() }
-                .buttonStyle(.link)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(theme.accent)
+                .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(notice.isError ? Color.red.opacity(0.12) : Color.primary.opacity(0.06),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .padding(.horizontal, 20)
-        .padding(.bottom, 12)
+        .padding(.vertical, 9)
+        .background(
+            tint.opacity(0.11),
+            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+        )
+        .padding(.horizontal, 24)
+        .padding(.bottom, 10)
     }
 }
+
+// MARK: - Rows
 
 /// A row: the label with its description on the left, the control in a column of its own on the
 /// right, and Reset (when settings.toml sets the value) after it. For supported options, also
@@ -295,6 +605,7 @@ private struct NoticeBar: View {
 struct SettingRow: View {
     let item: SettingItem
     let store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     private var downloadAutomaticallyEnabled: Bool {
         (store.setting("updates.download_automatically")?.value as? NSNumber)?.boolValue == true
@@ -306,37 +617,38 @@ struct SettingRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            LabeledContent {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 3) {
+                    RowLabel(item: item)
+                    if item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled {
+                        Text("Requires Download automatically")
+                            .font(.caption)
+                            .foregroundStyle(theme.tertiaryText)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if !store.query.isEmpty {
+                        store.selectSearchResult(item)
+                    }
+                }
+
                 HStack(spacing: 8) {
                     if !store.query.isEmpty {
                         Button {
                             store.selectSearchResult(item)
                         } label: {
                             Image(systemName: "arrow.right.circle")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(theme.accent)
                         }
-                        .buttonStyle(.borderless)
+                        .buttonStyle(.plain)
                         .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
                     }
                     SettingControl(item: item, store: store)
-                        .frame(width: 230, alignment: .trailing)
+                        .frame(width: 240, alignment: .trailing)
                         .disabled(item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled)
                     ResetSlot(item: item, store: store)
-                }
-            } label: {
-                VStack(alignment: .leading, spacing: 2) {
-                    RowLabel(item: item)
-                    if item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled {
-                        Text("Requires Download automatically")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if !store.query.isEmpty {
-                        store.selectSearchResult(item)
-                    }
                 }
             }
 
@@ -357,63 +669,75 @@ private struct SshAgentRows: View {
     let item: SettingItem
     @ObservedObject var store: SettingsStore
     @StateObject private var probe = SshAgentStatusModel()
+    @Environment(\.settingsTheme) private var theme
 
     private var customSocket: String { store.setting("ssh_agent_socket")?.text ?? "" }
 
     var body: some View {
-        LabeledContent {
-            HStack(spacing: 8) {
-                Picker("", selection: Binding(
-                    get: { item.text },
-                    set: { store.commit(item.key, $0) }
-                )) {
-                    ForEach(SshAgentKind.allCases, id: \.rawValue) { agent in
-                        Text(agent.label).tag(agent.rawValue)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 16) {
+                RowLabel(item: item)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(spacing: 8) {
+                    Picker("", selection: Binding(
+                        get: { item.text },
+                        set: { store.commit(item.key, $0) }
+                    )) {
+                        ForEach(SshAgentKind.allCases, id: \.rawValue) { agent in
+                            Text(agent.label).tag(agent.rawValue)
+                        }
+                        if SshAgentKind(rawValue: item.text) == nil && !item.text.isEmpty {
+                            Text(SettingText.optionTitle(item.text)).tag(item.text)
+                        }
                     }
-                    if SshAgentKind(rawValue: item.text) == nil && !item.text.isEmpty {
-                        Text(SettingText.optionTitle(item.text)).tag(item.text)
-                    }
+                    .labelsHidden()
+                    .fixedSize()
+                    .frame(width: 240, alignment: .trailing)
+                    ResetSlot(item: item, store: store)
                 }
-                .labelsHidden()
-                .fixedSize()
-                .frame(width: 230, alignment: .trailing)
-                ResetSlot(item: item, store: store)
             }
-        } label: {
-            RowLabel(item: item)
-        }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
 
-        LabeledContent {
-            HStack(spacing: 8) {
-                if probe.isChecking {
-                    ProgressView()
-                        .controlSize(.small)
-                }
-                Button {
-                    probe.refresh(agentRaw: item.text, customSocket: customSocket)
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.borderless)
-                .help("Re-check SSH agent socket")
-            }
-        } label: {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(probe.availability?.statusText ?? "Checking\u{2026}")
-                    if let detail = probe.availability?.detailText {
-                        Text(detail)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
+            ThemedHairline()
+
+            HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Circle()
+                        .fill(statusColor)
+                        .frame(width: 8, height: 8)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(probe.availability?.statusText ?? "Checking\u{2026}")
+                            .font(.callout)
+                            .foregroundStyle(theme.primaryText)
+                        if let detail = probe.availability?.detailText {
+                            Text(detail)
+                                .font(.caption)
+                                .foregroundStyle(theme.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
                     }
                 }
+                Spacer(minLength: 8)
+                HStack(spacing: 8) {
+                    if probe.isChecking {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Button {
+                        probe.refresh(agentRaw: item.text, customSocket: customSocket)
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .foregroundStyle(theme.secondaryText)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Re-check SSH agent socket")
+                }
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
         }
         .onAppear { probe.refresh(agentRaw: item.text, customSocket: customSocket) }
         .onDisappear { probe.cancel() }
@@ -427,10 +751,10 @@ private struct SshAgentRows: View {
 
     private var statusColor: Color {
         switch probe.availability {
-        case .available: return .green
-        case .notFound: return .orange
-        case .unsafePermissions, .invalid: return .red
-        case .notConfigured, nil: return .gray
+        case .available: return theme.success
+        case .notFound: return theme.warning
+        case .unsafePermissions, .invalid: return theme.danger
+        case .notConfigured, nil: return theme.tertiaryText
         }
     }
 }
@@ -439,6 +763,7 @@ private struct SshAgentRows: View {
 struct ResetSlot: View {
     let item: SettingItem
     let store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         Group {
@@ -447,35 +772,53 @@ struct ResetSlot: View {
                     store.commit(item.key, NSNull())
                 } label: {
                     Image(systemName: "arrow.uturn.backward")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.secondaryText)
+                        .frame(width: 20, height: 20)
+                        .background(theme.controlFill, in: Circle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(.plain)
                 .help("Reset to the config.toml or default value")
             } else {
                 Color.clear
             }
         }
-        .frame(width: 16)
+        .frame(width: 20)
     }
 }
 
 private struct RowLabel: View {
     let item: SettingItem
     var title: String?
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
                 Text(title ?? item.label)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(theme.primaryText)
                 if item.isOverridden {
-                    Circle()
-                        .fill(Color.accentColor)
-                        .frame(width: 6, height: 6)
-                        .help("Set in settings.toml")
+                    Text("settings.toml")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(theme.overridePillFg)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(theme.overridePillBg, in: Capsule())
+                        .help("Overridden in settings.toml")
+                } else if item.source == .file {
+                    Text("config.toml")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(theme.secondaryText)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(theme.controlFill, in: Capsule())
+                        .help("Set in config.toml")
                 }
                 if let warning = item.warning {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(theme.warning)
                         .help("settings.toml value ignored: \(warning)")
                 }
             }
@@ -483,13 +826,16 @@ private struct RowLabel: View {
             if !summary.isEmpty {
                 Text(summary)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .foregroundStyle(theme.secondaryText)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .help(item.doc)
     }
 }
+
+// MARK: - Controls
 
 /// The control of one setting, by its kind.
 private struct SettingControl: View {
@@ -548,6 +894,7 @@ private struct RangedNumber: View {
     @State private var text = ""
     @State private var dragging = false
     @FocusState private var focused: Bool
+    @Environment(\.settingsTheme) private var theme
 
     /// A whole-number range too wide to drag through usefully (columns, scrollback) gets a
     /// stepper instead of a slider.
@@ -557,12 +904,24 @@ private struct RangedNumber: View {
         HStack(spacing: 10) {
             if usesSlider {
                 slider
-                    .frame(width: 150)
+                    .frame(width: 148)
+                    .tint(theme.accent)
             }
             TextField("", text: $text)
-                .textFieldStyle(.roundedBorder)
+                .textFieldStyle(.plain)
                 .multilineTextAlignment(.trailing)
+                .foregroundStyle(theme.primaryText)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .frame(width: 64)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(theme.inputBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(focused ? theme.accent : theme.inputBorder, lineWidth: focused ? 1.5 : 1)
+                )
                 .focused($focused)
                 .onSubmit { applyText() }
                 .onChange(of: focused) { _, isFocused in
@@ -638,14 +997,15 @@ private struct TextValue: View {
     let isNumber: Bool
     @State private var text = ""
     @FocusState private var focused: Bool
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         if item.kind == .list && !SettingList.isEditableAsText(item.value) {
             HStack(spacing: 8) {
                 Text("\(SettingList.elements(item.value).count) items")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
                 Button("Edit in File\u{2026}") { store.editTable(item) }
-                    .controlSize(.small)
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                     .help("An item contains a comma, so the list is edited in the file.")
             }
         } else {
@@ -654,17 +1014,32 @@ private struct TextValue: View {
     }
 
     private var field: some View {
-        TextField(item.kind == .list ? "Comma-separated" : "", text: $text)
-            .textFieldStyle(.roundedBorder)
-            .multilineTextAlignment(isNumber ? .trailing : .leading)
-            .frame(width: isNumber ? 80 : 230)
-            .focused($focused)
-            .onSubmit { apply() }
-            .onChange(of: focused) { _, isFocused in
-                if !isFocused { apply() }
-            }
-            .onAppear { text = item.text }
-            .onChange(of: item.text) { _, new in text = new }
+        TextField(
+            "",
+            text: $text,
+            prompt: Text(item.kind == .list ? "Comma-separated" : "").foregroundColor(theme.tertiaryText)
+        )
+        .textFieldStyle(.plain)
+        .multilineTextAlignment(isNumber ? .trailing : .leading)
+        .foregroundStyle(theme.primaryText)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .frame(width: isNumber ? 86 : 240)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(theme.inputBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(focused ? theme.accent : theme.inputBorder, lineWidth: focused ? 1.5 : 1)
+        )
+        .focused($focused)
+        .onSubmit { apply() }
+        .onChange(of: focused) { _, isFocused in
+            if !isFocused { apply() }
+        }
+        .onAppear { text = item.text }
+        .onChange(of: item.text) { _, new in text = new }
     }
 
     private func apply() {
@@ -683,80 +1058,290 @@ private struct TextValue: View {
     }
 }
 
-/// A font face or family: the monospaced families first, and "Same as family" where it may be
-/// unset.
+// MARK: - Searchable Font Picker (LazyVStack Popover)
+
+/// A font face or family: sleek themed button opening a fast searchable `LazyVStack` popover
+/// backed by `FontCatalog` (zero upfront menu construction, zero synchronous NSFont stalls).
+@MainActor
 private struct FontPicker: View {
     let item: SettingItem
     let store: SettingsStore
     private static let sameAsFamily = "Same as family"
 
-    /// The bold, italic and bold italic settings pick a face: the family's own faces come first.
-    private var faces: [(name: String, title: String)] {
-        guard item.key != "font.family",
-              let family = store.doc?.settings.first(where: { $0.key == "font.family" })?.text,
-              let members = NSFontManager.shared.availableMembers(ofFontFamily: family)
-        else { return [] }
-        return members.compactMap { member in
-            guard let name = member.first as? String else { return nil }
-            let style = member.count > 1 ? (member[1] as? String) ?? name : name
-            return (name, "\(family) \(style)")
+    @ObservedObject private var catalog = FontCatalog.shared
+    @Environment(\.settingsTheme) private var theme
+    @State private var isPresented = false
+    @State private var searchText = ""
+
+    private var currentFamily: String {
+        store.setting("font.family")?.text ?? ""
+    }
+
+    private var faces: [FontCatalog.FaceEntry] {
+        guard item.key != "font.family" else { return [] }
+        return catalog.faces(of: currentFamily)
+    }
+
+    private var selectedLabel: String {
+        var current = item.text
+        if !item.isNullable && current.isEmpty {
+            current = catalog.snapshot.monospaced.first ?? ""
         }
+        return current.isEmpty ? Self.sameAsFamily : current
     }
 
     var body: some View {
-        let families = FontFamilies.all
-        let faces = self.faces
-        var current = item.text
-        if !item.isNullable && current.isEmpty { current = families.monospaced.first ?? "" }
-        let selected = current.isEmpty ? Self.sameAsFamily : current
-        let known = Set(families.monospaced + families.other + faces.map(\.name) + [Self.sameAsFamily])
-        return Picker("", selection: Binding(
-            get: { selected },
-            set: { title in
-                store.commit(item.key, title == Self.sameAsFamily ? NSNull() : title)
-                // A style the new family lacks would be ignored: drop it, from either file.
-                if item.key == "font.family", let style = store.setting("font.style"),
-                   !style.text.isEmpty,
-                   !FontStyleRule.offers(FontFamilies.styles(of: title), style.text) {
-                    store.commit(style.key, FontStyleRule.defaultValue(fileValue: style.fileValue))
+        Button {
+            catalog.loadIfNeeded()
+            searchText = ""
+            isPresented = true
+        } label: {
+            HStack(spacing: 8) {
+                Text(selectedLabel)
+                    .font(.callout)
+                    .foregroundStyle(item.isNullable && item.text.isEmpty ? theme.secondaryText : theme.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(theme.secondaryText)
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .frame(maxWidth: 240)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(theme.inputBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(theme.inputBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            FontPickerPopover(
+                currentValue: item.text,
+                isNullable: item.isNullable,
+                sameAsFamilyLabel: Self.sameAsFamily,
+                currentFamily: currentFamily,
+                faces: faces,
+                snapshot: catalog.snapshot,
+                searchText: $searchText,
+                onSelect: { title in
+                    isPresented = false
+                    commitSelection(title)
+                }
+            )
+            .environment(\.settingsTheme, theme)
+        }
+    }
+
+    private func commitSelection(_ title: String) {
+        store.commit(item.key, title == Self.sameAsFamily ? NSNull() : title)
+        // A style the new family lacks would be ignored: drop it, from either file.
+        if item.key == "font.family", let style = store.setting("font.style"),
+           !style.text.isEmpty,
+           !FontStyleRule.offers(catalog.styles(of: title), style.text) {
+            store.commit(style.key, FontStyleRule.defaultValue(fileValue: style.fileValue))
+        }
+    }
+}
+
+@MainActor
+private struct FontPickerPopover: View {
+    let currentValue: String
+    let isNullable: Bool
+    let sameAsFamilyLabel: String
+    let currentFamily: String
+    let faces: [FontCatalog.FaceEntry]
+    let snapshot: FontCatalog.Snapshot
+    @Binding var searchText: String
+    let onSelect: (String) -> Void
+
+    @Environment(\.settingsTheme) private var theme
+    @FocusState private var searchFocused: Bool
+    @State private var hoveredKey: String?
+
+    private var selectedKey: String {
+        if !isNullable && currentValue.isEmpty {
+            return snapshot.monospaced.first ?? ""
+        }
+        return currentValue.isEmpty ? sameAsFamilyLabel : currentValue
+    }
+
+    private var filteredFaces: [FontCatalog.FaceEntry] {
+        FontCatalog.filterFaces(faces, query: searchText)
+    }
+
+    private var filteredMono: [String] {
+        FontCatalog.filterFamilies(snapshot.monospaced, query: searchText)
+    }
+
+    private var filteredOther: [String] {
+        FontCatalog.filterFamilies(snapshot.other, query: searchText)
+    }
+
+    private var hasKnownSelection: Bool {
+        selectedKey == sameAsFamilyLabel
+            || faces.contains { $0.name == selectedKey }
+            || snapshot.monospaced.contains(selectedKey)
+            || snapshot.other.contains(selectedKey)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(theme.secondaryText)
+                TextField(
+                    "",
+                    text: $searchText,
+                    prompt: Text("Search fonts\u{2026}").foregroundColor(theme.tertiaryText)
+                )
+                .textFieldStyle(.plain)
+                .font(.callout)
+                .foregroundStyle(theme.primaryText)
+                .focused($searchFocused)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(theme.secondaryText)
+                    }
+                    .buttonStyle(.plain)
                 }
             }
-        )) {
-            if item.isNullable {
-                Text(Self.sameAsFamily).tag(Self.sameAsFamily)
-            }
-            if !known.contains(selected) {
-                Text(selected).tag(selected)
-            }
-            if !faces.isEmpty {
-                Divider()
-                ForEach(faces, id: \.name) { face in
-                    Text(face.title).tag(face.name)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(theme.inputBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(theme.inputBorder, lineWidth: 1)
+            )
+            .padding(10)
+
+            ThemedHairline()
+
+            if !snapshot.isLoaded {
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Loading font families\u{2026}")
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryText)
                 }
-                Divider()
-            }
-            ForEach(families.monospaced, id: \.self) { family in
-                Text(family).tag(family)
-            }
-            if !families.monospaced.isEmpty {
-                Divider()
-            }
-            ForEach(families.other, id: \.self) { family in
-                Text(family).tag(family)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if filteredFaces.isEmpty && filteredMono.isEmpty && filteredOther.isEmpty && !isNullable {
+                VStack(spacing: 6) {
+                    Text("No matching fonts")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(theme.primaryText)
+                    Text("Try another font or face name.")
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryText)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(20)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        if isNullable && (searchText.isEmpty || sameAsFamilyLabel.localizedCaseInsensitiveContains(searchText)) {
+                            optionRow(id: "same:\(sameAsFamilyLabel)", title: sameAsFamilyLabel, value: sameAsFamilyLabel)
+                        }
+                        if !selectedKey.isEmpty && !hasKnownSelection {
+                            optionRow(id: "custom:\(selectedKey)", title: selectedKey, value: selectedKey)
+                        }
+                        if !filteredFaces.isEmpty {
+                            sectionTitle("Faces of \(currentFamily)")
+                            ForEach(filteredFaces, id: \.name) { face in
+                                optionRow(id: "face:\(face.name)", title: face.title, value: face.name)
+                            }
+                        }
+                        if !filteredMono.isEmpty {
+                            sectionTitle("Monospaced")
+                            ForEach(filteredMono, id: \.self) { family in
+                                optionRow(id: "mono:\(family)", title: family, value: family)
+                            }
+                        }
+                        if !filteredOther.isEmpty {
+                            sectionTitle("All Families")
+                            ForEach(filteredOther, id: \.self) { family in
+                                optionRow(id: "other:\(family)", title: family, value: family)
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
             }
         }
-        .labelsHidden()
-        .fixedSize()
+        .frame(width: 290, height: 350)
+        .background(theme.cardBackground)
+        .onAppear {
+            searchFocused = true
+        }
+    }
+
+    private func sectionTitle(_ label: String) -> some View {
+        Text(label.uppercased())
+            .font(.caption2.weight(.semibold))
+            .tracking(0.4)
+            .foregroundStyle(theme.tertiaryText)
+            .padding(.horizontal, 8)
+            .padding(.top, 8)
+            .padding(.bottom, 2)
+    }
+
+    private func optionRow(id: String, title: String, value: String) -> some View {
+        let isSelected = value == selectedKey
+        let isHovered = hoveredKey == id
+        return Button {
+            onSelect(value)
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.callout.weight(isSelected ? .semibold : .regular))
+                    .foregroundStyle(theme.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                    .opacity(isSelected ? 1 : 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? theme.accentSoft : (isHovered ? theme.sidebarHoverFill : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { over in
+            hoveredKey = over ? id : (hoveredKey == id ? nil : hoveredKey)
+        }
     }
 }
 
 /// The face of the family regular text uses, by style name: the family's upright faces.
+@MainActor
 private struct FontStylePicker: View {
     let item: SettingItem
     let store: SettingsStore
+    @ObservedObject private var catalog = FontCatalog.shared
 
     var body: some View {
-        let styles = FontFamilies.styles(of: store.setting("font.family")?.text ?? "")
+        let styles = catalog.styles(of: store.setting("font.family")?.text ?? "")
         let current = item.text
         return Picker("", selection: Binding(
             get: { current },
@@ -776,16 +1361,21 @@ private struct FontStylePicker: View {
         .labelsHidden()
         .fixedSize()
         .disabled(styles.isEmpty && current.isEmpty)
+        .onAppear {
+            catalog.loadIfNeeded()
+        }
     }
 }
 
 /// A color: the theme's own (shown faded), config.toml's, or a custom one picked with a color
-/// well. Only settings.toml can be reset here, so when config.toml sets the color the choice is
-/// between that and a custom one, not the theme's.
+/// well. Continuous color-picker drags are coalesced via `ColorCommitDebouncer` (~150ms) so
+/// `thurm_settings_set` + reloads do not storm `@MainActor` at 60Hz.
 private struct ColorControl: View {
     let item: SettingItem
     let store: SettingsStore
     @State private var color = Color.gray
+    @State private var debouncer: ColorCommitDebouncer?
+    @Environment(\.settingsTheme) private var theme
 
     private enum Mode: Hashable { case theme, file, custom }
 
@@ -821,16 +1411,42 @@ private struct ColorControl: View {
                 swatch(store.themeColor(for: item.key) ?? .gray, opacity: 0.5)
             }
         }
-        .onAppear(perform: sync)
-        .onChange(of: item.text) { _, _ in sync() }
+        .onAppear {
+            ensureDebouncer()
+            sync()
+        }
+        .onDisappear {
+            debouncer?.flushIfPending()
+        }
+        .onChange(of: item.source) { _, newSource in
+            if newSource != .overlay {
+                debouncer?.cancel()
+            }
+        }
+        .onChange(of: item.text) { _, _ in
+            if debouncer?.hasPendingCommit != true {
+                sync()
+            }
+        }
         .onChange(of: color) { _, new in saveColor(new) }
     }
 
+    private func ensureDebouncer() {
+        if debouncer == nil {
+            debouncer = ColorCommitDebouncer { [weak store] key, value in
+                store?.commit(key, value)
+            }
+        }
+    }
+
     private func swatch(_ fill: NSColor, opacity: Double) -> some View {
-        RoundedRectangle(cornerRadius: 4, style: .continuous)
+        RoundedRectangle(cornerRadius: 5, style: .continuous)
             .fill(Color(nsColor: fill).opacity(opacity))
             .frame(width: 28, height: 18)
-            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).stroke(.separator))
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .stroke(theme.cardBorder, lineWidth: 1)
+            )
     }
 
     private func nsColor(_ rgb: (red: Int, green: Int, blue: Int)) -> NSColor {
@@ -845,22 +1461,23 @@ private struct ColorControl: View {
 
     private func choose(_ new: Mode) {
         guard new != mode else { return }
+        ensureDebouncer()
         switch new {
         case .custom:
             let start = (item.value as? String).flatMap(HexColor.parse).map(nsColor)
                 ?? store.themeColor(for: item.key) ?? .gray
-            store.commit(item.key, hexString(start))
+            debouncer?.commitImmediately(key: item.key, value: hexString(start))
         case .theme, .file:
-            store.commit(item.key, NSNull())
+            debouncer?.commitImmediately(key: item.key, value: NSNull())
         }
     }
 
     private func saveColor(_ new: Color) {
         guard mode == .custom else { return }
+        ensureDebouncer()
         let hex = hexString(NSColor(new))
-        guard let saved = (item.value as? String).flatMap(HexColor.parse) else { return }
-        if hexString(saved) == hex { return }
-        store.commit(item.key, hex)
+        let savedHex = (item.value as? String).flatMap(HexColor.parse).map(hexString)
+        debouncer?.scheduleCommit(key: item.key, hex: hex, savedHex: savedHex)
     }
 }
 
@@ -868,16 +1485,18 @@ private struct ColorControl: View {
 private struct TableControl: View {
     let item: SettingItem
     let store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         let inConfig = item.source == .file
         HStack(spacing: 8) {
             Text(summary)
-                .foregroundStyle(.secondary)
+                .font(.callout)
+                .foregroundStyle(theme.secondaryText)
             Button(inConfig ? "Open config.toml\u{2026}" : "Edit in settings.toml\u{2026}") {
                 store.editTable(item)
             }
-            .controlSize(.small)
+            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             .help(tooltip(inConfig: inConfig))
         }
     }
@@ -905,47 +1524,52 @@ private struct TrustedURLSchemesRow: View {
     let store: SettingsStore
     @State private var draft = ""
     @State private var validationMessage: String?
+    @Environment(\.settingsTheme) private var theme
 
     private var schemes: [String] { SettingList.elements(item.value) }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            LabeledContent {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 16) {
+                RowLabel(item: item)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 HStack(spacing: 8) {
-                    TextField("e.g. vscode", text: $draft)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 170)
-                        .onSubmit { addDraft() }
-                        .onChange(of: draft) { _, _ in validationMessage = nil }
+                    ThemedInputField(
+                        placeholder: "e.g. vscode",
+                        text: $draft,
+                        width: 170,
+                        onSubmitAction: { addDraft() }
+                    )
+                    .onChange(of: draft) { _, _ in validationMessage = nil }
                     Button("Add") { addDraft() }
-                        .controlSize(.small)
+                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                         .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     ResetSlot(item: item, store: store)
                 }
-            } label: {
-                RowLabel(item: item)
             }
 
             if !schemes.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(schemes, id: \.self) { scheme in
-                            HStack(spacing: 4) {
+                            HStack(spacing: 5) {
                                 Text("\(scheme):")
                                     .font(.caption.monospaced())
+                                    .foregroundStyle(theme.primaryText)
                                 Button {
                                     store.commit(item.key, TrustedURLSchemeList.removing(scheme, from: schemes))
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(theme.secondaryText)
                                 }
-                                .buttonStyle(.borderless)
+                                .buttonStyle(.plain)
                                 .help("Remove \(scheme):// from trusted schemes")
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.primary.opacity(0.08), in: Capsule())
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(theme.controlFill, in: Capsule())
+                            .overlay(Capsule().strokeBorder(theme.cardBorder, lineWidth: 0.75))
                         }
                     }
                     .padding(.vertical, 2)
@@ -955,7 +1579,7 @@ private struct TrustedURLSchemesRow: View {
             if let validationMessage {
                 Text(validationMessage)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(theme.danger)
             }
         }
     }
@@ -975,61 +1599,59 @@ private struct TrustedURLSchemesRow: View {
     }
 }
 
-/// The theme's light or dark row: a menu of the installed themes, and Other… for a file.
+/// The theme's light or dark row: a searchable `LazyVStack` picker button with mini color swatch.
 private struct ThemeRow: View {
     enum Slot { case light, dark }
 
     let item: SettingItem
     let store: SettingsStore
     let slot: Slot
+    @Environment(\.settingsTheme) private var theme
 
     private var spec: (light: String, dark: String) { ColorThemeSpec.parse(item.text) }
     private var current: String { slot == .light ? spec.light : spec.dark }
-    private var names: [String] { SessionManager.shared.config.themes.map(\.name) }
+    private var choices: [ThemeChoice] { SessionManager.shared.config.themes }
 
     var body: some View {
-        LabeledContent {
-            HStack(spacing: 8) {
-                Menu {
-                    let choices = names.contains(current) ? names : names + [current]
-                    ForEach(choices, id: \.self) { name in
-                        Button {
-                            choose(name)
-                        } label: {
-                            if name == current {
-                                Label(displayName(name), systemImage: "checkmark")
-                            } else {
-                                Text(displayName(name))
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("Other\u{2026}") {
-                        if let path = store.chooseThemeFile() { choose(path) }
-                    }
-                } label: {
-                    Text(displayName(current))
-                }
-                .fixedSize()
-            }
-            .frame(width: 230, alignment: .trailing)
-            if slot == .light {
-                ResetSlot(item: item, store: store)
-            } else {
-                Color.clear.frame(width: 16)
-            }
-        } label: {
+        HStack(spacing: 16) {
             Group {
                 if slot == .light {
                     RowLabel(item: item, title: "Light")
                 } else {
-                    Text("Dark")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dark")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(theme.primaryText)
+                        Text("Theme used when macOS or Thurm is in dark appearance.")
+                            .font(.caption)
+                            .foregroundStyle(theme.secondaryText)
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture {
                 if !store.query.isEmpty {
                     store.selectSearchResult(item)
+                }
+            }
+
+            HStack(spacing: 8) {
+                ThemePickerButton(
+                    currentName: current,
+                    choices: choices,
+                    onSelect: { choose($0) },
+                    onChooseFile: {
+                        if let path = store.chooseThemeFile() { choose(path) }
+                    },
+                    minWidth: 210
+                )
+                .frame(width: 240, alignment: .trailing)
+
+                if slot == .light {
+                    ResetSlot(item: item, store: store)
+                } else {
+                    Color.clear.frame(width: 20)
                 }
             }
         }
@@ -1041,38 +1663,38 @@ private struct ThemeRow: View {
             : ColorThemeSpec.encode(light: spec.light, dark: name)
         store.commit(item.key, encoded)
     }
-
-    private func displayName(_ name: String) -> String {
-        name.contains("/") ? URL(fileURLWithPath: name).deletingPathExtension().lastPathComponent : name
-    }
 }
 
 /// Opens the interactive in-app live Theme Tweaker directly from Settings › Appearance › Theme.
 private struct CustomizeThemeButtonRow: View {
     let item: SettingItem
     let store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
-        LabeledContent {
-            HStack(spacing: 8) {
-                Button("Customize Theme\u{2026}") {
-                    ThemeTweakerWindowController.shared.show()
-                }
-                .controlSize(.small)
-                Color.clear.frame(width: 16)
-            }
-        } label: {
+        HStack(spacing: 16) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Custom Theme")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(theme.primaryText)
                 Text("Tweak palette, cursor, and selection colors live and save as TOML.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
             .onTapGesture {
                 if !store.query.isEmpty {
                     store.selectSearchResult(item)
                 }
+            }
+
+            HStack(spacing: 8) {
+                Button("Customize Theme\u{2026}") {
+                    ThemeTweakerWindowController.shared.show()
+                }
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                Color.clear.frame(width: 20)
             }
         }
     }
@@ -1082,24 +1704,32 @@ private struct CustomizeThemeButtonRow: View {
 private struct NotificationMatrix: View {
     let items: [SettingItem]
     let store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     private var states: [String] { unique(items.compactMap(\.row)) }
     private var columns: [String] { unique(items.compactMap(\.column)) }
 
     var body: some View {
-        Grid(alignment: .center, horizontalSpacing: 20, verticalSpacing: 12) {
+        Grid(alignment: .center, horizontalSpacing: 20, verticalSpacing: 10) {
             GridRow {
-                Text("")
+                Text("STATE")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(theme.tertiaryText)
+                    .gridColumnAlignment(.leading)
                 ForEach(columns, id: \.self) { column in
-                    Text(columnTitle(column))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(columnTitle(column).uppercased())
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(theme.tertiaryText)
                 }
-                Color.clear.frame(width: 16)
+                Color.clear.frame(width: 20)
             }
             ForEach(states, id: \.self) { state in
+                ThemedHairline()
+                    .gridCellColumns(columns.count + 2)
                 GridRow {
                     Text(stateTitle(state))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(theme.primaryText)
                         .gridColumnAlignment(.leading)
                     ForEach(columns, id: \.self) { column in
                         cell(state: state, column: column)
@@ -1107,12 +1737,12 @@ private struct NotificationMatrix: View {
                     if items.contains(where: { $0.row == state && $0.isOverridden }) {
                         ResetState(key: "notifications.\(state)", store: store)
                     } else {
-                        Color.clear.frame(width: 16)
+                        Color.clear.frame(width: 20)
                     }
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
     }
 
     @ViewBuilder private func cell(state: String, column: String) -> some View {
@@ -1150,26 +1780,31 @@ private struct NotificationMatrix: View {
 private struct ResetState: View {
     let key: String
     let store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         Button {
             store.commit(key, NSNull())
         } label: {
             Image(systemName: "arrow.uturn.backward")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.secondaryText)
+                .frame(width: 20, height: 20)
+                .background(theme.controlFill, in: Circle())
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
         .help("Reset this state to the config.toml or default values")
     }
 }
 
-/// A notification sound: the default, none, or a sound of the system or the user.
+/// A notification sound: the default, none, or an async-cached sound of the system or user.
 private struct SoundPicker: View {
     let item: SettingItem
-    let store: SettingsStore
-    private static let sounds = SystemSounds.names()
+    @ObservedObject var store: SettingsStore
 
     var body: some View {
-        let known = ["default", "none"] + Self.sounds
+        let sounds = store.systemSounds
+        let known = ["default", "none"] + sounds
         return Picker("", selection: Binding(
             get: { item.text },
             set: { store.commit(item.key, $0) }
@@ -1179,15 +1814,22 @@ private struct SoundPicker: View {
             if !known.contains(item.text) {
                 Text(item.text).tag(item.text)
             }
-            Divider()
-            ForEach(Self.sounds, id: \.self) { sound in
-                Text(sound).tag(sound)
+            if !sounds.isEmpty {
+                Divider()
+                ForEach(sounds, id: \.self) { sound in
+                    Text(sound).tag(sound)
+                }
             }
         }
         .labelsHidden()
         .fixedSize()
+        .onAppear {
+            store.loadSystemSoundsIfNeeded()
+        }
     }
 }
+
+// MARK: - Helpers
 
 private func numericValue(_ value: Any?) -> Double? {
     if let whole = value as? Int { return Double(whole) }
@@ -1207,34 +1849,4 @@ private func hexString(_ color: NSColor) -> String {
 
 private func hexString(_ rgb: (red: Int, green: Int, blue: Int)) -> String {
     HexColor.format(red: rgb.red, green: rgb.green, blue: rgb.blue)
-}
-
-/// The font families of this Mac: the monospaced ones first.
-@MainActor
-private enum FontFamilies {
-    static let all: (monospaced: [String], other: [String]) = {
-        var monospaced: [String] = []
-        var other: [String] = []
-        for family in NSFontManager.shared.availableFontFamilies {
-            let face = NSFontManager.shared.availableMembers(ofFontFamily: family)?.first?.first as? String
-            if let face, NSFont(name: face, size: 12)?.isFixedPitch == true {
-                monospaced.append(family)
-            } else {
-                other.append(family)
-            }
-        }
-        return (monospaced, other)
-    }()
-
-    /// The style names of a family's upright faces ("Semi-Condensed", "Bold Semi-Condensed").
-    static func styles(of family: String) -> [String] {
-        let members = NSFontManager.shared.availableMembers(ofFontFamily: family) ?? []
-        return members.compactMap { member in
-            guard member.count > 3, let style = member[1] as? String,
-                  let traits = (member[3] as? NSNumber).map({ NSFontTraitMask(rawValue: $0.uintValue) }),
-                  !traits.contains(.italicFontMask)
-            else { return nil }
-            return style
-        }
-    }
 }

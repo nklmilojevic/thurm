@@ -9,30 +9,47 @@ struct RemoteHostRows: View {
     let item: SettingItem
     @ObservedObject var store: SettingsStore
     @ObservedObject private var remotes = RemoteHosts.shared
+    @Environment(\.settingsTheme) private var theme
 
     private var hosts: [RemoteHostEntry] { RemoteHostEntry.entries(item.value) }
     private var readOnly: Bool { store.doc?.configReadOnly == true }
 
     var body: some View {
-        if item.isOverridden {
-            OverlayHostsNote(item: item, store: store)
-        }
-        if hosts.isEmpty {
-            Text("No hosts yet. Add Host\u{2026} connects to one over ssh or Tailscale.")
-                .foregroundStyle(.secondary)
-        }
-        ForEach(hosts) { host in
-            HostRow(host: host, remotes: remotes)
-        }
-        HStack {
-            if readOnly && !item.isOverridden {
-                Text("config.toml is managed by another tool: hosts added here go in settings.toml.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 0) {
+            if item.isOverridden {
+                OverlayHostsNote(item: item, store: store)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 11)
+                ThemedHairline()
             }
-            Spacer()
-            Button("Pair iPhone\u{2026}") { remotes.sheet = .pairPhone }
-            Button("Add Host\u{2026}") { remotes.sheet = .add }
+            if hosts.isEmpty {
+                Text("No hosts yet. Add Host\u{2026} connects to one over ssh or Tailscale.")
+                    .foregroundStyle(theme.secondaryText)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
+                ThemedHairline()
+            } else {
+                ForEach(hosts) { host in
+                    HostRow(host: host, remotes: remotes)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 11)
+                    ThemedHairline()
+                }
+            }
+            HStack(spacing: 10) {
+                if readOnly && !item.isOverridden {
+                    Text("config.toml is managed by another tool: hosts added here go in settings.toml.")
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryText)
+                }
+                Spacer()
+                Button("Pair iPhone\u{2026}") { remotes.sheet = .pairPhone }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                Button("Add Host\u{2026}") { remotes.sheet = .add }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
         }
     }
 }
@@ -45,16 +62,20 @@ extension View {
 }
 
 private struct RemoteHostSheets: ViewModifier {
-    let store: SettingsStore
+    @ObservedObject var store: SettingsStore
     @ObservedObject private var remotes = RemoteHosts.shared
 
     func body(content: Content) -> some View {
         content.sheet(item: $remotes.sheet) { sheet in
-            switch sheet {
-            case .add: AddHostSheet(remotes: remotes)
-            case .details(let host): HostDetails(name: host, store: store, remotes: remotes)
-            case .pairPhone: PairPhoneSheet(remotes: remotes)
+            Group {
+                switch sheet {
+                case .add: AddHostSheet(remotes: remotes)
+                case .details(let host): HostDetails(name: host, store: store, remotes: remotes)
+                case .pairPhone: PairPhoneSheet(remotes: remotes)
+                }
             }
+            .environment(\.settingsTheme, store.theme)
+            .preferredColorScheme(store.theme.colorScheme)
         }
     }
 }
@@ -63,16 +84,18 @@ private struct RemoteHostSheets: ViewModifier {
 private struct OverlayHostsNote: View {
     let item: SettingItem
     let store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         HStack(spacing: 8) {
             Image(systemName: "info.circle")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.info)
             Text("These hosts are in settings.toml, in place of config.toml's: Reset to go back to those.")
                 .font(.callout)
+                .foregroundStyle(theme.primaryText)
             Spacer(minLength: 8)
             Button("Edit in settings.toml\u{2026}") { store.editTable(item) }
-                .controlSize(.small)
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             ResetSlot(item: item, store: store)
         }
     }
@@ -82,28 +105,33 @@ private struct OverlayHostsNote: View {
 private struct HostRow: View {
     let host: RemoteHostEntry
     @ObservedObject var remotes: RemoteHosts
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
-        LabeledContent {
-            HStack(spacing: 10) {
-                Text(RemoteHostState.label(host.name, busy: remotes.busy[host.name]))
-                    .foregroundStyle(.secondary)
-                Button("Details\u{2026}") { remotes.showDetails(host.name) }
-            }
-        } label: {
+        HStack(spacing: 12) {
             HStack(spacing: 10) {
                 StatusDot(host: host.name)
                 Image(systemName: RemoteIcon.symbol(for: host.icon))
                     .font(.system(size: 14))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
                     .frame(width: 20)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(host.name)
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(theme.primaryText)
                     Text(host.target.isEmpty ? host.tailnet ?? "" : host.target)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryText)
                         .lineLimit(1)
                 }
+            }
+            Spacer(minLength: 12)
+            HStack(spacing: 10) {
+                Text(RemoteHostState.label(host.name, busy: remotes.busy[host.name]))
+                    .font(.callout)
+                    .foregroundStyle(theme.secondaryText)
+                Button("Details\u{2026}") { remotes.showDetails(host.name) }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             }
         }
     }
@@ -146,6 +174,7 @@ private struct HostDetails: View {
     let name: HostId
     @ObservedObject var store: SettingsStore
     @ObservedObject var remotes: RemoteHosts
+    @Environment(\.settingsTheme) private var theme
     @State private var target = ""
     @State private var tailnet = ""
     @State private var failure: String?
@@ -164,13 +193,14 @@ private struct HostDetails: View {
                 StatusDot(host: name)
                 Image(systemName: RemoteIcon.symbol(for: host?.icon))
                     .font(.system(size: 20, weight: .medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
                     .frame(width: 26)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(name)
                         .font(.title2.weight(.semibold))
+                        .foregroundStyle(theme.primaryText)
                     Text(RemoteHostState.label(name, busy: remotes.busy[name]))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryText)
                 }
                 Spacer()
             }
@@ -287,20 +317,26 @@ private struct HostDetails: View {
                 }
             }
             .formStyle(.grouped)
-            Divider()
+            .scrollContentBackground(.hidden)
+            ThemedHairline()
             HStack {
                 Button("Remove Host\u{2026}", role: .destructive) { confirmingRemove = true }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .destructive))
                     .disabled(host == nil)
                 Spacer()
                 Button("Reconnect") { remotes.retry(name) }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                     .disabled(remotes.busy[name] != nil)
                 Button("Check Again") { remotes.recheck(name) }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                     .disabled(remotes.checking.contains(name) || remotes.fixing[name] != nil)
                 Button("Done") { remotes.sheet = nil }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
                     .keyboardShortcut(.defaultAction)
             }
             .padding(16)
         }
+        .background(theme.windowBackground)
         .frame(width: 620, height: 640)
         .onAppear {
             target = host?.target ?? ""
@@ -378,6 +414,7 @@ private struct HostDetails: View {
 private struct RemoteIconPicker: View {
     let selected: String?
     let onSelect: (String) -> Void
+    @Environment(\.settingsTheme) private var theme
 
     private static let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 6)
 
@@ -403,14 +440,14 @@ private struct RemoteIconPicker: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)
                         .padding(.horizontal, 4)
-                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .foregroundStyle(isSelected ? theme.accent : theme.primaryText)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(isSelected ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.04))
+                                .fill(isSelected ? theme.accentSoft : theme.controlFill)
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                                .strokeBorder(isSelected ? theme.accent : theme.cardBorder, lineWidth: isSelected ? 1.5 : 0.75)
                         )
                         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                     }
@@ -423,10 +460,10 @@ private struct RemoteIconPicker: View {
             if activePreset == nil, let custom = selected {
                 HStack(spacing: 6) {
                     Image(systemName: RemoteIcon.symbol(for: custom))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryText)
                     Text("Custom icon from config: \(custom)")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryText)
                 }
             }
         }
@@ -440,6 +477,7 @@ private struct CheckRow: View {
     let host: HostId
     let check: [String: Any]
     @ObservedObject var remotes: RemoteHosts
+    @Environment(\.settingsTheme) private var theme
 
     private var id: String { jsonString(check["id"]) ?? "" }
     private var title: String { jsonString(check["title"]) ?? id }
@@ -453,11 +491,11 @@ private struct CheckRow: View {
                 .foregroundStyle(color)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .foregroundStyle(state == "skip" ? .secondary : .primary)
+                    .foregroundStyle(state == "skip" ? theme.secondaryText : theme.primaryText)
                 if let detail = jsonString(check["detail"]), !detail.isEmpty {
                     Text(detail)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryText)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -470,6 +508,7 @@ private struct CheckRow: View {
     @ViewBuilder private var buttons: some View {
         if remotes.fixing[host] == id {
             Button("Fixing\u{2026}") {}
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                 .disabled(true)
         } else if state == "fail" || state == "warn" {
             if let fix, let label = jsonString(fix["label"]) {
@@ -477,12 +516,14 @@ private struct CheckRow: View {
                     remotes.runFix(host, id: id, title: title, confirm: jsonString(fix["confirm"]),
                                    terminal: terminal)
                 }
+                .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
                 .disabled(remotes.fixing[host] != nil)
             }
             if let terminal {
                 Button(fix == nil ? "Run in a Tab\u{2026}" : "In a Tab\u{2026}") {
                     remotes.runInTab(host, script: terminal, title: title)
                 }
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             }
         }
     }
@@ -498,10 +539,10 @@ private struct CheckRow: View {
 
     private var color: Color {
         switch state {
-        case "ok": return .green
-        case "warn": return .orange
-        case "fail": return .red
-        default: return .secondary
+        case "ok": return theme.success
+        case "warn": return theme.warning
+        case "fail": return theme.danger
+        default: return theme.secondaryText
         }
     }
 }
@@ -530,6 +571,7 @@ enum HostNameSuggestion {
 @MainActor
 private struct AddHostSheet: View {
     @ObservedObject var remotes: RemoteHosts
+    @Environment(\.settingsTheme) private var theme
     @State private var name = ""
     @State private var address = ""
     @State private var failure: String?
@@ -547,12 +589,13 @@ private struct AddHostSheet: View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Add a Host")
                 .font(.headline)
+                .foregroundStyle(theme.primaryText)
             Text("The address says how Thurm connects. user@host, an SSH Host alias or ssh://user@host:port "
                 + "connect with the system ssh: the host needs a key that works without a prompt (an agent is "
                 + "fine). A name ending in .ts.net, or a wss:// or ws://address:port address, reaches Thurm on the "
                 + "host over your tailnet (thurm tailscale on there), with no ssh.")
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
             Form {
                 TextField("Address", text: $address,
@@ -565,11 +608,12 @@ private struct AddHostSheet: View {
                 Label {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(failure)
+                            .foregroundStyle(theme.primaryText)
                             .fixedSize(horizontal: false, vertical: true)
                         if let failureDetail {
                             Text(failureDetail)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(theme.secondaryText)
                                 .lineLimit(4)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -577,7 +621,7 @@ private struct AddHostSheet: View {
                     .textSelection(.enabled)
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(theme.warning)
                 }
                 .font(.callout)
             }
@@ -586,18 +630,21 @@ private struct AddHostSheet: View {
                     ProgressView()
                         .controlSize(.small)
                     Text("Connecting to \(trimmedAddress)\u{2026}")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryText)
                 }
                 Spacer()
                 Button("Cancel") { remotes.sheet = nil }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                     .keyboardShortcut(.cancelAction)
                 Button("Add", action: add)
+                    .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
                     .keyboardShortcut(.defaultAction)
                     .disabled(connecting || effectiveName.isEmpty || trimmedAddress.isEmpty)
             }
         }
         .padding(20)
         .frame(width: 480)
+        .background(theme.windowBackground)
     }
 
     private func add() {

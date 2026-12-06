@@ -1,0 +1,352 @@
+import AppKit
+import SwiftUI
+
+/// Dynamic, WCAG-checked theme tokens for the macOS Settings and Theme Tweaker windows,
+/// derived from the active terminal `Theme` / `ChromeColors` without touching shared iOS files.
+struct SettingsTheme: Equatable, Sendable {
+    let isDark: Bool
+    let displayP3: Bool
+
+    let windowBackgroundRGBA: ChromeRGBA
+    let sidebarBackgroundRGBA: ChromeRGBA
+    let cardBackgroundRGBA: ChromeRGBA
+    let cardBorderRGBA: ChromeRGBA
+    let rowDividerRGBA: ChromeRGBA
+    let sidebarSelectionFillRGBA: ChromeRGBA
+    let sidebarSelectionStrokeRGBA: ChromeRGBA
+    let sidebarHoverFillRGBA: ChromeRGBA
+    let controlFillRGBA: ChromeRGBA
+    let controlHoverFillRGBA: ChromeRGBA
+    let inputBackgroundRGBA: ChromeRGBA
+    let inputBorderRGBA: ChromeRGBA
+    let primaryTextRGBA: ChromeRGBA
+    let secondaryTextRGBA: ChromeRGBA
+    let tertiaryTextRGBA: ChromeRGBA
+    let accentRGBA: ChromeRGBA
+    let accentSoftRGBA: ChromeRGBA
+    let accentTextRGBA: ChromeRGBA
+    let spotlightFillRGBA: ChromeRGBA
+    let spotlightStrokeRGBA: ChromeRGBA
+    let dangerRGBA: ChromeRGBA
+    let warningRGBA: ChromeRGBA
+    let successRGBA: ChromeRGBA
+    let infoRGBA: ChromeRGBA
+    let overridePillBgRGBA: ChromeRGBA
+    let overridePillFgRGBA: ChromeRGBA
+
+    // MARK: - SwiftUI Colors
+
+    var windowBackground: Color { Self.swiftUIColor(windowBackgroundRGBA, p3: displayP3) }
+    var sidebarBackground: Color { Self.swiftUIColor(sidebarBackgroundRGBA, p3: displayP3) }
+    var cardBackground: Color { Self.swiftUIColor(cardBackgroundRGBA, p3: displayP3) }
+    var cardBorder: Color { Self.swiftUIColor(cardBorderRGBA, p3: displayP3) }
+    var rowDivider: Color { Self.swiftUIColor(rowDividerRGBA, p3: displayP3) }
+    var sidebarSelectionFill: Color { Self.swiftUIColor(sidebarSelectionFillRGBA, p3: displayP3) }
+    var sidebarSelectionStroke: Color { Self.swiftUIColor(sidebarSelectionStrokeRGBA, p3: displayP3) }
+    var sidebarHoverFill: Color { Self.swiftUIColor(sidebarHoverFillRGBA, p3: displayP3) }
+    var controlFill: Color { Self.swiftUIColor(controlFillRGBA, p3: displayP3) }
+    var controlHoverFill: Color { Self.swiftUIColor(controlHoverFillRGBA, p3: displayP3) }
+    var inputBackground: Color { Self.swiftUIColor(inputBackgroundRGBA, p3: displayP3) }
+    var inputBorder: Color { Self.swiftUIColor(inputBorderRGBA, p3: displayP3) }
+    var primaryText: Color { Self.swiftUIColor(primaryTextRGBA, p3: displayP3) }
+    var secondaryText: Color { Self.swiftUIColor(secondaryTextRGBA, p3: displayP3) }
+    var tertiaryText: Color { Self.swiftUIColor(tertiaryTextRGBA, p3: displayP3) }
+    var accent: Color { Self.swiftUIColor(accentRGBA, p3: displayP3) }
+    var accentSoft: Color { Self.swiftUIColor(accentSoftRGBA, p3: displayP3) }
+    var accentText: Color { Self.swiftUIColor(accentTextRGBA, p3: displayP3) }
+    var spotlightFill: Color { Self.swiftUIColor(spotlightFillRGBA, p3: displayP3) }
+    var spotlightStroke: Color { Self.swiftUIColor(spotlightStrokeRGBA, p3: displayP3) }
+    var danger: Color { Self.swiftUIColor(dangerRGBA, p3: displayP3) }
+    var warning: Color { Self.swiftUIColor(warningRGBA, p3: displayP3) }
+    var success: Color { Self.swiftUIColor(successRGBA, p3: displayP3) }
+    var info: Color { Self.swiftUIColor(infoRGBA, p3: displayP3) }
+    var overridePillBg: Color { Self.swiftUIColor(overridePillBgRGBA, p3: displayP3) }
+    var overridePillFg: Color { Self.swiftUIColor(overridePillFgRGBA, p3: displayP3) }
+
+    // MARK: - AppKit Appearance & Colors
+
+    @MainActor
+    var nsAppearance: NSAppearance? {
+        NSAppearance(named: isDark ? .darkAqua : .aqua)
+    }
+
+    @MainActor
+    var colorScheme: ColorScheme {
+        isDark ? .dark : .light
+    }
+
+    @MainActor
+    var windowBackgroundNS: NSColor {
+        Self.nsColor(windowBackgroundRGBA, p3: displayP3)
+    }
+
+    @MainActor
+    var sidebarBackgroundNS: NSColor {
+        Self.nsColor(sidebarBackgroundRGBA, p3: displayP3)
+    }
+
+    @MainActor
+    func apply(to window: NSWindow?) {
+        guard let window else { return }
+        window.appearance = nsAppearance
+        window.backgroundColor = windowBackgroundNS
+        window.titlebarAppearsTransparent = true
+    }
+
+    static func swiftUIColor(_ c: ChromeRGBA, p3: Bool) -> Color {
+        Color(p3 ? .displayP3 : .sRGB, red: c.red, green: c.green, blue: c.blue, opacity: c.alpha)
+    }
+
+    @MainActor
+    static func nsColor(_ c: ChromeRGBA, p3: Bool) -> NSColor {
+        if p3 {
+            return NSColor(displayP3Red: c.red, green: c.green, blue: c.blue, alpha: c.alpha)
+        }
+        return NSColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: c.alpha)
+    }
+
+    // MARK: - Derivation
+
+    static func from(theme: Theme, displayP3: Bool = false) -> SettingsTheme {
+        let isDark = theme.isDark
+        let chrome = ChromeColors(
+            background: theme.background,
+            foreground: theme.foreground,
+            cursor: theme.cursor,
+            palette: theme.palette,
+            isDark: isDark,
+            p3: displayP3
+        )
+
+        let windowBg = chrome.canvas
+        let sidebarBg = chrome.surface
+
+        let rawFg = chrome.contentPrimary
+        let safeBaseFg = ensureContrast(rawFg, against: [windowBg, sidebarBg], minimum: 4.5, p3: displayP3)
+
+        let cardBg: ChromeRGBA
+        if isDark {
+            cardBg = windowBg.mixed(0.055, with: safeBaseFg)
+        } else if relativeLuminance(windowBg, p3: displayP3) > 0.92 {
+            // Very bright canvases (e.g. #FFFFFF) step down slightly so cards stay distinct.
+            cardBg = windowBg.mixed(0.032, with: ChromeRGBA(0x000000))
+        } else {
+            cardBg = ChromeColors.raised(theme.background, isDark: false, p3: displayP3)
+        }
+
+        let primaryText = ensureContrast(
+            rawFg,
+            against: [windowBg, cardBg, sidebarBg],
+            minimum: 4.5,
+            p3: displayP3
+        )
+
+        let secondaryMix = primaryText.mixed(isDark ? 0.36 : 0.38, with: cardBg)
+        let secondaryText = ensureContrast(
+            secondaryMix,
+            against: [windowBg, cardBg, sidebarBg],
+            minimum: 3.4,
+            p3: displayP3
+        )
+
+        let tertiaryMix = primaryText.mixed(isDark ? 0.54 : 0.56, with: cardBg)
+        let tertiaryText = ensureContrast(
+            tertiaryMix,
+            against: [windowBg, cardBg, sidebarBg],
+            minimum: 2.4,
+            p3: displayP3
+        )
+
+        let rawAccent = chrome.accent ?? ChromeRGBA(isDark ? 0x61AFEF : 0x0969DA)
+        let accent = ensureContrast(
+            rawAccent,
+            against: [windowBg, cardBg, sidebarBg],
+            minimum: 4.5,
+            p3: displayP3
+        )
+        let accentSoft = accent.withAlpha(isDark ? 0.18 : 0.13)
+        let accentText = contrastingText(on: accent, p3: displayP3)
+
+        let overridePillBgComposited = cardBg.mixed(isDark ? 0.16 : 0.12, with: accent)
+        let overridePillBg = accent.withAlpha(isDark ? 0.16 : 0.12)
+        let overridePillFg = ensureContrast(
+            accent,
+            against: [overridePillBgComposited, cardBg],
+            minimum: 4.5,
+            p3: displayP3
+        )
+
+        let cardBorder = primaryText.withAlpha(isDark ? 0.11 : 0.12)
+        let rowDivider = primaryText.withAlpha(isDark ? 0.08 : 0.08)
+
+        let selectionFill = isDark
+            ? chrome.selected
+            : sidebarBg.mixed(0.75, with: ChromeRGBA(0xFFFFFF))
+        let selectionStroke = isDark
+            ? chrome.selectedStroke
+            : primaryText.withAlpha(0.14)
+        let sidebarHover = primaryText.withAlpha(isDark ? 0.065 : 0.055)
+
+        let controlFill = primaryText.withAlpha(isDark ? 0.07 : 0.05)
+        let controlHoverFill = primaryText.withAlpha(isDark ? 0.12 : 0.09)
+
+        let inputBg = isDark
+            ? cardBg.mixed(0.45, with: sidebarBg)
+            : cardBg.mixed(0.65, with: ChromeRGBA(0xFFFFFF))
+        let inputBorder = primaryText.withAlpha(isDark ? 0.16 : 0.17)
+
+        let danger = ensureContrast(
+            chrome.danger ?? ChromeRGBA(isDark ? 0xF38BA8 : 0xCF222E),
+            against: [cardBg, windowBg],
+            minimum: 4.5,
+            p3: displayP3
+        )
+        let warning = ensureContrast(
+            chrome.warning ?? ChromeRGBA(isDark ? 0xF9E2AF : 0x9A6700),
+            against: [cardBg, windowBg],
+            minimum: 4.5,
+            p3: displayP3
+        )
+        let success = ensureContrast(
+            chrome.success ?? ChromeRGBA(isDark ? 0xA6E3A1 : 0x1A7F37),
+            against: [cardBg, windowBg],
+            minimum: 4.5,
+            p3: displayP3
+        )
+        let info = ensureContrast(
+            chrome.info ?? ChromeRGBA(isDark ? 0x89B4FA : 0x0969DA),
+            against: [cardBg, windowBg],
+            minimum: 4.5,
+            p3: displayP3
+        )
+
+        return SettingsTheme(
+            isDark: isDark,
+            displayP3: displayP3,
+            windowBackgroundRGBA: windowBg,
+            sidebarBackgroundRGBA: sidebarBg,
+            cardBackgroundRGBA: cardBg,
+            cardBorderRGBA: cardBorder,
+            rowDividerRGBA: rowDivider,
+            sidebarSelectionFillRGBA: selectionFill,
+            sidebarSelectionStrokeRGBA: selectionStroke,
+            sidebarHoverFillRGBA: sidebarHover,
+            controlFillRGBA: controlFill,
+            controlHoverFillRGBA: controlHoverFill,
+            inputBackgroundRGBA: inputBg,
+            inputBorderRGBA: inputBorder,
+            primaryTextRGBA: primaryText,
+            secondaryTextRGBA: secondaryText,
+            tertiaryTextRGBA: tertiaryText,
+            accentRGBA: accent,
+            accentSoftRGBA: accentSoft,
+            accentTextRGBA: accentText,
+            spotlightFillRGBA: accent.withAlpha(isDark ? 0.16 : 0.12),
+            spotlightStrokeRGBA: accent.withAlpha(0.85),
+            dangerRGBA: danger,
+            warningRGBA: warning,
+            successRGBA: success,
+            infoRGBA: info,
+            overridePillBgRGBA: overridePillBg,
+            overridePillFgRGBA: overridePillFg
+        )
+    }
+
+    // MARK: - WCAG Contrast Math
+
+    static func relativeLuminance(_ c: ChromeRGBA, p3: Bool = false) -> Double {
+        func linearize(_ v: Double) -> Double {
+            let x = min(1, max(0, v))
+            return x <= 0.04045 ? x / 12.92 : pow((x + 0.055) / 1.055, 2.4)
+        }
+        let r = linearize(c.red)
+        let g = linearize(c.green)
+        let b = linearize(c.blue)
+        return p3
+            ? 0.2290 * r + 0.6917 * g + 0.0793 * b
+            : 0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    static func contrastRatio(_ a: ChromeRGBA, _ b: ChromeRGBA, p3: Bool = false) -> Double {
+        let la = relativeLuminance(a, p3: p3)
+        let lb = relativeLuminance(b, p3: p3)
+        return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+    }
+
+    static func contrastingText(on background: ChromeRGBA, p3: Bool = false) -> ChromeRGBA {
+        let white = ChromeRGBA(0xFFFFFF)
+        let dark = ChromeRGBA(0x0B0D10)
+        return contrastRatio(white, background, p3: p3) >= contrastRatio(dark, background, p3: p3) ? white : dark
+    }
+
+    static func ensureContrast(
+        _ fg: ChromeRGBA,
+        against backgrounds: [ChromeRGBA],
+        minimum: Double = 4.5,
+        p3: Bool = false
+    ) -> ChromeRGBA {
+        let opaqueFg = fg.withAlpha(1)
+        func minContrast(_ candidate: ChromeRGBA) -> Double {
+            backgrounds.map { contrastRatio(candidate, $0.withAlpha(1), p3: p3) }.min() ?? 21.0
+        }
+        if minContrast(opaqueFg) >= minimum {
+            return opaqueFg
+        }
+
+        func bisect(toward target: ChromeRGBA) -> (color: ChromeRGBA, ratio: Double)? {
+            if minContrast(target) < minimum {
+                return nil
+            }
+            var lo = 0.0
+            var hi = 1.0
+            var best = target
+            for _ in 0..<18 {
+                let mid = (lo + hi) * 0.5
+                let candidate = opaqueFg.mixed(mid, with: target)
+                if minContrast(candidate) >= minimum {
+                    best = candidate
+                    hi = mid
+                } else {
+                    lo = mid
+                }
+            }
+            return (best, minContrast(best))
+        }
+
+        let white = ChromeRGBA(0xFFFFFF)
+        let black = ChromeRGBA(0x000000)
+        let avgBgLum = backgrounds.isEmpty
+            ? 0.5
+            : backgrounds.map { relativeLuminance($0, p3: p3) }.reduce(0, +) / Double(backgrounds.count)
+        let primaryTarget = avgBgLum < 0.5 ? white : black
+        let fallbackTarget = avgBgLum < 0.5 ? black : white
+
+        if let hit = bisect(toward: primaryTarget) {
+            return hit.color
+        }
+        if let hit = bisect(toward: fallbackTarget) {
+            return hit.color
+        }
+        return minContrast(white) >= minContrast(black) ? white : black
+    }
+}
+
+private struct SettingsThemeKey: EnvironmentKey {
+    static let defaultValue = SettingsTheme.from(theme: .fallback)
+}
+
+extension EnvironmentValues {
+    var settingsTheme: SettingsTheme {
+        get { self[SettingsThemeKey.self] }
+        set { self[SettingsThemeKey.self] = newValue }
+    }
+}
+
+@MainActor
+final class SettingsThemeBox: ObservableObject {
+    @Published var theme: SettingsTheme
+
+    init(theme: SettingsTheme) {
+        self.theme = theme
+    }
+}

@@ -127,36 +127,106 @@ struct SettingsDocument {
     /// Why `config.toml` does not load, if it does not.
     let error: String?
 
+    /// Precomputed caches so SwiftUI `body`, search, and sidebar redraws run in O(1) without
+    /// scanning or lowercasing on every render/keystroke.
+    private let settingsByKey: [String: SettingItem]
+    private let sectionLabelsById: [String: String]
+    /// The sections that have settings, in the window's order.
+    let populatedSections: [SettingSection]
+    /// Pre-split subgroups per section id.
+    let groupsBySection: [String: [SettingGroup]]
+    /// Sections that contain at least one override in `settings.toml`.
+    let overriddenSections: Set<String>
+    /// Number of overridden settings per section id.
+    let overriddenCountBySection: [String: Int]
+    private let searchIndex: [(item: SettingItem, haystack: String)]
+
     init?(json text: String) {
         guard let root = JSON.decode(text) as? [String: Any] else { return nil }
         configPath = jsonString(root["config_path"]) ?? ""
         overlayPath = jsonString(root["overlay_path"]) ?? ""
         configReadOnly = jsonBool(root["config_read_only"]) ?? false
         overlayExists = jsonBool(root["overlay_exists"]) ?? false
-        sections = (root["sections"] as? [[String: Any]] ?? []).compactMap { s in
+        let decodedSections: [SettingSection] = (root["sections"] as? [[String: Any]] ?? []).compactMap { s in
             guard let id = jsonString(s["id"]) else { return nil }
             return SettingSection(id: id, label: jsonString(s["label"]) ?? id)
         }
-        settings = (root["settings"] as? [[String: Any]] ?? []).compactMap(SettingItem.init(json:))
+        let decodedSettings = (root["settings"] as? [[String: Any]] ?? []).compactMap(SettingItem.init(json:))
+        sections = decodedSections
+        settings = decodedSettings
         warnings = root["warnings"] as? [String] ?? []
         error = jsonString(root["error"])
+
+        var byKey: [String: SettingItem] = [:]
+        byKey.reserveCapacity(decodedSettings.count)
+        var itemsBySection: [String: [SettingItem]] = [:]
+        var overriddenCounts: [String: Int] = [:]
+        for item in decodedSettings {
+            byKey[item.key] = item
+            itemsBySection[item.section, default: []].append(item)
+            if item.isOverridden {
+                overriddenCounts[item.section, default: 0] += 1
+            }
+        }
+        settingsByKey = byKey
+
+        var labelsById: [String: String] = [:]
+        labelsById.reserveCapacity(decodedSections.count)
+        for section in decodedSections {
+            labelsById[section.id] = section.label
+        }
+        sectionLabelsById = labelsById
+
+        populatedSections = decodedSections.filter { !(itemsBySection[$0.id]?.isEmpty ?? true) }
+
+        var splitGroups: [String: [SettingGroup]] = [:]
+        splitGroups.reserveCapacity(populatedSections.count)
+        for section in populatedSections {
+            splitGroups[section.id] = SettingGroups.split(itemsBySection[section.id] ?? [])
+        }
+        groupsBySection = splitGroups
+
+        overriddenCountBySection = overriddenCounts
+        overriddenSections = Set(overriddenCounts.keys)
+
+        searchIndex = decodedSettings.map { item in
+            let sectionLabel = labelsById[item.section] ?? item.section
+            let haystack = "\(item.label) \(item.key) \(item.doc) \(sectionLabel)".lowercased()
+            return (item: item, haystack: haystack)
+        }
+    }
+
+    func setting(forKey key: String) -> SettingItem? {
+        settingsByKey[key]
     }
 
     func label(ofSection id: String) -> String {
-        sections.first { $0.id == id }?.label ?? id
+        sectionLabelsById[id] ?? id
     }
 
-    /// The sections that have settings, in the window's order.
-    var populatedSections: [SettingSection] {
-        sections.filter { section in settings.contains { $0.section == section.id } }
+    /// Pre-split subgroups for `sectionId`, or `[]` if missing.
+    func groups(forSection sectionId: String) -> [SettingGroup] {
+        groupsBySection[sectionId] ?? []
     }
 
     /// The settings matching `query` (see `SettingsSearch`), grouped by section in order.
     func groups(matching query: String) -> [(section: SettingSection, items: [SettingItem])] {
-        let matches = SettingsSearch.matches(settings, query: query) { self.label(ofSection: $0) }
+        let words = query.lowercased().components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        let matches: [SettingItem]
+        if words.isEmpty {
+            matches = settings
+        } else {
+            matches = searchIndex.compactMap { entry in
+                words.allSatisfy { entry.haystack.contains($0) } ? entry.item : nil
+            }
+        }
+        var bySection: [String: [SettingItem]] = [:]
+        for item in matches {
+            bySection[item.section, default: []].append(item)
+        }
         return populatedSections.compactMap { section in
-            let items = matches.filter { $0.section == section.id }
-            return items.isEmpty ? nil : (section: section, items: items)
+            guard let items = bySection[section.id], !items.isEmpty else { return nil }
+            return (section: section, items: items)
         }
     }
 

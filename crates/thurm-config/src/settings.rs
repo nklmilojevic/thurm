@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::{Value as Json, json};
 use toml::{Table, Value};
@@ -56,6 +57,7 @@ impl Kind {
 }
 
 /// One option of the config file.
+#[derive(Clone, Debug)]
 pub struct Setting {
     pub key: String,
     pub label: String,
@@ -584,26 +586,59 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
 
 /// Every option the window shows.
 pub fn schema() -> Vec<Setting> {
-    let mut out = Vec::new();
-    for (key, label, kind) in OPTIONS {
-        out.push(Setting {
-            key: key.to_string(),
-            label: label.to_string(),
-            kind: *kind,
-        });
-        if *key == "notifications.bell_badge" {
-            for (state, state_label) in NOTICE_STATES {
-                for (field, field_label, kind) in NOTICE_FIELDS {
-                    out.push(Setting {
-                        key: format!("notifications.{state}.{field}"),
-                        label: format!("{state_label}: {field_label}"),
-                        kind: *kind,
-                    });
+    cached_schema().to_vec()
+}
+
+fn cached_schema() -> &'static [Setting] {
+    static SCHEMA: OnceLock<Vec<Setting>> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        let mut out = Vec::new();
+        for (key, label, kind) in OPTIONS {
+            out.push(Setting {
+                key: (*key).to_owned(),
+                label: (*label).to_owned(),
+                kind: *kind,
+            });
+            if *key == "notifications.bell_badge" {
+                for (state, state_label) in NOTICE_STATES {
+                    for (field, field_label, kind) in NOTICE_FIELDS {
+                        out.push(Setting {
+                            key: format!("notifications.{state}.{field}"),
+                            label: format!("{state_label}: {field_label}"),
+                            kind: *kind,
+                        });
+                    }
                 }
             }
         }
-    }
-    out
+        out
+    })
+}
+
+fn cached_default_docs() -> &'static BTreeMap<String, String> {
+    static DOCS: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+    DOCS.get_or_init(|| scan(DEFAULT_CONFIG_TOML).docs)
+}
+
+fn cached_default_config_json() -> &'static Json {
+    static DEFAULTS: OnceLock<Json> = OnceLock::new();
+    DEFAULTS.get_or_init(|| serde_json::to_value(Config::default()).unwrap_or(Json::Null))
+}
+
+fn matches_overlay_key(applied_key: &str, setting_key: &str) -> bool {
+    applied_key == setting_key
+        || (applied_key.starts_with(setting_key)
+            && applied_key.as_bytes().get(setting_key.len()) == Some(&b'.'))
+        || (setting_key.starts_with(applied_key)
+            && setting_key.as_bytes().get(applied_key.len()) == Some(&b'.'))
+}
+
+fn warning_for_setting<'a>(warnings: &'a [String], key: &str) -> Option<&'a String> {
+    warnings.iter().find(|w| {
+        w.strip_prefix("settings.toml: ")
+            .and_then(|rest| rest.strip_prefix(key))
+            .is_some_and(|rest| rest.starts_with(' '))
+    })
 }
 
 /// The window's view of the config at `config`: every setting with its value, default, where
@@ -613,7 +648,7 @@ pub fn view_at(config: &Path) -> Json {
     let overlay_path = overlay::path_beside(config);
     let base_text = std::fs::read_to_string(config).unwrap_or_default();
     let overlay_text = overlay::read(&overlay_path).unwrap_or_default();
-    let defaults = serde_json::to_value(Config::default()).unwrap_or(Json::Null);
+    let defaults = cached_default_config_json();
     let (cfg, warnings, error) = match Config::load_with_warnings_from(config) {
         Ok((cfg, warnings)) => (
             serde_json::to_value(&cfg).unwrap_or(Json::Null),
@@ -629,21 +664,14 @@ pub fn view_at(config: &Path) -> Json {
     let applied = overlay::merge(&base_text, &overlay_text)
         .map(|merged| merged.applied)
         .unwrap_or_default();
-    let docs = scan(DEFAULT_CONFIG_TOML).docs;
-    let settings: Vec<Json> = schema()
+    let docs = cached_default_docs();
+    let settings: Vec<Json> = cached_schema()
         .iter()
         .map(|s| {
             let path: Vec<&str> = s.key.split('.').collect();
-            let warning = warnings
-                .iter()
-                .find(|w| w.starts_with(&format!("settings.toml: {} ", s.key)))
-                .cloned();
+            let warning = warning_for_setting(&warnings, &s.key).cloned();
             // A whole notification row in the overlay also sets each of its cells.
-            let from_overlay = applied.iter().any(|a| {
-                *a == s.key
-                    || a.starts_with(&format!("{}.", s.key))
-                    || s.key.starts_with(&format!("{a}."))
-            });
+            let from_overlay = applied.iter().any(|a| matches_overlay_key(a, &s.key));
             let source = if from_overlay {
                 "overlay"
             } else if lookup_toml(&base, &path).is_some() {
@@ -654,7 +682,7 @@ pub fn view_at(config: &Path) -> Json {
             let default = if s.key == "colors.theme" {
                 json!(DEFAULT_THEME)
             } else {
-                lookup_json(&defaults, &path).cloned().unwrap_or(Json::Null)
+                lookup_json(defaults, &path).cloned().unwrap_or(Json::Null)
             };
             let mut item = json!({
                 "key": s.key,
@@ -667,7 +695,7 @@ pub fn view_at(config: &Path) -> Json {
                 "file_value": lookup_toml(&base, &path)
                     .and_then(|v| serde_json::to_value(v).ok())
                     .unwrap_or(Json::Null),
-                "doc": doc_for(&docs, &s.key),
+                "doc": doc_for(docs, &s.key),
                 "warning": warning,
             });
             if let Kind::Enum(options) = s.kind {
@@ -687,7 +715,7 @@ pub fn view_at(config: &Path) -> Json {
                 item["row"] = json!(state);
                 item["column"] = json!(field);
                 if item["doc"].as_str() == Some("") {
-                    item["doc"] = json!(doc_for(&docs, "notifications.working"));
+                    item["doc"] = json!(doc_for(docs, "notifications.working"));
                 }
             }
             if s.key == "keybindings" {
@@ -752,8 +780,8 @@ pub fn set_at(config: &Path, key: &str, value: &Json) -> Result<(), String> {
         }
         _ => {}
     }
-    let setting = schema()
-        .into_iter()
+    let setting = cached_schema()
+        .iter()
         .find(|s| s.key == key)
         .ok_or_else(|| format!("{key:?} is not a setting"))?;
     let literal = match value {
@@ -825,7 +853,7 @@ pub fn set(key: &str, value: &Json) -> Result<(), String> {
 
 /// Returns the effective value of setting `key` in `cfg` as JSON, redacting table secrets.
 pub fn value_of(cfg: &Config, key: &str) -> Result<Json, String> {
-    if !schema().iter().any(|s| s.key == key) {
+    if !cached_schema().iter().any(|s| s.key == key) {
         return Err(format!("{key:?} is not a setting"));
     }
     let mut root = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
@@ -1527,6 +1555,22 @@ mod tests {
         assert!(!cfg.keybindings.contains_key("cmd+period"));
         let overlay_text = std::fs::read_to_string(overlay::path_beside(&config)).unwrap();
         assert!(!overlay_text.contains("keybindings"));
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn view_at_is_stable_across_repeated_calls_with_cached_metadata() {
+        let config = temp_config("cached-view", "[font]\nsize = 14.0\n");
+        set_at(&config, "cursor.blink", &json!(true)).unwrap();
+        let first = view_at(&config);
+        let second = view_at(&config);
+        assert_eq!(first, second);
+        let items = first["settings"].as_array().unwrap();
+        assert_eq!(items.len(), cached_schema().len());
+        let blink = items.iter().find(|s| s["key"] == "cursor.blink").unwrap();
+        assert_eq!(blink["source"], "overlay");
+        assert_eq!(blink["default"], false);
+        assert!(!blink["doc"].as_str().unwrap_or_default().is_empty());
         std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 }
