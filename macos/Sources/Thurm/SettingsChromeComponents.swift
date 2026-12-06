@@ -99,7 +99,7 @@ struct ThemedActionButtonStyle: ButtonStyle {
         switch variant {
         case .secondary: return theme.primaryText
         case .prominent: return theme.accentText
-        case .destructive: return theme.danger
+        case .destructive: return theme.dangerOnSoft
         }
     }
 
@@ -110,7 +110,7 @@ struct ThemedActionButtonStyle: ButtonStyle {
         case .prominent:
             return pressed ? theme.accent.opacity(0.84) : theme.accent
         case .destructive:
-            return pressed ? theme.danger.opacity(0.22) : theme.danger.opacity(0.14)
+            return pressed ? theme.danger.opacity(0.24) : theme.dangerSoft
         }
     }
 
@@ -216,7 +216,7 @@ struct ThemePickerButton: View {
 
     var body: some View {
         Button {
-            catalog.loadSwatchesIfNeeded(for: choices)
+            catalog.loadCatalogLazily(for: choices)
             searchText = ""
             isPresented = true
         } label: {
@@ -248,6 +248,12 @@ struct ThemePickerButton: View {
             )
         }
         .buttonStyle(.plain)
+        .onAppear {
+            catalog.loadSwatches(for: [currentName])
+        }
+        .onChange(of: currentName) { _, nextName in
+            catalog.loadSwatches(for: [nextName])
+        }
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             ThemePickerPopover(
                 currentName: currentName,
@@ -265,6 +271,7 @@ struct ThemePickerButton: View {
                 }
             )
             .environment(\.settingsTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
         }
     }
 }
@@ -415,6 +422,7 @@ private struct ThemePickerPopover: View {
         .frame(width: 310, height: 360)
         .background(theme.cardBackground)
         .onAppear {
+            catalog.loadCatalogLazily(for: choices)
             searchFocused = true
         }
     }

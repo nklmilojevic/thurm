@@ -81,8 +81,8 @@ struct SettingPictogramPicker: View {
                         PictogramGraphic(kind: option.kind, selected: isSelected)
                             .frame(width: 64, height: 42)
                         Text(option.label)
-                            .font(.caption2.weight(isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? theme.accent : theme.secondaryText)
+                            .font(.caption2.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? theme.accentOnSoft : theme.secondaryText)
                     }
                     .padding(6)
                     .background(
@@ -109,7 +109,7 @@ private struct PictogramGraphic: View {
     let selected: Bool
     @Environment(\.settingsTheme) private var theme
 
-    private var accent: Color { selected ? theme.accent : theme.secondaryText }
+    private var accent: Color { selected ? theme.accentOnSoft : theme.secondaryText }
     private var mutedFill: Color { theme.primaryText.opacity(theme.isDark ? 0.10 : 0.08) }
     private var barFill: Color { theme.primaryText.opacity(theme.isDark ? 0.24 : 0.20) }
 

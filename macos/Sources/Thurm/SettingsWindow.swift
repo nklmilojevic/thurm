@@ -100,6 +100,9 @@ final class SettingsStore: ObservableObject {
     private var spotlightGeneration: UInt64 = 0
     private var soundsLoaded = false
     private var soundsTask: Task<Void, Never>?
+    private var colorDebouncers: [String: ColorCommitDebouncer] = [:]
+    var colorDebounceScheduler: ColorCommitDebouncer.Scheduler = ColorCommitDebouncer.defaultScheduler
+    var onCommitForTesting: ((String, Any) -> Void)?
     weak var window: NSWindow?
 
     deinit {
@@ -142,7 +145,10 @@ final class SettingsStore: ObservableObject {
         let cfg = SessionManager.shared.config
         applyTheme(cfg.theme, displayP3: cfg.displayP3)
         FontCatalog.shared.loadIfNeeded()
-        ThemeCatalog.shared.loadSwatchesIfNeeded(for: cfg.themes)
+        ThemeCatalog.shared.update(theme: cfg.theme)
+        let themeSpecText = doc?.setting(forKey: "colors.theme")?.text ?? ""
+        let spec = ColorThemeSpec.parse(themeSpecText)
+        ThemeCatalog.shared.loadSwatches(for: [spec.light, spec.dark, cfg.theme.name])
         loadSystemSoundsIfNeeded()
         KeySequenceRegistry.shared.reload(configKeybindings: cfg.keybindings,
                                           commands: cfg.commands,
@@ -210,12 +216,46 @@ final class SettingsStore: ObservableObject {
             return false
         }
         SessionManager.shared.reloadConfig(notifyDaemon: true, showToast: false)
-        reload()
+        if window?.isVisible != true {
+            reload()
+        }
         return true
     }
 
+    func hasPendingColorCommit(for key: String) -> Bool {
+        colorDebouncers[key]?.hasPendingCommit == true
+    }
+
+    func scheduleColorCommit(key: String, hex: String, savedHex: String?) {
+        let debouncer: ColorCommitDebouncer
+        if let existing = colorDebouncers[key] {
+            debouncer = existing
+        } else {
+            let created = ColorCommitDebouncer(delay: 0.15, schedule: colorDebounceScheduler) { [weak self] k, v in
+                self?.performCommit(k, v)
+            }
+            colorDebouncers[key] = created
+            debouncer = created
+        }
+        debouncer.scheduleCommit(key: key, hex: hex, savedHex: savedHex)
+    }
+
+    func flushPendingColorCommit(for key: String) {
+        colorDebouncers[key]?.flushIfPending()
+    }
+
     /// The setting `key` as the control holds it: `value`, or NSNull to reset it.
+    /// Synchronously cancels any pending debounced color drag commit for `key`.
     func commit(_ key: String, _ value: Any) {
+        colorDebouncers[key]?.cancel()
+        performCommit(key, value)
+    }
+
+    private func performCommit(_ key: String, _ value: Any) {
+        if let onCommitForTesting {
+            onCommitForTesting(key, value)
+            return
+        }
         _ = finishCommit(thurm_settings_set(key, JSON.encode(value)),
                          failureTitle: "The setting was not saved")
     }

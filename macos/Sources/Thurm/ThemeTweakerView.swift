@@ -427,6 +427,7 @@ struct ThemeTweakerView: View {
 
     private func colorFromHex(_ rgb: UInt32) -> Color {
         Color(
+            theme.displayP3 ? .displayP3 : .sRGB,
             red: Double((rgb >> 16) & 0xFF) / 255.0,
             green: Double((rgb >> 8) & 0xFF) / 255.0,
             blue: Double(rgb & 0xFF) / 255.0
@@ -477,6 +478,7 @@ private struct ThemePreviewSample: View {
 
     private func color(_ rgb: UInt32) -> Color {
         Color(
+            settingsTheme.displayP3 ? .displayP3 : .sRGB,
             red: Double((rgb >> 16) & 0xFF) / 255.0,
             green: Double((rgb >> 8) & 0xFF) / 255.0,
             blue: Double(rgb & 0xFF) / 255.0
@@ -530,7 +532,7 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
     func show() {
         let sm = SessionManager.shared
         applyTheme(sm.config.theme, displayP3: sm.config.displayP3)
-        ThemeCatalog.shared.loadSwatchesIfNeeded(for: sm.config.themes)
+        ThemeCatalog.shared.loadSwatches(for: [sm.config.theme.name])
         if let existing = window, existing.isVisible {
             existing.makeKeyAndOrderFront(nil)
             return

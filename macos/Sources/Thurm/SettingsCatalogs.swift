@@ -115,6 +115,15 @@ final class FontCatalog: ObservableObject {
             $0.localizedStandardCompare($1) == .orderedAscending
         }
 
+        for family in facesByFamily.keys {
+            facesByFamily[family]?.sort {
+                let cmp = $0.style.localizedStandardCompare($1.style)
+                return cmp == .orderedSame
+                    ? $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                    : cmp == .orderedAscending
+            }
+        }
+
         var stylesByFamily: [String: [String]] = [:]
         stylesByFamily.reserveCapacity(facesByFamily.count)
         for (family, faces) in facesByFamily {
@@ -133,7 +142,8 @@ final class FontCatalog: ObservableObject {
     private nonisolated static func loadFamilyFaces(family: String) -> [FaceEntry] {
         let attrs: [CFString: Any] = [kCTFontFamilyNameAttribute: family]
         let queryDesc = CTFontDescriptorCreateWithAttributes(attrs as CFDictionary)
-        let matches = (CTFontDescriptorCreateMatchingFontDescriptors(queryDesc, nil) as? [CTFontDescriptor]) ?? []
+        let mandatory = Set([kCTFontFamilyNameAttribute as String]) as CFSet
+        let matches = (CTFontDescriptorCreateMatchingFontDescriptors(queryDesc, mandatory) as? [CTFontDescriptor]) ?? []
         var out: [FaceEntry] = []
         var seen = Set<String>()
         for descriptor in matches {
@@ -149,6 +159,12 @@ final class FontCatalog: ObservableObject {
                 title: "\(family) \(style)",
                 isItalic: symbolic.contains(.traitItalic)
             ))
+        }
+        out.sort {
+            let cmp = $0.style.localizedStandardCompare($1.style)
+            return cmp == .orderedSame
+                ? $0.name.localizedStandardCompare($1.name) == .orderedAscending
+                : cmp == .orderedAscending
         }
         return out
     }
@@ -196,18 +212,58 @@ final class ThemeCatalog: ObservableObject {
     }
 
     static let shared = ThemeCatalog()
+    private static let lazyBatchSize = 40
 
     @Published private(set) var swatches: [String: Swatch] = [:]
     private var loadedNames = Set<String>()
+    private var pendingNames: [String] = []
+    private var pendingSet = Set<String>()
     private var loadTask: Task<Void, Never>?
 
-    func loadSwatchesIfNeeded(for choices: [ThemeChoice]) {
-        let missing = choices.map(\.name).filter { !loadedNames.contains($0) && swatches[$0] == nil }
-        guard !missing.isEmpty, loadTask == nil else { return }
+    /// Updates or inserts the cached swatch immediately (e.g. after saving/overwriting a custom theme).
+    func update(theme: Theme) {
+        swatches[theme.name] = Swatch.from(theme)
+        loadedNames.insert(theme.name)
+    }
+
+    /// Clears cached state for `name` so the next lookup reloads it from disk/core.
+    func invalidate(name: String) {
+        swatches.removeValue(forKey: name)
+        loadedNames.remove(name)
+    }
+
+    /// Loads swatches for specific theme names/paths without dropping requests when a batch is in flight.
+    func loadSwatches(for names: [String]) {
+        enqueue(names: names)
+    }
+
+    /// Lazily loads the full theme catalog in chunked background batches (used only when opening a picker).
+    func loadCatalogLazily(for choices: [ThemeChoice]) {
+        enqueue(names: choices.map(\.name))
+    }
+
+    private func enqueue(names: [String]) {
+        for name in names where !name.isEmpty {
+            guard !loadedNames.contains(name), swatches[name] == nil, pendingSet.insert(name).inserted else {
+                continue
+            }
+            pendingNames.append(name)
+        }
+        drainPendingIfNeeded()
+    }
+
+    private func drainPendingIfNeeded() {
+        guard loadTask == nil, !pendingNames.isEmpty else { return }
+        let chunk = Array(pendingNames.prefix(Self.lazyBatchSize))
+        pendingNames.removeFirst(chunk.count)
+        for name in chunk {
+            pendingSet.remove(name)
+        }
+
         loadTask = Task.detached(priority: .utility) {
             var batch: [String: Swatch] = [:]
-            batch.reserveCapacity(missing.count)
-            for name in missing {
+            batch.reserveCapacity(chunk.count)
+            for name in chunk {
                 if let theme = Self.loadThemeOffMain(named: name) {
                     batch[name] = Swatch.from(theme)
                 }
@@ -215,11 +271,12 @@ final class ThemeCatalog: ObservableObject {
             let finalBatch = batch
             await MainActor.run { [weak self] in
                 guard let self else { return }
-                self.loadedNames.formUnion(missing)
+                self.loadedNames.formUnion(chunk)
                 for (k, v) in finalBatch {
                     self.swatches[k] = v
                 }
                 self.loadTask = nil
+                self.drainPendingIfNeeded()
             }
         }
     }
@@ -270,10 +327,14 @@ final class ColorCommitDebouncer {
     private let delay: TimeInterval
     private let schedule: Scheduler
     private let onCommit: (String, Any) -> Void
-    private var cancelPending: (() -> Void)?
+    private nonisolated(unsafe) var cancelPending: (() -> Void)?
     private var pendingCommit: (key: String, hex: String)?
 
     var hasPendingCommit: Bool { pendingCommit != nil }
+
+    deinit {
+        cancelPending?()
+    }
 
     init(
         delay: TimeInterval = 0.15,

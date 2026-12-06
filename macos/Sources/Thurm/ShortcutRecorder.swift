@@ -388,7 +388,7 @@ struct ShortcutRecorder: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(theme.warning)
+                    .foregroundStyle(theme.warningOnSoft)
                     .font(.caption)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Shortcut Conflict")
@@ -403,7 +403,7 @@ struct ShortcutRecorder: View {
                     if conflicts.contains(where: { $0.firstLayer == .lua || $0.secondLayer == .lua }) {
                         Text("Note: Lua bindings take precedence over settings.toml at runtime.")
                             .font(.caption)
-                            .foregroundStyle(theme.warning)
+                            .foregroundStyle(theme.warningOnSoft)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -421,7 +421,7 @@ struct ShortcutRecorder: View {
             }
         }
         .padding(8)
-        .background(theme.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(theme.warningSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(theme.warning.opacity(0.35), lineWidth: 1)
@@ -432,21 +432,24 @@ struct ShortcutRecorder: View {
 private struct SequencePillsView: View {
     let steps: [KeyChord]
     let rawFallback: String
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         if steps.isEmpty {
             Text(rawFallback)
                 .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(theme.primaryText)
         } else {
             HStack(spacing: 3) {
                 ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
                     if idx > 0 {
-                        Text("›")
+                        Text("\u{203A}")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.secondaryText)
                     }
                     Text(step.displayString)
                         .font(.system(.callout, design: .monospaced).weight(.medium))
+                        .foregroundStyle(theme.primaryText)
                 }
             }
         }
@@ -458,11 +461,19 @@ private struct SourceBadge: View {
     let detail: String
     @Environment(\.settingsTheme) private var theme
 
-    private var tint: Color {
+    private var foreground: Color {
         switch layer {
         case .default: return theme.secondaryText
-        case .config: return theme.info
-        case .lua: return theme.accent
+        case .config: return theme.infoOnSoft
+        case .lua: return theme.accentOnSoft
+        }
+    }
+
+    private var background: Color {
+        switch layer {
+        case .default: return theme.controlFill
+        case .config: return theme.infoSoft
+        case .lua: return theme.accentSoft
         }
     }
 
@@ -471,8 +482,8 @@ private struct SourceBadge: View {
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)
-            .foregroundStyle(tint)
-            .background(tint.opacity(0.15), in: Capsule())
+            .foregroundStyle(foreground)
+            .background(background, in: Capsule())
             .help(detail)
     }
 }
@@ -620,7 +631,7 @@ struct KeybindingsRows: View {
             Label("\(conflicts.count) Keybinding \(conflicts.count == 1 ? "Conflict" : "Conflicts") Detected",
                   systemImage: "exclamationmark.triangle.fill")
                 .font(.callout.weight(.semibold))
-                .foregroundStyle(theme.warning)
+                .foregroundStyle(theme.warningOnSoft)
             ForEach(conflicts.prefix(4)) { c in
                 Text(c.message)
                     .font(.caption)
@@ -629,7 +640,7 @@ struct KeybindingsRows: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(theme.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(theme.warningSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(theme.warning.opacity(0.35), lineWidth: 1)
@@ -802,7 +813,7 @@ private struct ModalMapSummaryRow: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
                     .background(theme.accentSoft, in: Capsule())
-                    .foregroundStyle(theme.accent)
+                    .foregroundStyle(theme.accentOnSoft)
                 Text(mode.exclusive ? "Exclusive" : "Passthrough")
                     .font(.caption2)
                     .foregroundStyle(theme.secondaryText)

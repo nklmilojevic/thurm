@@ -28,6 +28,11 @@ struct SettingsView: View {
                 .keyboardShortcut("f", modifiers: .command)
                 .hidden()
         }
+        .onExitCommand {
+            if !store.query.isEmpty {
+                store.query = ""
+            }
+        }
     }
 }
 
@@ -38,7 +43,6 @@ private struct SettingsSidebar: View {
     @ObservedObject var store: SettingsStore
     var searchFocused: FocusState<Bool>.Binding
     @Environment(\.settingsTheme) private var theme
-    @ObservedObject private var themeCatalog = ThemeCatalog.shared
     @State private var hoveredSection: String?
 
     private var activeTheme: Theme { SessionManager.shared.config.theme }
@@ -132,7 +136,7 @@ private struct SettingsSidebar: View {
             } label: {
                 HStack(spacing: 7) {
                     ThemeSwatchDots(
-                        swatch: themeCatalog.swatch(for: activeTheme.name) ?? ThemeCatalog.Swatch.from(activeTheme),
+                        swatch: ThemeCatalog.Swatch.from(activeTheme),
                         fallbackDark: activeTheme.isDark
                     )
                     Text(activeTheme.name)
@@ -199,7 +203,7 @@ private struct SidebarSectionRow: View {
         HStack(spacing: 9) {
             Image(systemName: symbol)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(isSelected ? theme.accent : theme.secondaryText)
+                .foregroundStyle(isSelected ? theme.accentOnSoft : theme.secondaryText)
                 .frame(width: 24, height: 24)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -275,14 +279,25 @@ private struct DetailPane: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 18) {
-                            ForEach(groups) { formGroup in
-                                groupCard(formGroup)
+                        if store.query.isEmpty {
+                            VStack(alignment: .leading, spacing: 18) {
+                                ForEach(groups) { formGroup in
+                                    groupCard(formGroup)
+                                }
                             }
+                            .padding(.horizontal, 24)
+                            .padding(.top, 8)
+                            .padding(.bottom, 24)
+                        } else {
+                            LazyVStack(alignment: .leading, spacing: 18) {
+                                ForEach(groups) { formGroup in
+                                    groupCard(formGroup)
+                                }
+                            }
+                            .padding(.horizontal, 24)
+                            .padding(.top, 8)
+                            .padding(.bottom, 24)
                         }
-                        .padding(.horizontal, 24)
-                        .padding(.top, 8)
-                        .padding(.bottom, 24)
                     }
                     .onAppear {
                         scrollToSpotlight(using: proxy)
@@ -304,7 +319,7 @@ private struct DetailPane: View {
         HStack(spacing: 12) {
             Image(systemName: headerSymbol)
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(theme.accent)
+                .foregroundStyle(theme.accentOnSoft)
                 .frame(width: 30, height: 30)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -376,7 +391,7 @@ private struct DetailPane: View {
                         NotificationMatrix(items: items, store: store)
                             .padding(.horizontal, 16)
                             .padding(.vertical, 12)
-                            .id(matrixAnchorId(for: items))
+                            .id("notifications.matrix")
                             .settingSpotlight(
                                 isSpotlit: items.contains { $0.key == store.spotlightKey },
                                 theme: theme
@@ -490,13 +505,6 @@ private struct DetailPane: View {
         groups.reduce(0) { $0 + $1.group.items.count }
     }
 
-    private func matrixAnchorId(for items: [SettingItem]) -> String {
-        if let key = store.spotlightKey, items.contains(where: { $0.key == key }) {
-            return key
-        }
-        return "notifications.matrix"
-    }
-
     private func scrollToSpotlight(using proxy: ScrollViewProxy) {
         guard let key = store.spotlightKey, store.query.isEmpty else { return }
         DispatchQueue.main.async {
@@ -563,12 +571,14 @@ private struct NoticeBar: View {
     let store: SettingsStore
     @Environment(\.settingsTheme) private var theme
 
-    private var tint: Color { notice.isError ? theme.danger : theme.warning }
+    private var iconColor: Color { notice.isError ? theme.dangerOnSoft : theme.warningOnSoft }
+    private var backgroundFill: Color { notice.isError ? theme.dangerSoft : theme.warningSoft }
+    private var borderStroke: Color { (notice.isError ? theme.danger : theme.warning).opacity(0.32) }
 
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: notice.isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                .foregroundStyle(tint)
+                .foregroundStyle(iconColor)
             Text(notice.text)
                 .font(.callout)
                 .foregroundStyle(theme.primaryText)
@@ -578,18 +588,18 @@ private struct NoticeBar: View {
             Spacer(minLength: 12)
             Button("Show in Finder") { store.revealFiles() }
                 .font(.callout.weight(.medium))
-                .foregroundStyle(theme.accent)
+                .foregroundStyle(theme.accentOnSoft)
                 .buttonStyle(.plain)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(
-            tint.opacity(0.11),
+            backgroundFill,
             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+                .strokeBorder(borderStroke, lineWidth: 1)
         )
         .padding(.horizontal, 24)
         .padding(.bottom, 10)
@@ -1135,6 +1145,7 @@ private struct FontPicker: View {
                 }
             )
             .environment(\.settingsTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
         }
     }
 
@@ -1190,6 +1201,28 @@ private struct FontPickerPopover: View {
             || snapshot.other.contains(selectedKey)
     }
 
+    private var trimmedQuery: String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var showSameAsFamily: Bool {
+        isNullable && (trimmedQuery.isEmpty || sameAsFamilyLabel.localizedCaseInsensitiveContains(trimmedQuery))
+    }
+
+    private var showUnknownSelected: Bool {
+        !selectedKey.isEmpty
+            && !hasKnownSelection
+            && (trimmedQuery.isEmpty || selectedKey.localizedCaseInsensitiveContains(trimmedQuery))
+    }
+
+    private var hasAnyMatch: Bool {
+        showSameAsFamily
+            || showUnknownSelected
+            || !filteredFaces.isEmpty
+            || !filteredMono.isEmpty
+            || !filteredOther.isEmpty
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 7) {
@@ -1239,7 +1272,7 @@ private struct FontPickerPopover: View {
                         .foregroundStyle(theme.secondaryText)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if filteredFaces.isEmpty && filteredMono.isEmpty && filteredOther.isEmpty && !isNullable {
+            } else if !hasAnyMatch {
                 VStack(spacing: 6) {
                     Text("No matching fonts")
                         .font(.callout.weight(.medium))
@@ -1253,10 +1286,10 @@ private struct FontPickerPopover: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        if isNullable && (searchText.isEmpty || sameAsFamilyLabel.localizedCaseInsensitiveContains(searchText)) {
+                        if showSameAsFamily {
                             optionRow(id: "same:\(sameAsFamilyLabel)", title: sameAsFamilyLabel, value: sameAsFamilyLabel)
                         }
-                        if !selectedKey.isEmpty && !hasKnownSelection {
+                        if showUnknownSelected {
                             optionRow(id: "custom:\(selectedKey)", title: selectedKey, value: selectedKey)
                         }
                         if !filteredFaces.isEmpty {
@@ -1368,13 +1401,13 @@ private struct FontStylePicker: View {
 }
 
 /// A color: the theme's own (shown faded), config.toml's, or a custom one picked with a color
-/// well. Continuous color-picker drags are coalesced via `ColorCommitDebouncer` (~150ms) so
-/// `thurm_settings_set` + reloads do not storm `@MainActor` at 60Hz.
+/// well. Continuous color-picker drags are coalesced inside `SettingsStore` (~150ms) so
+/// `thurm_settings_set` + reloads do not storm `@MainActor` at 60Hz and any `ResetSlot`
+/// commit synchronously cancels pending drags.
 private struct ColorControl: View {
     let item: SettingItem
     let store: SettingsStore
     @State private var color = Color.gray
-    @State private var debouncer: ColorCommitDebouncer?
     @Environment(\.settingsTheme) private var theme
 
     private enum Mode: Hashable { case theme, file, custom }
@@ -1412,31 +1445,17 @@ private struct ColorControl: View {
             }
         }
         .onAppear {
-            ensureDebouncer()
             sync()
         }
         .onDisappear {
-            debouncer?.flushIfPending()
-        }
-        .onChange(of: item.source) { _, newSource in
-            if newSource != .overlay {
-                debouncer?.cancel()
-            }
+            store.flushPendingColorCommit(for: item.key)
         }
         .onChange(of: item.text) { _, _ in
-            if debouncer?.hasPendingCommit != true {
+            if !store.hasPendingColorCommit(for: item.key) {
                 sync()
             }
         }
         .onChange(of: color) { _, new in saveColor(new) }
-    }
-
-    private func ensureDebouncer() {
-        if debouncer == nil {
-            debouncer = ColorCommitDebouncer { [weak store] key, value in
-                store?.commit(key, value)
-            }
-        }
     }
 
     private func swatch(_ fill: NSColor, opacity: Double) -> some View {
@@ -1461,23 +1480,21 @@ private struct ColorControl: View {
 
     private func choose(_ new: Mode) {
         guard new != mode else { return }
-        ensureDebouncer()
         switch new {
         case .custom:
             let start = (item.value as? String).flatMap(HexColor.parse).map(nsColor)
                 ?? store.themeColor(for: item.key) ?? .gray
-            debouncer?.commitImmediately(key: item.key, value: hexString(start))
+            store.commit(item.key, hexString(start))
         case .theme, .file:
-            debouncer?.commitImmediately(key: item.key, value: NSNull())
+            store.commit(item.key, NSNull())
         }
     }
 
     private func saveColor(_ new: Color) {
         guard mode == .custom else { return }
-        ensureDebouncer()
         let hex = hexString(NSColor(new))
         let savedHex = (item.value as? String).flatMap(HexColor.parse).map(hexString)
-        debouncer?.scheduleCommit(key: item.key, hex: hex, savedHex: savedHex)
+        store.scheduleColorCommit(key: item.key, hex: hex, savedHex: savedHex)
     }
 }
 
@@ -1727,10 +1744,18 @@ private struct NotificationMatrix: View {
                 ThemedHairline()
                     .gridCellColumns(columns.count + 2)
                 GridRow {
+                    let rowItems = items.filter { $0.row == state }
                     Text(stateTitle(state))
                         .font(.body.weight(.medium))
                         .foregroundStyle(theme.primaryText)
                         .gridColumnAlignment(.leading)
+                        .background(
+                            HStack(spacing: 0) {
+                                ForEach(rowItems, id: \.key) { cellItem in
+                                    Color.clear.frame(width: 0, height: 0).id(cellItem.key)
+                                }
+                            }
+                        )
                     ForEach(columns, id: \.self) { column in
                         cell(state: state, column: column)
                     }

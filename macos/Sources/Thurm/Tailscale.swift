@@ -308,7 +308,7 @@ struct TailscaleRows: View {
                         .fixedSize(horizontal: false, vertical: true)
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(theme.warning)
+                        .foregroundStyle(theme.warningOnSoft)
                 }
                 .font(.callout)
                 .padding(.horizontal, 16)
@@ -450,9 +450,10 @@ struct TailscaleRows: View {
 
     private func statusDotColor(_ s: TailscaleStatus) -> Color {
         switch s.state {
-        case "running": return theme.success
-        case "needs_login", "needs_machine_auth": return theme.warning
-        default: return s.color
+        case "running": return s.https == "ready" ? theme.success : theme.warning
+        case "starting", "needs_login", "needs_machine_auth": return theme.warning
+        case "error": return theme.danger
+        default: return theme.tertiaryText
         }
     }
 

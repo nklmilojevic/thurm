@@ -24,6 +24,9 @@ final class SessionManager: NSObject, CoreDelegate {
     var sidebarUsageOverride: [UsageProvider: Bool] = [:]
     /// A theme chosen when config.toml cannot record it is in use (see `setTheme`).
     var sessionTheme = false
+    /// Snapshot of `config.theme` before entering a live Theme Picker / Theme Tweaker preview,
+    /// used to restore colors cleanly on cancel even if the daemon is disconnected.
+    var prePreviewTheme: Theme?
     var effectiveFontSize: CGFloat { fontSizeOverride ?? config.fontSize }
 
     private(set) var controllers: [TerminalWindowController] = [] {

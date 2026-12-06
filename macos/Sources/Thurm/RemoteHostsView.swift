@@ -146,12 +146,12 @@ private enum RemoteHostState {
         return label.prefix(1).uppercased() + label.dropFirst()
     }
 
-    static func color(_ host: HostId) -> Color {
-        if Core.shared.isConnected(host) { return .green }
+    static func color(_ host: HostId, theme: SettingsTheme) -> Color {
+        if Core.shared.isConnected(host) { return theme.success }
         switch Remotes.shared.statuses[host]?.phase {
-        case "needs_attention", "upgrade_needed", "not_installed": return .orange
-        case "disabled", "stopped": return .gray
-        default: return .yellow
+        case "needs_attention", "upgrade_needed", "not_installed": return theme.warning
+        case "disabled", "stopped": return theme.tertiaryText
+        default: return theme.info
         }
     }
 }
@@ -159,10 +159,11 @@ private enum RemoteHostState {
 @MainActor
 private struct StatusDot: View {
     let host: HostId
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         Circle()
-            .fill(RemoteHostState.color(host))
+            .fill(RemoteHostState.color(host, theme: theme))
             .frame(width: 8, height: 8)
     }
 }
@@ -206,118 +207,203 @@ private struct HostDetails: View {
             }
             .padding(.horizontal, 20)
             .padding(.top, 16)
-            Form {
-                if let message = status?.message, !message.isEmpty {
-                    Section {
-                        Text(message)
-                            .font(.callout)
-                            .textSelection(.enabled)
-                    }
-                }
-                if let host {
-                    Section("Icon") {
-                        RemoteIconPicker(selected: host.icon) { save("icon", $0) }
-                    }
-                    Section("Connection") {
-                        Toggle("Connect", isOn: Binding(
-                            get: { host.enabled },
-                            set: { save("enabled", $0) }
-                        ))
-                        .help("Off: Thurm keeps the host but doesn't connect to it.")
-                        LabeledContent("SSH target") {
-                            TextField("", text: $target, prompt: Text(host.tailnet == nil ? "me@devbox" : "None (to install and check)"))
-                                .textFieldStyle(.roundedBorder)
-                                .frame(width: 260)
-                                .focused($targetFocused)
-                                .onSubmit(saveTarget)
-                                .onChange(of: targetFocused) { _, focused in
-                                    if !focused { saveTarget() }
-                                }
+            .padding(.bottom, 12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let message = status?.message, !message.isEmpty {
+                        SettingsCard(padding: 12) {
+                            Text(message)
+                                .font(.callout)
+                                .foregroundStyle(theme.primaryText)
+                                .textSelection(.enabled)
                         }
-                        if host.tailnet != nil {
-                            LabeledContent("Tailscale address") {
-                                TextField("", text: $tailnet, prompt: Text("wss://bastion.tail1234.ts.net"))
-                                    .textFieldStyle(.roundedBorder)
+                    }
+                    if let host {
+                        detailSection("Icon") {
+                            SettingsCard(padding: 12) {
+                                RemoteIconPicker(selected: host.icon) { save("icon", $0) }
+                            }
+                        }
+                        detailSection("Connection") {
+                            SettingsCard {
+                                detailRow("Connect") {
+                                    Toggle("", isOn: Binding(
+                                        get: { host.enabled },
+                                        set: { save("enabled", $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .help("Off: Thurm keeps the host but doesn't connect to it.")
+                                }
+                                ThemedHairline()
+                                detailRow("SSH target") {
+                                    TextField(
+                                        "",
+                                        text: $target,
+                                        prompt: Text(host.tailnet == nil ? "me@devbox" : "None (to install and check)")
+                                            .foregroundColor(theme.tertiaryText)
+                                    )
+                                    .textFieldStyle(.plain)
+                                    .foregroundStyle(theme.primaryText)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
                                     .frame(width: 260)
-                                    .focused($tailnetFocused)
-                                    .onSubmit(saveTailnet)
-                                    .onChange(of: tailnetFocused) { _, focused in
-                                        if !focused { saveTailnet() }
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .fill(theme.inputBackground)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                            .strokeBorder(targetFocused ? theme.accent : theme.inputBorder, lineWidth: targetFocused ? 1.5 : 1)
+                                    )
+                                    .focused($targetFocused)
+                                    .onSubmit(saveTarget)
+                                    .onChange(of: targetFocused) { _, focused in
+                                        if !focused { saveTarget() }
                                     }
-                            }
-                            LabeledContent("Over", value: status?.transportLabel ?? "Tailscale")
-                        }
-                        Picker("Clipboard reads", selection: Binding(
-                            get: { host.clipboardRead },
-                            set: { save("clipboard_read", $0) }
-                        )) {
-                            Text("Ask every time").tag("ask")
-                            Text("Always allow").tag("always")
-                            Text("Never").tag("never")
-                        }
-                        .help("Whether programs on this host may read this Mac's clipboard (OSC 52).")
-                        Toggle("Open localhost links through a forward", isOn: Binding(
-                            get: { host.forwardLinks },
-                            set: { save("forward_links", $0) }
-                        ))
-                        .help("Cmd-click on a localhost link in this host's panes opens that port of the host "
-                            + "on this Mac. Off: it opens this Mac's own port.")
-                    }
-                }
-                Section("Forwards") {
-                    let open = Remotes.shared.forwards.filter { $0.host == name }
-                    if open.isEmpty {
-                        Text("None. Cmd-click a localhost link in a pane of \(name), or use Forward Port\u{2026}.")
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(open, id: \.id) { f in
-                        LabeledContent {
-                            HStack(spacing: 10) {
-                                Button("Open") { SessionManager.openForwardLink(f) }
-                                    .help(f.url)
-                                Button("Copy Link") { SessionManager.copyForwardLink(f) }
-                                Button("Close") {
-                                    SessionManager.closeForward(f.id)
+                                }
+                                if host.tailnet != nil {
+                                    ThemedHairline()
+                                    detailRow("Tailscale address") {
+                                        TextField(
+                                            "",
+                                            text: $tailnet,
+                                            prompt: Text("wss://bastion.tail1234.ts.net")
+                                                .foregroundColor(theme.tertiaryText)
+                                        )
+                                        .textFieldStyle(.plain)
+                                        .foregroundStyle(theme.primaryText)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .frame(width: 260)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .fill(theme.inputBackground)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .strokeBorder(tailnetFocused ? theme.accent : theme.inputBorder, lineWidth: tailnetFocused ? 1.5 : 1)
+                                        )
+                                        .focused($tailnetFocused)
+                                        .onSubmit(saveTailnet)
+                                        .onChange(of: tailnetFocused) { _, focused in
+                                            if !focused { saveTailnet() }
+                                        }
+                                    }
+                                    ThemedHairline()
+                                    detailRow("Over") {
+                                        Text(status?.transportLabel ?? "Tailscale")
+                                            .foregroundStyle(theme.secondaryText)
+                                    }
+                                }
+                                ThemedHairline()
+                                detailRow("Clipboard reads") {
+                                    Picker("", selection: Binding(
+                                        get: { host.clipboardRead },
+                                        set: { save("clipboard_read", $0) }
+                                    )) {
+                                        Text("Ask every time").tag("ask")
+                                        Text("Always allow").tag("always")
+                                        Text("Never").tag("never")
+                                    }
+                                    .labelsHidden()
+                                    .fixedSize()
+                                    .help("Whether programs on this host may read this Mac's clipboard (OSC 52).")
+                                }
+                                ThemedHairline()
+                                detailRow("Open localhost links through a forward") {
+                                    Toggle("", isOn: Binding(
+                                        get: { host.forwardLinks },
+                                        set: { save("forward_links", $0) }
+                                    ))
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .help("Cmd-click on a localhost link in this host's panes opens that port of the host "
+                                        + "on this Mac. Off: it opens this Mac's own port.")
                                 }
                             }
-                        } label: {
-                            Text(ForwardText.toast(host: name, remotePort: f.remotePort, localPort: f.localPort))
-                                .font(.system(.body, design: .monospaced))
-                            if let carried = ForwardText.connections(f.connections) {
-                                Text(carried)
+                        }
+                    }
+                    detailSection("Forwards") {
+                        let open = Remotes.shared.forwards.filter { $0.host == name }
+                        SettingsCard {
+                            if open.isEmpty {
+                                Text("None. Cmd-click a localhost link in a pane of \(name), or use Forward Port\u{2026}.")
+                                    .foregroundStyle(theme.secondaryText)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 11)
+                            } else {
+                                ForEach(Array(open.enumerated()), id: \.element.id) { idx, f in
+                                    if idx > 0 { ThemedHairline() }
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(ForwardText.toast(host: name, remotePort: f.remotePort, localPort: f.localPort))
+                                                .font(.system(.body, design: .monospaced))
+                                                .foregroundStyle(theme.primaryText)
+                                            if let carried = ForwardText.connections(f.connections) {
+                                                Text(carried)
+                                                    .font(.caption)
+                                                    .foregroundStyle(theme.secondaryText)
+                                            }
+                                        }
+                                        Spacer(minLength: 8)
+                                        Button("Open") { SessionManager.openForwardLink(f) }
+                                            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                                            .help(f.url)
+                                        Button("Copy Link") { SessionManager.copyForwardLink(f) }
+                                            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                                        Button("Close") {
+                                            SessionManager.closeForward(f.id)
+                                        }
+                                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                }
                             }
                         }
                     }
-                }
-                if let status, status.remoteBuild != nil || status.os != nil {
-                    Section("Host") {
-                        if let build = status.remoteBuild {
-                            LabeledContent("Build") {
-                                Text(build)
-                                    .font(.system(.body, design: .monospaced))
-                                    .textSelection(.enabled)
+                    if let status, status.remoteBuild != nil || status.os != nil {
+                        detailSection("Host") {
+                            SettingsCard {
+                                if let build = status.remoteBuild {
+                                    detailRow("Build") {
+                                        Text(build)
+                                            .font(.system(.body, design: .monospaced))
+                                            .foregroundStyle(theme.primaryText)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                if let os = status.os {
+                                    if status.remoteBuild != nil { ThemedHairline() }
+                                    detailRow("Platform") {
+                                        Text([os, status.arch].compactMap { $0 }.joined(separator: " "))
+                                            .foregroundStyle(theme.secondaryText)
+                                    }
+                                }
                             }
                         }
-                        if let os = status.os {
-                            LabeledContent("Platform", value: [os, status.arch].compactMap { $0 }.joined(separator: " "))
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("CHECKS")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(theme.secondaryText)
+                            Spacer()
+                            if remotes.checking.contains(name) {
+                                ProgressView()
+                                    .controlSize(.small)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        SettingsCard(padding: 12) {
+                            checks
                         }
                     }
                 }
-                Section {
-                    checks
-                } header: {
-                    HStack {
-                        Text("Checks")
-                        Spacer()
-                        if remotes.checking.contains(name) {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                    }
-                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 16)
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
             ThemedHairline()
             HStack {
                 Button("Remove Host\u{2026}", role: .destructive) { confirmingRemove = true }
@@ -362,21 +448,46 @@ private struct HostDetails: View {
         }
     }
 
+    private func detailSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title.uppercased())
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.secondaryText)
+                .padding(.horizontal, 4)
+            content()
+        }
+    }
+
+    private func detailRow<Content: View>(_ label: String, @ViewBuilder control: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(.callout)
+                .foregroundStyle(theme.primaryText)
+            Spacer(minLength: 12)
+            control()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
     @ViewBuilder private var checks: some View {
         let report = remotes.reports[name]
         if let host, host.target.isEmpty {
             Text("Checks and installing need ssh: give \(name) an SSH target above.")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.secondaryText)
         } else if let error = report?["error"] as? String {
             CheckRow(host: name, check: ["id": "ssh", "title": "ssh", "state": "fail", "detail": error],
                      remotes: remotes)
         } else if let list = report?["checks"] as? [[String: Any]] {
-            ForEach(Array(list.enumerated()), id: \.offset) { _, check in
-                CheckRow(host: name, check: check, remotes: remotes)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(Array(list.enumerated()), id: \.offset) { idx, check in
+                    if idx > 0 { ThemedHairline() }
+                    CheckRow(host: name, check: check, remotes: remotes)
+                }
             }
         } else {
             Text(remotes.checking.contains(name) ? "Checking \(name)\u{2026}" : "Not checked yet.")
-                .foregroundStyle(.secondary)
+                .foregroundStyle(theme.secondaryText)
         }
     }
 
@@ -440,7 +551,7 @@ private struct RemoteIconPicker: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)
                         .padding(.horizontal, 4)
-                        .foregroundStyle(isSelected ? theme.accent : theme.primaryText)
+                        .foregroundStyle(isSelected ? theme.accentOnSoft : theme.primaryText)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
                                 .fill(isSelected ? theme.accentSoft : theme.controlFill)
@@ -597,11 +708,32 @@ private struct AddHostSheet: View {
                 .font(.callout)
                 .foregroundStyle(theme.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
-            Form {
-                TextField("Address", text: $address,
-                          prompt: Text("me@devbox, or bastion.tail1234.ts.net"))
-                TextField("Name", text: $name,
-                          prompt: Text(HostNameSuggestion.from(trimmedAddress).isEmpty ? "devbox" : HostNameSuggestion.from(trimmedAddress)))
+            SettingsCard(padding: 12) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        Text("Address")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(theme.primaryText)
+                            .frame(width: 68, alignment: .leading)
+                        ThemedInputField(
+                            placeholder: "me@devbox, or bastion.tail1234.ts.net",
+                            text: $address
+                        )
+                    }
+                    ThemedHairline()
+                    HStack(spacing: 12) {
+                        Text("Name")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(theme.primaryText)
+                            .frame(width: 68, alignment: .leading)
+                        ThemedInputField(
+                            placeholder: HostNameSuggestion.from(trimmedAddress).isEmpty
+                                ? "devbox"
+                                : HostNameSuggestion.from(trimmedAddress),
+                            text: $name
+                        )
+                    }
+                }
             }
             .disabled(connecting)
             if let failure {
@@ -621,7 +753,7 @@ private struct AddHostSheet: View {
                     .textSelection(.enabled)
                 } icon: {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(theme.warning)
+                        .foregroundStyle(theme.warningOnSoft)
                 }
                 .font(.callout)
             }

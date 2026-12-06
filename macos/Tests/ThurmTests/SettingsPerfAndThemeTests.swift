@@ -7,114 +7,176 @@ final class SettingsPerfAndThemeTests: XCTestCase {
 
     // MARK: - 1. SettingsTheme Derivation & WCAG Contrast
 
-    func testSettingsThemeWCAGContrastAcrossDarkLightExtremeAndFallbackThemes() {
-        let tokyoNight = Theme(
-            name: "Tokyo Night",
-            foreground: 0xC0CAF5,
-            background: 0x1A1B26,
-            cursor: 0xC0CAF5,
-            cursorText: 0x1A1B26,
-            selectionForeground: 0xC0CAF5,
-            selectionBackground: 0x33467C,
-            palette: [
-                0x15161E, 0xF7768E, 0x9ECE6A, 0xE0AF68,
-                0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xA9B1D6,
-            ]
-        )
-        let gruvboxDark = Theme(
-            name: "Gruvbox Dark",
-            foreground: 0xEBDBB2,
-            background: 0x282828,
-            cursor: 0xFE8019,
-            cursorText: 0x282828,
-            selectionForeground: 0xEBDBB2,
-            selectionBackground: 0x504945,
-            palette: [
-                0x282828, 0xCC241D, 0x98971A, 0xD79921,
-                0x458588, 0xB16286, 0x689D6A, 0xA89984,
-            ]
-        )
-        let pureBlack = Theme(
-            name: "Pure Black",
-            foreground: 0xFFFFFF,
-            background: 0x000000,
-            cursor: 0xFFFFFF,
-            cursorText: 0x000000,
-            selectionForeground: 0x000000,
-            selectionBackground: 0xFFFFFF,
-            palette: [
-                0x000000, 0xFF5555, 0x50FA7B, 0xF1FA8C,
-                0x1F3A93, 0xFF79C6, 0x8BE9FD, 0xBFBFBF, // intentionally dark blue accent on black
-            ]
-        )
-        let catppuccinLatte = Theme(
-            name: "Catppuccin Latte",
-            foreground: 0x4C4F69,
-            background: 0xEFF1F5,
-            cursor: 0xDC8A78,
-            cursorText: 0xEFF1F5,
-            selectionForeground: 0x4C4F69,
-            selectionBackground: 0xACB0BE,
-            palette: [
-                0x5C5F77, 0xD20F39, 0x40A02B, 0xDF8E1D,
-                0x1E66F5, 0x8839EF, 0x179299, 0xACB0BE,
-            ]
-        )
-        let solarizedLight = Theme(
-            name: "Solarized Light",
-            foreground: 0x657B83,
-            background: 0xFDF6E3,
-            cursor: 0x586E75,
-            cursorText: 0xFDF6E3,
-            selectionForeground: 0x586E75,
-            selectionBackground: 0xEEE8D5,
-            palette: [
-                0x073642, 0xDC322F, 0x859900, 0xB58900,
-                0x268BD2, 0xD33682, 0x2AA198, 0xEEE8D5,
-            ]
-        )
-        let pureWhite = Theme(
-            name: "Pure White",
-            foreground: 0x000000,
-            background: 0xFFFFFF,
-            cursor: 0xFFFF00, // intentionally low-contrast yellow cursor
-            cursorText: 0x000000,
-            selectionForeground: 0xFFFFFF,
-            selectionBackground: 0x000000,
-            palette: [
-                0x000000, 0xCC0000, 0x00AA00, 0xCCCC00,
-                0x88CCFF, 0xAA00AA, 0x00AAAA, 0xCCCCCC, // intentionally pale blue accent on white
-            ]
-        )
+    private func assertSettingsThemePassesWCAG(_ theme: Theme, file: StaticString = #filePath, line: UInt = #line) {
+        let resolved = SettingsTheme.from(theme: theme)
+        XCTAssertEqual(resolved.isDark, theme.isDark, theme.name, file: file, line: line)
+        XCTAssertEqual(resolved.nsAppearance?.name, theme.isDark ? .darkAqua : .aqua, theme.name, file: file, line: line)
+        XCTAssertNotEqual(resolved.cardBackgroundRGBA, resolved.windowBackgroundRGBA, "\(theme.name) card != window", file: file, line: line)
 
-        let cases: [(Theme, expectedDark: Bool)] = [
-            (tokyoNight, true),
-            (gruvboxDark, true),
-            (pureBlack, true),
-            (Theme.fallback, true),
-            (catppuccinLatte, false),
-            (solarizedLight, false),
-            (pureWhite, false),
+        let surfaces: [(String, ChromeRGBA)] = [
+            ("window", resolved.windowBackgroundRGBA),
+            ("card", resolved.cardBackgroundRGBA),
+            ("sidebar", resolved.sidebarBackgroundRGBA),
+            ("selection", resolved.sidebarSelectionFillRGBA),
         ]
 
-        for (theme, expectedDark) in cases {
-            let resolved = SettingsTheme.from(theme: theme)
-            XCTAssertEqual(resolved.isDark, expectedDark, theme.name)
-            XCTAssertEqual(resolved.nsAppearance?.name, expectedDark ? .darkAqua : .aqua, theme.name)
-            XCTAssertNotEqual(resolved.cardBackgroundRGBA, resolved.windowBackgroundRGBA, "\(theme.name) card != window")
+        for (label, bg) in surfaces {
+            XCTAssertGreaterThanOrEqual(
+                SettingsTheme.contrastRatio(resolved.primaryTextRGBA, bg), 4.5,
+                "\(theme.name) primaryText vs \(label)", file: file, line: line
+            )
+            XCTAssertGreaterThanOrEqual(
+                SettingsTheme.contrastRatio(resolved.secondaryTextRGBA, bg), 4.5,
+                "\(theme.name) secondaryText vs \(label)", file: file, line: line
+            )
+            XCTAssertGreaterThanOrEqual(
+                SettingsTheme.contrastRatio(resolved.tertiaryTextRGBA, bg), 3.0,
+                "\(theme.name) tertiaryText vs \(label)", file: file, line: line
+            )
+            XCTAssertGreaterThanOrEqual(
+                SettingsTheme.contrastRatio(resolved.accentRGBA, bg), 4.5,
+                "\(theme.name) accent vs \(label)", file: file, line: line
+            )
+        }
 
-            let primaryOnCard = SettingsTheme.contrastRatio(resolved.primaryTextRGBA, resolved.cardBackgroundRGBA)
-            let primaryOnWin = SettingsTheme.contrastRatio(resolved.primaryTextRGBA, resolved.windowBackgroundRGBA)
-            XCTAssertGreaterThanOrEqual(primaryOnCard, 4.5, "\(theme.name) primaryText vs card")
-            XCTAssertGreaterThanOrEqual(primaryOnWin, 4.5, "\(theme.name) primaryText vs window")
+        XCTAssertGreaterThanOrEqual(
+            SettingsTheme.contrastRatio(resolved.accentTextRGBA, resolved.accentRGBA), 4.5,
+            "\(theme.name) accentText vs accent", file: file, line: line
+        )
 
-            let accentOnCard = SettingsTheme.contrastRatio(resolved.accentRGBA, resolved.cardBackgroundRGBA)
-            let accentOnWin = SettingsTheme.contrastRatio(resolved.accentRGBA, resolved.windowBackgroundRGBA)
-            XCTAssertGreaterThanOrEqual(accentOnCard, 4.5, "\(theme.name) accent vs card")
-            XCTAssertGreaterThanOrEqual(accentOnWin, 4.5, "\(theme.name) accent vs window")
+        let cardAccentSoft = resolved.cardBackgroundRGBA.mixed(
+            resolved.accentSoftRGBA.alpha,
+            with: resolved.accentRGBA
+        )
+        let selectionAccentSoft = resolved.sidebarSelectionFillRGBA.mixed(
+            resolved.accentSoftRGBA.alpha,
+            with: resolved.accentRGBA
+        )
+        XCTAssertGreaterThanOrEqual(
+            SettingsTheme.contrastRatio(resolved.accentOnSoftRGBA, cardAccentSoft), 4.5,
+            "\(theme.name) accentOnSoft vs card+accentSoft", file: file, line: line
+        )
+        XCTAssertGreaterThanOrEqual(
+            SettingsTheme.contrastRatio(resolved.accentOnSoftRGBA, selectionAccentSoft), 4.5,
+            "\(theme.name) accentOnSoft vs selection+accentSoft", file: file, line: line
+        )
 
-            let textOnAccent = SettingsTheme.contrastRatio(resolved.accentTextRGBA, resolved.accentRGBA)
-            XCTAssertGreaterThanOrEqual(textOnAccent, 4.5, "\(theme.name) accentText vs accent")
+        let cardDangerSoft = resolved.cardBackgroundRGBA.mixed(
+            resolved.dangerSoftRGBA.alpha,
+            with: resolved.dangerRGBA
+        )
+        XCTAssertGreaterThanOrEqual(
+            SettingsTheme.contrastRatio(resolved.dangerOnSoftRGBA, cardDangerSoft), 4.5,
+            "\(theme.name) dangerOnSoft vs card+dangerSoft", file: file, line: line
+        )
+        let cardWarningSoft = resolved.cardBackgroundRGBA.mixed(
+            resolved.warningSoftRGBA.alpha,
+            with: resolved.warningRGBA
+        )
+        XCTAssertGreaterThanOrEqual(
+            SettingsTheme.contrastRatio(resolved.warningOnSoftRGBA, cardWarningSoft), 4.5,
+            "\(theme.name) warningOnSoft vs card+warningSoft", file: file, line: line
+        )
+        let cardInfoSoft = resolved.cardBackgroundRGBA.mixed(
+            resolved.infoSoftRGBA.alpha,
+            with: resolved.infoRGBA
+        )
+        XCTAssertGreaterThanOrEqual(
+            SettingsTheme.contrastRatio(resolved.infoOnSoftRGBA, cardInfoSoft), 4.5,
+            "\(theme.name) infoOnSoft vs card+infoSoft", file: file, line: line
+        )
+    }
+
+    func testSettingsThemeWCAGContrastAcrossDarkLightExtremeAndFallbackThemes() {
+        let syntheticThemes = [
+            Theme(
+                name: "Tokyo Night",
+                foreground: 0xC0CAF5, background: 0x1A1B26, cursor: 0xC0CAF5, cursorText: 0x1A1B26,
+                selectionForeground: 0xC0CAF5, selectionBackground: 0x33467C,
+                palette: [0x15161E, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xA9B1D6]
+            ),
+            Theme(
+                name: "Atom One Dark",
+                foreground: 0xABB2BF, background: 0x21252B, cursor: 0x528BFF, cursorText: 0x21252B,
+                selectionForeground: 0xABB2BF, selectionBackground: 0x3E4451,
+                palette: [0x21252B, 0xE06C75, 0x98C379, 0xE5C07B, 0x61AFEF, 0xC678DD, 0x56B6C2, 0xABB2BF]
+            ),
+            Theme(
+                name: "Blue Dolphin",
+                foreground: 0xC5F4FF, background: 0x006984, cursor: 0xFFCC00, cursorText: 0x006984,
+                selectionForeground: 0x006984, selectionBackground: 0xC5F4FF,
+                palette: [0x292D3E, 0xFF8288, 0xB4FA72, 0xF4F99D, 0x82AAFF, 0xE891FF, 0x89DDFF, 0xFFFFFF]
+            ),
+            Theme(
+                name: "C64",
+                foreground: 0x7869C4, background: 0x40318D, cursor: 0x7869C4, cursorText: 0x40318D,
+                selectionForeground: 0x40318D, selectionBackground: 0x7869C4,
+                palette: [0x000000, 0x883932, 0x55A049, 0xBFCE72, 0x40318D, 0x8B3F96, 0x67B6BD, 0xFFFFFF]
+            ),
+            Theme(
+                name: "Bluloco Dark",
+                foreground: 0xABB2BF, background: 0x282C34, cursor: 0xFFCC00, cursorText: 0x282C34,
+                selectionForeground: 0xABB2BF, selectionBackground: 0x3E4451,
+                palette: [0x282C34, 0xFC2F52, 0x25A45C, 0xFF936A, 0x3476FF, 0x7A82DA, 0x4483AA, 0xABB2BF]
+            ),
+            Theme(
+                name: "Hot Dog Stand",
+                foreground: 0xFFFF00, background: 0xFF0000, cursor: 0xFFFFFF, cursorText: 0x000000,
+                selectionForeground: 0xFF0000, selectionBackground: 0xFFFF00,
+                palette: [0x000000, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF]
+            ),
+            Theme(
+                name: "Fairyfloss",
+                foreground: 0xF8F8F2, background: 0x5A5475, cursor: 0xFFB8D1, cursorText: 0x5A5475,
+                selectionForeground: 0xF8F8F2, selectionBackground: 0x8077A8,
+                palette: [0x42395D, 0xFF857F, 0xC2FFDF, 0xFFEA00, 0x55B5DB, 0xFFB8D1, 0xC5A3FF, 0xF8F8F2]
+            ),
+            Theme(
+                name: "CGA",
+                foreground: 0xAAAAAA, background: 0x000000, cursor: 0xB8B8B8, cursorText: 0x000000,
+                selectionForeground: 0x000000, selectionBackground: 0xAAAAAA,
+                palette: [0x000000, 0xAA0000, 0x00AA00, 0xAA5500, 0x0000AA, 0xAA00AA, 0x00AAAA, 0xAAAAAA]
+            ),
+            Theme(
+                name: "Pure Black",
+                foreground: 0xFFFFFF, background: 0x000000, cursor: 0xFFFFFF, cursorText: 0x000000,
+                selectionForeground: 0x000000, selectionBackground: 0xFFFFFF,
+                palette: [0x000000, 0xFF5555, 0x50FA7B, 0xF1FA8C, 0x1F3A93, 0xFF79C6, 0x8BE9FD, 0xBFBFBF]
+            ),
+            Theme(
+                name: "Catppuccin Latte",
+                foreground: 0x4C4F69, background: 0xEFF1F5, cursor: 0xDC8A78, cursorText: 0xEFF1F5,
+                selectionForeground: 0x4C4F69, selectionBackground: 0xACB0BE,
+                palette: [0x5C5F77, 0xD20F39, 0x40A02B, 0xDF8E1D, 0x1E66F5, 0x8839EF, 0x179299, 0xACB0BE]
+            ),
+            Theme(
+                name: "Solarized Light",
+                foreground: 0x657B83, background: 0xFDF6E3, cursor: 0x586E75, cursorText: 0xFDF6E3,
+                selectionForeground: 0x586E75, selectionBackground: 0xEEE8D5,
+                palette: [0x073642, 0xDC322F, 0x859900, 0xB58900, 0x268BD2, 0xD33682, 0x2AA198, 0xEEE8D5]
+            ),
+            Theme(
+                name: "Pure White",
+                foreground: 0x000000, background: 0xFFFFFF, cursor: 0xFFFF00, cursorText: 0x000000,
+                selectionForeground: 0xFFFFFF, selectionBackground: 0x000000,
+                palette: [0x000000, 0xCC0000, 0x00AA00, 0xCCCC00, 0x88CCFF, 0xAA00AA, 0x00AAAA, 0xCCCCCC]
+            ),
+            Theme.fallback,
+        ]
+
+        for theme in syntheticThemes {
+            assertSettingsThemePassesWCAG(theme)
+        }
+    }
+
+    func testSettingsThemePassesWCAGAcrossAllBundledThemes() throws {
+        let cfg = AppConfig.load()
+        XCTAssertGreaterThan(cfg.themes.count, 500)
+        for choice in cfg.themes {
+            let raw = try XCTUnwrap(Core.shared.themeJSON(choice.name), "Missing theme JSON for \(choice.name)")
+            let dict = try XCTUnwrap(JSON.decode(raw) as? [String: Any])
+            let theme = Theme(json: dict)
+            assertSettingsThemePassesWCAG(theme)
         }
     }
 
@@ -413,5 +475,69 @@ final class SettingsPerfAndThemeTests: XCTestCase {
             ThemeCatalog.filterChoices(themes, current: "/Users/me/custom-nord.toml", query: "nord").map(\.name),
             ["/Users/me/custom-nord.toml"]
         )
+    }
+
+    // MARK: - 7. Color Drag vs ResetSlot Debounce Race
+
+    func testSettingsStoreResetCancelsPendingColorDragCommitAndPreventsStaleFlush() {
+        let store = SettingsStore()
+        var scheduled: [(cancelled: Bool, action: @MainActor () -> Void)] = []
+        var commits: [(key: String, isNull: Bool, hex: String?)] = []
+
+        store.colorDebounceScheduler = { _, action in
+            let idx = scheduled.count
+            scheduled.append((cancelled: false, action: action))
+            return {
+                scheduled[idx].cancelled = true
+            }
+        }
+        store.onCommitForTesting = { key, value in
+            commits.append((key: key, isNull: value is NSNull, hex: value as? String))
+        }
+
+        // User drags custom color picker -> schedules debounced commit
+        store.scheduleColorCommit(key: "colors.background", hex: "#123456", savedHex: "#0e1116")
+        XCTAssertTrue(store.hasPendingColorCommit(for: "colors.background"))
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertFalse(scheduled[0].cancelled)
+
+        // User clicks ResetSlot (NSNull) before 150ms timer fires
+        store.commit("colors.background", NSNull())
+        XCTAssertFalse(store.hasPendingColorCommit(for: "colors.background"))
+        XCTAssertTrue(scheduled[0].cancelled)
+        XCTAssertEqual(commits.count, 1)
+        XCTAssertTrue(commits[0].isNull)
+
+        // Stale timer callback & onDisappear flush must NOT overwrite the Reset
+        scheduled[0].action()
+        store.flushPendingColorCommit(for: "colors.background")
+        XCTAssertEqual(commits.count, 1)
+    }
+
+    // MARK: - 8. ThemeCatalog Swatch Update & Invalidation
+
+    func testThemeCatalogUpdateAndInvalidate() {
+        let catalog = ThemeCatalog.shared
+        let name = "test-custom-\(UUID().uuidString)"
+        let initial = Theme(
+            name: name,
+            foreground: 0xEEEEEE,
+            background: 0x111111,
+            cursor: 0xFF0000,
+            cursorText: 0x111111,
+            selectionForeground: 0x111111,
+            selectionBackground: 0xEEEEEE,
+            palette: [0x111111, 0xAA0000, 0x00AA00, 0xAAAA00, 0x0000AA]
+        )
+        catalog.update(theme: initial)
+        XCTAssertEqual(catalog.swatch(for: name)?.background, 0x111111)
+
+        var updated = initial
+        updated.background = 0x223344
+        catalog.update(theme: updated)
+        XCTAssertEqual(catalog.swatch(for: name)?.background, 0x223344)
+
+        catalog.invalidate(name: name)
+        XCTAssertNil(catalog.swatch(for: name))
     }
 }
