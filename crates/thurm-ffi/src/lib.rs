@@ -44,6 +44,17 @@ pub type thurm_clipboard_chunk_cb = Option<
         err: *const c_char,
     ),
 >;
+pub type thurm_agent_media_chunk_cb = Option<
+    unsafe extern "C" fn(
+        mime: *const c_char,
+        data: *const u8,
+        data_len: usize,
+        total_len: u64,
+        eof: bool,
+        err: *const c_char,
+        ctx: *mut c_void,
+    ),
+>;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -1421,6 +1432,11 @@ fn clipboard_read_pool() -> &'static BoundedPool {
     POOL.get_or_init(|| BoundedPool::new("thurm-clip-read", 4, 64))
 }
 
+fn agent_media_read_pool() -> &'static BoundedPool {
+    static POOL: OnceLock<BoundedPool> = OnceLock::new();
+    POOL.get_or_init(|| BoundedPool::new("thurm-media-read", 4, 64))
+}
+
 fn request_async_pool() -> &'static BoundedPool {
     static POOL: OnceLock<BoundedPool> = OnceLock::new();
     POOL.get_or_init(|| BoundedPool::new("thurm-request", 16, 256))
@@ -1488,6 +1504,105 @@ pub unsafe extern "C" fn thurm_clipboard_read_chunk_async(
             }
             Ok(other) => reply_err(ctx, &format!("unexpected response {other:?}")),
             Err(e) => reply_err(ctx, &e.to_string()),
+        }
+    }) {
+        reply_err(ctx, &e);
+    }
+}
+
+const AGENT_MEDIA_READ_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Asynchronously reads a raw byte chunk of an [`thurm_proto::AgentMediaRef`] attachment for
+/// `pane` by its 64-char SHA-256 hex `id`. `max_bytes == 0` defaults to
+/// [`thurm_proto::AGENT_MEDIA_CHUNK_DEFAULT`] (256 KiB) and clamps to
+/// [`thurm_proto::AGENT_MEDIA_CHUNK_MAX`] (960 KiB). Guarantees `cb` is invoked on every exit
+/// path (when `cb` is non-NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_read_agent_media_async(
+    client: *mut thurm_client,
+    pane: u64,
+    id: *const c_char,
+    offset: u64,
+    max_bytes: u32,
+    cb: thurm_agent_media_chunk_cb,
+    ctx: *mut c_void,
+) {
+    let Some(cb) = cb else {
+        return;
+    };
+    let reply_err = move |ctx: Ctx, msg: &str| {
+        let cstr = CString::new(msg.replace('\0', " "))
+            .unwrap_or_else(|_| CString::new("agent media read failed").expect("static"));
+        unsafe {
+            cb(
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                0,
+                false,
+                cstr.as_ptr(),
+                ctx.0,
+            )
+        };
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply_err(ctx, "not connected");
+    };
+    let Some(id) = (unsafe { opt_str(id) }).filter(|s| !s.is_empty()) else {
+        return reply_err(ctx, "invalid media id");
+    };
+    let id = id.to_owned();
+    if !c.client.has_capability(thurm_proto::CAP_AGENT_MEDIA) {
+        return reply_err(ctx, "daemon does not support agent-media");
+    }
+    let conn = c.client.clone();
+    let direct = direct_host(c);
+    let max_bytes = if max_bytes == 0 {
+        thurm_proto::AGENT_MEDIA_CHUNK_DEFAULT
+    } else {
+        max_bytes.min(thurm_proto::AGENT_MEDIA_CHUNK_MAX)
+    };
+    if let Err(e) = agent_media_read_pool().try_submit(move || {
+        if direct {
+            return reply_err(ctx, "not available on a host without Thurm");
+        }
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            conn.request_timeout(
+                Request::ReadAgentMedia {
+                    pane,
+                    id,
+                    offset,
+                    max_bytes,
+                },
+                Some(AGENT_MEDIA_READ_TIMEOUT),
+            )
+        }));
+        match res {
+            Ok(Ok(Response::AgentMediaChunk(chunk))) => {
+                let Ok(c_mime) = CString::new(chunk.mime.replace('\0', " ")) else {
+                    return reply_err(ctx, "invalid media mime");
+                };
+                let ptr = if chunk.data.is_empty() {
+                    (&[] as &[u8]).as_ptr()
+                } else {
+                    chunk.data.as_ptr()
+                };
+                unsafe {
+                    cb(
+                        c_mime.as_ptr(),
+                        ptr,
+                        chunk.data.len(),
+                        chunk.total_bytes,
+                        chunk.eof,
+                        std::ptr::null(),
+                        ctx.0,
+                    )
+                };
+            }
+            Ok(Ok(other)) => reply_err(ctx, &format!("unexpected response {other:?}")),
+            Ok(Err(e)) => reply_err(ctx, &e.to_string()),
+            Err(_) => reply_err(ctx, "internal error reading agent media"),
         }
     }) {
         reply_err(ctx, &e);
@@ -11092,5 +11207,184 @@ mod tests {
 
         unsafe { thurm_disconnect(client) };
         server.join().unwrap();
+    }
+
+    #[test]
+    fn read_agent_media_async_validates_pointers_caps_and_delivers_raw_bytes() {
+        use std::ffi::CStr;
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use thurm_proto::{AgentMediaChunk, Envelope, ServerMessage, codec};
+
+        #[derive(Debug)]
+        struct Outcome {
+            mime: Option<String>,
+            data: Option<Vec<u8>>,
+            total_len: u64,
+            eof: bool,
+            err: Option<String>,
+        }
+
+        unsafe extern "C" fn media_cb(
+            mime: *const c_char,
+            data: *const u8,
+            data_len: usize,
+            total_len: u64,
+            eof: bool,
+            err: *const c_char,
+            ctx: *mut c_void,
+        ) {
+            let tx = unsafe { Box::from_raw(ctx as *mut mpsc::Sender<Outcome>) };
+            let mime = (!mime.is_null())
+                .then(|| unsafe { CStr::from_ptr(mime) }.to_string_lossy().into_owned());
+            let data = (!data.is_null())
+                .then(|| unsafe { std::slice::from_raw_parts(data, data_len) }.to_vec());
+            let err = (!err.is_null())
+                .then(|| unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned());
+            let _ = tx.send(Outcome {
+                mime,
+                data,
+                total_len,
+                eof,
+                err,
+            });
+        }
+
+        let call = |client: *mut thurm_client, pane: u64, id: *const c_char, offset: u64, max_bytes: u32| -> Outcome {
+            let (tx, rx) = mpsc::channel();
+            let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+            unsafe { thurm_read_agent_media_async(client, pane, id, offset, max_bytes, Some(media_cb), ctx) };
+            rx.recv_timeout(Duration::from_secs(3)).expect("media_cb must fire")
+        };
+
+        // 1. Null client fails cleanly via callback.
+        let valid_id = CString::new("a".repeat(64)).unwrap();
+        let o_null = call(std::ptr::null_mut(), 1, valid_id.as_ptr(), 0, 0);
+        assert!(o_null.mime.is_none() && o_null.data.is_none());
+        assert_eq!(o_null.err.as_deref(), Some("not connected"));
+
+        // 2. Client without CAP_AGENT_MEDIA fails cleanly.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let server_no_cap = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+            let caps: Vec<String> = thurm_proto::CAPABILITIES
+                .iter()
+                .copied()
+                .filter(|&c| c != thurm_proto::CAP_AGENT_MEDIA)
+                .map(str::to_owned)
+                .collect();
+            codec::write_message(
+                &mut s_stream,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: caps,
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = codec::read_message::<_, Envelope>(&mut s_stream);
+        });
+        let c_no_cap = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(c_stream, "ffi-test", false, &[], on_ev, on_disc)
+                .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+        let o_null_id = call(c_no_cap, 1, std::ptr::null(), 0, 0);
+        assert_eq!(o_null_id.err.as_deref(), Some("invalid media id"));
+        let bad_utf8 = [0xffu8, 0];
+        let o_bad_utf8 = call(c_no_cap, 1, bad_utf8.as_ptr().cast(), 0, 0);
+        assert_eq!(o_bad_utf8.err.as_deref(), Some("invalid media id"));
+        let o_no_cap = call(c_no_cap, 1, valid_id.as_ptr(), 0, 0);
+        assert_eq!(
+            o_no_cap.err.as_deref(),
+            Some("daemon does not support agent-media")
+        );
+        unsafe { thurm_disconnect(c_no_cap) };
+        server_no_cap.join().unwrap();
+
+        // 3. Client with CAP_AGENT_MEDIA clamps max_bytes and delivers raw bytes + MIME.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let expected_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4];
+        let server_bytes = expected_bytes.clone();
+        let server_ok = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+            assert!(
+                hello_caps(&hello.request).contains(&thurm_proto::CAP_AGENT_MEDIA.to_owned())
+            );
+            codec::write_message(
+                &mut s_stream,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .copied()
+                            .map(str::to_owned)
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let req_env: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+            match req_env.request {
+                Request::ReadAgentMedia {
+                    pane,
+                    id,
+                    offset,
+                    max_bytes,
+                } => {
+                    assert_eq!(pane, 7);
+                    assert_eq!(id, "a".repeat(64));
+                    assert_eq!(offset, 0);
+                    assert_eq!(max_bytes, thurm_proto::AGENT_MEDIA_CHUNK_MAX);
+                    codec::write_message(
+                        &mut s_stream,
+                        &ServerMessage::Response {
+                            id: req_env.id,
+                            result: Ok(Response::AgentMediaChunk(AgentMediaChunk {
+                                mime: "image/png".into(),
+                                data: server_bytes,
+                                total_bytes: 12,
+                                eof: true,
+                            })),
+                        },
+                    )
+                    .unwrap();
+                }
+                other => panic!("unexpected request: {other:?}"),
+            }
+            let _ = codec::read_message::<_, Envelope>(&mut s_stream);
+        });
+        let c_ok = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(c_stream, "ffi-test", false, &[], on_ev, on_disc)
+                .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+        let ok = call(c_ok, 7, valid_id.as_ptr(), 0, u32::MAX);
+        assert!(ok.err.is_none(), "{ok:?}");
+        assert_eq!(ok.mime.as_deref(), Some("image/png"));
+        assert_eq!(ok.data.as_deref(), Some(expected_bytes.as_slice()));
+        assert_eq!(ok.total_len, 12);
+        assert!(ok.eof);
+        unsafe { thurm_disconnect(c_ok) };
+        server_ok.join().unwrap();
+    }
+
+    fn hello_caps(req: &Request) -> Vec<String> {
+        match req {
+            Request::Hello { capabilities, .. } => capabilities.clone(),
+            other => panic!("expected Hello, got {other:?}"),
+        }
     }
 }

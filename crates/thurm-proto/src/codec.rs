@@ -1324,4 +1324,89 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
     }
+
+    #[test]
+    fn agent_media_v2_codec_roundtrips() {
+        for req in [
+            Request::SubscribeAgentV2 {
+                pane: 3,
+                limit: Some(80),
+            },
+            Request::AgentStreamPageV2 {
+                pane: 3,
+                before_seq: Some(15),
+                limit: Some(40),
+            },
+            Request::ReadAgentMedia {
+                pane: 3,
+                id: "b".repeat(64),
+                offset: 0,
+                max_bytes: AGENT_MEDIA_CHUNK_DEFAULT,
+            },
+        ] {
+            let env = Envelope { id: 9, request: req };
+            let frame = encode(&env).unwrap();
+            let back: Envelope = read_message(&mut frame.as_slice()).unwrap().unwrap();
+            assert_eq!(back.id, 9);
+            assert_eq!(to_json(&back.request), to_json(&env.request));
+        }
+
+        let item = AgentItemV2 {
+            seq: 2,
+            timestamp_ms: Some(1_700_000_000_000),
+            kind: AgentItemKind::Assistant {
+                text: "See ![plot](plot.png)".into(),
+            },
+            attachments: vec![AgentMediaRef::Path {
+                id: "c".repeat(64),
+                path: "/repo/plot.png".into(),
+                cwd: Some("/repo".into()),
+                mime: Some("image/png".into()),
+                alt: Some("plot".into()),
+            }],
+        };
+        let snap = AgentStreamV2Snapshot {
+            pane: 3,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("s1".into()),
+            items: vec![item.clone()],
+            has_more: true,
+            total_items: 12,
+        };
+        let chunk = AgentMediaChunk {
+            mime: "image/png".into(),
+            data: [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a].repeat(128),
+            total_bytes: 1024,
+            eof: true,
+        };
+        let delta = AgentStreamV2Delta {
+            pane: 3,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("s1".into()),
+            reset: false,
+            items: vec![item],
+            has_more: false,
+            total_items: 13,
+        };
+
+        for msg in [
+            ServerMessage::Response {
+                id: 1,
+                result: Ok(Response::AgentStreamV2(snap.clone())),
+            },
+            ServerMessage::Response {
+                id: 2,
+                result: Ok(Response::AgentMediaChunk(chunk.clone())),
+            },
+            ServerMessage::Event(Event::AgentStreamV2(delta.clone())),
+        ] {
+            for mode in [DeflateMode::Off, DeflateMode::V1, DeflateMode::V2] {
+                let frame = encode_frame_mode(&msg, mode).unwrap();
+                let back = decode_message(payload(&frame)).unwrap();
+                assert_eq!(to_json(&back), to_json(&msg));
+            }
+        }
+    }
 }

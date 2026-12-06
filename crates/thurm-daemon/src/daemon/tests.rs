@@ -3631,7 +3631,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 quarantine_gen: 0,
                 subscribers: HashMap::new(),
                 next_attach_gen: 0,
-                agent_subscribers: HashSet::new(),
+                agent_subscribers: HashMap::new(),
                 terminal_attachment: None,
                 attachment_owner_atomic: attachment_owner,
                 wanted: HashMap::new(),
@@ -4121,7 +4121,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             quarantine_gen: 0,
             subscribers: HashMap::new(),
             next_attach_gen: 0,
-            agent_subscribers: HashSet::new(),
+            agent_subscribers: HashMap::new(),
             terminal_attachment: None,
             attachment_owner_atomic: attachment_owner,
             wanted: HashMap::new(),
@@ -11138,5 +11138,369 @@ fn idle_suspend_unsubscribe_and_rejected_agent_calls_do_not_wake_or_prevent_delt
     assert!(!pane.state.lock().compress_done);
 
     daemon.close_pane(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_stream_v2_isolates_v1_subscribers_and_reads_inline_and_path_media() {
+    use base64::Engine;
+    use std::io::Write;
+
+    let dir = std::env::temp_dir().join(format!("thurm-agent-v2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Minimal valid 1x1 PNG (IHDR + header bytes).
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    png.extend_from_slice(&13u32.to_be_bytes());
+    png.extend_from_slice(b"IHDR");
+    png.extend_from_slice(&1u32.to_be_bytes());
+    png.extend_from_slice(&1u32.to_be_bytes());
+    png.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+    // Pad slightly so chunked ReadAgentMedia splits cleanly across two calls.
+    png.extend_from_slice(&[0xabu8; 64]);
+    let b64_png = base64::engine::general_purpose::STANDARD.encode(&png);
+
+    let local_shot = dir.join("upload.png");
+    std::fs::write(&local_shot, &png).unwrap();
+
+    let transcript = dir.join("claude.jsonl");
+    {
+        let mut f = std::fs::File::create(&transcript).unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "isSidechain": false,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b64_png}},
+                        {"type": "text", "text": "Check this PNG"}
+                    ]
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "assistant",
+                "isSidechain": false,
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Checking now"}]
+                }
+            })
+        )
+        .unwrap();
+    }
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("thurmd.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sleep".into(), "30".into()]),
+                cwd: Some(dir.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    let (desktop, _drx) = daemon.add_client();
+    let _ = daemon
+        .dispatch(
+            &desktop,
+            Request::Hello {
+                client: "desktop".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_AGENT_STREAM.into(),
+                    thurm_proto::CAP_AGENT_MEDIA.into(),
+                ],
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &desktop,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "stop".into(),
+                session_id: Some("sess-v2".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+
+    // Client 1 advertises CAP_AGENT_MEDIA in Hello, yet subscribes with V1 SubscribeAgent:
+    // MUST receive only V1 snapshots & V1 deltas.
+    let (v1_client, v1_rx) = daemon.add_client();
+    let Response::Hello { capabilities, .. } = daemon
+        .dispatch(
+            &v1_client,
+            Request::Hello {
+                client: "ios-legacy".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    thurm_proto::CAP_AGENT_STREAM.into(),
+                    thurm_proto::CAP_AGENT_MEDIA.into(),
+                ],
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Hello");
+    };
+    assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_AGENT_MEDIA));
+
+    let Response::AgentStream(v1_snap) = daemon
+        .dispatch(
+            &v1_client,
+            Request::SubscribeAgent { pane, limit: None },
+        )
+        .unwrap()
+    else {
+        panic!("expected V1 AgentStream snapshot");
+    };
+    assert_eq!(v1_snap.items.len(), 2);
+
+    // Client 2 subscribes with V2 SubscribeAgentV2.
+    let (v2_client, v2_rx) = daemon.add_client();
+    let _ = daemon
+        .dispatch(
+            &v2_client,
+            Request::Hello {
+                client: "ios-v2".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    thurm_proto::CAP_AGENT_STREAM.into(),
+                    thurm_proto::CAP_AGENT_MEDIA.into(),
+                ],
+            },
+        )
+        .unwrap();
+    let Response::AgentStreamV2(v2_snap) = daemon
+        .dispatch(
+            &v2_client,
+            Request::SubscribeAgentV2 {
+                pane,
+                limit: Some(1),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected V2 AgentStreamV2 snapshot");
+    };
+    assert_eq!(v2_snap.items.len(), 1);
+    assert!(v2_snap.has_more);
+
+    // Paginate upward via AgentStreamPageV2 to seq 1 with inline attachment.
+    let Response::AgentStreamV2(v2_page) = daemon
+        .dispatch(
+            &v2_client,
+            Request::AgentStreamPageV2 {
+                pane,
+                before_seq: Some(2),
+                limit: Some(5),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected V2 AgentStreamV2 page");
+    };
+    assert_eq!(v2_page.items.len(), 1);
+    let inline_id = match &v2_page.items[0].attachments[0] {
+        thurm_proto::AgentMediaRef::Inline { id, mime, byte_len, .. } => {
+            assert_eq!(mime, "image/png");
+            assert_eq!(*byte_len, png.len() as u64);
+            id.clone()
+        }
+        other => panic!("expected Inline ref, got {other:?}"),
+    };
+
+    // ReadAgentMedia chunked read on inline image.
+    let Response::AgentMediaChunk(c1) = daemon
+        .dispatch(
+            &v2_client,
+            Request::ReadAgentMedia {
+                pane,
+                id: inline_id.clone(),
+                offset: 0,
+                max_bytes: 32,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected AgentMediaChunk");
+    };
+    assert!(!c1.eof);
+    assert_eq!(c1.data.len(), 32);
+    assert_eq!(c1.total_bytes, png.len() as u64);
+
+    let Response::AgentMediaChunk(c2) = daemon
+        .dispatch(
+            &v2_client,
+            Request::ReadAgentMedia {
+                pane,
+                id: inline_id.clone(),
+                offset: 32,
+                max_bytes: 4096,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected AgentMediaChunk");
+    };
+    assert!(c2.eof);
+    let mut reassembled = c1.data;
+    reassembled.extend_from_slice(&c2.data);
+    assert_eq!(reassembled, png);
+
+    // Reject overflow & unknown id via ReadAgentMedia.
+    assert!(
+        daemon
+            .dispatch(
+                &v2_client,
+                Request::ReadAgentMedia {
+                    pane,
+                    id: inline_id.clone(),
+                    offset: u64::MAX - 8,
+                    max_bytes: 64,
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &v2_client,
+                Request::ReadAgentMedia {
+                    pane,
+                    id: "0".repeat(64),
+                    offset: 0,
+                    max_bytes: 64,
+                },
+            )
+            .is_err()
+    );
+
+    // Drain any old events before appending a live user upload line.
+    while v1_rx.try_recv().is_ok() {}
+    while v2_rx.try_recv().is_ok() {}
+
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            "{}",
+            serde_json::json!({
+                "type": "user",
+                "isSidechain": false,
+                "message": {
+                    "role": "user",
+                    "content": format!("{}\nDescribe upload", local_shot.display())
+                }
+            })
+        )
+        .unwrap();
+    }
+    let _ = daemon
+        .dispatch(
+            &desktop,
+            Request::AgentHook {
+                pane,
+                agent: "claude".into(),
+                event: "stop".into(),
+                session_id: Some("sess-v2".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: None,
+            },
+        )
+        .unwrap();
+
+    // V1 client receives ONLY Event::AgentStream with unstripped path text.
+    let mut got_v1 = None;
+    while let Ok(msg) = v1_rx.try_recv() {
+        match msg {
+            ServerMessage::Event(Event::AgentStream(d)) => got_v1 = Some(d),
+            ServerMessage::Event(Event::AgentStreamV2(_)) => {
+                panic!("V1 subscriber must NEVER receive Event::AgentStreamV2");
+            }
+            _ => {}
+        }
+    }
+    let d1 = got_v1.expect("V1 subscriber must receive Event::AgentStream");
+    assert_eq!(d1.items.len(), 1);
+    assert!(matches!(
+        &d1.items[0].kind,
+        thurm_proto::AgentItemKind::User { text }
+        if text.contains("upload.png") && text.contains("Describe upload")
+    ));
+
+    // V2 client receives ONLY Event::AgentStreamV2 with stripped standalone upload path & Path attachment.
+    let mut got_v2 = None;
+    while let Ok(msg) = v2_rx.try_recv() {
+        match msg {
+            ServerMessage::Event(Event::AgentStreamV2(d)) => got_v2 = Some(d),
+            ServerMessage::Event(Event::AgentStream(_)) => {
+                panic!("V2 subscriber must NEVER receive Event::AgentStream");
+            }
+            _ => {}
+        }
+    }
+    let d2 = got_v2.expect("V2 subscriber must receive Event::AgentStreamV2");
+    assert_eq!(d2.items.len(), 1);
+    assert!(matches!(
+        &d2.items[0].kind,
+        thurm_proto::AgentItemKind::User { text } if text == "Describe upload"
+    ));
+    let path_id = match &d2.items[0].attachments[0] {
+        thurm_proto::AgentMediaRef::Path { id, mime, .. } => {
+            assert_eq!(mime.as_deref(), Some("image/png"));
+            id.clone()
+        }
+        other => panic!("expected Path ref, got {other:?}"),
+    };
+
+    // ReadAgentMedia reads local path image from disk via safe openat walk.
+    let Response::AgentMediaChunk(path_chunk) = daemon
+        .dispatch(
+            &v2_client,
+            Request::ReadAgentMedia {
+                pane,
+                id: path_id,
+                offset: 0,
+                max_bytes: 4096,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected AgentMediaChunk for Path ref");
+    };
+    assert!(path_chunk.eof);
+    assert_eq!(path_chunk.mime, "image/png");
+    assert_eq!(path_chunk.data, png);
+
+    daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);
 }

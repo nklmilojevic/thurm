@@ -334,6 +334,9 @@ final class AppConfig {
     // [ai]
     var aiExplain = false
 
+    // [agents]
+    var agentDefaultView: AgentDefaultView = .terminal
+
     // [push]
     struct Push: Sendable {
         var relay: String?
@@ -595,6 +598,11 @@ final class AppConfig {
         }
         if let ai = c["ai"] as? [String: Any] {
             aiExplain = (jsonBool(ai["enabled"]) ?? false) && (jsonBool(ai["explain"]) ?? true)
+        }
+        if let agents = c["agents"] as? [String: Any] {
+            if let view = jsonString(agents["default_view"]).flatMap(AgentDefaultView.init(rawValue:)) {
+                agentDefaultView = view
+            }
         }
         if let p = c["push"] as? [String: Any] {
             push = Push(relay: jsonString(p["relay"]).flatMap { $0.isEmpty ? nil : $0 },

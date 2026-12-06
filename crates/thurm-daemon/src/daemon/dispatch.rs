@@ -391,6 +391,36 @@ impl Daemon {
                     Err(e) => Err(e.to_string()),
                 }
             }
+            Request::SubscribeAgentV2 { pane, limit } => {
+                let daemon = self.clone();
+                let client_inner = client.clone();
+                let reply_client = client.clone();
+                let submitted = self.request_pool.try_submit(move || {
+                    let replied = AtomicBool::new(false);
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        daemon.subscribe_agent_v2_inner(&client_inner, pane, limit, |snap| {
+                            replied.store(true, Ordering::Release);
+                            if id != 0 {
+                                reply_client.send(ServerMessage::Response {
+                                    id,
+                                    result: Ok(Response::AgentStreamV2(snap)),
+                                });
+                            }
+                        })
+                    }))
+                    .unwrap_or_else(|_| Err("the daemon hit an internal error".into()));
+                    if let Err(e) = result
+                        && id != 0
+                        && !replied.load(Ordering::Acquire)
+                    {
+                        client_inner.send(ServerMessage::Response { id, result: Err(e) });
+                    }
+                });
+                match submitted {
+                    Ok(()) => return,
+                    Err(e) => Err(e.to_string()),
+                }
+            }
             // Slow queries must not block later requests, including the desktop client's reply.
             // Responses carry their request ID.
             slow @ (Request::Complete { .. }
@@ -399,6 +429,8 @@ impl Daemon {
             | Request::GitDiffScoped { .. }
             | Request::GitCommits { .. }
             | Request::AgentStreamPage { .. }
+            | Request::AgentStreamPageV2 { .. }
+            | Request::ReadAgentMedia { .. }
             | Request::Processes { .. }
             | Request::Ports { .. }
             // An upload's admission may walk and prune the kept drops.
@@ -2060,6 +2092,9 @@ impl Daemon {
             Request::SubscribeAgent { pane, limit } => self
                 .subscribe_agent_inner(client, pane, limit, |_| {})
                 .map(Response::AgentStream),
+            Request::SubscribeAgentV2 { pane, limit } => self
+                .subscribe_agent_v2_inner(client, pane, limit, |_| {})
+                .map(Response::AgentStreamV2),
             Request::UnsubscribeAgent { pane } => {
                 self.with_pane(pane, |_, st| {
                     st.agent_subscribers.remove(&client.id);
@@ -2081,16 +2116,51 @@ impl Daemon {
                         stream: crate::agent_stream::AgentStream::new(),
                         last_used: Instant::now(),
                     });
-                    let delta = cached.stream.sync(pane, source, cwd.as_deref());
+                    let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
                     cached.last_used = Instant::now();
                     let snap = cached.stream.page(pane, before_seq, limit, cwd.as_deref());
-                    if let Some(delta) = delta {
-                        self.broadcast_agent_stream_delta(&p, delta, None);
+                    if let Some((delta_v1, delta_v2)) = deltas {
+                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None);
                     }
                     snap
                 };
                 Ok(Response::AgentStream(snap))
             }
+            Request::AgentStreamPageV2 {
+                pane,
+                before_seq,
+                limit,
+            } => {
+                let p = self
+                    .pane(pane)
+                    .ok_or_else(|| format!("no such pane: {pane}"))?;
+                let (source, cwd) = self.resolve_pane_transcript(&p);
+                let snap = {
+                    let mut guard = p.agent_stream.lock();
+                    let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                        stream: crate::agent_stream::AgentStream::new(),
+                        last_used: Instant::now(),
+                    });
+                    let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
+                    cached.last_used = Instant::now();
+                    let snap = cached
+                        .stream
+                        .page_v2(pane, before_seq, limit, cwd.as_deref());
+                    if let Some((delta_v1, delta_v2)) = deltas {
+                        self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, None);
+                    }
+                    snap
+                };
+                Ok(Response::AgentStreamV2(snap))
+            }
+            Request::ReadAgentMedia {
+                pane,
+                id,
+                offset,
+                max_bytes,
+            } => self
+                .read_agent_media(pane, &id, offset, max_bytes)
+                .map(Response::AgentMediaChunk),
         }
     }
 

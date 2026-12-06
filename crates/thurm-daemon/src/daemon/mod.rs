@@ -1887,6 +1887,7 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
             | Event::NotifyPrompt { .. }
             | Event::PaneRead { .. }
             | Event::AgentStream(_)
+            | Event::AgentStreamV2(_)
             | Event::PortsChanged { .. }
             | Event::TodoChanged { .. }
             | Event::LayoutChanged
@@ -1945,7 +1946,10 @@ fn classify_outbound(
         ServerMessage::Response {
             result: Ok(resp), ..
         } => {
-            if matches!(resp, Response::ClipboardChunk { .. }) {
+            if matches!(
+                resp,
+                Response::ClipboardChunk { .. } | Response::AgentMediaChunk(_)
+            ) {
                 if weight > 64 * 1024 {
                     Lane::Bulk
                 } else {
@@ -1957,6 +1961,7 @@ fn classify_outbound(
                     Response::GitDiff(_)
                         | Response::GitCommits(_)
                         | Response::AgentStream(_)
+                        | Response::AgentStreamV2(_)
                         | Response::ResumeRecords(_)
                         | Response::ResumeRecordsV2(_)
                         | Response::ClipboardData { .. }
@@ -1988,7 +1993,10 @@ fn classify_outbound(
             | Event::TodoChanged { .. } => Lane::High,
             Event::EventDropped { .. } => Lane::Normal,
             Event::ClipboardSpoolReady { .. } => Lane::Normal,
-            Event::AgentStream(_) | Event::ClipboardStore { .. } | Event::ClipboardWrite { .. } => {
+            Event::AgentStream(_)
+            | Event::AgentStreamV2(_)
+            | Event::ClipboardStore { .. }
+            | Event::ClipboardWrite { .. } => {
                 Lane::Bulk
             }
             Event::Attach { pane, state, .. }
@@ -2047,6 +2055,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 (false, text.as_ref().map_or(0, String::len).max(256))
             }
             Event::AgentStream(d) => (false, agent_items_weight(&d.items)),
+            Event::AgentStreamV2(d) => (false, agent_items_v2_weight(&d.items)),
             Event::PaneInfo(info) => (false, pane_info_weight(info)),
             Event::PaneActivity(pa) => (false, pane_info_weight(&pa.info).saturating_add(16)),
             Event::PaneTitles(pt) => (
@@ -2251,6 +2260,11 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .sum::<usize>()
                     .max(256),
                 Response::AgentStream(s) => agent_items_weight(&s.items),
+                Response::AgentStreamV2(s) => agent_items_v2_weight(&s.items),
+                Response::AgentMediaChunk(c) => 64usize
+                    .saturating_add(c.mime.len())
+                    .saturating_add(c.data.len())
+                    .max(256),
                 Response::Compressed { data } => data.len().max(256),
                 Response::TodoList(list) => list.as_ref().map_or(256, todo_list_weight),
                 Response::TodoLists(lists) => {
@@ -2317,19 +2331,55 @@ fn port_entries_weight(ports: &[thurm_proto::PortEntry]) -> usize {
 fn agent_items_weight(items: &[thurm_proto::AgentItem]) -> usize {
     items
         .iter()
-        .map(|i| match &i.kind {
-            thurm_proto::AgentItemKind::User { text }
-            | thurm_proto::AgentItemKind::Assistant { text }
-            | thurm_proto::AgentItemKind::Thinking { text }
-            | thurm_proto::AgentItemKind::Notice { text, .. } => 64 + text.len(),
-            thurm_proto::AgentItemKind::ToolCall {
-                summary, detail, ..
-            } => 96 + summary.len() + detail.as_ref().map_or(0, String::len),
-            thurm_proto::AgentItemKind::ToolResult { output, .. } => 96 + output.len(),
-            thurm_proto::AgentItemKind::Other { label, text } => 64 + label.len() + text.len(),
+        .map(|i| agent_item_kind_weight(&i.kind))
+        .sum::<usize>()
+        .max(256)
+}
+
+fn agent_items_v2_weight(items: &[thurm_proto::AgentItemV2]) -> usize {
+    items
+        .iter()
+        .map(|i| {
+            agent_item_kind_weight(&i.kind).saturating_add(
+                i.attachments
+                    .iter()
+                    .map(|a| match a {
+                        thurm_proto::AgentMediaRef::Inline { id, mime, alt, .. } => 96usize
+                            .saturating_add(id.len())
+                            .saturating_add(mime.len())
+                            .saturating_add(alt.as_ref().map_or(0, String::len)),
+                        thurm_proto::AgentMediaRef::Path {
+                            id,
+                            path,
+                            cwd,
+                            mime,
+                            alt,
+                        } => 96usize
+                            .saturating_add(id.len())
+                            .saturating_add(path.len())
+                            .saturating_add(cwd.as_ref().map_or(0, String::len))
+                            .saturating_add(mime.as_ref().map_or(0, String::len))
+                            .saturating_add(alt.as_ref().map_or(0, String::len)),
+                    })
+                    .sum::<usize>(),
+            )
         })
         .sum::<usize>()
         .max(256)
+}
+
+fn agent_item_kind_weight(kind: &thurm_proto::AgentItemKind) -> usize {
+    match kind {
+        thurm_proto::AgentItemKind::User { text }
+        | thurm_proto::AgentItemKind::Assistant { text }
+        | thurm_proto::AgentItemKind::Thinking { text }
+        | thurm_proto::AgentItemKind::Notice { text, .. } => 64 + text.len(),
+        thurm_proto::AgentItemKind::ToolCall {
+            summary, detail, ..
+        } => 96 + summary.len() + detail.as_ref().map_or(0, String::len),
+        thurm_proto::AgentItemKind::ToolResult { output, .. } => 96 + output.len(),
+        thurm_proto::AgentItemKind::Other { label, text } => 64 + label.len() + text.len(),
+    }
 }
 
 pub(super) fn resume_record_weight(
@@ -2838,6 +2888,13 @@ impl OutputRing {
     }
 }
 
+/// Wire version negotiated per subscription via `SubscribeAgent` vs `SubscribeAgentV2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentStreamVersion {
+    V1,
+    V2,
+}
+
 pub struct PaneState {
     pub term: Terminal,
     pub pty: Pty,
@@ -2861,8 +2918,8 @@ pub struct PaneState {
     /// Monotonic generation incremented on every quarantine entry to detect concurrent re-quarantine.
     pub(super) quarantine_gen: u64,
     pub subscribers: HashMap<u64, Subscriber>,
-    /// Clients subscribed to structured agent transcript deltas (`Request::SubscribeAgent`).
-    pub agent_subscribers: HashSet<u64>,
+    /// Clients subscribed to structured agent transcript deltas (`Request::SubscribeAgent` / `Request::SubscribeAgentV2`).
+    pub agent_subscribers: HashMap<u64, AgentStreamVersion>,
     pub terminal_attachment: Option<(u64, PaneSize)>,
     pub(super) attachment_owner_atomic: Arc<AtomicU64>,
     /// Per client, the size it shows the pane at (see `active_size`).
@@ -3203,6 +3260,7 @@ pub struct Daemon {
     pub(super) save_lock: Mutex<()>,
     pub(super) readers: ReaderGate,
     pub socket: PathBuf,
+    pub(super) state_dir: PathBuf,
     pub(super) integration_dir: Option<PathBuf>,
     pub(super) session_dirty: AtomicBool,
     /// An OSC 7577 record was set or removed, or a pane closed: the monitor saves on its next
@@ -3361,6 +3419,7 @@ impl Daemon {
             save_lock: Mutex::new(()),
             readers: ReaderGate::new().expect("reader gate pipe"),
             socket,
+            state_dir: state_dir.clone(),
             integration_dir,
             session_dirty: AtomicBool::new(false),
             resume_save_due: AtomicBool::new(false),

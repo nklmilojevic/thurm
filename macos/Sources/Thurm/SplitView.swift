@@ -16,6 +16,9 @@ final class TabContentView: NSView {
     }
     private(set) var views: [PaneKey: TerminalView] = [:]
     private var headers: [PaneKey: PaneHeader] = [:]
+    private(set) var chatPanes: Set<PaneKey> = []
+    private(set) var explicitTerminalPanes: Set<PaneKey> = []
+    private var chatControllers: [PaneKey: AgentChatPaneController] = [:]
     private let backdrop = SplitBackdrop()
     private let chrome = CardChrome()
     /// `window.active_pane_border` without pane headers: the ring around the focused pane (the
@@ -265,6 +268,7 @@ final class TabContentView: NSView {
     private func syncViews(keepingClosed: Bool = false) {
         let ids = Set(paneIds)
         for (id, view) in views where !ids.contains(id) {
+            teardownChat(for: id, clearExplicit: true)
             view.detach()
             views.removeValue(forKey: id)
             let header = headers.removeValue(forKey: id)
@@ -274,6 +278,9 @@ final class TabContentView: NSView {
                 view.removeFromSuperview()
                 header?.removeFromSuperview()
             }
+        }
+        for id in Array(chatControllers.keys) where !ids.contains(id) {
+            teardownChat(for: id, clearExplicit: true)
         }
         for id in paneIds where views[id] == nil {
             let view = TerminalView(pane: id)
@@ -308,6 +315,9 @@ final class TabContentView: NSView {
         for (i, view) in subviews.enumerated() where view is TerminalView {
             set(view, 100 + i)
         }
+        for (i, view) in subviews.enumerated() where view is AgentChatHostView {
+            set(view, 150 + i)
+        }
         for (i, view) in subviews.enumerated() where view is PaneHeader {
             set(view, 200 + i)
         }
@@ -315,11 +325,12 @@ final class TabContentView: NSView {
         set(focusRing, 10_001)
         let cards = floating.map(\.pane) + leavingCards.sorted { $0.id < $1.id }
         for (i, id) in cards.enumerated() {
-            let base = 20_000 + i * 4
+            let base = 20_000 + i * 5
             set(cardParts[id]?.back, base)
             set(views[id] ?? leaving[id]?.view, base + 1)
-            set(headers[id] ?? leaving[id]?.header, base + 2)
-            set(cardParts[id]?.rim, base + 3)
+            set(chatControllers[id]?.view, base + 2)
+            set(headers[id] ?? leaving[id]?.header, base + 3)
+            set(cardParts[id]?.rim, base + 4)
         }
         set(minimizedBar, 40_000)
         for chip in placedChips.values { set(chip, 40_001) }
@@ -448,8 +459,17 @@ final class TabContentView: NSView {
             hoveredHeaderPane = nil
         }
         for (id, view) in views {
-            view.isHidden = !visible.contains(id)
-            headers[id]?.isHidden = !visible.contains(id)
+            let isVisible = visible.contains(id)
+            let inChat = chatPanes.contains(id)
+            let shouldHideTerminal = !isVisible || inChat
+            if view.isHidden != shouldHideTerminal {
+                view.isHidden = shouldHideTerminal
+                view.visibilityChanged()
+            }
+            headers[id]?.isHidden = !isVisible
+            if let chat = chatControllers[id] {
+                chat.view.isHidden = !isVisible || !inChat
+            }
         }
         for (id, parts) in cardParts {
             parts.back.isHidden = !visible.contains(id)
@@ -460,8 +480,15 @@ final class TabContentView: NSView {
         for (id, rect) in frames {
             guard let view = views[id] ?? leaving[id]?.view else { continue }
             let opacity = contentOpacity(id, at: now)
+            let cornerRadius: CGFloat = cardParts[id] == nil ? 0 : Self.cardRadius - 1
             view.alphaValue = opacity
-            view.layer?.cornerRadius = cardParts[id] == nil ? 0 : Self.cardRadius - 1
+            view.layer?.cornerRadius = cornerRadius
+            let chat = leaving[id] == nil && chatPanes.contains(id) ? chatControllers[id] : nil
+            if let chat {
+                chat.view.alphaValue = opacity
+                chat.view.layer?.cornerRadius = cornerRadius
+                chat.setShowsFloatingTerminalPill(!cards && !isFloating(id))
+            }
             if let parts = cardParts[id] {
                 layoutCard(id, rect: rect, view: view, parts: parts, opacity: opacity)
                 continue
@@ -469,6 +496,7 @@ final class TabContentView: NSView {
             guard cards else {
                 leaving[id]?.header?.isHidden = true
                 view.frame = rect
+                chat?.view.frame = rect
                 if SessionManager.shared.config.paneHeaders == .hover, id == hoveredHeaderPane, leaving[id] == nil {
                     let h = header(for: id)
                     h.isHoverOverlay = true
@@ -494,7 +522,9 @@ final class TabContentView: NSView {
             header.alphaValue = opacity
             header.frame = NSRect(x: inner.minX, y: inner.minY, width: inner.width, height: PaneHeader.height)
             header.leadingInset = headerInset(inner: inner, rect: rect, controls: controls)
-            view.frame = terminalFrame(in: rect, cards: true)
+            let bodyFrame = terminalFrame(in: rect, cards: true)
+            view.frame = bodyFrame
+            chat?.view.frame = bodyFrame
         }
         chrome.isHidden = !cards
         if controls != settledControls {
@@ -607,7 +637,12 @@ final class TabContentView: NSView {
         header.leadingInset = headerInset(inner: inner, rect: rect, controls: titlebarControlsMaxX)
         header.frame = NSRect(x: inner.minX, y: inner.minY, width: inner.width, height: PaneHeader.height)
         header.update(focused: id == focusedPane)
-        view.frame = terminalFrame(in: rect, cards: true)
+        let bodyFrame = terminalFrame(in: rect, cards: true)
+        view.frame = bodyFrame
+        if chatPanes.contains(id), leaving[id] == nil, let chat = chatControllers[id] {
+            chat.view.frame = bodyFrame
+            chat.setShowsFloatingTerminalPill(false)
+        }
     }
 
     /// A pane's terminal in its rectangle: all of it, or with cards inside the card's 1pt
@@ -660,7 +695,9 @@ final class TabContentView: NSView {
     private func updateDimming() {
         let multiple = hasMultipleVisiblePanes
         for (id, view) in views {
-            view.setDimmed(multiple && id != focusedPane)
+            let dimmed = multiple && id != focusedPane
+            view.setDimmed(dimmed)
+            chatControllers[id]?.setDimmed(dimmed)
         }
     }
 
@@ -1008,10 +1045,13 @@ final class TabContentView: NSView {
         if zoomedPane == old { zoomedPane = new }
         root = root.swapping(old, new)
         for i in floating.indices where floating[i].pane == old { floating[i].pane = new }
+        teardownChat(for: old, clearExplicit: true)
         syncViews()
         if wasFocused {
             focusedPane = new
-            if window?.isKeyWindow == true, let view = views[new] { window?.makeFirstResponder(view) }
+            if window?.isKeyWindow == true, let responder = activeResponder(for: new) {
+                window?.makeFirstResponder(responder)
+            }
             refreshHeaders()
         }
         layoutPanes()
@@ -1038,6 +1078,7 @@ final class TabContentView: NSView {
         let promoted = root.panes == [pane] ? floating.last : nil
         guard var newRoot = root.removing(pane) ?? promoted.map({ .leaf($0.pane) }) else {
             finishLayoutMove()
+            teardownChat(for: pane, clearExplicit: true)
             views[pane]?.detach()
             views[pane]?.removeFromSuperview()
             views.removeValue(forKey: pane)
@@ -1074,7 +1115,123 @@ final class TabContentView: NSView {
             SessionManager.shared.withdrawNotificationsOnScreen()
         }
         setFocusedPane(pane)
-        window?.makeFirstResponder(view)
+        if let responder = activeResponder(for: pane) ?? (view as NSView?) {
+            window?.makeFirstResponder(responder)
+        }
+    }
+
+    // MARK: Native Opt-In Agent Chat Mode
+
+    func isChatActive(_ pane: PaneKey) -> Bool {
+        chatPanes.contains(pane)
+    }
+
+    func canShowChat(_ pane: PaneKey) -> Bool {
+        SessionManager.shared.supportsAgentChat(for: pane)
+    }
+
+    func canToggleChat(_ pane: PaneKey) -> Bool {
+        isChatActive(pane) || canShowChat(pane)
+    }
+
+    func chatController(for pane: PaneKey) -> AgentChatPaneController? {
+        chatControllers[pane]
+    }
+
+    func activeResponder(for pane: PaneKey) -> NSView? {
+        if isChatActive(pane), let chat = chatControllers[pane] {
+            return chat.preferredFirstResponder
+        }
+        return views[pane]
+    }
+
+    func setChatActive(_ active: Bool, for pane: PaneKey, userInitiated: Bool) {
+        guard let terminalView = views[pane] else { return }
+        if active {
+            if userInitiated {
+                explicitTerminalPanes.remove(pane)
+            }
+            let alreadyActive = chatPanes.contains(pane)
+            chatPanes.insert(pane)
+            if chatControllers[pane] == nil {
+                let ctrl = AgentChatPaneController(
+                    pane: pane,
+                    onSwitchToTerminal: { [weak self] in
+                        self?.setChatActive(false, for: pane, userInitiated: true)
+                    },
+                    onFocusPane: { [weak self] in
+                        self?.focus(pane)
+                    }
+                )
+                chatControllers[pane] = ctrl
+                addSubview(ctrl.view, positioned: .below, relativeTo: chrome)
+                restack()
+            }
+            if !alreadyActive {
+                SessionManager.shared.paneDidReceiveUserInteraction(pane)
+                AgentStreamStore.shared.subscribe(pane)
+                layoutPanes()
+                refreshHeaders()
+            } else if userInitiated {
+                SessionManager.shared.paneDidReceiveUserInteraction(pane)
+            }
+            if pane == focusedPane, let responder = activeResponder(for: pane) {
+                window?.makeFirstResponder(responder)
+            }
+        } else {
+            if userInitiated {
+                explicitTerminalPanes.insert(pane)
+            }
+            let wasActive = chatPanes.contains(pane)
+            teardownChat(for: pane, clearExplicit: false)
+            if wasActive {
+                layoutPanes()
+                refreshHeaders()
+            }
+            if pane == focusedPane {
+                window?.makeFirstResponder(terminalView)
+            }
+        }
+    }
+
+    func togglePaneChat(_ pane: PaneKey) {
+        guard views[pane] != nil else { return }
+        let target = !isChatActive(pane)
+        if target && !canShowChat(pane) { return }
+        setChatActive(target, for: pane, userInitiated: true)
+    }
+
+    func syncAgentChatMode(for pane: PaneKey, info: PaneInfo?) {
+        guard views[pane] != nil else { return }
+        if info?.agent == nil {
+            explicitTerminalPanes.remove(pane)
+            if chatPanes.contains(pane) {
+                setChatActive(false, for: pane, userInitiated: false)
+            } else {
+                refreshHeaders()
+            }
+            return
+        }
+        if SessionManager.shared.config.agentDefaultView == .chat,
+           canShowChat(pane),
+           !explicitTerminalPanes.contains(pane),
+           !chatPanes.contains(pane) {
+            setChatActive(true, for: pane, userInitiated: false)
+        } else {
+            refreshHeaders()
+        }
+    }
+
+    private func teardownChat(for pane: PaneKey, clearExplicit: Bool) {
+        chatPanes.remove(pane)
+        if clearExplicit {
+            explicitTerminalPanes.remove(pane)
+        }
+        AgentStreamStore.shared.unsubscribe(pane)
+        if let ctrl = chatControllers.removeValue(forKey: pane) {
+            ctrl.teardown()
+            ctrl.view.removeFromSuperview()
+        }
     }
 
     /// Records the focused pane without touching the responder chain (called by the view
@@ -1162,7 +1319,7 @@ final class TabContentView: NSView {
         guard root.panes.count > 1 || zoomedPane != nil else { return }
         transitionZoom { zoomedPane = zoomedPane == nil ? focusedPane : nil }
         window?.invalidateCursorRects(for: self)
-        if let view = views[focusedPane] { window?.makeFirstResponder(view) }
+        if let responder = activeResponder(for: focusedPane) { window?.makeFirstResponder(responder) }
         SessionManager.shared.withdrawNotificationsOnScreen()
         SessionManager.shared.scheduleLayoutSave()
     }
@@ -1185,6 +1342,9 @@ final class TabContentView: NSView {
 
     /// Detaches every view (tab closing).
     func detachAll() {
+        for pane in Array(chatControllers.keys) {
+            teardownChat(for: pane, clearExplicit: true)
+        }
         for view in views.values {
             view.detach()
         }

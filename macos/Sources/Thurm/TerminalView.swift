@@ -1537,6 +1537,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     }
 
     var isCopyPulseActiveForTesting: Bool { copyPulseStart > 0 }
+    var isFrameLinkPausedForTesting: Bool { frameLink?.isPaused ?? true }
+    var isSubscribedForTesting: Bool { subscribed }
 
     /// The curve overshoots, so the eased dim can leave 0...1 for a moment.
     private func dimValue(at time: CFTimeInterval) -> Float {

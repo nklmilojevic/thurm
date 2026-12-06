@@ -55,6 +55,7 @@ const VALID_ACTIONS: &[&str] = &[
     "toggle_sidebar_usage_agy",
     "toggle_sidebar",
     "toggle_todo_inspector",
+    "toggle_pane_chat",
     "toggle_active_pane_border",
     "zoom_split",
     "toggle_floating_panes",

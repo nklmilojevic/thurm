@@ -672,6 +672,15 @@ impl Default for SecurityConfig {
     }
 }
 
+/// Default view mode for panes running a supported coding agent (`[agents] default_view`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentDefaultView {
+    #[default]
+    Terminal,
+    Chat,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AgentsConfig {
@@ -681,6 +690,8 @@ pub struct AgentsConfig {
     /// Name tabs after what the agent session is about (Claude Code's session title; needs
     /// `thurm hooks install`).
     pub session_titles: bool,
+    /// Default view for panes running a supported coding agent (`terminal` or `chat`).
+    pub default_view: AgentDefaultView,
     /// Additional / overriding agent definitions.
     pub define: Vec<AgentDef>,
     /// Launch presets shown in the command palette. Defaults to the installed built-ins.
@@ -696,6 +707,7 @@ impl Default for AgentsConfig {
             detect: true,
             idle_after_ms: 1500,
             session_titles: true,
+            default_view: AgentDefaultView::Terminal,
             define: Vec::new(),
             presets: Vec::new(),
             install_hooks: true,

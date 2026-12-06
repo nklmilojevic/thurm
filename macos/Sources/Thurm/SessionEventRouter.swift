@@ -50,6 +50,15 @@ extension SessionManager {
                 var title = jsonString(dict?["title"]) ?? "Thurm"
                 if id.isRemote { title = "\(host) · \(title)" }
                 let body = jsonString(dict?["body"]) ?? ""
+                let permission = jsonUInt64(dict?["permission"])
+                let request = jsonString(dict?["request"])
+                AgentStreamStore.shared.recordNotifyPrompt(
+                    pane: id,
+                    title: title,
+                    body: body,
+                    permission: permission,
+                    request: request
+                )
                 if SessionNotificationPolicy.shouldPostNotification(
                     enabled: config.notificationsEnabled,
                     appActive: NSApp.isActive,
@@ -58,7 +67,7 @@ extension SessionManager {
                 ) {
                     Notifications.shared.post(pane: id, title: title, body: body,
                                               sound: jsonString(dict?["sound"]) ?? "default",
-                                              permission: jsonUInt64(dict?["permission"]))
+                                              permission: permission)
                 }
             }
         case "ClipboardStore":
@@ -109,6 +118,8 @@ extension SessionManager {
             if host == localHost { reloadConfig(notifyDaemon: false) }
         case "TodoChanged":
             TodoStore.shared.applyEvent(payload, host: host)
+        case "AgentStream", "AgentStreamV2":
+            AgentStreamStore.shared.applyEvent(name: name, payload: payload, host: host)
         case "Disconnected":
             handleDisconnect(host: host)
         default:
@@ -137,10 +148,12 @@ extension SessionManager {
         )
         if plan.shouldIgnore { return }
         panes[key] = info
+        AgentStreamStore.shared.notePaneInfoUpdated(info)
         var needsSidebarRefresh = plan.needsFullSidebarRefresh
         if let t = liveTab {
             if plan.shownProgressChanged { t.content.views[key]?.setProgress(plan.shownProgress) }
             if plan.shouldUpdateSelectedTitle { t.windowController?.updateTitle() }
+            t.content.syncAgentChatMode(for: key, info: info)
             if plan.shouldRefreshHeadersAndToast {
                 t.content.refreshHeaders()
                 t.content.views[key]?.maybeShowRestoredToast()

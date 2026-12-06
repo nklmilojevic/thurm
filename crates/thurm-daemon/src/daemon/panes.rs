@@ -310,7 +310,7 @@ impl Daemon {
                 restoring: false,
                 quarantine_gen: 0,
                 subscribers: HashMap::new(),
-                agent_subscribers: HashSet::new(),
+                agent_subscribers: HashMap::new(),
                 terminal_attachment: None,
                 attachment_owner_atomic: attachment_owner,
                 wanted: HashMap::new(),

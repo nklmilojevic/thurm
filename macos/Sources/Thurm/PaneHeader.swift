@@ -34,6 +34,7 @@ final class PaneHeader: NSView {
     private let todoButton = NSButton(title: "", target: nil, action: nil)
     private let badgeStack = NSStackView()
     private let buttons = NSStackView()
+    private var chatButton: HeaderButton?
     private var splitButtons: [NSButton] = []
     private var floatButton: NSButton?
     private var minimizeButton: NSButton?
@@ -116,6 +117,7 @@ final class PaneHeader: NSView {
         buttons.orientation = .horizontal
         buttons.spacing = 0
         for (symbol, label, action) in [
+            ("bubble.left.and.text.bubble.right", "Show Agent Chat", #selector(toggleChat)),
             ("rectangle.split.2x1", "Split Right", #selector(splitRight)),
             ("rectangle.split.1x2", "Split Down", #selector(splitDown)),
             ("minus", "Minimize Floating Pane", #selector(minimize)),
@@ -132,6 +134,10 @@ final class PaneHeader: NSView {
             b.widthAnchor.constraint(equalToConstant: 26).isActive = true
             b.heightAnchor.constraint(equalToConstant: Self.height).isActive = true
             buttons.addArrangedSubview(b)
+            if action == #selector(toggleChat) {
+                b.isHidden = true
+                chatButton = b
+            }
             if action == #selector(splitRight) || action == #selector(splitDown) { splitButtons.append(b) }
             if action == #selector(toggleFloat) { floatButton = b }
             if action == #selector(minimize) { minimizeButton = b }
@@ -171,6 +177,18 @@ final class PaneHeader: NSView {
 
     var copyBadgeTextForTesting: String? {
         copyBadgeContainer.isHidden ? nil : copyBadgeLabel.stringValue
+    }
+
+    var isChatToggleVisibleForTesting: Bool {
+        !(chatButton?.isHidden ?? true)
+    }
+
+    var chatToggleToolTipForTesting: String? {
+        chatButton?.toolTip
+    }
+
+    func clickChatToggleForTesting() {
+        toggleChat()
     }
 
     /// Refreshes the icon, title and colors from the pane's info and the theme.
@@ -245,7 +263,28 @@ final class PaneHeader: NSView {
             CATransaction.commit()
         }
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
+        let chatActive = content?.isChatActive(pane) ?? false
+        let showChatToggle = chatActive || SessionManager.shared.supportsAgentChat(for: pane)
         for case let b as HeaderButton in buttons.arrangedSubviews {
+            if b === chatButton {
+                let symbol = chatActive ? "terminal" : "bubble.left.and.text.bubble.right"
+                let label = chatActive ? "Show Terminal (⇧⌘M)" : "Show Agent Chat (⇧⌘M)"
+                if b.toolTip != label {
+                    b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+                    b.toolTip = label
+                }
+                if chatActive {
+                    b.tint = cfg.chrome.accent
+                    b.hoverTint = cfg.chrome.accent
+                    b.hoverFill = cfg.chrome.accent.withAlphaComponent(0.14)
+                } else {
+                    b.tint = fg.withAlphaComponent(focused ? 0.6 : 0.4)
+                    b.hoverTint = fg.withAlphaComponent(0.95)
+                    b.hoverFill = fg.withAlphaComponent(0.1)
+                }
+                if b.isHidden != !showChatToggle { b.isHidden = !showChatToggle }
+                continue
+            }
             b.tint = fg.withAlphaComponent(focused ? 0.45 : 0.3)
             b.hoverTint = fg.withAlphaComponent(0.9)
             b.hoverFill = fg.withAlphaComponent(0.1)
@@ -378,6 +417,7 @@ final class PaneHeader: NSView {
         action(controller)
     }
 
+    @objc private func toggleChat() { act { $0.togglePaneChat(nil) } }
     @objc private func splitRight() { act { $0.splitRight(nil) } }
     @objc private func splitDown() { act { $0.splitDown(nil) } }
     @objc private func toggleFloat() { act { $0.toggleFloat(nil) } }

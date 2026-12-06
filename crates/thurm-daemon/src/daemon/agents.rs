@@ -550,37 +550,44 @@ impl Daemon {
     pub(super) fn broadcast_agent_stream_delta(
         &self,
         pane: &Arc<Pane>,
-        delta: thurm_proto::AgentStreamDelta,
+        delta_v1: thurm_proto::AgentStreamDelta,
+        delta_v2: thurm_proto::AgentStreamV2Delta,
         exclude_client: Option<u64>,
     ) {
-        let sub_ids: Vec<u64> = {
+        let subs: Vec<(u64, super::AgentStreamVersion)> = {
             let st = pane.state.lock();
             if st.is_hidden() {
                 return;
             }
             st.agent_subscribers
                 .iter()
-                .copied()
-                .filter(|id| Some(*id) != exclude_client)
+                .filter(|(id, _)| Some(**id) != exclude_client)
+                .map(|(id, ver)| (*id, *ver))
                 .collect()
         };
-        if sub_ids.is_empty() {
+        if subs.is_empty() {
             return;
         }
-        let targets: Vec<Arc<Client>> = {
+        let targets: Vec<(Arc<Client>, super::AgentStreamVersion)> = {
             let clients = self.clients.lock();
-            sub_ids
-                .iter()
-                .filter_map(|id| clients.get(id).cloned())
-                .filter(|c| c.agent_stream.load(Ordering::Relaxed))
+            subs.into_iter()
+                .filter_map(|(id, ver)| clients.get(&id).cloned().map(|c| (c, ver)))
+                .filter(|(c, _)| c.agent_stream.load(Ordering::Relaxed))
                 .collect()
         };
-        for c in targets {
-            c.send(ServerMessage::Event(Event::AgentStream(delta.clone())));
+        for (c, ver) in targets {
+            match ver {
+                super::AgentStreamVersion::V1 => {
+                    c.send(ServerMessage::Event(Event::AgentStream(delta_v1.clone())));
+                }
+                super::AgentStreamVersion::V2 => {
+                    c.send(ServerMessage::Event(Event::AgentStreamV2(delta_v2.clone())));
+                }
+            }
         }
     }
 
-    /// Subscribe `client` to `pane`'s agent stream. Delivers the initial snapshot via `on_snapshot`
+    /// Subscribe `client` to `pane`'s v1 agent stream. Delivers the initial snapshot via `on_snapshot`
     /// while holding `pane.agent_stream` BEFORE inserting `client.id` into `agent_subscribers`, so
     /// the snapshot is strictly ordered before any live `Event::AgentStream` delta.
     pub(super) fn subscribe_agent_inner(
@@ -611,22 +618,134 @@ impl Daemon {
                 stream: crate::agent_stream::AgentStream::new(),
                 last_used: Instant::now(),
             });
-            let delta = cached.stream.sync(pane, source, cwd.as_deref());
+            let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
             cached.last_used = Instant::now();
             let snap = cached.stream.snapshot(pane, None, limit);
-            if let Some(delta) = delta {
-                self.broadcast_agent_stream_delta(&p, delta, Some(client.id));
+            if let Some((delta_v1, delta_v2)) = deltas {
+                self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, Some(client.id));
             }
             on_snapshot(snap.clone());
             if client.agent_stream.load(Ordering::Relaxed) {
                 let mut st = p.state.lock();
                 if !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
-                    st.agent_subscribers.insert(client.id);
+                    st.agent_subscribers
+                        .insert(client.id, super::AgentStreamVersion::V1);
                 }
             }
             snap
         };
         Ok(snap)
+    }
+
+    /// Subscribe `client` to `pane`'s v2 agent stream (with [`AgentMediaRef`] attachments).
+    /// Inserts `AgentStreamVersion::V2` strictly per subscription regardless of `Hello` flags.
+    pub(super) fn subscribe_agent_v2_inner(
+        &self,
+        client: &Arc<Client>,
+        pane: PaneId,
+        limit: Option<u32>,
+        on_snapshot: impl FnOnce(thurm_proto::AgentStreamV2Snapshot),
+    ) -> Result<thurm_proto::AgentStreamV2Snapshot, String> {
+        let p = self.with_pane(pane, |p, st| {
+            self.pane_read(pane);
+            st.agent.acknowledge();
+            self.acknowledge_programs(pane, st);
+            if let Some(new) = st.agent.refresh() {
+                st.info.agent = new;
+                self.broadcast_pane_info(st, false);
+            }
+            p.clone()
+        })?;
+        let (source, cwd) = self.resolve_pane_transcript(&p);
+        let snap = {
+            let mut guard = p.agent_stream.lock();
+            let cached = guard.get_or_insert_with(|| CachedAgentStream {
+                stream: crate::agent_stream::AgentStream::new(),
+                last_used: Instant::now(),
+            });
+            let deltas = cached.stream.sync_v1_v2(pane, source, cwd.as_deref());
+            cached.last_used = Instant::now();
+            let snap = cached.stream.snapshot_v2(pane, None, limit);
+            if let Some((delta_v1, delta_v2)) = deltas {
+                self.broadcast_agent_stream_delta(&p, delta_v1, delta_v2, Some(client.id));
+            }
+            on_snapshot(snap.clone());
+            if client.agent_stream.load(Ordering::Relaxed) {
+                let mut st = p.state.lock();
+                if !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
+                    st.agent_subscribers
+                        .insert(client.id, super::AgentStreamVersion::V2);
+                }
+            }
+            snap
+        };
+        Ok(snap)
+    }
+
+    /// Read a chunk of inline or local-path raster media registered for `pane`.
+    /// Acquires `pane.agent_stream` only for memory lookup and drops all locks before disk I/O.
+    pub(super) fn read_agent_media(
+        &self,
+        pane_id: PaneId,
+        id: &str,
+        offset: u64,
+        max_bytes: u32,
+    ) -> Result<thurm_proto::AgentMediaChunk, String> {
+        if !crate::agent_stream::is_valid_media_id(id) {
+            return Err("invalid media id".into());
+        }
+        let cap = if max_bytes == 0 {
+            thurm_proto::AGENT_MEDIA_CHUNK_DEFAULT as usize
+        } else {
+            (max_bytes as usize).clamp(1, thurm_proto::AGENT_MEDIA_CHUNK_MAX as usize)
+        };
+        if offset.checked_add(cap as u64).is_none() {
+            return Err("media read range overflow".into());
+        }
+
+        let p = self.with_pane(pane_id, |p, _| p.clone())?;
+        enum Lookup {
+            Hit(Result<thurm_proto::AgentMediaChunk, String>),
+            Rehydrate(crate::agent_stream::InlineOriginLookup),
+            Path(crate::agent_stream::PathMediaEntry),
+            Missing,
+        }
+        let lookup = {
+            let mut guard = p.agent_stream.lock();
+            if let Some(cached) = guard.as_mut() {
+                cached.last_used = Instant::now();
+                if let Some(res) = cached.stream.media_store.read_inline_chunk(id, offset, cap) {
+                    Lookup::Hit(res)
+                } else if let Some(origin) = cached.stream.media_store.lookup_inline_origin(id) {
+                    Lookup::Rehydrate(origin)
+                } else if let Some(entry) = cached.stream.media_store.lookup_path(id).cloned() {
+                    Lookup::Path(entry)
+                } else {
+                    Lookup::Missing
+                }
+            } else {
+                Lookup::Missing
+            }
+        };
+
+        match lookup {
+            Lookup::Hit(res) => res,
+            Lookup::Rehydrate(origin) => {
+                let (mime, bytes) = crate::agent_stream::rehydrate_inline_media(&origin, id)?;
+                let chunk = crate::agent_stream::slice_media_bytes(&mime, &bytes, offset, cap)?;
+                let mut guard = p.agent_stream.lock();
+                if let Some(cached) = guard.as_mut() {
+                    cached.last_used = Instant::now();
+                    cached.stream.media_store.rehydrate_insert(id, &mime, bytes);
+                }
+                Ok(chunk)
+            }
+            Lookup::Path(entry) => {
+                let extra_roots = [self.state_dir.clone(), self.state_dir.join("drops")];
+                crate::agent_stream::read_path_media(&entry, id, offset, cap, &extra_roots)
+            }
+            Lookup::Missing => Err(format!("agent media {id} not found for pane {pane_id}")),
+        }
     }
 
     /// Snapshot the pane's transcript metadata under a brief lock, then perform any filesystem
@@ -697,8 +816,8 @@ impl Daemon {
             last_used: Instant::now(),
         });
         cached.last_used = Instant::now();
-        if let Some(delta) = cached.stream.sync(pane.id, source, cwd.as_deref()) {
-            self.broadcast_agent_stream_delta(pane, delta, None);
+        if let Some((delta_v1, delta_v2)) = cached.stream.sync_v1_v2(pane.id, source, cwd.as_deref()) {
+            self.broadcast_agent_stream_delta(pane, delta_v1, delta_v2, None);
         }
     }
 }

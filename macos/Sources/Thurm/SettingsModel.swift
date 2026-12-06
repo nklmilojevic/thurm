@@ -404,6 +404,7 @@ enum SettingSegmentedCatalog {
         "window.animation_speed",
         "window.padding_extend",
         "session.quit",
+        "agents.default_view",
         "updates.channel",
         "terminal.custom_url_schemes",
     ]

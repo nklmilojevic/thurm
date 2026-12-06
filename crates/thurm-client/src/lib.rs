@@ -140,6 +140,8 @@ fn request_priority(req: &Request, frame_bytes: usize) -> WritePriority {
         | Request::GitDiff { .. }
         | Request::GitDiffScoped { .. }
         | Request::AgentStreamPage { .. }
+        | Request::AgentStreamPageV2 { .. }
+        | Request::ReadAgentMedia { .. }
         | Request::ApplyLayout { .. }
         | Request::ClipboardSet { .. }
         | Request::ClipboardClear { .. }
@@ -157,7 +159,10 @@ fn write_budget(req: &Request, frame_bytes: usize) -> WriteBudget {
         | Request::GitDiff { .. }
         | Request::GitDiffScoped { .. }
         | Request::SubscribeAgent { .. }
+        | Request::SubscribeAgentV2 { .. }
         | Request::AgentStreamPage { .. }
+        | Request::AgentStreamPageV2 { .. }
+        | Request::ReadAgentMedia { .. }
         | Request::ApplyLayout { .. } => WriteBudget::Bulk,
         Request::Paste { .. } if frame_bytes > BULK_CLIPBOARD_FRAME_BYTES => WriteBudget::Bulk,
         Request::Input { .. }
@@ -5261,6 +5266,42 @@ mod tests {
             ),
             WriteBudget::Bulk
         );
+        assert_eq!(
+            request_priority(
+                &Request::SubscribeAgentV2 {
+                    pane: 1,
+                    limit: Some(50),
+                },
+                64
+            ),
+            WritePriority::Normal
+        );
+        assert_eq!(
+            write_budget(
+                &Request::SubscribeAgentV2 {
+                    pane: 1,
+                    limit: Some(50),
+                },
+                64
+            ),
+            WriteBudget::Bulk
+        );
+        for req in [
+            Request::AgentStreamPageV2 {
+                pane: 1,
+                before_seq: Some(10),
+                limit: Some(25),
+            },
+            Request::ReadAgentMedia {
+                pane: 1,
+                id: "a".repeat(64),
+                offset: 0,
+                max_bytes: 256 * 1024,
+            },
+        ] {
+            assert_eq!(request_priority(&req, 64), WritePriority::Bulk);
+            assert_eq!(write_budget(&req, 64), WriteBudget::Bulk);
+        }
         assert_eq!(
             write_budget(
                 &Request::ApplyLayout {

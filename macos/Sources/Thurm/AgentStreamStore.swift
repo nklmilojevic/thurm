@@ -1,0 +1,954 @@
+import AppKit
+import CoreGraphics
+import Darwin
+import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+
+/// Error returned by `AgentStreamStore` operations.
+struct AgentStoreError: LocalizedError, Sendable {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// Pending permission prompt details (including verbatim hook request when `CAP_PENDING_PROMPT` is available).
+struct AgentPromptDetails: Equatable, Sendable {
+    let pane: PaneKey
+    let promptId: UInt64
+    let title: String
+    let body: String
+    let request: String?
+}
+
+/// Extended permission action matching `thurm_proto::PermissionAction`.
+enum AgentPermissionActionChoice: Equatable, Sendable {
+    case allowOnce
+    case allowForSession
+    case deny
+    case denyWithReason(String)
+}
+
+/// An image attachment staged in the macOS composer before sending.
+struct AgentPendingAttachment: Identifiable, Equatable, Sendable {
+    let id: UUID
+    let filename: String
+    let mimeType: String
+    /// Local file URL if picked/dropped from disk, or materialized into private `thurm-drops`.
+    let localURL: URL?
+    /// Raw raster bytes (e.g. lossless PNG from clipboard paste).
+    let imageData: Data?
+    let pixelWidth: Int?
+    let pixelHeight: Int?
+    let byteCount: UInt64
+    var thumbnail: CGImage?
+    var isUploading: Bool
+    var error: String?
+
+    init(
+        id: UUID = UUID(),
+        filename: String,
+        mimeType: String,
+        localURL: URL? = nil,
+        imageData: Data? = nil,
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil,
+        byteCount: UInt64,
+        thumbnail: CGImage? = nil,
+        isUploading: Bool = false,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.filename = filename
+        self.mimeType = mimeType
+        self.localURL = localURL
+        self.imageData = imageData
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.byteCount = byteCount
+        self.thumbnail = thumbnail
+        self.isUploading = isUploading
+        self.error = error
+    }
+
+    static func == (lhs: AgentPendingAttachment, rhs: AgentPendingAttachment) -> Bool {
+        lhs.id == rhs.id
+            && lhs.filename == rhs.filename
+            && lhs.mimeType == rhs.mimeType
+            && lhs.localURL == rhs.localURL
+            && lhs.imageData == rhs.imageData
+            && lhs.pixelWidth == rhs.pixelWidth
+            && lhs.pixelHeight == rhs.pixelHeight
+            && lhs.byteCount == rhs.byteCount
+            && lhs.isUploading == rhs.isUploading
+            && lhs.error == rhs.error
+    }
+}
+
+/// A prompt queued by the user while the agent is mid-turn.
+struct AgentQueuedPrompt: Identifiable, Equatable, Sendable {
+    let id: UUID
+    var text: String
+    var attachments: [AgentPendingAttachment]
+    let createdAt: Date
+
+    init(id: UUID = UUID(), text: String, attachments: [AgentPendingAttachment] = [], createdAt: Date = Date()) {
+        self.id = id
+        self.text = text
+        self.attachments = attachments
+        self.createdAt = createdAt
+    }
+}
+
+/// Outcome of `Request::AgentPrompt`.
+enum AgentPromptSubmitOutcome: String, Equatable, Sendable {
+    case submitted = "Submitted"
+    case completed = "Completed"
+    case needsInput = "NeedsInput"
+    case timeout = "Timeout"
+    case exited = "Exited"
+}
+
+/// Autocomplete suggestion for `@file` mentions via `Request::SearchPaths`.
+struct AgentPathSuggestion: Identifiable, Equatable, Sendable {
+    let path: String
+    let isDirectory: Bool
+    var id: String { path }
+}
+
+/// Slash command hint surfaced when typing `/` at the start of the composer.
+struct AgentSlashHint: Identifiable, Equatable, Sendable {
+    let command: String
+    let summary: String
+    var id: String { command }
+}
+
+/// Per-pane coordinator for `CAP_AGENT_STREAM` / `CAP_AGENT_MEDIA` subscriptions, pagination,
+/// permission prompts, media fetching, prompt queuing, and `@file` path completion on macOS.
+@MainActor
+final class AgentStreamStore: ObservableObject {
+    static let shared = AgentStreamStore()
+
+    @Published private(set) var streams: [PaneKey: PaneAgentStream] = [:]
+    @Published private(set) var pendingPrompts: [PaneKey: AgentPromptDetails] = [:]
+    @Published private(set) var queuedPrompts: [PaneKey: AgentQueuedPrompt] = [:]
+    @Published private(set) var sendingPanes: Set<PaneKey> = []
+    @Published private(set) var themeRevision: UInt64 = 0
+    @Published private(set) var paneInfoRevision: [PaneKey: UInt64] = [:]
+
+    private var subscribedPanes: Set<PaneKey> = []
+    private var inFlightPendingPromptFetch: Set<PaneKey> = []
+    private var qlTempFilesByPane: [PaneKey: Set<URL>] = [:]
+    private var drainInFlight: Set<PaneKey> = []
+
+    // MARK: Transport Hooks (overridable in tests)
+
+    var hasCapability: @MainActor (HostId, String) -> Bool = { host, cap in
+        Core.shared.hasCapability(host, cap)
+    }
+    var isConnected: @MainActor (HostId) -> Bool = { host in
+        Core.shared.isConnected(host)
+    }
+    var connectionEpoch: @MainActor (HostId) -> Int = { host in
+        Core.shared.connectionEpoch(for: host)
+    }
+    var connectionID: @MainActor (HostId) -> UInt64 = { host in
+        Core.shared.connectionID(for: host)
+    }
+    var requestAsync: @MainActor (_ object: Any, _ host: HostId, _ timeout: TimeInterval,
+                                  _ completion: @escaping @MainActor @Sendable (Any?) -> Void) -> Void = { object, host, timeout, completion in
+        Core.shared.requestAsync(object: object, host: host, timeout: timeout, completion: completion)
+    }
+    var sendOneWay: @MainActor (_ object: Any, _ host: HostId) -> Void = { object, host in
+        Core.shared.send(object: object, host: host)
+    }
+    var readAgentMediaAll: @MainActor @Sendable (_ host: HostId, _ pane: UInt64, _ id: String) async throws -> (mime: String?, data: Data) = { host, pane, id in
+        try await Core.shared.readAgentMediaAll(host: host, pane: pane, id: id)
+    }
+    var writeTempFileAsync: @MainActor (_ host: HostId, _ name: String, _ data: Data,
+                                        _ completion: @escaping @MainActor @Sendable ((path: String?, error: String?)) -> Void) -> Void = { host, name, data, completion in
+        Core.shared.writeTempFileAsync(host: host, name: name, data: data, completion: completion)
+    }
+
+    private init() {}
+
+    // MARK: Streams & Subscriptions
+
+    func stream(for pane: PaneKey) -> PaneAgentStream {
+        if let existing = streams[pane] {
+            return existing
+        }
+        let created = PaneAgentStream()
+        streams[pane] = created
+        return created
+    }
+
+    func existingStream(for pane: PaneKey) -> PaneAgentStream? {
+        streams[pane]
+    }
+
+    func bumpThemeRevision() {
+        themeRevision &+= 1
+    }
+
+    func notePaneInfoUpdated(_ info: PaneInfo) {
+        let key = info.key
+        paneInfoRevision[key, default: 0] &+= 1
+        if let permId = info.agent?.permission {
+            if pendingPrompts[key]?.promptId != permId {
+                pendingPrompts.removeValue(forKey: key)
+            }
+            if subscribedPanes.contains(key) {
+                refreshPendingPromptIfNeeded(for: key)
+            }
+        } else {
+            pendingPrompts.removeValue(forKey: key)
+        }
+        if let agent = info.agent, agent.permission == nil,
+           agent.status == .idle || agent.status == .done,
+           queuedPrompts[key] != nil {
+            drainQueuedPromptIfReady(for: key)
+        }
+    }
+
+    func subscribe(_ pane: PaneKey, limit: UInt32 = 200) {
+        let s = stream(for: pane)
+        guard isConnected(pane.host) else {
+            s.markTransientError(message: "\(pane.host) is not connected")
+            return
+        }
+        guard hasCapability(pane.host, "agent-stream") else {
+            s.markUnsupported(message: "This daemon does not support structured agent chat.")
+            return
+        }
+        subscribedPanes.insert(pane)
+        if s.items.isEmpty {
+            s.isLoading = true
+        }
+        let useV2 = hasCapability(pane.host, "agent-media")
+        let reqName = useV2 ? "SubscribeAgentV2" : "SubscribeAgent"
+        let epoch = connectionEpoch(pane.host)
+        requestAsync([reqName: ["pane": pane.number, "limit": NSNumber(value: limit)]], pane.host, Core.mainThreadTimeout) { [weak self] resp in
+            guard let self else {
+                s.isLoading = false
+                return
+            }
+            guard self.subscribedPanes.contains(pane), self.connectionEpoch(pane.host) == epoch else {
+                s.isLoading = false
+                return
+            }
+            if let snap = AgentStreamSnapshot(json: resp) {
+                s.applySnapshot(snap, prepend: false)
+                if !snap.supported, s.items.isEmpty,
+                   let info = SessionManager.shared.panes[pane],
+                   PaneAgentStream.isTranscriptCapable(agentKind: info.agent?.kind)
+                {
+                    s.markPendingTranscript()
+                }
+            } else if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                s.markTransientError(message: err)
+            } else {
+                s.markTransientError(message: "Could not load agent transcript.")
+            }
+        }
+        refreshPendingPromptIfNeeded(for: pane)
+    }
+
+    func unsubscribe(_ pane: PaneKey) {
+        let wasSubscribed = subscribedPanes.remove(pane) != nil
+        guard wasSubscribed, isConnected(pane.host) else { return }
+        sendOneWay(["UnsubscribeAgent": ["pane": pane.number]], pane.host)
+    }
+
+    func loadOlder(_ pane: PaneKey, limit: UInt32 = 150) {
+        let s = stream(for: pane)
+        guard !s.isLoadingOlder, s.hasMore, let before = s.earliestSeq, before > 1 else { return }
+        guard isConnected(pane.host) else { return }
+        s.isLoadingOlder = true
+        let useV2 = hasCapability(pane.host, "agent-media")
+        let reqName = useV2 ? "AgentStreamPageV2" : "AgentStreamPage"
+        let epoch = connectionEpoch(pane.host)
+        requestAsync(
+            [reqName: ["pane": pane.number, "before_seq": NSNumber(value: before), "limit": NSNumber(value: limit)]],
+            pane.host,
+            Core.mainThreadTimeout
+        ) { [weak self] resp in
+            guard let self else {
+                s.isLoadingOlder = false
+                return
+            }
+            guard self.subscribedPanes.contains(pane), self.connectionEpoch(pane.host) == epoch else {
+                s.isLoadingOlder = false
+                return
+            }
+            if let snap = AgentStreamSnapshot(json: resp) {
+                s.applySnapshot(snap, prepend: true)
+            } else if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                s.markTransientError(message: err)
+            } else {
+                s.isLoadingOlder = false
+            }
+        }
+    }
+
+    func applyEvent(name: String, payload: Any?, host: HostId) {
+        guard name == "AgentStream" || name == "AgentStreamV2" else { return }
+        guard let delta = AgentStreamDelta(json: payload) else { return }
+        let key = PaneKey(host, delta.pane)
+        guard let s = streams[key] ?? (subscribedPanes.contains(key) ? stream(for: key) : nil) else { return }
+        s.applyDelta(delta)
+    }
+
+    // MARK: Permission Prompts & NeedsInput
+
+    func recordNotifyPrompt(pane: PaneKey, title: String, body: String, permission: UInt64?, request: String?) {
+        guard let permission else { return }
+        pendingPrompts[pane] = AgentPromptDetails(
+            pane: pane,
+            promptId: permission,
+            title: title,
+            body: body,
+            request: request
+        )
+    }
+
+    func refreshPendingPromptIfNeeded(for pane: PaneKey) {
+        guard let permId = SessionManager.shared.panes[pane]?.agent?.permission else {
+            pendingPrompts.removeValue(forKey: pane)
+            return
+        }
+        if let existing = pendingPrompts[pane], existing.promptId == permId, existing.request != nil {
+            return
+        }
+        guard hasCapability(pane.host, "pending-prompt"), !inFlightPendingPromptFetch.contains(pane) else { return }
+        inFlightPendingPromptFetch.insert(pane)
+        let epoch = connectionEpoch(pane.host)
+        requestAsync(["GetPendingPrompt": ["pane": pane.number]], pane.host, Core.mainThreadTimeout) { [weak self] resp in
+            guard let self else { return }
+            self.inFlightPendingPromptFetch.remove(pane)
+            guard self.connectionEpoch(pane.host) == epoch else { return }
+            guard let v = JSON.variant(resp), v.name == "PendingPrompt",
+                  let d = v.payload as? [String: Any],
+                  let id = jsonUInt64(d["prompt"])
+            else { return }
+            let details = AgentPromptDetails(
+                pane: pane,
+                promptId: id,
+                title: jsonString(d["title"]) ?? "Permission Required",
+                body: jsonString(d["body"]) ?? "",
+                request: jsonString(d["request"])
+            )
+            if SessionManager.shared.panes[pane]?.agent?.permission == id {
+                self.pendingPrompts[pane] = details
+            }
+        }
+    }
+
+    func answerPermission(
+        pane: PaneKey,
+        promptId: UInt64,
+        action: AgentPermissionActionChoice,
+        completion: (@MainActor @Sendable (String?) -> Void)? = nil
+    ) {
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
+        let payload: [String: Any]
+        if hasCapability(pane.host, "permission-actions") {
+            let wireAction: Any
+            switch action {
+            case .allowOnce: wireAction = "AllowOnce"
+            case .allowForSession: wireAction = "AllowForSession"
+            case .deny: wireAction = "Deny"
+            case .denyWithReason(let reason):
+                wireAction = ["DenyWithReason": ["reason": reason]]
+            }
+            payload = ["AnswerPermissionWith": [
+                "pane": pane.number,
+                "prompt": NSNumber(value: promptId),
+                "action": wireAction,
+            ]]
+        } else {
+            let allow: Bool
+            switch action {
+            case .allowOnce, .allowForSession: allow = true
+            case .deny, .denyWithReason: allow = false
+            }
+            payload = ["AnswerPermission": [
+                "pane": pane.number,
+                "prompt": NSNumber(value: promptId),
+                "allow": allow,
+            ]]
+        }
+        requestAsync(payload, pane.host, Core.mainThreadTimeout) { [weak self] resp in
+            if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                completion?(err)
+                return
+            }
+            guard resp != nil else {
+                completion?("\(pane.host) is not connected")
+                return
+            }
+            Notifications.shared.withdrawPermission(pane: pane)
+            if self?.pendingPrompts[pane]?.promptId == promptId {
+                self?.pendingPrompts.removeValue(forKey: pane)
+            }
+            completion?(nil)
+        }
+    }
+
+    func interruptAgent(pane: PaneKey, completion: (@MainActor @Sendable (String?) -> Void)? = nil) {
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
+        if hasCapability(pane.host, "agent-interrupt") {
+            requestAsync(["InterruptAgent": ["pane": pane.number]], pane.host, Core.mainThreadTimeout) { resp in
+                if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                    completion?(err)
+                } else {
+                    completion?(nil)
+                }
+            }
+        } else {
+            // Legacy fallback: send Escape / Ctrl-C directly.
+            Core.shared.input(pane, text: "\u{1b}")
+            completion?(nil)
+        }
+    }
+
+    func captureTail(pane: PaneKey, lines: UInt32 = 40, completion: @escaping @MainActor @Sendable (String?) -> Void) {
+        let epoch = connectionEpoch(pane.host)
+        requestAsync(
+            ["Capture": ["pane": pane.number, "opts": ["lines": NSNumber(value: lines), "scrollback": false, "ansi": false]]],
+            pane.host,
+            4
+        ) { [weak self] resp in
+            guard let self, self.connectionEpoch(pane.host) == epoch else {
+                completion(nil)
+                return
+            }
+            if let v = JSON.variant(resp), v.name == "Text", let text = v.payload as? String {
+                completion(text)
+            } else {
+                completion(nil)
+            }
+        }
+    }
+
+    func sendOptionKey(pane: PaneKey, key: String) {
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
+        Core.shared.input(pane, text: key)
+        Core.shared.input(pane, text: "\r")
+    }
+
+    // MARK: Sending & Queuing Prompts
+
+    func queuePrompt(pane: PaneKey, text: String, attachments: [AgentPendingAttachment]) {
+        queuedPrompts[pane] = AgentQueuedPrompt(text: text, attachments: attachments)
+    }
+
+    func cancelQueuedPrompt(for pane: PaneKey) {
+        queuedPrompts.removeValue(forKey: pane)
+    }
+
+    func takeQueuedPromptForEditing(for pane: PaneKey) -> AgentQueuedPrompt? {
+        queuedPrompts.removeValue(forKey: pane)
+    }
+
+    func sendQueuedPromptNow(pane: PaneKey, completion: (@MainActor @Sendable (Result<AgentPromptSubmitOutcome, AgentStoreError>) -> Void)? = nil) {
+        guard let queued = queuedPrompts.removeValue(forKey: pane) else { return }
+        sendPrompt(pane: pane, text: queued.text, attachments: queued.attachments) { result in
+            completion?(result)
+        }
+    }
+
+    private func drainQueuedPromptIfReady(for pane: PaneKey) {
+        guard !drainInFlight.contains(pane), !sendingPanes.contains(pane),
+              let queued = queuedPrompts[pane] else { return }
+        drainInFlight.insert(pane)
+        queuedPrompts.removeValue(forKey: pane)
+        sendPrompt(pane: pane, text: queued.text, attachments: queued.attachments) { [weak self] result in
+            guard let self else { return }
+            self.drainInFlight.remove(pane)
+            if case .failure = result, self.queuedPrompts[pane] == nil {
+                self.queuedPrompts[pane] = queued
+            }
+        }
+    }
+
+    func sendPrompt(
+        pane: PaneKey,
+        text: String,
+        attachments: [AgentPendingAttachment],
+        completion: @escaping @MainActor @Sendable (Result<AgentPromptSubmitOutcome, AgentStoreError>) -> Void
+    ) {
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else {
+            completion(.failure(AgentStoreError(message: "Prompt cannot be empty")))
+            return
+        }
+        guard isConnected(pane.host) else {
+            completion(.failure(AgentStoreError(message: "\(pane.host) is not connected")))
+            return
+        }
+
+        sendingPanes.insert(pane)
+        let epoch = connectionEpoch(pane.host)
+
+        materializeAttachments(pane: pane, attachments: attachments) { [weak self] resolvedResult in
+            guard let self else {
+                completion(.failure(AgentStoreError(message: "Cancelled")))
+                return
+            }
+            guard self.connectionEpoch(pane.host) == epoch, self.isConnected(pane.host) else {
+                self.sendingPanes.remove(pane)
+                completion(.failure(AgentStoreError(message: "\(pane.host) disconnected")))
+                return
+            }
+            switch resolvedResult {
+            case .failure(let err):
+                self.sendingPanes.remove(pane)
+                completion(.failure(err))
+            case .success(let paths):
+                let composedText = Self.composePromptText(text: trimmed, attachmentPaths: paths)
+                self.requestAsync(
+                    ["AgentPrompt": [
+                        "pane": pane.number,
+                        "text": composedText,
+                        "wait": false,
+                        "timeout_ms": NSNumber(value: 0),
+                    ]],
+                    pane.host,
+                    15
+                ) { [weak self] resp in
+                    guard let self else {
+                        completion(.failure(AgentStoreError(message: "Cancelled")))
+                        return
+                    }
+                    self.sendingPanes.remove(pane)
+                    if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                        completion(.failure(AgentStoreError(message: err)))
+                        return
+                    }
+                    if let v = JSON.variant(resp), v.name == "AgentPrompt",
+                       let raw = v.payload as? String,
+                       let outcome = AgentPromptSubmitOutcome(rawValue: raw) {
+                        completion(.success(outcome))
+                    } else if resp == nil {
+                        completion(.failure(AgentStoreError(message: "Request timed out")))
+                    } else {
+                        completion(.success(.submitted))
+                    }
+                }
+            }
+        }
+    }
+
+    nonisolated static func composePromptText(text: String, attachmentPaths: [String]) -> String {
+        guard !attachmentPaths.isEmpty else { return text }
+        let formattedPaths = attachmentPaths.compactMap { path -> String? in
+            TerminalTextInputLogic.shellEscape(path)
+        }
+        guard !formattedPaths.isEmpty else { return text }
+        let header = formattedPaths.joined(separator: "\n")
+        return text.isEmpty ? header : "\(header)\n\n\(text)"
+    }
+
+    private func materializeAttachments(
+        pane: PaneKey,
+        attachments: [AgentPendingAttachment],
+        completion: @escaping @MainActor @Sendable (Result<[String], AgentStoreError>) -> Void
+    ) {
+        guard !attachments.isEmpty else {
+            completion(.success([]))
+            return
+        }
+        if !pane.isRemote {
+            Task.detached(priority: .userInitiated) {
+                var paths: [String] = []
+                for item in attachments {
+                    if let url = item.localURL {
+                        guard await MainActor.run(body: { TerminalTextInputLogic.shellEscape(url.path) != nil }) else {
+                            await MainActor.run {
+                                completion(.failure(AgentStoreError(message: "Attachment path contains unsafe control characters.")))
+                            }
+                            return
+                        }
+                        paths.append(url.path)
+                    } else if let data = item.imageData {
+                        guard let url = Self.writePrivateDropImage(data: data, filename: item.filename) else {
+                            await MainActor.run {
+                                completion(.failure(AgentStoreError(message: "Could not write image attachment \(item.filename).")))
+                            }
+                            return
+                        }
+                        paths.append(url.path)
+                    }
+                }
+                let finalPaths = paths
+                await MainActor.run {
+                    completion(.success(finalPaths))
+                }
+            }
+            return
+        }
+
+        // Remote host: read any local files off-main, then upload each via `writeTempFileAsync`.
+        Task.detached(priority: .userInitiated) {
+            var payloads: [(name: String, data: Data)] = []
+            for item in attachments {
+                if let data = item.imageData {
+                    guard UInt64(data.count) <= AgentMediaPolicy.maxBytes else {
+                        await MainActor.run {
+                            completion(.failure(AgentStoreError(message: "\(item.filename) exceeds the 24 MiB attachment limit.")))
+                        }
+                        return
+                    }
+                    payloads.append((item.filename, data))
+                } else if let url = item.localURL {
+                    guard let data = Self.readRegularFileNoFollow(at: url) else {
+                        await MainActor.run {
+                            completion(.failure(AgentStoreError(message: "Could not read \(item.filename) safely.")))
+                        }
+                        return
+                    }
+                    payloads.append((item.filename, data))
+                }
+            }
+            let readyPayloads = payloads
+            await MainActor.run { [weak self] in
+                guard let self else {
+                    completion(.failure(AgentStoreError(message: "Cancelled")))
+                    return
+                }
+                self.uploadTempPayloads(host: pane.host, payloads: readyPayloads, index: 0, accumulated: [], completion: completion)
+            }
+        }
+    }
+
+    private func uploadTempPayloads(
+        host: HostId,
+        payloads: [(name: String, data: Data)],
+        index: Int,
+        accumulated: [String],
+        completion: @escaping @MainActor @Sendable (Result<[String], AgentStoreError>) -> Void
+    ) {
+        guard index < payloads.count else {
+            completion(.success(accumulated))
+            return
+        }
+        let item = payloads[index]
+        writeTempFileAsync(host, item.name, item.data) { [weak self] written in
+            guard let self else {
+                completion(.failure(AgentStoreError(message: "Cancelled")))
+                return
+            }
+            if let error = written.error {
+                completion(.failure(AgentStoreError(message: "Upload failed for \(item.name): \(error)")))
+                return
+            }
+            guard let remotePath = written.path,
+                  TerminalTextInputLogic.shellEscape(remotePath) != nil else {
+                completion(.failure(AgentStoreError(message: "Upload returned invalid path for \(item.name)")))
+                return
+            }
+            self.uploadTempPayloads(
+                host: host,
+                payloads: payloads,
+                index: index + 1,
+                accumulated: accumulated + [remotePath],
+                completion: completion
+            )
+        }
+    }
+
+    // MARK: Path Autocomplete (`SearchPaths`)
+
+    func searchPaths(
+        pane: PaneKey,
+        query: String,
+        completion: @escaping @MainActor @Sendable ([AgentPathSuggestion]) -> Void
+    ) {
+        guard isConnected(pane.host) else {
+            completion([])
+            return
+        }
+        let epoch = connectionEpoch(pane.host)
+        requestAsync(["SearchPaths": ["pane": pane.number, "query": query]], pane.host, 3) { [weak self] resp in
+            guard let self, self.connectionEpoch(pane.host) == epoch else {
+                completion([])
+                return
+            }
+            guard let v = JSON.variant(resp), v.name == "PathMatches",
+                  let payload = v.payload as? [String: Any],
+                  let items = payload["items"] as? [[String: Any]]
+            else {
+                completion([])
+                return
+            }
+            var suggestions: [AgentPathSuggestion] = []
+            suggestions.reserveCapacity(items.count)
+            for item in items {
+                guard let text = jsonString(item["text"]), !text.isEmpty else { continue }
+                let isDir = jsonString(item["kind"]) == "Directory"
+                suggestions.append(AgentPathSuggestion(path: text, isDirectory: isDir))
+            }
+            completion(suggestions)
+        }
+    }
+
+    // MARK: Media Fetching & Scope
+
+    func mediaScope(for pane: PaneKey, media: AgentMediaRef) -> AgentMediaLoader.Scope {
+        let connID = connectionID(pane.host)
+        let epochStr = connID != 0 ? "conn-\(connID)" : "epoch-\(connectionEpoch(pane.host))"
+        return AgentMediaLoader.Scope(
+            hostId: pane.host,
+            daemonIdOrEpoch: epochStr,
+            paneId: pane.id,
+            media: media
+        )
+    }
+
+    func mediaFetcher(for pane: PaneKey) -> AgentMediaLoader.FetchHandler {
+        let host = pane.host
+        let isRemote = pane.isRemote
+        let cwd = SessionManager.shared.panes[pane]?.cwd
+        let supportsMediaRPC = hasCapability(host, "agent-media")
+        let supportsTransfer = hasCapability(host, "transfer")
+        let readChunked = self.readAgentMediaAll
+
+        return { paneId, media in
+            let isSynthesizedFallback = media.mediaID.hasPrefix("md-") || media.mediaID.hasPrefix("v1-")
+            if supportsMediaRPC && !isSynthesizedFallback && AgentMediaPolicy.isValidMediaID(media.mediaID) {
+                do {
+                    return try await readChunked(host, paneId, media.mediaID)
+                } catch {
+                    let canFallbackLocal = !isRemote && media.filePath != nil
+                    let canFallbackRemote = isRemote && supportsTransfer && media.filePath != nil
+                    if !canFallbackLocal && !canFallbackRemote {
+                        throw error
+                    }
+                }
+            }
+
+            if !isRemote, let rawPath = media.filePath {
+                let effectiveCwd = media.cwdPath ?? cwd
+                let ref = TerminalFileReference.path(rawPath)
+                let url = try ref.localFile(cwd: effectiveCwd, isRemote: false)
+                guard let data = Self.readRegularFileNoFollow(at: url) else {
+                    throw AgentMediaError.fetchFailed("Could not read image safely")
+                }
+                let mime = media.mimeType ?? AgentMediaPolicy.mimeType(forPathOrURL: url.path)
+                return (mime, data)
+            }
+
+            // Remote V1 fallback via `CAP_TRANSFER` (`RemoteFileCache`).
+            if isRemote, let rawPath = media.filePath, supportsTransfer {
+                let effectiveCwd = media.cwdPath ?? cwd
+                let localURL = try await Self.fetchViaRemoteFileCache(
+                    pane: PaneKey(host, paneId),
+                    path: rawPath,
+                    cwd: effectiveCwd
+                )
+                guard let data = Self.readRegularFileNoFollow(at: localURL) else {
+                    throw AgentMediaError.fetchFailed("Could not read downloaded image")
+                }
+                let mime = media.mimeType ?? AgentMediaPolicy.mimeType(forPathOrURL: rawPath)
+                return (mime, data)
+            }
+
+            throw AgentMediaError.fetchFailed("Media download requires daemon agent-media or transfer capability")
+        }
+    }
+
+    private static func fetchViaRemoteFileCache(pane: PaneKey, path: String, cwd: String?) async throws -> URL {
+        try await withCheckedThrowingContinuation { cont in
+            Task { @MainActor in
+                _ = RemoteFileCache.shared.fetch(.path(path), pane: pane, cwd: cwd, progress: { _ in }) { result in
+                    switch result {
+                    case .success(let url): cont.resume(returning: url)
+                    case .failure(let err): cont.resume(throwing: err)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Secure Private File Helpers (`O_NOFOLLOW`, `0o700`/`0o600`)
+
+    nonisolated static func ensurePrivateTempDir(subpath: String) -> URL? {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(subpath, isDirectory: true)
+        if let attrs = try? fm.attributesOfItem(atPath: dir.path) {
+            guard (attrs[.type] as? FileAttributeType) == .typeDirectory else { return nil }
+        } else {
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true,
+                                       attributes: [.posixPermissions: 0o700])
+            } catch {
+                return nil
+            }
+        }
+        var st = Darwin.stat()
+        guard Darwin.lstat(dir.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == Darwin.getuid() else { return nil }
+        _ = Darwin.chmod(dir.path, 0o700)
+        return dir
+    }
+
+    nonisolated static func writePrivateFileNoFollow(in dir: URL, filename: String, data: Data) -> URL? {
+        let sanitized = filename
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+        let leaf = sanitized.isEmpty || sanitized.hasPrefix(".") ? "image-\(UUID().uuidString.prefix(8)).png" : sanitized
+        let file = dir.appendingPathComponent("\(UUID().uuidString.prefix(8))-\(leaf)", isDirectory: false)
+        let fd = Darwin.open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { return nil }
+        let ok = data.withUnsafeBytes { buf -> Bool in
+            guard let base = buf.baseAddress else { return true }
+            var written = 0
+            while written < buf.count {
+                let n = Darwin.write(fd, base.advanced(by: written), buf.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        _ = Darwin.fchmod(fd, 0o600)
+        _ = Darwin.close(fd)
+        guard ok else {
+            _ = Darwin.unlink(file.path)
+            return nil
+        }
+        return file
+    }
+
+    nonisolated static func writePrivateDropImage(data: Data, filename: String) -> URL? {
+        guard let dir = ensurePrivateTempDir(subpath: "thurm-drops") else { return nil }
+        pruneOldTempFiles(in: dir)
+        return writePrivateFileNoFollow(in: dir, filename: filename, data: data)
+    }
+
+    nonisolated private static func pruneOldTempFiles(in dir: URL, olderThan age: TimeInterval = 24 * 60 * 60) {
+        let fm = FileManager.default
+        guard let files = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsSubdirectoryDescendants]
+        ) else { return }
+        let cutoff = Date().addingTimeInterval(-age)
+        for file in files {
+            let date = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+            if let date, date < cutoff {
+                _ = Darwin.unlink(file.path)
+            }
+        }
+    }
+
+    nonisolated static func readRegularFileNoFollow(at url: URL) -> Data? {
+        guard url.isFileURL else { return nil }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { _ = Darwin.close(fd) }
+
+        var st = Darwin.stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size >= 0,
+              UInt64(st.st_size) <= AgentMediaPolicy.maxBytes else {
+            return nil
+        }
+
+        let length = Int(st.st_size)
+        guard length > 0 else { return Data() }
+        var buffer = Data(count: length)
+        let readBytes: Int = buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return -1 }
+            var total = 0
+            while total < length {
+                let n = Darwin.read(fd, base.advanced(by: total), length - total)
+                if n > 0 {
+                    total += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return -1
+                }
+            }
+            return total
+        }
+        guard readBytes == length else { return nil }
+        return buffer
+    }
+
+    // MARK: Quick Look Materialization & Lifecycle Cleanup
+
+    func materializeQLTempFile(for pane: PaneKey, data: Data, mimeType: String, preferredName: String?) -> URL? {
+        guard let dir = Self.ensurePrivateTempDir(subpath: "thurm-ql") else { return nil }
+        let ext: String
+        switch mimeType {
+        case "image/png": ext = "png"
+        case "image/jpeg": ext = "jpg"
+        case "image/webp": ext = "webp"
+        case "image/gif": ext = "gif"
+        case "image/heic": ext = "heic"
+        default: return nil
+        }
+        let rawBase = (preferredName as NSString?)?.deletingPathExtension ?? "preview"
+        let cleanBase = rawBase
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\0", with: "")
+        let name = (cleanBase.isEmpty ? "preview" : cleanBase) + "." + ext
+        guard let url = Self.writePrivateFileNoFollow(in: dir, filename: name, data: data) else { return nil }
+        qlTempFilesByPane[pane, default: []].insert(url)
+        return url
+    }
+
+    func cleanupQLTempFile(_ url: URL, for pane: PaneKey) {
+        _ = Darwin.unlink(url.path)
+        qlTempFilesByPane[pane]?.remove(url)
+        if qlTempFilesByPane[pane]?.isEmpty == true {
+            qlTempFilesByPane.removeValue(forKey: pane)
+        }
+    }
+
+    func cleanupQLTempFiles(for pane: PaneKey) {
+        guard let urls = qlTempFilesByPane.removeValue(forKey: pane) else { return }
+        for url in urls {
+            _ = Darwin.unlink(url.path)
+        }
+    }
+
+    func clearPane(_ pane: PaneKey) {
+        unsubscribe(pane)
+        streams.removeValue(forKey: pane)
+        pendingPrompts.removeValue(forKey: pane)
+        queuedPrompts.removeValue(forKey: pane)
+        sendingPanes.remove(pane)
+        drainInFlight.remove(pane)
+        inFlightPendingPromptFetch.remove(pane)
+        paneInfoRevision.removeValue(forKey: pane)
+        AgentMediaLoader.shared.cancelPane(hostId: pane.host, paneId: pane.id)
+        cleanupQLTempFiles(for: pane)
+    }
+
+    func clearHost(_ host: HostId) {
+        let keys = Set(streams.keys).union(subscribedPanes).union(pendingPrompts.keys).union(queuedPrompts.keys)
+            .union(sendingPanes).union(qlTempFilesByPane.keys)
+        for key in keys where key.host == host {
+            subscribedPanes.remove(key)
+            streams.removeValue(forKey: key)
+            pendingPrompts.removeValue(forKey: key)
+            queuedPrompts.removeValue(forKey: key)
+            sendingPanes.remove(key)
+            drainInFlight.remove(key)
+            inFlightPendingPromptFetch.remove(key)
+            paneInfoRevision.removeValue(forKey: key)
+            cleanupQLTempFiles(for: key)
+        }
+        AgentMediaLoader.shared.cancelHost(host)
+    }
+}

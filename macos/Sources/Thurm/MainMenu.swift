@@ -669,6 +669,8 @@ enum MainMenu {
         menu.addItem(item("Hide Sidebar", #selector(AppDelegate.toggleTabSidebar(_:)), "b", name: "toggle_sidebar"))
         menu.addItem(item("Show Todo Inspector", #selector(AppDelegate.toggleTodoInspector(_:)), "b",
                           [.command, .option], name: "toggle_todo_inspector"))
+        menu.addItem(item("Show Agent Chat", #selector(TerminalWindowController.togglePaneChat(_:)), "m",
+                          [.command, .shift], name: "toggle_pane_chat"))
         let theme = NSMenu(title: "Theme")
         theme.delegate = ThemeMenu.shared
         let themeItem = item("Theme", nil)

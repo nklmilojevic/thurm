@@ -9,8 +9,14 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use base64::Engine as _;
 use serde_json::Value;
-use thurm_proto::{AgentItem, AgentItemKind, AgentStreamDelta, AgentStreamSnapshot, PaneId};
+use sha2::{Digest, Sha256};
+use thurm_proto::{
+    AGENT_MEDIA_ALLOWED_MIMES, AGENT_MEDIA_CACHE_MAX_BYTES, AGENT_MEDIA_CHUNK_MAX,
+    AGENT_MEDIA_MAX_BYTES, AgentItem, AgentItemKind, AgentItemV2, AgentMediaChunk, AgentMediaRef,
+    AgentStreamDelta, AgentStreamSnapshot, AgentStreamV2Delta, AgentStreamV2Snapshot, PaneId,
+};
 
 /// Default number of items returned by `SubscribeAgent` / `AgentStreamPage`.
 pub const DEFAULT_LIMIT: u32 = 80;
@@ -25,8 +31,12 @@ const CHECKPOINT_STRIDE: u64 = 500;
 const MAX_CHECKPOINTS: usize = 128;
 /// Cap on remembered tool-call names so checkpoint snapshots stay small.
 const MAX_TOOL_NAMES: usize = 256;
-/// Maximum bytes read for a single JSONL line (skip pathological multi-MB blobs safely).
-const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes read for a single JSONL line (accommodates base64 up to `AGENT_MEDIA_MAX_BYTES`).
+const MAX_LINE_BYTES: usize = 36 * 1024 * 1024;
+/// Maximum `InlineOrigin` / `PathMediaEntry` index entries retained per pane.
+const MAX_MEDIA_INDEX_ENTRIES: usize = 4_096;
+/// Maximum inline media payload size re-inserted into the memory cache after evicted re-hydration.
+const MAX_REHYDRATE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Per-field payload caps to keep mobile / Tailscale frames snappy.
 const MAX_TEXT_BYTES: usize = 32 * 1024;
 const MAX_THINKING_BYTES: usize = 8 * 1024;
@@ -172,19 +182,320 @@ struct StreamCheckpoint {
     codex_saw_response_assistant: bool,
 }
 
+#[derive(Clone, Debug)]
+struct StoredAgentItem {
+    item: AgentItemV2,
+    v1_text: Option<String>,
+}
+
+impl StoredAgentItem {
+    fn into_v1(self) -> AgentItem {
+        let mut item = self.item;
+        if let Some(v1_text) = self.v1_text
+            && let AgentItemKind::User { ref mut text } = item.kind
+        {
+            *text = v1_text;
+        }
+        item.into_v1()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct InlineMediaBlob {
+    mime: String,
+    data: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InlineOrigin {
+    transcript_path_index: usize,
+    pub(crate) line_offset: u64,
+    pub(crate) mime: String,
+    #[allow(dead_code)]
+    pub(crate) byte_len: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct InlineOriginLookup {
+    pub(crate) transcript_path: PathBuf,
+    pub(crate) line_offset: u64,
+    #[allow(dead_code)]
+    pub(crate) mime: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PathMediaEntry {
+    pub(crate) resolved_path: PathBuf,
+    pub(crate) cwd: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) mime: Option<String>,
+}
+
+/// Bounded per-pane ephemeral media cache & lookup registry for [`thurm_proto::Request::ReadAgentMedia`].
+#[derive(Debug)]
+pub(crate) struct AgentMediaStore {
+    retain_inline_bytes: bool,
+    inline_blobs: HashMap<String, InlineMediaBlob>,
+    inline_lru: VecDeque<String>,
+    inline_bytes: usize,
+    inline_origins: HashMap<String, InlineOrigin>,
+    inline_origin_order: VecDeque<String>,
+    transcript_paths: Vec<PathBuf>,
+    path_entries: HashMap<String, PathMediaEntry>,
+    path_order: VecDeque<String>,
+}
+
+impl Default for AgentMediaStore {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl AgentMediaStore {
+    fn new(retain_inline_bytes: bool) -> Self {
+        Self {
+            retain_inline_bytes,
+            inline_blobs: HashMap::new(),
+            inline_lru: VecDeque::new(),
+            inline_bytes: 0,
+            inline_origins: HashMap::new(),
+            inline_origin_order: VecDeque::new(),
+            transcript_paths: Vec::new(),
+            path_entries: HashMap::new(),
+            path_order: VecDeque::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.inline_blobs.clear();
+        self.inline_lru.clear();
+        self.inline_bytes = 0;
+        self.inline_origins.clear();
+        self.inline_origin_order.clear();
+        self.transcript_paths.clear();
+        self.path_entries.clear();
+        self.path_order.clear();
+    }
+
+    fn intern_transcript_path(&mut self, path: &Path) -> usize {
+        if let Some(idx) = self.transcript_paths.iter().position(|p| p == path) {
+            return idx;
+        }
+        let idx = self.transcript_paths.len();
+        self.transcript_paths.push(path.to_path_buf());
+        idx
+    }
+
+    fn touch_inline_lru(&mut self, id: &str) {
+        if let Some(pos) = self.inline_lru.iter().position(|k| k == id) {
+            self.inline_lru.remove(pos);
+        }
+        self.inline_lru.push_back(id.to_owned());
+    }
+
+    fn insert_inline_bytes(&mut self, id: &str, mime: &str, data: Vec<u8>, max_entry_bytes: usize) {
+        if data.len() > max_entry_bytes || data.len() > AGENT_MEDIA_CACHE_MAX_BYTES {
+            return;
+        }
+        if self.inline_blobs.contains_key(id) {
+            self.touch_inline_lru(id);
+            return;
+        }
+        while self.inline_bytes.saturating_add(data.len()) > AGENT_MEDIA_CACHE_MAX_BYTES {
+            let Some(oldest) = self.inline_lru.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.inline_blobs.remove(&oldest) {
+                self.inline_bytes = self.inline_bytes.saturating_sub(removed.data.len());
+            }
+        }
+        if self.inline_bytes.saturating_add(data.len()) <= AGENT_MEDIA_CACHE_MAX_BYTES {
+            self.inline_bytes += data.len();
+            self.inline_blobs.insert(
+                id.to_owned(),
+                InlineMediaBlob {
+                    mime: mime.to_owned(),
+                    data,
+                },
+            );
+            self.inline_lru.push_back(id.to_owned());
+        }
+    }
+
+    fn record_inline_origin(&mut self, id: &str, path: &Path, line_offset: u64, mime: &str, byte_len: u32) {
+        let idx = self.intern_transcript_path(path);
+        if self.inline_origins.contains_key(id) {
+            if let Some(pos) = self.inline_origin_order.iter().position(|k| k == id) {
+                self.inline_origin_order.remove(pos);
+            }
+            self.inline_origin_order.push_back(id.to_owned());
+            self.inline_origins.insert(
+                id.to_owned(),
+                InlineOrigin {
+                    transcript_path_index: idx,
+                    line_offset,
+                    mime: mime.to_owned(),
+                    byte_len,
+                },
+            );
+            return;
+        }
+        while self.inline_origins.len() >= MAX_MEDIA_INDEX_ENTRIES {
+            let Some(oldest) = self.inline_origin_order.pop_front() else {
+                break;
+            };
+            self.inline_origins.remove(&oldest);
+        }
+        self.inline_origin_order.push_back(id.to_owned());
+        self.inline_origins.insert(
+            id.to_owned(),
+            InlineOrigin {
+                transcript_path_index: idx,
+                line_offset,
+                mime: mime.to_owned(),
+                byte_len,
+            },
+        );
+    }
+
+    fn record_inline(
+        &mut self,
+        id: &str,
+        mime: &str,
+        data: Vec<u8>,
+        origin: Option<(&Path, u64)>,
+    ) {
+        let byte_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+        if let Some((path, line_offset)) = origin {
+            self.record_inline_origin(id, path, line_offset, mime, byte_len);
+        }
+        if self.retain_inline_bytes {
+            self.insert_inline_bytes(id, mime, data, AGENT_MEDIA_MAX_BYTES);
+        }
+    }
+
+    pub(crate) fn rehydrate_insert(&mut self, id: &str, mime: &str, data: Vec<u8>) {
+        if self.retain_inline_bytes {
+            self.insert_inline_bytes(id, mime, data, MAX_REHYDRATE_CACHE_BYTES);
+        }
+    }
+
+    fn register_path(&mut self, id: &str, entry: PathMediaEntry) {
+        if self.path_entries.contains_key(id) {
+            if let Some(pos) = self.path_order.iter().position(|k| k == id) {
+                self.path_order.remove(pos);
+            }
+            self.path_order.push_back(id.to_owned());
+            self.path_entries.insert(id.to_owned(), entry);
+            return;
+        }
+        while self.path_entries.len() >= MAX_MEDIA_INDEX_ENTRIES {
+            let Some(oldest) = self.path_order.pop_front() else {
+                break;
+            };
+            self.path_entries.remove(&oldest);
+        }
+        self.path_order.push_back(id.to_owned());
+        self.path_entries.insert(id.to_owned(), entry);
+    }
+
+    fn merge_from(&mut self, other: AgentMediaStore) {
+        for id in other.path_order {
+            if let Some(entry) = other.path_entries.get(&id) {
+                self.register_path(&id, entry.clone());
+            }
+        }
+        for id in other.inline_origin_order {
+            if let Some(origin) = other.inline_origins.get(&id)
+                && let Some(path) = other.transcript_paths.get(origin.transcript_path_index)
+            {
+                self.record_inline_origin(
+                    &id,
+                    path,
+                    origin.line_offset,
+                    &origin.mime,
+                    origin.byte_len,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn read_inline_chunk(
+        &mut self,
+        id: &str,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Option<Result<AgentMediaChunk, String>> {
+        if offset.checked_add(max_bytes as u64).is_none() {
+            return Some(Err("media read range overflow".into()));
+        }
+        let entry = self.inline_blobs.get(id)?;
+        let chunk = match slice_media_bytes(&entry.mime, &entry.data, offset, max_bytes) {
+            Ok(c) => c,
+            Err(e) => return Some(Err(e)),
+        };
+        self.touch_inline_lru(id);
+        Some(Ok(chunk))
+    }
+
+    pub(crate) fn lookup_inline_origin(&self, id: &str) -> Option<InlineOriginLookup> {
+        let origin = self.inline_origins.get(id)?;
+        let transcript_path = self
+            .transcript_paths
+            .get(origin.transcript_path_index)?
+            .clone();
+        Some(InlineOriginLookup {
+            transcript_path,
+            line_offset: origin.line_offset,
+            mime: origin.mime.clone(),
+        })
+    }
+
+    pub(crate) fn lookup_path(&self, id: &str) -> Option<&PathMediaEntry> {
+        self.path_entries.get(id)
+    }
+}
+
+pub(crate) fn slice_media_bytes(
+    mime: &str,
+    data: &[u8],
+    offset: u64,
+    max_bytes: usize,
+) -> Result<AgentMediaChunk, String> {
+    if max_bytes == 0 || max_bytes > AGENT_MEDIA_CHUNK_MAX as usize {
+        return Err("invalid chunk max_bytes".into());
+    }
+    if offset.checked_add(max_bytes as u64).is_none() {
+        return Err("media read range overflow".into());
+    }
+    let total = data.len() as u64;
+    if offset > total {
+        return Err("media offset out of range".into());
+    }
+    let start = offset as usize;
+    let end = start.saturating_add(max_bytes).min(data.len());
+    Ok(AgentMediaChunk {
+        mime: mime.to_owned(),
+        data: data[start..end].to_vec(),
+        total_bytes: total,
+        eof: (end as u64) >= total,
+    })
+}
+
 /// Live incremental transcript parser for a single pane.
 ///
-/// Sequence numbers (`AgentItem.seq`) are 1-based and strictly deterministic for a given
-/// transcript file: `cwd` only affects display formatting of tool summaries, never which
-/// items are emitted or in what order.
+/// Sequence numbers (`AgentItem.seq` / `AgentItemV2.seq`) are 1-based and strictly deterministic
+/// for a given transcript file: `cwd` only affects display formatting of tool summaries, never
+/// which items are emitted or in what order.
 #[derive(Debug)]
 pub struct AgentStream {
     source: Option<TranscriptSource>,
     offset: u64,
     file_id: Option<(u64, u64)>,
-    items: VecDeque<AgentItem>,
+    items: VecDeque<StoredAgentItem>,
     next_seq: u64,
     max_stored_items: usize,
+    max_line_bytes: usize,
     checkpoint_stride: u64,
     effective_checkpoint_stride: u64,
     max_checkpoints: usize,
@@ -197,6 +508,7 @@ pub struct AgentStream {
     /// Tracks whether Codex `response_item` already emitted assistant text in this session,
     /// avoiding duplicate emissions from `event_msg.agent_message`.
     codex_saw_response_assistant: bool,
+    pub(crate) media_store: AgentMediaStore,
 }
 
 impl Default for AgentStream {
@@ -208,6 +520,7 @@ impl Default for AgentStream {
             items: VecDeque::new(),
             next_seq: 0,
             max_stored_items: MAX_STORED_ITEMS,
+            max_line_bytes: MAX_LINE_BYTES,
             checkpoint_stride: CHECKPOINT_STRIDE,
             effective_checkpoint_stride: CHECKPOINT_STRIDE,
             max_checkpoints: MAX_CHECKPOINTS,
@@ -216,6 +529,7 @@ impl Default for AgentStream {
             tool_names_order: VecDeque::new(),
             agy_pending_calls: VecDeque::new(),
             codex_saw_response_assistant: false,
+            media_store: AgentMediaStore::default(),
         }
     }
 }
@@ -242,6 +556,12 @@ impl AgentStream {
         self
     }
 
+    #[cfg(test)]
+    fn with_max_line_bytes(mut self, max_line_bytes: usize) -> Self {
+        self.max_line_bytes = max_line_bytes.max(1);
+        self
+    }
+
     fn record_tool_name(&mut self, call_id: &str, name: &str) {
         if call_id.is_empty() {
             return;
@@ -259,14 +579,38 @@ impl AgentStream {
         }
     }
 
-    /// Synchronize with the pane's current transcript source, returning a delta when the session
-    /// switched/reset or new items were appended.
+    /// Synchronize with the pane's current transcript source, returning a v1 delta when the
+    /// session switched/reset or new items were appended.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn sync(
         &mut self,
         pane: PaneId,
         source: Option<TranscriptSource>,
         cwd: Option<&str>,
     ) -> Option<AgentStreamDelta> {
+        self.sync_v1_v2(pane, source, cwd).map(|(v1, _)| v1)
+    }
+
+    /// Synchronize with the pane's current transcript source, returning a v2 delta (carrying
+    /// [`AgentMediaRef`] attachments) when the session switched/reset or new items were appended.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn sync_v2(
+        &mut self,
+        pane: PaneId,
+        source: Option<TranscriptSource>,
+        cwd: Option<&str>,
+    ) -> Option<AgentStreamV2Delta> {
+        self.sync_v1_v2(pane, source, cwd).map(|(_, v2)| v2)
+    }
+
+    /// Synchronize with the pane's current transcript source and project both v1 and v2 deltas
+    /// (preserving `v1_text` on v1 while stripping standalone upload tokens on v2).
+    pub fn sync_v1_v2(
+        &mut self,
+        pane: PaneId,
+        source: Option<TranscriptSource>,
+        cwd: Option<&str>,
+    ) -> Option<(AgentStreamDelta, AgentStreamV2Delta)> {
         let changed = match (&self.source, &source) {
             (Some(a), Some(b)) => a.path != b.path || a.agent_kind != b.agent_kind,
             (None, None) => false,
@@ -276,17 +620,31 @@ impl AgentStream {
         if changed {
             self.reset(source);
             self.poll(cwd);
-            let (items, has_more) = self.slice(None, Some(DEFAULT_LIMIT));
-            return Some(AgentStreamDelta {
+            let (stored, has_more) = self.slice_stored(None, Some(DEFAULT_LIMIT));
+            let agent_kind = self.source.as_ref().map(|s| s.agent_kind.clone());
+            let session_id = self.source.as_ref().and_then(|s| s.session_id.clone());
+            let supported = self.source.is_some();
+            let v1 = AgentStreamDelta {
                 pane,
-                supported: self.source.is_some(),
-                agent_kind: self.source.as_ref().map(|s| s.agent_kind.clone()),
-                session_id: self.source.as_ref().and_then(|s| s.session_id.clone()),
+                supported,
+                agent_kind: agent_kind.clone(),
+                session_id: session_id.clone(),
                 reset: true,
-                items,
+                items: stored.iter().cloned().map(StoredAgentItem::into_v1).collect(),
                 has_more,
                 total_items: self.next_seq,
-            });
+            };
+            let v2 = AgentStreamV2Delta {
+                pane,
+                supported,
+                agent_kind,
+                session_id,
+                reset: true,
+                items: stored.into_iter().map(|s| s.item).collect(),
+                has_more,
+                total_items: self.next_seq,
+            };
+            return Some((v1, v2));
         }
 
         if let (Some(cur), Some(next)) = (&mut self.source, &source)
@@ -297,103 +655,174 @@ impl AgentStream {
         }
 
         let (reset, added) = self.poll(cwd);
+        let agent_kind = self.source.as_ref().map(|s| s.agent_kind.clone());
+        let session_id = self.source.as_ref().and_then(|s| s.session_id.clone());
+        let supported = self.source.is_some();
         if reset {
-            let (items, has_more) = self.slice(None, Some(DEFAULT_LIMIT));
-            return Some(AgentStreamDelta {
+            let (stored, has_more) = self.slice_stored(None, Some(DEFAULT_LIMIT));
+            let v1 = AgentStreamDelta {
                 pane,
-                supported: self.source.is_some(),
-                agent_kind: self.source.as_ref().map(|s| s.agent_kind.clone()),
-                session_id: self.source.as_ref().and_then(|s| s.session_id.clone()),
+                supported,
+                agent_kind: agent_kind.clone(),
+                session_id: session_id.clone(),
                 reset: true,
-                items,
+                items: stored.iter().cloned().map(StoredAgentItem::into_v1).collect(),
                 has_more,
                 total_items: self.next_seq,
-            });
+            };
+            let v2 = AgentStreamV2Delta {
+                pane,
+                supported,
+                agent_kind,
+                session_id,
+                reset: true,
+                items: stored.into_iter().map(|s| s.item).collect(),
+                has_more,
+                total_items: self.next_seq,
+            };
+            return Some((v1, v2));
         }
         if added.is_empty() {
             return None;
         }
-        Some(AgentStreamDelta {
+        let v1 = AgentStreamDelta {
             pane,
-            supported: self.source.is_some(),
-            agent_kind: self.source.as_ref().map(|s| s.agent_kind.clone()),
-            session_id: self.source.as_ref().and_then(|s| s.session_id.clone()),
+            supported,
+            agent_kind: agent_kind.clone(),
+            session_id: session_id.clone(),
             reset: false,
-            items: added,
+            items: added.iter().cloned().map(StoredAgentItem::into_v1).collect(),
             has_more: false,
             total_items: self.next_seq,
-        })
+        };
+        let v2 = AgentStreamV2Delta {
+            pane,
+            supported,
+            agent_kind,
+            session_id,
+            reset: false,
+            items: added.into_iter().map(|s| s.item).collect(),
+            has_more: false,
+            total_items: self.next_seq,
+        };
+        Some((v1, v2))
     }
 
-    /// Build a snapshot slice from the in-memory tail window.
+    /// Build a v1 snapshot slice from the in-memory tail window.
     pub fn snapshot(
         &self,
         pane: PaneId,
         before_seq: Option<u64>,
         limit: Option<u32>,
     ) -> AgentStreamSnapshot {
-        let (items, has_more) = self.slice(before_seq, limit);
+        let (stored, has_more) = self.slice_stored(before_seq, limit);
         AgentStreamSnapshot {
             pane,
             supported: self.source.is_some(),
             agent_kind: self.source.as_ref().map(|s| s.agent_kind.clone()),
             session_id: self.source.as_ref().and_then(|s| s.session_id.clone()),
-            items,
+            items: stored.into_iter().map(StoredAgentItem::into_v1).collect(),
             has_more,
             total_items: self.next_seq,
         }
     }
 
-    /// Build a page snapshot for `Request::AgentStreamPage`, falling back to an on-demand
-    /// checkpointed file scan when `before_seq` reaches older than the in-memory window.
-    pub fn page(
+    /// Build a v2 snapshot slice from the in-memory tail window.
+    pub fn snapshot_v2(
         &self,
+        pane: PaneId,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+    ) -> AgentStreamV2Snapshot {
+        let (stored, has_more) = self.slice_stored(before_seq, limit);
+        AgentStreamV2Snapshot {
+            pane,
+            supported: self.source.is_some(),
+            agent_kind: self.source.as_ref().map(|s| s.agent_kind.clone()),
+            session_id: self.source.as_ref().and_then(|s| s.session_id.clone()),
+            items: stored.into_iter().map(|s| s.item).collect(),
+            has_more,
+            total_items: self.next_seq,
+        }
+    }
+
+    /// Build a v1 page snapshot for `Request::AgentStreamPage`.
+    pub fn page(
+        &mut self,
         pane: PaneId,
         before_seq: Option<u64>,
         limit: Option<u32>,
         cwd: Option<&str>,
     ) -> AgentStreamSnapshot {
+        let (stored, has_more) = self.page_stored(before_seq, limit, cwd);
+        AgentStreamSnapshot {
+            pane,
+            supported: self.source.is_some(),
+            agent_kind: self.source.as_ref().map(|s| s.agent_kind.clone()),
+            session_id: self.source.as_ref().and_then(|s| s.session_id.clone()),
+            items: stored.into_iter().map(StoredAgentItem::into_v1).collect(),
+            has_more,
+            total_items: self.next_seq,
+        }
+    }
+
+    /// Build a v2 page snapshot for `Request::AgentStreamPageV2`, falling back to an on-demand
+    /// checkpointed file scan when `before_seq` reaches older than the in-memory window and
+    /// merging discovered `Path` / `InlineOrigin` registrations back into `self.media_store`.
+    pub fn page_v2(
+        &mut self,
+        pane: PaneId,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+        cwd: Option<&str>,
+    ) -> AgentStreamV2Snapshot {
+        let (stored, has_more) = self.page_stored(before_seq, limit, cwd);
+        AgentStreamV2Snapshot {
+            pane,
+            supported: self.source.is_some(),
+            agent_kind: self.source.as_ref().map(|s| s.agent_kind.clone()),
+            session_id: self.source.as_ref().and_then(|s| s.session_id.clone()),
+            items: stored.into_iter().map(|s| s.item).collect(),
+            has_more,
+            total_items: self.next_seq,
+        }
+    }
+
+    fn page_stored(
+        &mut self,
+        before_seq: Option<u64>,
+        limit: Option<u32>,
+        cwd: Option<&str>,
+    ) -> (Vec<StoredAgentItem>, bool) {
         let Some(bs) = before_seq else {
-            return self.snapshot(pane, None, limit);
+            return self.slice_stored(None, limit);
         };
-        let first_in_mem = self.items.front().map_or(1, |i| i.seq);
+        let first_in_mem = self.items.front().map_or(1, |i| i.item.seq);
         if first_in_mem <= 1 {
-            return self.snapshot(pane, Some(bs), limit);
+            return self.slice_stored(Some(bs), limit);
         }
         let cap = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
         let target_end = bs.min(self.next_seq.saturating_add(1));
         if target_end <= 1 {
-            return AgentStreamSnapshot {
-                pane,
-                supported: self.source.is_some(),
-                agent_kind: self.source.as_ref().map(|s| s.agent_kind.clone()),
-                session_id: self.source.as_ref().and_then(|s| s.session_id.clone()),
-                items: Vec::new(),
-                has_more: false,
-                total_items: self.next_seq,
-            };
+            return (Vec::new(), false);
         }
         let target_start = target_end.saturating_sub(cap as u64).max(1);
         if target_start >= first_in_mem {
-            return self.snapshot(pane, Some(bs), limit);
+            return self.slice_stored(Some(bs), limit);
         }
 
-        let Some(source) = &self.source else {
-            return self.snapshot(pane, Some(bs), limit);
+        let Some(source) = self.source.clone() else {
+            return self.slice_stored(Some(bs), limit);
         };
-        let items = self
-            .read_range_from_disk(source, target_start, target_end, cap, cwd)
-            .unwrap_or_else(|| self.slice(Some(bs), limit).0);
-        let has_more = items.first().is_some_and(|i| i.seq > 1);
-        AgentStreamSnapshot {
-            pane,
-            supported: true,
-            agent_kind: Some(source.agent_kind.clone()),
-            session_id: source.session_id.clone(),
-            items,
-            has_more,
-            total_items: self.next_seq,
-        }
+        let items = match self.read_range_from_disk(&source, target_start, target_end, cap, cwd) {
+            Some((items, replay_store)) => {
+                self.media_store.merge_from(replay_store);
+                items
+            }
+            None => self.slice_stored(Some(bs), limit).0,
+        };
+        let has_more = items.first().is_some_and(|i| i.item.seq > 1);
+        (items, has_more)
     }
 
     fn read_range_from_disk(
@@ -403,7 +832,7 @@ impl AgentStream {
         target_end: u64,
         cap: usize,
         cwd: Option<&str>,
-    ) -> Option<Vec<AgentItem>> {
+    ) -> Option<(Vec<StoredAgentItem>, AgentMediaStore)> {
         let (mut f, _) = crate::transcript::open_regular_file(&source.path)?;
         let cp = self
             .checkpoints
@@ -411,8 +840,12 @@ impl AgentStream {
             .rfind(|c| c.seq_before < target_start);
         let mut replay = AgentStream::new();
         replay.max_stored_items = cap.max(1);
+        replay.max_line_bytes = self.max_line_bytes;
+        replay.media_store = AgentMediaStore::new(false);
+        let mut cur_offset = 0u64;
         if let Some(cp) = cp {
             f.seek(SeekFrom::Start(cp.offset)).ok()?;
+            cur_offset = cp.offset;
             replay.next_seq = cp.seq_before;
             replay.tool_names = cp.tool_names.clone();
             replay.tool_names_order = cp.tool_names_order.clone();
@@ -421,30 +854,45 @@ impl AgentStream {
         }
         let mut reader = BufReader::new(f);
         let mut line = Vec::new();
-        let mut window: VecDeque<AgentItem> = VecDeque::with_capacity(cap.min(256));
+        let mut window: VecDeque<StoredAgentItem> = VecDeque::with_capacity(cap.min(256));
         let mut added = Vec::new();
         while replay.next_seq < target_end.saturating_sub(1) {
-            match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
-                Ok(BoundedLine::Complete(_)) => {
+            let line_offset = cur_offset;
+            match read_bounded_line(&mut reader, &mut line, replay.max_line_bytes) {
+                Ok(BoundedLine::Complete(n)) => {
+                    cur_offset += n as u64;
                     added.clear();
-                    replay.consume_line(&source.agent_kind, &line, cwd, &mut added);
-                    for item in added.drain(..) {
-                        if item.seq >= target_end {
+                    replay.consume_line(
+                        &source.agent_kind,
+                        &source.path,
+                        line_offset,
+                        &line,
+                        cwd,
+                        &mut added,
+                    );
+                    if line.capacity() > 1024 * 1024 {
+                        line = Vec::new();
+                    }
+                    for stored in added.drain(..) {
+                        if stored.item.seq >= target_end {
                             break;
                         }
-                        if item.seq >= target_start {
+                        if stored.item.seq >= target_start {
                             if window.len() >= cap {
                                 window.pop_front();
                             }
-                            window.push_back(item);
+                            window.push_back(stored);
                         }
                     }
                 }
-                Ok(BoundedLine::Oversized(_)) => continue,
+                Ok(BoundedLine::Oversized(skipped)) => {
+                    cur_offset += skipped;
+                    continue;
+                }
                 Ok(BoundedLine::Eof | BoundedLine::Incomplete) | Err(_) => break,
             }
         }
-        Some(window.into_iter().collect())
+        Some((window.into_iter().collect(), replay.media_store))
     }
 
     fn reset(&mut self, source: Option<TranscriptSource>) {
@@ -459,18 +907,19 @@ impl AgentStream {
         self.tool_names_order.clear();
         self.agy_pending_calls.clear();
         self.codex_saw_response_assistant = false;
+        self.media_store.clear();
     }
 
-    fn slice(&self, before_seq: Option<u64>, limit: Option<u32>) -> (Vec<AgentItem>, bool) {
+    fn slice_stored(&self, before_seq: Option<u64>, limit: Option<u32>) -> (Vec<StoredAgentItem>, bool) {
         let cap = limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize;
         let end = match before_seq {
-            Some(seq) => self.items.partition_point(|item| item.seq < seq),
+            Some(seq) => self.items.partition_point(|s| s.item.seq < seq),
             None => self.items.len(),
         };
         let start = end.saturating_sub(cap);
-        let items: Vec<AgentItem> = self.items.range(start..end).cloned().collect();
+        let items: Vec<StoredAgentItem> = self.items.range(start..end).cloned().collect();
         let has_more = match items.first() {
-            Some(first) => first.seq > 1,
+            Some(first) => first.item.seq > 1,
             None => before_seq.is_some_and(|bs| bs > 1) && self.next_seq > 0,
         };
         (items, has_more)
@@ -478,7 +927,7 @@ impl AgentStream {
 
     /// Incrementally read newly appended complete JSONL lines.
     /// Returns `(truncated_or_replaced_and_reset, newly_parsed_items)`.
-    fn poll(&mut self, cwd: Option<&str>) -> (bool, Vec<AgentItem>) {
+    fn poll(&mut self, cwd: Option<&str>) -> (bool, Vec<StoredAgentItem>) {
         let Some(source) = self.source.clone() else {
             return (false, Vec::new());
         };
@@ -515,7 +964,7 @@ impl AgentStream {
         let mut added = Vec::new();
         loop {
             let line_start = self.offset;
-            match read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES) {
+            match read_bounded_line(&mut reader, &mut line, self.max_line_bytes) {
                 Ok(BoundedLine::Complete(n)) => {
                     if self.next_seq > 0
                         && self.checkpoints.last().is_none_or(|cp| {
@@ -548,7 +997,17 @@ impl AgentStream {
                         }
                     }
                     self.offset += n as u64;
-                    self.consume_line(&source.agent_kind, &line, cwd, &mut added);
+                    self.consume_line(
+                        &source.agent_kind,
+                        &source.path,
+                        line_start,
+                        &line,
+                        cwd,
+                        &mut added,
+                    );
+                    if line.capacity() > 1024 * 1024 {
+                        line = Vec::new();
+                    }
                 }
                 Ok(BoundedLine::Oversized(skipped)) => {
                     self.offset += skipped;
@@ -559,46 +1018,70 @@ impl AgentStream {
         (did_reset, added)
     }
 
-    fn push_kind(
+    fn push_item(
         &mut self,
         timestamp_ms: Option<u64>,
         kind: AgentItemKind,
-        added: &mut Vec<AgentItem>,
+        attachments: Vec<AgentMediaRef>,
+        v1_text: Option<String>,
+        added: &mut Vec<StoredAgentItem>,
     ) {
         self.next_seq += 1;
-        let item = AgentItem {
-            seq: self.next_seq,
-            timestamp_ms,
-            kind,
+        let stored = StoredAgentItem {
+            item: AgentItemV2 {
+                seq: self.next_seq,
+                timestamp_ms,
+                kind,
+                attachments,
+            },
+            v1_text,
         };
         if self.items.len() >= self.max_stored_items {
             self.items.pop_front();
         }
-        self.items.push_back(item.clone());
-        added.push(item);
+        self.items.push_back(stored.clone());
+        added.push(stored);
+    }
+
+    fn push_kind(
+        &mut self,
+        timestamp_ms: Option<u64>,
+        kind: AgentItemKind,
+        added: &mut Vec<StoredAgentItem>,
+    ) {
+        self.push_item(timestamp_ms, kind, Vec::new(), None, added);
     }
 
     fn consume_line(
         &mut self,
         kind: &str,
+        transcript_path: &Path,
+        line_offset: u64,
         line: &[u8],
         cwd: Option<&str>,
-        added: &mut Vec<AgentItem>,
+        added: &mut Vec<StoredAgentItem>,
     ) {
         let Ok(val) = serde_json::from_slice::<Value>(line) else {
             return;
         };
+        let origin = (transcript_path, line_offset);
         match kind {
-            "claude" => self.parse_claude(&val, cwd, added),
-            "pi" => self.parse_pi(&val, cwd, added),
-            "codex" => self.parse_codex(&val, cwd, added),
-            "agy" => self.parse_agy(&val, cwd, added),
-            "opencode" => self.parse_opencode(&val, cwd, added),
-            _ => self.parse_claude(&val, cwd, added),
+            "claude" => self.parse_claude(&val, cwd, origin, added),
+            "pi" => self.parse_pi(&val, cwd, origin, added),
+            "codex" => self.parse_codex(&val, cwd, origin, added),
+            "agy" => self.parse_agy(&val, cwd, origin, added),
+            "opencode" => self.parse_opencode(&val, cwd, origin, added),
+            _ => self.parse_claude(&val, cwd, origin, added),
         }
     }
 
-    fn parse_claude(&mut self, val: &Value, cwd: Option<&str>, added: &mut Vec<AgentItem>) {
+    fn parse_claude(
+        &mut self,
+        val: &Value,
+        cwd: Option<&str>,
+        origin: (&Path, u64),
+        added: &mut Vec<StoredAgentItem>,
+    ) {
         let Some(rec_type) = val.get("type").and_then(Value::as_str) else {
             return;
         };
@@ -631,11 +1114,28 @@ impl AgentStream {
                 match content {
                     Value::String(text) => {
                         if let Some(clean) = clean_user_prompt(text) {
-                            let (text, _) = truncate_str(&clean, MAX_TEXT_BYTES);
-                            self.push_kind(ts, AgentItemKind::User { text }, added);
+                            let (v1_full, _) = truncate_str(&clean, MAX_TEXT_BYTES);
+                            let mut attachments = Vec::new();
+                            let v2_clean = extract_user_prompt_images(
+                                &clean,
+                                cwd,
+                                &mut self.media_store,
+                                &mut attachments,
+                            );
+                            let (v2_text, _) = truncate_str(&v2_clean, MAX_TEXT_BYTES);
+                            let v1_text = (v2_text != v1_full).then_some(v1_full);
+                            self.push_item(
+                                ts,
+                                AgentItemKind::User { text: v2_text },
+                                attachments,
+                                v1_text,
+                                added,
+                            );
                         }
                     }
                     Value::Array(blocks) => {
+                        let mut pending_user_images = Vec::new();
+                        let mut first_user_idx_in_added: Option<usize> = None;
                         for block in blocks {
                             let Some(btype) = block.get("type").and_then(Value::as_str) else {
                                 continue;
@@ -645,8 +1145,39 @@ impl AgentStream {
                                     if let Some(t) = block.get("text").and_then(Value::as_str)
                                         && let Some(clean) = clean_user_prompt(t)
                                     {
-                                        let (text, _) = truncate_str(&clean, MAX_TEXT_BYTES);
-                                        self.push_kind(ts, AgentItemKind::User { text }, added);
+                                        let (v1_full, _) = truncate_str(&clean, MAX_TEXT_BYTES);
+                                        let mut attachments = Vec::new();
+                                        for m in pending_user_images.drain(..) {
+                                            push_unique_media_ref(&mut attachments, m);
+                                        }
+                                        let v2_clean = extract_user_prompt_images(
+                                            &clean,
+                                            cwd,
+                                            &mut self.media_store,
+                                            &mut attachments,
+                                        );
+                                        let (v2_text, _) = truncate_str(&v2_clean, MAX_TEXT_BYTES);
+                                        let v1_text = (v2_text != v1_full).then_some(v1_full);
+                                        if first_user_idx_in_added.is_none() {
+                                            first_user_idx_in_added = Some(added.len());
+                                        }
+                                        self.push_item(
+                                            ts,
+                                            AgentItemKind::User { text: v2_text },
+                                            attachments,
+                                            v1_text,
+                                            added,
+                                        );
+                                    }
+                                }
+                                "image" => {
+                                    if let Some(media) = extract_media_from_block(
+                                        block,
+                                        cwd,
+                                        Some(origin),
+                                        &mut self.media_store,
+                                    ) {
+                                        push_unique_media_ref(&mut pending_user_images, media);
                                     }
                                 }
                                 "tool_result" => {
@@ -659,11 +1190,27 @@ impl AgentStream {
                                         .get("is_error")
                                         .and_then(Value::as_bool)
                                         .unwrap_or(false);
+                                    let mut result_images = Vec::new();
+                                    if let Some(Value::Array(res_blocks)) = block.get("content") {
+                                        for rb in res_blocks {
+                                            if matches!(
+                                                rb.get("type").and_then(Value::as_str),
+                                                Some("image" | "file")
+                                            ) && let Some(media) = extract_media_from_block(
+                                                rb,
+                                                cwd,
+                                                Some(origin),
+                                                &mut self.media_store,
+                                            ) {
+                                                push_unique_media_ref(&mut result_images, media);
+                                            }
+                                        }
+                                    }
                                     let raw = extract_tool_result_text(block.get("content"));
                                     let (output, truncated) =
                                         truncate_str(raw.trim(), MAX_RESULT_BYTES);
                                     let name = self.tool_names.get(&call_id).cloned();
-                                    self.push_kind(
+                                    self.push_item(
                                         ts,
                                         AgentItemKind::ToolResult {
                                             call_id,
@@ -672,10 +1219,36 @@ impl AgentStream {
                                             is_error,
                                             truncated,
                                         },
+                                        result_images,
+                                        None,
                                         added,
                                     );
                                 }
                                 _ => {}
+                            }
+                        }
+                        if !pending_user_images.is_empty() {
+                            if let Some(idx) = first_user_idx_in_added
+                                && let Some(stored) = added.get_mut(idx)
+                            {
+                                for m in pending_user_images {
+                                    push_unique_media_ref(&mut stored.item.attachments, m);
+                                }
+                                if let Some(mem) =
+                                    self.items.iter_mut().find(|i| i.item.seq == stored.item.seq)
+                                {
+                                    mem.item.attachments = stored.item.attachments.clone();
+                                }
+                            } else {
+                                self.push_item(
+                                    ts,
+                                    AgentItemKind::User {
+                                        text: String::new(),
+                                    },
+                                    pending_user_images,
+                                    None,
+                                    added,
+                                );
                             }
                         }
                     }
@@ -690,6 +1263,8 @@ impl AgentStream {
                 else {
                     return;
                 };
+                let mut pending_assistant_images = Vec::new();
+                let mut first_assistant_idx_in_added: Option<usize> = None;
                 for block in blocks {
                     let Some(btype) = block.get("type").and_then(Value::as_str) else {
                         continue;
@@ -709,8 +1284,37 @@ impl AgentStream {
                                 let trimmed = t.trim();
                                 if !trimmed.is_empty() {
                                     let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
-                                    self.push_kind(ts, AgentItemKind::Assistant { text }, added);
+                                    let mut attachments = Vec::new();
+                                    for m in pending_assistant_images.drain(..) {
+                                        push_unique_media_ref(&mut attachments, m);
+                                    }
+                                    extract_markdown_images(
+                                        &text,
+                                        cwd,
+                                        &mut self.media_store,
+                                        &mut attachments,
+                                    );
+                                    if first_assistant_idx_in_added.is_none() {
+                                        first_assistant_idx_in_added = Some(added.len());
+                                    }
+                                    self.push_item(
+                                        ts,
+                                        AgentItemKind::Assistant { text },
+                                        attachments,
+                                        None,
+                                        added,
+                                    );
                                 }
+                            }
+                        }
+                        "image" => {
+                            if let Some(media) = extract_media_from_block(
+                                block,
+                                cwd,
+                                Some(origin),
+                                &mut self.media_store,
+                            ) {
+                                push_unique_media_ref(&mut pending_assistant_images, media);
                             }
                         }
                         "tool_use" => {
@@ -743,12 +1347,42 @@ impl AgentStream {
                         _ => {}
                     }
                 }
+                if !pending_assistant_images.is_empty() {
+                    if let Some(idx) = first_assistant_idx_in_added
+                        && let Some(stored) = added.get_mut(idx)
+                    {
+                        for m in pending_assistant_images {
+                            push_unique_media_ref(&mut stored.item.attachments, m);
+                        }
+                        if let Some(mem) =
+                            self.items.iter_mut().find(|i| i.item.seq == stored.item.seq)
+                        {
+                            mem.item.attachments = stored.item.attachments.clone();
+                        }
+                    } else {
+                        self.push_item(
+                            ts,
+                            AgentItemKind::Assistant {
+                                text: String::new(),
+                            },
+                            pending_assistant_images,
+                            None,
+                            added,
+                        );
+                    }
+                }
             }
             _ => {}
         }
     }
 
-    fn parse_pi(&mut self, val: &Value, cwd: Option<&str>, added: &mut Vec<AgentItem>) {
+    fn parse_pi(
+        &mut self,
+        val: &Value,
+        cwd: Option<&str>,
+        origin: (&Path, u64),
+        added: &mut Vec<StoredAgentItem>,
+    ) {
         if val.get("type").and_then(Value::as_str) != Some("message") {
             return;
         }
@@ -762,14 +1396,56 @@ impl AgentStream {
 
         match role {
             "user" => {
+                let mut attachments = Vec::new();
+                if let Some(Value::Array(blocks)) = msg.get("content") {
+                    for block in blocks {
+                        if matches!(
+                            block.get("type").and_then(Value::as_str),
+                            Some("image" | "file")
+                        ) && let Some(media) = extract_media_from_block(
+                            block,
+                            cwd,
+                            Some(origin),
+                            &mut self.media_store,
+                        ) {
+                            push_unique_media_ref(&mut attachments, media);
+                        }
+                    }
+                }
                 let text = extract_content_text(msg.get("content"));
                 let trimmed = text.trim();
                 if !trimmed.is_empty() {
-                    let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
-                    self.push_kind(ts, AgentItemKind::User { text }, added);
+                    let (v1_full, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
+                    let v2_clean = extract_user_prompt_images(
+                        trimmed,
+                        cwd,
+                        &mut self.media_store,
+                        &mut attachments,
+                    );
+                    let (v2_text, _) = truncate_str(&v2_clean, MAX_TEXT_BYTES);
+                    let v1_text = (v2_text != v1_full).then_some(v1_full);
+                    self.push_item(
+                        ts,
+                        AgentItemKind::User { text: v2_text },
+                        attachments,
+                        v1_text,
+                        added,
+                    );
+                } else if !attachments.is_empty() {
+                    self.push_item(
+                        ts,
+                        AgentItemKind::User {
+                            text: String::new(),
+                        },
+                        attachments,
+                        None,
+                        added,
+                    );
                 }
             }
             "assistant" => {
+                let mut pending_assistant_images = Vec::new();
+                let mut first_assistant_idx_in_added: Option<usize> = None;
                 if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
                     for block in blocks {
                         let Some(btype) = block.get("type").and_then(Value::as_str) else {
@@ -790,12 +1466,34 @@ impl AgentStream {
                                     let trimmed = t.trim();
                                     if !trimmed.is_empty() {
                                         let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
-                                        self.push_kind(
+                                        let mut attachments = Vec::new();
+                                        extract_markdown_images(
+                                            &text,
+                                            cwd,
+                                            &mut self.media_store,
+                                            &mut attachments,
+                                        );
+                                        if first_assistant_idx_in_added.is_none() {
+                                            first_assistant_idx_in_added = Some(added.len());
+                                        }
+                                        self.push_item(
                                             ts,
                                             AgentItemKind::Assistant { text },
+                                            attachments,
+                                            None,
                                             added,
                                         );
                                     }
+                                }
+                            }
+                            "image" => {
+                                if let Some(media) = extract_media_from_block(
+                                    block,
+                                    cwd,
+                                    Some(origin),
+                                    &mut self.media_store,
+                                ) {
+                                    push_unique_media_ref(&mut pending_assistant_images, media);
                                 }
                             }
                             "toolCall" => {
@@ -828,6 +1526,30 @@ impl AgentStream {
                         }
                     }
                 }
+                if !pending_assistant_images.is_empty() {
+                    if let Some(idx) = first_assistant_idx_in_added
+                        && let Some(stored) = added.get_mut(idx)
+                    {
+                        for m in pending_assistant_images {
+                            push_unique_media_ref(&mut stored.item.attachments, m);
+                        }
+                        if let Some(mem) =
+                            self.items.iter_mut().find(|i| i.item.seq == stored.item.seq)
+                        {
+                            mem.item.attachments = stored.item.attachments.clone();
+                        }
+                    } else {
+                        self.push_item(
+                            ts,
+                            AgentItemKind::Assistant {
+                                text: String::new(),
+                            },
+                            pending_assistant_images,
+                            None,
+                            added,
+                        );
+                    }
+                }
                 if let Some(err) = msg.get("errorMessage").and_then(Value::as_str) {
                     let trimmed = err.trim();
                     if !trimmed.is_empty() {
@@ -858,9 +1580,25 @@ impl AgentStream {
                     .get("isError")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let mut result_images = Vec::new();
+                if let Some(Value::Array(blocks)) = msg.get("content") {
+                    for block in blocks {
+                        if matches!(
+                            block.get("type").and_then(Value::as_str),
+                            Some("image" | "file")
+                        ) && let Some(media) = extract_media_from_block(
+                            block,
+                            cwd,
+                            Some(origin),
+                            &mut self.media_store,
+                        ) {
+                            push_unique_media_ref(&mut result_images, media);
+                        }
+                    }
+                }
                 let raw = extract_content_text(msg.get("content"));
                 let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
-                self.push_kind(
+                self.push_item(
                     ts,
                     AgentItemKind::ToolResult {
                         call_id,
@@ -869,6 +1607,8 @@ impl AgentStream {
                         is_error,
                         truncated,
                     },
+                    result_images,
+                    None,
                     added,
                 );
             }
@@ -876,7 +1616,13 @@ impl AgentStream {
         }
     }
 
-    fn parse_codex(&mut self, val: &Value, cwd: Option<&str>, added: &mut Vec<AgentItem>) {
+    fn parse_codex(
+        &mut self,
+        val: &Value,
+        cwd: Option<&str>,
+        origin: (&Path, u64),
+        added: &mut Vec<StoredAgentItem>,
+    ) {
         let Some(rec_type) = val.get("type").and_then(Value::as_str) else {
             return;
         };
@@ -893,12 +1639,52 @@ impl AgentStream {
                 match ptype {
                     "message" => {
                         let role = payload.get("role").and_then(Value::as_str).unwrap_or("");
+                        let mut block_images = Vec::new();
+                        if let Some(Value::Array(blocks)) = payload.get("content") {
+                            for block in blocks {
+                                if matches!(
+                                    block.get("type").and_then(Value::as_str),
+                                    Some("input_image" | "output_image" | "image" | "file")
+                                ) && let Some(media) = extract_media_from_block(
+                                    block,
+                                    cwd,
+                                    Some(origin),
+                                    &mut self.media_store,
+                                ) {
+                                    push_unique_media_ref(&mut block_images, media);
+                                }
+                            }
+                        }
                         let text = extract_content_text(payload.get("content"));
                         match role {
                             "user" => {
                                 if let Some(clean) = clean_codex_user_text(&text) {
-                                    let (text, _) = truncate_str(&clean, MAX_TEXT_BYTES);
-                                    self.push_kind(ts, AgentItemKind::User { text }, added);
+                                    let (v1_full, _) = truncate_str(&clean, MAX_TEXT_BYTES);
+                                    let v2_clean = extract_user_prompt_images(
+                                        &clean,
+                                        cwd,
+                                        &mut self.media_store,
+                                        &mut block_images,
+                                    );
+                                    let (v2_text, _) = truncate_str(&v2_clean, MAX_TEXT_BYTES);
+                                    let v1_text = (v2_text != v1_full).then_some(v1_full);
+                                    self.push_item(
+                                        ts,
+                                        AgentItemKind::User { text: v2_text },
+                                        block_images,
+                                        v1_text,
+                                        added,
+                                    );
+                                } else if !block_images.is_empty() {
+                                    self.push_item(
+                                        ts,
+                                        AgentItemKind::User {
+                                            text: String::new(),
+                                        },
+                                        block_images,
+                                        None,
+                                        added,
+                                    );
                                 }
                             }
                             "assistant" => {
@@ -906,7 +1692,30 @@ impl AgentStream {
                                 if !trimmed.is_empty() {
                                     self.codex_saw_response_assistant = true;
                                     let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
-                                    self.push_kind(ts, AgentItemKind::Assistant { text }, added);
+                                    extract_markdown_images(
+                                        &text,
+                                        cwd,
+                                        &mut self.media_store,
+                                        &mut block_images,
+                                    );
+                                    self.push_item(
+                                        ts,
+                                        AgentItemKind::Assistant { text },
+                                        block_images,
+                                        None,
+                                        added,
+                                    );
+                                } else if !block_images.is_empty() {
+                                    self.codex_saw_response_assistant = true;
+                                    self.push_item(
+                                        ts,
+                                        AgentItemKind::Assistant {
+                                            text: String::new(),
+                                        },
+                                        block_images,
+                                        None,
+                                        added,
+                                    );
                                 }
                             }
                             _ => {}
@@ -970,9 +1779,45 @@ impl AgentStream {
                             .unwrap_or("")
                             .to_owned();
                         let name = self.tool_names.get(&call_id).cloned();
-                        let raw = extract_tool_result_text(payload.get("output"));
+                        let mut result_images = Vec::new();
+                        let parsed_output_array = payload
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| s.starts_with('['))
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                        let output_array = payload
+                            .get("output")
+                            .and_then(Value::as_array)
+                            .or_else(|| parsed_output_array.as_ref().and_then(Value::as_array));
+                        if let Some(blocks) = output_array {
+                            for block in blocks {
+                                if matches!(
+                                    block.get("type").and_then(Value::as_str),
+                                    Some("input_image" | "output_image" | "image" | "file")
+                                ) && let Some(media) = extract_media_from_block(
+                                    block,
+                                    cwd,
+                                    Some(origin),
+                                    &mut self.media_store,
+                                ) {
+                                    push_unique_media_ref(&mut result_images, media);
+                                }
+                            }
+                        }
+                        let raw = match parsed_output_array.as_ref() {
+                            Some(val @ Value::Array(_)) => {
+                                let extracted = extract_tool_result_text(Some(val));
+                                if extracted.is_empty() {
+                                    extract_tool_result_text(payload.get("output"))
+                                } else {
+                                    extracted
+                                }
+                            }
+                            _ => extract_tool_result_text(payload.get("output")),
+                        };
                         let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
-                        self.push_kind(
+                        self.push_item(
                             ts,
                             AgentItemKind::ToolResult {
                                 call_id,
@@ -981,6 +1826,8 @@ impl AgentStream {
                                 is_error: false,
                                 truncated,
                             },
+                            result_images,
+                            None,
                             added,
                         );
                     }
@@ -997,7 +1844,20 @@ impl AgentStream {
                             let trimmed = msg.trim();
                             if !trimmed.is_empty() {
                                 let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
-                                self.push_kind(ts, AgentItemKind::Assistant { text }, added);
+                                let mut attachments = Vec::new();
+                                extract_markdown_images(
+                                    &text,
+                                    cwd,
+                                    &mut self.media_store,
+                                    &mut attachments,
+                                );
+                                self.push_item(
+                                    ts,
+                                    AgentItemKind::Assistant { text },
+                                    attachments,
+                                    None,
+                                    added,
+                                );
                             }
                         }
                     }
@@ -1028,7 +1888,13 @@ impl AgentStream {
         }
     }
 
-    fn parse_agy(&mut self, val: &Value, cwd: Option<&str>, added: &mut Vec<AgentItem>) {
+    fn parse_agy(
+        &mut self,
+        val: &Value,
+        cwd: Option<&str>,
+        origin: (&Path, u64),
+        added: &mut Vec<StoredAgentItem>,
+    ) {
         let Some(rec_type) = val.get("type").and_then(Value::as_str) else {
             return;
         };
@@ -1036,11 +1902,71 @@ impl AgentStream {
         match rec_type {
             "USER_INPUT" => {
                 self.agy_pending_calls.clear();
-                if let Some(content) = val.get("content").and_then(Value::as_str)
-                    && let Some(clean) = clean_agy_user_input(content)
-                {
-                    let (text, _) = truncate_str(&clean, MAX_TEXT_BYTES);
-                    self.push_kind(ts, AgentItemKind::User { text }, added);
+                let mut attachments = Vec::new();
+                for key in ["images", "media", "attachments"] {
+                    if let Some(Value::Array(items)) = val.get(key) {
+                        for item in items {
+                            if let Some(media) = extract_media_from_block(
+                                item,
+                                cwd,
+                                Some(origin),
+                                &mut self.media_store,
+                            ) {
+                                push_unique_media_ref(&mut attachments, media);
+                            }
+                        }
+                    }
+                }
+                if let Some(content) = val.get("content").and_then(Value::as_str) {
+                    extract_agy_uploaded_media_paths(
+                        content,
+                        cwd,
+                        &mut self.media_store,
+                        &mut attachments,
+                    );
+                    if let Some(clean) = clean_agy_user_input(content) {
+                        let (v1_full, _) = truncate_str(&clean, MAX_TEXT_BYTES);
+                        let is_uploaded_placeholder = clean == "[Uploaded media]";
+                        let v2_clean = if is_uploaded_placeholder && !attachments.is_empty() {
+                            String::new()
+                        } else {
+                            extract_user_prompt_images(
+                                &clean,
+                                cwd,
+                                &mut self.media_store,
+                                &mut attachments,
+                            )
+                        };
+                        let (v2_text, _) = truncate_str(&v2_clean, MAX_TEXT_BYTES);
+                        let v1_text = (v2_text != v1_full).then_some(v1_full);
+                        self.push_item(
+                            ts,
+                            AgentItemKind::User { text: v2_text },
+                            attachments,
+                            v1_text,
+                            added,
+                        );
+                    } else if !attachments.is_empty() {
+                        self.push_item(
+                            ts,
+                            AgentItemKind::User {
+                                text: String::new(),
+                            },
+                            attachments,
+                            None,
+                            added,
+                        );
+                    }
+                } else if !attachments.is_empty() {
+                    self.push_item(
+                        ts,
+                        AgentItemKind::User {
+                            text: String::new(),
+                        },
+                        attachments,
+                        None,
+                        added,
+                    );
                 }
             }
             "PLANNER_RESPONSE" => {
@@ -1052,12 +1978,54 @@ impl AgentStream {
                         self.push_kind(ts, AgentItemKind::Thinking { text }, added);
                     }
                 }
+                let mut attachments = Vec::new();
+                for key in ["images", "media", "attachments"] {
+                    if let Some(Value::Array(items)) = val.get(key) {
+                        for item in items {
+                            if let Some(media) = extract_media_from_block(
+                                item,
+                                cwd,
+                                Some(origin),
+                                &mut self.media_store,
+                            ) {
+                                push_unique_media_ref(&mut attachments, media);
+                            }
+                        }
+                    }
+                }
                 if let Some(content) = val.get("content").and_then(Value::as_str) {
                     let trimmed = content.trim();
                     if !trimmed.is_empty() {
                         let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
-                        self.push_kind(ts, AgentItemKind::Assistant { text }, added);
+                        extract_markdown_images(&text, cwd, &mut self.media_store, &mut attachments);
+                        self.push_item(
+                            ts,
+                            AgentItemKind::Assistant { text },
+                            attachments,
+                            None,
+                            added,
+                        );
+                    } else if !attachments.is_empty() {
+                        self.push_item(
+                            ts,
+                            AgentItemKind::Assistant {
+                                text: String::new(),
+                            },
+                            attachments,
+                            None,
+                            added,
+                        );
                     }
+                } else if !attachments.is_empty() {
+                    self.push_item(
+                        ts,
+                        AgentItemKind::Assistant {
+                            text: String::new(),
+                        },
+                        attachments,
+                        None,
+                        added,
+                    );
                 }
                 if let Some(calls) = val.get("tool_calls").and_then(Value::as_array) {
                     let step = val.get("step_index").and_then(Value::as_u64).unwrap_or(0);
@@ -1132,7 +2100,13 @@ impl AgentStream {
         }
     }
 
-    fn parse_opencode(&mut self, val: &Value, cwd: Option<&str>, added: &mut Vec<AgentItem>) {
+    fn parse_opencode(
+        &mut self,
+        val: &Value,
+        cwd: Option<&str>,
+        origin: (&Path, u64),
+        added: &mut Vec<StoredAgentItem>,
+    ) {
         if let Some(rec_type) = val.get("type").and_then(Value::as_str) {
             let ts = parse_timestamp_ms(val.get("timestamp"));
             match rec_type {
@@ -1142,14 +2116,49 @@ impl AgentStream {
                         .get("partType")
                         .and_then(Value::as_str)
                         .unwrap_or("text");
+                    if matches!(part_type, "file" | "image") {
+                        if let Some(media) = extract_media_from_block(
+                            val,
+                            cwd,
+                            Some(origin),
+                            &mut self.media_store,
+                        ) {
+                            let kind = if role == "user" {
+                                AgentItemKind::User {
+                                    text: String::new(),
+                                }
+                            } else {
+                                AgentItemKind::Assistant {
+                                    text: String::new(),
+                                }
+                            };
+                            self.push_item(ts, kind, vec![media], None, added);
+                        }
+                        return;
+                    }
                     let trimmed = val.get("text").and_then(Value::as_str).unwrap_or("").trim();
                     if trimmed.is_empty() {
                         return;
                     }
                     match (role, part_type) {
                         ("user", "text") => {
-                            let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
-                            self.push_kind(ts, AgentItemKind::User { text }, added);
+                            let (v1_full, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
+                            let mut attachments = Vec::new();
+                            let v2_clean = extract_user_prompt_images(
+                                trimmed,
+                                cwd,
+                                &mut self.media_store,
+                                &mut attachments,
+                            );
+                            let (v2_text, _) = truncate_str(&v2_clean, MAX_TEXT_BYTES);
+                            let v1_text = (v2_text != v1_full).then_some(v1_full);
+                            self.push_item(
+                                ts,
+                                AgentItemKind::User { text: v2_text },
+                                attachments,
+                                v1_text,
+                                added,
+                            );
                         }
                         (_, "reasoning" | "thinking") => {
                             let (text, _) = truncate_str(trimmed, MAX_THINKING_BYTES);
@@ -1157,7 +2166,20 @@ impl AgentStream {
                         }
                         (_, "text") => {
                             let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
-                            self.push_kind(ts, AgentItemKind::Assistant { text }, added);
+                            let mut attachments = Vec::new();
+                            extract_markdown_images(
+                                &text,
+                                cwd,
+                                &mut self.media_store,
+                                &mut attachments,
+                            );
+                            self.push_item(
+                                ts,
+                                AgentItemKind::Assistant { text },
+                                attachments,
+                                None,
+                                added,
+                            );
                         }
                         _ => {}
                     }
@@ -1246,9 +2268,20 @@ impl AgentStream {
                     return;
                 }
                 "ai-title" | "custom-title" => return,
-                "text" | "reasoning" | "tool" => {
+                "text" | "reasoning" | "tool" | "file" | "image" => {
                     let role = val.get("role").and_then(Value::as_str).unwrap_or("assistant");
-                    self.parse_opencode_raw_part(val, role, ts, cwd, added);
+                    let mut pending = Vec::new();
+                    let added_start = added.len();
+                    self.parse_opencode_raw_part(val, role, ts, cwd, origin, &mut pending, added);
+                    if !pending.is_empty() {
+                        self.attach_or_emit_role_images(
+                            role,
+                            ts,
+                            added_start,
+                            pending,
+                            added,
+                        );
+                    }
                     return;
                 }
                 _ => {}
@@ -1267,8 +2300,13 @@ impl AgentStream {
                     .and_then(|t| t.get("created"))
                     .or_else(|| val.get("timestamp")),
             );
+            let mut pending = Vec::new();
+            let added_start = added.len();
             for part in parts {
-                self.parse_opencode_raw_part(part, role, msg_ts, cwd, added);
+                self.parse_opencode_raw_part(part, role, msg_ts, cwd, origin, &mut pending, added);
+            }
+            if !pending.is_empty() {
+                self.attach_or_emit_role_images(role, msg_ts, added_start, pending, added);
             }
             if let Some(err_text) = info.get("error").and_then(extract_opencode_error) {
                 let (text, _) = truncate_str(&err_text, MAX_RESULT_BYTES);
@@ -1284,13 +2322,52 @@ impl AgentStream {
         }
     }
 
+    fn attach_or_emit_role_images(
+        &mut self,
+        role: &str,
+        ts: Option<u64>,
+        added_start: usize,
+        pending: Vec<AgentMediaRef>,
+        added: &mut Vec<StoredAgentItem>,
+    ) {
+        let target = added[added_start..].iter_mut().find(|item| {
+            if role == "user" {
+                matches!(item.item.kind, AgentItemKind::User { .. })
+            } else {
+                matches!(item.item.kind, AgentItemKind::Assistant { .. })
+            }
+        });
+        if let Some(stored) = target {
+            for m in pending {
+                push_unique_media_ref(&mut stored.item.attachments, m);
+            }
+            if let Some(mem) = self.items.iter_mut().find(|i| i.item.seq == stored.item.seq) {
+                mem.item.attachments = stored.item.attachments.clone();
+            }
+        } else {
+            let kind = if role == "user" {
+                AgentItemKind::User {
+                    text: String::new(),
+                }
+            } else {
+                AgentItemKind::Assistant {
+                    text: String::new(),
+                }
+            };
+            self.push_item(ts, kind, pending, None, added);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn parse_opencode_raw_part(
         &mut self,
         part: &Value,
         role: &str,
         fallback_ts: Option<u64>,
         cwd: Option<&str>,
-        added: &mut Vec<AgentItem>,
+        origin: (&Path, u64),
+        pending_images: &mut Vec<AgentMediaRef>,
+        added: &mut Vec<StoredAgentItem>,
     ) {
         let Some(ptype) = part.get("type").and_then(Value::as_str) else {
             return;
@@ -1306,11 +2383,42 @@ impl AgentStream {
                 if trimmed.is_empty() {
                     return;
                 }
-                let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
                 if role == "user" {
-                    self.push_kind(ts, AgentItemKind::User { text }, added);
+                    let (v1_full, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
+                    let mut attachments = Vec::new();
+                    let v2_clean = extract_user_prompt_images(
+                        trimmed,
+                        cwd,
+                        &mut self.media_store,
+                        &mut attachments,
+                    );
+                    let (v2_text, _) = truncate_str(&v2_clean, MAX_TEXT_BYTES);
+                    let v1_text = (v2_text != v1_full).then_some(v1_full);
+                    self.push_item(
+                        ts,
+                        AgentItemKind::User { text: v2_text },
+                        attachments,
+                        v1_text,
+                        added,
+                    );
                 } else {
-                    self.push_kind(ts, AgentItemKind::Assistant { text }, added);
+                    let (text, _) = truncate_str(trimmed, MAX_TEXT_BYTES);
+                    let mut attachments = Vec::new();
+                    extract_markdown_images(&text, cwd, &mut self.media_store, &mut attachments);
+                    self.push_item(
+                        ts,
+                        AgentItemKind::Assistant { text },
+                        attachments,
+                        None,
+                        added,
+                    );
+                }
+            }
+            "file" | "image" => {
+                if let Some(media) =
+                    extract_media_from_block(part, cwd, Some(origin), &mut self.media_store)
+                {
+                    push_unique_media_ref(pending_images, media);
                 }
             }
             "reasoning" => {
@@ -1916,6 +3024,1282 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+// ---------------------------------------------------------------------------
+// Agent media extraction, validation, and safe path / re-hydration reading
+// ---------------------------------------------------------------------------
+
+pub(crate) fn is_valid_media_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn sha256_path_id(resolved_path: &Path, cwd: Option<&str>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"path:");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        hasher.update(resolved_path.as_os_str().as_bytes());
+    }
+    #[cfg(not(unix))]
+    {
+        hasher.update(resolved_path.to_string_lossy().as_bytes());
+    }
+    hasher.update(b"\0");
+    if let Some(c) = cwd {
+        hasher.update(c.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn normalize_declared_raster_mime(raw: &str) -> Option<&'static str> {
+    let base = raw.split(';').next().unwrap_or(raw).trim();
+    if base.eq_ignore_ascii_case("image/png") {
+        Some("image/png")
+    } else if base.eq_ignore_ascii_case("image/jpeg") || base.eq_ignore_ascii_case("image/jpg") {
+        Some("image/jpeg")
+    } else if base.eq_ignore_ascii_case("image/webp") {
+        Some("image/webp")
+    } else if base.eq_ignore_ascii_case("image/gif") {
+        Some("image/gif")
+    } else if base.eq_ignore_ascii_case("image/heic") || base.eq_ignore_ascii_case("image/heif") {
+        Some("image/heic")
+    } else {
+        None
+    }
+}
+
+fn mime_from_image_extension(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("image/jpeg")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else if ext.eq_ignore_ascii_case("gif") {
+        Some("image/gif")
+    } else if ext.eq_ignore_ascii_case("heic") || ext.eq_ignore_ascii_case("heif") {
+        Some("image/heic")
+    } else {
+        None
+    }
+}
+
+fn detect_raster_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && &bytes[..3] == b"\xff\xd8\xff" {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 6 && (&bytes[..6] == b"GIF87a" || &bytes[..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    if bytes.len() >= 12
+        && &bytes[4..8] == b"ftyp"
+        && matches!(
+            &bytes[8..12],
+            b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1"
+        )
+    {
+        return Some("image/heic");
+    }
+    None
+}
+
+fn extract_raster_dimensions(mime: &str, bytes: &[u8]) -> (Option<u32>, Option<u32>) {
+    match mime {
+        "image/png" => {
+            if bytes.len() >= 24 && &bytes[12..16] == b"IHDR" {
+                let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+                let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+                return (Some(w), Some(h));
+            }
+        }
+        "image/gif" => {
+            if bytes.len() >= 10 {
+                let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+                let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+                return (Some(w), Some(h));
+            }
+        }
+        "image/webp" => {
+            if bytes.len() >= 30 && &bytes[12..16] == b"VP8X" {
+                let w = 1 + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+                let h = 1 + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+                return (Some(w), Some(h));
+            }
+            if bytes.len() >= 30 && &bytes[12..16] == b"VP8 " && &bytes[23..26] == b"\x9d\x01\x2a" {
+                let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff);
+                let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff);
+                return (Some(w), Some(h));
+            }
+            if bytes.len() >= 25 && &bytes[12..16] == b"VP8L" && bytes[20] == 0x2f {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                let w = (bits & 0x3fff) + 1;
+                let h = ((bits >> 14) & 0x3fff) + 1;
+                return (Some(w), Some(h));
+            }
+        }
+        "image/jpeg" => {
+            let mut i = 2usize;
+            while i + 4 <= bytes.len() {
+                if bytes[i] != 0xff {
+                    i += 1;
+                    continue;
+                }
+                while i < bytes.len() && bytes[i] == 0xff {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                let marker = bytes[i];
+                i += 1;
+                if matches!(marker, 0xd8 | 0xd9 | 0x01 | 0xd0..=0xd7) {
+                    continue;
+                }
+                if i + 2 > bytes.len() {
+                    break;
+                }
+                let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+                if seg_len < 2 || i + seg_len > bytes.len() {
+                    break;
+                }
+                if matches!(
+                    marker,
+                    0xc0 | 0xc1 | 0xc2 | 0xc3 | 0xc5 | 0xc6 | 0xc7 | 0xc9 | 0xca | 0xcb | 0xcd | 0xce | 0xcf
+                ) && seg_len >= 7
+                {
+                    let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+                    let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                    return (Some(w), Some(h));
+                }
+                i += seg_len;
+            }
+        }
+        _ => {}
+    }
+    (None, None)
+}
+
+fn media_ref_id(m: &AgentMediaRef) -> &str {
+    match m {
+        AgentMediaRef::Inline { id, .. } | AgentMediaRef::Path { id, .. } => id,
+    }
+}
+
+fn push_unique_media_ref(out: &mut Vec<AgentMediaRef>, media: AgentMediaRef) {
+    let target = media_ref_id(&media);
+    if !out.iter().any(|existing| media_ref_id(existing) == target) {
+        out.push(media);
+    }
+}
+
+fn decode_inline_base64_image(
+    declared_mime: Option<&str>,
+    raw_data: &str,
+) -> Option<(&'static str, Vec<u8>)> {
+    let (uri_mime, payload) = if let Some(rest) = raw_data.trim().strip_prefix("data:") {
+        let (header, b64) = rest.split_once(',')?;
+        if !header
+            .split(';')
+            .any(|seg| seg.trim().eq_ignore_ascii_case("base64"))
+        {
+            return None;
+        }
+        let mime = header.split(';').next()?.trim();
+        (Some(mime), b64)
+    } else {
+        (None, raw_data)
+    };
+
+    let effective_declared = match (declared_mime, uri_mime) {
+        (Some(a), Some(b)) => {
+            let na = normalize_declared_raster_mime(a)?;
+            let nb = normalize_declared_raster_mime(b)?;
+            if na != nb {
+                return None;
+            }
+            Some(na)
+        }
+        (Some(a), None) => Some(normalize_declared_raster_mime(a)?),
+        (None, Some(b)) => Some(normalize_declared_raster_mime(b)?),
+        (None, None) => None,
+    };
+
+    let compact: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if compact.is_empty() || (compact.len() / 4) * 3 > AGENT_MEDIA_MAX_BYTES + 4 {
+        return None;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(compact.as_bytes())
+        .ok()?;
+    if decoded.is_empty() || decoded.len() > AGENT_MEDIA_MAX_BYTES {
+        return None;
+    }
+    let detected = detect_raster_mime(&decoded)?;
+    if !AGENT_MEDIA_ALLOWED_MIMES.contains(&detected) {
+        return None;
+    }
+    if let Some(decl) = effective_declared
+        && decl != detected
+    {
+        return None;
+    }
+    Some((detected, decoded))
+}
+
+fn lexical_normalize_path(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => {
+                out.push(Component::RootDir.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() || (has_root && out.as_os_str().is_empty()) {
+                    return None;
+                }
+                if has_root && out == Path::new("") {
+                    out.push(Component::RootDir.as_os_str());
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    if has_root && out.as_os_str().is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                let byte = ((h << 4) | l) as u8;
+                if byte == 0 {
+                    return None;
+                }
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] == 0 {
+            return None;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok()
+}
+
+fn resolve_local_image_path(
+    raw: &str,
+    cwd: Option<&str>,
+) -> Option<(PathBuf, &'static str, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    if let Some(colon) = trimmed.find("://") {
+        let scheme = &trimmed[..colon];
+        if !scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+    } else if trimmed.starts_with("data:") {
+        return None;
+    }
+
+    let decoded_storage: String;
+    let raw_path = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
+            format!("/{after_host}")
+        } else if rest.starts_with('/') {
+            rest.to_owned()
+        } else {
+            return None;
+        };
+        decoded_storage = percent_decode_path(&path_part)?;
+        decoded_storage.as_str()
+    } else {
+        trimmed
+    };
+
+    let candidate = if let Some(rest) = raw_path.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)?
+            .join(rest)
+    } else if raw_path.starts_with('/') {
+        PathBuf::from(raw_path)
+    } else {
+        let cwd_path = Path::new(cwd?);
+        if !cwd_path.is_absolute() {
+            return None;
+        }
+        cwd_path.join(raw_path)
+    };
+
+    let normalized = lexical_normalize_path(&candidate)?;
+    let mime = mime_from_image_extension(&normalized)?;
+    let filename = normalized
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned);
+    Some((normalized, mime, filename))
+}
+
+fn register_path_ref(
+    resolved_path: PathBuf,
+    mime: &'static str,
+    alt: Option<String>,
+    cwd: Option<&str>,
+    store: &mut AgentMediaStore,
+) -> AgentMediaRef {
+    let id = sha256_path_id(&resolved_path, cwd);
+    let path_str = resolved_path.to_string_lossy().into_owned();
+    store.register_path(
+        &id,
+        PathMediaEntry {
+            resolved_path,
+            cwd: cwd.map(str::to_owned),
+            mime: Some(mime.to_owned()),
+        },
+    );
+    AgentMediaRef::Path {
+        id,
+        path: path_str,
+        cwd: cwd.map(str::to_owned),
+        mime: Some(mime.to_owned()),
+        alt,
+    }
+}
+
+fn register_inline_bytes_ref(
+    mime: &'static str,
+    bytes: Vec<u8>,
+    alt: Option<String>,
+    origin: Option<(&Path, u64)>,
+    store: &mut AgentMediaStore,
+) -> AgentMediaRef {
+    let id = sha256_hex(&bytes);
+    let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let (width, height) = extract_raster_dimensions(mime, &bytes);
+    store.record_inline(&id, mime, bytes, origin);
+    AgentMediaRef::Inline {
+        id,
+        mime: mime.to_owned(),
+        width,
+        height,
+        byte_len,
+        alt,
+    }
+}
+
+fn extract_media_from_block(
+    block: &Value,
+    cwd: Option<&str>,
+    origin: Option<(&Path, u64)>,
+    store: &mut AgentMediaStore,
+) -> Option<AgentMediaRef> {
+    let alt = block
+        .get("alt")
+        .or_else(|| block.get("filename"))
+        .or_else(|| block.get("name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    // 1. Nested `source` object (Anthropic / Claude / Pi style).
+    if let Some(source) = block.get("source") {
+        let stype = source.get("type").and_then(Value::as_str).unwrap_or("");
+        if stype == "base64" || source.get("data").is_some() {
+            let declared = source
+                .get("media_type")
+                .or_else(|| source.get("mimeType"))
+                .or_else(|| source.get("mime"))
+                .and_then(Value::as_str);
+            if let Some(data_str) = source.get("data").and_then(Value::as_str)
+                && let Some((mime, bytes)) = decode_inline_base64_image(declared, data_str)
+            {
+                return Some(register_inline_bytes_ref(mime, bytes, alt, origin, store));
+            }
+        }
+        if let Some(raw_path) = source
+            .get("path")
+            .or_else(|| source.get("url"))
+            .and_then(Value::as_str)
+            && let Some((resolved, mime, _fname)) = resolve_local_image_path(raw_path, cwd)
+        {
+            return Some(register_path_ref(resolved, mime, alt, cwd, store));
+        }
+    }
+
+    // 2. Direct `data` field + `mimeType` / `mime_type` / `media_type` / `mime` (Pi / OpenCode).
+    if let Some(data_str) = block.get("data").and_then(Value::as_str) {
+        let declared = block
+            .get("mimeType")
+            .or_else(|| block.get("mime_type"))
+            .or_else(|| block.get("media_type"))
+            .or_else(|| block.get("mime"))
+            .and_then(Value::as_str);
+        if let Some((mime, bytes)) = decode_inline_base64_image(declared, data_str) {
+            return Some(register_inline_bytes_ref(mime, bytes, alt, origin, store));
+        }
+    }
+
+    // 3. `image_url` or `url` (`data:` base64 URI or local/`file://` path — Codex / OpenCode).
+    let url_val = block
+        .get("image_url")
+        .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+        .or_else(|| block.get("url").and_then(Value::as_str))
+        .or_else(|| block.get("path").and_then(Value::as_str));
+    if let Some(raw) = url_val {
+        let declared = block
+            .get("mimeType")
+            .or_else(|| block.get("mime_type"))
+            .or_else(|| block.get("mime"))
+            .and_then(Value::as_str);
+        if raw.trim_start().starts_with("data:") {
+            if let Some((mime, bytes)) = decode_inline_base64_image(declared, raw) {
+                return Some(register_inline_bytes_ref(mime, bytes, alt, origin, store));
+            }
+            return None;
+        }
+        if let Some((resolved, mime, _fname)) = resolve_local_image_path(raw, cwd) {
+            return Some(register_path_ref(resolved, mime, alt, cwd, store));
+        }
+    }
+
+    // 4. Plain string entry (e.g. `agy` path string in an images array).
+    if let Some(raw) = block.as_str()
+        && let Some((resolved, mime, _fname)) = resolve_local_image_path(raw, cwd)
+    {
+        return Some(register_path_ref(resolved, mime, None, cwd, store));
+    }
+
+    None
+}
+
+/// Collects inline base64 images from a single JSON value (for off-lock JSONL re-hydration).
+fn collect_inline_images_in_value(val: &Value, target_id: &str) -> Option<(&'static str, Vec<u8>)> {
+    collect_inline_images_in_value_depth(val, target_id, 0)
+}
+
+fn collect_inline_images_in_value_depth(
+    val: &Value,
+    target_id: &str,
+    depth: u8,
+) -> Option<(&'static str, Vec<u8>)> {
+    match val {
+        Value::Object(map) => {
+            if let Some(data_str) = map.get("data").and_then(Value::as_str) {
+                let declared = map
+                    .get("media_type")
+                    .or_else(|| map.get("mimeType"))
+                    .or_else(|| map.get("mime_type"))
+                    .or_else(|| map.get("mime"))
+                    .and_then(Value::as_str);
+                if let Some((mime, bytes)) = decode_inline_base64_image(declared, data_str)
+                    && sha256_hex(&bytes) == target_id
+                {
+                    return Some((mime, bytes));
+                }
+            }
+            for key in ["image_url", "url"] {
+                if let Some(raw) = map.get(key).and_then(Value::as_str)
+                    && raw.trim_start().starts_with("data:")
+                {
+                    let declared = map
+                        .get("mimeType")
+                        .or_else(|| map.get("mime_type"))
+                        .or_else(|| map.get("mime"))
+                        .and_then(Value::as_str);
+                    if let Some((mime, bytes)) = decode_inline_base64_image(declared, raw)
+                        && sha256_hex(&bytes) == target_id
+                    {
+                        return Some((mime, bytes));
+                    }
+                }
+            }
+            for child in map.values() {
+                if let Some(found) = collect_inline_images_in_value_depth(child, target_id, depth) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for child in items {
+                if let Some(found) = collect_inline_images_in_value_depth(child, target_id, depth) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::String(s) if depth < 4 => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('[') || trimmed.starts_with('{'))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                return collect_inline_images_in_value_depth(&parsed, target_id, depth + 1);
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn unescape_posix_shell_word(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            if matches!(
+                next,
+                ' ' | '\t'
+                    | '\\'
+                    | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '&'
+                    | '|'
+                    | ';'
+                    | '$'
+                    | '`'
+                    | '*'
+                    | '?'
+                    | '!'
+                    | '#'
+                    | '~'
+                    | '='
+                    | ','
+            ) {
+                out.push(next);
+            } else {
+                out.push('\\');
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            if matches!(next, '\\' | '"' | '$' | '`') {
+                out.push(next);
+            } else {
+                out.push('\\');
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn unquote_path_token(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s.strip_prefix('@').unwrap_or(s);
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        s[1..s.len() - 1].to_owned()
+    } else if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        unescape_double_quoted(&s[1..s.len() - 1])
+    } else {
+        unescape_posix_shell_word(s)
+    }
+}
+
+fn split_shell_whitespace(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                None => {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                        i += 1;
+                        continue;
+                    }
+                    if b.is_ascii_whitespace() {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        out.push(&line[start..i]);
+    }
+    out
+}
+
+fn is_candidate_path_token(tok: &str) -> bool {
+    tok.starts_with('/')
+        || tok.starts_with("~/")
+        || tok.starts_with("./")
+        || tok.starts_with("../")
+        || (tok.len() >= 7 && tok[..7].eq_ignore_ascii_case("file://"))
+        || (tok.contains('/') && !tok.contains("://") && !tok.starts_with("data:"))
+}
+
+fn try_extract_standalone_line_images(
+    line: &str,
+    cwd: Option<&str>,
+    store: &mut AgentMediaStore,
+    out: &mut Vec<AgentMediaRef>,
+) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Single `[Image: /path/to/img.png]` token on its own line.
+    if let Some(inner) = trimmed
+        .strip_prefix("[Image:")
+        .or_else(|| trimmed.strip_prefix("[image:"))
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        let cand = unquote_path_token(inner);
+        if is_candidate_path_token(&cand)
+            && let Some((resolved, mime, _fname)) = resolve_local_image_path(&cand, cwd)
+        {
+            push_unique_media_ref(
+                out,
+                register_path_ref(resolved, mime, None, cwd, store),
+            );
+            return true;
+        }
+    }
+
+    // Whole line (possibly quoted, `@`-prefixed, or shell-escaped) is one path.
+    let whole = unquote_path_token(trimmed);
+    if is_candidate_path_token(&whole)
+        && let Some((resolved, mime, _fname)) = resolve_local_image_path(&whole, cwd)
+    {
+        push_unique_media_ref(
+            out,
+            register_path_ref(resolved, mime, None, cwd, store),
+        );
+        return true;
+    }
+
+    // Multiple whitespace-separated paths on a standalone line (respecting shell escapes/quotes).
+    let tokens = split_shell_whitespace(trimmed);
+    if tokens.is_empty() {
+        return false;
+    }
+    let mut parsed = Vec::with_capacity(tokens.len());
+    for raw_tok in tokens {
+        let tok = unquote_path_token(raw_tok.trim_end_matches(','));
+        if !is_candidate_path_token(&tok) {
+            return false;
+        }
+        let Some(res) = resolve_local_image_path(&tok, cwd) else {
+            return false;
+        };
+        parsed.push(res);
+    }
+    for (resolved, mime, _fname) in parsed {
+        push_unique_media_ref(
+            out,
+            register_path_ref(resolved, mime, None, cwd, store),
+        );
+    }
+    true
+}
+
+fn scan_prose_line_images(
+    line: &str,
+    cwd: Option<&str>,
+    store: &mut AgentMediaStore,
+    out: &mut Vec<AgentMediaRef>,
+) {
+    // 1. Scan quoted strings first so paths with spaces are preserved.
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            if let Some(end_rel) = line[i + 1..].find(quote as char) {
+                let inner = unescape_double_quoted(&line[i + 1..i + 1 + end_rel]);
+                if is_candidate_path_token(&inner)
+                    && let Some((resolved, mime, _fname)) = resolve_local_image_path(&inner, cwd)
+                {
+                    push_unique_media_ref(
+                        out,
+                        register_path_ref(resolved, mime, None, cwd, store),
+                    );
+                }
+                i += 1 + end_rel + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2. Scan shell-whitespace tokens (preserving `\ ` and stripping trailing sentence punctuation).
+    for raw_tok in split_shell_whitespace(line) {
+        let stripped = raw_tok
+            .trim_start_matches(['(', '[', '<', '@'])
+            .trim_end_matches([',', '.', ';', ':']);
+        let tok = unquote_path_token(stripped);
+        let tok = tok.trim_end_matches([')', ']', '>']);
+        if is_candidate_path_token(tok)
+            && let Some((resolved, mime, _fname)) = resolve_local_image_path(tok, cwd)
+        {
+            push_unique_media_ref(
+                out,
+                register_path_ref(resolved, mime, None, cwd, store),
+            );
+        }
+    }
+}
+
+fn extract_user_prompt_images(
+    text: &str,
+    cwd: Option<&str>,
+    store: &mut AgentMediaStore,
+    out: &mut Vec<AgentMediaRef>,
+) -> String {
+    let mut kept_lines = Vec::new();
+    let mut stripped_any = false;
+    for line in text.lines() {
+        if try_extract_standalone_line_images(line, cwd, store, out) {
+            stripped_any = true;
+        } else {
+            scan_prose_line_images(line, cwd, store, out);
+            kept_lines.push(line);
+        }
+    }
+    if stripped_any {
+        kept_lines.join("\n").trim().to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn extract_agy_uploaded_media_paths(
+    raw: &str,
+    cwd: Option<&str>,
+    store: &mut AgentMediaStore,
+    out: &mut Vec<AgentMediaRef>,
+) {
+    let mut rest = raw;
+    while let Some(start) = rest.find("<ADDITIONAL_METADATA>") {
+        let after = &rest[start + "<ADDITIONAL_METADATA>".len()..];
+        let Some(end) = after.find("</ADDITIONAL_METADATA>") else {
+            break;
+        };
+        let block = &after[..end];
+        if block.contains("The user has uploaded ") {
+            for line in block.lines() {
+                let cleaned = line.trim().trim_start_matches(['-', '*']).trim();
+                let cand = unquote_path_token(cleaned);
+                if is_candidate_path_token(&cand)
+                    && let Some((resolved, mime, _fname)) = resolve_local_image_path(&cand, cwd)
+                {
+                    push_unique_media_ref(
+                        out,
+                        register_path_ref(resolved, mime, None, cwd, store),
+                    );
+                } else {
+                    scan_prose_line_images(cleaned, cwd, store, out);
+                }
+            }
+        }
+        rest = &after[end + "</ADDITIONAL_METADATA>".len()..];
+    }
+}
+
+fn extract_markdown_images(
+    text: &str,
+    cwd: Option<&str>,
+    store: &mut AgentMediaStore,
+    out: &mut Vec<AgentMediaRef>,
+) {
+    let mut in_fence: Option<char> = None;
+    let mut non_fenced = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some(fence_ch) = in_fence {
+            if trimmed.starts_with(&fence_ch.to_string().repeat(3)) {
+                in_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = Some('`');
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            in_fence = Some('~');
+            continue;
+        }
+        non_fenced.push_str(line);
+        non_fenced.push('\n');
+    }
+
+    let bytes = non_fenced.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let mut run_end = i;
+            while run_end < bytes.len() && bytes[run_end] == b'`' {
+                run_end += 1;
+            }
+            let tick_len = run_end - i;
+            let mut k = run_end;
+            let mut closed_at = None;
+            while k < bytes.len() && bytes[k] != b'\n' {
+                if bytes[k] == b'`' {
+                    let mut close_end = k;
+                    while close_end < bytes.len() && bytes[close_end] == b'`' {
+                        close_end += 1;
+                    }
+                    if close_end - k == tick_len {
+                        closed_at = Some(close_end);
+                        break;
+                    }
+                    k = close_end;
+                } else {
+                    k += 1;
+                }
+            }
+            i = closed_at.unwrap_or(run_end);
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'!' && bytes[i + 1] == b'[' {
+            let Some(close_bracket_rel) = non_fenced[i + 2..].find(']') else {
+                i += 2;
+                continue;
+            };
+            let alt = non_fenced[i + 2..i + 2 + close_bracket_rel].trim();
+            let after_bracket = i + 2 + close_bracket_rel + 1;
+            if after_bracket < bytes.len() && bytes[after_bracket] == b'(' {
+                // Find matching ')' outside optional `<...>`
+                let mut j = after_bracket + 1;
+                let mut angle_depth = 0usize;
+                let mut found_close = None;
+                while j < bytes.len() {
+                    match bytes[j] {
+                        b'<' => angle_depth += 1,
+                        b'>' => angle_depth = angle_depth.saturating_sub(1),
+                        b')' if angle_depth == 0 => {
+                            found_close = Some(j);
+                            break;
+                        }
+                        b'\n' => break,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if let Some(close_paren) = found_close {
+                    let inside = non_fenced[after_bracket + 1..close_paren].trim();
+                    let target = if let Some(inner) = inside.strip_prefix('<') {
+                        inner.split('>').next().unwrap_or("").trim()
+                    } else {
+                        inside.split_whitespace().next().unwrap_or("")
+                    };
+                    if let Some((resolved, mime, _fname)) = resolve_local_image_path(target, cwd) {
+                        let alt_opt = (!alt.is_empty()).then(|| alt.to_owned());
+                        push_unique_media_ref(
+                            out,
+                            register_path_ref(resolved, mime, alt_opt, cwd, store),
+                        );
+                    }
+                    i = close_paren + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+#[cfg(unix)]
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_regular_file_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    std::fs::File::open(path)
+}
+
+pub(crate) fn rehydrate_inline_media(
+    origin: &InlineOriginLookup,
+    id: &str,
+) -> Result<(String, Vec<u8>), String> {
+    use std::io::{Seek, SeekFrom};
+    if !is_valid_media_id(id) {
+        return Err("invalid media id".into());
+    }
+    let mut file = open_regular_file_nofollow(&origin.transcript_path)
+        .map_err(|e| format!("failed to open transcript for rehydration: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat transcript: {e}"))?;
+    if origin.line_offset >= meta.len() {
+        return Err("transcript line offset out of range".into());
+    }
+    file.seek(SeekFrom::Start(origin.line_offset))
+        .map_err(|e| format!("failed to seek transcript: {e}"))?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let line_status = read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES)
+        .map_err(|e| format!("failed to read transcript line: {e}"))?;
+    match line_status {
+        BoundedLine::Complete(_) => {}
+        BoundedLine::Oversized(_) => {
+            return Err("transcript line exceeds maximum bounded size".into());
+        }
+        BoundedLine::Eof | BoundedLine::Incomplete => {
+            return Err("transcript line no longer complete".into());
+        }
+    }
+    let val: Value =
+        serde_json::from_slice(&line).map_err(|e| format!("invalid transcript JSON: {e}"))?;
+    let (mime, bytes) = collect_inline_images_in_value(&val, id)
+        .ok_or_else(|| "inline media hash no longer present at recorded line".to_owned())?;
+    Ok((mime.to_owned(), bytes))
+}
+
+#[cfg(unix)]
+fn pread_exact_or_eof(fd: std::os::unix::io::RawFd, mut offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut read_total = 0usize;
+    while read_total < buf.len() {
+        let rc = unsafe {
+            libc::pread(
+                fd,
+                buf[read_total..].as_mut_ptr().cast(),
+                buf.len() - read_total,
+                offset as libc::off_t,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            break;
+        }
+        read_total += rc as usize;
+        offset = offset.saturating_add(rc as u64);
+    }
+    Ok(read_total)
+}
+
+#[cfg(unix)]
+fn open_path_under_trusted_root(
+    norm_path: &Path,
+    trusted_roots: &[(PathBuf, PathBuf)],
+) -> Result<std::fs::File, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{FromRawFd, OwnedFd};
+    use std::path::Component;
+
+    // Pick longest matching raw or canonical trusted root prefix.
+    let mut best: Option<(usize, &Path, Vec<std::ffi::OsString>)> = None;
+    for (raw_root, canon_root) in trusted_roots {
+        for prefix in [canon_root.as_path(), raw_root.as_path()] {
+            if let Ok(rel) = norm_path.strip_prefix(prefix) {
+                let comps: Vec<std::ffi::OsString> = rel
+                    .components()
+                    .filter_map(|c| match c {
+                        Component::Normal(s) => Some(s.to_os_string()),
+                        _ => None,
+                    })
+                    .collect();
+                if comps.is_empty() {
+                    continue;
+                }
+                let score = prefix.as_os_str().len();
+                if best.as_ref().is_none_or(|(best_score, _, _)| score > *best_score) {
+                    best = Some((score, canon_root.as_path(), comps));
+                }
+            }
+        }
+    }
+
+    let (_, canon_root, comps) =
+        best.ok_or_else(|| "media path is outside trusted roots".to_owned())?;
+
+    let root_c = CString::new(canon_root.as_os_str().as_bytes())
+        .map_err(|_| "invalid NUL byte in trusted root".to_owned())?;
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if root_fd < 0 {
+        return Err(format!(
+            "failed to open trusted root: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut dir_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    use std::os::unix::io::AsRawFd;
+    for (idx, comp) in comps.iter().enumerate() {
+        let is_last = idx + 1 == comps.len();
+        let comp_c = CString::new(comp.as_bytes())
+            .map_err(|_| "invalid NUL byte in path component".to_owned())?;
+        let flags = if is_last {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC
+        } else {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        let next_fd = unsafe { libc::openat(dir_fd.as_raw_fd(), comp_c.as_ptr(), flags) };
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("failed to open media path safely: {err}"));
+        }
+        let next_owned = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        if is_last {
+            return Ok(std::fs::File::from(next_owned));
+        }
+        dir_fd = next_owned;
+    }
+    Err("empty relative path".into())
+}
+
+pub(crate) fn read_path_media(
+    entry: &PathMediaEntry,
+    id: &str,
+    offset: u64,
+    max_bytes: usize,
+    extra_roots: &[PathBuf],
+) -> Result<AgentMediaChunk, String> {
+    if !is_valid_media_id(id) {
+        return Err("invalid media id".into());
+    }
+    if max_bytes == 0 || max_bytes > AGENT_MEDIA_CHUNK_MAX as usize {
+        return Err("invalid chunk max_bytes".into());
+    }
+    if offset.checked_add(max_bytes as u64).is_none() {
+        return Err("media read range overflow".into());
+    }
+    if sha256_path_id(&entry.resolved_path, entry.cwd.as_deref()) != id {
+        return Err("media id mismatch".into());
+    }
+
+    let norm_path = lexical_normalize_path(&entry.resolved_path)
+        .ok_or_else(|| "invalid media path".to_owned())?;
+    if !norm_path.is_absolute() || mime_from_image_extension(&norm_path).is_none() {
+        return Err("unsupported media path or extension".into());
+    }
+
+    let mut raw_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(cwd) = entry.cwd.as_deref() {
+        let p = PathBuf::from(cwd);
+        if p.is_absolute() {
+            raw_candidates.push(p);
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        raw_candidates.push(home);
+    }
+    raw_candidates.push(std::env::temp_dir());
+    raw_candidates.push(PathBuf::from("/tmp"));
+    raw_candidates.push(PathBuf::from("/private/tmp"));
+    raw_candidates.push(PathBuf::from("/var/folders"));
+    raw_candidates.push(PathBuf::from("/private/var/folders"));
+    for root in extra_roots {
+        if root.is_absolute() {
+            raw_candidates.push(root.clone());
+        }
+    }
+
+    let mut trusted_roots = Vec::new();
+    for raw in raw_candidates {
+        if let Some(norm_raw) = lexical_normalize_path(&raw)
+            && norm_raw.parent().is_some()
+            && let Ok(canon) = std::fs::canonicalize(&norm_raw)
+            && canon.parent().is_some()
+        {
+            trusted_roots.push((norm_raw, canon));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let file = open_path_under_trusted_root(&norm_path, &trusted_roots)?;
+        let fd = file.as_raw_fd();
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return Err(format!("fstat failed: {}", std::io::Error::last_os_error()));
+        }
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err("media target is not a regular file".into());
+        }
+        if st.st_size <= 0 {
+            return Err("media file is empty".into());
+        }
+        let total = st.st_size as u64;
+        if total > AGENT_MEDIA_MAX_BYTES as u64 {
+            return Err("media file exceeds 24 MiB limit".into());
+        }
+        if offset > total {
+            return Err("media offset out of range".into());
+        }
+
+        let mut magic = [0u8; 32];
+        let magic_len = pread_exact_or_eof(fd, 0, &mut magic)
+            .map_err(|e| format!("failed to read media header: {e}"))?;
+        let detected = detect_raster_mime(&magic[..magic_len])
+            .ok_or_else(|| "media file is not a valid raster image".to_owned())?;
+        if !AGENT_MEDIA_ALLOWED_MIMES.contains(&detected) {
+            return Err("media MIME type not allowed".into());
+        }
+
+        finalize_path_media_chunk(fd, detected, total, offset, max_bytes)
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (trusted_roots, norm_path);
+        Err("path media reading is only supported on unix".into())
+    }
+}
+
+#[cfg(unix)]
+fn finalize_path_media_chunk(
+    fd: std::os::unix::io::RawFd,
+    detected: &str,
+    total: u64,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<AgentMediaChunk, String> {
+    let want = (total - offset).min(max_bytes as u64) as usize;
+    let mut buf = vec![0u8; want];
+    let got = pread_exact_or_eof(fd, offset, &mut buf)
+        .map_err(|e| format!("failed to read media chunk: {e}"))?;
+    buf.truncate(got);
+    if got == 0 && offset < total {
+        return Err("media file changed while reading".into());
+    }
+    let eof = got < want || offset.saturating_add(got as u64) >= total;
+    let total_bytes = if got < want {
+        offset.saturating_add(got as u64)
+    } else {
+        total
+    };
+    Ok(AgentMediaChunk {
+        mime: detected.to_owned(),
+        data: buf,
+        total_bytes,
+        eof,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2357,7 +4741,7 @@ mod tests {
         };
         let _ = stream.sync(9, Some(src), None);
         assert_eq!(stream.items.len(), 8);
-        assert_eq!(stream.items.front().unwrap().seq, 18);
+        assert_eq!(stream.items.front().unwrap().item.seq, 18);
 
         // Latest page from memory still knows more history exists on disk.
         let p_latest = stream.page(9, None, Some(5), None);
@@ -2461,7 +4845,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut stream = AgentStream::with_limits(1, 1);
+        let mut stream = AgentStream::with_limits(1, 1).with_max_line_bytes(4 * 1024 * 1024);
         let src = TranscriptSource {
             agent_kind: "claude".into(),
             session_id: Some("big-line".into()),
@@ -2720,6 +5104,718 @@ mod tests {
         assert!(matches!(&all.items[6].kind, AgentItemKind::Assistant { text } if text == "Listed files."));
         assert!(matches!(&all.items[7].kind, AgentItemKind::Notice { text, is_error: true } if text == "Provider timeout"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn minimal_png_2x3() -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&2u32.to_be_bytes());
+        png.extend_from_slice(&3u32.to_be_bytes());
+        png.extend_from_slice(&[8, 2, 0, 0, 0]);
+        png.extend_from_slice(&[0u8; 4]);
+        png
+    }
+
+    fn minimal_gif_4x5() -> Vec<u8> {
+        let mut gif = Vec::new();
+        gif.extend_from_slice(b"GIF89a");
+        gif.extend_from_slice(&4u16.to_le_bytes());
+        gif.extend_from_slice(&5u16.to_le_bytes());
+        gif.extend_from_slice(&[0, 0, 0]);
+        gif
+    }
+
+    fn minimal_jpeg_7x9() -> Vec<u8> {
+        vec![
+            0xff, 0xd8, // SOI
+            0xff, 0xc0, 0x00, 0x0b, 0x08, // SOF0
+            0x00, 0x09, // height = 9
+            0x00, 0x07, // width = 7
+            0x03, 0x01, 0x11, 0x00, // components
+            0xff, 0xd9, // EOI
+        ]
+    }
+
+    fn minimal_webp_11x13() -> Vec<u8> {
+        let mut webp = Vec::new();
+        webp.extend_from_slice(b"RIFF");
+        webp.extend_from_slice(&26u32.to_le_bytes());
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"VP8X");
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0u8; 4]);
+        // width - 1 = 10 (24-bit LE), height - 1 = 12 (24-bit LE)
+        webp.extend_from_slice(&[10, 0, 0, 12, 0, 0]);
+        webp
+    }
+
+    fn minimal_heic() -> Vec<u8> {
+        let mut heic = Vec::new();
+        heic.extend_from_slice(&16u32.to_be_bytes());
+        heic.extend_from_slice(b"ftypheic");
+        heic.extend_from_slice(&[0u8; 4]);
+        heic
+    }
+
+    #[test]
+    fn extracts_inline_and_path_media_across_all_agents_and_preserves_v1() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!("thurm-stream-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+
+        let png = minimal_png_2x3();
+        let gif = minimal_gif_4x5();
+        let jpeg = minimal_jpeg_7x9();
+        let webp = minimal_webp_11x13();
+        let heic = minimal_heic();
+        std::fs::write(dir.join("shot.png"), &png).unwrap();
+        std::fs::write(dir.join("assets/chart.webp"), &webp).unwrap();
+        std::fs::write(dir.join("photo.heic"), &heic).unwrap();
+
+        let b64_png = base64::engine::general_purpose::STANDARD.encode(&png);
+        let b64_gif = base64::engine::general_purpose::STANDARD.encode(&gif);
+        let b64_jpeg = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+        let b64_svg = base64::engine::general_purpose::STANDARD.encode(b"<svg/>");
+        let b64_spoof = base64::engine::general_purpose::STANDARD.encode(b"<html>not png</html>");
+
+        let cwd = dir.to_str().unwrap();
+
+        // 1. Claude: inline base64 PNG, spoofed PNG rejected, standalone upload stripped in V2, prose preserved, markdown image + HTTP/SVG rejected.
+        let claude_path = dir.join("claude.jsonl");
+        let standalone_shot = dir.join("shot.png");
+        let standalone_line = format!(
+            "{{\"type\":\"user\",\"isSidechain\":false,\"message\":{{\"role\":\"user\",\"content\":\"{}\\nExplain this\"}}}}",
+            standalone_shot.display()
+        );
+        let inline_line = format!(
+            "{{\"type\":\"user\",\"isSidechain\":false,\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{b64_png}\"}}}},{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/svg+xml\",\"data\":\"{b64_svg}\"}}}},{{\"type\":\"image\",\"source\":{{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"{b64_spoof}\"}}}},{{\"type\":\"text\",\"text\":\"Look at ./assets/chart.webp and compare\"}}]}}}}"
+        );
+        let assistant_line = r#"{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"Here is the chart:\n![Chart](./assets/chart.webp)\n![Remote](https://example.com/a.png)\n![Vec](./bad.svg)\n`![InlineCode](./shot.png)`"}]}}"#;
+        append(&claude_path, &format!("{standalone_line}\n{inline_line}\n{assistant_line}\n"));
+
+        let mut stream = AgentStream::new();
+        let src = TranscriptSource {
+            agent_kind: "claude".into(),
+            session_id: Some("c-media".into()),
+            path: claude_path,
+        };
+        let d_v2 = stream.sync_v2(1, Some(src), Some(cwd)).unwrap();
+        assert_eq!(d_v2.items.len(), 3);
+
+        // Item 0: standalone path stripped in V2, preserved in V1.
+        assert!(matches!(&d_v2.items[0].kind, AgentItemKind::User { text } if text == "Explain this"));
+        assert_eq!(d_v2.items[0].attachments.len(), 1);
+        let shot_id = match &d_v2.items[0].attachments[0] {
+            AgentMediaRef::Path { id, path, mime, .. } => {
+                assert_eq!(mime.as_deref(), Some("image/png"));
+                assert!(path.ends_with("shot.png"));
+                id.clone()
+            }
+            other => panic!("expected Path media ref, got {other:?}"),
+        };
+
+        let v1_snap = stream.page(1, None, Some(10), Some(cwd));
+        assert!(matches!(&v1_snap.items[0].kind, AgentItemKind::User { text } if text.contains("shot.png") && text.contains("Explain this")));
+
+        // Item 1: inline PNG (with dimensions 2x3) + prose path; SVG and magic-spoofed blobs dropped.
+        assert!(matches!(&d_v2.items[1].kind, AgentItemKind::User { text } if text == "Look at ./assets/chart.webp and compare"));
+        assert_eq!(d_v2.items[1].attachments.len(), 2);
+        let inline_id = match &d_v2.items[1].attachments[0] {
+            AgentMediaRef::Inline { id, mime, width, height, byte_len, .. } => {
+                assert_eq!(mime, "image/png");
+                assert_eq!(*width, Some(2));
+                assert_eq!(*height, Some(3));
+                assert_eq!(*byte_len, png.len() as u64);
+                assert_eq!(id, &sha256_hex(&png));
+                id.clone()
+            }
+            other => panic!("expected Inline media ref, got {other:?}"),
+        };
+        assert!(matches!(&d_v2.items[1].attachments[1], AgentMediaRef::Path { mime, .. } if mime.as_deref() == Some("image/webp")));
+
+        // Item 2: assistant markdown local raster extracted; https://, .svg, inline code ignored.
+        assert_eq!(d_v2.items[2].attachments.len(), 1);
+        assert!(matches!(
+            &d_v2.items[2].attachments[0],
+            AgentMediaRef::Path { alt, mime, .. }
+            if alt.as_deref() == Some("Chart") && mime.as_deref() == Some("image/webp")
+        ));
+
+        // Test inline read + path read off stream.
+        let chunk = stream
+            .media_store
+            .read_inline_chunk(&inline_id, 0, 1024)
+            .unwrap()
+            .unwrap();
+        assert_eq!(chunk.data, png);
+        assert!(chunk.eof);
+
+        let path_entry = stream
+            .media_store
+            .lookup_path(&shot_id)
+            .unwrap();
+        let path_chunk = read_path_media(path_entry, &shot_id, 0, 1024, &[])
+            .unwrap();
+        assert_eq!(path_chunk.data, png);
+        assert_eq!(path_chunk.mime, "image/png");
+
+        // 2. Codex input_image data URI + Pi image block + OpenCode file part + Agy [Uploaded media].
+        let mut s2 = AgentStream::new();
+        let codex_path = dir.join("codex.jsonl");
+        append(
+            &codex_path,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_image", "image_url": format!("data:image/jpeg;base64,{b64_jpeg}")},
+                            {"type": "input_text", "text": "Inspect"}
+                        ]
+                    }
+                })
+            ),
+        );
+        let d_codex = s2
+            .sync_v2(
+                2,
+                Some(TranscriptSource {
+                    agent_kind: "codex".into(),
+                    session_id: Some("cx".into()),
+                    path: codex_path,
+                }),
+                Some(cwd),
+            )
+            .unwrap();
+        assert_eq!(d_codex.items[0].attachments.len(), 1);
+        assert!(matches!(
+            &d_codex.items[0].attachments[0],
+            AgentMediaRef::Inline { mime, width: Some(7), height: Some(9), .. }
+            if mime == "image/jpeg"
+        ));
+
+        let mut s3 = AgentStream::new();
+        let pi_path = dir.join("pi.jsonl");
+        append(
+            &pi_path,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "message",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "image", "mimeType": "image/gif", "data": b64_gif}]
+                    }
+                })
+            ),
+        );
+        let d_pi = s3
+            .sync_v2(
+                3,
+                Some(TranscriptSource {
+                    agent_kind: "pi".into(),
+                    session_id: Some("pi".into()),
+                    path: pi_path,
+                }),
+                Some(cwd),
+            )
+            .unwrap();
+        assert_eq!(d_pi.items[0].attachments.len(), 1);
+        assert!(matches!(
+            &d_pi.items[0].attachments[0],
+            AgentMediaRef::Inline { mime, width: Some(4), height: Some(5), .. }
+            if mime == "image/gif"
+        ));
+
+        let mut s4 = AgentStream::new();
+        let agy_path = dir.join("agy.jsonl");
+        append(
+            &agy_path,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "USER_INPUT",
+                    "content": format!("<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe user has uploaded 1 image(s):\n- {}\n</ADDITIONAL_METADATA>", dir.join("photo.heic").display())
+                })
+            ),
+        );
+        let d_agy = s4
+            .sync_v2(
+                4,
+                Some(TranscriptSource {
+                    agent_kind: "agy".into(),
+                    session_id: Some("ag".into()),
+                    path: agy_path,
+                }),
+                Some(cwd),
+            )
+            .unwrap();
+        assert!(matches!(&d_agy.items[0].kind, AgentItemKind::User { text } if text.is_empty()));
+        assert_eq!(d_agy.items[0].attachments.len(), 1);
+        assert!(matches!(
+            &d_agy.items[0].attachments[0],
+            AgentMediaRef::Path { mime, .. } if mime.as_deref() == Some("image/heic")
+        ));
+        // V1 keeps "[Uploaded media]"
+        let agy_v1 = s4.page(4, None, Some(5), Some(cwd));
+        assert!(matches!(&agy_v1.items[0].kind, AgentItemKind::User { text } if text == "[Uploaded media]"));
+
+        let mut s5 = AgentStream::new();
+        let oc_path = dir.join("opencode.jsonl");
+        append(
+            &oc_path,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "info": {"role": "user"},
+                    "parts": [
+                        {"type": "file", "mime": "image/webp", "url": dir.join("assets/chart.webp").to_string_lossy(), "filename": "chart.webp"},
+                        {"type": "text", "text": "Check chart"}
+                    ]
+                })
+            ),
+        );
+        let d_oc = s5
+            .sync_v2(
+                5,
+                Some(TranscriptSource {
+                    agent_kind: "opencode".into(),
+                    session_id: Some("oc".into()),
+                    path: oc_path,
+                }),
+                Some(cwd),
+            )
+            .unwrap();
+        assert_eq!(d_oc.items[0].attachments.len(), 1);
+        assert!(matches!(
+            &d_oc.items[0].attachments[0],
+            AgentMediaRef::Path { mime, .. } if mime.as_deref() == Some("image/webp")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_media_lru_eviction_rehydrates_from_jsonl_and_page_v2_merges_media_store() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!("thurm-stream-rehydrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build two 17 MiB valid PNG-headered payloads -> combined 34 MiB > 32 MiB cache cap, so #1 is evicted from inline_blobs.
+        let mut big1 = minimal_png_2x3();
+        big1.resize(17 * 1024 * 1024, 0x41);
+        let mut big2 = minimal_png_2x3();
+        big2.resize(17 * 1024 * 1024, 0x42);
+
+        let b1 = base64::engine::general_purpose::STANDARD.encode(&big1);
+        let b2 = base64::engine::general_purpose::STANDARD.encode(&big2);
+        let id1 = sha256_hex(&big1);
+        let id2 = sha256_hex(&big2);
+
+        let path = dir.join("rehydrate.jsonl");
+        append(
+            &path,
+            &format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({"type":"user","isSidechain":false,"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":b1}},{"type":"text","text":"first"}]}}),
+                serde_json::json!({"type":"user","isSidechain":false,"message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":b2}},{"type":"text","text":"second"}]}}),
+                serde_json::json!({"type":"user","isSidechain":false,"message":{"role":"user","content":"third"}}),
+            ),
+        );
+
+        let mut stream = AgentStream::with_limits(1, 1);
+        let src = TranscriptSource {
+            agent_kind: "claude".into(),
+            session_id: Some("rehyd".into()),
+            path: path.clone(),
+        };
+        let _ = stream.sync_v2(1, Some(src), None);
+
+        // id2 is cached; id1 was evicted from inline_blobs by the 32 MiB budget.
+        assert!(stream.media_store.read_inline_chunk(&id2, 0, 16).is_some());
+        assert!(stream.media_store.read_inline_chunk(&id1, 0, 16).is_none());
+
+        // Paginating back to seq 1 merges InlineOrigin into live media_store and rehydrates from JSONL off-lock!
+        let older = stream.page_v2(1, Some(3), Some(2), None);
+        assert_eq!(media_ref_id(&older.items[0].attachments[0]), id1);
+        let origin = stream.media_store.lookup_inline_origin(&id1).unwrap();
+        let (mime, rehydrated) = rehydrate_inline_media(&origin, &id1).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(rehydrated, big1);
+
+        // Reject > 24 MiB inline base64 image.
+        let mut huge = minimal_png_2x3();
+        huge.resize(AGENT_MEDIA_MAX_BYTES + 1, 0x55);
+        let b_huge = base64::engine::general_purpose::STANDARD.encode(&huge);
+        assert!(decode_inline_base64_image(Some("image/png"), &b_huge).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_path_media_rejects_symlinks_outside_roots_magic_mismatch_and_overflow() {
+        let dir = std::env::temp_dir().join(format!("thurm-stream-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+        let real_png = dir.join("sub/real.png");
+        let png = minimal_png_2x3();
+        std::fs::write(&real_png, &png).unwrap();
+
+        let outside_dir = std::env::temp_dir().join(format!("thurm-stream-sec-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_png = outside_dir.join("secret.png");
+        std::fs::write(&outside_png, &png).unwrap();
+
+        // 1. Leaf symlink inside trusted root -> rejected with ELOOP.
+        let leaf_link = dir.join("sub/leaf_link.png");
+        std::os::unix::fs::symlink(&outside_png, &leaf_link).unwrap();
+        let leaf_id = sha256_path_id(&leaf_link, dir.to_str());
+        let leaf_entry = PathMediaEntry {
+            resolved_path: leaf_link,
+            cwd: dir.to_str().map(str::to_owned),
+            mime: Some("image/png".into()),
+        };
+        assert!(read_path_media(&leaf_entry, &leaf_id, 0, 1024, &[]).is_err());
+
+        // 2. Intermediate symlink directory -> rejected.
+        let dir_link = dir.join("escape_dir");
+        std::os::unix::fs::symlink(&outside_dir, &dir_link).unwrap();
+        let escaped = dir_link.join("secret.png");
+        let escaped_id = sha256_path_id(&escaped, dir.to_str());
+        let escaped_entry = PathMediaEntry {
+            resolved_path: escaped,
+            cwd: dir.to_str().map(str::to_owned),
+            mime: Some("image/png".into()),
+        };
+        assert!(read_path_media(&escaped_entry, &escaped_id, 0, 1024, &[]).is_err());
+
+        // 3. Outside trusted roots (/etc/not_allowed.png) -> rejected.
+        let outside_path = PathBuf::from("/etc/not_allowed.png");
+        let out_id = sha256_path_id(&outside_path, dir.to_str());
+        let out_entry = PathMediaEntry {
+            resolved_path: outside_path,
+            cwd: dir.to_str().map(str::to_owned),
+            mime: Some("image/png".into()),
+        };
+        assert!(read_path_media(&out_entry, &out_id, 0, 1024, &[]).is_err());
+
+        // 4. Magic mismatch (.png extension containing HTML) -> rejected.
+        let spoof_png = dir.join("sub/spoof.png");
+        std::fs::write(&spoof_png, b"<!doctype html><html></html>").unwrap();
+        let spoof_id = sha256_path_id(&spoof_png, dir.to_str());
+        let spoof_entry = PathMediaEntry {
+            resolved_path: spoof_png,
+            cwd: dir.to_str().map(str::to_owned),
+            mime: Some("image/png".into()),
+        };
+        assert!(read_path_media(&spoof_entry, &spoof_id, 0, 1024, &[]).is_err());
+
+        // 5. offset + max_bytes overflow -> rejected.
+        let ok_id = sha256_path_id(&real_png, dir.to_str());
+        let ok_entry = PathMediaEntry {
+            resolved_path: real_png,
+            cwd: dir.to_str().map(str::to_owned),
+            mime: Some("image/png".into()),
+        };
+        assert!(read_path_media(&ok_entry, &ok_id, u64::MAX - 4, 16, &[]).is_err());
+        assert!(read_path_media(&ok_entry, &ok_id, 0, 1024, &[]).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn extract_markdown_images_handles_multitick_and_unclosed_backticks() {
+        let dir = std::env::temp_dir().join(format!("thurm-stream-mdticks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_str().unwrap();
+
+        let mut store = AgentMediaStore::default();
+        let mut out = Vec::new();
+        let md = "Skip ``![ignored](a.png)`` and keep scanning after unclosed ` here: ![valid](b.png)\nAlso skip ``![with `tick`](c.png)``\n";
+        extract_markdown_images(md, Some(cwd), &mut store, &mut out);
+
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            &out[0],
+            AgentMediaRef::Path { path, alt, .. }
+            if path.ends_with("/b.png") && alt.as_deref() == Some("valid")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_tool_call_output_extracts_raw_and_json_array_image_blocks() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!("thurm-stream-cxout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_str().unwrap();
+
+        let png = minimal_png_2x3();
+        let jpeg = minimal_jpeg_7x9();
+        let b64_png = base64::engine::general_purpose::STANDARD.encode(&png);
+        let b64_jpeg = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+
+        let path = dir.join("codex-tool-out.jsonl");
+        let encoded_output = serde_json::json!([
+            {"type": "input_text", "text": "screenshot captured"},
+            {"type": "input_image", "image_url": format!("data:image/jpeg;base64,{b64_jpeg}")}
+        ])
+        .to_string();
+        append(
+            &path,
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "call_arr",
+                        "output": [
+                            {"type": "output_text", "text": "rendered"},
+                            {"type": "output_image", "image_url": format!("data:image/png;base64,{b64_png}")}
+                        ]
+                    }
+                }),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "call_id": "call_str",
+                        "output": encoded_output
+                    }
+                }),
+            ),
+        );
+
+        let mut stream = AgentStream::new();
+        let d = stream
+            .sync_v2(
+                7,
+                Some(TranscriptSource {
+                    agent_kind: "codex".into(),
+                    session_id: Some("cx-out".into()),
+                    path: path.clone(),
+                }),
+                Some(cwd),
+            )
+            .unwrap();
+        assert_eq!(d.items.len(), 2);
+
+        assert!(matches!(
+            &d.items[0].kind,
+            AgentItemKind::ToolResult { call_id, output, .. }
+            if call_id == "call_arr" && output == "rendered"
+        ));
+        assert_eq!(d.items[0].attachments.len(), 1);
+        assert!(matches!(
+            &d.items[0].attachments[0],
+            AgentMediaRef::Inline { mime, width: Some(2), height: Some(3), .. }
+            if mime == "image/png"
+        ));
+
+        assert!(matches!(
+            &d.items[1].kind,
+            AgentItemKind::ToolResult { call_id, output, .. }
+            if call_id == "call_str" && output == "screenshot captured"
+        ));
+        assert_eq!(d.items[1].attachments.len(), 1);
+        assert!(matches!(
+            &d.items[1].attachments[0],
+            AgentMediaRef::Inline { mime, width: Some(7), height: Some(9), .. }
+            if mime == "image/jpeg"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rehydrate_inline_media_finds_codex_json_stringified_output_images() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!("thurm-rehyd-cxstr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut big1 = minimal_png_2x3();
+        big1.resize(17 * 1024 * 1024, 0x41);
+        let mut big2 = minimal_png_2x3();
+        big2.resize(17 * 1024 * 1024, 0x42);
+        let b1 = base64::engine::general_purpose::STANDARD.encode(&big1);
+        let b2 = base64::engine::general_purpose::STANDARD.encode(&big2);
+        let id1 = sha256_hex(&big1);
+
+        let path = dir.join("codex-rehyd.jsonl");
+        let encoded_output = serde_json::json!([
+            {"type": "input_text", "text": "captured"},
+            {"type": "input_image", "image_url": format!("data:image/png;base64,{b1}")}
+        ])
+        .to_string();
+        append(
+            &path,
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "call_id": "c1",
+                        "output": encoded_output
+                    }
+                }),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": format!("data:image/png;base64,{b2}")}]
+                    }
+                }),
+            ),
+        );
+
+        let mut stream = AgentStream::new();
+        let _ = stream.sync_v2(
+            1,
+            Some(TranscriptSource {
+                agent_kind: "codex".into(),
+                session_id: Some("cx-rehyd".into()),
+                path: path.clone(),
+            }),
+            None,
+        );
+
+        // id1 was evicted from inline_blobs by the 32 MiB budget; InlineOrigin must still rehydrate it.
+        assert!(stream.media_store.read_inline_chunk(&id1, 0, 16).is_none());
+        let origin = stream.media_store.lookup_inline_origin(&id1).expect("origin recorded");
+        let (mime, bytes) = rehydrate_inline_media(&origin, &id1)
+            .expect("rehydrate_inline_media must parse JSON-stringified Codex output arrays");
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, big1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_user_prompt_images_unescapes_shell_escaped_space_paths() {
+        let dir = std::env::temp_dir().join(format!("thurm-escaped-space-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spaced_dir = dir.join("dir with spaces");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+
+        let png = minimal_png_2x3();
+        let img = spaced_dir.join("shot 1.png");
+        std::fs::write(&img, &png).unwrap();
+
+        let escaped = format!(
+            "{}/shot\\ 1.png",
+            spaced_dir.to_string_lossy().replace(' ', "\\ ")
+        );
+        let jsonl = dir.join("claude.jsonl");
+        append(
+            &jsonl,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "isSidechain": false,
+                    "message": {
+                        "role": "user",
+                        "content": format!("{escaped}\nInspect this screenshot")
+                    }
+                })
+            ),
+        );
+
+        let mut stream = AgentStream::new();
+        let delta = stream
+            .sync_v2(
+                1,
+                Some(TranscriptSource {
+                    agent_kind: "claude".into(),
+                    session_id: Some("sp".into()),
+                    path: jsonl,
+                }),
+                dir.to_str(),
+            )
+            .expect("delta");
+        assert_eq!(delta.items[0].attachments.len(), 1);
+        let id = media_ref_id(&delta.items[0].attachments[0]);
+        let entry = stream.media_store.lookup_path(id).expect("path entry");
+        let chunk = read_path_media(entry, id, 0, 1024, &[])
+            .expect("shell-escaped path with spaces must resolve and read cleanly");
+        assert_eq!(chunk.data, png);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_path_media_rejects_root_cwd_trusted_root_bypass() {
+        let entry = PathMediaEntry {
+            resolved_path: PathBuf::from("/etc/hosts.png"),
+            cwd: Some("/".into()),
+            mime: Some("image/png".into()),
+        };
+        let id = sha256_path_id(&entry.resolved_path, Some("/"));
+        let err = read_path_media(&entry, &id, 0, 1024, &[])
+            .expect_err("cwd='/' must never be accepted as a trusted root");
+        assert!(
+            err.contains("outside trusted roots"),
+            "expected trusted-roots rejection before filesystem open, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_file_during_read_errors_on_empty_and_sets_eof_on_short_read() {
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("thurm-stream-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shrinking.png");
+
+        let mut png = minimal_png_2x3();
+        png.resize(64, 0x22);
+        std::fs::write(&path, &png).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let stale_total = file.metadata().unwrap().len();
+        assert_eq!(stale_total, 64);
+
+        // Shrink file so offset=48 is past actual EOF (got == 0 while offset < stale_total).
+        file.set_len(32).unwrap();
+        let err = finalize_path_media_chunk(file.as_raw_fd(), "image/png", stale_total, 48, 32)
+            .expect_err("got == 0 with offset < total must fail instead of returning eof=false");
+        assert!(err.contains("changed while reading"));
+
+        // Short read (offset=16, want=32, file ends at 32 -> got=16 < want) must return eof=true.
+        let chunk = finalize_path_media_chunk(file.as_raw_fd(), "image/png", stale_total, 16, 32)
+            .expect("short read should succeed with eof=true");
+        assert!(chunk.eof);
+        assert_eq!(chunk.data.len(), 16);
+        assert_eq!(chunk.total_bytes, 32);
+
+        drop(file);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

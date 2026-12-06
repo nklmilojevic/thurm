@@ -125,6 +125,7 @@ const QUIT: &[&str] = &["detach", "terminate"];
 const APP_ICON_VISIBILITY: &[&str] = &["dock_only", "dock_and_menu_bar", "menu_bar_only"];
 const CUSTOM_URL_SCHEMES: &[&str] = &["ask", "always", "never"];
 const RESUME_PROGRAMS: &[&str] = &["off", "rules", "all"];
+const AGENT_DEFAULT_VIEW: &[&str] = &["terminal", "chat"];
 const UPDATE_CHANNEL: &[&str] = &["auto", "release", "tip"];
 const QUICK_POSITION: &[&str] = &["top", "bottom", "left", "right", "center"];
 const QUICK_SCREEN: &[&str] = &["mouse", "main"];
@@ -488,6 +489,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "agents.session_titles",
         "Name tabs after agent sessions",
         Kind::Bool,
+    ),
+    (
+        "agents.default_view",
+        "Default agent pane view",
+        Kind::Enum(AGENT_DEFAULT_VIEW),
     ),
     ("agents.define", "Custom agents", Kind::Table),
     ("agents.presets", "Launch presets", Kind::Table),
