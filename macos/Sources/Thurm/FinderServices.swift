@@ -77,7 +77,7 @@ final class FinderServicesProvider: NSObject {
                 _ = try bridge.openTerminal(
                     directory: dir,
                     host: localHost,
-                    newWindow: newWindow,
+                    newWindow: newWindow && idx == 0,
                     activate: idx == directories.count - 1
                 )
             }
@@ -98,33 +98,41 @@ final class FinderServicesProvider: NSObject {
 
     static func extractFileURLs(from pboard: NSPasteboard) -> [URL] {
         var candidates: [URL] = []
+        let maxCandidates = AutomationValidation.maxPasteboardCandidates
 
         if let objects = pboard.readObjects(
             forClasses: [NSURL.self],
             options: [.urlReadingFileURLsOnly: true]
         ) as? [URL] {
-            candidates.append(contentsOf: objects)
+            candidates.append(contentsOf: objects.prefix(maxCandidates))
         }
 
-        if let paths = pboard.propertyList(forType: filenamesPasteboardType) as? [String] {
-            for path in paths where path.hasPrefix("/") && !AutomationValidation.containsDisallowedScalars(path) {
-                candidates.append(URL(fileURLWithPath: path))
+        if candidates.count < maxCandidates,
+           let paths = pboard.propertyList(forType: filenamesPasteboardType) as? [String] {
+            for path in paths.prefix(maxCandidates - candidates.count) {
+                if path.unicodeScalars.first == UnicodeScalar(0x2F),
+                   !AutomationValidation.containsDisallowedScalars(path) {
+                    candidates.append(URL(fileURLWithPath: path))
+                }
             }
         }
 
         if candidates.isEmpty,
            let urlString = pboard.string(forType: .fileURL),
            let parsed = URL(string: urlString),
-           parsed.isFileURL {
+           AutomationValidation.isLocalFileURL(parsed) {
             candidates.append(parsed)
         }
 
         var seen = Set<String>()
         var result: [URL] = []
-        for url in candidates {
-            guard url.isFileURL else { continue }
+        for url in candidates.prefix(maxCandidates) {
+            guard AutomationValidation.isLocalFileURL(url) else { continue }
             let path = url.path
-            guard !path.isEmpty, path.hasPrefix("/"), !AutomationValidation.containsDisallowedScalars(path) else {
+            guard !path.isEmpty,
+                  path.unicodeScalars.first == UnicodeScalar(0x2F),
+                  !AutomationValidation.containsDisallowedScalars(path)
+            else {
                 continue
             }
             if seen.insert(path).inserted {

@@ -81,7 +81,7 @@
 				<cocoa key="uniqueID"/>
 			</property>
 			<property name="name" code="pnam" type="text" access="r" description="The pane title.">
-				<cocoa key="title"/>
+				<cocoa key="name"/>
 			</property>
 			<property name="title" code="THtt" type="text" access="r" description="The pane title.">
 				<cocoa key="title"/>
@@ -118,7 +118,7 @@
 			<parameter name="in directory" code="THdr" type="text" optional="yes" description="Initial working directory for the new shell.">
 				<cocoa key="directory"/>
 			</parameter>
-			<parameter name="on host" code="THhs" type="text" optional="yes" description="Target daemon host (defaults to local).">
+			<parameter name="on host" code="THoh" type="text" optional="yes" description="Target daemon host (defaults to local).">
 				<cocoa key="host"/>
 			</parameter>
 			<parameter name="new window" code="THnw" type="boolean" optional="yes" description="Open in a new window instead of a tab.">
@@ -135,7 +135,7 @@
 			<parameter name="in directory" code="THdr" type="text" optional="yes" description="Initial working directory for the split pane.">
 				<cocoa key="directory"/>
 			</parameter>
-			<parameter name="pane" code="THpn" type="text" optional="yes" description="Target pane identifier (defaults to active pane).">
+			<parameter name="of pane" code="THsp" type="text" optional="yes" description="Target pane identifier (defaults to active pane).">
 				<cocoa key="paneID"/>
 			</parameter>
 			<result type="pane" description="The newly created pane, if available."/>
@@ -149,7 +149,7 @@
 		<command name="send text" code="THRMsend" description="Send text to a terminal pane.">
 			<cocoa class="ThurmSendTextCommand"/>
 			<direct-parameter type="text" description="Text to write to the pane."/>
-			<parameter name="to pane" code="THpn" type="text" optional="yes" description="Target pane identifier (defaults to active pane).">
+			<parameter name="to pane" code="THtp" type="text" optional="yes" description="Target pane identifier (defaults to active pane).">
 				<cocoa key="paneID"/>
 			</parameter>
 		</command>
@@ -162,7 +162,7 @@
 		<command name="perform action" code="THRMactn" description="Run a registered Thurm or Lua extension action.">
 			<cocoa class="ThurmPerformActionCommand"/>
 			<direct-parameter type="text" description="Action identifier to execute."/>
-			<parameter name="on host" code="THhs" type="text" optional="yes" description="Target daemon host.">
+			<parameter name="on host" code="THoh" type="text" optional="yes" description="Target daemon host.">
 				<cocoa key="host"/>
 			</parameter>
 		</command>

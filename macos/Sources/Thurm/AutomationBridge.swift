@@ -73,6 +73,7 @@ enum AutomationError: Error, LocalizedError, Equatable, Sendable {
     case textTooLarge(Int)
     case invalidAction(String)
     case actionNotFound(String)
+    case invalidArguments(String)
     case batchEmpty
     case operationFailed(String)
 
@@ -91,6 +92,7 @@ enum AutomationError: Error, LocalizedError, Equatable, Sendable {
         case .textTooLarge(let limit): return "Text exceeds maximum length of \(limit) bytes"
         case .invalidAction(let msg): return "Invalid action: \(msg)"
         case .actionNotFound(let name): return "Action not found: \(name)"
+        case .invalidArguments(let msg): return "Invalid arguments: \(msg)"
         case .batchEmpty: return "No valid folders were provided"
         case .operationFailed(let msg): return msg
         }
@@ -106,6 +108,7 @@ enum AutomationValidation {
     static let maxActionNameScalars = 256
     static let maxPathScalars = 4_096
     static let maxFinderBatchSize = 10
+    static let maxPasteboardCandidates = 64
 
     static func containsDisallowedScalars(_ text: String, allowNewlinesAndTabs: Bool = false) -> Bool {
         for scalar in text.unicodeScalars {
@@ -123,6 +126,27 @@ enum AutomationValidation {
         return false
     }
 
+    static func trimASCIISpaces(_ text: String) -> String {
+        let scalars = text.unicodeScalars
+        var start = scalars.startIndex
+        var end = scalars.endIndex
+        while start < end, scalars[start].value == 0x20 {
+            start = scalars.index(after: start)
+        }
+        while end > start {
+            let prev = scalars.index(before: end)
+            guard scalars[prev].value == 0x20 else { break }
+            end = prev
+        }
+        return String(scalars[start..<end])
+    }
+
+    static func isLocalFileURL(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let host = url.host ?? ""
+        return host.isEmpty || host.caseInsensitiveCompare("localhost") == .orderedSame
+    }
+
     static func validatePathSyntax(_ path: String) throws -> String {
         guard !path.isEmpty else { throw AutomationError.invalidPath("path is empty") }
         guard path.unicodeScalars.count <= maxPathScalars else {
@@ -131,7 +155,7 @@ enum AutomationValidation {
         guard !containsDisallowedScalars(path) else {
             throw AutomationError.invalidPath("path contains disallowed control or format characters")
         }
-        guard path.hasPrefix("/") else {
+        guard path.unicodeScalars.first == UnicodeScalar(0x2F) else {
             throw AutomationError.invalidPath("path must be absolute")
         }
         return path
@@ -152,8 +176,8 @@ enum AutomationValidation {
         forOpened url: URL,
         kind: (String) -> ItemKind? = ExternalRoute.localKind
     ) throws -> String {
-        guard url.isFileURL else {
-            throw AutomationError.invalidPath("URL must use file scheme")
+        guard isLocalFileURL(url) else {
+            throw AutomationError.invalidPath("URL must be a local file URL")
         }
         let path = try validatePathSyntax(url.path)
         switch kind(path) {
@@ -174,13 +198,14 @@ enum AutomationValidation {
     static func resolveDirectories(
         forOpened urls: [URL],
         maxBatch: Int = maxFinderBatchSize,
+        maxCandidates: Int = maxPasteboardCandidates,
         kind: (String) -> ItemKind? = ExternalRoute.localKind
     ) throws -> [String] {
-        guard maxBatch > 0 else { throw AutomationError.batchEmpty }
+        guard maxBatch > 0, maxCandidates > 0 else { throw AutomationError.batchEmpty }
         var seen = Set<String>()
         var directories: [String] = []
         var firstError: AutomationError?
-        for url in urls {
+        for url in urls.prefix(maxCandidates) {
             if directories.count >= maxBatch { break }
             do {
                 let dir = try resolveDirectory(forOpened: url, kind: kind)
@@ -198,18 +223,18 @@ enum AutomationValidation {
     }
 
     static func validateHostIdentifier(_ raw: String) throws -> HostId {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !containsDisallowedScalars(raw) else {
+            throw AutomationError.invalidHost("host contains disallowed characters")
+        }
+        let trimmed = trimASCIISpaces(raw)
         guard !trimmed.isEmpty else {
             throw AutomationError.invalidHost("host is empty")
         }
         guard trimmed.unicodeScalars.count <= maxHostScalars else {
             throw AutomationError.invalidHost("host exceeds \(maxHostScalars) characters")
         }
-        guard !containsDisallowedScalars(trimmed) else {
-            throw AutomationError.invalidHost("host contains disallowed characters")
-        }
         for scalar in trimmed.unicodeScalars {
-            if scalar.properties.isWhitespace || scalar == "/" || scalar == ":" {
+            if scalar.properties.isWhitespace || scalar.value == 0x2F || scalar.value == 0x3A {
                 throw AutomationError.invalidHost("host contains invalid delimiter")
             }
         }
@@ -217,29 +242,29 @@ enum AutomationValidation {
     }
 
     static func validateWorkspaceName(_ raw: String) throws -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !containsDisallowedScalars(raw) else {
+            throw AutomationError.workspaceNotFound(raw)
+        }
+        let trimmed = trimASCIISpaces(raw)
         guard !trimmed.isEmpty else {
             throw AutomationError.workspaceNotFound("")
         }
         guard trimmed.unicodeScalars.count <= maxWorkspaceNameScalars else {
             throw AutomationError.workspaceNotFound(trimmed)
         }
-        guard !containsDisallowedScalars(trimmed) else {
-            throw AutomationError.workspaceNotFound(trimmed)
-        }
         return trimmed
     }
 
     static func validateActionName(_ raw: String) throws -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !containsDisallowedScalars(raw) else {
+            throw AutomationError.invalidAction("action name contains disallowed characters")
+        }
+        let trimmed = trimASCIISpaces(raw)
         guard !trimmed.isEmpty else {
             throw AutomationError.invalidAction("action name is empty")
         }
         guard trimmed.unicodeScalars.count <= maxActionNameScalars else {
             throw AutomationError.invalidAction("action name exceeds \(maxActionNameScalars) characters")
-        }
-        guard !containsDisallowedScalars(trimmed) else {
-            throw AutomationError.invalidAction("action name contains disallowed characters")
         }
         return trimmed
     }
@@ -260,14 +285,21 @@ enum AutomationValidation {
     }
 
     static func parsePaneIdentifier(_ raw: String) throws -> PaneKey {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !containsDisallowedScalars(trimmed) else {
+        guard !containsDisallowedScalars(raw) else {
             throw AutomationError.invalidPaneIdentifier(raw)
         }
-        if let colon = trimmed.firstIndex(of: ":") {
-            let hostPart = String(trimmed[..<colon])
-            let idPart = String(trimmed[trimmed.index(after: colon)...])
-            guard !idPart.contains(":"), let id = parseStrictUInt64(idPart) else {
+        let trimmed = trimASCIISpaces(raw)
+        guard !trimmed.isEmpty else {
+            throw AutomationError.invalidPaneIdentifier(raw)
+        }
+        let scalars = trimmed.unicodeScalars
+        if let colon = scalars.firstIndex(of: UnicodeScalar(0x3A)) {
+            let hostPart = String(scalars[..<colon])
+            let afterColon = scalars.index(after: colon)
+            let idScalars = scalars[afterColon...]
+            guard !idScalars.contains(UnicodeScalar(0x3A)),
+                  let id = parseStrictUInt64(String(idScalars))
+            else {
                 throw AutomationError.invalidPaneIdentifier(raw)
             }
             let host = try validateHostIdentifier(hostPart)
@@ -299,7 +331,7 @@ enum AutomationValidation {
             scalars.append(scalar)
             if scalars.count >= maxScalars { break }
         }
-        return String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimASCIISpaces(String(String.UnicodeScalarView(scalars)))
     }
 }
 
@@ -383,6 +415,10 @@ final class AutomationBridge {
 
     // MARK: Queries
 
+    func isHostConnected(_ host: HostId) -> Bool {
+        backend.isHostConnected(host)
+    }
+
     func listWindows() -> [AutomationWindowSnapshot] {
         backend.listWindows()
     }
@@ -415,8 +451,7 @@ final class AutomationBridge {
     }
 
     func activePane() -> AutomationPaneSnapshot? {
-        let panes = backend.listPanes()
-        return panes.first(where: \.active) ?? panes.first
+        backend.listPanes().first(where: \.active)
     }
 
     func currentWorkspace() -> AutomationWorkspaceSnapshot? {
@@ -446,7 +481,7 @@ final class AutomationBridge {
         let effectiveHost: HostId?
         let validDirectory: String?
 
-        if let rawDirectory, !rawDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let rawDirectory {
             if let host, host != localHost {
                 validDirectory = try AutomationValidation.validatePathSyntax(rawDirectory)
                 effectiveHost = host
@@ -495,10 +530,14 @@ final class AutomationBridge {
         let directories = try resolveFinderDirectories(urls)
         var opened: [AutomationPaneSnapshot] = []
         for (index, dir) in directories.enumerated() {
+            // In Thurm's single-window workspace model, opening a multi-folder selection as a
+            // "new window" creates one new workspace/window on the first item and attaches the rest
+            // as tabs inside it rather than fighting `foldExtraWindows()`.
+            let openItemInNewWindow = newWindow && index == 0
             if let snap = try openTerminal(
                 directory: dir,
                 host: localHost,
-                newWindow: newWindow,
+                newWindow: openItemInNewWindow,
                 activate: activate && index == directories.count - 1
             ) {
                 opened.append(snap)
@@ -511,6 +550,7 @@ final class AutomationBridge {
         try AutomationValidation.resolveDirectories(
             forOpened: urls,
             maxBatch: AutomationValidation.maxFinderBatchSize,
+            maxCandidates: AutomationValidation.maxPasteboardCandidates,
             kind: backend.localKind
         )
     }
@@ -522,23 +562,20 @@ final class AutomationBridge {
         targetPane rawPaneID: String? = nil,
         activate: Bool = true
     ) throws -> AutomationPaneSnapshot? {
-        let targetKey: PaneKey?
-        if let rawPaneID, !rawPaneID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let parsed = try AutomationValidation.parsePaneIdentifier(rawPaneID)
-            guard let snap = backend.listPanes().first(where: { $0.key == parsed }) else {
-                throw AutomationError.paneNotFound(rawPaneID)
-            }
-            guard snap.isAlive else {
-                throw AutomationError.paneNotAlive(snap.id)
-            }
-            targetKey = parsed
+        let targetSnap: AutomationPaneSnapshot?
+        if let rawPaneID {
+            targetSnap = try pane(identifiedBy: rawPaneID)
         } else {
-            targetKey = backend.listPanes().first(where: \.active)?.key
+            targetSnap = activePane()
         }
+        if let targetSnap, !targetSnap.isAlive {
+            throw AutomationError.paneNotAlive(targetSnap.id)
+        }
+        let targetKey = targetSnap?.key
 
         let targetHost = targetKey?.host ?? currentWorkspace()?.host ?? localHost
         let validDirectory: String?
-        if let rawDirectory, !rawDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let rawDirectory {
             if targetHost != localHost {
                 validDirectory = try AutomationValidation.validatePathSyntax(rawDirectory)
             } else {
@@ -589,7 +626,7 @@ final class AutomationBridge {
     func sendText(_ rawText: String, toPane rawPaneID: String? = nil) throws {
         let text = try AutomationValidation.validateSendText(rawText)
         let target: AutomationPaneSnapshot
-        if let rawPaneID, !rawPaneID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if let rawPaneID {
             target = try pane(identifiedBy: rawPaneID)
         } else if let active = activePane() {
             target = active
@@ -670,9 +707,7 @@ final class AutomationBridge {
 
     private func resolveOptionalHost(_ raw: String?) throws -> HostId? {
         guard let raw else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        return try validateKnownHost(trimmed)
+        return try validateKnownHost(raw)
     }
 
     private func validateKnownHost(_ raw: String) throws -> HostId {
@@ -689,10 +724,7 @@ final class AutomationBridge {
     // MARK: Live Backend Implementations
 
     private static func windowID(for controller: TerminalWindowController) -> UInt64 {
-        if let num = controller.window?.windowNumber, num > 0 {
-            return UInt64(num)
-        }
-        return UInt64(UInt(bitPattern: ObjectIdentifier(controller)))
+        controller.automationID
     }
 
     private static func liveListWindows() -> [AutomationWindowSnapshot] {
@@ -853,7 +885,8 @@ final class AutomationBridge {
     private static func liveOpenWindow(directory: String?, host: HostId?) -> PaneKey? {
         let sm = SessionManager.shared
         let targetHost = host ?? (directory != nil ? localHost : (sm.currentRegularController?.host ?? localHost))
-        let size = sm.gridSize(forPoints: sm.defaultContentSize())
+        let windowBounds = sm.currentRegularController.flatMap { $0.window == nil ? nil : $0.content.bounds.size }
+        let size = sm.gridSize(forPoints: windowBounds ?? sm.defaultContentSize())
         guard let pane = sm.createPane(
             cols: size.cols,
             rows: size.rows,
@@ -864,10 +897,7 @@ final class AutomationBridge {
             return nil
         }
         let ws = sm.makeWorkspace(host: pane.host)
-        let controller = sm.makeController(root: .leaf(pane), focused: pane, zoomed: nil, title: nil, frame: nil)
-        controller.workspaceID = ws.id
-        sm.showAsNewWindow(controller, frame: nil)
-        sm.scheduleLayoutSave()
+        sm.newWindow(pane: pane, workspace: ws)
         return pane
     }
 

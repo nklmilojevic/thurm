@@ -224,6 +224,7 @@ extension SessionManager {
         layoutFetchInFlight = false
         pendingExternalLayoutSync = false
         Core.shared.disconnect()
+        HandoffCoordinator.shared.refreshFromSession()
         if replacingDaemon {
             tlog("lost connection to thurmd while replacing it")
             return

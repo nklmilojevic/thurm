@@ -2,11 +2,19 @@ import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
-    /// URLs, Finder folders, and Handoff activities that arrive before the session is up (a cold launch).
+    /// URLs, Finder folders, and Handoff payload that arrive before the session is up (a cold launch).
     private var sessionStarted = false
+    var isSessionReadyOverride: (() -> Bool)?
     private var pendingExternalURLs: [URL] = []
-    private var pendingFinderDirectories: [(directories: [String], newWindow: Bool)] = []
-    private var pendingHandoffActivities: [NSUserActivity] = []
+    private(set) var pendingFinderOpens: [(directory: String, newWindow: Bool)] = []
+    private(set) var pendingHandoffPayload: HandoffPayload?
+
+    private var isAutomationSessionReady: Bool {
+        if let override = isSessionReadyOverride {
+            return override()
+        }
+        return sessionStarted && SessionManager.shared.sessionReady
+    }
 
     // MARK: Lifecycle
 
@@ -44,8 +52,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Notifications.shared.setup()
         SecureInput.shared.restoreUserPreference()
         NSApp.servicesProvider = FinderServicesProvider.shared
+        FinderServicesProvider.shared.isSessionReady = { [weak self] in
+            self?.isAutomationSessionReady ?? SessionManager.shared.sessionReady
+        }
         FinderServicesProvider.shared.enqueueColdLaunchOpen = { [weak self] directories, newWindow in
-            self?.pendingFinderDirectories.append((directories, newWindow))
+            self?.enqueuePendingFinderDirectories(directories, newWindow: newWindow)
         }
         // Queued URLs run once the session is restored; a failed start never restores them.
         SessionManager.shared.onSessionReady = { [weak self] in
@@ -56,31 +67,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         NSApp.activate()
     }
 
+    func enqueuePendingFinderDirectories(_ directories: [String], newWindow: Bool) {
+        let cap = AutomationValidation.maxFinderBatchSize
+        guard pendingFinderOpens.count < cap else { return }
+        var seen = Set(pendingFinderOpens.map(\.directory))
+        var openedFirstInBatch = false
+        for dir in directories {
+            guard pendingFinderOpens.count < cap else { break }
+            guard seen.insert(dir).inserted else { continue }
+            let useNewWindow = newWindow && !openedFirstInBatch && pendingFinderOpens.isEmpty
+            openedFirstInBatch = true
+            pendingFinderOpens.append((dir, useNewWindow))
+        }
+    }
+
+    @discardableResult
+    func enqueuePendingHandoff(_ activity: NSUserActivity) -> Bool {
+        guard let payload = HandoffPayload.decode(from: activity) else { return false }
+        pendingHandoffPayload = payload
+        return true
+    }
+
+    func drainPendingAutomationQueues(
+        bridge: AutomationBridge = .shared,
+        handoff: HandoffCoordinator = .shared
+    ) {
+        let pendingFolders = pendingFinderOpens
+        pendingFinderOpens = []
+        for (idx, item) in pendingFolders.enumerated() {
+            _ = try? bridge.openTerminal(
+                directory: item.directory,
+                host: localHost,
+                newWindow: item.newWindow,
+                activate: idx == pendingFolders.count - 1
+            )
+        }
+
+        if let payload = pendingHandoffPayload {
+            pendingHandoffPayload = nil
+            _ = handoff.continuePayload(payload)
+        }
+    }
+
     private func sessionDidBecomeReady() {
         sessionStarted = true
         let pending = pendingExternalURLs
         pendingExternalURLs = []
         pending.forEach(openExternal)
 
-        let pendingFolders = pendingFinderDirectories
-        pendingFinderDirectories = []
-        for batch in pendingFolders {
-            for (idx, dir) in batch.directories.enumerated() {
-                _ = try? AutomationBridge.shared.openTerminal(
-                    directory: dir,
-                    host: localHost,
-                    newWindow: batch.newWindow,
-                    activate: idx == batch.directories.count - 1
-                )
-            }
-        }
-
-        let pendingActivities = pendingHandoffActivities
-        pendingHandoffActivities = []
-        for activity in pendingActivities {
-            _ = HandoffCoordinator.shared.handleIncoming(activity)
-        }
-
+        drainPendingAutomationQueues()
         HandoffCoordinator.shared.refreshFromSession()
     }
 
@@ -215,10 +250,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         guard HandoffCoordinator.canContinueActivityType(userActivity.activityType) else {
             return false
         }
-        guard sessionStarted else {
-            guard HandoffPayload.decode(from: userActivity) != nil else { return false }
-            pendingHandoffActivities.append(userActivity)
-            return true
+        guard isAutomationSessionReady else {
+            return enqueuePendingHandoff(userActivity)
         }
         return HandoffCoordinator.shared.handleIncoming(userActivity)
     }

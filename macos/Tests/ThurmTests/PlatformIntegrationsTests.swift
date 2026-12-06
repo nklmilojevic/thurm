@@ -10,6 +10,8 @@ final class PlatformIntegrationsTests: XCTestCase {
     override func tearDown() async throws {
         ScriptingBridgeHandler.bridge = .shared
         AppIntentsBridge.bridge = .shared
+        AppIntentsBridge.isSessionReady = { SessionManager.shared.sessionReady }
+        AppIntentsBridge.sessionWaitTimeout = .seconds(3)
         HandoffCoordinator.shared.invalidate()
         HandoffCoordinator.shared.bridge = .shared
         for dir in tempDirs {
@@ -56,7 +58,8 @@ final class PlatformIntegrationsTests: XCTestCase {
         actions: [AutomationActionSnapshot]? = nil,
         connectedHosts: Set<HostId> = [localHost, "devbox"],
         configuredRemotes: Set<HostId> = ["devbox", "offlinebox"],
-        localKind: ((String) -> ItemKind?)? = nil
+        localKind: ((String) -> ItemKind?)? = nil,
+        openTabResult: ((String?, HostId?) -> PaneKey?)? = nil
     ) -> (bridge: AutomationBridge, recorder: StubRecorder) {
         let rec = StubRecorder()
         let defaultPane1 = AutomationPaneSnapshot(
@@ -157,6 +160,7 @@ final class PlatformIntegrationsTests: XCTestCase {
             kickRemoteReconnect: { rec.kickedRemotes.append($0) },
             openTab: { dir, host in
                 rec.openedTabs.append((dir, host))
+                if let openTabResult { return openTabResult(dir, host) }
                 return PaneKey(host ?? localHost, 200)
             },
             openWindow: { dir, host in
@@ -197,8 +201,7 @@ final class PlatformIntegrationsTests: XCTestCase {
             Bundle.module.url(forResource: "Thurm", withExtension: "sdef"),
             "Thurm.sdef must be declared in Package.swift test resources"
         )
-        let repoSdefURL = repoRoot()
-            .appendingPathComponent("macos/Resources/Thurm.sdef")
+        let repoSdefURL = repoRoot().appendingPathComponent("macos/Resources/Thurm.sdef")
         let bundledData = try Data(contentsOf: bundledURL)
         let repoData = try Data(contentsOf: repoSdefURL)
         XCTAssertEqual(bundledData, repoData)
@@ -212,7 +215,8 @@ final class PlatformIntegrationsTests: XCTestCase {
         let suite = try XCTUnwrap(suites.first as? XMLElement)
         XCTAssertEqual(suite.attribute(forName: "code")?.stringValue, "THRM")
 
-        let classNames = try suite.nodes(forXPath: "class/@name").compactMap(\.stringValue)
+        let classNodes = try suite.nodes(forXPath: "class") as? [XMLElement] ?? []
+        let classNames = classNodes.compactMap { $0.attribute(forName: "name")?.stringValue }
         XCTAssertEqual(Set(classNames), ["terminal window", "workspace", "pane", "remote host"])
 
         let extNames = try suite.nodes(forXPath: "class-extension/@extends").compactMap(\.stringValue)
@@ -221,17 +225,47 @@ final class PlatformIntegrationsTests: XCTestCase {
         let appElements = try suite.nodes(forXPath: "class-extension/element/@type").compactMap(\.stringValue)
         XCTAssertEqual(Set(appElements), ["terminal window", "workspace", "pane", "remote host"])
 
-        let commandNames = try suite.nodes(forXPath: "command/@name").compactMap(\.stringValue)
+        let commandNodes = try suite.nodes(forXPath: "command") as? [XMLElement] ?? []
+        let commandNames = commandNodes.compactMap { $0.attribute(forName: "name")?.stringValue }
         XCTAssertEqual(
             Set(commandNames),
             ["new terminal", "split pane", "focus pane", "send text", "switch workspace", "perform action"]
         )
 
-        let commandCodes = try suite.nodes(forXPath: "command/@code").compactMap(\.stringValue)
+        let commandCodes = commandNodes.compactMap { $0.attribute(forName: "code")?.stringValue }
         XCTAssertEqual(commandCodes.count, Set(commandCodes).count, "Command 8-char AppleEvent codes must be unique")
         for code in commandCodes {
             XCTAssertEqual(code.count, 8, "Unexpected command code length: \(code)")
         }
+
+        // Verify 1:1 non-colliding 4-char codes across classes, enumerations, enumerators, properties, and parameters.
+        let classCodes = Set(classNodes.compactMap { $0.attribute(forName: "code")?.stringValue })
+        let enumCodes = Set(try suite.nodes(forXPath: "enumeration/@code").compactMap(\.stringValue))
+        let enumeratorCodes = Set(try suite.nodes(forXPath: "enumeration/enumerator/@code").compactMap(\.stringValue))
+        let propertyCodes = Set(try suite.nodes(forXPath: ".//property/@code").compactMap(\.stringValue))
+        let paramCodes = Set(try suite.nodes(forXPath: "command/parameter/@code").compactMap(\.stringValue))
+
+        XCTAssertEqual(classCodes.count, classNodes.count)
+        XCTAssertTrue(classCodes.isDisjoint(with: enumCodes))
+        XCTAssertTrue(classCodes.isDisjoint(with: enumeratorCodes))
+        XCTAssertTrue(classCodes.isDisjoint(with: propertyCodes))
+        XCTAssertTrue(classCodes.isDisjoint(with: paramCodes))
+        XCTAssertTrue(propertyCodes.isDisjoint(with: paramCodes), "Parameter codes must not collide with property codes")
+        XCTAssertTrue(enumCodes.isDisjoint(with: paramCodes))
+        XCTAssertTrue(enumeratorCodes.isDisjoint(with: paramCodes))
+
+        // Verify each class's own properties have unique codes and cocoa keys.
+        for cls in classNodes {
+            let props = try cls.nodes(forXPath: "property") as? [XMLElement] ?? []
+            let codes = props.compactMap { $0.attribute(forName: "code")?.stringValue }
+            XCTAssertEqual(codes.count, Set(codes).count)
+            let cocoaKeys = props.compactMap { try? $0.nodes(forXPath: "cocoa/@key").first?.stringValue }
+            XCTAssertEqual(cocoaKeys.count, Set(cocoaKeys).count)
+        }
+
+        // Verify no command parameter shares a name with a class (`pane`).
+        let paramNames = Set(try suite.nodes(forXPath: "command/parameter/@name").compactMap(\.stringValue))
+        XCTAssertTrue(paramNames.isDisjoint(with: Set(classNames)))
 
         let dirEnumerators = try suite.nodes(forXPath: "enumeration[@name='split direction']/enumerator/@name")
             .compactMap(\.stringValue)
@@ -249,7 +283,7 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertEqual(plist["OSAScriptingDefinition"] as? String, "Thurm.sdef")
 
         let activityTypes = try XCTUnwrap(plist["NSUserActivityTypes"] as? [String])
-        XCTAssertEqual(activityTypes, ["com.thurm.view-pane"])
+        XCTAssertEqual(activityTypes, [HandoffCoordinator.activityType])
 
         let services = try XCTUnwrap(plist["NSServices"] as? [[String: Any]])
         let messages = services.compactMap { $0["NSMessage"] as? String }
@@ -265,6 +299,12 @@ final class PlatformIntegrationsTests: XCTestCase {
         let buildScript = try String(contentsOf: buildScriptURL, encoding: .utf8)
         XCTAssertTrue(buildScript.contains("Resources/Thurm.sdef"))
         XCTAssertTrue(buildScript.contains("Contents/Resources/Thurm.sdef"))
+        XCTAssertTrue(buildScript.contains("appintentsmetadataprocessor"))
+        XCTAssertTrue(buildScript.contains("Metadata.appintents/extract.actionsdata"))
+
+        let ciURL = repoRoot().appendingPathComponent(".github/workflows/ci.yml")
+        let ciText = try String(contentsOf: ciURL, encoding: .utf8)
+        XCTAssertTrue(ciText.contains("macos/(Sources/|Tests/|Resources/|Package\\."))
     }
 
     // MARK: - AutomationBridge
@@ -284,6 +324,20 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertEqual(bridge.listActions().map(\.name), ["git.status", "remote.deploy"])
         XCTAssertEqual(bridge.listActions(host: localHost).map(\.name), ["git.status"])
 
+        // activePane() must not fall back to panes.first when no pane is active.
+        let inactivePane = AutomationPaneSnapshot(
+            key: PaneKey(localHost, 5),
+            title: "bg",
+            cwd: "/tmp",
+            isAlive: true,
+            active: false,
+            workspaceID: 1,
+            workspaceName: "Main",
+            windowID: 100
+        )
+        let (inactiveBridge, _) = makeStubBridge(panes: [inactivePane])
+        XCTAssertNil(inactiveBridge.activePane())
+
         // Opening a local directory without an explicit host forces localHost (never leaks local path to remote host).
         let opened = try bridge.openTerminal(directory: dir.path, host: nil, newWindow: false)
         XCTAssertEqual(opened?.host, localHost)
@@ -296,11 +350,12 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertEqual(rec.openedTabs.last?.directory, "/srv/app")
         XCTAssertEqual(rec.openedTabs.last?.host, "devbox")
 
-        // File resolves to parent directory.
-        let openedFromFile = try bridge.openFinderURLs([file], newWindow: true)
-        XCTAssertEqual(openedFromFile.count, 1)
-        XCTAssertEqual(rec.openedWindows.first?.directory, dir.path)
-        XCTAssertEqual(rec.openedWindows.first?.host, localHost)
+        // File resolves to parent directory; multi-folder newWindow opens first as newWindow and rest as tabs.
+        let dir2 = try makeTempDir(name: "bridge2")
+        let openedBatch = try bridge.openFinderURLs([file, dir2], newWindow: true)
+        XCTAssertEqual(openedBatch.count, 2)
+        XCTAssertEqual(rec.openedWindows.map(\.directory), [dir.path])
+        XCTAssertEqual(rec.openedTabs.last?.directory, dir2.path)
 
         // Symlinked directory resolves cleanly as a directory; dangling symlink is rejected.
         let linkDir = dir.appendingPathComponent("link-to-dir")
@@ -314,10 +369,23 @@ final class PlatformIntegrationsTests: XCTestCase {
         try FileManager.default.createSymbolicLink(atPath: danglingLink.path, withDestinationPath: "/nonexistent-\(UUID().uuidString)")
         XCTAssertThrowsError(try bridge.openTerminal(directory: danglingLink.path))
 
-        // Reject NUL, format scalars, relative paths, and missing directories.
+        // Reject file:// URLs with non-local host, allow file://localhost.
+        XCTAssertThrowsError(try AutomationValidation.resolveDirectory(forOpened: URL(string: "file://evil.example/tmp")!))
+        XCTAssertEqual(
+            try AutomationValidation.resolveDirectory(
+                forOpened: URL(string: "file://localhost" + dir.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed)!)!
+            ),
+            dir.path
+        )
+
+        // Reject NUL, format scalars, whitespace/empty optional strings, relative paths, and missing directories.
         XCTAssertThrowsError(try bridge.openTerminal(directory: "/tmp/\0evil"))
         XCTAssertThrowsError(try bridge.openTerminal(directory: "/tmp/\u{0600}evil"))
         XCTAssertThrowsError(try bridge.openTerminal(directory: "/tmp/\u{202E}evil"))
+        XCTAssertThrowsError(try bridge.openTerminal(directory: ""))
+        XCTAssertThrowsError(try bridge.openTerminal(directory: "   "))
+        XCTAssertThrowsError(try bridge.openTerminal(host: ""))
+        XCTAssertThrowsError(try bridge.openTerminal(host: " \t "))
         XCTAssertThrowsError(try bridge.openTerminal(directory: "relative/path"))
         XCTAssertThrowsError(try bridge.openTerminal(directory: "/nonexistent-\(UUID().uuidString)"))
         XCTAssertThrowsError(try bridge.openTerminal(host: "unknown-host"))
@@ -331,9 +399,33 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertEqual(rec.splits.first?.target, PaneKey("devbox", 42))
         XCTAssertEqual(rec.splits.first?.direction, .down)
 
+        // Explicit dead pane fails, and implicit active dead pane also fails.
         XCTAssertThrowsError(try bridge.splitPane(direction: .right, targetPane: "local:99")) { err in
             XCTAssertEqual(err as? AutomationError, .paneNotAlive("local:99"))
         }
+        let deadActive = AutomationPaneSnapshot(
+            key: PaneKey(localHost, 99),
+            title: "exited",
+            cwd: "/tmp",
+            isAlive: false,
+            active: true,
+            workspaceID: 1,
+            workspaceName: "Main",
+            windowID: 100
+        )
+        let (deadActiveBridge, _) = makeStubBridge(panes: [deadActive])
+        XCTAssertThrowsError(try deadActiveBridge.splitPane(direction: .right, targetPane: nil)) { err in
+            XCTAssertEqual(err as? AutomationError, .paneNotAlive("local:99"))
+        }
+
+        // Non-nil empty / whitespace / control optional pane IDs must fail closed (never fall back to active pane).
+        XCTAssertThrowsError(try bridge.sendText("ls\n", toPane: ""))
+        XCTAssertThrowsError(try bridge.sendText("ls\n", toPane: "   "))
+        XCTAssertThrowsError(try bridge.sendText("ls\n", toPane: "\n"))
+        XCTAssertThrowsError(try bridge.splitPane(direction: .right, targetPane: ""))
+        XCTAssertThrowsError(try bridge.splitPane(direction: .right, directory: ""))
+        XCTAssertThrowsError(try bridge.performAction(named: "git.status", onHost: " "))
+        XCTAssertTrue(rec.sentTexts.isEmpty)
 
         XCTAssertThrowsError(try bridge.focusPane(identifiedBy: "42", activate: false)) { err in
             XCTAssertEqual(err as? AutomationError, .paneNotFound("local:42"))
@@ -382,7 +474,7 @@ final class PlatformIntegrationsTests: XCTestCase {
 
     // MARK: - Scripting
 
-    func testScriptingKVCAndCommands() throws {
+    func testScriptingKVCCommandsAndStrictErrors() throws {
         let dir = try makeTempDir(name: "scripting")
         let (bridge, rec) = makeStubBridge()
         ScriptingBridgeHandler.bridge = bridge
@@ -406,6 +498,8 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertEqual(delegate.scriptingRemoteHosts.first?.name, "devbox")
         XCTAssertEqual(delegate.scriptingRemoteHosts.first?.isConnected, NSNumber(value: true))
         XCTAssertEqual(delegate.scriptingActivePane?.uniqueID, "local:1")
+        XCTAssertEqual(delegate.scriptingActivePane?.name, "zsh")
+        XCTAssertEqual(delegate.scriptingActivePane?.title, "zsh")
         XCTAssertEqual(delegate.scriptingActivePane?.workingDirectory, "/tmp")
         XCTAssertEqual(delegate.scriptingActivePane?.isAlive, NSNumber(value: true))
         XCTAssertEqual(delegate.scriptingActivePane?.isActive, NSNumber(value: true))
@@ -449,19 +543,46 @@ final class PlatformIntegrationsTests: XCTestCase {
         _ = actionCmd.performDefaultImplementation()
         XCTAssertEqual(rec.ranActions.first?.name, "remote.deploy")
 
+        // Wrong-type optional parameters must fail closed without touching the active pane.
+        let sentCountBefore = rec.sentTexts.count
+        let wrongTypeSend = ThurmSendTextCommand()
+        wrongTypeSend.directParameter = "echo nope\n"
+        wrongTypeSend.arguments = ["paneID": NSNumber(value: 123)]
+        _ = wrongTypeSend.performDefaultImplementation()
+        XCTAssertEqual(wrongTypeSend.scriptErrorNumber, NSArgumentsWrongScriptError)
+        XCTAssertEqual(rec.sentTexts.count, sentCountBefore)
+
+        let wrongTypeBool = ThurmNewTerminalCommand()
+        wrongTypeBool.arguments = ["newWindow": "not-a-bool"]
+        _ = wrongTypeBool.performDefaultImplementation()
+        XCTAssertEqual(wrongTypeBool.scriptErrorNumber, NSArgumentsWrongScriptError)
+
         let badCmd = ThurmSendTextCommand()
         badCmd.directParameter = "bad\0text"
         _ = badCmd.performDefaultImplementation()
-        XCTAssertNotEqual(badCmd.scriptErrorNumber, 0)
+        XCTAssertEqual(badCmd.scriptErrorNumber, NSArgumentsWrongScriptError)
         XCTAssertNotNil(badCmd.scriptErrorString)
+
+        // Operational / receiver errors map to NSReceiversCantHandleCommandScriptError, operationFailed -> NSInternalScriptError.
+        let missingPaneCmd = ThurmFocusPaneCommand()
+        missingPaneCmd.directParameter = "local:999"
+        _ = missingPaneCmd.performDefaultImplementation()
+        XCTAssertEqual(missingPaneCmd.scriptErrorNumber, NSReceiversCantHandleCommandScriptError)
+
+        let (failingOpenBridge, _) = makeStubBridge(openTabResult: { _, _ in nil })
+        ScriptingBridgeHandler.bridge = failingOpenBridge
+        let failedOpenCmd = ThurmNewTerminalCommand()
+        _ = failedOpenCmd.performDefaultImplementation()
+        XCTAssertEqual(failedOpenCmd.scriptErrorNumber, NSInternalScriptError)
     }
 
     // MARK: - App Intents
 
-    func testAppIntentsQueriesAndExecution() async throws {
+    func testAppIntentsQueriesLimitsAndSessionReadyWait() async throws {
         let dir = try makeTempDir(name: "intents")
         let (bridge, rec) = makeStubBridge()
         AppIntentsBridge.bridge = bridge
+        AppIntentsBridge.isSessionReady = { true }
 
         let workspaces = try await WorkspaceEntityQuery().suggestedEntities()
         XCTAssertEqual(workspaces.map(\.name), ["Main", "Devbox"])
@@ -501,11 +622,45 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertEqual(rec.ranActions.first?.name, "git.status")
 
         XCTAssertEqual(ThurmShortcutsProvider.appShortcuts.count, 5)
+
+        // Bound check: > 128 entities are capped at AppIntentsBridge.maxQueryResults (128).
+        let manyPanes = (1...160).map { idx in
+            AutomationPaneSnapshot(
+                key: PaneKey(localHost, UInt64(idx)),
+                title: "pane-\(idx)",
+                cwd: "/tmp",
+                isAlive: true,
+                active: idx == 1,
+                workspaceID: 1,
+                workspaceName: "Main",
+                windowID: 1
+            )
+        }
+        let (manyBridge, _) = makeStubBridge(panes: manyPanes)
+        AppIntentsBridge.bridge = manyBridge
+        let suggestedMany = try await PaneEntityQuery().suggestedEntities()
+        XCTAssertEqual(suggestedMany.count, AppIntentsBridge.maxQueryResults)
+        let fetchedMany = try await PaneEntityQuery().entities(for: (1...160).map { "local:\($0)" })
+        XCTAssertEqual(fetchedMany.count, AppIntentsBridge.maxQueryResults)
+
+        // Cold-launch wait flips from false -> true before timeout.
+        AppIntentsBridge.bridge = bridge
+        var becameReady = false
+        AppIntentsBridge.isSessionReady = { becameReady }
+        AppIntentsBridge.sessionWaitTimeout = .milliseconds(500)
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(30))
+            becameReady = true
+        }
+        let delayedIntent = FocusPaneIntent(pane: panes[1])
+        _ = try await delayedIntent.perform()
+        XCTAssertTrue(becameReady)
+        XCTAssertEqual(rec.focusedPanes.last, PaneKey("devbox", 42))
     }
 
-    // MARK: - Finder Services
+    // MARK: - Finder Services & Cold-Launch Queues
 
-    func testFinderServicesPasteboardExtractionAndBatchCap() throws {
+    func testFinderServicesPasteboardExtractionBatchCapAndColdLaunch() throws {
         let root = try makeTempDir(name: "finder")
         let folderA = root.appendingPathComponent("folderA", isDirectory: true)
         let folderB = root.appendingPathComponent("folderB", isDirectory: true)
@@ -538,18 +693,21 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertNotNil(err2)
         if case .success = res2 { XCTFail("Expected failure for missing path") }
 
-        // 3. Rejects non-file URLs and NUL paths.
+        // 3. Rejects non-file URLs, non-localhost file:// URLs, and NUL paths.
         let pboardBad = NSPasteboard.withUniqueName()
         defer { pboardBad.releaseGlobally() }
-        pboardBad.setPropertyList(["/tmp/bad\0dir", "relative/dir"], forType: NSPasteboard.PasteboardType("NSFilenamesPboardType"))
-        pboardBad.setString("https://example.com/not-a-file", forType: .fileURL)
+        pboardBad.setPropertyList(
+            ["/tmp/bad\0dir", "relative/dir"],
+            forType: NSPasteboard.PasteboardType("NSFilenamesPboardType")
+        )
+        pboardBad.setString("file://evil.example/tmp", forType: .fileURL)
 
         var err3: NSString?
         let res3 = provider.handleService(pboard: pboardBad, newWindow: false, error: &err3)
         XCTAssertNotNil(err3)
         if case .success = res3 { XCTFail("Expected failure for invalid URLs") }
 
-        // 4. Batch cap > 10 caps opened windows at 10.
+        // 4. Batch cap > 10 caps at 10 (1 new window on first folder + 9 tabs in that window).
         var manyDirs: [NSURL] = []
         for i in 0..<15 {
             let sub = root.appendingPathComponent("batch-\(i)", isDirectory: true)
@@ -564,22 +722,46 @@ final class PlatformIntegrationsTests: XCTestCase {
         let res4 = provider.handleService(pboard: pboardBatch, newWindow: true, error: &err4)
         XCTAssertNil(err4)
         XCTAssertEqual(try res4.get().count, 10)
-        XCTAssertEqual(rec.openedWindows.count, 10)
+        XCTAssertEqual(rec.openedWindows.count, 1)
+        XCTAssertEqual(rec.openedTabs.count, 2 + 9)
 
-        // 5. Cold launch queues instead of opening immediately.
-        var queued: [([String], Bool)] = []
-        let coldProvider = FinderServicesProvider(
-            bridge: bridge,
-            isSessionReady: { false },
-            enqueueColdLaunchOpen: { dirs, newWin in queued.append((dirs, newWin)) }
+        // 5. Candidate inspection cap (> 64 URLs) skips candidates beyond 64.
+        var candidateURLs: [URL] = []
+        for i in 0..<70 {
+            candidateURLs.append(root.appendingPathComponent("missing-\(i)"))
+        }
+        candidateURLs.append(folderA) // index 70, past maxPasteboardCandidates = 64
+        XCTAssertThrowsError(try bridge.resolveFinderDirectories(candidateURLs))
+
+        // 6. Cold-launch AppDelegate queues cap at 10 across multiple batches, Handoff stores last-wins payload, and drain runs them cleanly.
+        let delegate = AppDelegate()
+        delegate.isSessionReadyOverride = { false }
+        let batchA = (0..<7).map { "/tmp/cold-\($0)" }
+        let batchB = (7..<15).map { "/tmp/cold-\($0)" }
+        delegate.enqueuePendingFinderDirectories(batchA, newWindow: true)
+        delegate.enqueuePendingFinderDirectories(batchB, newWindow: false)
+        XCTAssertEqual(delegate.pendingFinderOpens.count, 10)
+        XCTAssertEqual(delegate.pendingFinderOpens.first?.newWindow, true)
+        XCTAssertEqual(delegate.pendingFinderOpens.dropFirst().filter(\.newWindow).count, 0)
+
+        let act1 = NSUserActivity(activityType: HandoffCoordinator.activityType)
+        act1.userInfo = ["host": "local", "pane": NSNumber(value: 1)]
+        let act2 = NSUserActivity(activityType: HandoffCoordinator.activityType)
+        act2.userInfo = ["host": "devbox", "pane": NSNumber(value: 42)]
+        XCTAssertTrue(delegate.application(NSApp, continue: act1, restorationHandler: { _ in }))
+        XCTAssertTrue(delegate.application(NSApp, continue: act2, restorationHandler: { _ in }))
+        XCTAssertEqual(delegate.pendingHandoffPayload, HandoffPayload(host: "devbox", pane: 42))
+
+        let (drainBridge, drainRec) = makeStubBridge(
+            localKind: { $0.hasPrefix("/tmp/cold-") ? .directory : nil }
         )
-        let pboardCold = NSPasteboard.withUniqueName()
-        defer { pboardCold.releaseGlobally() }
-        pboardCold.writeObjects([folderA as NSURL])
-        coldProvider.openWindowAtFolderInThurm(pboardCold, userData: nil, error: nil)
-        XCTAssertEqual(queued.count, 1)
-        XCTAssertEqual(queued.first?.0, [folderA.path])
-        XCTAssertEqual(queued.first?.1, true)
+        let drainCoordinator = HandoffCoordinator(bridge: drainBridge, isAppActive: { true })
+        delegate.drainPendingAutomationQueues(bridge: drainBridge, handoff: drainCoordinator)
+        XCTAssertTrue(delegate.pendingFinderOpens.isEmpty)
+        XCTAssertNil(delegate.pendingHandoffPayload)
+        XCTAssertEqual(drainRec.openedWindows.count, 1)
+        XCTAssertEqual(drainRec.openedTabs.count, 9)
+        XCTAssertEqual(drainRec.focusedPanes, [PaneKey("devbox", 42)])
     }
 
     // MARK: - Continuity Handoff (`com.thurm.view-pane`)
@@ -587,75 +769,84 @@ final class PlatformIntegrationsTests: XCTestCase {
     func testHandoffPayloadEncodeDecodeValidationAndPrivacyFlags() throws {
         XCTAssertEqual(HandoffCoordinator.activityType, "com.thurm.view-pane")
 
-        // Local payload round-trip + privacy flags + exact iOS wire keys.
+        // Local payload round-trip + privacy flags + exact iOS wire keys (no cwd/workspace in userInfo).
         let localPayload = try XCTUnwrap(HandoffPayload(
-            host: "Nikola’s MacBook Pro",
-            pane: 7,
-            workspace: "Coding",
-            cwd: "/Users/dev/project"
+            host: "Studio MacBook Pro",
+            pane: 7
         ))
         let localActivity = NSUserActivity(activityType: HandoffCoordinator.activityType)
-        localPayload.apply(to: localActivity, isLocalOrigin: true)
+        localPayload.apply(to: localActivity, isLocalOrigin: true, workspaceLabel: "Coding")
 
         XCTAssertTrue(localActivity.isEligibleForHandoff)
         XCTAssertFalse(localActivity.isEligibleForSearch)
         XCTAssertFalse(localActivity.isEligibleForPublicIndexing)
         XCTAssertEqual(localActivity.title, "Thurm — Coding")
         XCTAssertEqual(localActivity.requiredUserInfoKeys, Set(["host", "pane"]))
-        XCTAssertEqual(localActivity.userInfo?["host"] as? String, "Nikola’s MacBook Pro")
+        XCTAssertEqual(localActivity.userInfo?.keys.map { "\($0)" }.sorted(), ["host", "pane"])
+        XCTAssertNil(localActivity.userInfo?["cwd"])
+        XCTAssertNil(localActivity.userInfo?["workspace"])
+        XCTAssertEqual(localActivity.userInfo?["host"] as? String, "Studio MacBook Pro")
         XCTAssertEqual((localActivity.userInfo?["pane"] as? NSNumber)?.uint64Value, 7)
         XCTAssertEqual(
             localActivity.webpageURL?.absoluteString,
-            "https://thurm.sh/open?host=Nikola%E2%80%99s%20MacBook%20Pro&pane=7"
+            "https://thurm.sh/open?host=Studio%20MacBook%20Pro&pane=7"
         )
         XCTAssertEqual(HandoffPayload.decode(from: localActivity), localPayload)
 
-        // Remote payload never leaks remote hostname or cwd in activity title.
+        // Remote payload never leaks remote hostname in activity title.
         let remotePayload = try XCTUnwrap(HandoffPayload(
             host: "secret-prod-bastion",
-            pane: 42,
-            workspace: "Ops",
-            cwd: "/var/private/app"
+            pane: 42
         ))
         let remoteActivity = NSUserActivity(activityType: HandoffCoordinator.activityType)
-        remotePayload.apply(to: remoteActivity, isLocalOrigin: false)
+        remotePayload.apply(to: remoteActivity, isLocalOrigin: false, workspaceLabel: "Ops")
         XCTAssertEqual(remoteActivity.title, "Thurm")
         XCTAssertFalse(remoteActivity.isEligibleForPublicIndexing)
         XCTAssertEqual(remoteActivity.webpageURL?.absoluteString, "https://thurm.sh/open?host=secret-prod-bastion&pane=42")
         XCTAssertEqual(HandoffPayload.decode(from: remoteActivity), remotePayload)
 
-        // Interop with iOS `com.thurm.view-pane` without workspace/cwd, and webpageURL fallbacks.
-        let iosActivity = NSUserActivity(activityType: "com.thurm.view-pane")
-        iosActivity.userInfo = ["host": "devbox", "pane": NSNumber(value: 42)]
-        XCTAssertEqual(
-            HandoffPayload.decode(from: iosActivity),
-            HandoffPayload(host: "devbox", pane: 42, workspace: "", cwd: nil)
-        )
-
+        // Interop with webpageURL fallbacks (HTTPS & thurm://).
         let iosWebActivity = NSUserActivity(activityType: "com.thurm.view-pane")
         iosWebActivity.webpageURL = URL(string: "https://thurm.sh/open?host=local&pane=1")
         XCTAssertEqual(
             HandoffPayload.decode(from: iosWebActivity),
-            HandoffPayload(host: localHost, pane: 1, workspace: "", cwd: nil)
+            HandoffPayload(host: localHost, pane: 1)
         )
-
         XCTAssertEqual(
             HandoffPayload.decodeWebpageURL(URL(string: "thurm://open?host=devbox&pane=9")!),
-            HandoffPayload(host: "devbox", pane: 9, workspace: "", cwd: nil)
+            HandoffPayload(host: "devbox", pane: 9)
         )
         XCTAssertNil(HandoffPayload.decodeWebpageURL(URL(string: "https://evil.example/open?host=local&pane=1")!))
+        XCTAssertNil(HandoffPayload.decodeWebpageURL(URL(string: "https://thurm.sh/open?host=local&pane=1&cmd=ls")!))
+        XCTAssertNil(HandoffPayload.decodeWebpageURL(URL(string: "https://thurm.sh/open?host=&pane=1")!))
 
-        // Malformed / missing / oversized rejections.
+        // Large-float & integer edge cases (P0-3 regression tests).
+        XCTAssertEqual(HandoffPayload.parsePaneNumber(NSNumber(value: UInt64.max)), UInt64.max)
+        XCTAssertNil(HandoffPayload.parsePaneNumber(NSNumber(value: 1e20)))
+        XCTAssertNil(HandoffPayload.parsePaneNumber(NSNumber(value: Double(UInt64.max)))) // 2^64
+        XCTAssertNil(HandoffPayload.parsePaneNumber(NSNumber(value: Double.nan)))
+        XCTAssertNil(HandoffPayload.parsePaneNumber(NSNumber(value: Double.infinity)))
+        XCTAssertNil(HandoffPayload.parsePaneNumber(NSNumber(value: -1.0)))
+        XCTAssertNil(HandoffPayload.parsePaneNumber(NSNumber(value: 1.5)))
+        XCTAssertNil(HandoffPayload.parseExactInt(NSNumber(value: Double(Int.max)))) // 2^63
+        XCTAssertNil(HandoffPayload.parseExactInt(NSNumber(value: UInt64.max)))
+        XCTAssertEqual(HandoffPayload.parseExactInt(NSNumber(value: 1)), 1)
+
+        // Malformed / missing / empty / oversized rejections.
         let wrongType = NSUserActivity(activityType: "com.example.other")
         wrongType.userInfo = localActivity.userInfo
         XCTAssertNil(HandoffPayload.decode(from: wrongType))
 
+        let emptyHost = NSUserActivity(activityType: HandoffCoordinator.activityType)
+        emptyHost.userInfo = ["host": "", "pane": 1]
+        XCTAssertNil(HandoffPayload.decode(from: emptyHost))
+
         let badVersion = NSUserActivity(activityType: HandoffCoordinator.activityType)
-        badVersion.userInfo = ["version": 2, "host": "local", "pane": 1, "workspace": "Main"]
+        badVersion.userInfo = ["version": 2, "host": "local", "pane": 1]
         XCTAssertNil(HandoffPayload.decode(from: badVersion))
 
         let boolVersion = NSUserActivity(activityType: HandoffCoordinator.activityType)
-        boolVersion.userInfo = ["version": NSNumber(value: true), "host": "local", "pane": 1, "workspace": "Main"]
+        boolVersion.userInfo = ["version": NSNumber(value: true), "host": "local", "pane": 1]
         XCTAssertNil(HandoffPayload.decode(from: boolVersion))
 
         let boolPane = NSUserActivity(activityType: HandoffCoordinator.activityType)
@@ -666,28 +857,15 @@ final class PlatformIntegrationsTests: XCTestCase {
         negPane.userInfo = ["host": "local", "pane": -5]
         XCTAssertNil(HandoffPayload.decode(from: negPane))
 
-        let floatPane = NSUserActivity(activityType: HandoffCoordinator.activityType)
-        floatPane.userInfo = ["host": "local", "pane": 1.5]
-        XCTAssertNil(HandoffPayload.decode(from: floatPane))
-
         let oversizedHost = NSUserActivity(activityType: HandoffCoordinator.activityType)
         oversizedHost.userInfo = [
             "host": String(repeating: "h", count: 300),
             "pane": 1,
         ]
         XCTAssertNil(HandoffPayload.decode(from: oversizedHost))
-
-        let badCwd = NSUserActivity(activityType: HandoffCoordinator.activityType)
-        badCwd.userInfo = ["host": "local", "pane": 1, "cwd": "relative/path"]
-        XCTAssertNil(HandoffPayload.decode(from: badCwd))
-
-        let nulCwd = NSUserActivity(activityType: HandoffCoordinator.activityType)
-        nulCwd.userInfo = ["host": "local", "pane": 1, "cwd": "/tmp/\0x"]
-        XCTAssertNil(HandoffPayload.decode(from: nulCwd))
     }
 
     func testHandoffCoordinatorLifecycleAndRouting() throws {
-        let dir = try makeTempDir(name: "handoff")
         let (bridge, rec) = makeStubBridge()
         var active = true
         let coordinator = HandoffCoordinator(
@@ -695,21 +873,22 @@ final class PlatformIntegrationsTests: XCTestCase {
             isAppActive: { active },
             localHostNames: {
                 HandoffCoordinator.LocalHostNames(
-                    localizedName: "Nikola’s MacBook Pro",
-                    hostName: "nikolas-mbp.local"
+                    localizedName: "Studio MacBook Pro",
+                    hostName: "studio-mbp.local"
                 )
             }
         )
+        defer { coordinator.invalidate() }
 
         // Publishes Mac's localizedName for local panes so iOS matches the paired Mac.
         coordinator.refreshFromSession()
-        XCTAssertEqual(coordinator.currentPayload?.host, "Nikola’s MacBook Pro")
+        XCTAssertEqual(coordinator.currentPayload?.host, "Studio MacBook Pro")
         XCTAssertEqual(coordinator.currentPayload?.pane, 1)
         XCTAssertEqual(coordinator.currentActivity?.activityType, "com.thurm.view-pane")
         XCTAssertEqual(coordinator.currentActivity?.isEligibleForHandoff, true)
         XCTAssertEqual(
             coordinator.currentActivity?.webpageURL?.absoluteString,
-            "https://thurm.sh/open?host=Nikola%E2%80%99s%20MacBook%20Pro&pane=1"
+            "https://thurm.sh/open?host=Studio%20MacBook%20Pro&pane=1"
         )
 
         coordinator.resignActive()
@@ -727,26 +906,53 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertNil(coordinator.currentActivity)
         XCTAssertNil(coordinator.currentPayload)
 
+        // Dead active pane or disconnected host invalidates activity (P1-8).
+        let deadActive = AutomationPaneSnapshot(
+            key: PaneKey(localHost, 1),
+            title: "exited",
+            cwd: "/tmp",
+            isAlive: false,
+            active: true,
+            workspaceID: 1,
+            workspaceName: "Main",
+            windowID: 100
+        )
+        let (deadBridge, _) = makeStubBridge(panes: [deadActive])
+        coordinator.bridge = deadBridge
+        coordinator.publish(HandoffPayload(host: "Studio MacBook Pro", pane: 1)!)
+        XCTAssertNotNil(coordinator.currentActivity)
+        coordinator.refreshFromSession()
+        XCTAssertNil(coordinator.currentActivity)
+
+        let (disconnectedBridge, _) = makeStubBridge(connectedHosts: [])
+        coordinator.bridge = disconnectedBridge
+        coordinator.publish(HandoffPayload(host: "Studio MacBook Pro", pane: 1)!)
+        XCTAssertNotNil(coordinator.currentActivity)
+        coordinator.refreshFromSession()
+        XCTAssertNil(coordinator.currentActivity)
+
+        coordinator.bridge = bridge
+
         // Incoming matching remote pane focuses existing pane.
         let matchingRemote = NSUserActivity(activityType: "com.thurm.view-pane")
         matchingRemote.userInfo = ["host": "devbox", "pane": NSNumber(value: 42)]
         XCTAssertTrue(coordinator.handleIncoming(matchingRemote))
         XCTAssertEqual(rec.focusedPanes, [PaneKey("devbox", 42)])
 
-        // Incoming Mac localizedName, hostName (with or without `.local`, case-insensitive), and empty host all resolve to localHost.
-        for localName in ["Nikola’s MacBook Pro", "nikola’s macbook pro", "NIKOLAS-MBP.LOCAL", "nikolas-mbp", ""] {
+        // Incoming Mac localizedName and hostName (with or without `.local`, case-insensitive) resolve to localHost; empty fails closed.
+        for localName in ["Studio MacBook Pro", "studio macbook pro", "STUDIO-MBP.LOCAL", "studio-mbp", "local"] {
             rec.focusedPanes.removeAll()
             let localIncoming = NSUserActivity(activityType: "com.thurm.view-pane")
             localIncoming.userInfo = ["host": localName, "pane": NSNumber(value: 1)]
             XCTAssertTrue(coordinator.handleIncoming(localIncoming), "Expected local resolution for host '\(localName)'")
             XCTAssertEqual(rec.focusedPanes, [PaneKey(localHost, 1)])
         }
+        XCTAssertNil(coordinator.resolveIncomingHost(""))
 
-        // Incoming local pane with unknown id falls back to local cwd.
+        // Incoming local pane with unknown id opens a local tab cleanly.
         let localFallback = NSUserActivity(activityType: "com.thurm.view-pane")
-        localFallback.userInfo = ["host": "nikolas-mbp", "pane": NSNumber(value: 9999), "cwd": dir.path]
+        localFallback.userInfo = ["host": "studio-mbp", "pane": NSNumber(value: 9999)]
         XCTAssertTrue(coordinator.handleIncoming(localFallback))
-        XCTAssertEqual(rec.openedTabs.last?.directory, dir.path)
         XCTAssertEqual(rec.openedTabs.last?.host, localHost)
 
         // Unknown remote host fails closed.

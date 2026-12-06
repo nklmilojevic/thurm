@@ -7,15 +7,6 @@ import Foundation
 enum ScriptingBridgeHandler {
     static var bridge: AutomationBridge = .shared
 
-    static let handledKeys: Set<String> = [
-        "scriptingTerminalWindows",
-        "scriptingWorkspaces",
-        "scriptingPanes",
-        "scriptingRemoteHosts",
-        "scriptingActivePane",
-        "scriptingCurrentWorkspace",
-    ]
-
     nonisolated static func handlesKey(_ key: String) -> Bool {
         switch key {
         case "scriptingTerminalWindows",
@@ -74,6 +65,59 @@ private func withMainActor<T: Sendable>(_ body: @Sendable @MainActor () -> T) ->
 
 private func applicationScriptClassDescription() -> NSScriptClassDescription? {
     NSScriptClassDescription(for: NSApplication.self)
+}
+
+private func optionalStringArg(_ key: String, in args: [String: Any]?) throws -> String? {
+    guard let raw = args?[key], !(raw is NSNull) else { return nil }
+    guard let value = raw as? String else {
+        throw AutomationError.invalidArguments("Expected string for '\(key)'")
+    }
+    return value
+}
+
+private func optionalBoolArg(_ key: String, in args: [String: Any]?) throws -> Bool? {
+    guard let raw = args?[key], !(raw is NSNull) else { return nil }
+    if let num = raw as? NSNumber {
+        if CFGetTypeID(num) == CFBooleanGetTypeID() {
+            return num.boolValue
+        }
+        if !CFNumberIsFloatType(num), num.intValue == 0 || num.intValue == 1 {
+            return num.boolValue
+        }
+    }
+    throw AutomationError.invalidArguments("Expected boolean for '\(key)'")
+}
+
+private func scriptErrorNumber(for error: Error) -> Int {
+    guard let err = error as? AutomationError else {
+        return NSInternalScriptError
+    }
+    switch err {
+    case .invalidPath,
+         .invalidDirectory,
+         .invalidHost,
+         .invalidPaneIdentifier,
+         .invalidText,
+         .textTooLarge,
+         .invalidAction,
+         .invalidArguments,
+         .batchEmpty:
+        return NSArgumentsWrongScriptError
+    case .unknownHost,
+         .hostNotConnected,
+         .paneNotFound,
+         .paneNotAlive,
+         .workspaceNotFound,
+         .actionNotFound:
+        return NSReceiversCantHandleCommandScriptError
+    case .operationFailed:
+        return NSInternalScriptError
+    }
+}
+
+private func applyScriptError(_ error: Error, to command: NSScriptCommand) {
+    command.scriptErrorNumber = scriptErrorNumber(for: error)
+    command.scriptErrorString = error.localizedDescription
 }
 
 // MARK: - Scripting Object Models
@@ -144,6 +188,7 @@ final class ThurmScriptingPane: NSObject, @unchecked Sendable {
     }
 
     @objc var uniqueID: String { snapshot.id }
+    @objc var name: String { snapshot.title }
     @objc var title: String { snapshot.title }
     @objc var hostName: String { snapshot.host }
     @objc var workingDirectory: String { snapshot.cwd ?? "" }
@@ -219,9 +264,17 @@ extension AppDelegate {
 final class ThurmNewTerminalCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
         let args = evaluatedArguments ?? arguments
-        let directory = args?["directory"] as? String
-        let host = args?["host"] as? String
-        let newWindow = (args?["newWindow"] as? NSNumber)?.boolValue ?? false
+        let directory: String?
+        let host: String?
+        let newWindow: Bool
+        do {
+            directory = try optionalStringArg("directory", in: args)
+            host = try optionalStringArg("host", in: args)
+            newWindow = try optionalBoolArg("newWindow", in: args) ?? false
+        } catch {
+            applyScriptError(error, to: self)
+            return nil
+        }
         let outcome: Result<ThurmScriptingPane?, Error> = withMainActor {
             do {
                 let pane = try ScriptingBridgeHandler.bridge.openTerminal(
@@ -239,8 +292,7 @@ final class ThurmNewTerminalCommand: NSScriptCommand {
         case .success(let pane):
             return pane
         case .failure(let error):
-            scriptErrorNumber = NSArgumentsWrongScriptError
-            scriptErrorString = error.localizedDescription
+            applyScriptError(error, to: self)
             return nil
         }
     }
@@ -263,9 +315,8 @@ final class ThurmSplitPaneCommand: NSScriptCommand {
 
     override func performDefaultImplementation() -> Any? {
         let args = evaluatedArguments ?? arguments
-        let rawDirection = args?["direction"]
         let direction: SplitDirName
-        if let rawDirection {
+        if let rawDirection = args?["direction"], !(rawDirection is NSNull) {
             guard let parsed = Self.parseSplitDirection(rawDirection) else {
                 scriptErrorNumber = NSArgumentsWrongScriptError
                 scriptErrorString = "Invalid split direction; expected right or down"
@@ -275,8 +326,15 @@ final class ThurmSplitPaneCommand: NSScriptCommand {
         } else {
             direction = .right
         }
-        let directory = args?["directory"] as? String
-        let paneID = args?["paneID"] as? String
+        let directory: String?
+        let paneID: String?
+        do {
+            directory = try optionalStringArg("directory", in: args)
+            paneID = try optionalStringArg("paneID", in: args)
+        } catch {
+            applyScriptError(error, to: self)
+            return nil
+        }
 
         let outcome: Result<ThurmScriptingPane?, Error> = withMainActor {
             do {
@@ -295,8 +353,7 @@ final class ThurmSplitPaneCommand: NSScriptCommand {
         case .success(let pane):
             return pane
         case .failure(let error):
-            scriptErrorNumber = NSArgumentsWrongScriptError
-            scriptErrorString = error.localizedDescription
+            applyScriptError(error, to: self)
             return nil
         }
     }
@@ -310,17 +367,16 @@ final class ThurmFocusPaneCommand: NSScriptCommand {
             scriptErrorString = "Expected pane identifier"
             return nil
         }
-        let errorMsg: String? = withMainActor {
+        let error: Error? = withMainActor {
             do {
                 try ScriptingBridgeHandler.bridge.focusPane(identifiedBy: paneID, activate: true)
                 return nil
             } catch {
-                return error.localizedDescription
+                return error
             }
         }
-        if let errorMsg {
-            scriptErrorNumber = NSArgumentsWrongScriptError
-            scriptErrorString = errorMsg
+        if let error {
+            applyScriptError(error, to: self)
         }
         return nil
     }
@@ -334,18 +390,24 @@ final class ThurmSendTextCommand: NSScriptCommand {
             scriptErrorString = "Expected text string"
             return nil
         }
-        let paneID = (evaluatedArguments ?? arguments)?["paneID"] as? String
-        let errorMsg: String? = withMainActor {
+        let args = evaluatedArguments ?? arguments
+        let paneID: String?
+        do {
+            paneID = try optionalStringArg("paneID", in: args)
+        } catch {
+            applyScriptError(error, to: self)
+            return nil
+        }
+        let error: Error? = withMainActor {
             do {
                 try ScriptingBridgeHandler.bridge.sendText(text, toPane: paneID)
                 return nil
             } catch {
-                return error.localizedDescription
+                return error
             }
         }
-        if let errorMsg {
-            scriptErrorNumber = NSArgumentsWrongScriptError
-            scriptErrorString = errorMsg
+        if let error {
+            applyScriptError(error, to: self)
         }
         return nil
     }
@@ -359,17 +421,16 @@ final class ThurmSwitchWorkspaceCommand: NSScriptCommand {
             scriptErrorString = "Expected workspace name"
             return nil
         }
-        let errorMsg: String? = withMainActor {
+        let error: Error? = withMainActor {
             do {
                 try ScriptingBridgeHandler.bridge.switchWorkspace(named: name, activate: true)
                 return nil
             } catch {
-                return error.localizedDescription
+                return error
             }
         }
-        if let errorMsg {
-            scriptErrorNumber = NSArgumentsWrongScriptError
-            scriptErrorString = errorMsg
+        if let error {
+            applyScriptError(error, to: self)
         }
         return nil
     }
@@ -383,18 +444,24 @@ final class ThurmPerformActionCommand: NSScriptCommand {
             scriptErrorString = "Expected action name"
             return nil
         }
-        let host = (evaluatedArguments ?? arguments)?["host"] as? String
-        let errorMsg: String? = withMainActor {
+        let args = evaluatedArguments ?? arguments
+        let host: String?
+        do {
+            host = try optionalStringArg("host", in: args)
+        } catch {
+            applyScriptError(error, to: self)
+            return nil
+        }
+        let error: Error? = withMainActor {
             do {
                 try ScriptingBridgeHandler.bridge.performAction(named: name, onHost: host)
                 return nil
             } catch {
-                return error.localizedDescription
+                return error
             }
         }
-        if let errorMsg {
-            scriptErrorNumber = NSArgumentsWrongScriptError
-            scriptErrorString = errorMsg
+        if let error {
+            applyScriptError(error, to: self)
         }
         return nil
     }

@@ -137,6 +137,9 @@ cd "$HERE"
 SWIFT_BUILD_FLAGS=()
 if [[ -n "${THURM_SWIFT_BUILD_SYSTEM:-}" ]]; then
     SWIFT_BUILD_FLAGS+=(--build-system "$THURM_SWIFT_BUILD_SYSTEM")
+    if [[ "$THURM_SWIFT_BUILD_SYSTEM" == "native" ]]; then
+        SWIFT_BUILD_FLAGS+=(-Xswiftc -emit-const-values)
+    fi
 fi
 
 swift_release() {
@@ -192,6 +195,33 @@ for f in "$APP/Contents/MacOS/Thurm" "$DAEMON_BIN" \
 done
 cp "$HERE/Resources/Info.plist" "$APP/Contents/Info.plist"
 cp "$HERE/Resources/Thurm.sdef" "$APP/Contents/Resources/Thurm.sdef"
+
+# App Intents metadata for Shortcuts / Siri / Spotlight discovery.
+APPINTENTS_WORK="$(mktemp -d "$HERE/build/appintents.XXXXXX")"
+trap 'rm -rf "$APPINTENTS_WORK"' EXIT
+ls -1 "$HERE/Sources/Thurm/"*.swift > "$APPINTENTS_WORK/sources.list"
+find "$HERE/.build" \( -path '*/Release/Thurm*.build/*.swiftconstvalues' -o -path '*/release/Thurm.build/*.swiftconstvalues' \) -type f > "$APPINTENTS_WORK/constvals.list"
+[[ -s "$APPINTENTS_WORK/constvals.list" ]] || die "no .swiftconstvalues found for App Intents metadata"
+SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+TOOLCHAIN_DIR="$(cd "$(dirname "$(xcrun --find swiftc)")/../.." && pwd)"
+XCODE_VER="$(xcodebuild -version | awk '/Build version/ { print $3 }')"
+[[ -n "$XCODE_VER" ]] || XCODE_VER="17A0"
+xcrun appintentsmetadataprocessor \
+    --output "$APP/Contents/Resources" \
+    --toolchain-dir "$TOOLCHAIN_DIR" \
+    --module-name Thurm \
+    --sdk-root "$SDK_PATH" \
+    --xcode-version "$XCODE_VER" \
+    --platform-family macOS \
+    --deployment-target 14.0 \
+    --target-triple arm64-apple-macosx14.0 \
+    --source-file-list "$APPINTENTS_WORK/sources.list" \
+    --swift-const-vals-list "$APPINTENTS_WORK/constvals.list" \
+    --force
+rm -rf "$APPINTENTS_WORK"
+trap - EXIT
+[[ -f "$APP/Contents/Resources/Metadata.appintents/extract.actionsdata" ]] \
+    || die "missing Metadata.appintents/extract.actionsdata in $APP/Contents/Resources"
 plist() { /usr/libexec/PlistBuddy -c "$1" "$APP/Contents/Info.plist"; }
 plist "Set :CFBundleShortVersionString $VERSION"
 plist "Set :CFBundleVersion $BUILD_NUMBER"

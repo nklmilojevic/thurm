@@ -5,7 +5,27 @@ import Foundation
 
 @MainActor
 enum AppIntentsBridge {
+    nonisolated static let maxQueryResults = 128
+
     static var bridge: AutomationBridge = .shared
+    static var isSessionReady: @MainActor () -> Bool = { SessionManager.shared.sessionReady }
+    static var sessionWaitTimeout: Duration = .seconds(3)
+
+    static func awaitSessionReady(
+        timeout: Duration? = nil,
+        pollInterval: Duration = .milliseconds(50)
+    ) async {
+        let limit = timeout ?? sessionWaitTimeout
+        if isSessionReady() { return }
+        guard limit > .zero else { return }
+        let deadline = ContinuousClock.now + limit
+        while !isSessionReady(), ContinuousClock.now < deadline {
+            let remaining = deadline - ContinuousClock.now
+            let step = remaining < pollInterval ? remaining : pollInterval
+            if step <= .zero { break }
+            try? await Task.sleep(for: step)
+        }
+    }
 }
 
 // MARK: - Entities
@@ -49,18 +69,22 @@ struct WorkspaceEntity: AppEntity, Sendable, Hashable {
 
 struct WorkspaceEntityQuery: EntityQuery, Sendable {
     func entities(for identifiers: [WorkspaceEntity.ID]) async throws -> [WorkspaceEntity] {
-        let wanted = Set(identifiers)
+        let wanted = Set(identifiers.prefix(AppIntentsBridge.maxQueryResults))
         return await MainActor.run {
-            AppIntentsBridge.bridge.listWorkspaces()
+            let matched = AppIntentsBridge.bridge.listWorkspaces()
                 .map(WorkspaceEntity.init(snapshot:))
                 .filter { wanted.contains($0.id) || wanted.contains($0.name) }
+            return Array(matched.prefix(AppIntentsBridge.maxQueryResults))
         }
     }
 
     func suggestedEntities() async throws -> [WorkspaceEntity] {
         await MainActor.run {
-            AppIntentsBridge.bridge.listWorkspaces()
-                .map(WorkspaceEntity.init(snapshot:))
+            Array(
+                AppIntentsBridge.bridge.listWorkspaces()
+                    .prefix(AppIntentsBridge.maxQueryResults)
+                    .map(WorkspaceEntity.init(snapshot:))
+            )
         }
     }
 }
@@ -100,18 +124,22 @@ struct RemoteHostEntity: AppEntity, Sendable, Hashable {
 
 struct RemoteHostEntityQuery: EntityQuery, Sendable {
     func entities(for identifiers: [RemoteHostEntity.ID]) async throws -> [RemoteHostEntity] {
-        let wanted = Set(identifiers)
+        let wanted = Set(identifiers.prefix(AppIntentsBridge.maxQueryResults))
         return await MainActor.run {
-            AppIntentsBridge.bridge.listRemoteHosts()
+            let matched = AppIntentsBridge.bridge.listRemoteHosts()
                 .map(RemoteHostEntity.init(snapshot:))
                 .filter { wanted.contains($0.id) }
+            return Array(matched.prefix(AppIntentsBridge.maxQueryResults))
         }
     }
 
     func suggestedEntities() async throws -> [RemoteHostEntity] {
         await MainActor.run {
-            AppIntentsBridge.bridge.listRemoteHosts()
-                .map(RemoteHostEntity.init(snapshot:))
+            Array(
+                AppIntentsBridge.bridge.listRemoteHosts()
+                    .prefix(AppIntentsBridge.maxQueryResults)
+                    .map(RemoteHostEntity.init(snapshot:))
+            )
         }
     }
 }
@@ -155,18 +183,22 @@ struct PaneEntity: AppEntity, Sendable, Hashable {
 
 struct PaneEntityQuery: EntityQuery, Sendable {
     func entities(for identifiers: [PaneEntity.ID]) async throws -> [PaneEntity] {
-        let wanted = Set(identifiers)
+        let wanted = Set(identifiers.prefix(AppIntentsBridge.maxQueryResults))
         return await MainActor.run {
-            AppIntentsBridge.bridge.listPanes()
+            let matched = AppIntentsBridge.bridge.listPanes()
                 .map(PaneEntity.init(snapshot:))
                 .filter { wanted.contains($0.id) }
+            return Array(matched.prefix(AppIntentsBridge.maxQueryResults))
         }
     }
 
     func suggestedEntities() async throws -> [PaneEntity] {
         await MainActor.run {
-            AppIntentsBridge.bridge.listPanes()
-                .map(PaneEntity.init(snapshot:))
+            Array(
+                AppIntentsBridge.bridge.listPanes()
+                    .prefix(AppIntentsBridge.maxQueryResults)
+                    .map(PaneEntity.init(snapshot:))
+            )
         }
     }
 }
@@ -209,18 +241,22 @@ struct ThurmActionEntity: AppEntity, Sendable, Hashable {
 
 struct ThurmActionEntityQuery: EntityQuery, Sendable {
     func entities(for identifiers: [ThurmActionEntity.ID]) async throws -> [ThurmActionEntity] {
-        let wanted = Set(identifiers)
+        let wanted = Set(identifiers.prefix(AppIntentsBridge.maxQueryResults))
         return await MainActor.run {
-            AppIntentsBridge.bridge.listActions()
+            let matched = AppIntentsBridge.bridge.listActions()
                 .map(ThurmActionEntity.init(snapshot:))
                 .filter { wanted.contains($0.id) || wanted.contains($0.name) }
+            return Array(matched.prefix(AppIntentsBridge.maxQueryResults))
         }
     }
 
     func suggestedEntities() async throws -> [ThurmActionEntity] {
         await MainActor.run {
-            AppIntentsBridge.bridge.listActions()
-                .map(ThurmActionEntity.init(snapshot:))
+            Array(
+                AppIntentsBridge.bridge.listActions()
+                    .prefix(AppIntentsBridge.maxQueryResults)
+                    .map(ThurmActionEntity.init(snapshot:))
+            )
         }
     }
 }
@@ -232,7 +268,7 @@ struct OpenDirectoryInThurmIntent: AppIntent, Sendable {
     static let description = IntentDescription("Opens a new Thurm tab or window in the selected folder.")
     static let openAppWhenRun: Bool = true
 
-    @Parameter(title: "Folder")
+    @Parameter(title: "Folder", supportedTypeIdentifiers: ["public.folder", "public.item"])
     var directory: IntentFile
 
     @Parameter(title: "Open in New Window", default: false)
@@ -249,6 +285,7 @@ struct OpenDirectoryInThurmIntent: AppIntent, Sendable {
         guard let url = directory.fileURL else {
             throw AutomationError.invalidPath("Folder has no local file URL")
         }
+        await AppIntentsBridge.awaitSessionReady()
         try await MainActor.run {
             _ = try AppIntentsBridge.bridge.openFinderURLs(
                 [url],
@@ -276,6 +313,7 @@ struct SwitchWorkspaceIntent: AppIntent, Sendable {
 
     func perform() async throws -> some IntentResult {
         let name = workspace.name
+        await AppIntentsBridge.awaitSessionReady()
         try await MainActor.run {
             try AppIntentsBridge.bridge.switchWorkspace(named: name, activate: true)
         }
@@ -304,6 +342,7 @@ struct ConnectRemoteHostIntent: AppIntent, Sendable {
     func perform() async throws -> some IntentResult {
         let hostName = host.name
         let createTab = openNewTab
+        await AppIntentsBridge.awaitSessionReady()
         try await MainActor.run {
             try AppIntentsBridge.bridge.connectRemoteHost(
                 named: hostName,
@@ -331,6 +370,7 @@ struct FocusPaneIntent: AppIntent, Sendable {
 
     func perform() async throws -> some IntentResult {
         let paneID = pane.id
+        await AppIntentsBridge.awaitSessionReady()
         try await MainActor.run {
             try AppIntentsBridge.bridge.focusPane(identifiedBy: paneID, activate: true)
         }
@@ -359,6 +399,7 @@ struct RunThurmActionIntent: AppIntent, Sendable {
     func perform() async throws -> some IntentResult {
         let name = action.name
         let host = action.host
+        await AppIntentsBridge.awaitSessionReady()
         try await MainActor.run {
             try AppIntentsBridge.bridge.performAction(named: name, onHost: host)
         }
