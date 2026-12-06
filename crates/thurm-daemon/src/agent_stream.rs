@@ -1779,9 +1779,45 @@ impl AgentStream {
                             .unwrap_or("")
                             .to_owned();
                         let name = self.tool_names.get(&call_id).cloned();
-                        let raw = extract_tool_result_text(payload.get("output"));
+                        let mut result_images = Vec::new();
+                        let parsed_output_array = payload
+                            .get("output")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| s.starts_with('['))
+                            .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                        let output_array = payload
+                            .get("output")
+                            .and_then(Value::as_array)
+                            .or_else(|| parsed_output_array.as_ref().and_then(Value::as_array));
+                        if let Some(blocks) = output_array {
+                            for block in blocks {
+                                if matches!(
+                                    block.get("type").and_then(Value::as_str),
+                                    Some("input_image" | "output_image" | "image" | "file")
+                                ) && let Some(media) = extract_media_from_block(
+                                    block,
+                                    cwd,
+                                    Some(origin),
+                                    &mut self.media_store,
+                                ) {
+                                    push_unique_media_ref(&mut result_images, media);
+                                }
+                            }
+                        }
+                        let raw = match parsed_output_array.as_ref() {
+                            Some(val @ Value::Array(_)) => {
+                                let extracted = extract_tool_result_text(Some(val));
+                                if extracted.is_empty() {
+                                    extract_tool_result_text(payload.get("output"))
+                                } else {
+                                    extracted
+                                }
+                            }
+                            _ => extract_tool_result_text(payload.get("output")),
+                        };
                         let (output, truncated) = truncate_str(raw.trim(), MAX_RESULT_BYTES);
-                        self.push_kind(
+                        self.push_item(
                             ts,
                             AgentItemKind::ToolResult {
                                 call_id,
@@ -1790,6 +1826,8 @@ impl AgentStream {
                                 is_error: false,
                                 truncated,
                             },
+                            result_images,
+                            None,
                             added,
                         );
                     }
@@ -3751,14 +3789,34 @@ fn extract_markdown_images(
 
     let bytes = non_fenced.as_bytes();
     let mut i = 0usize;
-    let mut in_inline_code = false;
     while i < bytes.len() {
         if bytes[i] == b'`' {
-            in_inline_code = !in_inline_code;
-            i += 1;
+            let mut run_end = i;
+            while run_end < bytes.len() && bytes[run_end] == b'`' {
+                run_end += 1;
+            }
+            let tick_len = run_end - i;
+            let mut k = run_end;
+            let mut closed_at = None;
+            while k < bytes.len() && bytes[k] != b'\n' {
+                if bytes[k] == b'`' {
+                    let mut close_end = k;
+                    while close_end < bytes.len() && bytes[close_end] == b'`' {
+                        close_end += 1;
+                    }
+                    if close_end - k == tick_len {
+                        closed_at = Some(close_end);
+                        break;
+                    }
+                    k = close_end;
+                } else {
+                    k += 1;
+                }
+            }
+            i = closed_at.unwrap_or(run_end);
             continue;
         }
-        if !in_inline_code && i + 1 < bytes.len() && bytes[i] == b'!' && bytes[i + 1] == b'[' {
+        if i + 1 < bytes.len() && bytes[i] == b'!' && bytes[i + 1] == b'[' {
             let Some(close_bracket_rel) = non_fenced[i + 2..].find(']') else {
                 i += 2;
                 continue;
@@ -5322,5 +5380,113 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn extract_markdown_images_handles_multitick_and_unclosed_backticks() {
+        let dir = std::env::temp_dir().join(format!("thurm-stream-mdticks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_str().unwrap();
+
+        let mut store = AgentMediaStore::default();
+        let mut out = Vec::new();
+        let md = "Skip ``![ignored](a.png)`` and keep scanning after unclosed ` here: ![valid](b.png)\nAlso skip ``![with `tick`](c.png)``\n";
+        extract_markdown_images(md, Some(cwd), &mut store, &mut out);
+
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            &out[0],
+            AgentMediaRef::Path { path, alt, .. }
+            if path.ends_with("/b.png") && alt.as_deref() == Some("valid")
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_tool_call_output_extracts_raw_and_json_array_image_blocks() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!("thurm-stream-cxout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_str().unwrap();
+
+        let png = minimal_png_2x3();
+        let jpeg = minimal_jpeg_7x9();
+        let b64_png = base64::engine::general_purpose::STANDARD.encode(&png);
+        let b64_jpeg = base64::engine::general_purpose::STANDARD.encode(&jpeg);
+
+        let path = dir.join("codex-tool-out.jsonl");
+        let encoded_output = serde_json::json!([
+            {"type": "input_text", "text": "screenshot captured"},
+            {"type": "input_image", "image_url": format!("data:image/jpeg;base64,{b64_jpeg}")}
+        ])
+        .to_string();
+        append(
+            &path,
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "call_arr",
+                        "output": [
+                            {"type": "output_text", "text": "rendered"},
+                            {"type": "output_image", "image_url": format!("data:image/png;base64,{b64_png}")}
+                        ]
+                    }
+                }),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "call_id": "call_str",
+                        "output": encoded_output
+                    }
+                }),
+            ),
+        );
+
+        let mut stream = AgentStream::new();
+        let d = stream
+            .sync_v2(
+                7,
+                Some(TranscriptSource {
+                    agent_kind: "codex".into(),
+                    session_id: Some("cx-out".into()),
+                    path: path.clone(),
+                }),
+                Some(cwd),
+            )
+            .unwrap();
+        assert_eq!(d.items.len(), 2);
+
+        assert!(matches!(
+            &d.items[0].kind,
+            AgentItemKind::ToolResult { call_id, output, .. }
+            if call_id == "call_arr" && output == "rendered"
+        ));
+        assert_eq!(d.items[0].attachments.len(), 1);
+        assert!(matches!(
+            &d.items[0].attachments[0],
+            AgentMediaRef::Inline { mime, width: Some(2), height: Some(3), .. }
+            if mime == "image/png"
+        ));
+
+        assert!(matches!(
+            &d.items[1].kind,
+            AgentItemKind::ToolResult { call_id, output, .. }
+            if call_id == "call_str" && output == "screenshot captured"
+        ));
+        assert_eq!(d.items[1].attachments.len(), 1);
+        assert!(matches!(
+            &d.items[1].attachments[0],
+            AgentMediaRef::Inline { mime, width: Some(7), height: Some(9), .. }
+            if mime == "image/jpeg"
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
