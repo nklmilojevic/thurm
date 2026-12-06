@@ -565,6 +565,19 @@ private struct DetailPane: View {
                         ConnectOtherDevicesCard(store: store)
                     }
                 }
+            } else if let wireguardItem = items.first(where: { $0.key == "wireguard" }) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if formGroup.title != nil || !store.query.isEmpty {
+                        SearchableSectionHeader(
+                            title: formGroup.title ?? "WireGuard",
+                            group: formGroup.group,
+                            store: store
+                        )
+                        .padding(.leading, 4)
+                    }
+                    WireGuardSettingsView(item: wireguardItem, store: store)
+                        .id(wireguardItem.key)
+                }
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     if formGroup.title != nil || !store.query.isEmpty {
