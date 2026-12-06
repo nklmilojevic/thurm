@@ -18,12 +18,28 @@ pub const WG_DEFAULT_KEEPALIVE_SECS: u16 = 25;
 /// Maximum number of local interface addresses per WireGuard profile.
 pub const WG_MAX_INTERFACE_ADDRESSES: usize = 8;
 
+/// Maximum accepted `wg-quick` `.conf` document size (64 KiB).
+pub const WG_MAX_CONF_BYTES: usize = 64 * 1024;
+
+/// Maximum number of `AllowedIPs` CIDRs per WireGuard profile.
+pub const WG_MAX_ALLOWED_IPS: usize = 256;
+
+/// Sentinel emitted in redacted views; never accepted as a literal key value.
+pub const WG_REDACTED_SENTINEL: &str = "[REDACTED]";
+
 fn zeroize_bytes(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
         // SAFETY: `bytes` is exclusively borrowed; volatile write prevents dead-store elimination.
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn zeroize_string(s: &mut String) {
+    // SAFETY: overwriting UTF-8 bytes with ASCII NUL (0x00) preserves valid UTF-8.
+    let bytes = unsafe { s.as_bytes_mut() };
+    zeroize_bytes(bytes);
+    s.clear();
 }
 
 /// Secret string zeroized on drop and redacted in `Debug`, `Display`, and `Serialize`.
@@ -233,6 +249,11 @@ pub fn validate_wireguard_profile(name: &str, wg: &WireGuardConfig) -> Result<()
                 "wireguard.{name}.allowed_ips must contain at least one CIDR"
             ));
         }
+        if ips.len() > WG_MAX_ALLOWED_IPS {
+            return Err(format!(
+                "wireguard.{name}.allowed_ips exceeds maximum of {WG_MAX_ALLOWED_IPS} entries"
+            ));
+        }
         for ip in ips {
             if ip.contains('\0') {
                 return Err(format!(
@@ -432,4 +453,290 @@ fn validate_hostname(host: &str, label: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Parse and validate a standard `wg-quick` `.conf` document (`[Interface]` + `[Peer]`) into a
+/// [`WireGuardConfig`], without reading any files on disk.
+///
+/// Mirrors `thurm-wg`'s `.conf` grammar: accepts `#` and `;` comments, optional `MTU` (clamped
+/// to `1280..=1420`, rejecting `0`), optional `DNS` / `ListenPort` (validated and ignored),
+/// multiple `Address` and `AllowedIPs` lines, and `PersistentKeepalive` (`off` or `0` maps to
+/// `Some(0)` so disabling keepalive is preserved over `WireGuardConfig`'s default of 25s).
+/// Never embeds private or preshared key bytes in error messages.
+pub fn parse_wg_quick_conf(contents: &str) -> Result<WireGuardConfig, String> {
+    let input = contents.strip_prefix('\u{feff}').unwrap_or(contents);
+    if input.len() > WG_MAX_CONF_BYTES {
+        return Err(format!(
+            "WireGuard config exceeds {WG_MAX_CONF_BYTES} bytes"
+        ));
+    }
+    if input.contains('\0') {
+        return Err("WireGuard config must not contain NUL bytes".to_owned());
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        Interface,
+        Peer,
+    }
+
+    let mut section: Option<Section> = None;
+    let mut seen_interface = false;
+    let mut seen_peer = false;
+
+    let mut private_key: Option<RedactedSecret> = None;
+    let mut addresses: Vec<String> = Vec::new();
+    let mut mtu: Option<u16> = None;
+    let mut listen_port_seen = false;
+
+    let mut server_public_key: Option<String> = None;
+    let mut preshared_key: Option<RedactedSecret> = None;
+    let mut endpoint: Option<String> = None;
+    let mut allowed_ips: Vec<String> = Vec::new();
+    let mut keepalive_seen = false;
+    let mut persistent_keepalive_secs: Option<u16> = None;
+
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        let without_comment = match raw_line.find(['#', ';']) {
+            Some(pos) => &raw_line[..pos],
+            None => raw_line,
+        }
+        .trim();
+        if without_comment.is_empty() {
+            continue;
+        }
+
+        if without_comment.starts_with('[') || without_comment.ends_with(']') {
+            if !(without_comment.starts_with('[') && without_comment.ends_with(']')) {
+                return Err(format!("line {line_no}: malformed section header"));
+            }
+            let name = without_comment[1..without_comment.len() - 1].trim();
+            if name.eq_ignore_ascii_case("interface") {
+                if seen_interface {
+                    return Err(format!("line {line_no}: duplicate [Interface] section"));
+                }
+                seen_interface = true;
+                section = Some(Section::Interface);
+            } else if name.eq_ignore_ascii_case("peer") {
+                if seen_peer {
+                    return Err(format!("line {line_no}: duplicate [Peer] section"));
+                }
+                seen_peer = true;
+                section = Some(Section::Peer);
+            } else {
+                return Err(format!("line {line_no}: unknown section [{name}]"));
+            }
+            continue;
+        }
+
+        let current = section
+            .ok_or_else(|| format!("line {line_no}: key-value pair before any section"))?;
+
+        let (raw_key, raw_val) = without_comment
+            .split_once('=')
+            .ok_or_else(|| format!("line {line_no}: expected 'Key = Value'"))?;
+        let key = raw_key.trim();
+        let val = raw_val.trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(format!("line {line_no}: empty key or value"));
+        }
+
+        match current {
+            Section::Interface => {
+                if key.eq_ignore_ascii_case("PrivateKey") {
+                    if private_key.is_some() {
+                        return Err(format!("line {line_no}: duplicate PrivateKey"));
+                    }
+                    validate_base64_key32(val, &format!("line {line_no}: PrivateKey"))?;
+                    private_key = Some(RedactedSecret::new(val.to_owned()));
+                } else if key.eq_ignore_ascii_case("Address") {
+                    for item in split_conf_csv(val, line_no)? {
+                        validate_cidr(item, false, &format!("line {line_no}: Address"))?;
+                        addresses.push(item.to_owned());
+                    }
+                } else if key.eq_ignore_ascii_case("MTU") {
+                    if mtu.is_some() {
+                        return Err(format!("line {line_no}: duplicate MTU"));
+                    }
+                    let parsed: u16 = val
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: invalid MTU '{val}'"))?;
+                    if parsed == 0 {
+                        return Err(format!("line {line_no}: MTU must be non-zero"));
+                    }
+                    mtu = Some(parsed.clamp(WG_MIN_MTU, WG_MAX_MTU));
+                } else if key.eq_ignore_ascii_case("DNS") {
+                    for item in split_conf_csv(val, line_no)? {
+                        let _: IpAddr = item
+                            .parse()
+                            .map_err(|_| format!("line {line_no}: invalid DNS IP '{item}'"))?;
+                    }
+                } else if key.eq_ignore_ascii_case("ListenPort") {
+                    if listen_port_seen {
+                        return Err(format!("line {line_no}: duplicate ListenPort"));
+                    }
+                    let _: u16 = val
+                        .parse()
+                        .map_err(|_| format!("line {line_no}: invalid ListenPort '{val}'"))?;
+                    listen_port_seen = true;
+                } else {
+                    return Err(format!("line {line_no}: unsupported [Interface] key '{key}'"));
+                }
+            }
+            Section::Peer => {
+                if key.eq_ignore_ascii_case("PublicKey") {
+                    if server_public_key.is_some() {
+                        return Err(format!("line {line_no}: duplicate PublicKey"));
+                    }
+                    validate_base64_key32(val, &format!("line {line_no}: PublicKey"))?;
+                    server_public_key = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("PresharedKey") {
+                    if preshared_key.is_some() {
+                        return Err(format!("line {line_no}: duplicate PresharedKey"));
+                    }
+                    validate_base64_key32(val, &format!("line {line_no}: PresharedKey"))?;
+                    preshared_key = Some(RedactedSecret::new(val.to_owned()));
+                } else if key.eq_ignore_ascii_case("Endpoint") {
+                    if endpoint.is_some() {
+                        return Err(format!("line {line_no}: duplicate Endpoint"));
+                    }
+                    validate_endpoint(val, &format!("line {line_no}: Endpoint"))?;
+                    endpoint = Some(val.to_owned());
+                } else if key.eq_ignore_ascii_case("AllowedIPs") {
+                    for item in split_conf_csv(val, line_no)? {
+                        validate_cidr(item, true, &format!("line {line_no}: AllowedIPs"))?;
+                        allowed_ips.push(item.to_owned());
+                    }
+                } else if key.eq_ignore_ascii_case("PersistentKeepalive") {
+                    if keepalive_seen {
+                        return Err(format!("line {line_no}: duplicate PersistentKeepalive"));
+                    }
+                    keepalive_seen = true;
+                    if val.eq_ignore_ascii_case("off") {
+                        persistent_keepalive_secs = Some(0);
+                    } else {
+                        let parsed: u16 = val.parse().map_err(|_| {
+                            format!("line {line_no}: invalid PersistentKeepalive '{val}'")
+                        })?;
+                        persistent_keepalive_secs = Some(parsed);
+                    }
+                } else {
+                    return Err(format!("line {line_no}: unsupported [Peer] key '{key}'"));
+                }
+            }
+        }
+    }
+
+    if !seen_interface {
+        return Err("missing [Interface] section".to_owned());
+    }
+    if !seen_peer {
+        return Err("missing [Peer] section".to_owned());
+    }
+    if addresses.is_empty() {
+        return Err("[Interface] must specify at least one Address".to_owned());
+    }
+    if addresses.len() > WG_MAX_INTERFACE_ADDRESSES {
+        return Err(format!(
+            "[Interface] must have 1..={WG_MAX_INTERFACE_ADDRESSES} addresses (got {})",
+            addresses.len()
+        ));
+    }
+    if allowed_ips.is_empty() {
+        return Err("[Peer] must specify at least one AllowedIPs entry".to_owned());
+    }
+    if allowed_ips.len() > WG_MAX_ALLOWED_IPS {
+        return Err(format!(
+            "[Peer] AllowedIPs exceeds maximum of {WG_MAX_ALLOWED_IPS} entries"
+        ));
+    }
+
+    let cfg = WireGuardConfig {
+        endpoint: Some(endpoint.ok_or_else(|| "[Peer] missing Endpoint".to_owned())?),
+        server_public_key: Some(
+            server_public_key.ok_or_else(|| "[Peer] missing PublicKey".to_owned())?,
+        ),
+        private_key: Some(private_key.ok_or_else(|| "[Interface] missing PrivateKey".to_owned())?),
+        private_key_file: None,
+        preshared_key,
+        preshared_key_file: None,
+        address: Some(addresses.join(", ")),
+        mtu,
+        persistent_keepalive_secs,
+        allowed_ips: Some(allowed_ips),
+        config_file: None,
+    };
+    validate_wireguard_profile("import", &cfg)?;
+    Ok(cfg)
+}
+
+fn split_conf_csv(val: &str, line_no: usize) -> Result<Vec<&str>, String> {
+    let mut out = Vec::new();
+    for part in val.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(format!(
+                "line {line_no}: empty entry in comma-separated list"
+            ));
+        }
+        out.push(trimmed);
+    }
+    Ok(out)
+}
+
+/// Atomically create or update `[wireguard.<name>]` in `settings.toml` beside `config_path`.
+///
+/// When `preserve_existing_secrets` is `true`, an omitted (or `"[REDACTED]"`) `private_key` or
+/// `preshared_key` carries forward the existing key (or `*_file`) from the effective merged
+/// config, allowing UI edits without ever reading secrets back out. Passing an empty
+/// `preshared_key` (`Some(RedactedSecret::from(""))`) while `preserve_existing_secrets` is `true`
+/// explicitly removes any stored preshared key (inline or `preshared_key_file`).
+///
+/// Enforces `0o600` permissions via `openat`/`fchmod`/`fsync`/`renameat` whenever inline secrets
+/// are written, holds an exclusive advisory lock across read-modify-write, and validates the
+/// merged config before committing.
+pub fn upsert_wireguard_profile(
+    config_path: &std::path::Path,
+    name: &str,
+    profile: &WireGuardConfig,
+    preserve_existing_secrets: bool,
+) -> Result<(), String> {
+    upsert_wireguard_profile_with_validator(
+        config_path,
+        name,
+        profile,
+        preserve_existing_secrets,
+        |_| Ok(()),
+    )
+}
+
+/// Like [`upsert_wireguard_profile`], invoking `validate_resolved` on the resolved
+/// [`WireGuardConfig`] (under the overlay lock, before writing `settings.toml`) so callers can
+/// perform disk/crypto validation (such as `resolve_wg_config`) fail-closed before commit.
+pub fn upsert_wireguard_profile_with_validator(
+    config_path: &std::path::Path,
+    name: &str,
+    profile: &WireGuardConfig,
+    preserve_existing_secrets: bool,
+    validate_resolved: impl FnOnce(&WireGuardConfig) -> Result<(), String>,
+) -> Result<(), String> {
+    crate::overlay::upsert_wireguard_profile_with_validator(
+        config_path,
+        name,
+        profile,
+        preserve_existing_secrets,
+        validate_resolved,
+    )
+}
+
+/// Atomically remove `[wireguard.<name>]` (or, when defined in a read-only `config.toml` and
+/// overridden in `settings.toml`, remove only the `settings.toml` override to restore
+/// `config.toml`'s definition).
+///
+/// Refuses with an actionable error if removing the profile would orphan any `[[remote]]` host
+/// referencing `wireguard = "<name>"`, or if the profile is defined only in a read-only
+/// `config.toml`.
+pub fn remove_wireguard_profile(config_path: &std::path::Path, name: &str) -> Result<(), String> {
+    crate::overlay::remove_wireguard_profile(config_path, name)
 }

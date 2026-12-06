@@ -203,7 +203,9 @@ pub fn validate_remote_icon(icon: &str) -> Result<(), String> {
 /// comments and formatting. Fails when the name is taken or the result is invalid.
 pub fn with_remote_added(text: &str, remote: &RemoteConfig) -> Result<String, String> {
     validate_remote_name(&remote.name)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(text, e.message(), e.span())
+    })?;
     let item = doc
         .entry("remote")
         .or_insert_with(|| toml_edit::Item::ArrayOfTables(Default::default()));
@@ -269,7 +271,9 @@ pub fn with_remote_added(text: &str, remote: &RemoteConfig) -> Result<String, St
 
 /// Returns `text` without the `[[remote]]` entry named `name`.
 pub fn with_remote_removed(text: &str, name: &str) -> Result<String, String> {
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(text, e.message(), e.span())
+    })?;
     let tables = doc
         .get_mut("remote")
         .and_then(toml_edit::Item::as_array_of_tables_mut)
@@ -295,7 +299,9 @@ pub fn with_remote_setting(
     value: &str,
 ) -> Result<String, String> {
     let value: toml_edit::Value = value.parse().map_err(|e| format!("{value:?}: {e}"))?;
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(text, e.message(), e.span())
+    })?;
     let table = doc
         .get_mut("remote")
         .and_then(toml_edit::Item::as_array_of_tables_mut)
@@ -328,12 +334,17 @@ pub fn with_remote_setting(
 }
 
 /// Rewrites the `[[remote]]` hosts with `edit` (see [`with_remote_added`]). They are in
-/// config.toml, unless config.toml can't be written (a Home Manager link into the Nix store) or
-/// the settings overlay already sets `remote`, which replaces config.toml's hosts: then the
-/// edit goes to the overlay, which starts from config.toml's hosts. Returns the file edited.
+/// config.toml, unless config.toml can't be written (a Home Manager link into the Nix store),
+/// the settings overlay already sets `remote`, or the settings overlay defines `[wireguard.*]`
+/// profiles (so a host referencing an overlay WireGuard tunnel never breaks standalone
+/// `config.toml` validation): then the edit goes to the overlay, which starts from
+/// config.toml's hosts. Returns the file edited.
 pub fn edit_remotes(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<PathBuf, String> {
     let config = config_path();
-    if !config_read_only(&config) && !overlay_holds(&config, "remote") {
+    if !config_read_only(&config)
+        && !overlay_holds(&config, "remote")
+        && !overlay_holds(&config, "wireguard")
+    {
         edit_config(edit)?;
         return Ok(config);
     }

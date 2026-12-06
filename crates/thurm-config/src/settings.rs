@@ -649,13 +649,14 @@ pub fn view_at(config: &Path) -> Json {
     let base_text = std::fs::read_to_string(config).unwrap_or_default();
     let overlay_text = overlay::read(&overlay_path).unwrap_or_default();
     let defaults = cached_default_config_json();
-    let (cfg, warnings, error) = match Config::load_with_warnings_from(config) {
+    let (cfg_loaded, cfg, warnings, error) = match Config::load_with_warnings_from(config) {
         Ok((cfg, warnings)) => (
+            Some(cfg.clone()),
             serde_json::to_value(&cfg).unwrap_or(Json::Null),
             warnings,
             None,
         ),
-        Err(e) => (defaults.clone(), vec![], Some(e.message)),
+        Err(e) => (None, defaults.clone(), vec![], Some(e.message)),
     };
     let mut base: Table = toml::from_str(&base_text).unwrap_or_default();
     redact_wireguard_toml(&mut base);
@@ -723,6 +724,17 @@ pub fn view_at(config: &Path) -> Json {
                     .and_then(|v| serde_json::to_value(v).ok())
                     .unwrap_or(Json::Null);
             }
+            if s.key == "wireguard" {
+                item["overlay_value"] = lookup_toml(&overlay_table, &path)
+                    .and_then(|v| serde_json::to_value(v).ok())
+                    .unwrap_or(Json::Null);
+                item["profiles"] = json!(wireguard_profile_summaries(
+                    cfg_loaded.as_ref(),
+                    &base,
+                    &overlay_table,
+                    &applied,
+                ));
+            }
             item
         })
         .collect();
@@ -736,6 +748,46 @@ pub fn view_at(config: &Path) -> Json {
         "warnings": warnings,
         "error": error,
     })
+}
+
+fn wireguard_profile_summaries(
+    cfg: Option<&Config>,
+    base: &Table,
+    overlay_table: &Table,
+    applied: &[String],
+) -> Vec<Json> {
+    let Some(cfg) = cfg else {
+        return Vec::new();
+    };
+    let base_wg = base.get("wireguard").and_then(Value::as_table);
+    let overlay_wg = overlay_table.get("wireguard").and_then(Value::as_table);
+    cfg.wireguard
+        .iter()
+        .map(|(name, wg)| {
+            let profile_key = format!("wireguard.{name}");
+            let in_file = base_wg.is_some_and(|t| t.contains_key(name));
+            let in_overlay = overlay_wg.is_some_and(|t| t.contains_key(name))
+                && applied.iter().any(|a| matches_overlay_key(a, &profile_key));
+            let source = if in_overlay { "overlay" } else { "file" };
+            json!({
+                "name": name,
+                "source": source,
+                "in_file": in_file,
+                "in_overlay": in_overlay,
+                "endpoint": wg.endpoint,
+                "server_public_key": wg.server_public_key,
+                "address": wg.address,
+                "config_file": wg.config_file,
+                "private_key_file": wg.private_key_file,
+                "preshared_key_file": wg.preshared_key_file,
+                "mtu": wg.mtu,
+                "persistent_keepalive": wg.persistent_keepalive_secs,
+                "allowed_ips": wg.allowed_ips,
+                "has_private_key": wg.private_key.is_some() || wg.private_key_file.is_some(),
+                "has_preshared_key": wg.preshared_key.is_some() || wg.preshared_key_file.is_some(),
+            })
+        })
+        .collect()
 }
 
 fn redact_wireguard_toml(root: &mut Table) {
@@ -894,9 +946,12 @@ fn redact_json_secrets(value: &mut Json) {
 /// `config`, without splitting `chord` on `.`. `None` removes the override from `settings.toml`.
 pub fn set_keybinding_at(config: &Path, chord: &str, action: Option<&str>) -> Result<(), String> {
     let normalized = crate::normalize_key_sequence(chord)?;
+    let _lock = overlay::lock_beside(config)?;
     let file = overlay::path_beside(config);
     let text = overlay::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(&text, e.message(), e.span())
+    })?;
 
     match action {
         Some(act) => {
@@ -950,7 +1005,7 @@ pub fn set_keybinding_at(config: &Path, chord: &str, action: Option<&str>) -> Re
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    crate::replace_file(&file, out.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
+    overlay::write_file(&file, &out, false).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// [`set_keybinding_at`] for the config file of this user.

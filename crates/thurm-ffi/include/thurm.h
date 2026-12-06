@@ -731,6 +731,39 @@ void thurm_remote_kick(const char *name, bool restart);
  * "agent/<slug>","worktree":"<remote path>","git_remote":"thurm-devbox","pane":n|null,...} */
 char *thurm_remote_call(const char *json);
 
+/* Add a `[[remote]]` host with an optional WireGuard tunnel profile name (`wireguard` may be
+ * NULL or empty for a direct SSH or Tailscale host). Blocks while probing the host; call off
+ * the main thread. Returns JSON (same shape as `thurm_remote_call` op `"add"`, free with
+ * `thurm_string_free()`). */
+char *thurm_remote_add_with_wireguard(const char *name, const char *address,
+                                      const char *wireguard);
+
+/* Create or update `[wireguard.<name>]` in `settings.toml` (enforcing 0600 permissions via
+ * `fchmod` before `fsync` + atomic rename when inline secrets are present) and resync remote
+ * supervisors. Blocks; call off the main thread. `profile_json` is a JSON WireGuard profile
+ * object. When `preserve_existing_secrets` is true, omitted or `"[REDACTED]"` `private_key` /
+ * `preshared_key` fields preserve the existing stored keys (pass `"preshared_key": ""` or
+ * `"clear_preshared_key": true` to remove a preshared key or `preshared_key_file`). Returns NULL
+ * on success, or a heap-allocated error string (free with `thurm_string_free()`). */
+char *thurm_wireguard_save(const char *name, const char *profile_json,
+                           bool preserve_existing_secrets);
+
+/* Import a standard `wg-quick` `.conf` file at `conf_path` into `[wireguard.<name>]` in
+ * `settings.toml` and resync remote supervisors. Blocks; call off the main thread. When
+ * `reference_file` is true, validates the `.conf` file (must be regular, user-owned, 0600/0400,
+ * <= 64 KiB) and stores `config_file = "<conf_path>"` without duplicating secrets; when false,
+ * walks components without following untrusted symlinks (regular user-owned non-group/world-
+ * writable file <= 64 KiB), validates it, and stores inline fields in 0600 `settings.toml`.
+ * Returns NULL on success, or an error string (free with `thurm_string_free()`). */
+char *thurm_wireguard_import_conf(const char *name, const char *conf_path, bool reference_file);
+
+/* Remove `[wireguard.<name>]` (or, when defined in a read-only `config.toml` and overridden in
+ * `settings.toml`, reset only the `settings.toml` override) and resync remote supervisors.
+ * Blocks; call off the main thread. Refuses cleanly if full removal would orphan a `[[remote]]`
+ * host or if `name` is defined only in a read-only `config.toml`. Returns NULL on success, or an
+ * error string (free with `thurm_string_free()`). */
+char *thurm_wireguard_remove(const char *name);
+
 /* ---------------------------------------------------------------------------------------
  * The iOS app (built with the `mobile` feature): paired hosts over an in-process ssh session,
  * and hosts without Thurm.

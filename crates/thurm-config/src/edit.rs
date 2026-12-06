@@ -26,7 +26,9 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String
         ));
     }
     let value: toml_edit::Value = value.parse().map_err(|e| format!("{value:?}: {e}"))?;
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| format_toml_error(text, e.message(), e.span()))?;
     let seed_notice = match segments.as_slice() {
         ["notifications", state, _]
             if matches!(
@@ -134,9 +136,10 @@ pub fn config_read_only(config: &Path) -> bool {
 }
 
 /// Rewrites the config file with `edit` applied to its text (created from the default if
-/// missing), atomically.
+/// missing), atomically, serialized with `.settings.toml.lock`.
 pub fn edit_config(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
     let path = ensure_default_config().map_err(|e| e.to_string())?;
+    let _lock = overlay::lock_beside(&path)?;
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let out = edit(&text)?;
     replace_file(&path, out.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
@@ -203,6 +206,211 @@ pub fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// Opens `dir` as a directory without following a symlink at `dir` itself (`O_NOFOLLOW`).
+#[cfg(unix)]
+pub(crate) fn open_dir_nofollow(dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "directory path contains interior NUL byte",
+        )
+    })?;
+    let fd = unsafe {
+        libc::open(
+            c_dir.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a newly opened, valid file descriptor owned exclusively by this function.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// Atomically writes `contents` to `path` with strict `0o600` permissions and symlink refusal.
+///
+/// On Unix, opens the parent directory with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+/// rejects a symlinked or non-regular destination file via `fstatat(..., AT_SYMLINK_NOFOLLOW)`,
+/// creates a private temp file via `openat(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)`
+/// retrying on `EEXIST`, enforces `fchmod(0o600)`, writes + `fsync(tmp_fd)`, commits with
+/// `renameat`, and `fsync`s the parent directory. Use whenever the file contains inline secrets
+/// such as WireGuard keys.
+#[cfg(unix)]
+pub fn replace_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing file name")
+    })?;
+    let c_dst = CString::new(file_name.as_bytes()).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "file name contains interior NUL byte",
+        )
+    })?;
+
+    let dir_fd = open_dir_nofollow(parent)?;
+
+    // Reject symlinked or non-regular targets when writing secrets.
+    let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_dst.as_ptr(),
+            &mut dst_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        if (dst_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to write inline WireGuard secrets through a symlink or non-regular file; use a regular file or reference a 0600 private_key_file / config_file instead",
+            ));
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::NotFound {
+            return Err(err);
+        }
+    }
+
+    let name = file_name.to_string_lossy();
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let (tmp_fd, c_tmp) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_name = format!(".{name}.tmp.{}-{seq}", std::process::id());
+            let c_tmp = CString::new(tmp_name.as_bytes()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid temp file name")
+            })?;
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: newly created exclusive fd owned here.
+                created = Some((unsafe { OwnedFd::from_raw_fd(fd) }, c_tmp));
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(err);
+        }
+        created.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate unique temp file",
+            )
+        })?
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        if unsafe { libc::fchmod(tmp_fd.as_raw_fd(), 0o600 as libc::mode_t) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut written = 0usize;
+        while written < contents.len() {
+            let n = unsafe {
+                libc::write(
+                    tmp_fd.as_raw_fd(),
+                    contents[written..].as_ptr().cast(),
+                    contents.len() - written,
+                )
+            };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write returned 0 bytes",
+                ));
+            }
+            written += n as usize;
+        }
+        if unsafe { libc::fsync(tmp_fd.as_raw_fd()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let raw_fd = tmp_fd.into_raw_fd();
+        if unsafe { libc::close(raw_fd) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if unsafe {
+            libc::renameat(
+                dir_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                dir_fd.as_raw_fd(),
+                c_dst.as_ptr(),
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        unsafe { libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0) };
+    }
+    write_res
+}
+
+/// Atomically replaces `path` with `contents` (on non-Unix targets, delegates to [`replace_file`]).
+#[cfg(not(unix))]
+pub fn replace_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    replace_file(path, contents)
+}
+
+/// Formats a TOML parse error with line/column coordinates WITHOUT quoting source snippets so
+/// inline secrets (such as WireGuard `private_key` / `preshared_key`) can never leak into
+/// warnings, `thurm_settings_json()`, or FFI error strings.
+pub(crate) fn format_toml_error(
+    source: &str,
+    message: &str,
+    span: Option<std::ops::Range<usize>>,
+) -> String {
+    if let Some(range) = span
+        && range.start <= source.len()
+        && source.is_char_boundary(range.start)
+    {
+        let prefix = &source[..range.start];
+        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+        let col = prefix
+            .rsplit_once('\n')
+            .map_or(prefix.chars().count(), |(_, tail)| tail.chars().count())
+            + 1;
+        return format!("TOML parse error at line {line}, column {col}: {message}");
+    }
+    format!("TOML parse error: {message}")
 }
 
 /// Validates `after`, an edit of the config text `before`: it must parse, and add no unknown

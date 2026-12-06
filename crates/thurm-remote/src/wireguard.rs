@@ -9,6 +9,7 @@ use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -201,6 +202,149 @@ fn resolve_addrs_for_tunnel_sync(
 /// user with no group/other permissions (`mode & 0o077 == 0`), and performs a bounded read into
 /// a zeroized buffer. Never embeds secret contents in errors.
 pub fn read_secret_file(raw_path: &str, max_bytes: usize) -> Result<Zeroizing<String>, String> {
+    read_bounded_user_file(raw_path, max_bytes, true, false)
+}
+
+/// Safely read a `wg-quick` `.conf` file for inline import into `0o600` `settings.toml`.
+///
+/// Walks path components without following untrusted intermediate directory symlinks (handling
+/// macOS canonicalized `/tmp`, `/var`, `/etc` system prefixes safely), opens the final file with
+/// `O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC`, checks via `fstat` that the target is a
+/// regular file owned by the current user and NOT group/world-writable (`mode & 0o022 == 0`), and
+/// performs a bounded read (`<= MAX_CONF_BYTES`) into a zeroized buffer. Permits `0o644`/`0o640`
+/// files exported by routers/VPN tools into `~/Downloads` because their parsed fields are
+/// immediately written to `0o600` `settings.toml`. Never embeds secret contents in errors.
+pub fn read_conf_file_for_import(raw_path: &str) -> Result<Zeroizing<String>, String> {
+    read_bounded_user_file(raw_path, MAX_CONF_BYTES, false, true)
+}
+
+fn is_symlink_at(dir_fd: &OwnedFd, seg: &CString) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            seg.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+    }
+}
+
+fn open_file_nofollow_components(expanded: &Path) -> Result<OwnedFd, String> {
+    let abs = if expanded.is_absolute() {
+        expanded.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("cannot resolve current directory: {e}"))?
+            .join(expanded)
+    };
+
+    #[cfg(target_os = "macos")]
+    let abs = {
+        let mut rewritten = abs;
+        for (alias, real) in [
+            ("/tmp", "/private/tmp"),
+            ("/var", "/private/var"),
+            ("/etc", "/private/etc"),
+        ] {
+            if let Ok(rest) = rewritten.strip_prefix(alias) {
+                rewritten = Path::new(real).join(rest);
+                break;
+            }
+        }
+        rewritten
+    };
+
+    let mut parts: Vec<CString> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(format!(
+                    "{}: parent directory traversal ('..') is not allowed when importing .conf files",
+                    expanded.display()
+                ));
+            }
+            Component::Normal(seg) => {
+                let c = CString::new(seg.as_bytes())
+                    .map_err(|_| "secret file path contains interior NUL byte".to_owned())?;
+                parts.push(c);
+            }
+            Component::Prefix(_) => {
+                return Err(format!("{}: unsupported path prefix", expanded.display()));
+            }
+        }
+    }
+    let Some((file_name, dir_parts)) = parts.split_last() else {
+        return Err(format!("{} is not a regular file", expanded.display()));
+    };
+
+    let root_c = CString::new("/").expect("static root path");
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(format!("cannot open root directory: {err}"));
+    }
+    // SAFETY: `root_fd` is a newly opened descriptor owned exclusively here.
+    let mut cur_dir = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    for seg in dir_parts {
+        let next_fd = unsafe {
+            libc::openat(
+                cur_dir.as_raw_fd(),
+                seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || (err.raw_os_error() == Some(libc::ENOTDIR) && is_symlink_at(&cur_dir, seg))
+            {
+                return Err(format!(
+                    "{}: symlinked directories or .conf files cannot be imported inline (choose Link file path or select the target file)",
+                    expanded.display()
+                ));
+            }
+            return Err(format!("cannot open {}: {err}", expanded.display()));
+        }
+        // SAFETY: `next_fd` is a newly opened directory fd owned exclusively here.
+        cur_dir = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+
+    let file_fd = unsafe {
+        libc::openat(
+            cur_dir.as_raw_fd(),
+            file_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if file_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!(
+                "{}: symlinked .conf files cannot be imported inline (choose Link file path or select the target file)",
+                expanded.display()
+            ));
+        }
+        return Err(format!("cannot open {}: {err}", expanded.display()));
+    }
+    // SAFETY: `file_fd` is a newly opened file descriptor owned exclusively here.
+    Ok(unsafe { OwnedFd::from_raw_fd(file_fd) })
+}
+
+fn read_bounded_user_file(
+    raw_path: &str,
+    max_bytes: usize,
+    require_private_mode: bool,
+    no_follow: bool,
+) -> Result<Zeroizing<String>, String> {
     let trimmed_path = raw_path.trim();
     if trimmed_path.is_empty() {
         return Err("secret file path cannot be empty".into());
@@ -209,23 +353,25 @@ pub fn read_secret_file(raw_path: &str, max_bytes: usize) -> Result<Zeroizing<St
         return Err("secret file path must not contain NUL bytes".into());
     }
     let expanded = expand_home(trimmed_path);
-    let c_path = CString::new(expanded.as_os_str().as_bytes())
-        .map_err(|_| "secret file path contains interior NUL byte".to_owned())?;
 
-    // Intentionally omit O_NOFOLLOW so symlinked Nix / Home Manager dotfiles resolve,
-    // then verify file type and permissions atomically on the opened descriptor via fstat.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
+    let owned = if no_follow {
+        open_file_nofollow_components(&expanded)?
+    } else {
+        let c_path = CString::new(expanded.as_os_str().as_bytes())
+            .map_err(|_| "secret file path contains interior NUL byte".to_owned())?;
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(format!("cannot open {}: {err}", expanded.display()));
+        }
+        // SAFETY: `fd` is a newly opened, valid file descriptor owned exclusively by this function.
+        unsafe { OwnedFd::from_raw_fd(fd) }
     };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(format!("cannot open {}: {err}", expanded.display()));
-    }
-    // SAFETY: `fd` is a newly opened, valid file descriptor owned exclusively by this function.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
 
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
@@ -242,9 +388,16 @@ pub fn read_secret_file(raw_path: &str, max_bytes: usize) -> Result<Zeroizing<St
             expanded.display()
         ));
     }
-    if (st.st_mode & 0o077) != 0 {
+    if require_private_mode {
+        if (st.st_mode & 0o077) != 0 {
+            return Err(format!(
+                "{} permissions are too open (require 0600 or 0400)",
+                expanded.display()
+            ));
+        }
+    } else if (st.st_mode & 0o022) != 0 {
         return Err(format!(
-            "{} permissions are too open (require 0600 or 0400)",
+            "{} permissions are too open (group/world writable; remove write bits before importing)",
             expanded.display()
         ));
     }
@@ -893,12 +1046,16 @@ impl WgPool {
         n
     }
 
+    /// Remove and return `profile_key` from the pool so callers can drop it off hot/UI threads.
+    #[must_use = "drop returned evicted tunnel off the UI main thread"]
+    pub fn take(&self, profile_key: &str) -> Option<Arc<WgTunnel>> {
+        let mut guard = self.state.inner.lock();
+        guard.tunnels.remove(profile_key).map(|p| p.tunnel)
+    }
+
     /// Remove `profile_key` from the pool and drop it outside the lock. Returns `true` if present.
     pub fn invalidate(&self, profile_key: &str) -> bool {
-        let removed = {
-            let mut guard = self.state.inner.lock();
-            guard.tunnels.remove(profile_key).map(|p| p.tunnel)
-        };
+        let removed = self.take(profile_key);
         let existed = removed.is_some();
         drop(removed);
         existed
@@ -1355,7 +1512,9 @@ pub fn ssh_over_wireguard_with_options(
     ssh_over_wireguard_from_effective(ssh, &effective, tunnel, opts)
 }
 
-pub(crate) fn ssh_over_wireguard_from_effective(
+/// Like [`ssh_over_wireguard_with_options`], reusing an already-fetched `ssh -G` output
+/// (`effective`) so callers that already inspected `ssh -G` avoid spawning `ssh` a second time.
+pub fn ssh_over_wireguard_from_effective(
     ssh: &Ssh,
     effective: &str,
     tunnel: Arc<WgTunnel>,
@@ -1453,6 +1612,21 @@ mod tests {
         std::fs::write(&big, "A".repeat(MAX_KEY_FILE_BYTES + 10)).unwrap();
         std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_secret_file(big.to_str().unwrap(), MAX_KEY_FILE_BYTES).is_err());
+
+        // Import reader allows 0644 regular file (written to 0600 settings.toml) but rejects symlinks.
+        let dl_conf = dir.join("download.conf");
+        std::fs::write(&dl_conf, "[Interface]\n").unwrap();
+        std::fs::set_permissions(&dl_conf, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_conf_file_for_import(dl_conf.to_str().unwrap())
+                .unwrap()
+                .as_str(),
+            "[Interface]"
+        );
+        let symlink_conf = dir.join("link.conf");
+        std::os::unix::fs::symlink(&dl_conf, &symlink_conf).unwrap();
+        let sym_err = read_conf_file_for_import(symlink_conf.to_str().unwrap()).unwrap_err();
+        assert!(sym_err.contains("symlink"), "{sym_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1703,5 +1877,66 @@ mod tests {
             ),
             Err(SshError::Attention(_))
         ));
+    }
+
+    #[test]
+    fn read_conf_file_for_import_rejects_dir_symlink_fifo_and_writable_modes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "thurm-wg-import-hardening-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+
+        // Valid 0o644 and 0o640 .conf files succeed.
+        let ok_conf = real_dir.join("ok.conf");
+        std::fs::write(&ok_conf, "[Interface]\nAddress = 10.0.0.2/24\n").unwrap();
+        std::fs::set_permissions(&ok_conf, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_conf_file_for_import(ok_conf.to_str().unwrap()).is_ok());
+        std::fs::set_permissions(&ok_conf, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(read_conf_file_for_import(ok_conf.to_str().unwrap()).is_ok());
+
+        // Group/world-writable .conf files (0o666 / 0o664) are rejected.
+        let writable = real_dir.join("writable.conf");
+        std::fs::write(&writable, "[Interface]\nAddress = 10.0.0.2/24\n").unwrap();
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let err = read_conf_file_for_import(writable.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.contains("writable"),
+            "0o666 .conf must be rejected: {err}"
+        );
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(read_conf_file_for_import(writable.to_str().unwrap()).is_err());
+
+        // Intermediate directory symlink is rejected.
+        let link_dir = base.join("linkdir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let via_dir_link = link_dir.join("ok.conf");
+        let err = read_conf_file_for_import(via_dir_link.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.contains("symlink"),
+            "intermediate directory symlink must be rejected: {err}"
+        );
+
+        // Parent traversal ('..') is rejected.
+        let dotdot = real_dir.join("..").join("real").join("ok.conf");
+        let err = read_conf_file_for_import(dotdot.to_str().unwrap()).unwrap_err();
+        assert!(err.contains(".."), "'..' path must be rejected: {err}");
+
+        // FIFO is rejected immediately without blocking.
+        let fifo = real_dir.join("pipe.conf");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let err = read_conf_file_for_import(fifo.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.contains("regular file"),
+            "FIFO must be rejected as non-regular file: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

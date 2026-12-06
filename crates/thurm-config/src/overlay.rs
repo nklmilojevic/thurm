@@ -11,12 +11,151 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 use toml_edit::{DocumentMut, Item, TableLike};
 
-use crate::{Config, replace_file};
+use crate::{Config, replace_file, replace_file_private};
 
 const FILE: &str = "settings.toml";
 
+#[cfg(unix)]
+const LOCK_FILE: &str = ".settings.toml.lock";
+
 const HEADER: &str = "# Changed in Thurm's settings window. These win over config.toml, setting by\n\
 # setting. Remove a line (or use Reset in the window) to go back to config.toml.\n";
+
+/// Exclusive advisory lock on `.settings.toml.lock` beside `config.toml`, serializing
+/// read-modify-write sequences across threads and processes.
+#[cfg(unix)]
+pub(crate) struct OverlayLock {
+    fd: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl Drop for OverlayLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: `self.fd` is an open lock file descriptor exclusively owned by `self`.
+        unsafe {
+            libc::flock(self.fd.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) struct OverlayLock;
+
+/// Acquires an exclusive advisory lock (`flock(LOCK_EX)`) on `.settings.toml.lock` beside
+/// `config`. Never hold this lock while acquiring `thurm-ffi`'s `MANAGER` lock.
+#[cfg(unix)]
+pub(crate) fn lock_beside(config: &Path) -> Result<OverlayLock, String> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let parent = config
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let dir_fd =
+        crate::edit::open_dir_nofollow(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    let c_lock = CString::new(LOCK_FILE).expect("lock filename has no NUL");
+    // Open existing first, falling back to `O_CREAT | O_EXCL | O_NOFOLLOW` on `ENOENT` and
+    // retrying on `EEXIST`/`ENOENT` so concurrent first-time creators avoid macOS XNU's
+    // `O_CREAT | O_NOFOLLOW` VFS creation race.
+    let owned = {
+        let mut opened = None;
+        for _ in 0..16 {
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_lock.as_ptr(),
+                    libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is a newly opened descriptor exclusively owned here.
+                opened = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() != io::ErrorKind::NotFound {
+                return Err(format!("{}: {err}", parent.join(LOCK_FILE).display()));
+            }
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_lock.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is a newly created descriptor exclusively owned here.
+                opened = Some(unsafe { OwnedFd::from_raw_fd(fd) });
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists
+                    | io::ErrorKind::NotFound
+                    | io::ErrorKind::Interrupted
+            ) {
+                continue;
+            }
+            return Err(format!("{}: {err}", parent.join(LOCK_FILE).display()));
+        }
+        opened.ok_or_else(|| {
+            format!(
+                "{}: could not open lock file after retries",
+                parent.join(LOCK_FILE).display()
+            )
+        })?
+    };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
+        let err = io::Error::last_os_error();
+        return Err(format!("{}: {err}", parent.join(LOCK_FILE).display()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!(
+            "{}: lock path is not a regular file",
+            parent.join(LOCK_FILE).display()
+        ));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid {
+        return Err(format!(
+            "{}: lock file is not owned by the current user",
+            parent.join(LOCK_FILE).display()
+        ));
+    }
+    let _ = unsafe { libc::fchmod(owned.as_raw_fd(), 0o600 as libc::mode_t) };
+
+    loop {
+        let rc = unsafe { libc::flock(owned.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("{}: {err}", parent.join(LOCK_FILE).display()));
+    }
+    Ok(OverlayLock { fd: owned })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn lock_beside(_config: &Path) -> Result<OverlayLock, String> {
+    Ok(OverlayLock)
+}
 
 /// The overlay beside the config file `config`.
 pub fn path_beside(config: &Path) -> PathBuf {
@@ -73,15 +212,17 @@ pub struct Merged {
 /// load: a setting that names no option, does not parse or does not validate is left out with a
 /// warning. A `base` that is not a valid config is an error.
 pub fn merge(base: &str, overlay: &str) -> Result<Merged, String> {
-    let base_table: Table = toml::from_str(base).map_err(|e| e.to_string())?;
+    let base_table: Table = toml::from_str(base)
+        .map_err(|e| crate::edit::format_toml_error(base, e.message(), e.span()))?;
     let base_warnings = Config::parse_with_warnings(base)?.1;
     let mut warnings = Vec::new();
     let mut overlay_table: Table = match toml::from_str(overlay) {
         Ok(table) => table,
         Err(e) => {
+            let msg = crate::edit::format_toml_error(overlay, e.message(), e.span());
             return Ok(Merged {
                 text: base.to_owned(),
-                warnings: vec![format!("settings.toml ignored: {e}")],
+                warnings: vec![format!("settings.toml ignored: {msg}")],
                 applied: vec![],
                 rejected: vec!["*".to_owned()],
             });
@@ -165,6 +306,7 @@ fn names_options(table: &Table) -> bool {
 /// `None`, keeping the overlay's comments and formatting. Refused, and nothing is written, when
 /// the result would not load the setting.
 pub fn write(config: &Path, key: &str, literal: Option<&str>) -> Result<(), String> {
+    let _lock = lock_beside(config)?;
     let file = path_beside(config);
     let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let value = literal
@@ -183,7 +325,32 @@ pub fn write(config: &Path, key: &str, literal: Option<&str>) -> Result<(), Stri
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    replace_file(&file, out.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
+    write_file(&file, &out, false).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// Writes `contents` atomically to `path`, forcing `0o600` whenever `force_private` is true or
+/// `contents` contains inline WireGuard secrets (`private_key` / `preshared_key`).
+pub(crate) fn write_file(path: &Path, contents: &str, force_private: bool) -> io::Result<()> {
+    if force_private || has_inline_wireguard_secrets(contents) {
+        replace_file_private(path, contents.as_bytes())
+    } else {
+        replace_file(path, contents.as_bytes())
+    }
+}
+
+fn has_inline_wireguard_secrets(text: &str) -> bool {
+    let Ok(table) = toml::from_str::<Table>(text) else {
+        return false;
+    };
+    let Some(Value::Table(wg)) = table.get("wireguard") else {
+        return false;
+    };
+    wg.values().any(|entry| {
+        matches!(
+            entry,
+            Value::Table(t) if t.contains_key("private_key") || t.contains_key("preshared_key")
+        )
+    })
 }
 
 /// Applies `edit`, a rewrite of the `[[remote]]` entries, to the overlay beside `config`. An
@@ -194,15 +361,22 @@ pub fn edit_remotes(
     config: &Path,
     edit: impl FnOnce(&str) -> Result<String, String>,
 ) -> Result<PathBuf, String> {
+    let _lock = lock_beside(config)?;
     let file = path_beside(config);
     let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
-    let base_doc = base
-        .parse::<DocumentMut>()
-        .map_err(|e| format!("{}: {e}", config.display()))?;
+    let base_doc = base.parse::<DocumentMut>().map_err(|e| {
+        format!(
+            "{}: {}",
+            config.display(),
+            crate::edit::format_toml_error(&base, e.message(), e.span())
+        )
+    })?;
     let base_hosts = base_doc.get("remote").cloned().and_then(host_tables);
     let base_wg = base_doc.get("wireguard").cloned();
     let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(&text, e.message(), e.span())
+    })?;
     // Comments with no settings under them would end up below the hosts.
     let mut lead = String::new();
     if doc.is_empty() {
@@ -222,17 +396,27 @@ pub fn edit_remotes(
     if let Some(hosts) = hosts {
         doc.insert("remote", hosts);
     }
-    // Supply `[wireguard.*]` definitions from `config.toml` only for `edit`'s validation when the
-    // overlay itself doesn't define `wireguard`, then restore so the overlay stays clean.
+    // Supply `[wireguard.*]` definitions from `config.toml` (not overridden by the overlay) only
+    // for `edit`'s validation, then restore the overlay's own `wireguard` table so it stays clean.
     let orig_overlay_wg = doc.get("wireguard").cloned();
-    if orig_overlay_wg.is_none()
-        && let Some(wg) = base_wg
-    {
-        doc.insert("wireguard", wg);
+    if let Some(base_wg_item) = base_wg {
+        if orig_overlay_wg.is_none() {
+            doc.insert("wireguard", base_wg_item);
+        } else if let (Some(base_wg_table), Some(overlay_wg_table)) = (
+            base_wg_item.as_table_like(),
+            doc.get_mut("wireguard").and_then(Item::as_table_like_mut),
+        ) {
+            for (k, v) in base_wg_table.iter() {
+                if overlay_wg_table.get(k).is_none() {
+                    overlay_wg_table.insert(k, v.clone());
+                }
+            }
+        }
     }
-    let mut doc: DocumentMut = edit(&doc.to_string())?
-        .parse()
-        .map_err(|e| format!("{e}"))?;
+    let edited = edit(&doc.to_string())?;
+    let mut doc: DocumentMut = edited.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(&edited, e.message(), e.span())
+    })?;
     match orig_overlay_wg {
         Some(wg) => {
             doc.insert("wireguard", wg);
@@ -258,8 +442,331 @@ pub fn edit_remotes(
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    replace_file(&file, out.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+    write_file(&file, &out, false).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(file)
+}
+
+/// Atomically create or update `[wireguard.<name>]` in `settings.toml` beside `config`.
+pub(crate) fn upsert_wireguard_profile_with_validator(
+    config: &Path,
+    name: &str,
+    profile: &crate::WireGuardConfig,
+    preserve_existing_secrets: bool,
+    validate_resolved: impl FnOnce(&crate::WireGuardConfig) -> Result<(), String>,
+) -> Result<(), String> {
+    crate::validate_wireguard_name(name)?;
+    let _lock = lock_beside(config)?;
+    let file = path_beside(config);
+    let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+
+    let mut resolved = profile.clone();
+    if preserve_existing_secrets {
+        let existing = merge(&base, &text)
+            .ok()
+            .and_then(|merged| Config::parse(&merged.text).ok())
+            .and_then(|cfg| cfg.wireguard(name).cloned());
+        let priv_sentinel = resolved
+            .private_key
+            .as_ref()
+            .is_some_and(|s| s.expose().trim() == crate::wireguard::WG_REDACTED_SENTINEL);
+        let priv_omitted = resolved.private_key.is_none() || priv_sentinel;
+        if resolved.private_key_file.is_none() && priv_omitted {
+            if let Some(ex) = &existing {
+                resolved.private_key = ex.private_key.clone();
+                resolved.private_key_file = ex.private_key_file.clone();
+            } else if priv_sentinel {
+                resolved.private_key = None;
+            }
+        } else if priv_sentinel {
+            resolved.private_key = None;
+        }
+
+        let psk_clear = resolved
+            .preshared_key
+            .as_ref()
+            .is_some_and(|s| s.expose().trim().is_empty());
+        let psk_sentinel = resolved
+            .preshared_key
+            .as_ref()
+            .is_some_and(|s| s.expose().trim() == crate::wireguard::WG_REDACTED_SENTINEL);
+        if psk_clear {
+            resolved.preshared_key = None;
+            resolved.preshared_key_file = None;
+        } else if resolved.preshared_key_file.is_none()
+            && (resolved.preshared_key.is_none() || psk_sentinel)
+        {
+            if let Some(ex) = &existing {
+                resolved.preshared_key = ex.preshared_key.clone();
+                resolved.preshared_key_file = ex.preshared_key_file.clone();
+            } else if psk_sentinel {
+                resolved.preshared_key = None;
+            }
+        } else if psk_sentinel {
+            resolved.preshared_key = None;
+        }
+    }
+
+    crate::validate_wireguard_profile(name, &resolved)?;
+    validate_resolved(&resolved)?;
+
+    let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(&text, e.message(), e.span())
+    })?;
+    let mut lead = String::new();
+    if doc.is_empty() {
+        lead = if text.trim().is_empty() {
+            HEADER
+        } else {
+            text.trim_end()
+        }
+        .to_owned();
+        doc = DocumentMut::new();
+    }
+
+    let profile_table = wireguard_config_to_table(&resolved);
+    let wg_table = doc
+        .entry("wireguard")
+        .or_insert_with(|| {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            Item::Table(tbl)
+        })
+        .as_table_like_mut()
+        .ok_or_else(|| "[wireguard] is not a table".to_owned())?;
+    wg_table.insert(name, Item::Table(profile_table));
+
+    let mut out = match lead.trim_end() {
+        "" => doc.to_string(),
+        lead => format!("{lead}\n\n{doc}"),
+    };
+    let has_secrets = resolved.private_key.is_some() || resolved.preshared_key.is_some();
+
+    let result = (|| {
+        let merged = merge(&base, &out)?;
+        let profile_key = format!("wireguard.{name}");
+        if merged
+            .rejected
+            .iter()
+            .any(|k| k == "*" || k == "wireguard" || k == &profile_key)
+        {
+            let msg = merged
+                .warnings
+                .into_iter()
+                .find(|w| w.contains(&profile_key) || w.contains("wireguard"))
+                .unwrap_or_else(|| format!("{profile_key} could not be saved"));
+            return Err(msg);
+        }
+        let (cfg, _) = Config::parse_with_warnings(&merged.text)?;
+        if cfg.wireguard(name).is_none() {
+            return Err(format!("{profile_key} was not loaded after merge"));
+        }
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        write_file(&file, &out, has_secrets).map_err(|e| format!("{}: {e}", file.display()))
+    })();
+
+    if has_secrets {
+        crate::wireguard::zeroize_string(&mut out);
+    }
+    result
+}
+
+/// Atomically remove `[wireguard.<name>]`. When `name` is defined in a read-only `config.toml`
+/// and overridden in `settings.toml`, removes only the `settings.toml` override so `config.toml`'s
+/// definition (and any remote hosts referencing it) stay intact. Refuses if full removal would
+/// orphan a `[[remote]]` host, or if `name` is defined only in a read-only `config.toml`.
+pub(crate) fn remove_wireguard_profile(config: &Path, name: &str) -> Result<(), String> {
+    crate::validate_wireguard_name(name)?;
+    let _lock = lock_beside(config)?;
+    let file = path_beside(config);
+    let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+
+    let merged = merge(&base, &text)?;
+    let (merged_cfg, _) = Config::parse_with_warnings(&merged.text)?;
+    if merged_cfg.wireguard(name).is_none() {
+        return Err(format!("no wireguard profile named {name:?}"));
+    }
+
+    let mut overlay_doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(&text, e.message(), e.span())
+    })?;
+    let mut base_doc: DocumentMut = base.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(&base, e.message(), e.span())
+    })?;
+    let in_overlay = overlay_doc
+        .get("wireguard")
+        .and_then(Item::as_table_like)
+        .is_some_and(|t| t.contains_key(name));
+    let in_base = base_doc
+        .get("wireguard")
+        .and_then(Item::as_table_like)
+        .is_some_and(|t| t.contains_key(name));
+
+    if in_base && crate::config_read_only(config) {
+        if !in_overlay {
+            return Err(format!(
+                "wireguard profile {name:?} is defined in read-only config.toml; remove it there"
+            ));
+        }
+        remove_wireguard_entry(&mut overlay_doc, name);
+        let mut new_overlay = overlay_doc.to_string();
+        let has_secrets = has_inline_wireguard_secrets(&new_overlay);
+        let result = (|| {
+            let remerged = merge(&base, &new_overlay)?;
+            let (remerged_cfg, _) = Config::parse_with_warnings(&remerged.text)?;
+            if remerged_cfg.wireguard(name).is_none() {
+                return Err(format!(
+                    "wireguard profile {name:?} could not be restored from config.toml"
+                ));
+            }
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            write_file(&file, &new_overlay, has_secrets)
+                .map_err(|e| format!("{}: {e}", file.display()))
+        })();
+        if has_secrets {
+            crate::wireguard::zeroize_string(&mut new_overlay);
+        }
+        return result;
+    }
+
+    let users: Vec<&str> = merged_cfg
+        .remote
+        .iter()
+        .filter(|r| r.wireguard.as_deref() == Some(name))
+        .map(|r| r.name.as_str())
+        .collect();
+    if !users.is_empty() {
+        return Err(format!(
+            "cannot remove wireguard profile {name:?}: still used by remote host(s): {}",
+            users.join(", ")
+        ));
+    }
+
+    if in_base {
+        let base_cfg = Config::parse(&base)?;
+        let base_users: Vec<&str> = base_cfg
+            .remote
+            .iter()
+            .filter(|r| r.wireguard.as_deref() == Some(name))
+            .map(|r| r.name.as_str())
+            .collect();
+        if !base_users.is_empty() {
+            return Err(format!(
+                "cannot remove wireguard profile {name:?}: still referenced in config.toml by remote host(s): {}",
+                base_users.join(", ")
+            ));
+        }
+        remove_wireguard_entry(&mut base_doc, name);
+    }
+    if in_overlay {
+        remove_wireguard_entry(&mut overlay_doc, name);
+    }
+
+    let mut new_base = if in_base {
+        base_doc.to_string()
+    } else {
+        base.clone()
+    };
+    let mut new_overlay = if in_overlay {
+        overlay_doc.to_string()
+    } else {
+        text.clone()
+    };
+    let orig_base_has_secrets = has_inline_wireguard_secrets(&base);
+    let base_has_secrets = has_inline_wireguard_secrets(&new_base);
+    let overlay_has_secrets = has_inline_wireguard_secrets(&new_overlay);
+
+    let result = (|| {
+        if in_base {
+            Config::parse_with_warnings(&new_base)?;
+        }
+        let remerged = merge(&new_base, &new_overlay)?;
+        Config::parse_with_warnings(&remerged.text)?;
+
+        if in_base {
+            if let Some(dir) = config.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            write_file(config, &new_base, base_has_secrets)
+                .map_err(|e| format!("{}: {e}", config.display()))?;
+        }
+        if in_overlay {
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            if let Err(e) = write_file(&file, &new_overlay, overlay_has_secrets) {
+                if in_base {
+                    let _ = write_file(config, &base, orig_base_has_secrets);
+                }
+                return Err(format!("{}: {e}", file.display()));
+            }
+        }
+        Ok(())
+    })();
+
+    if base_has_secrets {
+        crate::wireguard::zeroize_string(&mut new_base);
+    }
+    if overlay_has_secrets {
+        crate::wireguard::zeroize_string(&mut new_overlay);
+    }
+    result
+}
+
+fn remove_wireguard_entry(doc: &mut DocumentMut, name: &str) {
+    if let Some(wg) = doc.get_mut("wireguard").and_then(Item::as_table_like_mut) {
+        wg.remove(name);
+        if wg.is_empty() {
+            doc.remove("wireguard");
+        }
+    }
+}
+
+fn wireguard_config_to_table(cfg: &crate::WireGuardConfig) -> toml_edit::Table {
+    let mut t = toml_edit::Table::new();
+    if let Some(cf) = &cfg.config_file {
+        t["config_file"] = toml_edit::value(cf.trim());
+    }
+    if let Some(ep) = &cfg.endpoint {
+        t["endpoint"] = toml_edit::value(ep.trim());
+    }
+    if let Some(pk) = &cfg.server_public_key {
+        t["server_public_key"] = toml_edit::value(pk.trim());
+    }
+    if let Some(sk) = &cfg.private_key {
+        t["private_key"] = toml_edit::value(sk.expose().trim());
+    }
+    if let Some(path) = &cfg.private_key_file {
+        t["private_key_file"] = toml_edit::value(path.trim());
+    }
+    if let Some(psk) = &cfg.preshared_key {
+        t["preshared_key"] = toml_edit::value(psk.expose().trim());
+    }
+    if let Some(path) = &cfg.preshared_key_file {
+        t["preshared_key_file"] = toml_edit::value(path.trim());
+    }
+    if let Some(addr) = &cfg.address {
+        t["address"] = toml_edit::value(addr.trim());
+    }
+    if let Some(mtu) = cfg.mtu {
+        t["mtu"] = toml_edit::value(i64::from(mtu));
+    }
+    if let Some(ka) = cfg.persistent_keepalive_secs {
+        t["persistent_keepalive_secs"] = toml_edit::value(i64::from(ka));
+    }
+    if let Some(ips) = &cfg.allowed_ips {
+        let mut arr = toml_edit::Array::new();
+        for ip in ips {
+            arr.push(ip.trim());
+        }
+        t["allowed_ips"] = toml_edit::value(arr);
+    }
+    t
 }
 
 /// `remote` as `[[remote]]` tables, also when written inline (`remote = [{ name = … }]`); `None`
@@ -290,7 +797,9 @@ fn edit(text: &str, key: &str, value: Option<toml_edit::Value>) -> Result<String
     if path.iter().any(|p| p.is_empty()) {
         return Err(format!("expected a setting name, got {key:?}"));
     }
-    let mut doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(text, e.message(), e.span())
+    })?;
     match value {
         Some(value) => {
             let (last, parents) = path.split_last().expect("a key has a name");
@@ -380,6 +889,12 @@ fn set_path(table: &mut Table, path: &[String], value: Value) {
                 *child = Value::Table(Table::new());
             }
             if let Value::Table(child) = child {
+                if first == "wireguard"
+                    && let [profile_name] = rest
+                {
+                    child.insert(profile_name.clone(), value);
+                    return;
+                }
                 if first == "keybindings"
                     && let [leaf] = rest
                     && let Ok(norm) = crate::normalize_key_sequence(leaf)
@@ -419,6 +934,11 @@ fn merge_tables(base: &mut Table, overlay: &Table) {
             (Some(Value::Table(b)), Value::Table(o)) if key == "keybindings" => {
                 merge_keybindings_tables(b, o);
             }
+            (Some(Value::Table(b)), Value::Table(o)) if key == "wireguard" => {
+                for (name, profile) in o {
+                    b.insert(name.clone(), profile.clone());
+                }
+            }
             (Some(Value::Table(b)), Value::Table(o)) => merge_tables(b, o),
             _ => {
                 base.insert(key.clone(), value.clone());
@@ -427,14 +947,18 @@ fn merge_tables(base: &mut Table, overlay: &Table) {
     }
 }
 
-/// The settings of `table` with their paths: its values, arrays of tables, and empty tables (a
-/// table with contents is only its contents).
+/// The settings of `table` with their paths: its values, arrays of tables, whole `[wireguard.<name>]`
+/// profiles, and empty tables (a table with contents is only its contents).
 fn leaves(table: &Table) -> Vec<(Vec<String>, Value)> {
     fn walk(table: &Table, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, Value)>) {
         for (key, value) in table {
             prefix.push(key.clone());
             match value {
-                Value::Table(child) if !child.is_empty() => walk(child, prefix, out),
+                Value::Table(child)
+                    if !child.is_empty() && !(prefix.len() == 2 && prefix[0] == "wireguard") =>
+                {
+                    walk(child, prefix, out);
+                }
                 _ => out.push((prefix.clone(), value.clone())),
             }
             prefix.pop();
@@ -442,6 +966,13 @@ fn leaves(table: &Table) -> Vec<(Vec<String>, Value)> {
     }
     let mut out = Vec::new();
     walk(table, &mut Vec::new(), &mut out);
+    // Apply `[wireguard.*]` definitions before `[[remote]]` so hosts referencing overlay-defined
+    // WireGuard profiles validate even when an unrelated overlay warning triggers the slow path.
+    out.sort_by_key(|(path, _)| match path.first().map(String::as_str) {
+        Some("wireguard") => 0u8,
+        Some("remote") => 2u8,
+        _ => 1u8,
+    });
     out
 }
 
@@ -825,5 +1356,397 @@ mod tests {
         );
 
         std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn merge_slow_path_applies_wireguard_before_remote() {
+        let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let valid_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let overlay = format!(
+            "[font]\n\
+             size = 1.0\n\
+             bogus_key = true\n\n\
+             [[remote]]\n\
+             name = \"homelab\"\n\
+             host = \"me@10.0.10.5\"\n\
+             wireguard = \"home\"\n\n\
+             [wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.10.2/24\"\n"
+        );
+        let merged = merge(DEFAULT_CONFIG_TOML, &overlay).unwrap();
+        assert!(
+            !merged.warnings.is_empty(),
+            "unrelated bad settings should trigger slow path"
+        );
+        let cfg = Config::parse(&merged.text).unwrap();
+        assert!(cfg.wireguard("home").is_some(), "wireguard.home must survive");
+        let host = cfg.remote("homelab").expect("remote referencing overlay wireguard must survive slow path");
+        assert_eq!(host.wireguard.as_deref(), Some("home"));
+    }
+
+    #[test]
+    fn preserve_existing_secrets_on_config_file_and_validated_existing() {
+        let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let valid_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let valid_psk = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+        // 1. Existing config_file profile WITH inline private_key & preshared_key overrides.
+        let config = temp_config("wg-preserve-cf", "");
+        let initial = crate::WireGuardConfig {
+            config_file: Some("/tmp/wg.conf".into()),
+            endpoint: Some("203.0.113.10:51820".into()),
+            private_key: Some(crate::RedactedSecret::from(valid_priv)),
+            preshared_key: Some(crate::RedactedSecret::from(valid_psk)),
+            ..Default::default()
+        };
+        crate::upsert_wireguard_profile(&config, "home", &initial, false).unwrap();
+
+        // Editing endpoint while keeping config_file and omitting keys preserves both inline secrets.
+        let edited = crate::WireGuardConfig {
+            config_file: Some("/tmp/wg.conf".into()),
+            endpoint: Some("203.0.113.99:51820".into()),
+            ..Default::default()
+        };
+        crate::upsert_wireguard_profile(&config, "home", &edited, true).unwrap();
+        let (cfg, _) = Config::load_with_warnings_from(&config).unwrap();
+        let home = cfg.wireguard("home").unwrap();
+        assert_eq!(home.endpoint.as_deref(), Some("203.0.113.99:51820"));
+        assert_eq!(
+            home.private_key.as_ref().map(crate::RedactedSecret::expose),
+            Some(valid_priv)
+        );
+        assert_eq!(
+            home.preshared_key.as_ref().map(crate::RedactedSecret::expose),
+            Some(valid_psk)
+        );
+
+        // Switching to private_key_file while sending "[REDACTED]" drops the sentinel cleanly.
+        let switch_to_file = crate::WireGuardConfig {
+            config_file: Some("/tmp/wg.conf".into()),
+            endpoint: Some("203.0.113.99:51820".into()),
+            private_key: Some(crate::RedactedSecret::from(crate::WG_REDACTED_SENTINEL)),
+            private_key_file: Some("/tmp/wg.key".into()),
+            preshared_key: Some(crate::RedactedSecret::from(crate::WG_REDACTED_SENTINEL)),
+            preshared_key_file: Some("/tmp/wg.psk".into()),
+            ..Default::default()
+        };
+        crate::upsert_wireguard_profile(&config, "home", &switch_to_file, true).unwrap();
+        let (cfg2, _) = Config::load_with_warnings_from(&config).unwrap();
+        let home2 = cfg2.wireguard("home").unwrap();
+        assert!(home2.private_key.is_none());
+        assert_eq!(home2.private_key_file.as_deref(), Some("/tmp/wg.key"));
+        assert!(home2.preshared_key.is_none());
+        assert_eq!(home2.preshared_key_file.as_deref(), Some("/tmp/wg.psk"));
+
+        // 2. Unvalidated/broken overlay entry falls back to valid base profile for `existing`.
+        let base_cfg = format!(
+            "[wireguard.office]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.20.2/24\"\n"
+        );
+        let config2 = temp_config("wg-validated-existing", &base_cfg);
+        let overlay2 = path_beside(&config2);
+        // Write an invalid override (bad endpoint) with a bogus key that merge() rejects.
+        std::fs::write(
+            &overlay2,
+            format!(
+                "[wireguard.office]\n\
+                 endpoint = \"not-a-valid-endpoint\"\n\
+                 server_public_key = \"{valid_pub}\"\n\
+                 private_key = \"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\"\n\
+                 address = \"10.0.20.2/24\"\n"
+            ),
+        )
+        .unwrap();
+        let fix = crate::WireGuardConfig {
+            endpoint: Some("203.0.113.77:51820".into()),
+            server_public_key: Some(valid_pub.into()),
+            address: Some("10.0.20.2/24".into()),
+            ..Default::default()
+        };
+        crate::upsert_wireguard_profile(&config2, "office", &fix, true).unwrap();
+        let (cfg3, _) = Config::load_with_warnings_from(&config2).unwrap();
+        assert_eq!(
+            cfg3.wireguard("office")
+                .unwrap()
+                .private_key
+                .as_ref()
+                .map(crate::RedactedSecret::expose),
+            Some(valid_priv),
+            "must preserve secret from effective validated base, not rejected overlay entry"
+        );
+
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(config2.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_wireguard_profile_resets_overlay_override_for_readonly_base_while_referenced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let valid_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let base = format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.10.2/24\"\n\n\
+             [[remote]]\n\
+             name = \"homelab\"\n\
+             host = \"me@10.0.10.5\"\n\
+             wireguard = \"home\"\n"
+        );
+        let config = temp_config("wg-ro-override-reset", &base);
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Override [wireguard.home] in settings.toml.
+        let override_prof = crate::WireGuardConfig {
+            endpoint: Some("203.0.113.88:51820".into()),
+            server_public_key: Some(valid_pub.into()),
+            address: Some("10.0.10.2/24".into()),
+            ..Default::default()
+        };
+        crate::upsert_wireguard_profile(&config, "home", &override_prof, true).unwrap();
+        let (cfg_over, _) = Config::load_with_warnings_from(&config).unwrap();
+        assert_eq!(
+            cfg_over.wireguard("home").unwrap().endpoint.as_deref(),
+            Some("203.0.113.88:51820")
+        );
+
+        // Removing while referenced by `homelab` resets ONLY the settings.toml override.
+        crate::remove_wireguard_profile(&config, "home").unwrap();
+        let (cfg_restored, _) = Config::load_with_warnings_from(&config).unwrap();
+        assert_eq!(
+            cfg_restored.wireguard("home").unwrap().endpoint.as_deref(),
+            Some("203.0.113.10:51820")
+        );
+        assert_eq!(
+            cfg_restored.remote("homelab").unwrap().wireguard.as_deref(),
+            Some("home")
+        );
+        let overlay_text = read(&path_beside(&config)).unwrap();
+        assert!(!overlay_text.contains("[wireguard"), "{overlay_text}");
+
+        // A second removal now fails with the read-only config.toml error.
+        let err = crate::remove_wireguard_profile(&config, "home").unwrap_err();
+        assert!(err.contains("read-only config.toml"), "{err}");
+
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replace_file_private_rejects_symlinks_and_enforces_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let config = temp_config("wg-private-write", "");
+        let dir = config.parent().unwrap();
+
+        // Existing 0o644 file gets tightened to 0o600 atomically.
+        let secret_file = dir.join("settings.toml");
+        std::fs::write(&secret_file, "old").unwrap();
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        replace_file_private(&secret_file, b"secret-content").unwrap();
+        let mode = std::fs::metadata(&secret_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&secret_file).unwrap(), "secret-content");
+
+        // Symlinked target file is refused.
+        let target = dir.join("target.toml");
+        std::fs::write(&target, "untouched").unwrap();
+        let link = dir.join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(replace_file_private(&link, b"leak").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+
+        // Symlinked parent directory is refused.
+        let link_dir = dir.join("linked_dir");
+        std::os::unix::fs::symlink(dir, &link_dir).unwrap();
+        assert!(replace_file_private(&link_dir.join("out.toml"), b"leak").is_err());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn toml_parse_errors_never_leak_inline_wireguard_secrets() {
+        let secret_priv = "SECRET_PRIV_KEY_DO_NOT_LEAK_123456789012345=";
+        let secret_psk = "SECRET_PSK_KEY_DO_NOT_LEAK_9876543210987654=";
+
+        // Broken TOML right next to inline secrets in config.toml.
+        let broken_base = format!(
+            "[wireguard.home]\n\
+             private_key = \"{secret_priv}\"\n\
+             preshared_key = \"{secret_psk}\"\n\
+             endpoint = \"203.0.113.10:51820\" oops\n"
+        );
+        let parse_err = Config::parse(&broken_base).unwrap_err();
+        assert!(!parse_err.contains(secret_priv), "Config::parse leaked private_key: {parse_err}");
+        assert!(!parse_err.contains(secret_psk), "Config::parse leaked preshared_key: {parse_err}");
+
+        let merge_base_err = merge(&broken_base, "").err().expect("broken base must err");
+        assert!(!merge_base_err.contains(secret_priv), "merge(base) leaked private_key: {merge_base_err}");
+        assert!(!merge_base_err.contains(secret_psk), "merge(base) leaked preshared_key: {merge_base_err}");
+
+        // Broken TOML right next to inline secrets in settings.toml.
+        let merged = merge(DEFAULT_CONFIG_TOML, &broken_base).unwrap();
+        assert!(!merged.warnings.is_empty());
+        for w in &merged.warnings {
+            assert!(!w.contains(secret_priv), "merge(overlay) warning leaked private_key: {w}");
+            assert!(!w.contains(secret_psk), "merge(overlay) warning leaked preshared_key: {w}");
+        }
+
+        // settings::view_at must never expose secrets in error/warnings.
+        let config = temp_config("wg-scrub-err", &broken_base);
+        let view = crate::settings::view_at(&config).to_string();
+        assert!(!view.contains(secret_priv), "view_at leaked private_key: {view}");
+        assert!(!view.contains(secret_psk), "view_at leaked preshared_key: {view}");
+
+        // upsert_wireguard_profile against corrupt settings.toml must never leak secrets.
+        let config2 = temp_config("wg-scrub-overlay", "");
+        std::fs::write(path_beside(&config2), &broken_base).unwrap();
+        let valid = crate::WireGuardConfig {
+            endpoint: Some("203.0.113.10:51820".into()),
+            server_public_key: Some("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into()),
+            private_key: Some(crate::RedactedSecret::from(
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            )),
+            address: Some("10.0.10.2/24".into()),
+            ..Default::default()
+        };
+        let upsert_err = crate::upsert_wireguard_profile(&config2, "other", &valid, false).unwrap_err();
+        assert!(!upsert_err.contains(secret_priv), "upsert leaked private_key: {upsert_err}");
+        assert!(!upsert_err.contains(secret_psk), "upsert leaked preshared_key: {upsert_err}");
+
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::remove_dir_all(config2.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn concurrent_overlay_mutations_do_not_lose_profiles_or_settings() {
+        let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let valid_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let config = temp_config("wg-flock-concurrency", "");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(10));
+        let mut handles = Vec::new();
+
+        for i in 0..6usize {
+            let cfg_path = config.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                let name = format!("wg{i}");
+                let prof = crate::WireGuardConfig {
+                    endpoint: Some(format!("203.0.113.{}:51820", 10 + i)),
+                    server_public_key: Some(valid_pub.into()),
+                    private_key: Some(crate::RedactedSecret::from(valid_priv)),
+                    address: Some(format!("10.0.{i}.2/24")),
+                    ..Default::default()
+                };
+                bar.wait();
+                crate::upsert_wireguard_profile(&cfg_path, &name, &prof, false).unwrap();
+            }));
+        }
+
+        for (idx, (chord, action)) in [
+            ("cmd+shift+1", "new_tab"),
+            ("cmd+shift+2", "split_right"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cfg_path = config.clone();
+            let bar = barrier.clone();
+            let _ = idx;
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                crate::settings::set_keybinding_at(&cfg_path, chord, Some(action)).unwrap();
+            }));
+        }
+
+        for (key, val) in [
+            ("font.size", serde_json::json!(16.0)),
+            ("window.padding_x", serde_json::json!(12.0)),
+        ] {
+            let cfg_path = config.clone();
+            let bar = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                crate::settings::set_at(&cfg_path, key, &val).unwrap();
+            }));
+        }
+
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        let (cfg, warnings) = Config::load_with_warnings_from(&config).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for i in 0..6usize {
+            let name = format!("wg{i}");
+            let p = cfg
+                .wireguard(&name)
+                .unwrap_or_else(|| panic!("concurrent write lost profile {name}"));
+            assert_eq!(p.endpoint.as_deref(), Some(format!("203.0.113.{}:51820", 10 + i).as_str()));
+        }
+        let k1 = crate::normalize_key_sequence("cmd+shift+1").unwrap();
+        let k2 = crate::normalize_key_sequence("cmd+shift+2").unwrap();
+        assert_eq!(cfg.keybindings.get(&k1).map(String::as_str), Some("new_tab"));
+        assert_eq!(cfg.keybindings.get(&k2).map(String::as_str), Some("split_right"));
+        assert_eq!(cfg.font.size, 16.0);
+        assert_eq!(cfg.window.padding_x, 12.0);
+
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_wireguard_rolls_back_config_toml_if_overlay_write_fails() {
+        let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let valid_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let base_text = format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.10.2/24\"\n"
+        );
+        let config = temp_config("wg-remove-rollback", &base_text);
+        let dir = config.parent().unwrap();
+
+        // Point settings.toml at a symlink containing `home` plus another inline-secret profile so
+        // removing `home` still leaves inline secrets in settings.toml and triggers symlink refusal.
+        let overlay_target = dir.join("external-settings.toml");
+        let overlay_text = format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.11:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.10.2/24\"\n\
+             [wireguard.other]\n\
+             endpoint = \"203.0.113.12:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.11.2/24\"\n"
+        );
+        std::fs::write(&overlay_target, &overlay_text).unwrap();
+        let overlay_link = path_beside(&config);
+        std::os::unix::fs::symlink(&overlay_target, &overlay_link).unwrap();
+
+        let err = remove_wireguard_profile(&config, "home").unwrap_err();
+        assert!(err.contains("private_key_file"), "{err}");
+
+        // config.toml must be rolled back intact (still defining [wireguard.home]).
+        let after_base = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(after_base, base_text);
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
