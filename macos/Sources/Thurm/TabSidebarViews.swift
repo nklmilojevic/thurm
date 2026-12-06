@@ -682,6 +682,7 @@ final class TabRowView: NSTableCellView {
     private var titleLeading: NSLayoutConstraint!
     private var titleEnd: NSLayoutConstraint!
     private var subtitleEnd: NSLayoutConstraint!
+    private var compactWorkingTrailing: NSLayoutConstraint!
     private var normalConstraints: [NSLayoutConstraint] = []
     private var compactConstraints: [NSLayoutConstraint] = []
     private(set) var isCompact = false
@@ -708,6 +709,7 @@ final class TabRowView: NSTableCellView {
         unreadDot.wantsLayer = true
         unreadDot.layer?.cornerRadius = 3
         unreadDot.isHidden = true
+        unreadDot.setAccessibilityIdentifier("TabRowUnreadDot")
         title.font = .systemFont(ofSize: 13)
         subtitle.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         subtitle.textColor = SessionManager.shared.config.chrome.contentSecondary
@@ -744,9 +746,10 @@ final class TabRowView: NSTableCellView {
             subtitleEnd,
             shortcut.firstBaselineAnchor.constraint(equalTo: subtitle.firstBaselineAnchor),
         ]
+        compactWorkingTrailing = working.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor)
         compactConstraints = [
             titleBox.centerYAnchor.constraint(equalTo: centerYAnchor),
-            working.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor),
+            compactWorkingTrailing,
             working.centerYAnchor.constraint(equalTo: centerYAnchor),
             shortcut.firstBaselineAnchor.constraint(equalTo: title.firstBaselineAnchor),
         ]
@@ -809,6 +812,8 @@ final class TabRowView: NSTableCellView {
         muteTrailing.constant = (!muteIcon.isHidden && working.isShown) ? -4 : 0
         unreadTrailing.constant = (!unreadDot.isHidden && (!muteIcon.isHidden || working.isShown)) ? -4 : 0
         if isCompact {
+            compactWorkingTrailing.constant = (!working.isShown && (!muteIcon.isHidden || !unreadDot.isHidden)
+                && !shortcut.stringValue.isEmpty) ? -4 : 0
             titleEnd.constant = (hasBadge || !shortcut.stringValue.isEmpty) ? -6 : 0
         } else {
             titleEnd.constant = -6

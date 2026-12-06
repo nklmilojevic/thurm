@@ -104,7 +104,12 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
                     n.authorized = granted
                     let waiting = n.waitingForAuthorization ?? []
                     n.waitingForAuthorization = nil
-                    if granted { waiting.forEach(n.add) }
+                    if granted {
+                        waiting.filter { req in
+                            guard let pane = Notifications.pane(of: req.content.userInfo) else { return true }
+                            return !SessionManager.shared.isPaneMuted(pane)
+                        }.forEach(n.add)
+                    }
                 }
             }
         }

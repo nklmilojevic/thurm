@@ -271,6 +271,8 @@ extension SessionManager {
                                 floating: r.floating, floatingHidden: tab.floatingHidden ?? false,
                                 title: tab.title)
                 t.pinned = tab.pinned ?? false
+                t.muted = tab.muted ?? false
+                t.unread = tab.unread ?? false
                 let insertIdx: Int
                 if at < tabs.count, let hostIdx = host.tabs.firstIndex(where: { $0 === tabs[at] }) {
                     insertIdx = hostIdx
@@ -286,6 +288,8 @@ extension SessionManager {
                                        floating: r.floating, floatingHidden: tab.floatingHidden)
                 t.workspaceID = host.workspaceID
                 t.pinned = tab.pinned ?? false
+                t.muted = tab.muted ?? false
+                t.unread = tab.unread ?? false
                 let anchor = at < tabs.count ? tabs[at].windowController : tabs.last?.windowController ?? host
                 if let w = t.window, let anchorWindow = anchor?.window {
                     w.setFrame(anchorWindow.frame, display: false)

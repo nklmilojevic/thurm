@@ -86,6 +86,10 @@ pub struct TabLayout {
     pub floating_hidden: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 /// A pane lifted out of a tab's splits, shown as a card above them.
@@ -333,6 +337,8 @@ mod tests {
                         floating: Vec::new(),
                         floating_hidden: false,
                         pinned: false,
+                        muted: false,
+                        unread: false,
                     },
                     TabLayout {
                         title: Some("logs".into()),
@@ -344,6 +350,8 @@ mod tests {
                         floating: Vec::new(),
                         floating_hidden: false,
                         pinned: false,
+                        muted: false,
+                        unread: false,
                     },
                 ],
                 selected_tab: 1,
@@ -370,6 +378,8 @@ mod tests {
                         floating: Vec::new(),
                         floating_hidden: false,
                         pinned: false,
+                        muted: false,
+                        unread: false,
                     }],
                     selected_tab: 0,
                     host: None,
@@ -385,6 +395,8 @@ mod tests {
                 floating: Vec::new(),
                 floating_hidden: false,
                 pinned: false,
+                muted: false,
+                unread: false,
             }),
         }
     }
@@ -460,6 +472,8 @@ mod tests {
             floating: Vec::new(),
             floating_hidden: false,
             pinned: false,
+            muted: false,
+            unread: false,
         });
         l.workspaces[0].host = Some("devbox".into());
         let json = serde_json::to_string(&l).unwrap();
@@ -494,6 +508,8 @@ mod tests {
             floating: Vec::new(),
             floating_hidden: false,
             pinned: false,
+            muted: false,
+            unread: false,
         };
         let split = |a, b| LayoutNode::Split {
             dir: SplitDir::Down,
@@ -646,6 +662,23 @@ mod tests {
         let old: TabLayout =
             serde_json::from_str(r#"{"root":{"type":"pane","id":1},"focused":1}"#).unwrap();
         assert!(!old.pinned);
+        assert!(!old.muted);
+        assert!(!old.unread);
+    }
+
+    #[test]
+    fn tab_layout_codes_muted_and_unread() {
+        let mut l = sample();
+        l.windows[0].tabs[0].muted = true;
+        l.windows[0].tabs[0].unread = true;
+        l.workspaces[1].tabs[0].muted = true;
+        let json = serde_json::to_string(&l).unwrap();
+        assert_eq!(json.matches(r#""muted":true"#).count(), 2);
+        assert_eq!(json.matches(r#""unread":true"#).count(), 1);
+        assert_eq!(serde_json::from_str::<Layout>(&json).unwrap(), l);
+        l.retain_panes(&|id| id != 2);
+        assert!(l.windows[0].tabs[0].muted && l.windows[0].tabs[0].unread);
+        assert!(l.workspaces[1].tabs[0].muted && !l.workspaces[1].tabs[0].unread);
     }
 
     #[test]

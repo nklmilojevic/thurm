@@ -533,7 +533,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Removes `tab` from this window. Returns `true` without mutating when `tab` is the sole
     /// tab left (the caller then switches to another workspace or closes the window).
     @discardableResult
-    func removeTab(_ tab: TabItem, detach: Bool = true) -> Bool {
+    func removeTab(_ tab: TabItem, detach: Bool = true, notifySelection: Bool = true) -> Bool {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return false }
         if tabs.count == 1 { return true }
         let wasSelected = index == selectedTabIndex
@@ -564,7 +564,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             }
             next.content.focusedView?.reportFocus()
             updateTitle()
-            SessionManager.shared.tabSelected(next, in: self)
+            if notifySelection {
+                SessionManager.shared.tabSelected(next, in: self)
+            }
             sidebar?.reload()
         } else {
             updateTitle()

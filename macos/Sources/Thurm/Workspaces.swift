@@ -794,6 +794,9 @@ extension SessionManager {
     func setMuted(_ tab: TabItem, _ muted: Bool) {
         guard tab.muted != muted else { return }
         tab.muted = muted
+        if muted {
+            Notifications.shared.withdraw(panes: Set(tab.content.paneIds))
+        }
         scheduleLayoutSave()
     }
 
@@ -805,6 +808,9 @@ extension SessionManager {
     func toggleMute(_ tab: HiddenTab) {
         guard let ws = workspace(tab.workspace), tab.index < ws.hiddenTabs.count else { return }
         ws.toggleHiddenMute(at: tab.index)
+        if ws.hiddenTabs[tab.index].muted == true {
+            Notifications.shared.withdraw(panes: Set(ws.hiddenTabs[tab.index].panes))
+        }
         updateDockBadge()
         refreshSidebars()
         scheduleLayoutSave()
@@ -820,8 +826,7 @@ extension SessionManager {
 
     func setUnread(_ tab: TabItem, _ unread: Bool) {
         if unread {
-            let isActiveNow = tab.isSelected && (tab.windowController?.isClosed == false)
-            tab.keepUnreadUntilFocusLeavesOrInteracted = isActiveNow
+            tab.keepUnreadUntilFocusLeavesOrInteracted = isTabCurrentlyActive(tab)
             tab.unread = true
         } else {
             tab.keepUnreadUntilFocusLeavesOrInteracted = false
@@ -872,20 +877,20 @@ extension SessionManager {
         var seenLive = Set<ObjectIdentifier>()
         for t in regularTabs {
             let oid = ObjectIdentifier(t)
-            guard seenLive.insert(oid).inserted, t.unread else { continue }
+            guard seenLive.insert(oid).inserted, t.unread, !t.muted else { continue }
             if !t.content.paneIds.contains(where: alertPanes.contains) {
                 count += 1
             }
         }
         for ws in workspaces where !isShown(ws) {
             if let cached = ws.cachedTabs {
-                for t in cached where t.unread {
+                for t in cached where t.unread && !t.muted {
                     if !t.content.paneIds.contains(where: alertPanes.contains) {
                         count += 1
                     }
                 }
             } else {
-                for t in ws.hiddenTabs where t.unread == true {
+                for t in ws.hiddenTabs where t.unread == true && t.muted != true {
                     if !t.panes.contains(where: alertPanes.contains) {
                         count += 1
                     }
@@ -924,7 +929,7 @@ extension SessionManager {
 
     func canTearOffTab(_ tab: TabItem) -> Bool {
         guard let c = tab.windowController, !c.isQuick, !c.isClosed, !tab.isClosed,
-              c.window != nil else { return false }
+              tab.wall == nil, c.window != nil else { return false }
         return windowTabs(of: c).count > 1
     }
 
@@ -951,7 +956,7 @@ extension SessionManager {
         )
 
         if c.usesSingleWindowTabs && group(of: c).count == 1 {
-            guard !c.removeTab(tab, detach: false) else {
+            guard !c.removeTab(tab, detach: false, notifySelection: false) else {
                 workspaces.removeAll { $0 === newWS }
                 return nil
             }
@@ -1050,7 +1055,7 @@ extension SessionManager {
     /// Moves `tab` live into another open regular window `target` on the same host, closing an
     /// emptied single-tab source window and its workspace cleanly.
     @discardableResult
-    func moveTab(_ tab: TabItem, toWindow target: TerminalWindowController) -> Bool {
+    func moveTab(_ tab: TabItem, toWindow target: TerminalWindowController, select: Bool = true) -> Bool {
         guard let src = tab.windowController, !src.isQuick, !src.isClosed, !tab.isClosed,
               !target.isQuick, !target.isClosed, src.window != nil, target.window != nil,
               !group(of: target).contains(where: { $0 === src }),
@@ -1065,7 +1070,7 @@ extension SessionManager {
 
         if targetIsSingleWindow {
             if srcIsSingleWindow && src.tabs.count > 1 {
-                _ = src.removeTab(tab, detach: false)
+                _ = src.removeTab(tab, detach: false, notifySelection: select)
             } else {
                 src.markTabsTransferred()
                 tab.content.removeFromSuperview()
@@ -1077,20 +1082,23 @@ extension SessionManager {
                     workspaces.removeAll { $0.id == oldWsID }
                 }
             }
-            target.insertTab(tab, at: target.tabs.count, select: true)
-            target.window?.makeKeyAndOrderFront(nil)
-            if let view = tab.content.focusedView {
-                target.window?.makeFirstResponder(view)
-                view.reportFocus()
+            target.insertTab(tab, at: target.tabs.count, select: select)
+            if select {
+                target.window?.makeKeyAndOrderFront(nil)
+                if let view = tab.content.focusedView {
+                    target.window?.makeFirstResponder(view)
+                    view.reportFocus()
+                }
             }
             for paneId in tab.content.visiblePaneIds {
                 tab.content.views[paneId]?.invalidatePresentedFrame()
             }
         } else {
             let anchor = group(of: target).last ?? target
+            let prevSelected = target.window?.tabGroup?.selectedWindow ?? target.window
             if srcIsSingleWindow {
                 if src.tabs.count > 1 {
-                    _ = src.removeTab(tab, detach: false)
+                    _ = src.removeTab(tab, detach: false, notifySelection: select)
                 } else {
                     src.markTabsTransferred()
                     tab.content.removeFromSuperview()
@@ -1099,10 +1107,17 @@ extension SessionManager {
                 }
                 let nc = makeController(tabs: [tab], selectedIndex: 0, frame: target.window?.frame)
                 attachAsTab(nc, to: anchor)
-                nc.window?.makeKeyAndOrderFront(nil)
-                if let view = tab.content.focusedView {
-                    nc.window?.makeFirstResponder(view)
-                    view.reportFocus()
+                if select {
+                    nc.window?.makeKeyAndOrderFront(nil)
+                    if let view = tab.content.focusedView {
+                        nc.window?.makeFirstResponder(view)
+                        view.reportFocus()
+                    }
+                } else if let prevSelected {
+                    prevSelected.tabGroup?.selectedWindow = prevSelected
+                }
+                for paneId in tab.content.visiblePaneIds {
+                    tab.content.views[paneId]?.invalidatePresentedFrame()
                 }
                 nc.updateTitle()
             } else {
@@ -1113,12 +1128,20 @@ extension SessionManager {
                     workspaces.removeAll { $0.id == oldWsID }
                 }
                 attachAsTab(src, to: anchor)
-                src.window?.makeKeyAndOrderFront(nil)
-                if let view = src.content.focusedView {
-                    src.window?.makeFirstResponder(view)
-                    view.reportFocus()
+                if select {
+                    src.window?.makeKeyAndOrderFront(nil)
+                    if let view = src.content.focusedView {
+                        src.window?.makeFirstResponder(view)
+                        view.reportFocus()
+                    }
+                } else if let prevSelected {
+                    prevSelected.tabGroup?.selectedWindow = prevSelected
+                }
+                for paneId in tab.content.visiblePaneIds {
+                    tab.content.views[paneId]?.invalidatePresentedFrame()
                 }
                 src.updateTitle()
+                (src.window as? TerminalWindow)?.tabStrip?.reload()
             }
             (target.window as? TerminalWindow)?.tabStrip?.reload()
         }
@@ -1137,8 +1160,10 @@ extension SessionManager {
         let anchorGroup = Set(group(of: anchor).map(ObjectIdentifier.init))
         let anchorHost = workspace(anchor.workspaceID)?.host ?? anchor.host
         return regularControllers.contains { c in
-            c.window != nil && !anchorGroup.contains(ObjectIdentifier(c))
+            c.window != nil
+                && !anchorGroup.contains(ObjectIdentifier(c))
                 && (workspace(c.workspaceID)?.host ?? c.host) == anchorHost
+                && c.tabs.contains { !$0.isClosed && $0.wall == nil }
         }
     }
 
@@ -1151,7 +1176,7 @@ extension SessionManager {
             .flatMap(\.tabs)
             .filter { !$0.isClosed && $0.wall == nil }
         for tab in tabsToMove {
-            _ = moveTab(tab, toWindow: anchor)
+            _ = moveTab(tab, toWindow: anchor, select: false)
         }
     }
 
@@ -1289,16 +1314,16 @@ extension SessionManager {
         let keptGroup = groups.enumerated().first { idx, _ in !indicesToFold.contains(idx) }?.element
         for idx in indicesToFold {
             let g = groups[idx]
-            let tabs = g.flatMap(\.tabs).filter { !$0.content.isEmpty }
-            let ws = makeWorkspace(host: g.first?.host ?? localHost)
+            let layouts = g.flatMap(\.tabs).filter { !$0.content.isEmpty }.map { $0.tabLayout() }
             for c in g {
                 c.closingWithoutConfirmation = true
                 c.window?.close()
             }
-            guard !tabs.isEmpty else { continue }
-            ws.hiddenTabs += tabs.map { $0.tabLayout() }
+            guard !layouts.isEmpty else { continue }
+            let ws = makeWorkspace(host: g.first?.host ?? localHost)
+            ws.hiddenTabs += layouts
             keptGroup?.first?.content.focusedView?.showToast(
-                "\(tabs.count == 1 ? "Tab" : "Tabs") moved to workspace \(ws.name)", duration: 4)
+                "\(layouts.count == 1 ? "Tab" : "Tabs") moved to workspace \(ws.name)", duration: 4)
         }
         refreshSidebars()
         scheduleLayoutSave()

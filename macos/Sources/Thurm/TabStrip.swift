@@ -263,6 +263,28 @@ private final class TabTearOffGhostPanel {
     func hide() {
         if panel.isVisible { panel.orderOut(nil) }
     }
+
+    func close() {
+        panel.orderOut(nil)
+        panel.close()
+    }
+
+    deinit {
+        let panel = self.panel
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                panel.orderOut(nil)
+                panel.close()
+            }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    panel.orderOut(nil)
+                    panel.close()
+                }
+            }
+        }
+    }
 }
 
 /// The tabs: equal-width pills in a faint rounded track, the selected one raised, thin
@@ -291,7 +313,9 @@ private final class TabTrack: NSView {
     private var shown: [Int] = []
     private let overflow = NSButton()
     private let overflowMenu = NSMenu()
-    private lazy var tearOffGhost = TabTearOffGhostPanel()
+    private nonisolated(unsafe) var tearOffGhost: TabTearOffGhostPanel?
+    private nonisolated(unsafe) var dragEscMonitor: Any?
+    private nonisolated(unsafe) var dragWindowObservers: [NSObjectProtocol] = []
 
     static let minPill: CGFloat = 40
     static let maxPill: CGFloat = 260
@@ -320,11 +344,66 @@ private final class TabTrack: NSView {
         fatalError("init(coder:) is not supported")
     }
 
-    private func sync() {
-        if let d = drag, !pills.contains(where: { $0 === d.pill }) {
-            drag = nil
-            tearOffGhost.hide()
+    deinit {
+        if let monitor = dragEscMonitor { NSEvent.removeMonitor(monitor) }
+        for observer in dragWindowObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil || newWindow !== window {
+            cancelDrag()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func cleanupDragMonitors() {
+        if let monitor = dragEscMonitor {
+            NSEvent.removeMonitor(monitor)
+            dragEscMonitor = nil
+        }
+        for observer in dragWindowObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        dragWindowObservers = []
+    }
+
+    private func installDragMonitors() {
+        cleanupDragMonitors()
+        dragEscMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return event }
+            MainActor.assumeIsolated { self?.cancelDrag() }
+            return nil
+        }
+        let nc = NotificationCenter.default
+        dragWindowObservers.append(nc.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancelDrag() }
+        })
+        if let window {
+            for name in [NSWindow.didResignKeyNotification, NSWindow.willCloseNotification] {
+                dragWindowObservers.append(nc.addObserver(forName: name, object: window, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.cancelDrag() }
+                })
+            }
+        }
+    }
+
+    func cancelDrag() {
+        cleanupDragMonitors()
+        tearOffGhost?.hide()
+        for p in pills { p.cancelDragTracking() }
+        if drag != nil {
+            drag = nil
+            needsDisplay = true
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
+    }
+
+    private func sync() {
         while pills.count > tabs.count { pills.removeLast().removeFromSuperview() }
         while pills.count < tabs.count {
             let p = TabPill()
@@ -332,6 +411,13 @@ private final class TabTrack: NSView {
             pills.append(p)
         }
         for (p, t) in zip(pills, tabs) { p.tab = t }
+        if let d = drag {
+            let stillValid = tabs.count > 1 && pills.contains(where: { $0 === d.pill }) && d.pill.tab?.window != nil
+            if !stillValid {
+                cancelDrag()
+                return
+            }
+        }
         needsLayout = true
         needsDisplay = true
     }
@@ -419,6 +505,7 @@ private final class TabTrack: NSView {
                   let from = shown.firstIndex(where: { $0 < pills.count && pills[$0] === pill }) else { return }
             drag = (pill, from, start.x - pill.frame.minX, from, false, screenPoint)
             addSubview(pill, positioned: .below, relativeTo: overflow)
+            installDragMonitors()
             needsDisplay = true
         }
         guard var d = drag, pillWidth > 0 else { return }
@@ -430,7 +517,12 @@ private final class TabTrack: NSView {
             drag = d
             pill.isHidden = true
             if let tab = pill.tab {
-                tearOffGhost.update(tab: tab, at: screenPoint)
+                let ghost = tearOffGhost ?? {
+                    let g = TabTearOffGhostPanel()
+                    tearOffGhost = g
+                    return g
+                }()
+                ghost.update(tab: tab, at: screenPoint)
             }
             if tornChanged {
                 NSAnimationContext.runAnimationGroup { ctx in
@@ -443,7 +535,7 @@ private final class TabTrack: NSView {
             }
             return
         }
-        tearOffGhost.hide()
+        tearOffGhost?.hide()
         pill.isHidden = false
         let w = pillWidth
         let x = min(max(p.x - d.grabX, 3), 3 + CGFloat(shown.count - 1) * w)
@@ -469,7 +561,8 @@ private final class TabTrack: NSView {
     /// target slot in the tab group. Returns `true` if torn off.
     @discardableResult
     func dropped(_ pill: TabPill) -> Bool {
-        tearOffGhost.hide()
+        cleanupDragMonitors()
+        tearOffGhost?.hide()
         guard let d = drag, d.pill === pill else { return false }
         drag = nil
         pill.isHidden = false
@@ -702,6 +795,11 @@ private final class TabPill: NSView {
     /// Where the button went down, in the track: the start of a possible drag.
     private var downAt: NSPoint?
 
+    func cancelDragTracking() {
+        downAt = nil
+        isHidden = false
+    }
+
     /// The pill handles its own drags (moving the tab), not the window's.
     override var mouseDownCanMoveWindow: Bool { false }
 
@@ -730,6 +828,7 @@ private final class TabPill: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? {
         TabHoverCard.shared.dismiss()
+        (superview as? TabTrack)?.cancelDrag()
         guard let tabItem = (tab?.window?.windowController as? TerminalWindowController)?.selectedTab else {
             return nil
         }
@@ -738,6 +837,7 @@ private final class TabPill: NSView {
 
     override func otherMouseDown(with event: NSEvent) {
         TabHoverCard.shared.dismiss()
+        (superview as? TabTrack)?.cancelDrag()
         if event.buttonNumber == 2 { closeTab() }
     }
 

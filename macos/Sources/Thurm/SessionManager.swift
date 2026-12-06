@@ -757,6 +757,14 @@ final class SessionManager: NSObject, CoreDelegate {
     func controllerDidClose(_ c: TerminalWindowController) {
         c.isClosed = true
         if c.isQuick { QuickTerminal.shared.controllerClosed(c) }
+        if !isTerminating && !isSwitchingWorkspace && !c.isQuick && !regularControllers.isEmpty,
+           c.workspaceID != 0,
+           let ws = workspace(c.workspaceID),
+           !isShown(ws),
+           ws.hiddenTabs.isEmpty,
+           (ws.cachedTabs?.isEmpty ?? true) {
+            workspaces.removeAll { $0 === ws }
+        }
         if !isTerminating { syncUiWindowState() }
         refreshSidebars()
         if lastKeyController === c { lastKeyController = nil }
@@ -769,6 +777,35 @@ final class SessionManager: NSObject, CoreDelegate {
             scheduleLayoutSave()
             focusChanged()
         }
+    }
+
+    func isTabCurrentlyActive(_ tab: TabItem) -> Bool {
+        guard let c = tab.windowController, !c.isClosed, !tab.isClosed, tab.isSelected,
+              let w = c.window else { return false }
+        let selectedWin = w.tabGroup?.selectedWindow ?? w
+        guard selectedWin === w else { return false }
+        let app: NSApplication? = NSApp
+        if let keyWindow = app?.keyWindow, keyWindow is TerminalWindow {
+            return w === keyWindow
+        }
+        if let mainWindow = app?.mainWindow, mainWindow is TerminalWindow {
+            return w === mainWindow
+        }
+        return c === currentRegularController
+    }
+
+    func nativeTabSelected(_ c: TerminalWindowController) {
+        guard !c.isQuick, !c.isClosed else { return }
+        for other in group(of: c) where other !== c {
+            other.selectedTab.keepUnreadUntilFocusLeavesOrInteracted = false
+        }
+        if !c.selectedTab.keepUnreadUntilFocusLeavesOrInteracted && c.selectedTab.unread {
+            c.selectedTab.unread = false
+        }
+        workspace(c.workspaceID)?.lastActive = Date()
+        recordTabVisit(c.selectedTab)
+        focusChanged()
+        scheduleLayoutSave()
     }
 
     func controllerBecameKey(_ c: TerminalWindowController) {
@@ -918,24 +955,32 @@ final class SessionManager: NSObject, CoreDelegate {
         }
     }
 
-    /// Whether the pane's agent state counts on the Dock badge.
-    private func onBadge(_ id: PaneKey) -> Bool {
-        guard !isPaneMuted(id) else { return false }
+    /// Whether the pane's agent state would qualify for the Dock badge ignoring mute state.
+    private func hasBadgeableAlert(_ id: PaneKey) -> Bool {
         // An older daemon keeps an exited held pane's agent: nothing is left there to answer.
         guard let info = panes[id], info.alive, info.agent != nil else { return false }
         return config.notice(for: info).badge
     }
 
+    /// Whether the pane's agent state currently counts on the Dock badge.
+    private func countsOnBadge(_ id: PaneKey) -> Bool {
+        !isPaneMuted(id) && hasBadgeableAlert(id)
+    }
+
     func updateDockBadge() {
         // On screen in the active window's tab counts as read.
         if NSApp.isActive, let c = NSApp.keyWindow?.windowController as? TerminalWindowController {
-            for id in c.content.visiblePaneIds where onBadge(id) {
+            for id in c.content.visiblePaneIds where hasBadgeableAlert(id) {
                 seenAlerts.insert(id)
             }
         }
-        seenAlerts = seenAlerts.filter { onBadge($0) }
+        // Alerts suppressed while muted stay seen so unmuting later never resurrects stale badges.
+        for info in panes.values where hasBadgeableAlert(info.key) && isPaneMuted(info.key) {
+            seenAlerts.insert(info.key)
+        }
+        seenAlerts = seenAlerts.filter { hasBadgeableAlert($0) }
         let unseenAlertPanes = panes.values.filter { info in
-            onBadge(info.key) && !seenAlerts.contains(info.key)
+            countsOnBadge(info.key) && !seenAlerts.contains(info.key)
         }.map(\.key)
         let extraUnreadTabs = unreadTabsNotCoveredBy(Set(unseenAlertPanes))
         let count = unseenAlertPanes.count + extraUnreadTabs
@@ -952,6 +997,12 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func appDidBecomeActive() {
         SecureInput.shared.setAppActive(true)
+        if let active = (NSApp?.keyWindow?.windowController as? TerminalWindowController) ?? currentRegularController,
+           !active.isQuick, !active.isClosed,
+           !active.selectedTab.keepUnreadUntilFocusLeavesOrInteracted && active.selectedTab.unread {
+            active.selectedTab.unread = false
+            scheduleLayoutSave()
+        }
         for c in liveControllers {
             c.content.focusedView?.reportFocus()
         }
@@ -962,6 +1013,9 @@ final class SessionManager: NSObject, CoreDelegate {
     func appDidResignActive() {
         clipboardSpool.cancel()
         SecureInput.shared.setAppActive(false)
+        for tab in regularTabs {
+            tab.keepUnreadUntilFocusLeavesOrInteracted = false
+        }
         for c in liveControllers {
             c.content.focusedView?.reportFocus()
             c.content.focusedView?.needsRender = true

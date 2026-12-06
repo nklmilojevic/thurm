@@ -52,18 +52,18 @@ extension SessionManager {
         // the quick terminal's.
         var used = Set(layout.workspaces.flatMap { $0.tabs.flatMap { $0.panes } })
         used.formUnion(layout.quick?.panes ?? [])
+        var frontWindow: NSWindow?
         for var w in layout.windows {
             w.tabs = w.tabs.filter { tab in tab.panes.allSatisfy { !placed.contains($0) } }
+            guard !w.tabs.isEmpty else { continue }
             placed.formUnion(w.tabs.flatMap { $0.panes })
-            // Thurm has one window: the front one of the layout. Older layouts' other windows
-            // come back as workspaces in the background.
-            if regularControllers.isEmpty {
-                restoreWindow(w)
-            } else {
-                hideWindowLayout(w)
+            restoreWindow(w)
+            if frontWindow == nil {
+                frontWindow = regularControllers.last?.window
             }
             used.formUnion(w.tabs.flatMap { $0.panes })
         }
+        frontWindow?.makeKeyAndOrderFront(nil)
 
         // Panes that exist but are not in the layout: tabs of a workspace in the background.
         let orphans = infos.filter { !used.contains($0.key) }.map { $0.key }
@@ -87,17 +87,6 @@ extension SessionManager {
         saveLayoutNow(force: true)
         focusChanged()
         onSessionReady?()
-    }
-
-    /// A saved window's tabs as a workspace in the background.
-    private func hideWindowLayout(_ w: WindowLayout) {
-        guard !w.tabs.isEmpty else { return }
-        var ws = workspace(w.workspace)
-        if ws == nil || (ws.map { isShown($0) || !$0.hiddenTabs.isEmpty } ?? false) {
-            ws = makeWorkspace(host: w.tabs.first?.focusedKey.host ?? localHost)
-        }
-        ws?.hiddenTabs = w.tabs
-        ws?.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
     }
 
     private func restoreWindow(_ w: WindowLayout) {
@@ -222,9 +211,9 @@ extension SessionManager {
         }
         guard Core.shared.isConnected else { return }
         let built = buildLayout()
-        TabFlagPersistence.save(built)
         guard let json = built.jsonString() else { return }
         if !force && json == lastLayoutJSON { return }
+        TabFlagPersistence.save(built)
         lastLayoutJSON = json
         if blocking {
             // At quit: a daemon that stopped answering must not hold up Quit (or an update).
@@ -383,9 +372,11 @@ extension SessionManager {
                     let incomingDate = Date(timeIntervalSince1970: TimeInterval(wsLayout.lastActive))
                     if incomingDate > existing.lastActive { existing.lastActive = incomingDate }
                     if !isShown(existing) {
-                        let clampedSel = wsLayout.tabs.isEmpty ? 0 : min(max(0, wsLayout.selectedTab), wsLayout.tabs.count - 1)
-                        if existing.hiddenTabs != wsLayout.tabs || existing.hiddenSelectedTab != clampedSel {
-                            existing.hiddenTabs = wsLayout.tabs
+                        let existingTabs = existing.cachedTabs?.map { $0.tabLayout() } ?? existing.hiddenTabs
+                        let adjustedTabs = Self.preservingLocalFlags(wsLayout.tabs, from: existingTabs)
+                        let clampedSel = adjustedTabs.isEmpty ? 0 : min(max(0, wsLayout.selectedTab), adjustedTabs.count - 1)
+                        if existing.hiddenTabs != adjustedTabs || existing.hiddenSelectedTab != clampedSel {
+                            existing.hiddenTabs = adjustedTabs
                             existing.hiddenSelectedTab = clampedSel
                         }
                     }
@@ -408,7 +399,8 @@ extension SessionManager {
                         ws = workspaces.first(where: { $0.host == host && !retainedWsIDs.contains($0.id) })
                             ?? makeWorkspace(host: host)
                     }
-                    ws.hiddenTabs = w.tabs
+                    let existingTabs = ws.cachedTabs?.map { $0.tabLayout() } ?? ws.hiddenTabs
+                    ws.hiddenTabs = Self.preservingLocalFlags(w.tabs, from: existingTabs)
                     ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
                     retainedWsIDs.insert(ws.id)
                 }
@@ -430,7 +422,8 @@ extension SessionManager {
                         if w.workspace != 0 {
                             let host = w.tabs.first?.focusedKey.host ?? localHost
                             let ws = ensureWorkspace(id: w.workspace, host: host)
-                            ws.hiddenTabs = w.tabs
+                            let existingTabs = ws.cachedTabs?.map { $0.tabLayout() } ?? ws.hiddenTabs
+                            ws.hiddenTabs = Self.preservingLocalFlags(w.tabs, from: existingTabs)
                             ws.hiddenSelectedTab = min(max(0, w.selectedTab), w.tabs.count - 1)
                             retainedWsIDs.insert(ws.id)
                         }
@@ -470,6 +463,20 @@ extension SessionManager {
             for c in liveControllers { c.updateTitle() }
         }
         lastLayoutJSON = buildLayout().jsonString()
+    }
+
+    static func preservingLocalFlags(_ incomingTabs: [TabLayout], from existingTabs: [TabLayout]) -> [TabLayout] {
+        incomingTabs.map { tab in
+            guard tab.muted == nil || tab.unread == nil else { return tab }
+            let paneSet = Set(tab.panes)
+            guard let match = existingTabs.first(where: { !Set($0.panes).isDisjoint(with: paneSet) }) else {
+                return tab
+            }
+            var next = tab
+            if next.muted == nil { next.muted = match.muted }
+            if next.unread == nil { next.unread = match.unread }
+            return next
+        }
     }
 
     private func ensureWorkspace(id: UInt64, host: HostId) -> Workspace {
@@ -1126,10 +1133,14 @@ enum TabFlagPersistence {
 
     static func save(_ layout: Layout, defaults: UserDefaults = .standard) {
         let allTabs = layout.windows.flatMap(\.tabs) + layout.workspaces.flatMap(\.tabs)
-        let muted = allTabs.filter { $0.muted == true }.flatMap(\.panes).map(keyString)
-        let unread = allTabs.filter { $0.unread == true }.flatMap(\.panes).map(keyString)
-        defaults.set(Array(Set(muted)).sorted(), forKey: mutedKey)
-        defaults.set(Array(Set(unread)).sorted(), forKey: unreadKey)
+        let muted = Array(Set(allTabs.filter { $0.muted == true }.flatMap(\.panes).map(keyString))).sorted()
+        let unread = Array(Set(allTabs.filter { $0.unread == true }.flatMap(\.panes).map(keyString))).sorted()
+        if (defaults.stringArray(forKey: mutedKey) ?? []) != muted {
+            defaults.set(muted, forKey: mutedKey)
+        }
+        if (defaults.stringArray(forKey: unreadKey) ?? []) != unread {
+            defaults.set(unread, forKey: unreadKey)
+        }
     }
 
     static func applyingSavedFlags(to layout: Layout, defaults: UserDefaults = .standard) -> Layout {

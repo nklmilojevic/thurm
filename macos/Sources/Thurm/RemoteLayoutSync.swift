@@ -96,7 +96,9 @@ enum RemoteLayoutTransform {
             wall: wall?.isEmpty == true ? nil : wall,
             floating: floating.isEmpty ? nil : floating,
             floatingHidden: floating.isEmpty ? nil : tab.floatingHidden,
-            pinned: tab.pinned
+            pinned: tab.pinned,
+            muted: tab.muted,
+            unread: tab.unread
         )
     }
 
@@ -511,7 +513,11 @@ extension SessionManager {
 
                 // Reconcile each imported remote workspace in place (or create a new hidden workspace).
                 for (ii, imp) in imported.enumerated() {
-                    let tabsWithHandoff = imp.tabs.map { tab -> TabLayout in
+                    let matchedExistingTabs = matches[ii].map { matched in
+                        matched.cachedTabs?.map { $0.tabLayout() } ?? matched.hiddenTabs
+                    } ?? []
+                    let preservedTabs = Self.preservingLocalFlags(imp.tabs, from: matchedExistingTabs)
+                    let tabsWithHandoff = preservedTabs.map { tab -> TabLayout in
                         var next = tab
                         if next.handoff == nil,
                            let handoff = tab.panes.compactMap({ preservedHandoffs[$0] }).first {

@@ -512,9 +512,21 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         // Selecting a tab restyles the buttons over a short animation, recreating the glass
         // layers we neutralised; re-apply across it.
         tabSelectionObservation = group.observe(\.selectedWindow) { [weak self] _, _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self, !SessionManager.shared.isSwitchingWorkspace,
+                          self.tabGroup?.selectedWindow === self,
+                          let c = self.windowController as? TerminalWindowController else { return }
+                    SessionManager.shared.nativeTabSelected(c)
+                }
+            }
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
+                    if self.tabGroup?.selectedWindow === self,
+                       let c = self.windowController as? TerminalWindowController {
+                        SessionManager.shared.nativeTabSelected(c)
+                    }
                     SessionManager.shared.refreshSidebars()
                     guard !self.hidesTabBar else { return }
                     self.syncTabBarBackground()

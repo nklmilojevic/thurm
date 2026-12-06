@@ -30,6 +30,7 @@ final class TabTearOffMuteUnreadTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        NSObject.cancelPreviousPerformRequests(withTarget: manager)
         Notifications.shared.onPostForTesting = savedOnPostForTesting
         for c in manager.liveControllers {
             c.closingWithoutConfirmation = true
@@ -397,12 +398,16 @@ final class TabTearOffMuteUnreadTests: XCTestCase {
         row.layoutSubtreeIfNeeded()
 
         let muteImg = row.subviews.compactMap { $0 as? NSImageView }.first { $0.image?.accessibilityDescription == "Muted" }
+        let unreadDot = row.subviews.first { $0.accessibilityIdentifier() == "TabRowUnreadDot" }
         XCTAssertNotNil(muteImg)
+        XCTAssertNotNil(unreadDot)
         XCTAssertEqual(muteImg?.isHidden, false)
+        XCTAssertEqual(unreadDot?.isHidden, false)
 
         let clearTab = SidebarTab(controller: nil, title: "dev", selected: false, muted: false, unread: false)
         row.configure(clearTab)
         XCTAssertEqual(muteImg?.isHidden, true)
+        XCTAssertEqual(unreadDot?.isHidden, true)
     }
 
     func testCommandPaletteAndMenuIncludeNewTabActions() throws {
@@ -455,6 +460,170 @@ final class TabTearOffMuteUnreadTests: XCTestCase {
         XCTAssertEqual(muteItem.title, "Unmute Tab")
         XCTAssertTrue(c.validateMenuItem(unreadItem))
         XCTAssertEqual(unreadItem.title, "Mark Tab as Read")
+    }
+
+    // MARK: - Regression Tests for Findings #1 - #7
+
+    func testInactiveNativeTabAndBackgroundWindowUnreadDoNotStickAndClearOnFocus() {
+        // 1. Native mode: marking an inactive sibling tab unread must NOT set sticky guard.
+        manager.config.sidebarTabs = false
+        let ws = manager.makeWorkspace(name: "native")
+        let c1 = manager.makeController(root: .leaf(pane(1)), focused: pane(1), zoomed: nil, title: "one", frame: nil)
+        c1.workspaceID = ws.id
+        let c2 = manager.makeController(root: .leaf(pane(2)), focused: pane(2), zoomed: nil, title: "two", frame: nil)
+        manager.attachAsTab(c2, to: c1)
+        c1.window?.tabGroup?.selectedWindow = c1.window
+        manager.controllerBecameKey(c1)
+
+        manager.markTabUnread(c2.selectedTab)
+        XCTAssertTrue(c2.unread)
+        XCTAssertFalse(c2.selectedTab.keepUnreadUntilFocusLeavesOrInteracted,
+                       "inactive native tab must not keep sticky active guard")
+
+        c1.window?.tabGroup?.selectedWindow = c2.window
+        manager.nativeTabSelected(c2)
+        XCTAssertFalse(c2.unread, "switching to inactive native tab must clear unread")
+
+        // 2. Multi-window sidebar mode: background window's selected tab is inactive.
+        manager.config.sidebarTabs = true
+        let wsA = manager.makeWorkspace(name: "winA")
+        let wsB = manager.makeWorkspace(name: "winB")
+        let winA = makeSingleWindow(workspace: wsA, tabs: [TabItem(root: .leaf(pane(10)), focused: pane(10), zoomed: nil)])
+        let winB = makeSingleWindow(workspace: wsB, tabs: [TabItem(root: .leaf(pane(20)), focused: pane(20), zoomed: nil)])
+        manager.controllerBecameKey(winA)
+
+        manager.markTabUnread(winB.selectedTab)
+        XCTAssertTrue(winB.unread)
+        XCTAssertFalse(winB.selectedTab.keepUnreadUntilFocusLeavesOrInteracted)
+        manager.controllerBecameKey(winB)
+        XCTAssertFalse(winB.unread, "focusing background window clears its unread flag")
+    }
+
+    func testAppResignAndBecomeActiveClearsStickyUnread() {
+        let ws = manager.makeWorkspace(name: "ws")
+        let tab = TabItem(root: .leaf(pane(1)), focused: pane(1), zoomed: nil)
+        let c = makeSingleWindow(workspace: ws, tabs: [tab])
+        manager.controllerBecameKey(c)
+
+        manager.markTabUnread(tab)
+        XCTAssertTrue(tab.unread)
+        XCTAssertTrue(tab.keepUnreadUntilFocusLeavesOrInteracted)
+
+        manager.appDidResignActive()
+        XCTAssertFalse(tab.keepUnreadUntilFocusLeavesOrInteracted)
+        XCTAssertTrue(tab.unread)
+
+        manager.appDidBecomeActive()
+        XCTAssertFalse(tab.unread)
+    }
+
+    func testMergeAllWindowsPreservesAnchorSelectionAndUnreadFlags() throws {
+        let ws = manager.makeWorkspace(name: "main")
+        let tab1 = TabItem(root: .leaf(pane(1)), focused: pane(1), zoomed: nil, title: "one")
+        let tab2 = TabItem(root: .leaf(pane(2)), focused: pane(2), zoomed: nil, title: "two")
+        let anchor = makeSingleWindow(workspace: ws, tabs: [tab1, tab2], selectedIndex: 0)
+        let torn = try XCTUnwrap(manager.tearOffTabToNewWindow(tab2))
+
+        manager.setMuted(tab2, true)
+        manager.markTabUnread(tab2)
+        XCTAssertTrue(tab2.unread)
+        XCTAssertTrue(tab2.muted)
+
+        manager.mergeAllWindows(into: anchor)
+        XCTAssertTrue(torn.isClosed)
+        XCTAssertTrue(anchor.selectedTab === tab1, "mergeAllWindows keeps anchor's active tab selected")
+        XCTAssertTrue(tab2.unread, "merged background tab keeps its unread flag")
+        XCTAssertTrue(tab2.muted, "merged background tab keeps its muted flag")
+    }
+
+    func testTearOffActiveTabPreservesNeighborUnreadAndRejectsWallTab() throws {
+        let ws = manager.makeWorkspace(name: "ws")
+        let tab1 = TabItem(root: .leaf(pane(1)), focused: pane(1), zoomed: nil)
+        let tab2 = TabItem(root: .leaf(pane(2)), focused: pane(2), zoomed: nil)
+        tab2.unread = true
+        _ = makeSingleWindow(workspace: ws, tabs: [tab1, tab2], selectedIndex: 0)
+
+        let torn = try XCTUnwrap(manager.tearOffTabToNewWindow(tab1))
+        XCTAssertFalse(torn.isClosed)
+        XCTAssertTrue(tab2.unread, "tearing off active tab must not clear neighbor's unread flag")
+
+        tab2.wall = [WallOrigin(index: 0, tab: TabLayout(title: nil, root: .pane(pane(2)), focused: 2, zoomed: nil))]
+        XCTAssertFalse(manager.canTearOffTab(tab2))
+    }
+
+    func testClosingSecondaryWindowCleansUpEmptyWorkspace() throws {
+        let ws = manager.makeWorkspace(name: "main")
+        let tab1 = TabItem(root: .leaf(pane(1)), focused: pane(1), zoomed: nil)
+        let tab2 = TabItem(root: .leaf(pane(2)), focused: pane(2), zoomed: nil)
+        let c1 = makeSingleWindow(workspace: ws, tabs: [tab1, tab2], selectedIndex: 0)
+        let torn = try XCTUnwrap(manager.tearOffTabToNewWindow(tab2))
+        let tornWsID = torn.workspaceID
+        XCTAssertNotNil(manager.workspace(tornWsID))
+
+        torn.closingWithoutConfirmation = true
+        torn.window?.close()
+        XCTAssertFalse(c1.isClosed)
+        XCTAssertNil(manager.workspace(tornWsID), "closing a secondary window removes its emptied workspace")
+    }
+
+    func testUnmutingDoesNotResurrectSuppressedAlertsAndMutedUnreadExcludedFromDockBadge() {
+        let ws = manager.makeWorkspace(name: "ws")
+        let tab1 = TabItem(root: .leaf(pane(1)), focused: pane(1), zoomed: nil)
+        let tab2 = TabItem(root: .leaf(pane(2)), focused: pane(2), zoomed: nil)
+        _ = makeSingleWindow(workspace: ws, tabs: [tab1, tab2], selectedIndex: 0)
+
+        manager.setMuted(tab2, true)
+        manager.coreDidReceiveEvent("PaneInfo", payload: [
+            "id": UInt64(2), "title": "claude", "alive": true,
+            "agent": ["name": "Claude Code", "kind": "claude", "status": "Done"],
+        ], host: localHost)
+        XCTAssertNil(NSApp.dockTile.badgeLabel)
+
+        // Unmuting later must not resurrect the alert that fired while muted.
+        manager.setMuted(tab2, false)
+        XCTAssertNil(NSApp.dockTile.badgeLabel)
+
+        // Explicitly unread + muted tab shows dot in UI but does not increment Dock badge.
+        manager.setMuted(tab2, true)
+        manager.markTabUnread(tab2)
+        XCTAssertTrue(tab2.unread)
+        XCTAssertNil(NSApp.dockTile.badgeLabel)
+    }
+
+    func testExternalReconcileAndRemoteRewritePreserveMutedAndUnreadFlags() {
+        let hidden = manager.makeWorkspace(name: "bg")
+        hidden.hiddenTabs = [
+            TabLayout(title: "t1", root: .pane(pane(50)), focused: 50, zoomed: nil, muted: true, unread: true),
+        ]
+        manager.panes[pane(50)] = PaneInfo(json: ["id": 50, "title": "t1"])
+
+        let incoming = Layout(
+            windows: [],
+            workspaces: [
+                WorkspaceLayout(
+                    id: hidden.id,
+                    name: "bg",
+                    lastActive: 10,
+                    tabs: [TabLayout(title: "t1", root: .pane(pane(50)), focused: 50, zoomed: nil)],
+                    selectedTab: 0
+                ),
+            ]
+        )
+        manager.reconcileExternalLayout(incoming, revision: nil)
+        XCTAssertEqual(hidden.hiddenTabs.first?.muted, true)
+        XCTAssertEqual(hidden.hiddenTabs.first?.unread, true)
+
+        let remoteTab = TabLayout(
+            title: "remote",
+            root: .pane(.local(9)),
+            focused: 9,
+            zoomed: nil,
+            muted: true,
+            unread: true
+        )
+        let rewritten = RemoteLayoutTransform.rewriteTab(remoteTab, onlyHost: localHost, to: "devbox", stripHandoff: false)
+        XCTAssertEqual(rewritten?.muted, true)
+        XCTAssertEqual(rewritten?.unread, true)
     }
 }
 

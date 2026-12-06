@@ -168,6 +168,7 @@ extension TerminalView {
 
     /// Types `text` into the pane as a paste.
     func type(_ text: String) {
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
         if pendingFallbackTab != nil {
             completionQuery &+= 1
             flushPendingFallbackTab()
