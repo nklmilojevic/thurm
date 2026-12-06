@@ -201,6 +201,26 @@ fn resolve_addrs_for_tunnel_sync(
 /// user with no group/other permissions (`mode & 0o077 == 0`), and performs a bounded read into
 /// a zeroized buffer. Never embeds secret contents in errors.
 pub fn read_secret_file(raw_path: &str, max_bytes: usize) -> Result<Zeroizing<String>, String> {
+    read_bounded_user_file(raw_path, max_bytes, true, false)
+}
+
+/// Safely read a `wg-quick` `.conf` file for inline import into `0o600` `settings.toml`.
+///
+/// Opens with `O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW` (rejecting symlinked targets),
+/// checks via `fstat` that the target is a regular file owned by the current user, and performs
+/// a bounded read (`<= MAX_CONF_BYTES`) into a zeroized buffer. Permits `0o644` files exported by
+/// routers/VPN tools into `~/Downloads` because their parsed fields are immediately written to
+/// `0o600` `settings.toml`. Never embeds secret contents in errors.
+pub fn read_conf_file_for_import(raw_path: &str) -> Result<Zeroizing<String>, String> {
+    read_bounded_user_file(raw_path, MAX_CONF_BYTES, false, true)
+}
+
+fn read_bounded_user_file(
+    raw_path: &str,
+    max_bytes: usize,
+    require_private_mode: bool,
+    no_follow: bool,
+) -> Result<Zeroizing<String>, String> {
     let trimmed_path = raw_path.trim();
     if trimmed_path.is_empty() {
         return Err("secret file path cannot be empty".into());
@@ -212,16 +232,19 @@ pub fn read_secret_file(raw_path: &str, max_bytes: usize) -> Result<Zeroizing<St
     let c_path = CString::new(expanded.as_os_str().as_bytes())
         .map_err(|_| "secret file path contains interior NUL byte".to_owned())?;
 
-    // Intentionally omit O_NOFOLLOW so symlinked Nix / Home Manager dotfiles resolve,
-    // then verify file type and permissions atomically on the opened descriptor via fstat.
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
+    let mut flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    if no_follow {
+        flags |= libc::O_NOFOLLOW;
+    }
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
     if fd < 0 {
         let err = std::io::Error::last_os_error();
+        if no_follow && err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!(
+                "{}: symlinked .conf files cannot be imported inline (choose Link file path or select the target file)",
+                expanded.display()
+            ));
+        }
         return Err(format!("cannot open {}: {err}", expanded.display()));
     }
     // SAFETY: `fd` is a newly opened, valid file descriptor owned exclusively by this function.
@@ -242,7 +265,7 @@ pub fn read_secret_file(raw_path: &str, max_bytes: usize) -> Result<Zeroizing<St
             expanded.display()
         ));
     }
-    if (st.st_mode & 0o077) != 0 {
+    if require_private_mode && (st.st_mode & 0o077) != 0 {
         return Err(format!(
             "{} permissions are too open (require 0600 or 0400)",
             expanded.display()
@@ -1453,6 +1476,21 @@ mod tests {
         std::fs::write(&big, "A".repeat(MAX_KEY_FILE_BYTES + 10)).unwrap();
         std::fs::set_permissions(&big, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(read_secret_file(big.to_str().unwrap(), MAX_KEY_FILE_BYTES).is_err());
+
+        // Import reader allows 0644 regular file (written to 0600 settings.toml) but rejects symlinks.
+        let dl_conf = dir.join("download.conf");
+        std::fs::write(&dl_conf, "[Interface]\n").unwrap();
+        std::fs::set_permissions(&dl_conf, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_conf_file_for_import(dl_conf.to_str().unwrap())
+                .unwrap()
+                .as_str(),
+            "[Interface]"
+        );
+        let symlink_conf = dir.join("link.conf");
+        std::os::unix::fs::symlink(&dl_conf, &symlink_conf).unwrap();
+        let sym_err = read_conf_file_for_import(symlink_conf.to_str().unwrap()).unwrap_err();
+        assert!(sym_err.contains("symlink"), "{sym_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

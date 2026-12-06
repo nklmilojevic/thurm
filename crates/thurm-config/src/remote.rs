@@ -328,12 +328,17 @@ pub fn with_remote_setting(
 }
 
 /// Rewrites the `[[remote]]` hosts with `edit` (see [`with_remote_added`]). They are in
-/// config.toml, unless config.toml can't be written (a Home Manager link into the Nix store) or
-/// the settings overlay already sets `remote`, which replaces config.toml's hosts: then the
-/// edit goes to the overlay, which starts from config.toml's hosts. Returns the file edited.
+/// config.toml, unless config.toml can't be written (a Home Manager link into the Nix store),
+/// the settings overlay already sets `remote`, or the settings overlay defines `[wireguard.*]`
+/// profiles (so a host referencing an overlay WireGuard tunnel never breaks standalone
+/// `config.toml` validation): then the edit goes to the overlay, which starts from
+/// config.toml's hosts. Returns the file edited.
 pub fn edit_remotes(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<PathBuf, String> {
     let config = config_path();
-    if !config_read_only(&config) && !overlay_holds(&config, "remote") {
+    if !config_read_only(&config)
+        && !overlay_holds(&config, "remote")
+        && !overlay_holds(&config, "wireguard")
+    {
         edit_config(edit)?;
         return Ok(config);
     }

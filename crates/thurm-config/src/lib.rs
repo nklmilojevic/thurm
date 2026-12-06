@@ -33,8 +33,8 @@ use serde::{Deserialize, Serialize};
 
 pub use agents::{AgentDef, builtin_agents};
 pub use edit::{
-    config_read_only, edit_config, replace_file, value_literal, with_setting, with_theme,
-    write_setting, write_theme,
+    config_read_only, edit_config, replace_file, replace_file_private, value_literal,
+    with_setting, with_theme, write_setting, write_theme,
 };
 pub use keybindings::{
     ConflictKind, KeybindingConflict, MAX_SEQUENCE_STEPS, find_keybinding_conflicts,
@@ -94,8 +94,10 @@ pub use themes::{
     parse_color, save_custom_theme, save_custom_theme_in, theme_list, validate_custom_theme_name,
 };
 pub use wireguard::{
-    RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_MTU, WG_MAX_INTERFACE_ADDRESSES,
-    WG_MAX_MTU, WG_MIN_MTU, WireGuardConfig, validate_wireguard_name, validate_wireguard_profile,
+    RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_MTU, WG_MAX_ALLOWED_IPS,
+    WG_MAX_CONF_BYTES, WG_MAX_INTERFACE_ADDRESSES, WG_MAX_MTU, WG_MIN_MTU, WG_REDACTED_SENTINEL,
+    WireGuardConfig, parse_wg_quick_conf, remove_wireguard_profile, upsert_wireguard_profile,
+    validate_wireguard_name, validate_wireguard_profile,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

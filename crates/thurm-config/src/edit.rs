@@ -146,7 +146,20 @@ pub fn edit_config(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<
 /// symlink (a Home Manager or dotfiles link) stays a link and its target gets the new
 /// contents, and the file keeps its permissions (a new file is private; modes on unix only).
 pub fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    replace_file_impl(path, contents, false)
+}
+
+/// Like [`replace_file`], but unconditionally enforces `0o600` permissions via `fchmod` before
+/// `fsync` and atomic `rename` (even if the existing file had looser permissions such as `0o644`).
+/// Use whenever the written file contains inline secrets such as WireGuard keys.
+pub fn replace_file_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    replace_file_impl(path, contents, true)
+}
+
+fn replace_file_impl(path: &Path, contents: &[u8], force_private: bool) -> std::io::Result<()> {
     use std::io::Write;
+    #[cfg(not(unix))]
+    let _ = force_private;
     let target = match std::fs::canonicalize(path) {
         Ok(t) => t,
         // A link to a file that doesn't exist yet: create that file, keep the link.
@@ -170,7 +183,9 @@ pub fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         Err(e) => return Err(e),
     };
     #[cfg(unix)]
-    let mode = {
+    let mode = if force_private {
+        0o600
+    } else {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(&target)
             .map(|m| m.permissions().mode() & 0o7777)

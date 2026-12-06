@@ -1166,3 +1166,252 @@ fn settings_ux_and_ergonomics_defaults_parse_and_roundtrip() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parse_wg_quick_conf_validates_and_clamps() {
+    let priv_b64 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let pub_b64 = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    let psk_b64 = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+    let conf = format!(
+        "\u{feff}# UniFi export\n\
+         [Interface]\n\
+         PrivateKey = {priv_b64} ; inline comment\n\
+         Address = 10.66.66.2/24\n\
+         Address = fd00:66::2/64\n\
+         DNS = 1.1.1.1, 2606:4700:4700::1111\n\
+         ListenPort = 51820\n\
+         MTU = 9000\n\
+         \n\
+         [Peer]\n\
+         PublicKey = {pub_b64}\n\
+         PresharedKey = {psk_b64}\n\
+         Endpoint = [2001:db8::1]:51820\n\
+         AllowedIPs = 10.66.66.0/24\n\
+         AllowedIPs = fd00:66::/64\n\
+         PersistentKeepalive = 25\n"
+    );
+    let parsed = parse_wg_quick_conf(&conf).unwrap();
+    assert_eq!(parsed.endpoint.as_deref(), Some("[2001:db8::1]:51820"));
+    assert_eq!(parsed.server_public_key.as_deref(), Some(pub_b64));
+    assert_eq!(parsed.private_key.as_ref().map(RedactedSecret::expose), Some(priv_b64));
+    assert_eq!(parsed.preshared_key.as_ref().map(RedactedSecret::expose), Some(psk_b64));
+    assert_eq!(parsed.address.as_deref(), Some("10.66.66.2/24, fd00:66::2/64"));
+    assert_eq!(parsed.mtu, Some(WG_MAX_MTU));
+    assert_eq!(parsed.persistent_keepalive_secs, Some(25));
+    assert_eq!(
+        parsed.allowed_ips.as_deref(),
+        Some(&["10.66.66.0/24".to_owned(), "fd00:66::/64".to_owned()][..])
+    );
+
+    // PersistentKeepalive = off preserves explicit 0; low MTU clamps to WG_MIN_MTU.
+    let off_conf = format!(
+        "[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.0.0.2/24\nMTU = 500\n\
+         [Peer]\nPublicKey = {pub_b64}\nEndpoint = vpn.example.com:51820\n\
+         AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = off\n"
+    );
+    let off = parse_wg_quick_conf(&off_conf).unwrap();
+    assert_eq!(off.mtu, Some(WG_MIN_MTU));
+    assert_eq!(off.persistent_keepalive_secs, Some(0));
+
+    // Reject oversized, NUL bytes, bad keys (without echoing secrets), bad MTU, missing sections.
+    let huge = "a".repeat(WG_MAX_CONF_BYTES + 1);
+    assert!(parse_wg_quick_conf(&huge).is_err());
+    let bad_priv_secret = "not-a-valid-secret-key-value-do-not-leak";
+    let err = parse_wg_quick_conf(&format!(
+        "[Interface]\nPrivateKey = {bad_priv_secret}\nAddress = 10.0.0.2/24\n\
+         [Peer]\nPublicKey = {pub_b64}\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\n"
+    ))
+    .unwrap_err();
+    assert!(!err.contains(bad_priv_secret), "secret leaked in error: {err}");
+    assert!(parse_wg_quick_conf("[Interface]\nPrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n").is_err());
+    assert!(parse_wg_quick_conf(&format!(
+        "[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.0.0.2/24\nMTU = 0\n\
+         [Peer]\nPublicKey = {pub_b64}\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\n"
+    ))
+    .is_err());
+}
+
+#[test]
+fn upsert_and_remove_wireguard_profile_enforce_0600_secrets_and_guards() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let priv_b64 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let pub_b64 = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    let psk_b64 = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+    let dir = std::env::temp_dir().join(format!("thurm-wg-upsert-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    let overlay_path = overlay::path_beside(&cfg_path);
+    std::fs::write(&cfg_path, "[font]\nsize = 14.0\n").unwrap();
+
+    // Pre-create settings.toml with loose 0o644 permissions to verify atomic 0o600 upgrade.
+    std::fs::write(&overlay_path, "[font]\nsize = 15.0\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&overlay_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let initial = WireGuardConfig {
+        endpoint: Some("203.0.113.10:51820".into()),
+        server_public_key: Some(pub_b64.into()),
+        private_key: Some(RedactedSecret::from(priv_b64)),
+        private_key_file: None,
+        preshared_key: Some(RedactedSecret::from(psk_b64)),
+        preshared_key_file: None,
+        address: Some("10.0.10.2/24".into()),
+        mtu: Some(1380),
+        persistent_keepalive_secs: Some(25),
+        allowed_ips: Some(vec!["10.0.10.0/24".into()]),
+        config_file: None,
+    };
+    upsert_wireguard_profile(&cfg_path, "home", &initial, false).unwrap();
+
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&overlay_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "settings.toml with inline WG secrets must be 0o600");
+    }
+
+    // Subsequent normal setting write keeps 0o600.
+    settings::set_at(&cfg_path, "font.size", &serde_json::json!(16.0)).unwrap();
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&overlay_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Edit endpoint + MTU with preserve_existing_secrets=true and omitted/redacted secrets.
+    let edited = WireGuardConfig {
+        endpoint: Some("203.0.113.20:51820".into()),
+        server_public_key: Some(pub_b64.into()),
+        private_key: None,
+        private_key_file: None,
+        preshared_key: Some(RedactedSecret::from(WG_REDACTED_SENTINEL)),
+        preshared_key_file: None,
+        address: Some("10.0.10.2/24".into()),
+        mtu: Some(1400),
+        persistent_keepalive_secs: Some(30),
+        allowed_ips: Some(vec!["10.0.10.0/24".into()]),
+        config_file: None,
+    };
+    upsert_wireguard_profile(&cfg_path, "home", &edited, true).unwrap();
+    let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let wg = loaded.wireguard("home").unwrap();
+    assert_eq!(wg.endpoint.as_deref(), Some("203.0.113.20:51820"));
+    assert_eq!(wg.mtu, Some(1400));
+    assert_eq!(wg.persistent_keepalive_secs, Some(30));
+    assert_eq!(wg.private_key.as_ref().map(RedactedSecret::expose), Some(priv_b64));
+    assert_eq!(wg.preshared_key.as_ref().map(RedactedSecret::expose), Some(psk_b64));
+
+    // Verify settings::view_at exposes non-secret summary metadata without leaking secrets.
+    let view = settings::view_at(&cfg_path);
+    let view_text = view.to_string();
+    assert!(!view_text.contains(priv_b64), "private_key leaked");
+    assert!(!view_text.contains(psk_b64), "preshared_key leaked");
+    let wg_item = view["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "wireguard")
+        .unwrap();
+    let profiles = wg_item["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0]["name"], "home");
+    assert_eq!(profiles[0]["source"], "overlay");
+    assert_eq!(profiles[0]["in_file"], false);
+    assert_eq!(profiles[0]["in_overlay"], true);
+    assert_eq!(profiles[0]["endpoint"], "203.0.113.20:51820");
+    assert_eq!(profiles[0]["has_private_key"], true);
+    assert_eq!(profiles[0]["has_preshared_key"], true);
+    assert!(profiles[0].get("private_key").is_none());
+    assert!(profiles[0].get("preshared_key").is_none());
+
+    // Explicitly clearing preshared_key via empty string removes only PSK.
+    let cleared_psk = WireGuardConfig {
+        preshared_key: Some(RedactedSecret::from("")),
+        ..edited.clone()
+    };
+    upsert_wireguard_profile(&cfg_path, "home", &cleared_psk, true).unwrap();
+    let (loaded, _) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    let wg = loaded.wireguard("home").unwrap();
+    assert_eq!(wg.private_key.as_ref().map(RedactedSecret::expose), Some(priv_b64));
+    assert!(wg.preshared_key.is_none());
+
+    // Add a remote host referencing `home`, verify remove refuses fail-closed!
+    let host = RemoteConfig {
+        name: "homelab".into(),
+        host: "me@10.0.10.5".into(),
+        socket: None,
+        enabled: true,
+        clipboard_read: ClipboardRead::Ask,
+        tailnet: None,
+        daemon_id: None,
+        forward_links: true,
+        icon: None,
+        wireguard: Some("home".into()),
+    };
+    overlay::edit_remotes(&cfg_path, |t| with_remote_added(t, &host)).unwrap();
+    let err = remove_wireguard_profile(&cfg_path, "home").unwrap_err();
+    assert!(err.contains("homelab"), "expected host name in error: {err}");
+
+    // Unassign wireguard from homelab, then removal succeeds.
+    overlay::edit_remotes(&cfg_path, |t| {
+        with_remote_setting(t, "homelab", "wireguard", "\"\"")
+    })
+    .unwrap();
+    remove_wireguard_profile(&cfg_path, "home").unwrap();
+    let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(loaded.wireguard.is_empty());
+
+    // Read-only base config.toml profile cannot be removed, and overlay override replaces whole.
+    let ro_dir = dir.join("ro");
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    let ro_cfg = ro_dir.join("config.toml");
+    std::fs::write(
+        &ro_cfg,
+        format!(
+            "[wireguard.basevpn]\n\
+             endpoint = \"198.51.100.1:51820\"\n\
+             server_public_key = \"{pub_b64}\"\n\
+             private_key_file = \"/tmp/basevpn.key\"\n\
+             address = \"10.20.0.2/24\"\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&ro_cfg, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let ro_err = remove_wireguard_profile(&ro_cfg, "basevpn").unwrap_err();
+    assert!(ro_err.contains("read-only"), "{ro_err}");
+
+    // Switching basevpn (which had private_key_file in base) to inline private_key in overlay works
+    // cleanly without private_key + private_key_file collision.
+    let override_inline = WireGuardConfig {
+        endpoint: Some("198.51.100.2:51820".into()),
+        server_public_key: Some(pub_b64.into()),
+        private_key: Some(RedactedSecret::from(priv_b64)),
+        private_key_file: None,
+        preshared_key: None,
+        preshared_key_file: None,
+        address: Some("10.20.0.2/24".into()),
+        mtu: None,
+        persistent_keepalive_secs: None,
+        allowed_ips: None,
+        config_file: None,
+    };
+    upsert_wireguard_profile(&ro_cfg, "basevpn", &override_inline, false).unwrap();
+    let (ro_loaded, ro_warnings) = Config::load_with_warnings_from(&ro_cfg).unwrap();
+    assert!(ro_warnings.is_empty(), "{ro_warnings:?}");
+    let over = ro_loaded.wireguard("basevpn").unwrap();
+    assert_eq!(over.endpoint.as_deref(), Some("198.51.100.2:51820"));
+    assert!(over.private_key.is_some());
+    assert!(over.private_key_file.is_none());
+
+    #[cfg(unix)]
+    std::fs::set_permissions(&ro_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

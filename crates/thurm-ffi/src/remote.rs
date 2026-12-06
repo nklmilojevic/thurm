@@ -533,6 +533,8 @@ enum Call {
     Add {
         name: String,
         address: String,
+        #[serde(default)]
+        wireguard: Option<String>,
     },
     /// Whether `name` was just added, so the app opens a first workspace on it; the mark stays
     /// until `take_added`.
@@ -829,15 +831,35 @@ fn call(c: Call) -> Result<Value, String> {
                 Err(e) => return Err(e.to_string()),
             }
         }
-        Call::Add { name, address } => {
+        Call::Add {
+            name,
+            address,
+            wireguard,
+        } => {
             thurm_config::validate_remote_name(&name)?;
+            let wg_name = wireguard
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let cfg = Config::load().map_err(|e| e.to_string())?;
             if cfg.remote(&name).is_some() {
                 return Err(format!("a remote named {name:?} exists already"));
             }
+            if let Some(ref wg) = wg_name {
+                thurm_config::validate_wireguard_name(wg)?;
+                if cfg.wireguard(wg).is_none() {
+                    return Err(format!("unknown wireguard profile {wg:?}"));
+                }
+            }
             let added = match add::parse_address(&address)? {
-                add::Address::Ssh(target) => add_ssh(&name, &target, &cfg),
-                add::Address::Tailnet(address) => add_tailnet(&name, &address, &cfg.remote),
+                add::Address::Ssh(target) => add_ssh(&name, &target, wg_name.as_deref(), &cfg),
+                add::Address::Tailnet(address) => {
+                    if wg_name.is_some() {
+                        return Err("cannot combine tailnet and wireguard transports".into());
+                    }
+                    add_tailnet(&name, &address, &cfg.remote)
+                }
             };
             match added {
                 Ok(v) => v,
@@ -1189,18 +1211,34 @@ fn save_added(entry: &thurm_config::RemoteConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Adds `name` at the ssh `target`, once ssh logs in there.
+/// Adds `name` at the ssh `target`, once ssh logs in there (optionally bridged through
+/// `wireguard`).
 fn add_ssh(
     name: &str,
     target: &str,
+    wireguard: Option<&str>,
     cfg: &Config,
 ) -> Result<Value, Refused> {
     thurm_remote::ssh::prepare_dir().map_err(|e| e.to_string())?;
-    let ssh = Ssh::new(target)?.with_ssh_agent(cfg.ssh_agent, cfg.ssh_agent_socket.clone());
+    let base_ssh = Ssh::new(target)?.with_ssh_agent(cfg.ssh_agent, cfg.ssh_agent_socket.clone());
     let classify = |e: thurm_remote::SshError| add::classify_ssh(target, &e);
-    let effective = ssh.effective_config().map_err(classify)?;
+    let effective = base_ssh.effective_config().map_err(classify)?;
     thurm_remote::ssh::check_forwards(&effective)?;
-    let host = thurm_remote::probe(&ssh).map_err(classify)?;
+    let (probe_ssh, _wg_bridge) = if let Some(wg_name) = wireguard {
+        let wg_profile = cfg
+            .wireguard(wg_name)
+            .ok_or_else(|| format!("unknown wireguard profile {wg_name:?}"))?;
+        let wg_cfg = thurm_remote::wireguard::resolve_wg_config(wg_name, wg_profile)?;
+        let tunnel = thurm_remote::wireguard::WgPool::shared()
+            .get_or_connect(&format!("profile:{wg_name}"), wg_cfg)
+            .map_err(|e| format!("wireguard: {e}"))?;
+        let (bridged, bridge) =
+            thurm_remote::wireguard::ssh_over_wireguard(&base_ssh, tunnel).map_err(classify)?;
+        (bridged, Some(bridge))
+    } else {
+        (base_ssh, None)
+    };
+    let host = thurm_remote::probe(&probe_ssh).map_err(classify)?;
     let candidate = add::Candidate {
         ssh_target: Some(target.to_owned()),
         tailnet: None,
@@ -1217,7 +1255,7 @@ fn add_ssh(
         forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: None,
-        wireguard: None,
+        wireguard: wireguard.map(str::to_owned),
     })?;
     Ok(json!({ "name": name, "host": host }))
 }
@@ -1273,6 +1311,264 @@ pub unsafe extern "C" fn thurm_remote_call(json: *const c_char) -> *mut c_char {
     into_c(out)
 }
 
+/// Add a `[[remote]]` host with an optional WireGuard tunnel profile name (`wireguard` may be
+/// NULL or empty). Blocks while probing the host; call off the main thread. Free the result.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_remote_add_with_wireguard(
+    name: *const c_char,
+    address: *const c_char,
+    wireguard: *const c_char,
+) -> *mut c_char {
+    let (Some(name), Some(address)) = (unsafe { opt_str(name) }, unsafe { opt_str(address) })
+    else {
+        return into_c(crate::error_json("invalid host name or address"));
+    };
+    let wireguard = if wireguard.is_null() {
+        None
+    } else {
+        let Some(wg) = (unsafe { opt_str(wireguard) }) else {
+            return into_c(crate::error_json("invalid UTF-8 in wireguard profile name"));
+        };
+        let trimmed = wg.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    };
+    let out = match call(Call::Add {
+        name: name.to_owned(),
+        address: address.to_owned(),
+        wireguard,
+    }) {
+        Ok(v) => v.to_string(),
+        Err(e) => crate::error_json(e),
+    };
+    into_c(out)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct WireGuardSaveInput {
+    endpoint: Option<String>,
+    server_public_key: Option<String>,
+    private_key: Option<thurm_config::RedactedSecret>,
+    private_key_file: Option<String>,
+    preshared_key: Option<thurm_config::RedactedSecret>,
+    preshared_key_file: Option<String>,
+    #[serde(alias = "client_ip")]
+    address: Option<String>,
+    mtu: Option<u16>,
+    #[serde(alias = "persistent_keepalive")]
+    persistent_keepalive_secs: Option<u16>,
+    allowed_ips: Option<Vec<String>>,
+    config_file: Option<String>,
+    clear_preshared_key: bool,
+}
+
+fn non_empty_trimmed(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn invalidate_wg_profile(name: &str) {
+    let pool = thurm_remote::wireguard::WgPool::shared();
+    pool.invalidate(&format!("profile:{name}"));
+    pool.invalidate(name);
+}
+
+fn wireguard_save_impl(
+    name: &str,
+    profile_json: &str,
+    preserve_existing_secrets: bool,
+) -> Result<(), String> {
+    thurm_config::validate_wireguard_name(name)?;
+    if profile_json.len() > thurm_config::WG_MAX_CONF_BYTES {
+        return Err(format!(
+            "wireguard profile JSON exceeds maximum size of {} bytes",
+            thurm_config::WG_MAX_CONF_BYTES
+        ));
+    }
+    let input: WireGuardSaveInput = serde_json::from_str(profile_json)
+        .map_err(|e| format!("invalid wireguard profile JSON: {e}"))?;
+
+    let server_public_key = non_empty_trimmed(input.server_public_key);
+    if let Some(ref pk) = server_public_key {
+        thurm_wg::PublicKey::from_base64(pk)
+            .map_err(|e| format!("wireguard.{name}.server_public_key: {e}"))?;
+    }
+
+    let private_key = match input.private_key {
+        Some(secret) => {
+            let trimmed = secret.expose().trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed == thurm_config::WG_REDACTED_SENTINEL {
+                Some(thurm_config::RedactedSecret::from(
+                    thurm_config::WG_REDACTED_SENTINEL,
+                ))
+            } else {
+                thurm_wg::SecretKey::from_base64(trimmed)
+                    .map_err(|e| format!("wireguard.{name}.private_key: {e}"))?;
+                Some(thurm_config::RedactedSecret::new(trimmed.to_owned()))
+            }
+        }
+        None => None,
+    };
+
+    let preshared_key = if input.clear_preshared_key {
+        if preserve_existing_secrets {
+            Some(thurm_config::RedactedSecret::from(""))
+        } else {
+            None
+        }
+    } else {
+        match input.preshared_key {
+            Some(secret) => {
+                let trimmed = secret.expose().trim();
+                if trimmed.is_empty() {
+                    if preserve_existing_secrets {
+                        Some(thurm_config::RedactedSecret::from(""))
+                    } else {
+                        None
+                    }
+                } else if trimmed == thurm_config::WG_REDACTED_SENTINEL {
+                    Some(thurm_config::RedactedSecret::from(
+                        thurm_config::WG_REDACTED_SENTINEL,
+                    ))
+                } else {
+                    thurm_wg::SecretKey::from_base64(trimmed)
+                        .map_err(|e| format!("wireguard.{name}.preshared_key: {e}"))?;
+                    Some(thurm_config::RedactedSecret::new(trimmed.to_owned()))
+                }
+            }
+            None => None,
+        }
+    };
+
+    let allowed_ips = input.allowed_ips.and_then(|list| {
+        let cleaned: Vec<String> = list
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        (!cleaned.is_empty()).then_some(cleaned)
+    });
+
+    let profile = thurm_config::WireGuardConfig {
+        endpoint: non_empty_trimmed(input.endpoint),
+        server_public_key,
+        private_key,
+        private_key_file: non_empty_trimmed(input.private_key_file),
+        preshared_key,
+        preshared_key_file: non_empty_trimmed(input.preshared_key_file),
+        address: non_empty_trimmed(input.address),
+        mtu: input.mtu,
+        persistent_keepalive_secs: input.persistent_keepalive_secs,
+        allowed_ips,
+        config_file: non_empty_trimmed(input.config_file),
+    };
+
+    thurm_config::upsert_wireguard_profile(
+        &thurm_config::config_path(),
+        name,
+        &profile,
+        preserve_existing_secrets,
+    )?;
+    invalidate_wg_profile(name);
+    sync_manager();
+    Ok(())
+}
+
+/// Create or update `[wireguard.<name>]` in `settings.toml` and resync remote supervisors.
+/// Returns NULL on success, or a heap-allocated error string (free with `thurm_string_free()`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_wireguard_save(
+    name: *const c_char,
+    profile_json: *const c_char,
+    preserve_existing_secrets: bool,
+) -> *mut c_char {
+    let (Some(name), Some(profile_json)) =
+        (unsafe { opt_str(name) }, unsafe { opt_str(profile_json) })
+    else {
+        return into_c("missing wireguard profile name or JSON".into());
+    };
+    match wireguard_save_impl(name, profile_json, preserve_existing_secrets) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => into_c(e),
+    }
+}
+
+fn wireguard_import_conf_impl(
+    name: &str,
+    conf_path: &str,
+    reference_file: bool,
+) -> Result<(), String> {
+    thurm_config::validate_wireguard_name(name)?;
+    let trimmed_path = conf_path.trim();
+    if trimmed_path.is_empty() {
+        return Err("WireGuard .conf path cannot be empty".into());
+    }
+    if trimmed_path.contains('\0') {
+        return Err("WireGuard .conf path must not contain NUL bytes".into());
+    }
+
+    let profile = if reference_file {
+        let contents = thurm_remote::wireguard::read_secret_file(
+            trimmed_path,
+            thurm_wg::config::MAX_CONF_BYTES,
+        )?;
+        thurm_wg::WgConfig::from_wg_quick(&contents).map_err(|e| format!("wireguard: {e}"))?;
+        let _ = thurm_config::parse_wg_quick_conf(&contents)?;
+        thurm_config::WireGuardConfig {
+            config_file: Some(trimmed_path.to_owned()),
+            ..Default::default()
+        }
+    } else {
+        let contents = thurm_remote::wireguard::read_conf_file_for_import(trimmed_path)?;
+        thurm_wg::WgConfig::from_wg_quick(&contents).map_err(|e| format!("wireguard: {e}"))?;
+        thurm_config::parse_wg_quick_conf(&contents)?
+    };
+
+    thurm_config::upsert_wireguard_profile(&thurm_config::config_path(), name, &profile, false)?;
+    invalidate_wg_profile(name);
+    sync_manager();
+    Ok(())
+}
+
+/// Import a `wg-quick` `.conf` file into `[wireguard.<name>]` in `settings.toml` and resync
+/// remote supervisors. Returns NULL on success, or an error string (free with `thurm_string_free()`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_wireguard_import_conf(
+    name: *const c_char,
+    conf_path: *const c_char,
+    reference_file: bool,
+) -> *mut c_char {
+    let (Some(name), Some(conf_path)) = (unsafe { opt_str(name) }, unsafe { opt_str(conf_path) })
+    else {
+        return into_c("missing wireguard profile name or .conf path".into());
+    };
+    match wireguard_import_conf_impl(name, conf_path, reference_file) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => into_c(e),
+    }
+}
+
+/// Remove `[wireguard.<name>]` and resync remote supervisors. Returns NULL on success, or an
+/// error string (free with `thurm_string_free()`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_wireguard_remove(name: *const c_char) -> *mut c_char {
+    let Some(name) = (unsafe { opt_str(name) }) else {
+        return into_c("missing wireguard profile name".into());
+    };
+    match thurm_config::remove_wireguard_profile(&thurm_config::config_path(), name) {
+        Ok(()) => {
+            invalidate_wg_profile(name);
+            sync_manager();
+            std::ptr::null_mut()
+        }
+        Err(e) => into_c(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,6 +1586,7 @@ mod tests {
             r#"{"op":"handoff_cleanup","id":"a/b/c","force":true}"#,
             r#"{"op":"handoff_list"}"#,
             r#"{"op":"add","name":"pi","address":"me@pi"}"#,
+            r#"{"op":"add","name":"pi","address":"me@10.0.10.5","wireguard":"home"}"#,
             r#"{"op":"add","name":"bastion","address":"bastion.tail1234.ts.net"}"#,
             r#"{"op":"added","name":"pi"}"#,
             r#"{"op":"take_added","name":"pi"}"#,
@@ -1890,5 +2187,194 @@ mod tests {
             drop(Arc::from_raw(raw1 as *const LogCtx));
             drop(Arc::from_raw(raw2 as *const LogCtx));
         }
+    }
+
+    #[test]
+    fn wireguard_ffi_save_import_remove_and_add_validation() {
+        use std::ffi::{CStr, CString};
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ConfigDirGuard(Option<std::ffi::OsString>);
+        impl Drop for ConfigDirGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(prev) => std::env::set_var("THURM_CONFIG_DIR", prev),
+                        None => std::env::remove_var("THURM_CONFIG_DIR"),
+                    }
+                }
+            }
+        }
+
+        let _serial = REMOTE_CB_TEST_LOCK.lock();
+        let dir = std::env::temp_dir().join(format!("thurm-ffi-wg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), "").unwrap();
+        let _guard = ConfigDirGuard(std::env::var_os("THURM_CONFIG_DIR"));
+        unsafe {
+            std::env::set_var("THURM_CONFIG_DIR", &dir);
+        }
+
+        let take_err = |ptr: *mut c_char| -> Option<String> {
+            if ptr.is_null() {
+                None
+            } else {
+                let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                unsafe { crate::thurm_string_free(ptr) };
+                Some(s)
+            }
+        };
+
+        let priv_key = thurm_wg::SecretKey::generate();
+        let peer_pub = thurm_wg::SecretKey::generate().public_key().to_base64();
+        let psk = thurm_wg::SecretKey::generate();
+        // Encode keys via base64 using standard alphabet (reuse thurm_wg::PublicKey/Config or manual).
+        let priv_b64 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let psk_b64 = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+        let _ = (priv_key, psk);
+
+        // 1. Reject low-order non-contributory Curve25519 public key.
+        let low_order_pub = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let c_name = CString::new("badpub").unwrap();
+        let c_bad_json = CString::new(
+            json!({
+                "endpoint": "203.0.113.10:51820",
+                "server_public_key": low_order_pub,
+                "private_key": priv_b64,
+                "address": "10.0.10.2/24",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err = take_err(unsafe {
+            thurm_wireguard_save(c_name.as_ptr(), c_bad_json.as_ptr(), false)
+        })
+        .expect("low-order public key must fail");
+        assert!(err.contains("low-order"), "{err}");
+
+        // 2. Save valid inline profile -> 0600 settings.toml.
+        let c_home = CString::new("home").unwrap();
+        let c_good_json = CString::new(
+            json!({
+                "endpoint": "203.0.113.10:51820",
+                "server_public_key": peer_pub,
+                "private_key": priv_b64,
+                "preshared_key": psk_b64,
+                "address": "10.0.10.2/24",
+                "mtu": 1380,
+                "persistent_keepalive": 25,
+                "allowed_ips": ["10.0.10.0/24"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_err(unsafe { thurm_wireguard_save(c_home.as_ptr(), c_good_json.as_ptr(), false) }),
+            None
+        );
+        let overlay = dir.join("settings.toml");
+        let mode = std::fs::metadata(&overlay).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // 3. Edit preserving private_key while explicitly clearing preshared_key.
+        let c_edit_json = CString::new(
+            json!({
+                "endpoint": "203.0.113.99:51820",
+                "server_public_key": peer_pub,
+                "address": "10.0.10.2/24",
+                "clear_preshared_key": true,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_err(unsafe { thurm_wireguard_save(c_home.as_ptr(), c_edit_json.as_ptr(), true) }),
+            None
+        );
+        let cfg = Config::load().unwrap();
+        let home = cfg.wireguard("home").unwrap();
+        assert_eq!(home.endpoint.as_deref(), Some("203.0.113.99:51820"));
+        assert_eq!(
+            home.private_key.as_ref().map(thurm_config::RedactedSecret::expose),
+            Some(priv_b64)
+        );
+        assert!(home.preshared_key.is_none());
+
+        // 4. Import .conf: inline allows 0644 regular file, rejects symlink; reference_file requires 0600.
+        let conf_text = format!(
+            "[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.66.66.2/24\n\
+             [Peer]\nPublicKey = {peer_pub}\nEndpoint = 203.0.113.55:51820\nAllowedIPs = 10.66.66.0/24\n"
+        );
+        let conf_file = dir.join("office.conf");
+        std::fs::write(&conf_file, &conf_text).unwrap();
+        std::fs::set_permissions(&conf_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let c_office = CString::new("office").unwrap();
+        let c_conf_path = CString::new(conf_file.to_str().unwrap()).unwrap();
+        let ref_err = take_err(unsafe {
+            thurm_wireguard_import_conf(c_office.as_ptr(), c_conf_path.as_ptr(), true)
+        })
+        .expect("reference_file must reject 0644");
+        assert!(ref_err.contains("permissions are too open"), "{ref_err}");
+
+        assert_eq!(
+            take_err(unsafe {
+                thurm_wireguard_import_conf(c_office.as_ptr(), c_conf_path.as_ptr(), false)
+            }),
+            None
+        );
+        let cfg = Config::load().unwrap();
+        assert_eq!(
+            cfg.wireguard("office").unwrap().endpoint.as_deref(),
+            Some("203.0.113.55:51820")
+        );
+
+        let sym_conf = dir.join("sym.conf");
+        std::os::unix::fs::symlink(&conf_file, &sym_conf).unwrap();
+        let c_sym = CString::new(sym_conf.to_str().unwrap()).unwrap();
+        let sym_err = take_err(unsafe {
+            thurm_wireguard_import_conf(c_office.as_ptr(), c_sym.as_ptr(), false)
+        })
+        .expect("inline import must reject symlink");
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+
+        std::fs::set_permissions(&conf_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let c_linked = CString::new("linked").unwrap();
+        assert_eq!(
+            take_err(unsafe {
+                thurm_wireguard_import_conf(c_linked.as_ptr(), c_conf_path.as_ptr(), true)
+            }),
+            None
+        );
+        let cfg = Config::load().unwrap();
+        let linked = cfg.wireguard("linked").unwrap();
+        assert_eq!(linked.config_file.as_deref(), conf_file.to_str());
+        assert!(linked.private_key.is_none());
+
+        // 5. thurm_remote_add_with_wireguard rejects combining tailnet + wireguard and unknown profile.
+        let c_host = CString::new("box").unwrap();
+        let c_tailnet = CString::new("box.tail1234.ts.net").unwrap();
+        let add_resp = take_err(unsafe {
+            thurm_remote_add_with_wireguard(c_host.as_ptr(), c_tailnet.as_ptr(), c_home.as_ptr())
+        })
+        .unwrap();
+        assert!(add_resp.contains("cannot combine tailnet and wireguard"), "{add_resp}");
+
+        let c_unknown = CString::new("missing").unwrap();
+        let c_ssh = CString::new("me@10.0.10.5").unwrap();
+        let add_resp2 = take_err(unsafe {
+            thurm_remote_add_with_wireguard(c_host.as_ptr(), c_ssh.as_ptr(), c_unknown.as_ptr())
+        })
+        .unwrap();
+        assert!(add_resp2.contains("unknown wireguard profile"), "{add_resp2}");
+
+        // 6. Remove succeeds cleanly when unreferenced.
+        assert_eq!(take_err(unsafe { thurm_wireguard_remove(c_home.as_ptr()) }), None);
+        assert_eq!(take_err(unsafe { thurm_wireguard_remove(c_office.as_ptr()) }), None);
+        assert_eq!(take_err(unsafe { thurm_wireguard_remove(c_linked.as_ptr()) }), None);
+        assert!(Config::load().unwrap().wireguard.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

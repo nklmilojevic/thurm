@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 use toml_edit::{DocumentMut, Item, TableLike};
 
-use crate::{Config, replace_file};
+use crate::{Config, replace_file, replace_file_private};
 
 const FILE: &str = "settings.toml";
 
@@ -183,7 +183,32 @@ pub fn write(config: &Path, key: &str, literal: Option<&str>) -> Result<(), Stri
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    replace_file(&file, out.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
+    write_file(&file, &out, false).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// Writes `contents` atomically to `path`, forcing `0o600` whenever `force_private` is true or
+/// `contents` contains inline WireGuard secrets (`private_key` / `preshared_key`).
+pub(crate) fn write_file(path: &Path, contents: &str, force_private: bool) -> io::Result<()> {
+    if force_private || has_inline_wireguard_secrets(contents) {
+        replace_file_private(path, contents.as_bytes())
+    } else {
+        replace_file(path, contents.as_bytes())
+    }
+}
+
+fn has_inline_wireguard_secrets(text: &str) -> bool {
+    let Ok(table) = toml::from_str::<Table>(text) else {
+        return false;
+    };
+    let Some(Value::Table(wg)) = table.get("wireguard") else {
+        return false;
+    };
+    wg.values().any(|entry| {
+        matches!(
+            entry,
+            Value::Table(t) if t.contains_key("private_key") || t.contains_key("preshared_key")
+        )
+    })
 }
 
 /// Applies `edit`, a rewrite of the `[[remote]]` entries, to the overlay beside `config`. An
@@ -222,13 +247,22 @@ pub fn edit_remotes(
     if let Some(hosts) = hosts {
         doc.insert("remote", hosts);
     }
-    // Supply `[wireguard.*]` definitions from `config.toml` only for `edit`'s validation when the
-    // overlay itself doesn't define `wireguard`, then restore so the overlay stays clean.
+    // Supply `[wireguard.*]` definitions from `config.toml` (not overridden by the overlay) only
+    // for `edit`'s validation, then restore the overlay's own `wireguard` table so it stays clean.
     let orig_overlay_wg = doc.get("wireguard").cloned();
-    if orig_overlay_wg.is_none()
-        && let Some(wg) = base_wg
-    {
-        doc.insert("wireguard", wg);
+    if let Some(base_wg_item) = base_wg {
+        if orig_overlay_wg.is_none() {
+            doc.insert("wireguard", base_wg_item);
+        } else if let (Some(base_wg_table), Some(overlay_wg_table)) = (
+            base_wg_item.as_table_like(),
+            doc.get_mut("wireguard").and_then(Item::as_table_like_mut),
+        ) {
+            for (k, v) in base_wg_table.iter() {
+                if overlay_wg_table.get(k).is_none() {
+                    overlay_wg_table.insert(k, v.clone());
+                }
+            }
+        }
     }
     let mut doc: DocumentMut = edit(&doc.to_string())?
         .parse()
@@ -258,8 +292,289 @@ pub fn edit_remotes(
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    replace_file(&file, out.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))?;
+    write_file(&file, &out, false).map_err(|e| format!("{}: {e}", file.display()))?;
     Ok(file)
+}
+
+/// Atomically create or update `[wireguard.<name>]` in `settings.toml` beside `config`.
+pub(crate) fn upsert_wireguard_profile(
+    config: &Path,
+    name: &str,
+    profile: &crate::WireGuardConfig,
+    preserve_existing_secrets: bool,
+) -> Result<(), String> {
+    crate::validate_wireguard_name(name)?;
+    let file = path_beside(config);
+    let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+
+    let mut resolved = profile.clone();
+    if preserve_existing_secrets {
+        let existing = existing_wireguard_profile(&base, &text, name);
+        let priv_sentinel = resolved
+            .private_key
+            .as_ref()
+            .is_some_and(|s| s.expose().trim() == crate::wireguard::WG_REDACTED_SENTINEL);
+        let priv_omitted = resolved.private_key.is_none() || priv_sentinel;
+        if resolved.config_file.is_none() && resolved.private_key_file.is_none() && priv_omitted {
+            if let Some(ex) = &existing {
+                resolved.private_key = ex.private_key.clone();
+                resolved.private_key_file = ex.private_key_file.clone();
+            } else if priv_sentinel {
+                resolved.private_key = None;
+            }
+        } else if priv_sentinel {
+            resolved.private_key = existing.as_ref().and_then(|ex| ex.private_key.clone());
+        }
+
+        let psk_clear = resolved
+            .preshared_key
+            .as_ref()
+            .is_some_and(|s| s.expose().trim().is_empty());
+        let psk_sentinel = resolved
+            .preshared_key
+            .as_ref()
+            .is_some_and(|s| s.expose().trim() == crate::wireguard::WG_REDACTED_SENTINEL);
+        if psk_clear {
+            resolved.preshared_key = None;
+        } else if resolved.preshared_key_file.is_none()
+            && (resolved.preshared_key.is_none() || psk_sentinel)
+            && (resolved.config_file.is_none() || psk_sentinel)
+        {
+            if let Some(ex) = &existing {
+                resolved.preshared_key = ex.preshared_key.clone();
+                resolved.preshared_key_file = ex.preshared_key_file.clone();
+            } else if psk_sentinel {
+                resolved.preshared_key = None;
+            }
+        }
+    }
+
+    crate::validate_wireguard_profile(name, &resolved)?;
+
+    let mut doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut lead = String::new();
+    if doc.is_empty() {
+        lead = if text.trim().is_empty() {
+            HEADER
+        } else {
+            text.trim_end()
+        }
+        .to_owned();
+        doc = DocumentMut::new();
+    }
+
+    let profile_table = wireguard_config_to_table(&resolved);
+    let wg_table = doc
+        .entry("wireguard")
+        .or_insert_with(|| {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            Item::Table(tbl)
+        })
+        .as_table_like_mut()
+        .ok_or_else(|| "[wireguard] is not a table".to_owned())?;
+    wg_table.insert(name, Item::Table(profile_table));
+
+    let mut out = match lead.trim_end() {
+        "" => doc.to_string(),
+        lead => format!("{lead}\n\n{doc}"),
+    };
+    let has_secrets = resolved.private_key.is_some() || resolved.preshared_key.is_some();
+
+    let result = (|| {
+        let merged = merge(&base, &out)?;
+        let profile_key = format!("wireguard.{name}");
+        if merged
+            .rejected
+            .iter()
+            .any(|k| k == "*" || k == "wireguard" || k == &profile_key)
+        {
+            let msg = merged
+                .warnings
+                .into_iter()
+                .find(|w| w.contains(&profile_key) || w.contains("wireguard"))
+                .unwrap_or_else(|| format!("{profile_key} could not be saved"));
+            return Err(msg);
+        }
+        let (cfg, _) = Config::parse_with_warnings(&merged.text)?;
+        if cfg.wireguard(name).is_none() {
+            return Err(format!("{profile_key} was not loaded after merge"));
+        }
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        write_file(&file, &out, has_secrets).map_err(|e| format!("{}: {e}", file.display()))
+    })();
+
+    if has_secrets {
+        crate::wireguard::zeroize_string(&mut out);
+    }
+    result
+}
+
+/// Atomically remove `[wireguard.<name>]`. Refuses if any `[[remote]]` host references `name`,
+/// or if `name` is defined in a read-only `config.toml`.
+pub(crate) fn remove_wireguard_profile(config: &Path, name: &str) -> Result<(), String> {
+    crate::validate_wireguard_name(name)?;
+    let file = path_beside(config);
+    let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+
+    let merged = merge(&base, &text)?;
+    let (merged_cfg, _) = Config::parse_with_warnings(&merged.text)?;
+    if merged_cfg.wireguard(name).is_none() {
+        return Err(format!("no wireguard profile named {name:?}"));
+    }
+
+    let users: Vec<&str> = merged_cfg
+        .remote
+        .iter()
+        .filter(|r| r.wireguard.as_deref() == Some(name))
+        .map(|r| r.name.as_str())
+        .collect();
+    if !users.is_empty() {
+        return Err(format!(
+            "cannot remove wireguard profile {name:?}: still used by remote host(s): {}",
+            users.join(", ")
+        ));
+    }
+
+    let mut overlay_doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut base_doc: DocumentMut = base.parse().map_err(|e| format!("{e}"))?;
+    let in_overlay = overlay_doc
+        .get("wireguard")
+        .and_then(Item::as_table_like)
+        .is_some_and(|t| t.contains_key(name));
+    let in_base = base_doc
+        .get("wireguard")
+        .and_then(Item::as_table_like)
+        .is_some_and(|t| t.contains_key(name));
+
+    if in_base && crate::config_read_only(config) {
+        return Err(format!(
+            "wireguard profile {name:?} is defined in read-only config.toml; remove it there"
+        ));
+    }
+
+    if in_base {
+        let base_cfg = Config::parse(&base)?;
+        let base_users: Vec<&str> = base_cfg
+            .remote
+            .iter()
+            .filter(|r| r.wireguard.as_deref() == Some(name))
+            .map(|r| r.name.as_str())
+            .collect();
+        if !base_users.is_empty() {
+            return Err(format!(
+                "cannot remove wireguard profile {name:?}: still referenced in config.toml by remote host(s): {}",
+                base_users.join(", ")
+            ));
+        }
+        remove_wireguard_entry(&mut base_doc, name);
+    }
+    if in_overlay {
+        remove_wireguard_entry(&mut overlay_doc, name);
+    }
+
+    let new_base = if in_base {
+        base_doc.to_string()
+    } else {
+        base.clone()
+    };
+    let new_overlay = if in_overlay {
+        overlay_doc.to_string()
+    } else {
+        text.clone()
+    };
+
+    if in_base {
+        Config::parse_with_warnings(&new_base)?;
+    }
+    let remerged = merge(&new_base, &new_overlay)?;
+    Config::parse_with_warnings(&remerged.text)?;
+
+    if in_base {
+        if let Some(dir) = config.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        write_file(config, &new_base, false).map_err(|e| format!("{}: {e}", config.display()))?;
+    }
+    if in_overlay {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        write_file(&file, &new_overlay, false).map_err(|e| format!("{}: {e}", file.display()))?;
+    }
+    Ok(())
+}
+
+fn remove_wireguard_entry(doc: &mut DocumentMut, name: &str) {
+    if let Some(wg) = doc.get_mut("wireguard").and_then(Item::as_table_like_mut) {
+        wg.remove(name);
+        if wg.is_empty() {
+            doc.remove("wireguard");
+        }
+    }
+}
+
+fn existing_wireguard_profile(
+    base: &str,
+    overlay: &str,
+    name: &str,
+) -> Option<crate::WireGuardConfig> {
+    for src in [overlay, base] {
+        if let Ok(table) = toml::from_str::<Table>(src)
+            && let Some(Value::Table(wg)) = table.get("wireguard")
+            && let Some(entry) = wg.get(name)
+            && let Ok(parsed) = entry.clone().try_into::<crate::WireGuardConfig>()
+        {
+            return Some(parsed);
+        }
+    }
+    None
+}
+
+fn wireguard_config_to_table(cfg: &crate::WireGuardConfig) -> toml_edit::Table {
+    let mut t = toml_edit::Table::new();
+    if let Some(cf) = &cfg.config_file {
+        t["config_file"] = toml_edit::value(cf.trim());
+    }
+    if let Some(ep) = &cfg.endpoint {
+        t["endpoint"] = toml_edit::value(ep.trim());
+    }
+    if let Some(pk) = &cfg.server_public_key {
+        t["server_public_key"] = toml_edit::value(pk.trim());
+    }
+    if let Some(sk) = &cfg.private_key {
+        t["private_key"] = toml_edit::value(sk.expose().trim());
+    }
+    if let Some(path) = &cfg.private_key_file {
+        t["private_key_file"] = toml_edit::value(path.trim());
+    }
+    if let Some(psk) = &cfg.preshared_key {
+        t["preshared_key"] = toml_edit::value(psk.expose().trim());
+    }
+    if let Some(path) = &cfg.preshared_key_file {
+        t["preshared_key_file"] = toml_edit::value(path.trim());
+    }
+    if let Some(addr) = &cfg.address {
+        t["address"] = toml_edit::value(addr.trim());
+    }
+    if let Some(mtu) = cfg.mtu {
+        t["mtu"] = toml_edit::value(i64::from(mtu));
+    }
+    if let Some(ka) = cfg.persistent_keepalive_secs {
+        t["persistent_keepalive_secs"] = toml_edit::value(i64::from(ka));
+    }
+    if let Some(ips) = &cfg.allowed_ips {
+        let mut arr = toml_edit::Array::new();
+        for ip in ips {
+            arr.push(ip.trim());
+        }
+        t["allowed_ips"] = toml_edit::value(arr);
+    }
+    t
 }
 
 /// `remote` as `[[remote]]` tables, also when written inline (`remote = [{ name = … }]`); `None`
@@ -380,6 +695,12 @@ fn set_path(table: &mut Table, path: &[String], value: Value) {
                 *child = Value::Table(Table::new());
             }
             if let Value::Table(child) = child {
+                if first == "wireguard"
+                    && let [profile_name] = rest
+                {
+                    child.insert(profile_name.clone(), value);
+                    return;
+                }
                 if first == "keybindings"
                     && let [leaf] = rest
                     && let Ok(norm) = crate::normalize_key_sequence(leaf)
@@ -419,6 +740,11 @@ fn merge_tables(base: &mut Table, overlay: &Table) {
             (Some(Value::Table(b)), Value::Table(o)) if key == "keybindings" => {
                 merge_keybindings_tables(b, o);
             }
+            (Some(Value::Table(b)), Value::Table(o)) if key == "wireguard" => {
+                for (name, profile) in o {
+                    b.insert(name.clone(), profile.clone());
+                }
+            }
             (Some(Value::Table(b)), Value::Table(o)) => merge_tables(b, o),
             _ => {
                 base.insert(key.clone(), value.clone());
@@ -427,14 +753,18 @@ fn merge_tables(base: &mut Table, overlay: &Table) {
     }
 }
 
-/// The settings of `table` with their paths: its values, arrays of tables, and empty tables (a
-/// table with contents is only its contents).
+/// The settings of `table` with their paths: its values, arrays of tables, whole `[wireguard.<name>]`
+/// profiles, and empty tables (a table with contents is only its contents).
 fn leaves(table: &Table) -> Vec<(Vec<String>, Value)> {
     fn walk(table: &Table, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, Value)>) {
         for (key, value) in table {
             prefix.push(key.clone());
             match value {
-                Value::Table(child) if !child.is_empty() => walk(child, prefix, out),
+                Value::Table(child)
+                    if !child.is_empty() && !(prefix.len() == 2 && prefix[0] == "wireguard") =>
+                {
+                    walk(child, prefix, out);
+                }
                 _ => out.push((prefix.clone(), value.clone())),
             }
             prefix.pop();
