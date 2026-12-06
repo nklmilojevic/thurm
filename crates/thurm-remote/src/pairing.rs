@@ -328,11 +328,12 @@ const EDIT: &str = concat!(
     // Where `flock` exists the editor also holds a kernel lock on a file beside it, and only
     // then reclaims a link whose holder on this host is gone: other flock editors wait on the
     // flock, while link-only editors can still release and re-acquire the link concurrently.
-    // Re-checking `readlink` *after* `! kill -0` proves the holder died without releasing its
-    // own link (a clean exit always removes `$K` before the PID disappears), so we never
-    // unlink a fresh lock acquired by another link-only editor in the meantime. Without `flock`,
-    // a link is never taken over; one left by a holder killed outright fails the edit, naming
-    // it. Waits THURM_PAIR_LOCK_WAIT seconds; THURM_PAIR_LOCK=link skips flock (tests).
+    // Re-checking `readlink` *after* `! kill -0` narrows that TOCTOU window (eliminating the
+    // case where a cleanly-exiting link-only holder removes `$K` before its PID exits and
+    // another link-only editor acquires `$K` before `! kill -0` runs; a residual check-then-rm
+    // window still exists if a holder crashes or races between the second `readlink` and `rm`).
+    // Without `flock`, a link is never taken over; one left by a holder killed outright fails
+    // the edit, naming it. Waits THURM_PAIR_LOCK_WAIT seconds; THURM_PAIR_LOCK=link skips flock (tests).
     "W=\"${THURM_PAIR_LOCK_WAIT:-30}\"; I=0; H=\"$(uname -n)\"; K=\"$D/.authorized_keys.thurm-lk\"; FL=; ",
     "busy() { echo \"authorized_keys is being changed by another Thurm$1\" >&2; exit 5; }; ",
     "if [ \"${THURM_PAIR_LOCK:-}\" != link ] && command -v flock >/dev/null 2>&1; then ",
@@ -1353,7 +1354,7 @@ mod tests {
         let err = authorize(&Local(home.clone(), env.clone()), &key("raced"))
             .unwrap_err()
             .to_string();
-        assert!(state_file.exists(), "shim readlink must have executed on line 341");
+        assert!(state_file.exists(), "shim readlink must have executed");
         assert!(err.contains("being changed by another Thurm"), "{err}");
         assert_eq!(
             std::fs::read_link(&link).unwrap().to_string_lossy(),
