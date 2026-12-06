@@ -2,86 +2,46 @@
 
 ## v0.37.0 - 2026-12-06
 
-This release adds WireGuard tunnels, Vim-style Copy Mode, and a Diagnostics window. It also fixes macOS shortcuts, Settings speed, and remote pairing races.
+This release adds userspace WireGuard tunnels, Vim-style Copy Mode, `thurm migrate`, and a Diagnostics window. It also improves Settings and fixes macOS shortcuts, Program Resume, and concurrency races.
 
 ### New features
 
-- Adds WireGuard tunnels that work without a system VPN profile or root access. Import a standard `.conf` file in Settings.
-- Adds an `ssh_agent` option and `thurm remote forward --ssh-agent`. Hosts can use a password manager or hardware SSH agent.
-- Adds Vim-style Copy Mode. Press `Cmd+Shift+C` to move through scrollback and yank text with the keyboard.
-- Adds key sequences and modal keymaps. A sequence such as `ctrl+a>c` runs an action after two key presses.
-- Adds a Shortcut Recorder in Settings. You can record a shortcut or a key sequence with the keyboard.
-- Adds Undo Close with `Cmd+Shift+T` and `thurm undo-close`. A closed pane or tab returns for a short time.
-- Adds Tab Tear-Off. Drag a tab out of the tab strip to open it in a new window.
-- Adds per-tab mute and Mark as Unread. Muted tabs send no notifications.
-- Adds a menu bar mode and an active-agent menu. The Dock and menu bar list agents that need input.
-- Adds a Diagnostics window under Help. Copy Debug Info copies a report with private host names and secrets removed.
-- Adds `thurm migrate`. It imports settings from Ghostty, tmux, WezTerm, Kitty, iTerm2, Alacritty, and Zellij.
-- Adds `thurm open` and `thurm.ui.open`. Links and files open in your Mac app, not on the remote host.
-- Adds AppleScript, App Intents, and Finder Services. You can script Thurm and open folders from Finder.
-- Adds Handoff from the Mac to iPhone and iPad. Your other device can open the pane you use on the Mac.
-- Adds smooth row resize, rounded selection corners, and a copy pulse. Set `smooth_resize = false` or `copy_pulse = false` to turn them off.
-- Adds cursor trail shaders. Choose one with `[cursor] shader`.
-- Adds automatic storage for idle scrollback. Idle panes store scrollback in encrypted temp files. Set `idle_suspend_secs = 0` to turn this off.
-- Adds pane creation retries that never make duplicate panes. Mobile clients can retry safely after a flaky connection.
-- Redesigns Settings in the macOS System Settings style. Adds Spotlight search and a live Theme Tweaker.
+- Adds in-app WireGuard tunnels (`[wireguard.<name>]`) that connect remote hosts without a system VPN profile or root access. Includes a Settings tunnel manager for `.conf` imports, Add Host tunnel selection, and redacted secrets in settings output.
+- Adds the `ssh_agent` setting and `thurm remote forward NAME --ssh-agent`. Hosts can use a password manager or hardware SSH agent.
+- Adds Vim-style Copy Mode (`Cmd+Shift+C`) with motions, visual selections, and scrollback search.
+- Adds key sequences (such as `ctrl+a>c`) and modal keymaps for Lua plugins.
+- Adds a Shortcut Recorder in Settings to record shortcuts and key sequences with the keyboard.
+- Adds Undo Close with `Cmd+Shift+T` and `thurm undo-close`, backed by daemon support so closed panes or tabs stay available briefly.
+- Adds Tab Tear-Off, per-tab mute, and Mark as Unread. Drag a tab out of the tab strip to open it in a new window.
+- Adds a menu bar mode (`window.app_icon_visibility`) and an active-agent menu in the Dock and menu bar.
+- Adds a Diagnostics Inspector under Help. Copy Debug Info produces a report with private host names and secrets removed.
+- Adds `thurm migrate` to import fonts, colors, settings, and keybindings from Ghostty, tmux, WezTerm, Kitty, iTerm2, Alacritty, and Zellij (previewed by default unless `--apply` is passed).
+- Adds `thurm open` and `thurm.ui.open`. Links and files open on your Mac, even when the pane runs on a remote host.
+- Adds AppleScript commands, App Intents for Shortcuts, Finder Services, and Continuity Handoff from Mac to iPhone and iPad.
+- Adds Program Resume v2, removing risky flags from restored commands and detecting foreground programs.
+- Adds animated row reflow on window resize (`smooth_resize`), rounded selection corners, copy pulse (`copy_pulse`), and `[colors] linear_blending`.
+- Adds cursor trail shaders (`[cursor] shader`) with nine effects.
+- Adds encrypted temporary storage for idle pane scrollback (`[session] idle_suspend_secs`).
+- Adds font thickening on iPhone and iPad so text matches the desktop app more closely.
+- Adds idempotency keys for pane creation so retries after a lost connection never create duplicate panes.
+- Teaches coding agents to use `thurm todo` for multi-step tasks via the updated session context.
+- Redesigns Settings in the macOS System Settings style with Back/Forward navigation, Spotlight search, active-theme colors, and a live Theme Tweaker.
 
 ### Fixes
 
-- Fixes a bug where pressing lowercase `f` toggled Full Screen.
-- Fixes `Cmd+Shift+C` so Copy Mode starts when focus is outside the terminal.
+- Fixes a bug where pressing lowercase `f` toggled Full Screen (`Ctrl+Cmd+F`).
+- Fixes `Cmd+Shift+C` so Copy Mode starts even when focus is outside the terminal.
 - Fixes a stray line in the collapsed sidebar title bar that overlapped the pane header icon.
 - Fixes the copy pulse so it shows on text after the selection clears.
 - Fixes Program Resume detection for Python installed from the macOS Framework.
-- Fixes a race in remote pairing that let two editors overwrite `authorized_keys`.
-- Fixes a race in user lookups in the daemon and CLI. Shell and user names now read safely in parallel.
-- Fixes Settings delays. Settings opens faster, and font and theme lists load in the background.
+- Fixes a race in remote pairing where concurrent edits to `authorized_keys` could overwrite each other or remove a live lock.
+- Fixes a race in user shell and user name lookups in the daemon and CLI.
+- Fixes Settings delays by opening faster and loading font and theme lists in the background.
+- Fixes helper commands that waited until timeout after exiting.
 
 ### Other changes
 
-- Adds automatic signing identity selection to `macos/build.sh`. Local builds keep macOS permissions after a rebuild.
-
-## v0.37.0 - 2026-12-06
-
-This release adds WireGuard tunnels, a keyboard Copy Mode, and a `thurm migrate` command for other terminal configs. It also fixes bugs in the macOS app, the daemon, and Program Resume.
-
-### New features
-
-- Adds `thurm migrate`. It imports fonts, colors, and keybindings from Ghostty, tmux, WezTerm, Kitty, iTerm2, Alacritty, and Zellij. The command shows a preview unless you pass `--apply`.
-- Adds the in-app WireGuard transport. Remote hosts connect without an OS VPN profile or root access.
-- Connects remote hosts and SSH through a `[wireguard.<name>]` profile. Private keys are never shown in settings output.
-- Adds functions that save, import, and remove WireGuard profiles. The desktop app uses them for the tunnel manager.
-- Adds a WireGuard tunnel manager in Settings. Use it to import a `.conf` file. The Add Host sheet also lists tunnels.
-- Adds a Vim-style Copy Mode engine. It supports motions, visual selections, and search in the scrollback.
-- Adds Copy Mode to the macOS app. Press `Cmd+Shift+C` to enter it.
-- Adds `thurm open` and `thurm.ui.open`. Links and files open on your Mac, even when the pane runs on a remote host.
-- Adds the Diagnostics Inspector to the Help menu. The Copy Debug Info command removes private data such as host names.
-- Adds daemon support for undo close. A closed pane stays available for a short time.
-- Adds `Cmd+Shift+T` and `thurm undo-close` to restore the last closed pane or tab.
-- Adds key sequences such as `ctrl+a>c`. Lua plugins can also define modal keymaps.
-- Adds AppleScript commands, App Intents for Shortcuts, Finder services, and Continuity Handoff.
-- Adds Program Resume v2. It removes risky flags from restored commands and detects programs in the foreground.
-- Adds Tab Tear-Off, per-tab mute, and Mark as Unread. Drag a tab out of the strip to open it in a window.
-- Adds the `ssh_agent` setting. Use `thurm remote forward NAME --ssh-agent` to forward your SSH agent to a remote host.
-- Idle panes now store their scrollback in encrypted temporary files. This lowers memory use. Set `[session] idle_suspend_secs` to change the delay.
-- Adds a menu bar mode through `window.app_icon_visibility`. The Dock menu lists active agents.
-- Adds a Settings search and a live Theme Tweaker. Theme changes show in open panes before you save.
-- Makes Settings open faster. Settings colors now follow the active terminal theme.
-- Redesigns Settings in the style of macOS System Settings. Back and Forward buttons move through visited sections.
-- Adds animated row reflow on window resize. Adds `[cursor] shader` with nine cursor trail effects.
-- Adds rounded selection corners, a copy pulse, and `[colors] linear_blending`.
-- Adds font thickening on iPhone and iPad. Text looks closer to the desktop app.
-- Adds idempotency keys for pane creation. Retries after a lost connection no longer create duplicate panes.
-- Makes coding agents use `thurm todo` for multi-step tasks. The session context now explains the syntax.
-
-### Fixes
-
-- Stops the `f` key from toggling full screen. Full screen keeps its `Ctrl+Cmd+F` shortcut.
-- The copy pulse now shows after a selection clears.
-- Program Resume now recognizes the macOS Framework Python binary. Python scripts resume and detect correctly on macOS.
-- Fixes a race that could remove a live pairing lock. Concurrent edits to `authorized_keys` no longer overwrite each other.
-- Fixes a race that could return a wrong user shell or user name.
-- Fixes helper commands that waited until timeout after they exited.
+- Adds automatic signing identity selection to `macos/build.sh` so local builds keep macOS permissions after a rebuild.
 
 ## v0.36.0 - 2026-12-05
 

@@ -100,6 +100,11 @@ const AGENTS: &[Agent] = &[
         name: "Antigravity",
         installer: None,
     },
+    Agent {
+        kind: "opencode",
+        name: "OpenCode",
+        installer: None,
+    },
 ];
 
 /// The clipboard tools the shims are, for the scripts below: [`thurm_proto::CLIP_TOOLS`]
@@ -131,7 +136,7 @@ const PROBE: &str = concat!(
     "[ -d \"$TH/.local/bin\" ] && echo localbin=1; ",
     "L=\"$TH/.local/bin/thurm\"; { [ -L \"$L\" ] || [ -x \"$L\" ]; } && echo link=1; ",
     "command -v curl >/dev/null 2>&1 && echo curl=1; ",
-    "for a in claude codex pi agy; do p=\"$(command -v \"$a\" 2>/dev/null)\"; ",
+    "for a in claude codex pi agy opencode; do p=\"$(command -v \"$a\" 2>/dev/null)\"; ",
     "if [ -z \"$p\" ] && [ -z \"$THURM_BASE_PATH\" ]; then p=\"$(\"${SHELL:-sh}\" -lc \"command -v $a\" </dev/null 2>/dev/null | grep ^/ | tail -n 1)\"; fi; ",
     "echo \"agent_$a=$p\"; done; ",
     "{ [ -f \"${CLAUDE_CONFIG_DIR:-$TH/.claude}/.credentials.json\" ] || [ -n \"$ANTHROPIC_API_KEY\" ]; } && echo claude_login=1; ",
@@ -618,7 +623,7 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
     }
 
     // The skill that teaches agents to drive Thurm there: for the agents found above, or ones
-    // `thurm skill status` found (OpenCode is not probed for).
+    // `thurm skill status` found.
     let skill_target = probe
         .skill
         .iter()
@@ -1384,5 +1389,125 @@ mod tests {
         let report = run(&ssh, "devbox", None, None).unwrap();
         assert_eq!(state(&report.checks, "ssh_agent"), State::Fail);
         assert!(!report.healthy());
+    }
+
+    #[test]
+    fn opencode_probe_detection_missing_hooks_installed_hooks_and_fix_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1. Not installed -> Skip, and no hooks.opencode check.
+        let p_none = parse("user=me\nagent_opencode=\n");
+        let c_none = checks("box", &plan(true), &p_none);
+        assert_eq!(state(&c_none, "agent.opencode"), State::Skip);
+        assert!(!c_none.iter().any(|c| c.id == "hooks.opencode"));
+
+        // 2. Installed without hooks -> agent.opencode Ok, hooks.opencode Fail with Install fix.
+        let out_missing = concat!(
+            "user=me\nlocalbin=1\nlink=1\nagent_opencode=/home/me/.opencode/bin/opencode\n",
+            "hooks=[{\"agent\":\"claude\",\"installed\":0,\"total\":6,\"present\":false},",
+            "{\"agent\":\"opencode\",\"installed\":0,\"total\":6,\"present\":true}]\n",
+            "skill=[{\"agent\":\"agents\",\"name\":\"Codex, OpenCode, Pi\",\"state\":\"missing\",\"present\":true}]\n"
+        );
+        let c_missing = checks("box", &plan(true), &parse(out_missing));
+        assert_eq!(state(&c_missing, "agent.opencode"), State::Ok);
+        let oc_agent = c_missing.iter().find(|c| c.id == "agent.opencode").unwrap();
+        assert_eq!(oc_agent.detail, "/home/me/.opencode/bin/opencode");
+        let oc_hooks = c_missing.iter().find(|c| c.id == "hooks.opencode").unwrap();
+        assert_eq!(oc_hooks.title, "OpenCode hooks");
+        assert_eq!(oc_hooks.state, State::Fail);
+        assert!(oc_hooks.detail.contains("not installed"), "{}", oc_hooks.detail);
+        assert_eq!(oc_hooks.fix.as_ref().map(|f| f.label.as_str()), Some("Install"));
+        assert_eq!(state(&c_missing, "skill"), State::Warn);
+        assert!(
+            !Report {
+                plan: plan(true),
+                checks: c_missing,
+            }
+            .healthy()
+        );
+
+        // 3. Partial hooks -> Fail with "n of t installed".
+        let out_partial = concat!(
+            "user=me\nagent_opencode=/usr/local/bin/opencode\n",
+            "hooks=[{\"agent\":\"opencode\",\"installed\":2,\"total\":6,\"present\":true}]\n"
+        );
+        let c_partial = checks("box", &plan(true), &parse(out_partial));
+        let oc_partial = c_partial.iter().find(|c| c.id == "hooks.opencode").unwrap();
+        assert_eq!(oc_partial.state, State::Fail);
+        assert_eq!(oc_partial.detail, "2 of 6 installed");
+        assert!(oc_partial.fix.is_some());
+
+        // 4. Installed with all hooks -> Ok, no fix, healthy.
+        let out_ok = concat!(
+            "user=me\nlocalbin=1\nlink=1\nagent_opencode=/usr/local/bin/opencode\n",
+            "hooks=[{\"agent\":\"opencode\",\"installed\":6,\"total\":6,\"present\":true}]\n",
+            "skill=[{\"agent\":\"agents\",\"name\":\"Codex, OpenCode, Pi\",\"state\":\"current\",\"present\":true}]\n",
+            "shims=6\n"
+        );
+        let mut pl = plan(true);
+        pl.host.linger = Some("yes".into());
+        let r_ok = Report {
+            checks: checks("box", &pl, &parse(out_ok)),
+            plan: pl,
+        };
+        assert_eq!(state(&r_ok.checks, "agent.opencode"), State::Ok);
+        let oc_hooks_ok = r_ok.checks.iter().find(|c| c.id == "hooks.opencode").unwrap();
+        assert_eq!(oc_hooks_ok.state, State::Ok);
+        assert!(oc_hooks_ok.fix.is_none());
+        assert_eq!(state(&r_ok.checks, "skill"), State::Ok);
+        assert!(r_ok.healthy(), "{:#?}", r_ok.checks);
+
+        // 5. Real PROBE and HOOKS scripts detect `opencode` and invoke `thurm hooks install --agent opencode`.
+        let th = std::env::temp_dir().join(format!("thurm-opencode-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&th);
+        let bin = th.join(crate::ssh::REMOTE_BIN_DIR);
+        let local_bin = th.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+
+        let thurm_bin = bin.join("thurm");
+        std::fs::write(
+            &thurm_bin,
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"hooks\" ] && [ \"$2\" = \"status\" ]; then\n\
+               echo '[{\"agent\":\"opencode\",\"installed\":0,\"total\":6,\"present\":true}]'\n\
+             elif [ \"$1\" = \"hooks\" ] && [ \"$2\" = \"install\" ] && [ \"$3\" = \"--agent\" ]; then\n\
+               echo \"installed:$4\"\n\
+             elif [ \"$1\" = \"skill\" ] && [ \"$2\" = \"status\" ]; then\n\
+               echo '[{\"agent\":\"agents\",\"name\":\"Codex, OpenCode, Pi\",\"state\":\"missing\",\"present\":true}]'\n\
+             fi\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&thurm_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opencode_bin = local_bin.join("opencode");
+        std::fs::write(&opencode_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&opencode_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let probe_out = run_script(PROBE, &th);
+        assert!(probe_out.status.success());
+        let probed = parse(&String::from_utf8_lossy(&probe_out.stdout));
+        assert!(
+            probed
+                .agents
+                .iter()
+                .any(|(k, p)| k == "opencode" && p == opencode_bin.to_str().unwrap()),
+            "PROBE must find opencode binary: {:?}",
+            probed.agents
+        );
+
+        let fix_out = std::process::Command::new("sh")
+            .args(["-c", HOOKS, "thurm", "opencode"])
+            .env("THURM_HOME", &th)
+            .env("THURM_BASE_PATH", "/usr/bin:/bin")
+            .output()
+            .unwrap();
+        assert!(fix_out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&fix_out.stdout).trim(),
+            "installed:opencode"
+        );
+
+        let _ = std::fs::remove_dir_all(&th);
     }
 }

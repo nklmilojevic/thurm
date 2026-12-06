@@ -740,3 +740,16 @@ pub fn upsert_wireguard_profile_with_validator(
 pub fn remove_wireguard_profile(config_path: &std::path::Path, name: &str) -> Result<(), String> {
     crate::overlay::remove_wireguard_profile(config_path, name)
 }
+
+/// Atomically detach `[wireguard.<name>]` from referencing `[[remote]]` hosts and remove the
+/// profile (returning the detached remote names).
+///
+/// When `name` is defined in a read-only `config.toml` and overridden in `settings.toml`, removes
+/// only the `settings.toml` override so `config.toml`'s definition and referencing remotes stay
+/// intact (returning an empty `Vec`). Refuses if defined only in a read-only `config.toml`.
+pub fn remove_wireguard_profile_force(
+    config_path: &std::path::Path,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    crate::overlay::remove_wireguard_profile_force(config_path, name)
+}

@@ -5,7 +5,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fmt;
-use std::io::Read as _;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -408,44 +407,160 @@ fn read_bounded_user_file(
         ));
     }
 
-    let mut file = std::fs::File::from(owned);
+    let file = std::fs::File::from(owned);
+    let cap_hint = usize::try_from(st.st_size).ok();
+    let label = expanded.display().to_string();
+    read_bounded_utf8_trimmed(file, cap_hint, max_bytes, &label)
+}
+
+fn read_bounded_utf8_trimmed(
+    mut reader: impl std::io::Read,
+    cap_hint: Option<usize>,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<String>, String> {
     // Pre-allocate once at the bounded size so Vec never reallocates and leaves unzeroized
     // plaintext key material behind on the heap.
-    let cap = usize::try_from(st.st_size)
-        .unwrap_or(0)
+    let cap = cap_hint
+        .unwrap_or(max_bytes)
         .min(max_bytes)
         .saturating_add(1);
     let mut buf = Zeroizing::new(vec![0u8; cap]);
     let mut n = 0usize;
     loop {
         if n >= buf.len() {
-            return Err(format!(
-                "{} exceeds maximum size of {max_bytes} bytes",
-                expanded.display()
-            ));
+            return Err(format!("{label} exceeds maximum size of {max_bytes} bytes"));
         }
-        match file.read(&mut buf[n..]) {
+        match reader.read(&mut buf[n..]) {
             Ok(0) => break,
             Ok(k) => {
                 n += k;
                 if n > max_bytes {
-                    return Err(format!(
-                        "{} exceeds maximum size of {max_bytes} bytes",
-                        expanded.display()
-                    ));
+                    return Err(format!("{label} exceeds maximum size of {max_bytes} bytes"));
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("cannot read {}: {e}", expanded.display())),
+            Err(e) => return Err(format!("cannot read {label}: {e}")),
         }
     }
-    let text = std::str::from_utf8(&buf[..n])
-        .map_err(|_| format!("{} is not valid UTF-8", expanded.display()))?;
+    let text =
+        std::str::from_utf8(&buf[..n]).map_err(|_| format!("{label} is not valid UTF-8"))?;
     let trimmed = Zeroizing::new(text.trim().to_owned());
     if trimmed.is_empty() {
-        return Err(format!("{} is empty", expanded.display()));
+        return Err(format!("{label} is empty"));
     }
     Ok(trimmed)
+}
+
+/// Read a bounded `wg-quick` `.conf` document from an arbitrary reader (e.g. stdin `-`),
+/// capping at [`MAX_CONF_BYTES`] and zeroizing temporary buffers. Never embeds secret contents in errors.
+pub fn read_conf_from_reader(reader: impl std::io::Read) -> Result<Zeroizing<String>, String> {
+    read_bounded_utf8_trimmed(reader, None, MAX_CONF_BYTES, "WireGuard config")
+}
+
+fn normalize_linked_conf_path(trimmed_path: &str) -> Result<String, String> {
+    let p = Path::new(trimmed_path);
+    if p.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(format!(
+            "{trimmed_path}: parent directory traversal ('..') is not allowed when linking .conf files"
+        ));
+    }
+    if trimmed_path.starts_with("~/") {
+        return Ok(trimmed_path.to_owned());
+    }
+    if p.is_absolute() {
+        // Clean `./` segments while preserving symlinks (including final Nix/Home Manager links).
+        let mut cleaned = std::path::PathBuf::new();
+        for c in p.components() {
+            if !matches!(c, Component::CurDir) {
+                cleaned.push(c);
+            }
+        }
+        return cleaned
+            .into_os_string()
+            .into_string()
+            .map_err(|_| format!("{trimmed_path}: path is not valid UTF-8"));
+    }
+    let cwd =
+        std::env::current_dir().map_err(|e| format!("cannot resolve current directory: {e}"))?;
+    let mut cleaned = cwd;
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::Normal(seg) => cleaned.push(seg),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("{trimmed_path}: unsupported relative path"));
+            }
+        }
+    }
+    cleaned
+        .into_os_string()
+        .into_string()
+        .map_err(|_| format!("{trimmed_path}: path is not valid UTF-8"))
+}
+
+/// Validate and atomically import a `wg-quick` `.conf` file into `[wireguard.<name>]` in
+/// `settings.toml` beside `config_path`, either inlining parsed keys (`reference_file = false`,
+/// enforcing symlink-safe bounded reads) or referencing a `0o600`/`0o400` file via `config_file`
+/// (`reference_file = true`).
+pub fn import_wg_quick_conf_file(
+    config_path: &Path,
+    name: &str,
+    conf_path: &str,
+    reference_file: bool,
+) -> Result<(), String> {
+    thurm_config::validate_wireguard_name(name)?;
+    let trimmed_path = conf_path.trim();
+    if trimmed_path.is_empty() {
+        return Err("WireGuard .conf path cannot be empty".into());
+    }
+    if trimmed_path.contains('\0') {
+        return Err("WireGuard .conf path must not contain NUL bytes".into());
+    }
+
+    let profile = if reference_file {
+        let linked_path = normalize_linked_conf_path(trimmed_path)?;
+        let contents = read_secret_file(&linked_path, MAX_CONF_BYTES)?;
+        WgConfig::from_wg_quick(&contents).map_err(|e| format!("wireguard: {e}"))?;
+        let _ = thurm_config::parse_wg_quick_conf(&contents)?;
+        WireGuardConfig {
+            config_file: Some(linked_path),
+            ..Default::default()
+        }
+    } else {
+        let contents = read_conf_file_for_import(trimmed_path)?;
+        WgConfig::from_wg_quick(&contents).map_err(|e| format!("wireguard: {e}"))?;
+        thurm_config::parse_wg_quick_conf(&contents)?
+    };
+
+    thurm_config::upsert_wireguard_profile_with_validator(
+        config_path,
+        name,
+        &profile,
+        false,
+        |resolved| resolve_wg_config(name, resolved).map(|_| ()),
+    )
+}
+
+/// Validate and atomically import a `wg-quick` `.conf` document from `reader` (e.g. stdin `-`)
+/// into `[wireguard.<name>]` in `settings.toml` beside `config_path`, bounded at [`MAX_CONF_BYTES`].
+pub fn import_wg_quick_conf_reader(
+    config_path: &Path,
+    name: &str,
+    reader: impl std::io::Read,
+) -> Result<(), String> {
+    thurm_config::validate_wireguard_name(name)?;
+    let contents = read_conf_from_reader(reader)?;
+    WgConfig::from_wg_quick(&contents).map_err(|e| format!("wireguard: {e}"))?;
+    let profile = thurm_config::parse_wg_quick_conf(&contents)?;
+
+    thurm_config::upsert_wireguard_profile_with_validator(
+        config_path,
+        name,
+        &profile,
+        false,
+        |resolved| resolve_wg_config(name, resolved).map(|_| ()),
+    )
 }
 
 fn parse_cidrs_csv(raw: &str, label: &str) -> Result<Vec<IpCidr>, String> {
@@ -1938,5 +2053,116 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn import_wg_quick_conf_reader_enforces_bounds_and_roundtrips() {
+        let dir = temp_dir("reader-import");
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, "").unwrap();
+
+        // Empty and oversized inputs fail closed without leaking contents.
+        let err = import_wg_quick_conf_reader(&cfg_path, "home", std::io::Cursor::new(b"   \n"))
+            .unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+
+        let oversized = vec![b'a'; MAX_CONF_BYTES + 1];
+        let err = import_wg_quick_conf_reader(&cfg_path, "home", std::io::Cursor::new(oversized))
+            .unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
+
+        let bad_utf8 = [0xffu8, 0xfe, 0xfd];
+        let err = import_wg_quick_conf_reader(&cfg_path, "home", std::io::Cursor::new(bad_utf8))
+            .unwrap_err();
+        assert!(err.contains("UTF-8"), "{err}");
+
+        // Valid .conf imports atomically into settings.toml with 0600 permissions.
+        let priv_b64 = BASE64.encode(SecretKey::generate().as_bytes());
+        let pub_b64 = BASE64.encode(SecretKey::generate().public_key().as_bytes());
+        let psk_b64 = BASE64.encode([7u8; 32]);
+        let conf = format!(
+            "[Interface]\nPrivateKey = {priv_b64}\nAddress = 10.66.66.2/24\nMTU = 1380\n\n\
+             [Peer]\nPublicKey = {pub_b64}\nPresharedKey = {psk_b64}\n\
+             Endpoint = 203.0.113.10:51820\nAllowedIPs = 10.66.66.0/24\nPersistentKeepalive = 20\n"
+        );
+        import_wg_quick_conf_reader(&cfg_path, "home", std::io::Cursor::new(conf.as_bytes()))
+            .unwrap();
+
+        let settings_path = dir.join("settings.toml");
+        let mode = std::fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let merged = thurm_config::Config::load_from(&settings_path).unwrap();
+        let prof = merged.wireguard("home").unwrap();
+        assert_eq!(prof.endpoint.as_deref(), Some("203.0.113.10:51820"));
+        assert_eq!(prof.address.as_deref(), Some("10.66.66.2/24"));
+        assert_eq!(prof.mtu, Some(1380));
+        assert_eq!(prof.persistent_keepalive_secs, Some(20));
+        assert_eq!(prof.private_key.as_ref().unwrap().expose(), priv_b64);
+        assert_eq!(prof.preshared_key.as_ref().unwrap().expose(), psk_b64);
+
+        // Chunked reader (> 64 bytes, 19-byte chunks) reads cleanly up to MAX_CONF_BYTES without
+        // reallocating and rejects MAX_CONF_BYTES + 1.
+        struct ChunkedReader<'a> {
+            bytes: &'a [u8],
+            chunk: usize,
+        }
+        impl std::io::Read for ChunkedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.bytes.is_empty() {
+                    return Ok(0);
+                }
+                let n = self.bytes.len().min(self.chunk).min(buf.len());
+                buf[..n].copy_from_slice(&self.bytes[..n]);
+                self.bytes = &self.bytes[n..];
+                Ok(n)
+            }
+        }
+        let chunked = read_conf_from_reader(ChunkedReader {
+            bytes: conf.as_bytes(),
+            chunk: 19,
+        })
+        .unwrap();
+        assert_eq!(chunked.as_str(), conf.trim());
+
+        let exact_max = vec![b'a'; MAX_CONF_BYTES];
+        assert_eq!(
+            read_conf_from_reader(ChunkedReader {
+                bytes: &exact_max,
+                chunk: 257,
+            })
+            .unwrap()
+            .len(),
+            MAX_CONF_BYTES
+        );
+        let over_max = vec![b'a'; MAX_CONF_BYTES + 1];
+        let err = read_conf_from_reader(ChunkedReader {
+            bytes: &over_max,
+            chunk: 257,
+        })
+        .unwrap_err();
+        assert!(err.contains("exceeds maximum size"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_linked_conf_path_handles_relative_home_and_rejects_parent_traversal() {
+        assert_eq!(
+            normalize_linked_conf_path("~/.config/wg/home.conf").unwrap(),
+            "~/.config/wg/home.conf"
+        );
+        assert_eq!(
+            normalize_linked_conf_path("/etc/wireguard/./wg0.conf").unwrap(),
+            "/etc/wireguard/wg0.conf"
+        );
+        let rel = normalize_linked_conf_path("./sub/wg0.conf").unwrap();
+        let expected = std::env::current_dir().unwrap().join("sub/wg0.conf");
+        assert_eq!(Path::new(&rel), expected.as_path());
+
+        for bad in ["../secret.conf", "sub/../secret.conf", "~/../secret.conf"] {
+            let err = normalize_linked_conf_path(bad).unwrap_err();
+            assert!(err.contains(".."), "{bad}: {err}");
+        }
     }
 }

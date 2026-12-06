@@ -120,7 +120,7 @@ fn local_bins() -> Option<PathBuf> {
 
 /// Tells the app (through the local daemon) that the config changed. Returns whether a Thurm
 /// window is open to pick it up.
-fn reload_app() -> bool {
+pub(crate) fn reload_app() -> bool {
     match Client::connect(
         ConnectOptions {
             client_name: "thurm-cli",
@@ -162,6 +162,8 @@ pub struct AddOptions {
     pub tailnet: Option<String>,
     /// Sidebar icon for this host (`--icon`).
     pub icon: Option<String>,
+    /// Named `[wireguard.<profile>]` tunnel profile (`--wireguard`).
+    pub wireguard: Option<String>,
     /// Answer every question (`--yes` / `--no`), for scripts.
     pub assume: Option<bool>,
 }
@@ -176,28 +178,84 @@ pub fn add(o: AddOptions) -> R {
     if let Some(icon) = &o.icon {
         thurm_config::validate_remote_icon(icon)?;
     }
+    let wireguard = o
+        .wireguard
+        .as_deref()
+        .map(|wg| {
+            let trimmed = wg.trim();
+            thurm_config::validate_wireguard_name(trimmed)?;
+            Ok::<_, String>(trimmed.to_owned())
+        })
+        .transpose()?;
     let cfg = Config::load()?;
     if cfg.remote(&o.name).is_some() {
         return Err(format!("a remote named {:?} exists already", o.name).into());
+    }
+    if let Some(wg) = &wireguard
+        && cfg.wireguard(wg).is_none()
+    {
+        return Err(unknown_wireguard_error(&cfg, wg).into());
+    }
+    if o.tailnet.is_some() && wireguard.is_some() {
+        return Err("cannot combine tailnet and wireguard transports".into());
     }
     if let Some(tailnet) = &o.tailnet {
         return add_tailnet(&o, tailnet, &cfg.remote);
     }
     match add::parse_address(&o.address)? {
-        Address::Ssh(target) => add_ssh(&o, &target, &cfg),
-        Address::Tailnet(address) => add_tailnet_only(&o, &address, &cfg.remote),
+        Address::Ssh(target) => add_ssh(&o, &target, wireguard.as_deref(), &cfg),
+        Address::Tailnet(address) => {
+            if wireguard.is_some() {
+                return Err("cannot combine tailnet and wireguard transports".into());
+            }
+            add_tailnet_only(&o, &address, &cfg.remote)
+        }
+    }
+}
+
+pub(crate) fn unknown_wireguard_error(cfg: &Config, name: &str) -> String {
+    let known: Vec<&str> = cfg.wireguard.keys().map(String::as_str).collect();
+    if known.is_empty() {
+        format!(
+            "unknown wireguard profile {name:?} (import one with `thurm wireguard import {name} <path.conf>`)"
+        )
+    } else {
+        format!(
+            "unknown wireguard profile {name:?} (configured: {})",
+            known.join(", ")
+        )
     }
 }
 
 /// `thurm remote add NAME user@host`: over ssh, with the install offer and the doctor.
-fn add_ssh(o: &AddOptions, target: &str, cfg: &Config) -> R {
+fn add_ssh(o: &AddOptions, target: &str, wireguard: Option<&str>, cfg: &Config) -> R {
     let saved = &cfg.remote;
     thurm_remote::ssh::prepare_dir()?;
-    let ssh = Ssh::new(target)?.with_ssh_agent(cfg.ssh_agent, cfg.ssh_agent_socket.clone());
+    let base_ssh = Ssh::new(target)?.with_ssh_agent(cfg.ssh_agent, cfg.ssh_agent_socket.clone());
     let classify = |e: thurm_remote::SshError| failed(add::classify_ssh(target, &e));
     println!("Connecting to {target} …");
-    let effective = ssh.effective_config().map_err(classify)?;
+    let effective = base_ssh.effective_config().map_err(classify)?;
     thurm_remote::ssh::check_forwards(&effective)?;
+    let (ssh, _wg_bridge) = if let Some(wg_name) = wireguard {
+        let wg_profile = cfg
+            .wireguard(wg_name)
+            .ok_or_else(|| unknown_wireguard_error(cfg, wg_name))?;
+        let wg_cfg = thurm_remote::wireguard::resolve_wg_config(wg_name, wg_profile)?;
+        let pool_key = format!("profile:{wg_name}");
+        let tunnel = thurm_remote::wireguard::WgPool::shared()
+            .get_or_connect(&pool_key, wg_cfg)
+            .map_err(|e| format!("wireguard: {e}"))?;
+        let (bridged, bridge) = thurm_remote::wireguard::ssh_over_wireguard_from_effective(
+            &base_ssh,
+            &effective,
+            tunnel,
+            thurm_remote::wireguard::WgBridgeOptions::default(),
+        )
+        .map_err(classify)?;
+        (bridged, Some(bridge))
+    } else {
+        (base_ssh, None)
+    };
     let plan =
         install::plan(&ssh, o.socket.as_deref(), local_bins().as_deref()).map_err(classify)?;
     let host = &plan.host;
@@ -215,18 +273,7 @@ fn add_ssh(o: &AddOptions, target: &str, cfg: &Config) -> R {
         add::check_new(&o.name, &candidate, saved).map_err(failed)?;
     }
 
-    let entry = RemoteConfig {
-        name: o.name.clone(),
-        host: target.to_owned(),
-        socket: o.socket.clone(),
-        enabled: true,
-        clipboard_read: ClipboardRead::Ask,
-        tailnet: None,
-        forward_links: true,
-        daemon_id: candidate.daemon_id,
-        icon: normalized_icon(o.icon.as_deref()),
-        wireguard: None,
-    };
+    let entry = build_ssh_remote_config(o, target, candidate.daemon_id, wireguard);
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());
     mark_added(&o.name);
@@ -235,7 +282,7 @@ fn add_ssh(o: &AddOptions, target: &str, cfg: &Config) -> R {
     let report = doctor::run(&ssh, &o.name, o.socket.as_deref(), local_bins().as_deref())?;
     print_report(&o.name, target, &report);
     if !settled(&report) {
-        fix_flow(&ssh, &o.name, o.socket.as_deref(), &report, o.assume)?;
+        fix_flow(&ssh, target, &o.name, o.socket.as_deref(), &report, o.assume)?;
     }
     println!("{}", added_sentence(&o.name, reload_app()));
     Ok(ExitCode::SUCCESS)
@@ -336,36 +383,97 @@ fn add_tailnet(o: &AddOptions, tailnet: &str, saved: &[RemoteConfig]) -> R {
     Ok(ExitCode::SUCCESS)
 }
 
+fn build_ssh_remote_config(
+    o: &AddOptions,
+    target: &str,
+    daemon_id: Option<String>,
+    wireguard: Option<&str>,
+) -> RemoteConfig {
+    RemoteConfig {
+        name: o.name.clone(),
+        host: target.to_owned(),
+        socket: o.socket.clone(),
+        enabled: true,
+        clipboard_read: ClipboardRead::Ask,
+        tailnet: None,
+        forward_links: true,
+        daemon_id,
+        icon: normalized_icon(o.icon.as_deref()),
+        wireguard: wireguard.map(str::to_owned),
+    }
+}
+
 fn normalized_icon(icon: Option<&str>) -> Option<String> {
     icon.map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 
-/// `thurm remote edit NAME [--ssh TARGET] [--icon ICON]`: changes the host's ssh target and/or
-/// sidebar icon.
-pub fn edit(name: &str, ssh: Option<&str>, icon: Option<&str>) -> R {
-    remote_config(name)?;
-    let target = if let Some(ssh) = ssh {
+pub struct EditOptions {
+    pub name: String,
+    pub ssh: Option<String>,
+    pub icon: Option<String>,
+    pub wireguard: Option<String>,
+    pub clear_wireguard: bool,
+}
+
+/// `thurm remote edit NAME [--ssh TARGET] [--icon ICON] [--wireguard PROFILE | --clear-wireguard]`:
+/// changes the host's ssh target, sidebar icon, and/or WireGuard tunnel profile.
+pub fn edit(o: EditOptions) -> R {
+    let name = o.name.as_str();
+    let cfg = Config::load()?;
+    let existing = cfg.remote(name).cloned().ok_or_else(|| {
+        let known: Vec<&str> = cfg.remote.iter().map(|r| r.name.as_str()).collect();
+        if known.is_empty() {
+            format!("no remote named {name:?} (add one with `thurm remote add {name} <address>`)")
+        } else {
+            format!(
+                "no remote named {name:?} (configured: {})",
+                known.join(", ")
+            )
+        }
+    })?;
+    if o.wireguard.is_some() && o.clear_wireguard {
+        return Err("cannot combine --wireguard and --clear-wireguard".into());
+    }
+    let target = if let Some(ssh) = &o.ssh {
         let target = ssh.trim();
         Ssh::new(target)?;
         let candidate = Candidate {
             ssh_target: Some(target.to_owned()),
             ..Default::default()
         };
-        add::check_edit(name, &candidate, &Config::load()?.remote).map_err(failed)?;
+        add::check_edit(name, &candidate, &cfg.remote).map_err(failed)?;
         Some(target.to_owned())
     } else {
         None
     };
-    let icon = if let Some(icon) = icon {
+    let icon = if let Some(icon) = &o.icon {
         thurm_config::validate_remote_icon(icon)?;
         Some(icon.trim().to_owned())
     } else {
         None
     };
+    let wireguard = if let Some(wg) = &o.wireguard {
+        let wg = wg.trim();
+        thurm_config::validate_wireguard_name(wg)?;
+        if cfg.wireguard(wg).is_none() {
+            return Err(unknown_wireguard_error(&cfg, wg).into());
+        }
+        if existing.tailnet.is_some() {
+            return Err("cannot combine tailnet and wireguard transports".into());
+        }
+        Some(wg.to_owned())
+    } else {
+        None
+    };
     let host_literal = target.as_deref().map(serde_json::to_string).transpose()?;
     let icon_literal = icon.as_deref().map(serde_json::to_string).transpose()?;
+    let wireguard_literal = if o.clear_wireguard {
+        Some("\"\"".to_owned())
+    } else {
+        wireguard.as_deref().map(serde_json::to_string).transpose()?
+    };
     thurm_config::edit_remotes(|text| {
         let mut out = text.to_owned();
         if let Some(lit) = &host_literal {
@@ -373,6 +481,9 @@ pub fn edit(name: &str, ssh: Option<&str>, icon: Option<&str>) -> R {
         }
         if let Some(lit) = &icon_literal {
             out = thurm_config::with_remote_setting(&out, name, "icon", lit)?;
+        }
+        if let Some(lit) = &wireguard_literal {
+            out = thurm_config::with_remote_setting(&out, name, "wireguard", lit)?;
         }
         Ok(out)
     })?;
@@ -387,6 +498,11 @@ pub fn edit(name: &str, ssh: Option<&str>, icon: Option<&str>) -> R {
             println!("{name}'s icon is {icon}.");
         }
     }
+    if let Some(wg) = wireguard {
+        println!("{name}'s wireguard profile is {wg}.");
+    } else if o.clear_wireguard {
+        println!("{name}'s wireguard profile cleared.");
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -399,8 +515,8 @@ fn host_label(r: &RemoteConfig) -> &str {
 
 /// How a host is reached, for lists.
 fn transport_label(r: &RemoteConfig, s: Option<&Status>) -> String {
-    if r.wireguard.is_some() {
-        return "wireguard".into();
+    if let Some(wg) = &r.wireguard {
+        return format!("wireguard ({wg})");
     }
     if r.tailnet.is_none() {
         return "ssh".into();
@@ -538,6 +654,7 @@ fn run_in_terminal(ssh: &Ssh, script: &str) -> Result<bool, Box<dyn std::error::
 /// checks (installing an agent adds its sign-in and hooks), offered in the next round.
 fn fix_flow(
     ssh: &Ssh,
+    display_target: &str,
     name: &str,
     socket: Option<&str>,
     report: &Report,
@@ -570,11 +687,11 @@ fn fix_flow(
         report = doctor::run(ssh, name, socket, bins.as_deref())?;
     }
     println!();
-    print_report(name, &ssh.target, &report);
+    print_report(name, display_target, &report);
     if !later.is_empty() {
         println!("\nThese need you at a terminal on {name}:");
         for (title, script) in later {
-            println!("  {title}: ssh -t {} '{script}'", ssh.target);
+            println!("  {title}: ssh -t {display_target} '{script}'");
         }
     }
     Ok(report)
@@ -715,6 +832,7 @@ pub fn doctor_cmd(name: Option<&str>, fix: bool, assume: Option<bool>, json: boo
             println!();
             report = fix_flow(
                 &ep.ssh,
+                &ep.unbridged_ssh.target,
                 n,
                 ep.remote.socket.as_deref(),
                 &report,
@@ -757,6 +875,57 @@ pub fn remove(name: &str) -> R {
     Ok(ExitCode::SUCCESS)
 }
 
+fn remote_list_json_value(r: &RemoteConfig, s: Option<&Status>) -> serde_json::Value {
+    serde_json::json!({
+        "name": r.name,
+        "host": r.host,
+        "enabled": r.enabled,
+        "tailnet": r.tailnet,
+        "wireguard": r.wireguard,
+        "state": s.map(|s| s.phase.label()),
+        "status": s,
+    })
+}
+
+fn remote_list_table(rows: &[(RemoteConfig, Option<Status>)]) -> String {
+    if rows.is_empty() {
+        return "no remotes (add one with `thurm remote add <name> <address>`)\n".into();
+    }
+    let vias: Vec<String> = rows
+        .iter()
+        .map(|(r, s)| transport_label(r, s.as_ref()))
+        .collect();
+    let via_width = vias
+        .iter()
+        .map(|v| v.chars().count() + 1)
+        .max()
+        .unwrap_or(15)
+        .max(15);
+    let mut out = format!(
+        "{:<16} {:<32} {:<via_width$} {:<16} BUILD\n",
+        "NAME", "HOST", "VIA", "STATE"
+    );
+    for ((r, s), via) in rows.iter().zip(vias) {
+        let state = match (s, r.enabled) {
+            (_, false) => "disabled".to_owned(),
+            (Some(s), _) => s.phase.label().to_owned(),
+            (None, _) => "app not running".to_owned(),
+        };
+        let build = s
+            .as_ref()
+            .and_then(|s| s.remote_build.as_deref())
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "{:<16} {:<32} {:<via_width$} {:<16} {build}\n",
+            r.name,
+            r.ssh_target().unwrap_or("-"),
+            via,
+            state
+        ));
+    }
+    out
+}
+
 pub fn list(json: bool) -> R {
     let cfg = Config::load()?;
     let rows: Vec<(RemoteConfig, Option<Status>)> = cfg
@@ -767,41 +936,12 @@ pub fn list(json: bool) -> R {
     if json {
         let v: Vec<_> = rows
             .iter()
-            .map(|(r, s)| {
-                serde_json::json!({
-                    "name": r.name, "host": r.host, "enabled": r.enabled, "tailnet": r.tailnet,
-                    "state": s.as_ref().map(|s| s.phase.label()),
-                    "status": s,
-                })
-            })
+            .map(|(r, s)| remote_list_json_value(r, s.as_ref()))
             .collect();
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(ExitCode::SUCCESS);
     }
-    if rows.is_empty() {
-        println!("no remotes (add one with `thurm remote add <name> <address>`)");
-        return Ok(ExitCode::SUCCESS);
-    }
-    println!(
-        "{:<16} {:<32} {:<15} {:<16} BUILD",
-        "NAME", "HOST", "VIA", "STATE"
-    );
-    for (r, s) in rows {
-        let state = match (&s, r.enabled) {
-            (_, false) => "disabled".to_owned(),
-            (Some(s), _) => s.phase.label().to_owned(),
-            (None, _) => "app not running".to_owned(),
-        };
-        let via = transport_label(&r, s.as_ref());
-        let build = s.and_then(|s| s.remote_build).unwrap_or_default();
-        println!(
-            "{:<16} {:<32} {:<15} {:<16} {build}",
-            r.name,
-            r.ssh_target().unwrap_or("-"),
-            via,
-            state
-        );
-    }
+    print!("{}", remote_list_table(&rows));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -814,13 +954,21 @@ pub fn status(name: Option<&str>, json: bool) -> R {
     if json {
         println!(
             "{}",
-            serde_json::json!({"name": r.name, "host": r.host, "tailnet": r.tailnet, "status": s})
+            serde_json::json!({
+                "name": r.name,
+                "host": r.host,
+                "tailnet": r.tailnet,
+                "wireguard": r.wireguard,
+                "status": s,
+            })
         );
         return Ok(ExitCode::SUCCESS);
     }
     println!("{} ({})", r.name, host_label(&r));
     if let Some(url) = &r.tailnet {
         println!("  via:      {} {url}", transport_label(&r, s.as_ref()));
+    } else if let Some(wg) = &r.wireguard {
+        println!("  via:      wireguard ({wg})");
     }
     match s {
         None => println!("  not connected: Thurm is not running (or has not tried yet)"),
@@ -1326,5 +1474,202 @@ mod tests {
             "no ports\n(some processes could not be read: their ports are not listed)\n"
         );
         assert_eq!(ports_json(&list)[0]["ports"][0]["port"], 5173);
+    }
+
+    #[test]
+    fn remote_add_validates_wireguard_profile_and_builds_entry() {
+        crate::wireguard::test_support::with_temp_config_dir("remote-add-wg", |dir| {
+            let cfg_file = dir.join("config.toml");
+            std::fs::write(
+                &cfg_file,
+                "[wireguard.home]\n\
+                 endpoint = \"vpn.example.com:51820\"\n\
+                 server_public_key = \"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\"\n\
+                 private_key = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n\
+                 address = \"10.66.66.2/24\"\n",
+            )
+            .unwrap();
+
+            // Invalid profile name rejected.
+            let err = add(AddOptions {
+                name: "box".into(),
+                address: "me@10.66.66.10".into(),
+                socket: None,
+                tailnet: None,
+                icon: None,
+                wireguard: Some("bad profile".into()),
+                assume: Some(false),
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("wireguard profile name"), "{err}");
+
+            // Empty profile name rejected.
+            let err = add(AddOptions {
+                name: "box".into(),
+                address: "me@10.66.66.10".into(),
+                socket: None,
+                tailnet: None,
+                icon: None,
+                wireguard: Some("   ".into()),
+                assume: Some(false),
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("wireguard profile name"), "{err}");
+
+            // Unknown profile rejected clearly.
+            let err = add(AddOptions {
+                name: "box".into(),
+                address: "me@10.66.66.10".into(),
+                socket: None,
+                tailnet: None,
+                icon: None,
+                wireguard: Some("office".into()),
+                assume: Some(false),
+            })
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("unknown wireguard profile")
+                    && err.to_string().contains("home"),
+                "{err}"
+            );
+
+            // Tailnet + WireGuard rejected (both --tailnet and *.ts.net / ws://).
+            let err = add(AddOptions {
+                name: "box".into(),
+                address: "me@10.66.66.10".into(),
+                socket: None,
+                tailnet: Some("box".into()),
+                icon: None,
+                wireguard: Some("home".into()),
+                assume: Some(false),
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("cannot combine tailnet and wireguard"), "{err}");
+
+            let err = add(AddOptions {
+                name: "box".into(),
+                address: "bastion.tail1234.ts.net".into(),
+                socket: None,
+                tailnet: None,
+                icon: None,
+                wireguard: Some("home".into()),
+                assume: Some(false),
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("cannot combine tailnet and wireguard"), "{err}");
+
+            // RemoteConfig builder preserves wireguard profile name (never hardcoded None).
+            let opts = AddOptions {
+                name: "box".into(),
+                address: "me@10.66.66.10".into(),
+                socket: Some("/run/t.sock".into()),
+                tailnet: None,
+                icon: Some("server".into()),
+                wireguard: Some("home".into()),
+                assume: Some(true),
+            };
+            let entry = build_ssh_remote_config(&opts, "me@10.66.66.10", Some("d1".into()), Some("home"));
+            assert_eq!(entry.wireguard.as_deref(), Some("home"));
+            thurm_config::edit_remotes(|t| thurm_config::with_remote_added(t, &entry)).unwrap();
+            assert_eq!(
+                Config::load().unwrap().remote("box").unwrap().wireguard.as_deref(),
+                Some("home")
+            );
+        });
+    }
+
+    #[test]
+    fn remote_edit_attaches_changes_and_clears_wireguard_and_list_surfaces_it() {
+        crate::wireguard::test_support::with_temp_config_dir("remote-edit-wg", |dir| {
+            let cfg_file = dir.join("config.toml");
+            std::fs::write(
+                &cfg_file,
+                "[wireguard.home]\n\
+                 endpoint = \"vpn.example.com:51820\"\n\
+                 server_public_key = \"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\"\n\
+                 private_key = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n\
+                 address = \"10.66.66.2/24\"\n\n\
+                 [wireguard.office]\n\
+                 endpoint = \"office.example.com:51820\"\n\
+                 server_public_key = \"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=\"\n\
+                 private_key = \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"\n\
+                 address = \"10.77.77.2/24\"\n\n\
+                 [[remote]]\n\
+                 name = \"box\"\n\
+                 host = \"me@10.66.66.10\"\n\n\
+                 [[remote]]\n\
+                 name = \"tsbox\"\n\
+                 tailnet = \"wss://tsbox.tail1234.ts.net/v1/connect\"\n",
+            )
+            .unwrap();
+
+            // Unknown profile fails before editing.
+            let err = edit(EditOptions {
+                name: "box".into(),
+                ssh: None,
+                icon: None,
+                wireguard: Some("missing".into()),
+                clear_wireguard: false,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("unknown wireguard profile"), "{err}");
+
+            // Tailnet remote rejects --wireguard.
+            let err = edit(EditOptions {
+                name: "tsbox".into(),
+                ssh: None,
+                icon: None,
+                wireguard: Some("home".into()),
+                clear_wireguard: false,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("cannot combine tailnet and wireguard"), "{err}");
+
+            // Attach `home`.
+            let _ = edit(EditOptions {
+                name: "box".into(),
+                ssh: None,
+                icon: None,
+                wireguard: Some("home".into()),
+                clear_wireguard: false,
+            })
+            .unwrap();
+            assert_eq!(
+                Config::load().unwrap().remote("box").unwrap().wireguard.as_deref(),
+                Some("home")
+            );
+
+            // Change to `office`.
+            let _ = edit(EditOptions {
+                name: "box".into(),
+                ssh: None,
+                icon: None,
+                wireguard: Some("office".into()),
+                clear_wireguard: false,
+            })
+            .unwrap();
+            let cfg = Config::load().unwrap();
+            let r = cfg.remote("box").unwrap();
+            assert_eq!(r.wireguard.as_deref(), Some("office"));
+
+            // `remote list` table and JSON surface the WireGuard profile name clearly.
+            let table = remote_list_table(&[(r.clone(), None)]);
+            assert!(table.contains("wireguard (office)"), "{table}");
+            let json = remote_list_json_value(r, None);
+            assert_eq!(json["wireguard"], "office");
+            assert_eq!(json["name"], "box");
+            assert_eq!(json["host"], "me@10.66.66.10");
+
+            // Clear with --clear-wireguard.
+            let _ = edit(EditOptions {
+                name: "box".into(),
+                ssh: None,
+                icon: None,
+                wireguard: None,
+                clear_wireguard: true,
+            })
+            .unwrap();
+            assert_eq!(Config::load().unwrap().remote("box").unwrap().wireguard, None);
+        });
     }
 }
