@@ -71,6 +71,21 @@ enum BoundedProcess {
         }
     }
 
+    /// Creates a `Pipe` with `FD_CLOEXEC` set on both ends so concurrent `fork`/`exec` calls on
+    /// other threads cannot inherit the write end and keep `read()` open past child exit.
+    /// (`Process.run()` uses `posix_spawn` `dup2`, which clears `FD_CLOEXEC` on the child's
+    /// stdout/stderr descriptors automatically.)
+    static func makeCloseOnExecPipe() -> Pipe {
+        let pipe = Pipe()
+        for fd in [pipe.fileHandleForReading.fileDescriptor, pipe.fileHandleForWriting.fileDescriptor] {
+            let flags = Darwin.fcntl(fd, F_GETFD)
+            if flags >= 0 {
+                _ = Darwin.fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
+            }
+        }
+        return pipe
+    }
+
     static func run(
         executable: String,
         arguments: [String],
@@ -83,7 +98,7 @@ enum BoundedProcess {
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
         if let environment { p.environment = environment }
-        let pipe = Pipe()
+        let pipe = makeCloseOnExecPipe()
         p.standardInput = FileHandle.nullDevice
         p.standardOutput = pipe
         p.standardError = combineStderr ? pipe : FileHandle.nullDevice
@@ -100,6 +115,8 @@ enum BoundedProcess {
             try p.run()
         } catch {
             p.terminationHandler = nil
+            try? pipe.fileHandleForReading.close()
+            try? pipe.fileHandleForWriting.close()
             return .launchFailed(error.localizedDescription)
         }
 
