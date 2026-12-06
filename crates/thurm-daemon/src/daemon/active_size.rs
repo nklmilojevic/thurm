@@ -36,7 +36,7 @@ impl Daemon {
         size: PaneSize,
     ) -> Result<(), String> {
         let size = sanitize_size(size);
-        self.with_input_pane(client.id, pane, |_, st| -> Result<(), String> {
+        self.with_awake_input_pane(client.id, pane, |_, st| -> Result<(), String> {
             if client.active_size.load(Ordering::Relaxed) {
                 let used = TICK.fetch_add(1, Ordering::Relaxed);
                 st.wanted.insert(client.id, Wanted { size, used });

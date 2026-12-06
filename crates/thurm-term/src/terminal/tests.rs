@@ -3289,3 +3289,171 @@ fn osc7502_scroll_hint_parses_forwards_clamps_and_clears() {
     let s3 = daemon.snapshot(1, &mut view).unwrap();
     assert!(s3.scroll_hint.is_none());
 }
+
+#[test]
+fn scrollback_suspend_and_restore_preserves_order_and_frees_memory() {
+    let mut t = term(40, 10);
+    let mut reference = term(40, 10);
+
+    let mut initial = String::from("\x1b]2;work\x07\x1b]7;file://host/tmp/proj\x07");
+    for i in 0..3000 {
+        initial.push_str(&format!(
+            "\x1b]133;A\x07\x1b[32m$ \x1b]133;B\x07cmd-{i}\r\n\x1b]133;C\x07out-{i}-\u{4e2d}\u{6587}\r\n"
+        ));
+    }
+    initial.push_str("\x1b]133;A;redraw=1\x07$ \x1b]133;B\x07active-cmd");
+    t.advance(initial.as_bytes());
+    reference.advance(initial.as_bytes());
+    let _ = t.drain_events();
+    let _ = reference.drain_events();
+
+    let resident_before = t.primary_resident_bytes();
+    let history_before = t.scrollback_rows();
+    assert!(history_before >= 700, "history={history_before}");
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    assert_eq!(t.scrollback_rows(), 0);
+    assert!(
+        t.primary_resident_bytes() < resident_before,
+        "expected resident bytes to drop: before={resident_before} after={}",
+        t.primary_resident_bytes()
+    );
+    // Live screen and title remain intact while parked.
+    assert_eq!(t.screen_text(), reference.screen_text());
+    assert_eq!(t.title(), Some("work"));
+
+    // Simulate live PTY output arriving while parked, pushing new lines into scrollback.
+    let mut live_more = String::from("\r\n\x1b]133;C\x07");
+    for j in 0..25 {
+        live_more.push_str(&format!("parked-output-{j}\r\n"));
+    }
+    live_more.push_str("\x1b]133;A\x07$ \x1b]133;B\x07after-wake");
+    t.advance(live_more.as_bytes());
+    reference.advance(live_more.as_bytes());
+    let _ = t.drain_events();
+    let _ = reference.drain_events();
+
+    t.restore_scrollback(&serialized).unwrap();
+    // Restore must not generate replay TermEvents.
+    assert!(t.drain_events().is_empty());
+    assert_eq!(t.title(), Some("work"));
+    assert_eq!(t.cursor_point(), reference.cursor_point());
+    assert_eq!(t.input_line().as_deref(), Some("after-wake"));
+    assert_eq!(
+        t.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: true,
+        }),
+        reference.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: true,
+        })
+    );
+}
+
+#[test]
+fn scrollback_suspend_and_restore_with_alt_screen_and_resize() {
+    let mut t = term(40, 10);
+    let mut initial = String::new();
+    for i in 0..80 {
+        initial.push_str(&format!("primary-line-{i:03}\r\n"));
+    }
+    initial.push_str("primary-prompt> ");
+    t.advance(initial.as_bytes());
+    let saved_primary_cursor = t.cursor_point();
+
+    // Enter alt screen (e.g. vim) and draw content there.
+    t.advance(b"\x1b[?1049h\x1b[2;4HALT-CONTENT");
+    assert!(t.is_alt_screen());
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    assert!(t.is_alt_screen());
+    assert!(t.screen_text().contains("ALT-CONTENT"));
+
+    // Resize while suspended, then restore.
+    t.resize(PaneSize {
+        cols: 60,
+        rows: 12,
+        cell_width: 10,
+        cell_height: 20,
+    });
+    t.restore_scrollback(&serialized).unwrap();
+
+    assert!(t.is_alt_screen());
+    assert!(t.screen_text().contains("ALT-CONTENT"));
+
+    // Leaving alt screen restores primary screen AND full primary scrollback + cursor.
+    t.advance(b"\x1b[?1049l");
+    assert!(!t.is_alt_screen());
+    assert_eq!(t.cursor_point(), saved_primary_cursor);
+    let full = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(full.contains("primary-line-000"), "{full}");
+    assert!(full.contains("primary-line-079"), "{full}");
+    assert!(full.contains("primary-prompt>"), "{full}");
+}
+
+#[test]
+fn scrollback_suspend_respects_min_rows_and_skips_kitty_graphics() {
+    let mut small = term(40, 10);
+    small.advance(b"one\r\ntwo\r\n");
+    assert!(small.capture_scrollback_snapshot(16).is_none());
+
+    let mut gfx = term(40, 10);
+    for i in 0..40 {
+        gfx.advance(format!("line-{i}\r\n").as_bytes());
+    }
+    // Transmit a 1x1 RGB kitty image with placement on screen.
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [255u8, 0, 0]);
+    gfx.advance(format!("\x1b_Ga=T,f=24,s=1,v=1,i=7;{b64}\x1b\\").as_bytes());
+    assert!(gfx.capture_scrollback_snapshot(16).is_none());
+}
+
+#[test]
+fn scrollback_suspend_and_restore_preserves_soft_wrap_across_boundary() {
+    let mut t = term(20, 4);
+    let mut reference = term(20, 4);
+
+    let mut data = String::new();
+    for i in 0..30 {
+        data.push_str(&format!("hdr-{i:02}\r\n"));
+    }
+    // Emit a single 90-char line that wraps across the scrollback/active boundary.
+    let long_line = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01";
+    data.push_str(long_line);
+
+    t.advance(data.as_bytes());
+    reference.advance(data.as_bytes());
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+    t.restore_scrollback(&serialized).unwrap();
+
+    assert_eq!(
+        t.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        }),
+        reference.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        })
+    );
+    // Search across soft-wrapped logical lines still finds the full wrapped string.
+    assert!(t.search(Some("abcdefghijklmnopqrstuvwxyz"), SearchDirection::Backward));
+    assert!(t.search(Some(long_line), SearchDirection::Backward));
+}

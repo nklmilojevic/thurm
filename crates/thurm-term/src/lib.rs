@@ -22,3 +22,5 @@ pub use terminal::{
     AttachSnapshot, ClientView, EngineConfig, MouseOutcome, ScrollHint, Snapshot, TermEvent,
     Terminal,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use terminal::ScrollbackSnapshot;

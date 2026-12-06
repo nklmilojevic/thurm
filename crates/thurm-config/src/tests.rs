@@ -810,3 +810,50 @@ fn ssh_agent_settings_parse_validate_and_overlay_roundtrip() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn idle_suspend_secs_defaults_validates_and_roundtrips() {
+    let def = Config::default();
+    assert_eq!(def.session.idle_suspend_secs, 1800);
+
+    let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
+    assert_eq!(shipped.session.idle_suspend_secs, 1800);
+
+    let example = Config::parse_strict(include_str!("../../../config.example.toml")).unwrap();
+    assert_eq!(example.session.idle_suspend_secs, 1800);
+
+    let disabled = Config::parse("[session]\nidle_suspend_secs = 0\n").unwrap();
+    assert_eq!(disabled.session.idle_suspend_secs, 0);
+
+    let max_valid = Config::parse("[session]\nidle_suspend_secs = 86400\n").unwrap();
+    assert_eq!(max_valid.session.idle_suspend_secs, 86400);
+
+    assert!(Config::parse("[session]\nidle_suspend_secs = 86401\n").is_err());
+
+    let dir = std::env::temp_dir().join(format!("thurm-idle-suspend-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    settings::set_at(&cfg_path, "session.idle_suspend_secs", &serde_json::json!(900)).unwrap();
+    assert!(settings::set_at(&cfg_path, "session.idle_suspend_secs", &serde_json::json!(86401)).is_err());
+    assert!(settings::set_at(&cfg_path, "session.idle_suspend_secs", &serde_json::json!(-1)).is_err());
+
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reloaded.session.idle_suspend_secs, 900);
+
+    let view = settings::view_at(&cfg_path);
+    let item = view["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "session.idle_suspend_secs")
+        .unwrap();
+    assert_eq!(item["source"], "overlay");
+    assert_eq!(item["value"], 900);
+    assert!(!item["doc"].as_str().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

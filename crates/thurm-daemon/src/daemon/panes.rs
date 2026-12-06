@@ -280,6 +280,7 @@ impl Daemon {
         let pane = Arc::new(Pane {
             id,
             agent_stream: Mutex::new(None),
+            wake_lock: Mutex::new(()),
             transcript_poll_queued: AtomicBool::new(false),
             agent_stream_queued: AtomicBool::new(false),
             pty_writer,
@@ -340,6 +341,9 @@ impl Daemon {
                 compress_done: false,
                 next_attach_gen: 0,
                 ring: OutputRing::new(),
+                last_activity: Instant::now(),
+                suspend_epoch: 0,
+                suspend: suspend::SuspendState::Active,
             }),
         });
         self.panes.lock().insert(id, pane.clone());
@@ -591,6 +595,9 @@ impl Daemon {
         for slice in bytes.chunks(PARSE_SLICE) {
             let (events, pending_attach, quiet) = {
                 let mut st = pane.state.lock();
+                if !slice.is_empty() {
+                    st.note_activity();
+                }
                 st.output_pgrp = group;
                 let quiet = st.is_hidden();
                 // Forwarded even without subscribers: one may attach inside a sequence.
@@ -1191,6 +1198,8 @@ impl Daemon {
         );
         if hold {
         } else {
+            let stale_seal = pane.state.lock().take_suspended_file();
+            self.remove_sealed_file(stale_seal);
             self.panes.lock().remove(&pane.id);
             self.idempotency.invalidate_pane(pane.id);
             pane.clip_spool.lock().clear();
@@ -1256,7 +1265,7 @@ impl Daemon {
             return Err(gone());
         }
         between();
-        self.with_input_pane(client, pane, |p, st| {
+        self.with_awake_input_pane(client, pane, |p, st| {
             // A program that ended while its files came has nothing to type them to.
             if !st.info.alive {
                 return Err("This terminal has closed.".to_owned());

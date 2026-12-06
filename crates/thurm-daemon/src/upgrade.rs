@@ -329,6 +329,7 @@ pub fn perform(
     }
     // From here nothing pending resumes in this image (the next one doesn't take it over).
     daemon.set_handing_over(true);
+    daemon.wake_all_suspended_panes();
     let mut handoff = daemon.handoff(listener_fd, log_to_file);
     handoff.version = version;
     handoff.lock_fd = lock_fd;

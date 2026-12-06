@@ -307,11 +307,13 @@ impl Daemon {
         // Under the pane's lock, as `pane_exited` broadcasts: its exit's PaneInfo comes before
         // PaneClosed or not at all.
         let mut st = pane.state.lock();
+        let stale_seal = st.take_suspended_file();
         st.closed = true;
         st.quarantined = false;
         st.restoring = false;
         st.pty.hangup();
         drop(st);
+        self.remove_sealed_file(stale_seal);
         let _ = pane.take_pending_meta();
         pane.clip_spool.lock().clear();
         self.broadcast(thurm_proto::Event::PaneClosed { pane: id }, false);
@@ -337,13 +339,16 @@ impl Daemon {
     pub(super) fn finalize_quarantined_pane(&self, pane: Arc<Pane>) {
         let id = pane.id;
         self.resume_tickets.lock().retain(|t| t.pane != id);
-        {
+        let stale_seal = {
             let mut st = pane.state.lock();
+            let stale = st.take_suspended_file();
             st.closed = true;
             st.quarantined = false;
             st.restoring = false;
             st.pty.hangup();
-        }
+            stale
+        };
+        self.remove_sealed_file(stale_seal);
         let _ = pane.take_pending_meta();
         pane.clip_spool.lock().clear();
         if !self.shutting_down.load(Ordering::Acquire) && !self.stopping.load(Ordering::Relaxed) {
@@ -395,6 +400,10 @@ impl Daemon {
                     st.quarantined = true;
                     st.restoring = false;
                     st.quarantine_gen = st.quarantine_gen.wrapping_add(1);
+                    st.note_activity();
+                    if matches!(st.suspend, super::suspend::SuspendState::Suspending) {
+                        st.suspend = super::suspend::SuspendState::Active;
+                    }
                     st.last_broadcast_shell_title = None;
                     st.subscribers.clear();
                     st.agent_subscribers.clear();
@@ -500,6 +509,7 @@ impl Daemon {
                 st.info.title = pane_title(&st, st.info.foreground.as_ref());
                 st.git_pending = false;
                 st.git_probe = None;
+                st.note_activity();
                 let expected_gen = st.quarantine_gen;
                 st.quarantined = false;
                 st.restoring = true;
