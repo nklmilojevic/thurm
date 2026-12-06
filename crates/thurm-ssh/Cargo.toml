@@ -36,5 +36,5 @@ testing = ["dep:p256"]
 
 [dev-dependencies]
 p256 = { version = "0.14", features = ["ecdsa"] }
-thurm-wg = { path = "../thurm-wg", features = ["testing"] }
+thurm-wg = { workspace = true, features = ["testing"] }
 tokio = { version = "1", features = ["macros"] }

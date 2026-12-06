@@ -919,6 +919,17 @@ impl Session {
         Self::connect_checked_with_auth(target, auth, timeout, ssh_compression)
     }
 
+    fn transport_for(target: &Target) -> ConnectTransport {
+        match &target.wireguard {
+            Some(spec) => ConnectTransport::WgSpec {
+                spec: spec.clone(),
+                host: target.host.clone(),
+                port: target.port,
+            },
+            None => ConnectTransport::Tcp((target.host.clone(), target.port)),
+        }
+    }
+
     /// Like [`Session::connect_checked_with`], with explicit authentication options (Tailscale SSH
     /// `none`/check-URL approval and cancellation).
     pub fn connect_checked_with_auth(
@@ -927,16 +938,8 @@ impl Session {
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
-        let transport = match &target.wireguard {
-            Some(spec) => ConnectTransport::WgSpec {
-                spec: spec.clone(),
-                host: target.host.clone(),
-                port: target.port,
-            },
-            None => ConnectTransport::Tcp((target.host.clone(), target.port)),
-        };
         Self::connect_transport(
-            transport,
+            Self::transport_for(target),
             target,
             DirectAuth {
                 base: auth,
@@ -955,15 +958,14 @@ impl Session {
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
-        let transport = match &target.wireguard {
-            Some(spec) => ConnectTransport::WgSpec {
-                spec: spec.clone(),
-                host: target.host.clone(),
-                port: target.port,
-            },
-            None => ConnectTransport::Tcp((target.host.clone(), target.port)),
-        };
-        Self::connect_transport(transport, target, auth, true, timeout, ssh_compression)
+        Self::connect_transport(
+            Self::transport_for(target),
+            target,
+            auth,
+            true,
+            timeout,
+            ssh_compression,
+        )
     }
 
     /// Like [`Session::connect_checked_with_auth`], over an already-connected async stream.

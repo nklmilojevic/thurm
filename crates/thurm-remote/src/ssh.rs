@@ -202,6 +202,9 @@ impl Ssh {
 
     /// The effective client config for the host (`ssh -G`), for [`check_forwards`].
     pub fn effective_config(&self) -> Result<String, SshError> {
+        if self.config == generated_config_path() {
+            prepare_dir().map_err(|e| SshError::Attention(format!("ssh config: {e}")))?;
+        }
         let mut cmd = Command::new(&self.program);
         cmd.args(self.base_args()).arg("-G").arg(&self.target);
         run_command(&mut cmd, None, Duration::from_secs(10))

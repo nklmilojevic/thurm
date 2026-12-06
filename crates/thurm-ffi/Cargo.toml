@@ -37,4 +37,4 @@ mobile = ["dep:thurm-ssh", "dep:thurm-tailnet-client", "dep:thurm-direct"]
 
 [dev-dependencies]
 thurm-ssh = { workspace = true, features = ["testing"] }
-thurm-wg = { path = "../thurm-wg", features = ["testing"] }
+thurm-wg = { workspace = true, features = ["testing"] }
