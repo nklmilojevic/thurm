@@ -23,7 +23,8 @@ final class UndoCloseTests: XCTestCase {
         manager.panes = [:]
         manager.inFlightUndoableCloses.removeAll()
         manager.isUndoingClose = false
-        manager.queuedUndoCloseCount = 0
+        manager.queuedUndoCloses.removeAll()
+        manager.undoCloseHostEpochs.removeAll()
         manager.undoCloseManager.removeAll()
         manager.suppressedCloseUntilSeq.removeAll()
         manager.undoCloseTransport = .live
@@ -36,7 +37,8 @@ final class UndoCloseTests: XCTestCase {
         }
         manager.inFlightUndoableCloses.removeAll()
         manager.isUndoingClose = false
-        manager.queuedUndoCloseCount = 0
+        manager.queuedUndoCloses.removeAll()
+        manager.undoCloseHostEpochs.removeAll()
         manager.undoCloseManager.removeAll()
         manager.suppressedCloseUntilSeq.removeAll()
         manager.undoCloseTransport = .live
@@ -202,10 +204,13 @@ final class UndoCloseTests: XCTestCase {
     private final class MockDaemon: @unchecked Sendable {
         var supportsUndo = true
         var deferCompletions = false
+        var failNextBatchClose = false
+        var disconnectedHosts: Set<HostId> = []
         var stack: [(host: HostId, panes: [PaneInfo])] = []
         var closedSingle: [PaneKey] = []
         var closedGroups: [[PaneKey]] = []
         var immediateCloses: [PaneKey] = []
+        var undoRequestHosts: [HostId] = []
         var knownInfos: [PaneKey: PaneInfo] = [:]
         var eventSeq: [HostId: UInt64] = [:]
         var deferredOps: [@MainActor @Sendable () -> Void] = []
@@ -234,7 +239,7 @@ final class UndoCloseTests: XCTestCase {
 
         func transport() -> UndoCloseTransport {
             UndoCloseTransport(
-                isConnected: { _ in true },
+                isConnected: { !self.disconnectedHosts.contains($0) },
                 supportsUndoClose: { _ in self.supportsUndo },
                 closePaneUndoableAsync: { pane, _, completion in
                     let work: @MainActor @Sendable () -> Void = {
@@ -248,6 +253,11 @@ final class UndoCloseTests: XCTestCase {
                 closePanesUndoableAsync: { panes, host, _, completion in
                     let work: @MainActor @Sendable () -> Void = {
                         self.closedGroups.append(panes)
+                        if self.failNextBatchClose {
+                            self.failNextBatchClose = false
+                            completion(false)
+                            return
+                        }
                         let infos = panes.map { self.knownInfos[$0] ?? self.fallbackInfo($0) }
                         self.stack.append((host, infos))
                         completion(true)
@@ -256,6 +266,7 @@ final class UndoCloseTests: XCTestCase {
                 },
                 undoCloseAsync: { host, completion in
                     let work: @MainActor @Sendable () -> Void = {
+                        self.undoRequestHosts.append(host)
                         guard let idx = self.stack.lastIndex(where: { $0.host == host }) else {
                             completion(nil)
                             return
@@ -547,9 +558,10 @@ final class UndoCloseTests: XCTestCase {
         XCTAssertEqual(c.tabs.count, 1)
 
         // Rapidly press Cmd+Shift+T twice before the closes even complete!
-        manager.undoClose()
-        manager.undoClose()
-        XCTAssertEqual(manager.queuedUndoCloseCount, 2)
+        var undoResults: [Bool] = []
+        manager.undoClose { undoResults.append($0) }
+        manager.undoClose { undoResults.append($0) }
+        XCTAssertEqual(manager.queuedUndoCloses.count, 2)
         XCTAssertFalse(manager.isUndoingClose)
 
         // Complete close #1 (pane 3): close #2 is still in flight so undo waits.
@@ -561,18 +573,112 @@ final class UndoCloseTests: XCTestCase {
         mock.flushNextDeferred()
         XCTAssertNil(manager.inFlightUndoableCloses[localHost])
         XCTAssertTrue(manager.isUndoingClose)
-        XCTAssertEqual(manager.queuedUndoCloseCount, 1)
+        XCTAssertEqual(manager.queuedUndoCloses.count, 1)
 
         // Complete undo #1 -> pane 2 restored, undo #2 automatically dispatches!
         mock.flushNextDeferred()
         XCTAssertEqual(c.tabs.count, 2)
         XCTAssertTrue(manager.isUndoingClose)
-        XCTAssertEqual(manager.queuedUndoCloseCount, 0)
+        XCTAssertEqual(manager.queuedUndoCloses.count, 0)
+        XCTAssertEqual(undoResults, [true])
 
         // Complete undo #2 -> pane 3 restored!
         mock.flushNextDeferred()
         XCTAssertEqual(c.tabs.count, 3)
         XCTAssertFalse(manager.isUndoingClose)
+        XCTAssertEqual(undoResults, [true, true])
+    }
+
+    func testFailedAsyncUndoableBatchCloseFallsBackToImmediateClose() {
+        let mock = MockDaemon()
+        mock.deferCompletions = true
+        mock.failNextBatchClose = true
+        mock.knownInfos[pane(1)] = info(1)
+        mock.knownInfos[pane(2)] = info(2)
+        mock.knownInfos[pane(3)] = info(3)
+        manager.panes = mock.knownInfos
+        manager.undoCloseTransport = mock.transport()
+
+        let ws = manager.makeWorkspace(name: "work")
+        let tab1 = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane(1)), second: .leaf(pane(2))),
+            focused: pane(1),
+            zoomed: nil
+        )
+        let tab2 = TabItem(root: .leaf(pane(3)), focused: pane(3), zoomed: nil)
+        let c = manager.makeController(tabs: [tab1, tab2], selectedIndex: 0, frame: nil)
+        c.workspaceID = ws.id
+
+        manager.closeTabPanes(tab1, in: c, handoffRemove: nil)
+        XCTAssertEqual(manager.inFlightUndoableCloses[localHost], 1)
+        XCTAssertEqual(manager.undoCloseManager.entries.count, 1)
+        XCTAssertTrue(mock.immediateCloses.isEmpty)
+
+        // Rejected async batch must roll back landing AND send fallback ClosePane for every pane.
+        mock.flushNextDeferred()
+        XCTAssertNil(manager.inFlightUndoableCloses[localHost])
+        XCTAssertTrue(manager.undoCloseManager.entries.isEmpty)
+        XCTAssertEqual(mock.immediateCloses, [pane(1), pane(2)])
+    }
+
+    func testDisconnectWhileCloseInFlightAndUndoQueuedDrainsCleanly() {
+        let mock = MockDaemon()
+        mock.deferCompletions = true
+        let remoteHost: HostId = "devbox"
+        mock.knownInfos[pane(10, host: remoteHost)] = info(10, host: remoteHost)
+        mock.knownInfos[pane(20, host: remoteHost)] = info(20, host: remoteHost)
+        mock.knownInfos[pane(1)] = info(1)
+        mock.knownInfos[pane(2)] = info(2)
+        manager.panes = mock.knownInfos
+        manager.undoCloseTransport = mock.transport()
+
+        let remoteWs = manager.makeWorkspace(name: "remote", host: remoteHost)
+        let rc = manager.makeController(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane(10, host: remoteHost)), second: .leaf(pane(20, host: remoteHost))),
+            focused: pane(10, host: remoteHost),
+            zoomed: nil,
+            title: nil,
+            frame: nil
+        )
+        rc.workspaceID = remoteWs.id
+
+        let localWs = manager.makeWorkspace(name: "local")
+        let localTab1 = TabItem(root: .leaf(pane(1)), focused: pane(1), zoomed: nil)
+        let localTab2 = TabItem(root: .leaf(pane(2)), focused: pane(2), zoomed: nil)
+        let lc = manager.makeController(tabs: [localTab1, localTab2], selectedIndex: 1, frame: nil)
+        lc.workspaceID = localWs.id
+
+        // Close remote pane while response is deferred, then queue two Cmd+Shift+T requests.
+        manager.userClosePane(pane(10, host: remoteHost))
+        XCTAssertEqual(manager.inFlightUndoableCloses[remoteHost], 1)
+
+        var queuedResults: [Bool] = []
+        manager.undoClose { queuedResults.append($0) }
+        manager.undoClose { queuedResults.append($0) }
+        XCTAssertEqual(manager.queuedUndoCloses.count, 2)
+
+        // Remote disconnects before close completes: queued undo requests drain cleanly immediately.
+        mock.disconnectedHosts.insert(remoteHost)
+        manager.handleDisconnect(host: remoteHost)
+        XCTAssertNil(manager.inFlightUndoableCloses[remoteHost])
+        XCTAssertTrue(manager.undoCloseManager.entries.isEmpty)
+
+        // Fallback probes localHost once (empty stack) and drains all queued callers with false,
+        // without firing redundant RPCs for the second queued caller.
+        XCTAssertEqual(mock.deferredOps.count, 2) // [stale remote close, single fallback localHost undo]
+        mock.flushNextDeferred() // stale remote close dropped by host epoch guard
+        XCTAssertTrue(mock.immediateCloses.isEmpty)
+        mock.flushNextDeferred() // single localHost fallback returns nil
+        XCTAssertEqual(mock.undoRequestHosts, [localHost])
+        XCTAssertEqual(queuedResults, [false, false])
+        XCTAssertTrue(manager.queuedUndoCloses.isEmpty)
+        XCTAssertFalse(manager.isUndoingClose)
+
+        // A later unrelated local close must NOT be auto-undone by anything left in the queue!
+        mock.deferCompletions = false
+        manager.userClosePane(pane(2))
+        XCTAssertEqual(lc.tabs.count, 1)
+        XCTAssertEqual(mock.undoRequestHosts, [localHost])
     }
 
     func testQuickTerminalAndOlderDaemonFallbackToImmediateClose() {

@@ -217,6 +217,7 @@ extension SessionManager {
         TodoStore.shared.clearHost(host)
         if host != localHost {
             Remotes.shared.connectionLost(host)
+            drainQueuedUndoCloseIfReady()
             return
         }
         Extensions.shared.disconnected()
@@ -228,6 +229,7 @@ extension SessionManager {
         layoutFetchInFlight = false
         pendingExternalLayoutSync = false
         Core.shared.disconnect()
+        drainQueuedUndoCloseIfReady()
         HandoffCoordinator.shared.refreshFromSession()
         if replacingDaemon {
             tlog("lost connection to thurmd while replacing it")
@@ -306,9 +308,13 @@ extension SessionManager {
         undoCloseGlobalEpoch += 1
         inFlightUndoableCloses.removeAll()
         isUndoingClose = false
-        queuedUndoCloseCount = 0
+        let queued = queuedUndoCloses
+        queuedUndoCloses.removeAll()
         undoCloseManager.removeAll()
         suppressedCloseUntilSeq.removeAll()
+        for q in queued {
+            q?(false)
+        }
         clipboardSpool.cancel()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         saveLayoutNow(force: true, blocking: true)

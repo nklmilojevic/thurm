@@ -519,13 +519,22 @@ impl Daemon {
                 continue;
             }
 
-            // Step 2: Check shutdown, insert into `self.panes`, then re-check shutdown so a
-            // concurrent shutdown cannot leave restored panes un-drained.
+            // Step 2: Check shutdown, cancel any queued stale `PaneClosed` while all panes are
+            // still absent from `self.panes` (so a post-restore close/exit can never be
+            // cancelled), insert into `self.panes`, then re-check shutdown so a concurrent shutdown
+            // cannot leave restored panes un-drained.
             if self.shutting_down.load(Ordering::Acquire) || self.stopping.load(Ordering::Relaxed) {
                 for (pane, _) in prepared {
                     self.finalize_quarantined_pane(pane);
                 }
                 return Err("daemon is shutting down".into());
+            }
+            let prepared_ids: HashSet<PaneId> = prepared.iter().map(|(pane, _)| pane.id).collect();
+            {
+                let clients = self.clients.lock();
+                for c in clients.values() {
+                    c.cancel_queued_pane_closed(&prepared_ids);
+                }
             }
             {
                 let mut panes = self.panes.lock();
@@ -579,13 +588,6 @@ impl Daemon {
 
             if restored_infos.is_empty() {
                 continue;
-            }
-            let restored_ids: HashSet<PaneId> = restored_infos.iter().map(|i| i.id).collect();
-            {
-                let clients = self.clients.lock();
-                for c in clients.values() {
-                    c.cancel_queued_pane_closed(&restored_ids);
-                }
             }
             for info in &restored_infos {
                 let key = thurm_proto::TodoListKey::Pane(info.id);

@@ -69,7 +69,7 @@ extension SessionManager {
         epochs: (hostEpoch: Int, globalEpoch: Int),
         ok: Bool,
         landingID: UUID?,
-        now: Date
+        fallbackPanes: [PaneKey]
     ) {
         guard undoCloseGlobalEpoch == epochs.globalEpoch,
               (undoCloseHostEpochs[host] ?? 0) == epochs.hostEpoch
@@ -80,10 +80,15 @@ extension SessionManager {
         } else {
             inFlightUndoableCloses[host] = remaining
         }
-        if !ok, let landingID {
-            undoCloseManager.remove(id: landingID)
+        if !ok {
+            if let landingID {
+                undoCloseManager.remove(id: landingID)
+            }
+            for id in fallbackPanes {
+                sendClosePane(id)
+            }
         }
-        drainQueuedUndoCloseIfReady(now: now)
+        drainQueuedUndoCloseIfReady()
     }
 
     func closePaneFromUser(_ id: PaneKey, now: Date = Date()) {
@@ -137,7 +142,7 @@ extension SessionManager {
                 epochs: epochs,
                 ok: ok,
                 landingID: landingID,
-                now: now
+                fallbackPanes: [id]
             )
         }
     }
@@ -186,7 +191,7 @@ extension SessionManager {
                 epochs: epochs,
                 ok: ok,
                 landingID: landingID,
-                now: now
+                fallbackPanes: paneIds
             )
         }
         if paneIds.count == 1 {
@@ -204,8 +209,10 @@ extension SessionManager {
         let fallbackHost = currentRegularController.flatMap { workspace($0.workspaceID)?.host ?? $0.host } ?? localHost
         let preferredHost = undoCloseManager.preferredUndoHost(fallback: fallbackHost, now: now)
         if isUndoingClose || inFlightUndoableCloses[preferredHost, default: 0] > 0 {
-            if queuedUndoCloseCount < UndoCloseManager.maxEntries {
-                queuedUndoCloseCount += 1
+            if queuedUndoCloses.count < UndoCloseManager.maxEntries {
+                queuedUndoCloses.append(completion)
+            } else {
+                completion?(false)
             }
             return
         }
@@ -213,13 +220,13 @@ extension SessionManager {
         performUndoClose(now: now, triedHosts: [], completion: completion)
     }
 
-    private func drainQueuedUndoCloseIfReady(now: Date = Date()) {
-        guard !isUndoingClose, queuedUndoCloseCount > 0 else { return }
+    func drainQueuedUndoCloseIfReady(now: Date = Date()) {
+        guard !isUndoingClose, !queuedUndoCloses.isEmpty else { return }
         let fallbackHost = currentRegularController.flatMap { workspace($0.workspaceID)?.host ?? $0.host } ?? localHost
         let preferredHost = undoCloseManager.preferredUndoHost(fallback: fallbackHost, now: now)
         guard inFlightUndoableCloses[preferredHost, default: 0] == 0 else { return }
-        queuedUndoCloseCount -= 1
-        undoClose(now: now)
+        let nextCompletion = queuedUndoCloses.removeFirst()
+        undoClose(now: now, completion: nextCompletion)
     }
 
     private func performUndoClose(
@@ -238,15 +245,21 @@ extension SessionManager {
         } else {
             isUndoingClose = false
             currentController?.content.focusedView?.showToast("Nothing to undo close")
+            let remainingQueued = queuedUndoCloses
+            queuedUndoCloses.removeAll()
             completion?(false)
-            drainQueuedUndoCloseIfReady(now: now)
+            for queuedCompletion in remainingQueued {
+                queuedCompletion?(false)
+            }
             return
         }
 
         if inFlightUndoableCloses[targetHost, default: 0] > 0 {
             isUndoingClose = false
-            if queuedUndoCloseCount < UndoCloseManager.maxEntries {
-                queuedUndoCloseCount += 1
+            if queuedUndoCloses.count < UndoCloseManager.maxEntries {
+                queuedUndoCloses.insert(completion, at: 0)
+            } else {
+                completion?(false)
             }
             return
         }
@@ -268,8 +281,12 @@ extension SessionManager {
             guard let self else { return }
             guard self.undoCloseGlobalEpoch == globalEpoch else {
                 self.isUndoingClose = false
-                self.queuedUndoCloseCount = 0
+                let remainingQueued = self.queuedUndoCloses
+                self.queuedUndoCloses.removeAll()
                 completion?(false)
+                for queuedCompletion in remainingQueued {
+                    queuedCompletion?(false)
+                }
                 return
             }
             if (self.undoCloseHostEpochs[targetHost] ?? 0) != hostEpoch {

@@ -176,6 +176,32 @@ fn ffi_undo_close_after_queued_bulk_output_preserves_grid_and_suppresses_late_cl
         *events.lock()
     );
 
+    // A genuine subsequent close on the restored pane MUST emit Event::PaneClosed and tear
+    // down the FFI grid (proving there is no double-suppression / zombie pane).
+    assert!(matches!(ctl.request(Request::ClosePane { pane: p1 }), Ok(Response::Ok)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_real_close = false;
+    while Instant::now() < deadline {
+        if events
+            .lock()
+            .iter()
+            .any(|e| e.contains(&format!("\"PaneClosed\":{{\"pane\":{p1}}}")))
+        {
+            if unsafe { thurm_grid_lock(client, p1, &mut info, &mut cells) } {
+                unsafe { thurm_grid_unlock(client, p1) };
+            } else {
+                saw_real_close = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        saw_real_close,
+        "genuine post-restore PaneClosed did not reach FFI or clear grid: {:?}",
+        *events.lock()
+    );
+
     unsafe { thurm_disconnect(client) };
     drop(unsafe { std::sync::Arc::from_raw(events_raw as *const parking_lot::Mutex<Vec<String>>) });
 }

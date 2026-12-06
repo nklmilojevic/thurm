@@ -39,7 +39,7 @@ final class SessionManager: NSObject, CoreDelegate {
     var undoCloseTransport = UndoCloseTransport.live
     var inFlightUndoableCloses: [HostId: Int] = [:]
     var isUndoingClose = false
-    var queuedUndoCloseCount = 0
+    var queuedUndoCloses: [(@MainActor @Sendable (Bool) -> Void)?] = []
     var undoCloseHostEpochs: [HostId: Int] = [:]
     var undoCloseGlobalEpoch = 0
     /// Every pane of every connected daemon (a disconnected host's keep their last state).
