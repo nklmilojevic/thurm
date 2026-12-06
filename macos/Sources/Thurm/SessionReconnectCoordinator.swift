@@ -214,6 +214,7 @@ extension SessionManager {
         undoCloseManager.removeAll(host: host)
         suppressedCloseUntilSeq = suppressedCloseUntilSeq.filter { $0.key.host != host }
         clipboardSpool.cancel(host: host)
+        AgentStreamStore.shared.clearHost(host)
         TodoStore.shared.clearHost(host)
         if host != localHost {
             Remotes.shared.connectionLost(host)
@@ -316,6 +317,10 @@ extension SessionManager {
             q?(false)
         }
         clipboardSpool.cancel()
+        for host in panes.keys.map(\.host) {
+            AgentStreamStore.shared.clearHost(host)
+        }
+        AgentStreamStore.shared.clearHost(localHost)
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         saveLayoutNow(force: true, blocking: true)
         isTerminating = true

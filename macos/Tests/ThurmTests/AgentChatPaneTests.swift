@@ -1,0 +1,530 @@
+import AppKit
+import Metal
+import XCTest
+@testable import Thurm
+
+@MainActor
+final class AgentChatPaneTests: XCTestCase {
+    private var savedHasCap: (@MainActor (HostId, String) -> Bool)!
+    private var savedIsConn: (@MainActor (HostId) -> Bool)!
+    private var savedReqAsync: (@MainActor (Any, HostId, TimeInterval, @escaping @MainActor @Sendable (Any?) -> Void) -> Void)!
+    private var savedSendOneWay: (@MainActor (Any, HostId) -> Void)!
+    private var savedCapChecker: (@MainActor (HostId) -> Bool)!
+    private var savedPanes: [PaneKey: PaneInfo] = [:]
+    private var savedConfig = AppConfig()
+
+    override func setUp() async throws {
+        try await super.setUp()
+        savedHasCap = AgentStreamStore.shared.hasCapability
+        savedIsConn = AgentStreamStore.shared.isConnected
+        savedReqAsync = AgentStreamStore.shared.requestAsync
+        savedSendOneWay = AgentStreamStore.shared.sendOneWay
+        savedCapChecker = SessionManager.shared.agentStreamCapabilityChecker
+        savedPanes = SessionManager.shared.panes
+        savedConfig = SessionManager.shared.config
+    }
+
+    override func tearDown() async throws {
+        SessionManager.shared.agentStreamCapabilityChecker = savedCapChecker
+        SessionManager.shared.panes = savedPanes
+        SessionManager.shared.config = savedConfig
+        AgentStreamStore.shared.hasCapability = savedHasCap
+        AgentStreamStore.shared.isConnected = savedIsConn
+        AgentStreamStore.shared.requestAsync = savedReqAsync
+        AgentStreamStore.shared.sendOneWay = savedSendOneWay
+        for key in [PaneKey.local(9001), .local(9002), .local(9003)] {
+            AgentStreamStore.shared.clearPane(key)
+        }
+        try await super.tearDown()
+    }
+
+    private func requireMetal() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        _ = try XCTUnwrap(MetalContext.shared, "Metal pipeline initialization failed")
+    }
+
+    private func makePaneInfo(id: UInt64, agentKind: String?, status: String = "Working") throws -> PaneInfo {
+        var json: [String: Any] = [
+            "id": id,
+            "title": "Pane \(id)",
+            "alive": true,
+            "cwd": "/tmp",
+        ]
+        if let agentKind {
+            json["agent"] = [
+                "kind": agentKind,
+                "name": agentKind.capitalized,
+                "status": status,
+                "message": "Working",
+            ]
+        }
+        return try XCTUnwrap(PaneInfo(json: json))
+    }
+
+    // MARK: 1. Config & Settings
+
+    func testConfigDecodesAgentsDefaultViewAndDefaultsToTerminal() {
+        let cfg = AppConfig()
+        XCTAssertEqual(cfg.agentDefaultView, .terminal)
+
+        cfg.apply(["config": ["agents": ["default_view": "chat"]]])
+        XCTAssertEqual(cfg.agentDefaultView, .chat)
+
+        cfg.apply(["config": ["agents": ["default_view": "terminal"]]])
+        XCTAssertEqual(cfg.agentDefaultView, .terminal)
+
+        cfg.apply(["config": ["agents": ["default_view": "unknown_future_mode"]]])
+        XCTAssertEqual(cfg.agentDefaultView, .terminal)
+    }
+
+    func testSettingsCatalogExposesAgentsDefaultViewAsSegmentedControl() {
+        XCTAssertTrue(SettingSegmentedCatalog.supportedKeys.contains("agents.default_view"))
+        XCTAssertEqual(AgentDefaultView(rawValue: "terminal"), .terminal)
+        XCTAssertEqual(AgentDefaultView(rawValue: "chat"), .chat)
+    }
+
+    // MARK: 2. MainMenu & Shortcut Parity
+
+    func testMainMenuIncludesTogglePaneChatShortcut() throws {
+        let menu = MainMenu.build()
+        let viewItem = try XCTUnwrap(menu.items.first(where: { $0.title == "View" }))
+        let viewMenu = try XCTUnwrap(viewItem.submenu)
+
+        let todoId = MainMenu.actionIdentifier("toggle_todo_inspector")
+        let chatId = MainMenu.actionIdentifier("toggle_pane_chat")
+        guard let todoIdx = viewMenu.items.firstIndex(where: { $0.identifier == todoId }) else {
+            return XCTFail("missing toggle_todo_inspector")
+        }
+
+        let chatItem = viewMenu.items[todoIdx + 1]
+        XCTAssertEqual(chatItem.title, "Show Agent Chat")
+        XCTAssertEqual(chatItem.identifier, chatId)
+        XCTAssertEqual(chatItem.action, #selector(TerminalWindowController.togglePaneChat(_:)))
+        XCTAssertEqual(chatItem.keyEquivalent, "m")
+        let expectedMask: NSEvent.ModifierFlags = [.command, .shift]
+        XCTAssertEqual(chatItem.keyEquivalentModifierMask, expectedMask)
+    }
+
+    // MARK: 3. PaneHeader Toggle Visibility & State
+
+    func testPaneHeaderChatToggleVisibleOnlyForSupportedAgentWithCapability() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let p2 = PaneKey.local(9002)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: nil)
+        SessionManager.shared.panes[p2] = try makePaneInfo(id: 9002, agentKind: "claude")
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 600))
+        let content = tab.content
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        let header1 = try XCTUnwrap(content.headerForTesting(p1))
+        let header2 = try XCTUnwrap(content.headerForTesting(p2))
+
+        XCTAssertFalse(header1.isChatToggleVisibleForTesting, "Plain shell pane must hide Chat toggle")
+        XCTAssertTrue(header2.isChatToggleVisibleForTesting, "Claude + CAP_AGENT_STREAM must show Chat toggle")
+        XCTAssertEqual(header2.chatToggleToolTipForTesting, "Show Agent Chat (⇧⌘M)")
+
+        for kind in ["claude", "codex", "pi", "agy", "opencode"] {
+            SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: kind)
+            header1.update(focused: true)
+            XCTAssertTrue(header1.isChatToggleVisibleForTesting, "\(kind) must be recognized")
+        }
+
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "unknown-agent")
+        header1.update(focused: true)
+        XCTAssertFalse(header1.isChatToggleVisibleForTesting, "Unrecognized agent must hide toggle")
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in false }
+        header2.update(focused: true)
+        XCTAssertFalse(header2.isChatToggleVisibleForTesting, "Missing CAP_AGENT_STREAM must hide toggle")
+    }
+
+    // MARK: 4. In-Place TabContentView Swap, Display Link & PTY Bounds
+
+    func testInPlaceSwapPreservesTerminalViewAndFrameAndPausesDisplayLink() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let p2 = PaneKey.local(9002)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+        SessionManager.shared.panes[p2] = try makePaneInfo(id: 9002, agentKind: nil)
+
+        let cfg = AppConfig()
+        cfg.paneHeaders = .always
+        cfg.sidebarTabs = true
+        SessionManager.shared.config = cfg
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 600))
+        let content = tab.content
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        let tv1 = try XCTUnwrap(content.views[p1])
+        let originalFrame = tv1.frame
+        XCTAssertFalse(tv1.isHidden)
+        XCTAssertFalse(content.isChatActive(p1))
+
+        // Toggle via header button click.
+        let header1 = try XCTUnwrap(content.headerForTesting(p1))
+        header1.clickChatToggleForTesting()
+
+        XCTAssertTrue(content.isChatActive(p1))
+        XCTAssertTrue(tv1.isHidden, "TerminalView must hide while Chat is active")
+        XCTAssertTrue(tv1.isFrameLinkPausedForTesting, "Hidden TerminalView display link must pause")
+        XCTAssertFalse(tv1.isSubscribedForTesting, "Hidden TerminalView must drop terminal frame subscription")
+        XCTAssertIdentical(content.views[p1], tv1, "TerminalView must remain mounted for instant swap back")
+        XCTAssertEqual(tv1.frame, originalFrame, "Terminal frame/PTY bounds must remain untouched")
+
+        let chatCtrl = try XCTUnwrap(content.chatController(for: p1))
+        XCTAssertFalse(chatCtrl.view.isHidden)
+        XCTAssertEqual(chatCtrl.view.frame, originalFrame, "Chat host view must occupy exact terminal frame")
+        XCTAssertEqual(header1.chatToggleToolTipForTesting, "Show Terminal (⇧⌘M)")
+
+        // Swap back to Terminal.
+        header1.clickChatToggleForTesting()
+        XCTAssertFalse(content.isChatActive(p1))
+        XCTAssertFalse(tv1.isHidden)
+        XCTAssertNil(content.chatController(for: p1))
+        XCTAssertEqual(tv1.frame, originalFrame)
+    }
+
+    func testAutoSwapRespectsExplicitTerminalOptOutAndResetsWhenAgentExits() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+
+        let cfg = AppConfig()
+        cfg.agentDefaultView = .chat
+        cfg.paneHeaders = .always
+        SessionManager.shared.config = cfg
+
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        content.layoutPanes()
+        defer { content.detachAll() }
+
+        let agentInfo = try makePaneInfo(id: 9001, agentKind: "codex")
+        SessionManager.shared.panes[p1] = agentInfo
+        content.syncAgentChatMode(for: p1, info: agentInfo)
+        XCTAssertTrue(content.isChatActive(p1), "agentDefaultView == .chat must auto-open Chat on supported agent")
+
+        // User opts back into Terminal explicitly.
+        content.togglePaneChat(p1)
+        XCTAssertFalse(content.isChatActive(p1))
+        XCTAssertTrue(content.explicitTerminalPanes.contains(p1))
+
+        // Further agent info updates must not force user back into Chat.
+        content.syncAgentChatMode(for: p1, info: agentInfo)
+        XCTAssertFalse(content.isChatActive(p1))
+
+        // Exiting agent back to shell clears explicit opt-out.
+        let shellInfo = try makePaneInfo(id: 9001, agentKind: nil)
+        SessionManager.shared.panes[p1] = shellInfo
+        content.syncAgentChatMode(for: p1, info: shellInfo)
+        XCTAssertFalse(content.explicitTerminalPanes.contains(p1))
+
+        // Next agent launch should auto-open Chat again.
+        SessionManager.shared.panes[p1] = agentInfo
+        content.syncAgentChatMode(for: p1, info: agentInfo)
+        XCTAssertTrue(content.isChatActive(p1))
+
+        // And when that agent exits back to shell while in Chat mode, it swaps back to Terminal.
+        SessionManager.shared.panes[p1] = shellInfo
+        content.syncAgentChatMode(for: p1, info: shellInfo)
+        XCTAssertFalse(content.isChatActive(p1))
+    }
+
+    func testHiddenHeadersModeShowsFloatingTerminalEscapePill() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let p2 = PaneKey.local(9002)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+        SessionManager.shared.panes[p2] = try makePaneInfo(id: 9002, agentKind: nil)
+
+        let cfg = AppConfig()
+        cfg.paneHeaders = .hidden
+        SessionManager.shared.config = cfg
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 600))
+        let content = tab.content
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        content.setChatActive(true, for: p1, userInitiated: true)
+        let ctrl = try XCTUnwrap(content.chatController(for: p1))
+        XCTAssertTrue(ctrl.viewModel.showsFloatingTerminalPill, "Hidden headers must expose floating Terminal escape pill")
+
+        ctrl.onSwitchToTerminal()
+        XCTAssertFalse(content.isChatActive(p1))
+    }
+
+    func testRemovingChatPaneTearsDownController() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let p2 = PaneKey.local(9002)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 600))
+        let content = tab.content
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        content.setChatActive(true, for: p1, userInitiated: true)
+        XCTAssertNotNil(content.chatController(for: p1))
+
+        content.remove(pane: p1)
+        XCTAssertFalse(content.isChatActive(p1))
+        XCTAssertNil(content.chatController(for: p1))
+    }
+
+    // MARK: 5. WindowController Find Routing & Menu Validation
+
+    func testWindowControllerRoutesFindAndValidatesTogglePaneChat() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+
+        let stream = AgentStreamStore.shared.stream(for: p1)
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: p1.id,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-1",
+                items: [
+                    AgentItem(seq: 1, timestampMs: 1000, kind: .user(text: "Inspect allocator needle")),
+                    AgentItem(seq: 2, timestampMs: 1001, kind: .assistant(text: "Found needle in slab.rs.")),
+                    AgentItem(seq: 3, timestampMs: 1002, kind: .toolResult(callId: "c1", name: "grep", output: "another needle in pool.rs", isError: false, truncated: false)),
+                ],
+                hasMore: false,
+                totalItems: 3
+            ),
+            prepend: false
+        )
+
+        let tab = TabItem(root: .leaf(p1), focused: p1, zoomed: nil)
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 960, height: 640))
+        defer { wc.keySequenceController.teardown(); tab.content.detachAll(); wc.close() }
+
+        let chatMenuItem = NSMenuItem(
+            title: "Show Agent Chat",
+            action: #selector(TerminalWindowController.togglePaneChat(_:)),
+            keyEquivalent: "m"
+        )
+        XCTAssertTrue(wc.validateMenuItem(chatMenuItem))
+        XCTAssertEqual(chatMenuItem.title, "Show Agent Chat")
+
+        wc.togglePaneChat(nil)
+        XCTAssertTrue(tab.content.isChatActive(p1))
+        XCTAssertTrue(wc.validateMenuItem(chatMenuItem))
+        XCTAssertEqual(chatMenuItem.title, "Show Terminal")
+
+        let copyModeItem = NSMenuItem(
+            title: "Enter Copy Mode",
+            action: #selector(TerminalWindowController.enterCopyMode(_:)),
+            keyEquivalent: ""
+        )
+        XCTAssertFalse(wc.validateMenuItem(copyModeItem), "Copy mode is disabled while Chat view is active")
+
+        wc.showFind(nil)
+        let chatCtrl = try XCTUnwrap(tab.content.chatController(for: p1))
+        XCTAssertTrue(chatCtrl.viewModel.isFindVisible, "⌘F in Chat mode must open in-chat Find bar")
+        XCTAssertNil(tab.content.findBar?.window, "Terminal FindBar should not open while Chat mode is active")
+
+        let matches = AgentChatSearchMatcher.matchingItemIDs(query: "needle", in: stream.displayItems)
+        XCTAssertGreaterThanOrEqual(matches.count, 2)
+        chatCtrl.viewModel.findQuery = "needle"
+        chatCtrl.viewModel.updateFindMatches(in: stream.displayItems)
+        XCTAssertEqual(chatCtrl.viewModel.findMatches, matches)
+        XCTAssertEqual(chatCtrl.viewModel.activeFindMatchIndex, 0)
+        wc.findNext(nil)
+        XCTAssertEqual(chatCtrl.viewModel.activeFindMatchIndex, 1)
+        wc.findPrevious(nil)
+        XCTAssertEqual(chatCtrl.viewModel.activeFindMatchIndex, 0)
+    }
+
+    // MARK: 6. Composer Key Policy, Paste Collapse, Smart Paths & Store
+
+    func testComposerKeyPolicyEnterShiftEnterIMEAndAutocomplete() {
+        // Plain Enter sends when IME & autocomplete are inactive.
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x24,
+                modifiers: [],
+                hasMarkedText: false,
+                isAutocompleteOpen: false
+            ),
+            .send
+        )
+        // Numpad Enter also sends.
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x4C,
+                modifiers: [],
+                hasMarkedText: false,
+                isAutocompleteOpen: false
+            ),
+            .send
+        )
+        // Shift+Enter inserts newline.
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x24,
+                modifiers: [.shift],
+                hasMarkedText: false,
+                isAutocompleteOpen: false
+            ),
+            .insertNewline
+        )
+        // Option+Enter passes to AppKit instead of sending.
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x24,
+                modifiers: [.option],
+                hasMarkedText: false,
+                isAutocompleteOpen: false
+            ),
+            .passToAppKit
+        )
+        // Active IME marked text (`hasMarkedText == true`) MUST NOT send!
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x24,
+                modifiers: [],
+                hasMarkedText: true,
+                isAutocompleteOpen: false
+            ),
+            .passToAppKit
+        )
+        // Open autocomplete popover intercepts Enter/Tab/Arrows/Escape.
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x24,
+                modifiers: [],
+                hasMarkedText: false,
+                isAutocompleteOpen: true
+            ),
+            .acceptAutocomplete
+        )
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x30,
+                modifiers: [],
+                hasMarkedText: false,
+                isAutocompleteOpen: true
+            ),
+            .acceptAutocomplete
+        )
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x7E,
+                modifiers: [],
+                hasMarkedText: false,
+                isAutocompleteOpen: true
+            ),
+            .moveAutocompleteUp
+        )
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x7D,
+                modifiers: [],
+                hasMarkedText: false,
+                isAutocompleteOpen: true
+            ),
+            .moveAutocompleteDown
+        )
+        XCTAssertEqual(
+            AgentChatComposerKeyPolicy.action(
+                keyCode: 0x35,
+                modifiers: [],
+                hasMarkedText: false,
+                isAutocompleteOpen: true
+            ),
+            .dismissAutocomplete
+        )
+    }
+
+    func testLongUserPasteAutoCollapsesAboveThresholds() {
+        let shortText = "line1\nline2\nline3"
+        XCTAssertFalse(AgentUserPasteCollapsePolicy.shouldCollapse(shortText))
+        XCTAssertEqual(AgentUserPasteCollapsePolicy.lineCount(shortText), 3)
+
+        let nineLines = (1...9).map { "row \($0)" }.joined(separator: "\n")
+        XCTAssertTrue(AgentUserPasteCollapsePolicy.shouldCollapse(nineLines))
+        XCTAssertEqual(AgentUserPasteCollapsePolicy.lineCount(nineLines), 9)
+
+        let longLine = String(repeating: "a", count: 601)
+        XCTAssertTrue(AgentUserPasteCollapsePolicy.shouldCollapse(longLine))
+    }
+
+    func testSmartFileScannerFindsPathsWithLineAndColumnAndSkipsURLs() {
+        let sample = "Check macos/Sources/Thurm/PaneHeader.swift:42:5 and https://example.com/a/b.swift:12 plus crates/thurm-ffi/src/lib.rs."
+        let matches = AgentSmartFileScanner.matches(in: sample)
+        XCTAssertEqual(matches.map(\.path), [
+            "macos/Sources/Thurm/PaneHeader.swift",
+            "crates/thurm-ffi/src/lib.rs",
+        ])
+        XCTAssertEqual(matches.first?.line, 42)
+        XCTAssertEqual(matches.first?.column, 5)
+    }
+
+    func testAgentStreamStoreComposesAttachmentPromptAndQueuesSafely() {
+        let composed = AgentStreamStore.composePromptText(
+            text: "Inspect this screenshot",
+            attachmentPaths: ["/tmp/dir with spaces/shot.png", "/tmp/clean.png"]
+        )
+        XCTAssertTrue(composed.contains("/tmp/dir\\ with\\ spaces/shot.png"))
+        XCTAssertTrue(composed.contains("/tmp/clean.png"))
+        XCTAssertTrue(composed.hasSuffix("\n\nInspect this screenshot"))
+
+        let pane = PaneKey.local(9003)
+        AgentStreamStore.shared.queuePrompt(pane: pane, text: "Next task", attachments: [])
+        XCTAssertEqual(AgentStreamStore.shared.queuedPrompts[pane]?.text, "Next task")
+
+        let taken = AgentStreamStore.shared.takeQueuedPromptForEditing(for: pane)
+        XCTAssertEqual(taken?.text, "Next task")
+        XCTAssertNil(AgentStreamStore.shared.queuedPrompts[pane])
+    }
+}

@@ -176,6 +176,7 @@ the defaults alone.
 | `toggle_sidebar_usage_agy` | View > Usage Limits in Sidebar > Antigravity |
 | `toggle_sidebar` | View > Hide Sidebar |
 | `toggle_todo_inspector` | View > Show Todo Inspector |
+| `toggle_pane_chat` | View > Show Agent Chat |
 | `toggle_active_pane_border` | View > Show Active Pane Border |
 | `zoom_split` | View > Zoom Split |
 | `toggle_floating_panes` | View > Show Floating Panes |

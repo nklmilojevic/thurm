@@ -329,6 +329,7 @@ extension SessionManager {
             suppressedCloseUntilSeq.removeValue(forKey: id)
         }
         clipboardSpool.cancel(pane: id)
+        AgentStreamStore.shared.clearPane(id)
         Core.shared.removeDirtyState(id)
         evictWarmPane(id)
         Notifications.shared.withdraw(pane: id)

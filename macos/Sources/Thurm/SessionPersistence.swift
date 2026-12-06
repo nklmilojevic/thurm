@@ -898,6 +898,7 @@ extension SessionManager {
         }
         applyConfigToUI(impact: impact)
         TodoStore.shared.bumpTheme()
+        AgentStreamStore.shared.bumpThemeRevision()
         UsageLimits.shared.configChanged()
         Core.shared.reloadRemoteEngines()
         Remotes.shared.configChanged()

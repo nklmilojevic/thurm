@@ -132,6 +132,15 @@ final class SessionManager: NSObject, CoreDelegate {
         }
     )
 
+    var agentStreamStore: AgentStreamStore { AgentStreamStore.shared }
+    var agentStreamCapabilityChecker: @MainActor (HostId) -> Bool = { Core.shared.hasCapability($0, "agent-stream") }
+
+    func supportsAgentChat(for pane: PaneKey) -> Bool {
+        guard let info = panes[pane], info.alive, let agent = info.agent else { return false }
+        guard PaneAgentStream.isTranscriptCapable(agentKind: agent.kind) else { return false }
+        return agentStreamCapabilityChecker(pane.host)
+    }
+
     private override init() {
         super.init()
     }

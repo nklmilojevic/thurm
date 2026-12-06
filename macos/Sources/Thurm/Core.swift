@@ -618,6 +618,11 @@ final class Core {
 
     func connectionEpoch(for host: HostId) -> Int { epochs[host] ?? 0 }
 
+    func connectionID(for host: HostId = localHost) -> UInt64 {
+        guard let c = clients[host] else { return 0 }
+        return thurm_connection_id(c)
+    }
+
     /// Returns the cached `Response::Hello` JSON decoded for `host` without an extra RPC.
     func helloResponse(for host: HostId = localHost) -> Any? {
         guard let c = clients[host], let raw = thurm_hello_json(c) else { return nil }
@@ -788,6 +793,7 @@ final class Core {
     /// inside the daemon.
     func disconnect(_ host: HostId = localHost) {
         dirtyTracker.removeAll(host: host)
+        AgentMediaLoader.shared.cancelHost(host)
         let wasConnecting = connecting.removeValue(forKey: host) != nil
         let c = clients.removeValue(forKey: host)
         if wasConnecting || c != nil {
@@ -1499,6 +1505,119 @@ final class Core {
         }
     }
 
+    // MARK: Agent Media
+
+    /// Asynchronously reads one raw-byte chunk of an `AgentMediaRef` registered for `pane` via
+    /// `thurm_read_agent_media_async`. Guarantees `completion` runs on `@MainActor` on every exit
+    /// path (disconnect, invalid arguments, null pointer, RPC error, or success).
+    func readAgentMedia(
+        host: HostId,
+        pane: UInt64,
+        id: String,
+        offset: UInt64 = 0,
+        maxBytes: UInt32 = 256 * 1024,
+        completion: @escaping @MainActor @Sendable (AgentMediaChunkOutcome) -> Void
+    ) {
+        assert(Thread.isMainThread, "Core requests resolve connections on the main thread")
+        guard !id.isEmpty else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(AgentMediaChunkOutcome(mime: nil, data: Data(), totalLen: 0, eof: true, error: "invalid media id"))
+                }
+            }
+            return
+        }
+        guard let c = clients[host] else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(AgentMediaChunkOutcome(mime: nil, data: Data(), totalLen: 0, eof: true, error: "\(host) is not connected"))
+                }
+            }
+            return
+        }
+        let box = Unmanaged.passRetained(AgentMediaChunkBox(completion)).toOpaque()
+        id.withCString { cId in
+            thurm_read_agent_media_async(c, pane, cId, offset, maxBytes, { mimePtr, dataPtr, dataLen, totalLen, eof, errPtr, ctx in
+                guard let ctx else { return }
+                let box = Unmanaged<AgentMediaChunkBox>.fromOpaque(ctx).takeRetainedValue()
+                let outcome: AgentMediaChunkOutcome
+                if let errPtr {
+                    outcome = AgentMediaChunkOutcome(
+                        mime: nil,
+                        data: Data(),
+                        totalLen: totalLen,
+                        eof: eof,
+                        error: String(cString: errPtr)
+                    )
+                } else {
+                    let mime = mimePtr.map { String(cString: $0) }
+                    let bytes = (dataPtr != nil && dataLen > 0) ? Data(bytes: dataPtr!, count: dataLen) : Data()
+                    outcome = AgentMediaChunkOutcome(
+                        mime: mime,
+                        data: bytes,
+                        totalLen: totalLen,
+                        eof: eof,
+                        error: nil
+                    )
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        box.completion(outcome)
+                    }
+                }
+            }, box)
+        }
+    }
+
+    /// Streams all chunks of an `AgentMediaRef` registered for `pane` using `readAgentMedia`.
+    func readAgentMediaAll(
+        host: HostId,
+        pane: UInt64,
+        id: String,
+        chunkSize: UInt32 = 256 * 1024
+    ) async throws -> (mime: String?, data: Data) {
+        let startEpoch = connectionEpoch(for: host)
+        var offset: UInt64 = 0
+        var assembled = Data()
+        var resolvedMime: String?
+        let maxTotal = Int(AgentMediaPolicy.maxBytes)
+
+        while true {
+            try Task.checkCancellation()
+            guard connectionEpoch(for: host) == startEpoch, isConnected(host) else {
+                throw AgentMediaError.fetchFailed("\(host) disconnected")
+            }
+            let outcome: AgentMediaChunkOutcome = await withCheckedContinuation { continuation in
+                readAgentMedia(host: host, pane: pane, id: id, offset: offset, maxBytes: chunkSize) { outcome in
+                    continuation.resume(returning: outcome)
+                }
+            }
+            if let error = outcome.error {
+                throw AgentMediaError.fetchFailed(error)
+            }
+            if outcome.totalLen > AgentMediaPolicy.maxBytes {
+                throw AgentMediaError.payloadTooLarge(outcome.totalLen)
+            }
+            if resolvedMime == nil, let mime = outcome.mime {
+                resolvedMime = mime
+            }
+            if !outcome.data.isEmpty {
+                if assembled.count + outcome.data.count > maxTotal {
+                    throw AgentMediaError.payloadTooLarge(UInt64(assembled.count + outcome.data.count))
+                }
+                if assembled.isEmpty, outcome.totalLen > 0, outcome.totalLen <= AgentMediaPolicy.maxBytes {
+                    assembled.reserveCapacity(Int(outcome.totalLen))
+                }
+                assembled.append(outcome.data)
+                offset &+= UInt64(outcome.data.count)
+            }
+            if outcome.eof || (outcome.totalLen > 0 && offset >= outcome.totalLen) || outcome.data.isEmpty {
+                break
+            }
+        }
+        return (resolvedMime, assembled)
+    }
+
     // MARK: Remote operations
 
     /// `thurm_remote_call` with a pre-encoded JSON request string: blocking; ssh-backed
@@ -1543,5 +1662,20 @@ private final class ClipboardChunkBox: Sendable {
     let continuation: CheckedContinuation<ClipboardChunkResult, Error>
     init(_ continuation: CheckedContinuation<ClipboardChunkResult, Error>) {
         self.continuation = continuation
+    }
+}
+
+struct AgentMediaChunkOutcome: Sendable {
+    let mime: String?
+    let data: Data
+    let totalLen: UInt64
+    let eof: Bool
+    let error: String?
+}
+
+private final class AgentMediaChunkBox: Sendable {
+    let completion: @MainActor @Sendable (AgentMediaChunkOutcome) -> Void
+    init(_ completion: @escaping @MainActor @Sendable (AgentMediaChunkOutcome) -> Void) {
+        self.completion = completion
     }
 }

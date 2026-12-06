@@ -486,9 +486,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         syncCursorEffectOverlay()
         syncTodoInspectorFocus()
 
-        if focus, let window, let view = tab.content.focusedView,
+        if focus, let window, let responder = tab.content.activeResponder(for: tab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: tab.content) ?? false) {
-            window.makeFirstResponder(view)
+            window.makeFirstResponder(responder)
         }
         if changed {
             previous.keepUnreadUntilFocusLeavesOrInteracted = false
@@ -558,9 +558,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             tabSplit?.setContent(next.content)
             cursorEffectRouter.resetForTabSwitch()
             syncCursorEffectOverlay()
-            if let window, let view = next.content.focusedView,
+            if let window, let responder = next.content.activeResponder(for: next.content.focusedPane),
                !((window.firstResponder as? NSView)?.isDescendant(of: next.content) ?? false) {
-                window.makeFirstResponder(view)
+                window.makeFirstResponder(responder)
             }
             next.content.focusedView?.reportFocus()
             updateTitle()
@@ -623,9 +623,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         tabSplit?.setContent(active.content)
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
-        if let window, let view = active.content.focusedView,
+        if let window, let responder = active.content.activeResponder(for: active.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: active.content) ?? false) {
-            window.makeFirstResponder(view)
+            window.makeFirstResponder(responder)
         }
         active.content.focusedView?.reportFocus()
         updateTitle()
@@ -651,9 +651,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         tabSplit?.setContent(selectedTab.content)
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
-        if let window, let view = selectedTab.content.focusedView,
+        if let window, let responder = selectedTab.content.activeResponder(for: selectedTab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: selectedTab.content) ?? false) {
-            window.makeFirstResponder(view)
+            window.makeFirstResponder(responder)
         }
         updateTitle()
         sidebar?.reload()
@@ -1039,9 +1039,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         // A tab AppKit brings forward (the neighbour of one that closed) keeps the responder
         // it was left with: its sidebar, clicked to switch away, or none if never shown.
         // The terminal takes it back; the find bar's field, inside `content`, keeps it.
-        if let window, let view = content.focusedView,
+        if let window, let responder = content.activeResponder(for: content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: content) ?? false) {
-            window.makeFirstResponder(view)
+            window.makeFirstResponder(responder)
         }
         SessionManager.shared.controllerBecameKey(self)
         KeySequenceRegistry.shared.activeController = keySequenceController
@@ -1147,6 +1147,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         SessionManager.shared.toggleAgentWall(in: self)
     }
 
+    @objc func togglePaneChat(_ sender: Any?) {
+        guard !isQuick else { return }
+        content.togglePaneChat(content.focusedPane)
+    }
+
     @objc func equalizeSplits(_ sender: Any?) {
         content.equalize()
     }
@@ -1167,7 +1172,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     @objc func movePaneDown(_ sender: Any?) { content.movePane(.down) }
 
     @objc func enterCopyMode(_ sender: Any?) {
-        guard let tv = content.focusedView, !tv.isDetached, !tv.isOffline else { return }
+        guard !content.isChatActive(content.focusedPane),
+              let tv = content.focusedView, !tv.isDetached, !tv.isOffline else { return }
         if window?.firstResponder !== tv {
             window?.makeFirstResponder(tv)
         }
@@ -1175,6 +1181,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func showFind(_ sender: Any?) {
+        if content.isChatActive(content.focusedPane),
+           let chat = content.chatController(for: content.focusedPane) {
+            chat.showFind()
+            return
+        }
         if let tv = content.focusedView, tv.isInCopyMode {
             tv.beginCopyModeSearch(forward: true)
             return
@@ -1183,6 +1194,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func findNext(_ sender: Any?) {
+        if content.isChatActive(content.focusedPane),
+           let chat = content.chatController(for: content.focusedPane) {
+            chat.findNext()
+            return
+        }
         if let tv = content.focusedView, tv.isInCopyMode {
             tv.stepCopyModeSearch(forward: true)
             return
@@ -1192,6 +1208,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func findPrevious(_ sender: Any?) {
+        if content.isChatActive(content.focusedPane),
+           let chat = content.chatController(for: content.focusedPane) {
+            chat.findPrevious()
+            return
+        }
         if let tv = content.focusedView, tv.isInCopyMode {
             tv.stepCopyModeSearch(forward: false)
             return
@@ -1259,8 +1280,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         target.makeKeyAndOrderFront(nil)
         // Restore terminal focus if a sidebar or search field kept it.
         if let controller = target.windowController as? TerminalWindowController,
-           let view = controller.content.focusedView {
-            target.makeFirstResponder(view)
+           let responder = controller.content.activeResponder(for: controller.content.focusedPane) {
+            target.makeFirstResponder(responder)
         }
     }
 
@@ -1296,12 +1317,17 @@ extension TerminalWindowController: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
         case #selector(enterCopyMode(_:)):
-            guard let tv = content.focusedView else {
+            guard !content.isChatActive(content.focusedPane),
+                  let tv = content.focusedView else {
                 menuItem.title = "Enter Copy Mode"
                 return false
             }
             menuItem.title = tv.isInCopyMode ? "Exit Copy Mode" : "Enter Copy Mode"
             return !tv.isDetached && !tv.isOffline
+        case #selector(togglePaneChat(_:)):
+            let pane = content.focusedPane
+            menuItem.title = content.isChatActive(pane) ? "Show Terminal" : "Show Agent Chat"
+            return !isQuick && content.canToggleChat(pane)
         case #selector(toggleFloat(_:)):
             let floats = content.isFloating(content.focusedPane)
             menuItem.title = floats ? "Dock Pane" : "Float Pane"
