@@ -1011,7 +1011,7 @@ pub(super) fn interpreter_script(process_exe: &str, argv: &[String]) -> Option<u
         ),
         "perl" => (&["-I"], &["-e", "-E", "-v", "-h"]),
         "npx" | "uv" => return None,
-        n if n.starts_with("python") => (
+        n if is_python_exe(n) => (
             &["-W", "-X", "-Q", "--check-hash-based-pycs"],
             &["-c", "-m", "-V", "--version", "-h", "--help"],
         ),
@@ -1079,11 +1079,16 @@ pub(super) fn interpreter_script(process_exe: &str, argv: &[String]) -> Option<u
     None
 }
 
+fn is_python_exe(exe: &str) -> bool {
+    // macOS Framework / Homebrew Python bundles exec `.../Python.app/Contents/MacOS/Python`.
+    exe.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("python"))
+}
+
 pub(super) fn is_interpreter(exe: &str) -> bool {
     matches!(
         exe,
         "node" | "bun" | "deno" | "ruby" | "perl" | "uv" | "npx"
-    ) || exe.starts_with("python")
+    ) || is_python_exe(exe)
 }
 
 pub(super) fn known_interpreter_marker(want: &str, script: &str) -> bool {
