@@ -214,7 +214,7 @@ private struct RemoteHostSheets: ViewModifier {
         content.sheet(item: $remotes.sheet) { sheet in
             Group {
                 switch sheet {
-                case .add: AddHostSheet(remotes: remotes)
+                case .add: AddHostSheet(store: store, remotes: remotes)
                 case .details(let host): HostDetails(name: host, store: store, remotes: remotes)
                 case .pairPhone: PairPhoneSheet(remotes: remotes)
                 }
@@ -353,6 +353,13 @@ private struct HostDetails: View {
         RemoteHostEntry.entries(store.setting("remote")?.value).first { $0.name == name }
     }
     private var status: RemoteStatus? { Remotes.shared.statuses[name] }
+    private var wireguardProfileNames: [String] {
+        var names = (store.doc?.wireguardProfiles ?? []).map(\.name)
+        if let active = host?.wireguard, !active.isEmpty, !names.contains(active) {
+            names.append(active)
+        }
+        return names
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -460,6 +467,45 @@ private struct HostDetails: View {
                                     detailRow("Over") {
                                         Text(status?.transportLabel ?? "Tailscale")
                                             .foregroundStyle(theme.secondaryText)
+                                    }
+                                } else {
+                                    ThemedHairline()
+                                    detailRow("WireGuard tunnel") {
+                                        let profiles = wireguardProfileNames
+                                        ThemedPopupPicker(
+                                            title: host.wireguard ?? "None",
+                                            isMuted: host.wireguard == nil
+                                        ) {
+                                            Picker("", selection: Binding(
+                                                get: { host.wireguard ?? "" },
+                                                set: { selected in
+                                                    if selected != (host.wireguard ?? "") {
+                                                        save("wireguard", selected)
+                                                    }
+                                                }
+                                            )) {
+                                                Text("None").tag("")
+                                                if !profiles.isEmpty {
+                                                    Divider()
+                                                    ForEach(profiles, id: \.self) { wgName in
+                                                        Text(wgName).tag(wgName)
+                                                    }
+                                                }
+                                            }
+                                            .pickerStyle(.inline)
+                                            .labelsHidden()
+                                        }
+                                        .disabled(profiles.isEmpty && host.wireguard == nil)
+                                        .help(profiles.isEmpty && host.wireguard == nil
+                                            ? "Add a tunnel in Settings › Remotes › WireGuard to route SSH over WireGuard."
+                                            : "Route SSH connections to this host through a configured WireGuard tunnel.")
+                                    }
+                                    if host.wireguard != nil || status?.transport == "wireguard" {
+                                        ThemedHairline()
+                                        detailRow("Over") {
+                                            Text(host.wireguard != nil ? "WireGuard" : (status?.transportLabel ?? "WireGuard"))
+                                                .foregroundStyle(theme.secondaryText)
+                                        }
                                     }
                                 }
                                 ThemedHairline()
@@ -858,10 +904,12 @@ enum HostNameSuggestion {
 /// reaches the host's daemon over the tailnet. The host is saved once it answers there.
 @MainActor
 private struct AddHostSheet: View {
+    @ObservedObject var store: SettingsStore
     @ObservedObject var remotes: RemoteHosts
     @Environment(\.settingsTheme) private var theme
     @State private var name = ""
     @State private var address = ""
+    @State private var selectedWireGuard = ""
     @State private var failure: String?
     @State private var failureDetail: String?
     @State private var connecting = false
@@ -871,6 +919,12 @@ private struct AddHostSheet: View {
     private var effectiveName: String {
         let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return typed.isEmpty ? HostNameSuggestion.from(trimmedAddress) : typed
+    }
+    private var wireguardProfiles: [WireGuardProfileEntry] {
+        store.doc?.wireguardProfiles ?? []
+    }
+    private var showWireGuardPicker: Bool {
+        !wireguardProfiles.isEmpty && !WireGuardProfileRules.isTailnetAddress(trimmedAddress)
     }
 
     var body: some View {
@@ -909,6 +963,31 @@ private struct AddHostSheet: View {
                                 : HostNameSuggestion.from(trimmedAddress),
                             text: $name
                         )
+                    }
+                    if showWireGuardPicker {
+                        ThemedHairline()
+                        HStack(spacing: 12) {
+                            Text("WireGuard")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(theme.primaryText)
+                                .frame(width: 68, alignment: .leading)
+                            Spacer(minLength: 0)
+                            ThemedPopupPicker(
+                                title: selectedWireGuard.isEmpty ? "None" : selectedWireGuard,
+                                isMuted: selectedWireGuard.isEmpty
+                            ) {
+                                Picker("", selection: $selectedWireGuard) {
+                                    Text("None").tag("")
+                                    Divider()
+                                    ForEach(wireguardProfiles) { profile in
+                                        Text(profile.name).tag(profile.name)
+                                    }
+                                }
+                                .pickerStyle(.inline)
+                                .labelsHidden()
+                            }
+                            .help("Route SSH connections to this host through a configured WireGuard tunnel.")
+                        }
                     }
                 }
             }
@@ -954,14 +1033,20 @@ private struct AddHostSheet: View {
         .padding(20)
         .frame(width: 480)
         .background(theme.windowBackground)
+        .onChange(of: trimmedAddress) { _, next in
+            if WireGuardProfileRules.isTailnetAddress(next), !selectedWireGuard.isEmpty {
+                selectedWireGuard = ""
+            }
+        }
     }
 
     private func add() {
         let name = effectiveName
+        let wg: String? = (showWireGuardPicker && !selectedWireGuard.isEmpty) ? selectedWireGuard : nil
         connecting = true
         failure = nil
         failureDetail = nil
-        remotes.add(name: name, address: trimmedAddress) { error, detail in
+        remotes.add(name: name, address: trimmedAddress, wireguard: wg) { error, detail in
             connecting = false
             if let error {
                 failure = error

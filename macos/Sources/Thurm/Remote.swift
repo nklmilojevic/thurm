@@ -1749,14 +1749,17 @@ final class RemoteHosts: ObservableObject {
 
     // MARK: Hosts in the config
 
-    /// Adds `name` at `address`, read as `thurm remote add` reads it: over ssh once ssh logs in
-    /// there, over the tailnet once its daemon answers. `done` gets nil, or why it was not added
-    /// and, apart, what was said.
-    func add(name: String, address: String,
+    /// Adds `name` at `address`, read as `thurm remote add` reads it: over ssh (optionally through
+    /// `wireguard`) once ssh logs in there, or over the tailnet once its daemon answers. `done`
+    /// gets nil, or why it was not added and, apart, what was said.
+    func add(name: String, address: String, wireguard: String? = nil,
              done: @escaping @MainActor @Sendable (_ error: String?, _ detail: String?) -> Void) {
-        let requestJSON = JSON.encode(["op": "add", "name": name, "address": address])
+        let trimmedWG = wireguard?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wgParam = (trimmedWG?.isEmpty == false) ? trimmedWG : nil
         DispatchQueue.global(qos: .userInitiated).async {
-            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
+            let raw = thurm_remote_add_with_wireguard(name, address, wgParam)
+            let responseJSON = raw.map { String(cString: $0) }
+            if let raw { thurm_string_free(raw) }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     let r = responseJSON.flatMap(JSON.decode) as? [String: Any]
@@ -1784,15 +1787,84 @@ final class RemoteHosts: ObservableObject {
         }
     }
 
-    /// Sets `key` (`host`, `enabled`, `clipboard_read`, `forward_links`, `tailnet` or `icon`) of `host`.
+    /// Sets `key` (`host`, `enabled`, `clipboard_read`, `forward_links`, `tailnet`, `icon` or
+    /// `wireguard`) of `host`.
     func set(_ host: HostId, _ key: String, _ value: Any,
              done: @escaping @MainActor @Sendable (String?) -> Void = { _ in }) {
         edit(["op": "set", "name": host, "key": key, "value": value]) { error in
-            if error == nil, key == "host" {
+            if error == nil, key == "host" || key == "wireguard" {
                 self.reports[host] = nil
                 self.recheck(host)
             }
             done(error)
+        }
+    }
+
+    /// Creates or updates `[wireguard.<name>]` in `settings.toml` off `@MainActor`, then reloads.
+    func saveWireGuard(
+        name: String,
+        payload: [String: Any],
+        preserveExistingSecrets: Bool,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        let profileJSON = JSON.encode(payload)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let raw = thurm_wireguard_save(name, profileJSON, preserveExistingSecrets)
+            let error = raw.map { String(cString: $0) }
+            if let raw { thurm_string_free(raw) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if error == nil {
+                        SessionManager.shared.reloadConfig(notifyDaemon: false)
+                        SettingsWindow.shared.reload()
+                    }
+                    done(error)
+                }
+            }
+        }
+    }
+
+    /// Imports a `wg-quick` `.conf` file into `[wireguard.<name>]` off `@MainActor`, then reloads.
+    func importWireGuardConf(
+        name: String,
+        path: String,
+        referenceFile: Bool,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let raw = thurm_wireguard_import_conf(name, path, referenceFile)
+            let error = raw.map { String(cString: $0) }
+            if let raw { thurm_string_free(raw) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if error == nil {
+                        SessionManager.shared.reloadConfig(notifyDaemon: false)
+                        SettingsWindow.shared.reload()
+                    }
+                    done(error)
+                }
+            }
+        }
+    }
+
+    /// Removes `[wireguard.<name>]` off `@MainActor`, then reloads.
+    func removeWireGuard(
+        name: String,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let raw = thurm_wireguard_remove(name)
+            let error = raw.map { String(cString: $0) }
+            if let raw { thurm_string_free(raw) }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if error == nil {
+                        SessionManager.shared.reloadConfig(notifyDaemon: false)
+                        SettingsWindow.shared.reload()
+                    }
+                    done(error)
+                }
+            }
         }
     }
 

@@ -55,6 +55,8 @@ struct SettingItem {
     let fileValue: Any?
     /// What settings.toml itself sets (`nil` when it doesn't), populated for table items like `keybindings`.
     let overlayValue: Any?
+    /// Non-secret profile summary objects, populated for the `wireguard` setting.
+    let profiles: [[String: Any]]?
     let source: SettingSource
     let doc: String
     let options: [String]
@@ -78,6 +80,7 @@ struct SettingItem {
         defaultValue = json["default"]
         fileValue = json["file_value"] is NSNull ? nil : json["file_value"]
         overlayValue = json["overlay_value"] is NSNull ? nil : json["overlay_value"]
+        profiles = json["profiles"] as? [[String: Any]]
         source = jsonString(json["source"]).flatMap(SettingSource.init(rawValue:)) ?? .default
         doc = jsonString(json["doc"]) ?? ""
         options = (json["options"] as? [String]) ?? []
@@ -197,6 +200,11 @@ struct SettingsDocument {
 
     func setting(forKey key: String) -> SettingItem? {
         settingsByKey[key]
+    }
+
+    /// Configured `[wireguard.<name>]` tunnel profiles (redacted, never containing raw keys).
+    var wireguardProfiles: [WireGuardProfileEntry] {
+        WireGuardProfileEntry.entries(from: setting(forKey: "wireguard"), configReadOnly: configReadOnly)
     }
 
     func label(ofSection id: String) -> String {
@@ -626,13 +634,15 @@ struct RemoteHostEntry: Equatable, Identifiable {
     let forwardLinks: Bool
     /// Sidebar icon preset id or SF Symbol name (`nil` = default globe).
     let icon: String?
+    /// Named `[wireguard.<name>]` tunnel profile, when connections route over WireGuard.
+    let wireguard: String?
 
     var id: String { name }
 
     static let clipboardChoices = ["ask", "always", "never"]
 
     init(name: String, target: String, enabled: Bool = true, clipboardRead: String = "ask", tailnet: String? = nil,
-         forwardLinks: Bool = true, icon: String? = nil) {
+         forwardLinks: Bool = true, icon: String? = nil, wireguard: String? = nil) {
         self.name = name
         self.target = target
         self.enabled = enabled
@@ -640,20 +650,473 @@ struct RemoteHostEntry: Equatable, Identifiable {
         self.tailnet = tailnet
         self.forwardLinks = forwardLinks
         self.icon = icon
+        self.wireguard = wireguard
     }
 
     init?(json: [String: Any]) {
         guard let name = jsonString(json["name"]) else { return nil }
         let icon = jsonString(json["icon"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let wg = jsonString(json["wireguard"])?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.init(name: name, target: jsonString(json["host"]) ?? "", enabled: jsonBool(json["enabled"]) ?? true,
                   clipboardRead: jsonString(json["clipboard_read"]) ?? "ask", tailnet: jsonString(json["tailnet"]),
                   forwardLinks: jsonBool(json["forward_links"]) ?? true,
-                  icon: (icon?.isEmpty == false) ? icon : nil)
+                  icon: (icon?.isEmpty == false) ? icon : nil,
+                  wireguard: (wg?.isEmpty == false) ? wg : nil)
     }
 
     /// The hosts of the `remote` setting's value (none when it is unset).
     static func entries(_ value: Any?) -> [RemoteHostEntry] {
         (value as? [[String: Any]] ?? []).compactMap(RemoteHostEntry.init(json:))
+    }
+}
+
+/// Non-secret summary of a `[wireguard.<name>]` tunnel profile decoded from `SettingsDocument`.
+/// Never stores or exposes raw `private_key` or `preshared_key` material.
+struct WireGuardProfileEntry: Equatable, Identifiable, Sendable {
+    let name: String
+    let endpoint: String?
+    let serverPublicKey: String?
+    let address: String?
+    let configFile: String?
+    let privateKeyFile: String?
+    let presharedKeyFile: String?
+    let mtu: Int?
+    let persistentKeepalive: Int?
+    let allowedIPs: [String]?
+    let hasPrivateKey: Bool
+    let hasPresharedKey: Bool
+    let source: SettingSource
+    let inFile: Bool
+    let inOverlay: Bool
+    /// `true` when defined only in a read-only `config.toml` (cannot be edited/removed in place).
+    let fromReadOnlyBase: Bool
+
+    var id: String { name }
+
+    var isLinkedConfigFile: Bool {
+        configFile?.isEmpty == false
+    }
+
+    init(
+        name: String,
+        endpoint: String? = nil,
+        serverPublicKey: String? = nil,
+        address: String? = nil,
+        configFile: String? = nil,
+        privateKeyFile: String? = nil,
+        presharedKeyFile: String? = nil,
+        mtu: Int? = nil,
+        persistentKeepalive: Int? = nil,
+        allowedIPs: [String]? = nil,
+        hasPrivateKey: Bool = false,
+        hasPresharedKey: Bool = false,
+        source: SettingSource = .overlay,
+        inFile: Bool = false,
+        inOverlay: Bool = true,
+        fromReadOnlyBase: Bool = false
+    ) {
+        self.name = name
+        self.endpoint = endpoint
+        self.serverPublicKey = serverPublicKey
+        self.address = address
+        self.configFile = configFile
+        self.privateKeyFile = privateKeyFile
+        self.presharedKeyFile = presharedKeyFile
+        self.mtu = mtu
+        self.persistentKeepalive = persistentKeepalive
+        self.allowedIPs = allowedIPs
+        self.hasPrivateKey = hasPrivateKey
+        self.hasPresharedKey = hasPresharedKey
+        self.source = source
+        self.inFile = inFile
+        self.inOverlay = inOverlay
+        self.fromReadOnlyBase = fromReadOnlyBase
+    }
+
+    /// Decodes redacted WireGuard profiles from the `wireguard` setting item.
+    /// Prefers structured `profiles` metadata emitted by `thurm_settings_json()`, and falls back
+    /// cleanly to `value`/`file_value`/`overlay_value` maps. Secret values are never extracted.
+    static func entries(from item: SettingItem?, configReadOnly: Bool) -> [WireGuardProfileEntry] {
+        guard let item else { return [] }
+        if let summaries = item.profiles {
+            return summaries.compactMap { summary in
+                guard let name = jsonString(summary["name"]), !name.isEmpty else { return nil }
+                let inFile = jsonBool(summary["in_file"]) ?? false
+                let inOverlay = jsonBool(summary["in_overlay"]) ?? (jsonString(summary["source"]) == "overlay")
+                let source = jsonString(summary["source"]).flatMap(SettingSource.init(rawValue:))
+                    ?? (inOverlay ? .overlay : .file)
+                return WireGuardProfileEntry(
+                    name: name,
+                    endpoint: nonEmptyString(summary["endpoint"]),
+                    serverPublicKey: nonEmptyString(summary["server_public_key"]),
+                    address: nonEmptyString(summary["address"]) ?? nonEmptyString(summary["client_ip"]),
+                    configFile: nonEmptyString(summary["config_file"]),
+                    privateKeyFile: nonEmptyString(summary["private_key_file"]),
+                    presharedKeyFile: nonEmptyString(summary["preshared_key_file"]),
+                    mtu: jsonInt(summary["mtu"]),
+                    persistentKeepalive: jsonInt(summary["persistent_keepalive"])
+                        ?? jsonInt(summary["persistent_keepalive_secs"]),
+                    allowedIPs: nonEmptyStringList(summary["allowed_ips"]),
+                    hasPrivateKey: jsonBool(summary["has_private_key"])
+                        ?? hasKeyPresence(summary, inlineKey: "private_key", fileKey: "private_key_file"),
+                    hasPresharedKey: jsonBool(summary["has_preshared_key"])
+                        ?? hasKeyPresence(summary, inlineKey: "preshared_key", fileKey: "preshared_key_file"),
+                    source: source,
+                    inFile: inFile,
+                    inOverlay: inOverlay,
+                    fromReadOnlyBase: inFile && !inOverlay && configReadOnly
+                )
+            }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        }
+
+        guard let valueMap = item.value as? [String: Any] else { return [] }
+        let fileMap = item.fileValue as? [String: Any] ?? [:]
+        let overlayMap = item.overlayValue as? [String: Any] ?? [:]
+
+        return valueMap.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }.compactMap { name in
+            guard let raw = valueMap[name] as? [String: Any] else { return nil }
+            let inFile = fileMap[name] != nil
+            let inOverlay = overlayMap[name] != nil || (!inFile && item.source == .overlay)
+            let source: SettingSource = inOverlay ? .overlay : (inFile ? .file : item.source)
+            return WireGuardProfileEntry(
+                name: name,
+                endpoint: nonEmptyString(raw["endpoint"]),
+                serverPublicKey: nonEmptyString(raw["server_public_key"]),
+                address: nonEmptyString(raw["address"]) ?? nonEmptyString(raw["client_ip"]),
+                configFile: nonEmptyString(raw["config_file"]),
+                privateKeyFile: nonEmptyString(raw["private_key_file"]),
+                presharedKeyFile: nonEmptyString(raw["preshared_key_file"]),
+                mtu: jsonInt(raw["mtu"]),
+                persistentKeepalive: jsonInt(raw["persistent_keepalive"])
+                    ?? jsonInt(raw["persistent_keepalive_secs"]),
+                allowedIPs: nonEmptyStringList(raw["allowed_ips"]),
+                hasPrivateKey: hasKeyPresence(raw, inlineKey: "private_key", fileKey: "private_key_file"),
+                hasPresharedKey: hasKeyPresence(raw, inlineKey: "preshared_key", fileKey: "preshared_key_file"),
+                source: source,
+                inFile: inFile,
+                inOverlay: inOverlay,
+                fromReadOnlyBase: inFile && !inOverlay && configReadOnly
+            )
+        }
+    }
+
+    private static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let s = jsonString(raw)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return nil
+        }
+        return s
+    }
+
+    private static func nonEmptyStringList(_ raw: Any?) -> [String]? {
+        guard let list = raw as? [Any] else { return nil }
+        let items = list.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return items.isEmpty ? nil : items
+    }
+
+    private static func hasKeyPresence(_ dict: [String: Any], inlineKey: String, fileKey: String) -> Bool {
+        if let inline = dict[inlineKey], !(inline is NSNull) {
+            if let s = inline as? String {
+                if !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
+            } else {
+                return true
+            }
+        }
+        return nonEmptyString(dict[fileKey]) != nil
+    }
+}
+
+/// Pure validation, naming, payload-building, and guard rules for WireGuard tunnels in Settings.
+enum WireGuardProfileRules {
+    static let redactedSentinel = "[REDACTED]"
+    static let minMTU = 1280
+    static let maxMTU = 1420
+
+    /// Suggests a valid `[wireguard.<name>]` identifier from a `.conf` filename or path.
+    static func suggestName(fromConfFilename filename: String) -> String {
+        let base = URL(fileURLWithPath: filename).lastPathComponent
+        let stem: String
+        if base.lowercased().hasSuffix(".conf") {
+            stem = String(base.dropLast(5))
+        } else {
+            stem = base
+        }
+        var out = ""
+        var prevDash = false
+        for scalar in stem.unicodeScalars {
+            let v = scalar.value
+            let isLower = v >= 0x61 && v <= 0x7A
+            let isUpper = v >= 0x41 && v <= 0x5A
+            let isDigit = v >= 0x30 && v <= 0x39
+            if isLower || isDigit {
+                out.append(Character(scalar))
+                prevDash = false
+            } else if isUpper {
+                if let lowered = UnicodeScalar(v + 32) {
+                    out.append(Character(lowered))
+                }
+                prevDash = false
+            } else if scalar == "_" {
+                out.append("_")
+                prevDash = false
+            } else if scalar == "-" || scalar == " " || scalar == "." {
+                if !out.isEmpty && !prevDash {
+                    out.append("-")
+                    prevDash = true
+                }
+            }
+        }
+        while out.hasPrefix("-") || out.hasPrefix("_") { out.removeFirst() }
+        while out.hasSuffix("-") || out.hasSuffix("_") { out.removeLast() }
+        return String(out.prefix(32))
+    }
+
+    /// Suggests a non-colliding tunnel name from `filename`, appending `-2`, `-3`, ... if needed.
+    static func uniqueSuggestedName(fromConfFilename filename: String, existing: Set<String>) -> String {
+        let base = suggestName(fromConfFilename: filename)
+        guard !base.isEmpty else { return "" }
+        if !existing.contains(base) { return base }
+        for n in 2...99 {
+            let suffix = "-\(n)"
+            let trimmedBase = String(base.prefix(32 - suffix.count))
+            let candidate = trimmedBase + suffix
+            if !existing.contains(candidate) {
+                return candidate
+            }
+        }
+        return base
+    }
+
+    /// Validates a `[wireguard.<name>]` profile name (`1..=32` ASCII letters, digits, `-`, `_`).
+    static func validateName(_ name: String) -> String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.unicodeScalars.count <= 32 else {
+            return "Tunnel name must be 1–32 characters."
+        }
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || scalar == "-"
+                || scalar == "_"
+            if !ok {
+                return "Tunnel name may only contain letters, digits, '-' and '_'."
+            }
+        }
+        return nil
+    }
+
+    /// Validates a standard base64 32-byte non-zero WireGuard key without echoing key bytes.
+    static func validateBase64Key32(_ raw: String, label: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == redactedSentinel {
+            return "\(label) cannot be the redacted placeholder."
+        }
+        guard trimmed.utf8.count == 44, trimmed.hasSuffix("="),
+              let data = Data(base64Encoded: trimmed), data.count == 32
+        else {
+            return "\(label) must be a 44-character standard base64 32-byte key."
+        }
+        if data.allSatisfy({ $0 == 0 }) {
+            return "\(label) must not be all zeros."
+        }
+        return nil
+    }
+
+    /// Validates an Add/Edit WireGuard tunnel form draft before submitting to Rust.
+    static func validateDraft(
+        name: String,
+        isEditing: Bool,
+        configFile: String,
+        endpoint: String,
+        serverPublicKey: String,
+        address: String,
+        privateKey: String,
+        presharedKey: String,
+        allowedIPs: String,
+        mtu: String,
+        persistentKeepalive: String
+    ) -> String? {
+        if let err = validateName(name) { return err }
+        let trimmedConfigFile = configFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPub = serverPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPriv = privateKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPsk = presharedKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAllowed = allowedIPs.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedMTU = mtu.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKeepalive = persistentKeepalive.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if trimmedConfigFile.isEmpty {
+            if trimmedEndpoint.isEmpty { return "Endpoint is required (for example, vpn.example.com:51820)." }
+            if trimmedPub.isEmpty { return "Server public key is required." }
+            if trimmedAddress.isEmpty { return "Client address is required (for example, 10.0.10.2/24)." }
+            if !isEditing && trimmedPriv.isEmpty {
+                return "Private key is required."
+            }
+        }
+        if !trimmedEndpoint.isEmpty, !looksLikeEndpoint(trimmedEndpoint) {
+            return "Endpoint must be host:port, IPv4:port, or [IPv6]:port with a non-zero port."
+        }
+        if !trimmedPub.isEmpty, let err = validateBase64Key32(trimmedPub, label: "Server public key") {
+            return err
+        }
+        if !trimmedPriv.isEmpty, let err = validateBase64Key32(trimmedPriv, label: "Private key") {
+            return err
+        }
+        if !trimmedPsk.isEmpty, let err = validateBase64Key32(trimmedPsk, label: "Preshared key") {
+            return err
+        }
+        if !trimmedAddress.isEmpty {
+            let parts = trimmedAddress.split(separator: ",", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.isEmpty || parts.contains(where: { $0.isEmpty || !$0.contains("/") }) {
+                return "Client address must be one or more CIDRs (for example, 10.0.10.2/24)."
+            }
+        }
+        if !trimmedAllowed.isEmpty {
+            let parts = trimmedAllowed.split(separator: ",", omittingEmptySubsequences: false)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.contains(where: { $0.isEmpty || !$0.contains("/") }) {
+                return "Allowed IPs must be comma-separated CIDRs (for example, 10.0.10.0/24, fd00::/64)."
+            }
+        }
+        if !trimmedMTU.isEmpty {
+            guard let parsed = Int(trimmedMTU), (minMTU...maxMTU).contains(parsed) else {
+                return "MTU must be between \(minMTU) and \(maxMTU)."
+            }
+        }
+        if !trimmedKeepalive.isEmpty {
+            guard let parsed = Int(trimmedKeepalive), (0...65535).contains(parsed) else {
+                return "Persistent keepalive must be 0 (off) to 65535 seconds."
+            }
+        }
+        return nil
+    }
+
+    /// Builds the JSON payload passed to `thurm_wireguard_save`. Never populates `[REDACTED]` as a key.
+    static func buildSavePayload(
+        isEditing: Bool,
+        configFile: String,
+        endpoint: String,
+        serverPublicKey: String,
+        address: String,
+        privateKey: String,
+        presharedKey: String,
+        clearPresharedKey: Bool,
+        allowedIPs: String,
+        mtu: String,
+        persistentKeepalive: String
+    ) -> [String: Any] {
+        var payload: [String: Any] = [:]
+        let cf = configFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cf.isEmpty { payload["config_file"] = cf }
+        let ep = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ep.isEmpty { payload["endpoint"] = ep }
+        let pub = serverPublicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !pub.isEmpty { payload["server_public_key"] = pub }
+        let addr = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !addr.isEmpty { payload["address"] = addr }
+
+        let priv = privateKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !priv.isEmpty && priv != redactedSentinel {
+            payload["private_key"] = priv
+        }
+
+        if clearPresharedKey && isEditing {
+            payload["clear_preshared_key"] = true
+        } else {
+            let psk = presharedKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !psk.isEmpty && psk != redactedSentinel {
+                payload["preshared_key"] = psk
+            }
+        }
+
+        let ips = SettingList.parse(allowedIPs)
+        if !ips.isEmpty { payload["allowed_ips"] = ips }
+
+        if let parsedMTU = Int(mtu.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            payload["mtu"] = parsedMTU
+        }
+        if let parsedKA = Int(persistentKeepalive.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            payload["persistent_keepalive_secs"] = parsedKA
+        }
+        return payload
+    }
+
+    /// Names of remote hosts currently referencing `profileName`.
+    static func referencingHosts(for profileName: String, in hosts: [RemoteHostEntry]) -> [String] {
+        hosts.filter { $0.wireguard == profileName }.map(\.name)
+    }
+
+    /// Reason editing is disabled for `profile`, or `nil` when editing is allowed.
+    static func editDisabledReason(profile: WireGuardProfileEntry) -> String? {
+        if profile.fromReadOnlyBase {
+            return "Defined in read-only config.toml; edit it there."
+        }
+        return nil
+    }
+
+    /// Reason deleting is disabled for `profile`, or `nil` when deleting is allowed.
+    static func deleteDisabledReason(profile: WireGuardProfileEntry, referencingHosts: [String]) -> String? {
+        if !referencingHosts.isEmpty {
+            let list = referencingHosts.joined(separator: ", ")
+            let noun = referencingHosts.count == 1 ? "remote host" : "remote hosts"
+            return "Used by \(noun) \(list). Unassign WireGuard in Host Details before removing."
+        }
+        if profile.fromReadOnlyBase {
+            return "Defined in read-only config.toml; remove it there."
+        }
+        return nil
+    }
+
+    /// Whether `address` will be parsed as a Tailnet target (which cannot combine with WireGuard).
+    static func isTailnetAddress(_ address: String) -> Bool {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("wss://") || lower.hasPrefix("ws://") { return true }
+        if lower.hasPrefix("ssh://") || trimmed.contains("@") || trimmed.contains("://") { return false }
+        let hostPart: String
+        if let colon = lower.firstIndex(of: ":"), !lower[lower.index(after: colon)...].contains(":") {
+            hostPart = String(lower[..<colon])
+        } else {
+            hostPart = lower
+        }
+        return hostPart.trimmingCharacters(in: CharacterSet(charactersIn: ".")).hasSuffix(".ts.net")
+    }
+
+    /// Compact row subtitle for Settings › Remotes › WireGuard.
+    static func subtitle(for profile: WireGuardProfileEntry) -> String {
+        if let cf = profile.configFile, !cf.isEmpty {
+            if let ep = profile.endpoint, !ep.isEmpty {
+                return "\(cf) \u{00B7} \(ep)"
+            }
+            return cf
+        }
+        let parts = [profile.endpoint, profile.address].compactMap { $0 }.filter { !$0.isEmpty }
+        return parts.joined(separator: " \u{00B7} ")
+    }
+
+    private static func looksLikeEndpoint(_ s: String) -> Bool {
+        if s.hasPrefix("[") {
+            guard let close = s.firstIndex(of: "]") else { return false }
+            let after = s[s.index(after: close)...]
+            guard after.hasPrefix(":"), let port = Int(after.dropFirst()), (1...65535).contains(port) else {
+                return false
+            }
+            return close > s.index(after: s.startIndex)
+        }
+        guard let colon = s.lastIndex(of: ":") else { return false }
+        let host = s[..<colon]
+        let portStr = s[s.index(after: colon)...]
+        guard !host.isEmpty, !host.contains(":"), let port = Int(portStr), (1...65535).contains(port) else {
+            return false
+        }
+        return true
     }
 }
 
