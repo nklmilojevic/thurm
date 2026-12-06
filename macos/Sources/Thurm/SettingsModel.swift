@@ -487,36 +487,24 @@ struct RemoteHostEntry: Equatable, Identifiable {
     }
 }
 
-/// Formats scalar `SettingItem` values as TOML literals accepted by `Request::SetSetting`.
-enum SettingsTOMLFormat {
-    static func stringLiteral(_ value: String) -> String {
-        var out = "\""
-        for scalar in value.unicodeScalars {
-            switch scalar {
-            case "\"": out += "\\\""
-            case "\\": out += "\\\\"
-            case "\n": out += "\\n"
-            case "\r": out += "\\r"
-            case "\t": out += "\\t"
-            case _ where scalar.value < 0x20 || scalar.value == 0x7F:
-                out += String(format: "\\u%04X", scalar.value)
-            default:
-                out.unicodeScalars.append(scalar)
-            }
-        }
-        out += "\""
-        return out
-    }
+/// Typed setting value carried by Command Palette actions so toggles/enums work identically on
+/// writable configs, read-only Nix/Home-Manager configs, and 3-part keys via `thurm_settings_set`.
+enum SettingPaletteValue: Equatable {
+    case bool(Bool)
+    case string(String)
 
-    static func boolLiteral(_ value: Bool) -> String {
-        value ? "true" : "false"
+    var anyValue: Any {
+        switch self {
+        case .bool(let v): return v
+        case .string(let v): return v
+        }
     }
 }
 
 /// Pure descriptor generated from `SettingsDocument` for Command Palette unified settings actions.
 struct SettingsPaletteActionDescriptor: Equatable {
     enum Operation: Equatable {
-        case setTOML(key: String, tomlValue: String)
+        case setValue(key: String, value: SettingPaletteValue)
         case openInSettings(key: String)
     }
 
@@ -551,7 +539,7 @@ enum SettingsPaletteActions {
                     detail: detail,
                     searchText: "Setting \(displayLabel) \(baseSearch) toggle \(current ? "off disable" : "on enable")",
                     shortcut: current ? "On" : "Off",
-                    operation: .setTOML(key: item.key, tomlValue: SettingsTOMLFormat.boolLiteral(next))
+                    operation: .setValue(key: item.key, value: .bool(next))
                 ))
 
             case .enum where !item.options.isEmpty:
@@ -567,7 +555,7 @@ enum SettingsPaletteActions {
                     detail: "Setting \u{00B7} \(sectionLabel)",
                     searchText: "Setting \(displayLabel) \(baseSearch) \(current) \(next) cycle",
                     shortcut: currentTitle,
-                    operation: .setTOML(key: item.key, tomlValue: SettingsTOMLFormat.stringLiteral(next))
+                    operation: .setValue(key: item.key, value: .string(next))
                 ))
                 for option in item.options {
                     let optionTitle = SettingText.optionTitle(option)
@@ -578,7 +566,7 @@ enum SettingsPaletteActions {
                         detail: "Setting \u{00B7} \(sectionLabel)",
                         searchText: "Setting \(displayLabel) \(optionTitle) \(option) \(baseSearch)",
                         shortcut: option == current ? "current" : "",
-                        operation: .setTOML(key: item.key, tomlValue: SettingsTOMLFormat.stringLiteral(option))
+                        operation: .setValue(key: item.key, value: .string(option))
                     ))
                 }
 

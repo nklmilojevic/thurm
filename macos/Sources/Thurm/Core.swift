@@ -919,6 +919,13 @@ final class Core {
         return String(cString: raw)
     }
 
+    /// Pure read-only lookup of a named or custom theme's resolved JSON without mutating preview state.
+    func themeJSON(_ name: String) -> String? {
+        guard let raw = thurm_theme_json(name) else { return nil }
+        defer { thurm_string_free(raw) }
+        return String(cString: raw)
+    }
+
     /// Shows every pane in an in-memory `Theme` without writing to disk (`nil` restores the
     /// configured theme). Returns the theme JSON now shown.
     func previewCustomTheme(_ theme: Theme?) -> String? {

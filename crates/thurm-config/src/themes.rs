@@ -333,11 +333,12 @@ pub fn load_theme(name: &str) -> Result<Theme, String> {
 }
 
 pub const MAX_CUSTOM_THEME_NAME_LEN: usize = 64;
+pub const MAX_CUSTOM_THEMES: usize = 512;
 #[cfg(unix)]
 const MAX_THEME_FILE_BYTES: usize = 256 * 1024;
 
 /// Strictly validates a custom theme name: non-empty, `<= 64` chars, `[A-Za-z0-9 _.-]`,
-/// must not start with `.`, and must not contain `/`, `\`, `..`, NUL, or control characters.
+/// must not start or end with `.`, and must not contain `/`, `\`, `..`, NUL, or control characters.
 pub fn validate_custom_theme_name(name: &str) -> Result<&str, String> {
     if name.is_empty() || name.trim().is_empty() {
         return Err("theme name cannot be empty".into());
@@ -352,6 +353,9 @@ pub fn validate_custom_theme_name(name: &str) -> Result<&str, String> {
     }
     if name.starts_with('.') {
         return Err("theme name must not start with '.'".into());
+    }
+    if name.ends_with('.') {
+        return Err("theme name must not end with '.'".into());
     }
     if name.contains("..") {
         return Err("theme name must not contain '..'".into());
@@ -420,16 +424,35 @@ pub fn load_custom_theme_in(dir: &Path, name: &str) -> Result<Theme, String> {
     let name = validate_custom_theme_name(name)?;
     let file_name = format!("{name}.toml");
     let text = read_theme_file_nofollow(dir, &file_name)?;
-    Theme::parse_toml_or_collection(&text, name)
+    let mut theme = Theme::parse_toml_or_collection(&text, name)?;
+    theme.name = name.to_owned();
+    Ok(theme)
 }
 
-/// Custom themes saved in `dir` (`*.toml` regular non-symlink files with valid names).
+/// Custom themes saved in `dir` (`*.toml` regular non-symlink files with valid names), bounded
+/// to `MAX_CUSTOM_THEMES` entries and rejecting symlinked `dir`.
 pub fn custom_themes_in(dir: &Path) -> Vec<Theme> {
+    #[cfg(unix)]
+    let dir_fd = match open_dir_nofollow(dir) {
+        Ok(fd) => fd,
+        Err(_) => return Vec::new(),
+    };
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(dir)
+        .map(|m| m.file_type().is_symlink() || !m.is_dir())
+        .unwrap_or(true)
+    {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut out = Vec::new();
-    for entry in entries.flatten() {
+    let max_scanned = MAX_CUSTOM_THEMES.saturating_mul(8);
+    for (scanned, entry) in entries.flatten().enumerate() {
+        if scanned >= max_scanned || out.len() >= MAX_CUSTOM_THEMES {
+            break;
+        }
         let Ok(ft) = entry.file_type() else {
             continue;
         };
@@ -446,7 +469,13 @@ pub fn custom_themes_in(dir: &Path) -> Vec<Theme> {
         if validate_custom_theme_name(stem).is_err() {
             continue;
         }
-        if let Ok(mut theme) = load_custom_theme_in(dir, stem) {
+        #[cfg(unix)]
+        let parsed = read_theme_file_nofollow_at(dir_fd.0, &dir.join(fname), fname)
+            .and_then(|text| Theme::parse_toml_or_collection(&text, stem));
+        #[cfg(not(unix))]
+        let parsed = read_theme_file_nofollow(dir, fname)
+            .and_then(|text| Theme::parse_toml_or_collection(&text, stem));
+        if let Ok(mut theme) = parsed {
             theme.name = stem.to_owned();
             out.push(theme);
         }
@@ -493,7 +522,6 @@ fn open_dir_nofollow(dir: &Path) -> Result<OwnedFd, String> {
 fn write_theme_file_atomic(dir: &Path, file_name: &str, contents: &[u8]) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::fs::DirBuilderExt;
-    use std::os::unix::fs::PermissionsExt;
 
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
@@ -513,10 +541,16 @@ fn write_theme_file_atomic(dir: &Path, file_name: &str, contents: &[u8]) -> Resu
         }
         Err(e) => return Err(format!("{}: {e}", dir.display())),
     }
-    // Enforce 0o700 on themes directory.
-    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
 
     let dir_fd = open_dir_nofollow(dir)?;
+    if unsafe { libc::fchmod(dir_fd.0, 0o700 as libc::mode_t) } != 0 {
+        return Err(format!(
+            "{}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(".{file_name}.tmp.{}-{seq}", std::process::id());
@@ -528,7 +562,7 @@ fn write_theme_file_atomic(dir: &Path, file_name: &str, contents: &[u8]) -> Resu
             dir_fd.0,
             c_tmp.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600,
+            0o600 as libc::c_uint,
         )
     };
     if tmp_fd < 0 {
@@ -541,6 +575,9 @@ fn write_theme_file_atomic(dir: &Path, file_name: &str, contents: &[u8]) -> Resu
 
     let write_res = (|| -> std::io::Result<()> {
         let mut guard = OwnedFd(tmp_fd);
+        if unsafe { libc::fchmod(guard.0, 0o600 as libc::mode_t) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         let mut written = 0usize;
         while written < contents.len() {
             let n = unsafe {
@@ -556,6 +593,12 @@ fn write_theme_file_atomic(dir: &Path, file_name: &str, contents: &[u8]) -> Resu
                     continue;
                 }
                 return Err(err);
+            }
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write returned 0 bytes",
+                ));
             }
             written += n as usize;
         }
@@ -583,30 +626,39 @@ fn write_theme_file_atomic(dir: &Path, file_name: &str, contents: &[u8]) -> Resu
 
 #[cfg(unix)]
 fn read_theme_file_nofollow(dir: &Path, file_name: &str) -> Result<String, String> {
+    let dir_fd = open_dir_nofollow(dir)?;
+    read_theme_file_nofollow_at(dir_fd.0, &dir.join(file_name), file_name)
+}
+
+#[cfg(unix)]
+fn read_theme_file_nofollow_at(
+    dir_fd: libc::c_int,
+    display_path: &Path,
+    file_name: &str,
+) -> Result<String, String> {
     use std::ffi::CString;
     use std::io::Read;
     use std::os::unix::io::FromRawFd;
 
-    let dir_fd = open_dir_nofollow(dir)?;
     let c_name = CString::new(file_name.as_bytes()).map_err(|_| "invalid theme file name".to_owned())?;
     let fd = unsafe {
         libc::openat(
-            dir_fd.0,
+            dir_fd,
             c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
         return Err(format!(
             "{}: {}",
-            dir.join(file_name).display(),
+            display_path.display(),
             std::io::Error::last_os_error()
         ));
     }
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
-        return Err(format!("{}: not a regular file", dir.join(file_name).display()));
+        return Err(format!("{}: not a regular file", display_path.display()));
     }
     if meta.len() > MAX_THEME_FILE_BYTES as u64 {
         return Err("theme file exceeds size limit".into());
@@ -758,6 +810,7 @@ mod tests {
             " leading",
             "trailing ",
             ".hidden",
+            "trailing.",
             "..",
             "../evil",
             "a/../b",
@@ -825,10 +878,33 @@ mod tests {
                 .all(|t| t.name != "symlinked")
         );
 
-        // Reject symlinked themes directory.
+        // Reject symlinked themes directory across save, load, and listing.
         let sym_dir = dir.join("sym_themes");
         std::os::unix::fs::symlink(&themes_dir, &sym_dir).unwrap();
         assert!(save_custom_theme_in(&sym_dir, &theme).is_err());
+        assert!(load_custom_theme_in(&sym_dir, "My Custom Theme").is_err());
+        assert!(custom_themes_in(&sym_dir).is_empty());
+
+        // Reject FIFO (named pipe) without blocking.
+        let fifo_path = themes_dir.join("fifo-theme.toml");
+        let c_fifo = std::ffi::CString::new(fifo_path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(load_custom_theme_in(&themes_dir, "fifo-theme").is_err());
+        assert!(
+            custom_themes_in(&themes_dir)
+                .iter()
+                .all(|t| t.name != "fifo-theme")
+        );
+        let _ = std::fs::remove_file(&fifo_path);
+
+        // Enforce MAX_CUSTOM_THEMES cap.
+        let cap_dir = dir.join("capped_themes");
+        std::fs::create_dir_all(&cap_dir).unwrap();
+        let sample_toml = format_theme_toml(&theme).unwrap();
+        for i in 0..(MAX_CUSTOM_THEMES + 10) {
+            std::fs::write(cap_dir.join(format!("theme-{i:04}.toml")), &sample_toml).unwrap();
+        }
+        assert_eq!(custom_themes_in(&cap_dir).len(), MAX_CUSTOM_THEMES);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

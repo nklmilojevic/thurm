@@ -87,6 +87,8 @@ struct FocusFollowsMouseInput: Equatable {
     var appIsActive: Bool
     var windowIsKey: Bool
     var hasModalWindow: Bool
+    var hasAttachedSheet: Bool
+    var isTextInputFirstResponder: Bool
     var isMenuTracking: Bool
     var hasPressedMouseButtons: Bool
     var isInteractivelyResizing: Bool
@@ -102,6 +104,8 @@ enum FocusFollowsMousePolicy {
             && input.appIsActive
             && input.windowIsKey
             && !input.hasModalWindow
+            && !input.hasAttachedSheet
+            && !input.isTextInputFirstResponder
             && !input.isMenuTracking
             && !input.hasPressedMouseButtons
             && !input.isInteractivelyResizing

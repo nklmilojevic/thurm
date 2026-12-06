@@ -70,10 +70,27 @@ enum TerminalAnchorLayout {
         cells: [thurm_cell],
         rowClusters: [[Int: String]],
         cols: Int,
-        rows: Int
+        rows: Int,
+        images: [thurm_image_placement] = [],
+        cellHeight: Int = 0
     ) -> Int {
         guard cols > 0, rows > 0, cells.count >= cols * rows else { return -1 }
-        for r in stride(from: rows - 1, through: 0, by: -1) {
+        var maxRow = -1
+        for placement in images {
+            let startRow = Int(placement.row)
+            guard startRow < rows else { continue }
+            let spanRows: Int
+            if placement.rows > 0 {
+                spanRows = Int(placement.rows)
+            } else if placement.dst_h > 0, cellHeight > 0 {
+                spanRows = max(1, Int(ceil(Float(placement.dst_h) / Float(cellHeight))))
+            } else {
+                spanRows = 1
+            }
+            maxRow = max(maxRow, min(rows - 1, max(0, startRow) + max(1, spanRows) - 1))
+        }
+        let lowerBound = max(0, maxRow + 1)
+        for r in stride(from: rows - 1, through: lowerBound, by: -1) {
             let base = r * cols
             let clusters = r < rowClusters.count ? rowClusters[r] : [:]
             if !clusters.isEmpty { return r }
@@ -89,7 +106,7 @@ enum TerminalAnchorLayout {
                 }
             }
         }
-        return -1
+        return maxRow
     }
 
     static func emptyTopRows(
@@ -101,12 +118,21 @@ enum TerminalAnchorLayout {
         rows: Int,
         cursorRow: Int,
         cells: [thurm_cell],
-        rowClusters: [[Int: String]]
+        rowClusters: [[Int: String]],
+        images: [thurm_image_placement] = [],
+        cellHeight: Int = 0
     ) -> Int {
         guard rows > 0, isActive(anchorBottom: anchorBottom, modes: modes, displayOffset: displayOffset, scrollY: scrollY) else {
             return 0
         }
-        let lastRow = lastNonEmptyRow(cells: cells, rowClusters: rowClusters, cols: cols, rows: rows)
+        let lastRow = lastNonEmptyRow(
+            cells: cells,
+            rowClusters: rowClusters,
+            cols: cols,
+            rows: rows,
+            images: images,
+            cellHeight: cellHeight
+        )
         let cursorBound = max(0, min(rows, cursorRow + 1))
         let contentBound = max(0, min(rows, lastRow + 1))
         let usedRows = max(1, max(cursorBound, contentBound))
@@ -123,7 +149,8 @@ enum TerminalAnchorLayout {
         cursorRow: Int,
         cellHeight: Int,
         cells: [thurm_cell],
-        rowClusters: [[Int: String]]
+        rowClusters: [[Int: String]],
+        images: [thurm_image_placement] = []
     ) -> Int {
         guard cellHeight > 0 else { return 0 }
         let empty = emptyTopRows(
@@ -135,7 +162,9 @@ enum TerminalAnchorLayout {
             rows: rows,
             cursorRow: cursorRow,
             cells: cells,
-            rowClusters: rowClusters
+            rowClusters: rowClusters,
+            images: images,
+            cellHeight: cellHeight
         )
         return empty * cellHeight
     }
@@ -2132,6 +2161,7 @@ final class TerminalRenderer: MacOSMainActor {
     }
 
     private var paddingBackgrounds: [QuadInstance] = []
+    var paddingBackgroundRectsForTesting: [SIMD4<Float>] { paddingBackgrounds.map(\.rect) }
     private var backgrounds: [QuadInstance] = []
     private var selectionQuads: [QuadInstance] = []
     private var cursorUnder: [QuadInstance] = []
@@ -2581,12 +2611,13 @@ final class TerminalRenderer: MacOSMainActor {
                                       gridHeight: snapshot.valid ? snapshot.rows * p.shaper.cellHeight : 0)
         let bandRect: MTLScissorRect
         if let band = activeBand {
+            let bandAnchorY = Int(anchorOffsetY(p).rounded())
             bandRect = Self.bandScissorRect(viewportWidth: p.viewportWidth,
                                             viewportHeight: p.viewportHeight,
                                             drawableWidth: targetWidth,
                                             drawableHeight: targetHeight,
                                             padX: p.padX,
-                                            padY: p.padY,
+                                            padY: p.padY + bandAnchorY,
                                             cellWidth: p.shaper.cellWidth,
                                             cellHeight: p.shaper.cellHeight,
                                             leftCol: band.leftCol,
@@ -2771,7 +2802,8 @@ final class TerminalRenderer: MacOSMainActor {
             cursorRow: Int(snapshot.info.cursor_row),
             cellHeight: cellHeight,
             cells: snapshot.cells,
-            rowClusters: snapshot.rowClusters
+            rowClusters: snapshot.rowClusters,
+            images: snapshot.images
         )
     }
 
@@ -3566,7 +3598,7 @@ final class TerminalRenderer: MacOSMainActor {
 
         if Self.shouldExtendPadding(mode: p.paddingExtend, modes: info.modes, valid: true) {
             buildPaddingQuads(p, info: info, cols: cols, rows: rows,
-                              fcw: fcw, fch: fch, padX: padX, padY: padY + anchorY)
+                              fcw: fcw, fch: fch, padX: padX, padY: padY, anchorY: anchorY)
         }
 
         if anySelected {
@@ -3638,14 +3670,17 @@ final class TerminalRenderer: MacOSMainActor {
 
     private func buildPaddingQuads(_ p: RenderParams, info: thurm_grid_info,
                                    cols: Int, rows: Int, fcw: Float, fch: Float,
-                                   padX: Float, padY: Float) {
+                                   padX: Float, padY: Float, anchorY: Float = 0) {
         let vw = Float(p.viewportWidth)
         let vh = Float(p.viewportHeight)
         guard vw > 0, vh > 0, cols > 0, rows > 0 else { return }
         let gridX0 = padX
         let gridX1 = padX + Float(cols) * fcw
-        let gridY0 = padY
-        let gridY1 = padY + Float(rows) * fch
+        let gridY0 = padY + anchorY
+        let emptyTopRows = anchorY > 0 ? max(0, min(rows - 1, Int((anchorY / max(1, fch)).rounded()))) : 0
+        let visibleRows = max(1, rows - emptyTopRows)
+        let bottomRowIndex = visibleRows - 1
+        let bottomEdgeY = padY + Float(rows) * fch
         let usePeek = p.scrollY > 0 && snapshot.peekCells.count == cols
 
         func appendClamped(_ x: Float, _ y: Float, _ w: Float, _ h: Float, color: UInt32) {
@@ -3680,14 +3715,15 @@ final class TerminalRenderer: MacOSMainActor {
 
         let topCells = usePeek ? snapshot.peekCells : snapshot.cells
 
-        // Top band (above row 0, or peekCells while smooth scrolling).
-        if gridY0 > 0 {
+        // Top band (above row 0, or peekCells while smooth scrolling). Do not paint row 0 across
+        // empty space created above bottom-anchored content.
+        if anchorY <= 0, gridY0 > 0 {
             emitHorizontalBand(y: 0, height: gridY0, cells: topCells, offset: 0)
         }
 
-        // Bottom band (below row rows - 1).
-        if gridY1 < vh {
-            emitHorizontalBand(y: gridY1, height: vh - gridY1, cells: snapshot.cells, offset: (rows - 1) * cols)
+        // Bottom band (below the last visible row).
+        if bottomEdgeY < vh {
+            emitHorizontalBand(y: bottomEdgeY, height: vh - bottomEdgeY, cells: snapshot.cells, offset: bottomRowIndex * cols)
         }
 
         // Left and right edge bands (merging vertical runs of the same edge color).
@@ -3696,7 +3732,7 @@ final class TerminalRenderer: MacOSMainActor {
             var runStart = -1
             var runColor: UInt32 = 0
             let yClampMin = p.scrollY > 0 ? max(0, gridY0) : gridY0
-            let yClampMax = p.scrollY > 0 ? min(vh, gridY1) : gridY1
+            let yClampMax = p.scrollY > 0 ? min(vh, bottomEdgeY) : bottomEdgeY
             if usePeek,
                let color = resolvedCellBackground(in: snapshot.peekCells, offset: 0, col: col, info: info) {
                 let py0 = max(yClampMin, gridY0 - fch + p.scrollY)
@@ -3705,8 +3741,8 @@ final class TerminalRenderer: MacOSMainActor {
                     appendClamped(bandX, py0, bandW, py1 - py0, color: color)
                 }
             }
-            for r in 0...rows {
-                let color: UInt32? = r < rows
+            for r in 0...visibleRows {
+                let color: UInt32? = r < visibleRows
                     ? resolvedCellBackground(in: snapshot.cells, offset: r * cols, col: col, info: info)
                     : nil
                 if let color, runStart >= 0, color == runColor { continue }
@@ -3729,7 +3765,7 @@ final class TerminalRenderer: MacOSMainActor {
         if gridX1 < vw { emitVerticalEdge(col: cols - 1, bandX: gridX1, bandW: vw - gridX1) }
 
         // Corner bands.
-        if gridY0 > 0 {
+        if anchorY <= 0, gridY0 > 0 {
             if gridX0 > 0, let c = resolvedCellBackground(in: topCells, offset: 0, col: 0, info: info) {
                 appendClamped(0, 0, gridX0, gridY0, color: c)
             }
@@ -3737,13 +3773,13 @@ final class TerminalRenderer: MacOSMainActor {
                 appendClamped(gridX1, 0, vw - gridX1, gridY0, color: c)
             }
         }
-        if gridY1 < vh {
-            let base = (rows - 1) * cols
+        if bottomEdgeY < vh {
+            let base = bottomRowIndex * cols
             if gridX0 > 0, let c = resolvedCellBackground(in: snapshot.cells, offset: base, col: 0, info: info) {
-                appendClamped(0, gridY1, gridX0, vh - gridY1, color: c)
+                appendClamped(0, bottomEdgeY, gridX0, vh - bottomEdgeY, color: c)
             }
             if gridX1 < vw, let c = resolvedCellBackground(in: snapshot.cells, offset: base, col: cols - 1, info: info) {
-                appendClamped(gridX1, gridY1, vw - gridX1, vh - gridY1, color: c)
+                appendClamped(gridX1, bottomEdgeY, vw - gridX1, vh - bottomEdgeY, color: c)
             }
         }
     }
@@ -4091,6 +4127,7 @@ final class TerminalRenderer: MacOSMainActor {
         // Everything placed this draw is in use before any texture is admitted, so making room
         // for one never evicts another shown in the same frame.
         imageCache.touch(owner: ownerID, images: snapshot.images.map(\.image), now: now)
+        let anchorY = anchorOffsetY(p)
         for placement in snapshot.images {
             let cached: ImageTextureCache.CachedImage
             switch imageEntry(for: placement.image, pane: p.pane, device: device, now: now) {
@@ -4126,7 +4163,6 @@ final class TerminalRenderer: MacOSMainActor {
                 return row >= band.topRow && row < band.bottomRow
                     && col >= band.leftCol && col < band.rightCol
             } ?? false
-            let anchorY = anchorOffsetY(p)
             let x = Float(p.padX) + Float(placement.col) * cw + Float(placement.x_offset)
             let y = Float(p.padY) + Float(placement.row) * ch + Float(placement.y_offset)
                 + p.scrollY + anchorY + (inBand ? (activeBand?.offsetY ?? 0) : 0)

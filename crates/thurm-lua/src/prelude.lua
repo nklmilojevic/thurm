@@ -83,7 +83,7 @@ local function toml_literal(value, depth)
       "usage: setting number must be finite")
     return tostring(value)
   elseif t == "string" then
-    return "\"" .. value:gsub("[%z\1-\31\"\\]", toml_escape_char) .. "\""
+    return "\"" .. value:gsub("[%z\1-\31\127\"\\]", toml_escape_char) .. "\""
   elseif t == "table" then
     local parts = {}
     local n = #value

@@ -2119,7 +2119,8 @@ fn lua_get_and_set_serialize_toml_and_validate_inputs() {
             assert(path == "/tmp/config.toml")
             thurm.set("font.size", 15.5)
             thurm.set("window.pane_headers", "hover")
-            thurm.set("window.sidebar_host", "line1\n\"quoted\"\\box")
+            thurm.set("window.sidebar_host", "line1\n\"quoted\"\\box" .. string.char(127))
+            thurm.set("notifications.working.notify", true)
             thurm.set("font.fallback", { "SF Mono", "Menlo" })
 
             assert(not pcall(thurm.set, "font.size", nil))
@@ -2150,10 +2151,14 @@ fn lua_get_and_set_serialize_toml_and_validate_inputs() {
     assert_eq!(set_reqs[2], json!({ "key": "window.pane_headers", "value": "\"hover\"" }));
     assert_eq!(
         set_reqs[3],
-        json!({ "key": "window.sidebar_host", "value": "\"line1\\n\\\"quoted\\\"\\\\box\"" })
+        json!({ "key": "window.sidebar_host", "value": "\"line1\\n\\\"quoted\\\"\\\\box\\u007f\"" })
     );
     assert_eq!(
         set_reqs[4],
+        json!({ "key": "notifications.working.notify", "value": "true" })
+    );
+    assert_eq!(
+        set_reqs[5],
         json!({ "key": "font.fallback", "value": "[\"SF Mono\", \"Menlo\"]" })
     );
 }

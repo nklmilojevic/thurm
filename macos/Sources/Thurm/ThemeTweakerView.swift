@@ -54,10 +54,15 @@ final class ThemeTweakerModel: ObservableObject {
     static let maxUndoDepth = 64
     static let maxThemeNameLength = 64
 
+    struct Snapshot: Equatable {
+        let draft: Theme
+        let baseTheme: Theme
+    }
+
     @Published private(set) var draft: Theme
     @Published private(set) var baseTheme: Theme
     @Published var customName: String
-    @Published private(set) var undoStack: [Theme] = []
+    @Published private(set) var undoStack: [Snapshot] = []
     @Published var errorMessage: String?
 
     private let onPreview: (Theme?) -> Void
@@ -152,7 +157,7 @@ final class ThemeTweakerModel: ObservableObject {
     func setRGB(_ value: UInt32, for slot: ThemeColorSlot) {
         let masked = value & 0xFFFFFF
         guard rgb(for: slot) != masked else { return }
-        pushUndoSnapshot(draft)
+        pushUndoSnapshot()
         switch slot {
         case .background: draft.background = masked
         case .foreground: draft.foreground = masked
@@ -171,7 +176,7 @@ final class ThemeTweakerModel: ObservableObject {
 
     func loadBaseTheme(_ theme: Theme) {
         let normalized = Self.normalizedTheme(theme)
-        pushUndoSnapshot(draft)
+        pushUndoSnapshot()
         baseTheme = normalized
         draft = normalized
         errorMessage = nil
@@ -180,14 +185,15 @@ final class ThemeTweakerModel: ObservableObject {
 
     func undo() {
         guard let previous = undoStack.popLast() else { return }
-        draft = previous
+        baseTheme = previous.baseTheme
+        draft = previous.draft
         errorMessage = nil
         onPreview(draft)
     }
 
     func resetToBase() {
         guard draft != baseTheme else { return }
-        pushUndoSnapshot(draft)
+        pushUndoSnapshot()
         draft = baseTheme
         errorMessage = nil
         onPreview(draft)
@@ -218,7 +224,8 @@ final class ThemeTweakerModel: ObservableObject {
         onPreview(nil)
     }
 
-    private func pushUndoSnapshot(_ snapshot: Theme) {
+    private func pushUndoSnapshot() {
+        let snapshot = Snapshot(draft: draft, baseTheme: baseTheme)
         if undoStack.count >= Self.maxUndoDepth {
             undoStack.removeFirst(undoStack.count - Self.maxUndoDepth + 1)
         }
@@ -234,8 +241,6 @@ struct ThemeTweakerView: View {
     let onSelectBaseThemeName: (String) -> Theme?
     let onDismiss: () -> Void
 
-    @State private var selectedBaseName: String
-
     init(
         model: ThemeTweakerModel,
         availableThemes: [ThemeChoice],
@@ -246,7 +251,6 @@ struct ThemeTweakerView: View {
         self.availableThemes = availableThemes
         self.onSelectBaseThemeName = onSelectBaseThemeName
         self.onDismiss = onDismiss
-        self._selectedBaseName = State(initialValue: model.baseTheme.name)
     }
 
     var body: some View {
@@ -285,20 +289,24 @@ struct ThemeTweakerView: View {
             }
             Spacer()
             if !availableThemes.isEmpty {
-                Picker("Base", selection: $selectedBaseName) {
-                    if !availableThemes.contains(where: { $0.name == selectedBaseName }) {
-                        Text(selectedBaseName).tag(selectedBaseName)
+                let currentBaseName = model.baseTheme.name
+                Picker("Base", selection: Binding(
+                    get: { currentBaseName },
+                    set: { newName in
+                        guard newName != model.baseTheme.name else { return }
+                        if let loaded = onSelectBaseThemeName(newName) {
+                            model.loadBaseTheme(loaded)
+                        }
+                    }
+                )) {
+                    if !availableThemes.contains(where: { $0.name == currentBaseName }) {
+                        Text(currentBaseName).tag(currentBaseName)
                     }
                     ForEach(availableThemes, id: \.name) { entry in
                         Text(entry.name).tag(entry.name)
                     }
                 }
                 .frame(width: 210)
-                .onChange(of: selectedBaseName) { _, newName in
-                    if let loaded = onSelectBaseThemeName(newName) {
-                        model.loadBaseTheme(loaded)
-                    }
-                }
             }
         }
     }
@@ -378,7 +386,7 @@ struct ThemeTweakerView: View {
         Binding(
             get: { colorFromHex(model.rgb(for: slot)) },
             set: { newColor in
-                let srgb = NSColor(newColor).usingColorSpace(.sRGB) ?? NSColor(newColor)
+                guard let srgb = NSColor(newColor).usingColorSpace(.sRGB) else { return }
                 let r = UInt32(max(0, min(255, round(srgb.redComponent * 255))))
                 let g = UInt32(max(0, min(255, round(srgb.greenComponent * 255))))
                 let b = UInt32(max(0, min(255, round(srgb.blueComponent * 255))))
@@ -480,7 +488,7 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
             model: model,
             availableThemes: sm.config.themes,
             onSelectBaseThemeName: { name in
-                guard let json = Core.shared.previewTheme(name),
+                guard let json = Core.shared.themeJSON(name),
                       let dict = JSON.decode(json) as? [String: Any] else { return nil }
                 return Theme(json: dict)
             },

@@ -366,7 +366,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var accessibilitySnapshot: GridSnapshot { renderer.snapshot }
     var accessibilityCellSize: CGSize { cellSizePoints }
     var accessibilityPadding: CGPoint {
-        CGPoint(x: CGFloat(padXPixels) / backingScale, y: CGFloat(padYPixels) / backingScale)
+        CGPoint(
+            x: CGFloat(padXPixels) / backingScale,
+            y: CGFloat(padYPixels + terminalAnchorOffsetPixels) / backingScale
+        )
     }
 
     /// A cell, and the padding from a view's top left corner to its first cell, in points, of

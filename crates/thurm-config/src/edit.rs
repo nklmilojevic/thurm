@@ -19,21 +19,21 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String
     if key == "config_version" {
         return Err("config_version cannot be changed via with_setting".into());
     }
-    if key.is_empty() || key.starts_with('.') || key.ends_with('.') || key.matches('.').count() > 1 {
+    let segments: Vec<&str> = key.split('.').collect();
+    if key.is_empty() || segments.len() > 4 || segments.iter().any(|s| s.is_empty()) {
         return Err(format!("expected section.key or key, got {key:?}"));
     }
     let value: toml_edit::Value = value.parse().map_err(|e| format!("{value:?}: {e}"))?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
-    let (table, name): (&mut dyn toml_edit::TableLike, &str) = match key.split_once('.') {
-        Some((section, name)) => (
-            doc.entry(section)
-                .or_insert_with(toml_edit::table)
-                .as_table_like_mut()
-                .ok_or_else(|| format!("[{section}] is not a table"))?,
-            name,
-        ),
-        None => (doc.as_table_mut(), key),
-    };
+    let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
+    for section in &segments[..segments.len() - 1] {
+        table = table
+            .entry(section)
+            .or_insert_with(toml_edit::table)
+            .as_table_like_mut()
+            .ok_or_else(|| format!("[{section}] is not a table"))?;
+    }
+    let name = segments[segments.len() - 1];
     match table.get_mut(name) {
         Some(item) => {
             let Some(existing) = item.as_value_mut() else {
@@ -261,6 +261,10 @@ mod tests {
         assert!(with_setting(&out, "config_version", "1").is_err());
         assert!(with_setting(&out, "window", "\"not-a-table\"").is_err());
         assert!(with_setting("[[remote]]\nname = \"box\"\nhost = \"box\"\n", "remote", "\"nope\"").is_err());
+        let with_notif = with_setting(&out, "notifications.working.notify", "true").unwrap();
+        assert!(Config::parse(&with_notif).unwrap().notifications.working.notify);
+        assert!(with_setting(&out, "notifications.working.bogus", "true").is_err());
+
         let with_agent = with_setting(&out, "ssh_agent", "\"1password\"").unwrap();
         assert_eq!(Config::parse(&with_agent).unwrap().ssh_agent, crate::SshAgent::OnePassword);
         assert_eq!(value_literal("sidebar"), "\"sidebar\"");

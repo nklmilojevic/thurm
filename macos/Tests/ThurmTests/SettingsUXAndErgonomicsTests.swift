@@ -1,7 +1,50 @@
 import AppKit
 import CThurm
+import Metal
+import QuartzCore
 import XCTest
 @testable import Thurm
+
+private final class AnchorTestDrawable: NSObject, CAMetalDrawable {
+    let texture: MTLTexture
+    unowned let layer: CAMetalLayer
+    let drawableID: Int = 0
+    var presentedTime: CFTimeInterval = 0
+
+    init(texture: MTLTexture, layer: CAMetalLayer) {
+        self.texture = texture
+        self.layer = layer
+    }
+
+    func present() { presentedTime = CACurrentMediaTime() }
+    func present(at presentationTime: CFTimeInterval) { self.presentedTime = presentationTime }
+    func present(afterMinimumDuration duration: CFTimeInterval) { presentedTime = CACurrentMediaTime() }
+    func addPresentedHandler(_ block: @escaping MTLDrawablePresentedHandler) {}
+}
+
+private final class AnchorTestMetalLayer: CAMetalLayer {
+    override init() {
+        super.init()
+        presentsWithTransaction = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override func nextDrawable() -> (any CAMetalDrawable)? {
+        let w = Int(drawableSize.width)
+        let h = Int(drawableSize.height)
+        guard let device, w > 0, h > 0 else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        guard let texture = device.makeTexture(descriptor: desc) else { return nil }
+        return AnchorTestDrawable(texture: texture, layer: self)
+    }
+}
 
 @MainActor
 final class SettingsUXAndErgonomicsTests: XCTestCase {
@@ -121,18 +164,18 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
 
         let boolAction = try XCTUnwrap(actions.first { $0.key == "window.focus_follows_mouse" })
         XCTAssertEqual(boolAction.title, "Setting: Focus Follows Mouse (Off \u{2192} On)")
-        XCTAssertEqual(boolAction.operation, .setTOML(key: "window.focus_follows_mouse", tomlValue: "true"))
+        XCTAssertEqual(boolAction.operation, .setValue(key: "window.focus_follows_mouse", value: .bool(true)))
 
         let cycleAction = try XCTUnwrap(actions.first {
             $0.key == "window.pane_headers" && $0.title.contains("\u{2192}")
         })
         XCTAssertEqual(cycleAction.title, "Setting: Pane Headers (Always \u{2192} Hover)")
-        XCTAssertEqual(cycleAction.operation, .setTOML(key: "window.pane_headers", tomlValue: "\"hover\""))
+        XCTAssertEqual(cycleAction.operation, .setValue(key: "window.pane_headers", value: .string("hover")))
 
         let hoverChoice = try XCTUnwrap(actions.first {
             $0.key == "window.pane_headers" && $0.title == "Setting: Pane Headers: Hover"
         })
-        XCTAssertEqual(hoverChoice.operation, .setTOML(key: "window.pane_headers", tomlValue: "\"hover\""))
+        XCTAssertEqual(hoverChoice.operation, .setValue(key: "window.pane_headers", value: .string("hover")))
 
         let openAction = try XCTUnwrap(actions.first { $0.key == "terminal.scrollback" })
         XCTAssertEqual(openAction.operation, .openInSettings(key: "terminal.scrollback"))
@@ -192,6 +235,10 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
         XCTAssertEqual(store.query, "")
         XCTAssertEqual(store.selectedSection, "terminal")
         XCTAssertEqual(store.spotlightKey, "terminal.terminal_anchor")
+        let firstGeneration = store.spotlightRequest?.generation
+
+        store.highlight("terminal.terminal_anchor")
+        XCTAssertNotEqual(store.spotlightRequest?.generation, firstGeneration)
     }
 
     func testSettingsPictogramsCoverAllLayoutAndErgonomicKeys() throws {
@@ -239,6 +286,24 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
         model.undo()
         XCTAssertEqual(model.draft.background, 0x10141A)
         XCTAssertEqual(model.draft.palette[1], 0x556677)
+
+        // Switching base theme preserves previous draft + baseTheme across undo()
+        let altBase = Theme(
+            name: "gruvbox",
+            foreground: 0xEBDBB2,
+            background: 0x282828,
+            cursor: 0xFE8019,
+            cursorText: 0x282828,
+            selectionForeground: 0xEBDBB2,
+            selectionBackground: 0x504945,
+            palette: Array(repeating: 0x928374, count: 16)
+        )
+        model.loadBaseTheme(altBase)
+        XCTAssertEqual(model.baseTheme.name, "gruvbox")
+        XCTAssertEqual(model.draft.background, 0x282828)
+        model.undo()
+        XCTAssertEqual(model.baseTheme.name, "nord")
+        XCTAssertEqual(model.draft.background, 0x10141A)
 
         model.resetToBase()
         XCTAssertEqual(model.draft.background, base.background)
@@ -342,6 +407,8 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
             appIsActive: true,
             windowIsKey: true,
             hasModalWindow: false,
+            hasAttachedSheet: false,
+            isTextInputFirstResponder: false,
             isMenuTracking: false,
             hasPressedMouseButtons: false,
             isInteractivelyResizing: false,
@@ -357,6 +424,8 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
             (\.appIsActive, false),
             (\.windowIsKey, false),
             (\.hasModalWindow, true),
+            (\.hasAttachedSheet, true),
+            (\.isTextInputFirstResponder, true),
             (\.isMenuTracking, true),
             (\.hasPressedMouseButtons, true),
             (\.isInteractivelyResizing, true),
@@ -383,22 +452,40 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
             (p2, CGRect(x: 401, y: 0, width: 399, height: 600)),
         ]
         XCTAssertNil(PaneHeaderHoverPolicy.hoveredPane(
-            mode: .hidden, point: CGPoint(x: 50, y: 10), tiledFrames: tiled, occludingFrames: [], currentHovered: nil
+            mode: .hidden, point: CGPoint(x: 50, y: 4), tiledFrames: tiled, occludingFrames: [], currentHovered: nil
+        ))
+        // Trigger requires entering the narrow top 8pt strip when closed
+        XCTAssertNil(PaneHeaderHoverPolicy.hoveredPane(
+            mode: .hover, point: CGPoint(x: 50, y: 20), tiledFrames: tiled, occludingFrames: [], currentHovered: nil
         ))
         XCTAssertEqual(PaneHeaderHoverPolicy.hoveredPane(
-            mode: .hover, point: CGPoint(x: 50, y: 10), tiledFrames: tiled, occludingFrames: [], currentHovered: nil
+            mode: .hover, point: CGPoint(x: 50, y: 4), tiledFrames: tiled, occludingFrames: [], currentHovered: nil
         ), p1)
+        // Once revealed, hysteresis keeps p1 open inside headerHeight + 4
         XCTAssertEqual(PaneHeaderHoverPolicy.hoveredPane(
-            mode: .hover, point: CGPoint(x: 450, y: 10), tiledFrames: tiled, occludingFrames: [], currentHovered: p1
+            mode: .hover, point: CGPoint(x: 50, y: 24), tiledFrames: tiled, occludingFrames: [], currentHovered: p1
+        ), p1)
+        // Entering p2's narrow top strip switches hover cleanly
+        XCTAssertEqual(PaneHeaderHoverPolicy.hoveredPane(
+            mode: .hover, point: CGPoint(x: 450, y: 4), tiledFrames: tiled, occludingFrames: [], currentHovered: p1
         ), p2)
-        // Below top reveal strip hides header
+        // Suppressed when palette/menu open or single-pane rule disallows hover
+        XCTAssertNil(PaneHeaderHoverPolicy.hoveredPane(
+            mode: .hover, point: CGPoint(x: 50, y: 4), tiledFrames: tiled, occludingFrames: [], currentHovered: nil,
+            isSuppressed: true
+        ))
+        XCTAssertNil(PaneHeaderHoverPolicy.hoveredPane(
+            mode: .hover, point: CGPoint(x: 50, y: 4), tiledFrames: tiled, occludingFrames: [], currentHovered: nil,
+            allowsHover: false
+        ))
+        // Below hysteresis height hides header
         XCTAssertNil(PaneHeaderHoverPolicy.hoveredPane(
             mode: .hover, point: CGPoint(x: 50, y: 120), tiledFrames: tiled, occludingFrames: [], currentHovered: p1
         ))
         // Occluded by floating card does not reveal tiled header beneath
         XCTAssertNil(PaneHeaderHoverPolicy.hoveredPane(
             mode: .hover,
-            point: CGPoint(x: 50, y: 10),
+            point: CGPoint(x: 50, y: 4),
             tiledFrames: tiled,
             occludingFrames: [CGRect(x: 0, y: 0, width: 300, height: 300)],
             currentHovered: nil
@@ -419,12 +506,25 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
             XCTAssertEqual(content.views[p1]?.frame.height, 600)
             XCTAssertNil(content.headerForTesting(p1))
 
-            content.updateHeaderHover(at: CGPoint(x: 40, y: 12))
+            // Row 1 click/hover does NOT trigger reveal
+            content.updateHeaderHover(at: CGPoint(x: 40, y: 20))
+            XCTAssertNil(content.hoveredHeaderPane)
+
+            // Narrow top-edge hover reveals overlay header without shrinking terminal grid
+            content.updateHeaderHover(at: CGPoint(x: 40, y: 4))
             XCTAssertEqual(content.hoveredHeaderPane, p1)
             let header = try XCTUnwrap(content.headerForTesting(p1))
             XCTAssertTrue(header.isHoverOverlay)
             XCTAssertEqual(content.views[p1]?.frame.height, 600, "Hover header must not shrink terminal grid")
 
+            // Zooming clears hover header cleanly
+            content.zoom(p2, true)
+            XCTAssertNil(content.hoveredHeaderPane)
+            XCTAssertNil(content.headerForTesting(p1))
+            content.zoom(p2, false)
+
+            content.updateHeaderHover(at: CGPoint(x: 40, y: 4))
+            XCTAssertEqual(content.hoveredHeaderPane, p1)
             content.updateHeaderHover(at: CGPoint(x: 40, y: 200))
             XCTAssertNil(content.hoveredHeaderPane)
             XCTAssertNil(content.headerForTesting(p1))
@@ -434,20 +534,137 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
     // MARK: - 9. Auto-Hide Toolbar (`always` / `hover` / `hidden`)
 
     func testToolbarHoverStateMachineAndRevealBand() {
+        _ = NSApplication.shared
         XCTAssertTrue(ToolbarHoverState(visibility: .always, pointerInRevealStrip: false, isDraggingTab: false, hasOpenMenu: false).shouldShowToolbar)
         XCTAssertFalse(ToolbarHoverState(visibility: .hidden, pointerInRevealStrip: true, isDraggingTab: true, hasOpenMenu: true).shouldShowToolbar)
 
         XCTAssertFalse(ToolbarHoverState(visibility: .hover, pointerInRevealStrip: false, isDraggingTab: false, hasOpenMenu: false).shouldShowToolbar)
         XCTAssertTrue(ToolbarHoverState(visibility: .hover, pointerInRevealStrip: true, isDraggingTab: false, hasOpenMenu: false).shouldShowToolbar)
         XCTAssertTrue(ToolbarHoverState(visibility: .hover, pointerInRevealStrip: false, isDraggingTab: true, hasOpenMenu: false).shouldShowToolbar)
-        XCTAssertTrue(ToolbarHoverState(visibility: .hover, pointerInRevealStrip: false, isDraggingTab: false, hasOpenMenu: true).shouldShowToolbar)
+        // Right-click context menu must NOT pop open a hidden hover toolbar, whereas an already-open
+        // hover toolbar stays open while menu tracking runs.
+        XCTAssertFalse(ToolbarHoverState(visibility: .hover, pointerInRevealStrip: false, isDraggingTab: false, hasOpenMenu: true, wasShown: false).shouldShowToolbar)
+        XCTAssertTrue(ToolbarHoverState(visibility: .hover, pointerInRevealStrip: false, isDraggingTab: false, hasOpenMenu: true, wasShown: true).shouldShowToolbar)
 
         // AppKit window coordinates have y=windowHeight at the top edge
         XCTAssertTrue(ToolbarHoverPolicy.isPointInRevealStrip(windowPoint: CGPoint(x: 200, y: 585), windowHeight: 600, titlebarHeight: 38))
         XCTAssertFalse(ToolbarHoverPolicy.isPointInRevealStrip(windowPoint: CGPoint(x: 200, y: 400), windowHeight: 600, titlebarHeight: 38))
+        // Auxiliary NSToolbarFullScreenWindow uses local coordinates [0, titlebarHeight + 8]
+        XCTAssertTrue(ToolbarHoverPolicy.isPointInRevealStrip(windowPoint: CGPoint(x: 200, y: 20), windowHeight: 38, titlebarHeight: 38, inAuxiliaryTitlebarWindow: true))
+        XCTAssertFalse(ToolbarHoverPolicy.isPointInRevealStrip(windowPoint: CGPoint(x: 200, y: 60), windowHeight: 38, titlebarHeight: 38, inAuxiliaryTitlebarWindow: true))
+
+        // Tracking area installs when `.hover` and tears down on `.always` and `close()`
+        let win = TerminalWindow(
+            contentRect: NSRect(x: 100, y: 100, width: 640, height: 480),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.toolbarVisibility = .hover
+        if win.titlebarView != nil {
+            XCTAssertTrue(win.hasTitlebarHoverTrackingAreaForTesting)
+        }
+        win.close()
+        XCTAssertFalse(win.hasTitlebarHoverTrackingAreaForTesting)
     }
 
-    // MARK: - 10. Terminal Bottom Anchor & Pointer Hit-Testing
+    // MARK: - 10. Terminal Bottom Anchor, Kitty Images, Padding & Pointer Hit-Testing
+
+    func testTerminalAnchorBottomWithKittyImagesAndPaddingExtend() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            throw XCTSkip("Metal unavailable")
+        }
+        let cfg = AppConfig()
+        cfg.fontFamily = "Menlo"
+        let shaper = try XCTUnwrap(FontShaper(config: cfg, fontSize: 16, scale: 2, device: device))
+        let cols = 10
+        let rows = 12
+        let blankCell = thurm_cell(
+            ch: 0x20,
+            fg: 0xFFFFFF,
+            bg: 0x000000,
+            ul: kNoColor,
+            flags: CellFlag.defaultBackground,
+            link: 0
+        )
+        var cells = Array(repeating: blankCell, count: cols * rows)
+        // Row 0 has a colored top bar and Row 1 (cursor row) has a colored bottom status bar
+        for c in 0..<cols {
+            cells[c].bg = 0x224466
+            cells[c].flags &= ~CellFlag.defaultBackground
+            cells[cols + c].bg = 0x335577
+            cells[cols + c].flags &= ~CellFlag.defaultBackground
+        }
+        var imagePlacement = thurm_image_placement()
+        imagePlacement.image = 1
+        imagePlacement.row = 4
+        imagePlacement.rows = 3
+        imagePlacement.cols = 4
+
+        let offsetWithImage = TerminalAnchorLayout.pixelOffsetY(
+            anchorBottom: true,
+            modes: 0,
+            displayOffset: 0,
+            scrollY: 0,
+            cols: cols,
+            rows: rows,
+            cursorRow: 1,
+            cellHeight: shaper.cellHeight,
+            cells: cells,
+            rowClusters: [],
+            images: [imagePlacement]
+        )
+        // Last occupied row is image row 6 (0-indexed) -> 7 used rows -> 5 empty top rows
+        XCTAssertEqual(offsetWithImage, 5 * shaper.cellHeight)
+
+        // Verify Renderer padding extension under bottom anchor does NOT paint row 0 over empty top band
+        let renderer = TerminalRenderer()
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(rows)
+        info.foreground = 0xFFFFFF
+        info.background = 0x111111
+        info.cursor_row = 1
+        info.cursor_col = 0
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        let layer = AnchorTestMetalLayer()
+        layer.device = device
+        let vh = rows * shaper.cellHeight + 40
+        let vw = cols * shaper.cellWidth + 20
+        layer.drawableSize = CGSize(width: vw, height: vh)
+        let params = RenderParams(
+            pane: .local(1),
+            shaper: shaper,
+            padX: 10,
+            padY: 16,
+            viewportWidth: vw,
+            viewportHeight: vh,
+            focused: true,
+            cursorOn: true,
+            cursorThickness: 2,
+            dim: 0,
+            dimFill: 0,
+            flash: 0,
+            opacity: 1,
+            themeBackground: 0x111111,
+            themeForeground: 0xFFFFFF,
+            hoverLink: 0,
+            hoverSpan: nil,
+            scrollY: 0,
+            colors: ColorAdjustments(),
+            paddingExtend: .always,
+            terminalAnchorBottom: true
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        let padRects = renderer.paddingBackgroundRectsForTesting
+        // Must NOT have any top-band quad starting at y == 0 covering row 0's colored prompt
+        XCTAssertFalse(padRects.contains { $0.y == 0 && $0.z >= Float(cols * shaper.cellWidth) })
+        // Bottom padding band below last visible row still extends to viewport height
+        let expectedBottomY = Float(16 + rows * shaper.cellHeight)
+        XCTAssertTrue(padRects.contains { abs($0.y - expectedBottomY) < 0.5 })
+    }
 
     func testTerminalAnchorBottomOffsetAndCellPositionHitTesting() {
         let cols = 10

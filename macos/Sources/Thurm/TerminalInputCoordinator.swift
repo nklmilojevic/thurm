@@ -905,22 +905,28 @@ extension TerminalView {
         let point = convert(event.locationInWindow, from: nil)
         lastMouseLocation = point
         if let c = container {
-            c.handlePointerMoved(inWindow: event.locationInWindow)
+            // Evaluate focus-follows-mouse before `handlePointerMoved` can reveal a hover
+            // `PaneHeader` over this pane's top strip, and check all sibling completions / text
+            // inputs (Find bar, inline renames, sheets).
+            let anyCompletionVisible = c.views.values.contains { $0.completion.isVisible }
             if FocusFollowsMousePolicy.shouldFocus(FocusFollowsMouseInput(
                 enabled: config.focusFollowsMouse,
                 appIsActive: NSApp.isActive,
                 windowIsKey: window?.isKeyWindow == true,
                 hasModalWindow: NSApp.modalWindow != nil,
+                hasAttachedSheet: window?.attachedSheet != nil,
+                isTextInputFirstResponder: window?.firstResponder is NSTextView,
                 isMenuTracking: MenuTrackingMonitor.shared.isTracking,
                 hasPressedMouseButtons: NSEvent.pressedMouseButtons != 0,
                 isInteractivelyResizing: c.isInteractivelyResizing,
                 isPaletteVisible: CommandPalette.shared.isVisible,
-                isCompletionVisible: completion.isVisible,
+                isCompletionVisible: anyCompletionVisible,
                 targetIsHitView: window?.contentView?.hitTest(event.locationInWindow) === self,
                 isAlreadyFocused: c.focusedPane == pane
             )) {
                 c.focus(pane)
             }
+            c.handlePointerMoved(inWindow: event.locationInWindow)
         }
         if let c = container, c.dividerAt(convert(point, to: c)) != nil {
             // The divider shows its own cursor.

@@ -77,8 +77,15 @@ final class SettingsStore: ObservableObject {
             }
         }
     }
-    /// Row key currently highlighted via Search Spotlight or Command Palette jump.
-    @Published private(set) var spotlightKey: String?
+    struct SpotlightRequest: Equatable {
+        let key: String
+        let generation: UInt64
+    }
+
+    /// Row key currently highlighted via Search Spotlight or Command Palette jump, paired with a
+    /// monotonic generation so re-highlighting the same key re-scrolls reliably.
+    @Published private(set) var spotlightRequest: SpotlightRequest?
+    var spotlightKey: String? { spotlightRequest?.key }
     private var sectionBeforeSearch: String?
     private nonisolated(unsafe) var spotlightWork: DispatchWorkItem?
     private var spotlightGeneration: UInt64 = 0
@@ -123,13 +130,13 @@ final class SettingsStore: ObservableObject {
         let targetSection = explicitSection ?? setting(key)?.section
         if !query.isEmpty { query = "" }
         if let targetSection { selectedSection = targetSection }
-        spotlightKey = key
         let gen = spotlightGeneration
+        spotlightRequest = SpotlightRequest(key: key, generation: gen)
         let duration = Motion.reduced ? max(autoClearAfter, 2.0) : autoClearAfter
         let work = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.spotlightGeneration == gen else { return }
-                self.spotlightKey = nil
+                self.spotlightRequest = nil
             }
         }
         spotlightWork = work

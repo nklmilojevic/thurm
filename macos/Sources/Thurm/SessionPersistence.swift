@@ -758,8 +758,12 @@ extension SessionManager {
         }
         _ = Core.shared.previewCustomTheme(nil)
         config = AppConfig.load()
-        let selected = chooseTheme(draft.name)
-        reloadConfig(notifyDaemon: selected)
+        guard chooseTheme(draft.name) else {
+            return "Could not activate custom theme '\(draft.name)'."
+        }
+        // Reload config quietly so `config.themes` includes the newly saved TOML without firing
+        // a duplicate reload toast after `SetTheme`.
+        reloadConfig(notifyDaemon: false)
         SettingsWindow.shared.reload()
         return nil
     }
@@ -1055,21 +1059,12 @@ extension SessionManager {
         return doc
     }
 
-    private func applyPaletteSetting(key: String, tomlValue: String, fallbackJSON: Any? = nil) {
-        if Core.shared.setSetting(key: key, tomlValue: tomlValue) {
-            cachedSettingsDocGeneration = .max
-            reloadConfig(notifyDaemon: false)
-            return
-        }
-        if let fallbackJSON, let err = Core.shared.setSetting(key, value: fallbackJSON) {
+    private func applyPaletteSetting(key: String, value: SettingPaletteValue) {
+        if let err = Core.shared.setSetting(key, value: value.anyValue) {
             currentController?.content.focusedView?.showToast("\(key): \(err)", duration: 5)
             return
         }
-        if fallbackJSON != nil {
-            cachedSettingsDocGeneration = .max
-            return
-        }
-        currentController?.content.focusedView?.showToast("Could not update \(key)", duration: 5)
+        cachedSettingsDocGeneration = .max
     }
 
     /// ⌘⇧P: every command of the main menu (as enabled for the front window, with its
@@ -1107,15 +1102,7 @@ extension SessionManager {
         if let doc = cachedSettingsDoc() {
             for desc in SettingsPaletteActions.generate(from: doc) {
                 switch desc.operation {
-                case .setTOML(let key, let tomlValue):
-                    let fallbackJSON: Any
-                    if tomlValue == "true" {
-                        fallbackJSON = true
-                    } else if tomlValue == "false" {
-                        fallbackJSON = false
-                    } else {
-                        fallbackJSON = tomlValue.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-                    }
+                case .setValue(let key, let value):
                     items.append(CommandPalette.Item(
                         title: desc.title,
                         detail: desc.detail,
@@ -1123,7 +1110,7 @@ extension SessionManager {
                         shortcut: desc.shortcut,
                         navigate: { SettingsWindow.shared.open(highlighting: key) },
                         action: { [weak self] in
-                            self?.applyPaletteSetting(key: key, tomlValue: tomlValue, fallbackJSON: fallbackJSON)
+                            self?.applyPaletteSetting(key: key, value: value)
                         }
                     ))
                 case .openInSettings(let key):

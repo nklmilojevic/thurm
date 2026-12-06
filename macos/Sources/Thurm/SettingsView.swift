@@ -158,7 +158,7 @@ private struct DetailPane: View {
                                     }
                                 }
                             } header: {
-                                if let title = formGroup.title { Text(title) }
+                                SearchableSectionHeader(title: formGroup.title, group: formGroup.group, store: store)
                             }
                         }
                     }
@@ -166,7 +166,7 @@ private struct DetailPane: View {
                     .onAppear {
                         scrollToSpotlight(using: proxy)
                     }
-                    .onChange(of: store.spotlightKey) { _, _ in
+                    .onChange(of: store.spotlightRequest) { _, _ in
                         scrollToSpotlight(using: proxy)
                     }
                     .onChange(of: store.selectedSection) { _, _ in
@@ -217,6 +217,29 @@ private struct DetailPane: View {
                 withAnimation(.easeInOut(duration: 0.25)) {
                     proxy.scrollTo(key, anchor: .center)
                 }
+            }
+        }
+    }
+}
+
+private struct SearchableSectionHeader: View {
+    let title: String?
+    let group: SettingGroup
+    @ObservedObject var store: SettingsStore
+
+    var body: some View {
+        HStack {
+            if let title { Text(title) }
+            if !store.query.isEmpty, let target = group.items.first {
+                Spacer()
+                Button {
+                    store.selectSearchResult(target)
+                } label: {
+                    Label("Show in \(store.doc?.label(ofSection: target.section) ?? target.section)",
+                          systemImage: "arrow.right.circle")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
             }
         }
     }

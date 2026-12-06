@@ -357,6 +357,14 @@ final class TabContentView: NSView {
         updateHeaderHover(at: lastHoverPointerPoint)
     }
 
+    /// Consistent single-pane rule matching `showsHeaders`: hover headers appear on split panes,
+    /// sidebar-tab windows, or native tab-strip windows.
+    var allowsHoverHeaders: Bool {
+        (zoomedPane == nil && root.panes.count > 1)
+            || controller?.tabSplit != nil
+            || (window as? TerminalWindow)?.tabStrip != nil
+    }
+
     /// Evaluates hover-reveal pane headers at `localPoint` (in `TabContentView` coordinates).
     func updateHeaderHover(at localPoint: CGPoint?) {
         let mode = SessionManager.shared.config.paneHeaders
@@ -373,13 +381,16 @@ final class TabContentView: NSView {
         if let bar = findBar, !bar.isHidden { occluding.append(bar.frame) }
         if !minimizedBar.isHidden { occluding.append(minimizedBar.frame) }
         for chip in placedChips.values where !chip.isHidden { occluding.append(chip.frame) }
+        let suppressed = CommandPalette.shared.isVisible || MenuTrackingMonitor.shared.isTracking
         let next = PaneHeaderHoverPolicy.hoveredPane(
             mode: mode,
             point: localPoint,
             tiledFrames: tiled,
             occludingFrames: occluding,
             currentHovered: hoveredHeaderPane,
-            headerHeight: PaneHeader.height
+            headerHeight: PaneHeader.height,
+            allowsHover: allowsHoverHeaders,
+            isSuppressed: suppressed
         )
         guard next != hoveredHeaderPane else { return }
         hoveredHeaderPane = next
@@ -432,6 +443,10 @@ final class TabContentView: NSView {
         let frames = visibleFrames
         let controls = titlebarControlsMaxX
         let visible = Set(frames.map(\.0))
+        if let hovered = hoveredHeaderPane,
+           !visible.contains(hovered) || isFloating(hovered) || zoomedPane != nil || !allowsHoverHeaders {
+            hoveredHeaderPane = nil
+        }
         for (id, view) in views {
             view.isHidden = !visible.contains(id)
             headers[id]?.isHidden = !visible.contains(id)
