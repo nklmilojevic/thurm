@@ -22,6 +22,7 @@ mod resume;
 mod schema;
 pub mod settings;
 mod socket;
+mod ssh_agent;
 mod themes;
 mod wireguard;
 
@@ -68,8 +69,8 @@ pub use schema::{
     CursorShader, CursorStyle, EventHook, FontConfig, HookEvent, OptionAsAlt, Osc52Mode,
     PaddingExtend, PluginsConfig, ProgramsConfig, PushConfig, QuickTerminalConfig,
     QuickTerminalPosition, QuickTerminalScreen, QuitBehavior, SecurityConfig, SessionConfig,
-    TabStyle, TailscaleConfig, TerminalConfig, UpdateChannel, UpdatesConfig, WindowConfig,
-    WindowMaterial,
+    SshAgent, TabStyle, TailscaleConfig, TerminalConfig, UpdateChannel, UpdatesConfig,
+    WindowConfig, WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
 #[cfg(unix)]
@@ -77,6 +78,12 @@ pub use socket::{
     default_socket_dir, ensure_private_dir, peer_is_same_user, peer_may_use_daemon, peer_pid,
     peer_uid, private_dir_ok, socket_path, tailnet_dial_socket_path,
 };
+#[cfg(unix)]
+pub use ssh_agent::{
+    SshAgentEnv, SshAgentError, expand_custom_socket_with_env, resolve_ssh_agent,
+    resolve_ssh_agent_with_env, ssh_agent_candidates, verify_ssh_agent_socket,
+};
+pub use ssh_agent::{validate_concrete_socket_str, validate_ssh_agent_socket_str};
 pub use themes::{
     DEFAULT_THEME, Theme, ThemeInfo, ThemeSpec, builtin_theme, builtin_theme_names, is_own_theme,
     load_theme, parse_color, theme_list,
@@ -91,6 +98,11 @@ pub use wireguard::{
 pub struct Config {
     /// How many of the config migrations this file has had (see `MIGRATIONS`).
     pub config_version: usize,
+    /// SSH agent used for remote connections (`system`, `1password`, `secretive`,
+    /// `bitwarden`, `yubikey_agent`, `gpg_agent`, `custom`).
+    pub ssh_agent: SshAgent,
+    /// Custom SSH agent Unix socket path when `ssh_agent = "custom"` (supports leading `~/`).
+    pub ssh_agent_socket: String,
     pub font: FontConfig,
     pub window: WindowConfig,
     pub cursor: CursorConfig,

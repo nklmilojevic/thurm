@@ -210,6 +210,13 @@ pub fn run(
     socket: Option<&str>,
     local_bins: Option<&Path>,
 ) -> Result<Report, SshError> {
+    let agent_check = ssh_agent_check(&ssh.ssh_agent);
+    if agent_check.state == State::Fail {
+        return Ok(Report {
+            plan: Plan::default(),
+            checks: vec![agent_check],
+        });
+    }
     let plan = install::plan(ssh, socket, local_bins)?;
     let probe = parse(&ssh.run(PROBE, &[], None, Duration::from_secs(60))?);
     let mut checks = checks(name, &plan, &probe);
@@ -219,7 +226,41 @@ pub fn run(
         .position(|c| c.id == "daemon")
         .map_or(0, |i| i + 1);
     checks.insert(at, tunnel_check(ssh, &plan, socket));
+    checks.insert(at + 1, agent_check);
     Ok(Report { checks, plan })
+}
+
+/// Reports the configured SSH agent and resolved socket path/status.
+pub fn ssh_agent_check(cfg: &crate::SshAgentConfig) -> Check {
+    let label = cfg.agent.label();
+    match thurm_config::resolve_ssh_agent(cfg.agent, &cfg.custom_socket) {
+        Ok(path) => check(
+            "ssh_agent",
+            "SSH agent",
+            State::Ok,
+            format!("{label} ({})", path.display()),
+        ),
+        Err(thurm_config::SshAgentError::NotConfigured(_))
+            if cfg.agent == thurm_config::SshAgent::System =>
+        {
+            check(
+                "ssh_agent",
+                "SSH agent",
+                State::Ok,
+                "system (using ~/.ssh/config / ssh defaults)",
+            )
+        }
+        Err(e) => check(
+            "ssh_agent",
+            "SSH agent",
+            if cfg.agent == thurm_config::SshAgent::System {
+                State::Warn
+            } else {
+                State::Fail
+            },
+            format!("{label}: {e}"),
+        ),
+    }
 }
 
 /// Opens the forward the app's tunnel uses and pings the daemon through it. Some ssh servers
@@ -299,7 +340,8 @@ fn try_forward(ssh: &Ssh, remote: &str) -> Result<(), Forward> {
     let local = thurm_config::remote_dir().join(format!("doctor-{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&local);
     let mut child = ssh
-        .tunnel_command(&local, remote)
+        .try_tunnel_command(&local, remote)
+        .map_err(Forward::Failed)?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -1329,5 +1371,18 @@ mod tests {
             let kill = c.iter().find(|x| x.id == "kill_user_processes").unwrap();
             assert!(kill.detail.contains(&format!("Have {good} added")));
         }
+    }
+
+    #[test]
+    fn doctor_run_surfaces_missing_custom_ssh_agent_before_dialing_ssh() {
+        let ssh = Ssh::new("never-dialed.invalid")
+            .unwrap()
+            .with_ssh_agent(
+                thurm_config::SshAgent::Custom,
+                "/tmp/nonexistent-thurm-doctor-agent.sock",
+            );
+        let report = run(&ssh, "devbox", None, None).unwrap();
+        assert_eq!(state(&report.checks, "ssh_agent"), State::Fail);
+        assert!(!report.healthy());
     }
 }

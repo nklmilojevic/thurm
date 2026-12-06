@@ -758,3 +758,55 @@ fn settings_view_at_redacts_wireguard_secrets_for_valid_and_invalid_configs() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ssh_agent_settings_parse_validate_and_overlay_roundtrip() {
+    let def = Config::default();
+    assert_eq!(def.ssh_agent, SshAgent::System);
+    assert!(def.ssh_agent_socket.is_empty());
+
+    for (raw, expected) in [
+        ("system", SshAgent::System),
+        ("1password", SshAgent::OnePassword),
+        ("secretive", SshAgent::Secretive),
+        ("bitwarden", SshAgent::Bitwarden),
+        ("yubikey_agent", SshAgent::YubikeyAgent),
+        ("gpg_agent", SshAgent::GpgAgent),
+        ("custom", SshAgent::Custom),
+    ] {
+        let cfg = Config::parse(&format!("ssh_agent = \"{raw}\"\n")).unwrap();
+        assert_eq!(cfg.ssh_agent, expected);
+    }
+
+    assert!(Config::parse("ssh_agent = \"unknown\"\n").is_err());
+    assert!(Config::parse("ssh_agent_socket = \"relative.sock\"\n").is_err());
+    assert!(Config::parse("ssh_agent_socket = \"/tmp/bad\\\"quote.sock\"\n").is_err());
+    assert!(Config::parse("ssh_agent_socket = \"/tmp/bad\\u2028line.sock\"\n").is_err());
+    assert!(Config::parse("ssh_agent = \"custom\"\nssh_agent_socket = \"~/my/agent.sock\"\n").is_ok());
+
+    // Overlay write when [font] already exists in settings.toml must keep top-level keys valid TOML.
+    let dir = std::env::temp_dir().join(format!("thurm-ssh-overlay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, "").unwrap();
+    settings::set_at(&cfg_path, "font.size", &serde_json::json!(15.0)).unwrap();
+    settings::set_at(&cfg_path, "ssh_agent", &serde_json::json!("custom")).unwrap();
+    settings::set_at(
+        &cfg_path,
+        "ssh_agent_socket",
+        &serde_json::json!("~/custom/agent.sock"),
+    )
+    .unwrap();
+    assert!(
+        settings::set_at(&cfg_path, "ssh_agent_socket", &serde_json::json!("relative.sock")).is_err()
+    );
+
+    let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.font.size, 15.0);
+    assert_eq!(loaded.ssh_agent, SshAgent::Custom);
+    assert_eq!(loaded.ssh_agent_socket, "~/custom/agent.sock");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

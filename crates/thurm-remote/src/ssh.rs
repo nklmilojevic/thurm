@@ -6,8 +6,9 @@
 //! single quote and no backslash, which [`quote`] enforces.
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Where Thurm installs itself on a remote host, relative to its home.
@@ -82,6 +83,24 @@ pub fn remote_command(script: &str, args: &[&str]) -> Result<String, String> {
     Ok(line)
 }
 
+/// Configured SSH agent selection for [`Ssh`] invocations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SshAgentConfig {
+    pub agent: thurm_config::SshAgent,
+    pub custom_socket: String,
+}
+
+/// Formats `-o IdentityAgent="..."` for OpenSSH, validating against injection characters and
+/// escaping `%` as `%%` so OpenSSH does not expand `%` tokens in the socket path.
+pub fn format_identity_agent_option(path: &Path) -> Result<String, String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| "SSH agent socket path is not valid UTF-8".to_owned())?;
+    thurm_config::validate_concrete_socket_str(raw)?;
+    let escaped = raw.replace('%', "%%");
+    Ok(format!("IdentityAgent=\"{escaped}\""))
+}
+
 /// How to run ssh for one `[[remote]]` host.
 #[derive(Debug, Clone)]
 pub struct Ssh {
@@ -93,6 +112,8 @@ pub struct Ssh {
     pub program: PathBuf,
     /// Extra options placed before the hardening (tests: identity, known hosts, port).
     pub extra: Vec<String>,
+    /// Configured SSH agent override (`System` leaves `$SSH_AUTH_SOCK` / `~/.ssh/config` intact).
+    pub ssh_agent: SshAgentConfig,
 }
 
 impl Ssh {
@@ -106,14 +127,40 @@ impl Ssh {
                 .ok()
                 .map(|s| s.split_whitespace().map(str::to_owned).collect())
                 .unwrap_or_default(),
+            ssh_agent: SshAgentConfig::default(),
         })
+    }
+
+    /// Configures the SSH agent selector (`System` preserves OpenSSH defaults).
+    pub fn with_ssh_agent(
+        mut self,
+        agent: thurm_config::SshAgent,
+        custom_socket: impl Into<String>,
+    ) -> Self {
+        self.ssh_agent = SshAgentConfig {
+            agent,
+            custom_socket: custom_socket.into(),
+        };
+        self
     }
 
     /// Options every invocation carries. Explicit `-o` options win over the config files
     /// (ssh takes the first value it sees), so these hold whatever the user's Host blocks say.
-    pub fn base_args(&self) -> Vec<String> {
+    ///
+    /// Fails closed when a non-`System` SSH agent is selected and its socket cannot be resolved
+    /// or verified.
+    pub fn try_base_args(&self) -> Result<Vec<String>, String> {
         let mut a = vec!["-F".to_owned(), self.config.display().to_string()];
         a.extend(self.extra.iter().cloned());
+        if self.ssh_agent.agent != thurm_config::SshAgent::System {
+            let sock = thurm_config::resolve_ssh_agent(
+                self.ssh_agent.agent,
+                &self.ssh_agent.custom_socket,
+            )
+            .map_err(|e| e.to_string())?;
+            a.push("-o".into());
+            a.push(format_identity_agent_option(&sock)?);
+        }
         for o in [
             "BatchMode=yes",
             "ForwardAgent=no",
@@ -132,14 +179,14 @@ impl Ssh {
             a.push("-o".into());
             a.push(o.into());
         }
-        a
+        Ok(a)
     }
 
     /// `ssh ... -T host sh -c '<script>' thurm '<arg>'...`, no forwarding of any kind.
     pub fn command(&self, script: &str, args: &[&str]) -> Result<Command, String> {
         let line = remote_command(script, args)?;
         let mut cmd = Command::new(&self.program);
-        cmd.args(self.base_args())
+        cmd.args(self.try_base_args()?)
             // A command connection forwards nothing, not even what the user's config asks for.
             .args(["-o", "ClearAllForwardings=yes", "-T"])
             .arg(&self.target)
@@ -151,7 +198,7 @@ impl Ssh {
     /// terminal on this machine (a sudo password, a browser sign-in). Forwards nothing either.
     pub fn interactive_argv(&self, script: &str) -> Result<Vec<String>, String> {
         let mut argv = vec![self.program.display().to_string()];
-        argv.extend(self.base_args());
+        argv.extend(self.try_base_args()?);
         argv.extend(["-o", "ClearAllForwardings=yes", "-t"].map(str::to_owned));
         argv.push(self.target.clone());
         argv.push(format!("sh -c {} thurm", quote(script)?));
@@ -172,6 +219,22 @@ impl Ssh {
         run_command(&mut cmd, input, timeout)
     }
 
+    /// Like [`Ssh::run`], aborting promptly and killing the child `ssh` process when `cancel`
+    /// becomes `true`.
+    pub fn run_cancellable(
+        &self,
+        script: &str,
+        args: &[&str],
+        input: Option<&[u8]>,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<String, SshError> {
+        let mut cmd = self
+            .command(script, args)
+            .map_err(|e| SshError::Attention(e.to_string()))?;
+        run_command_cancellable(&mut cmd, input, timeout, Some(cancel))
+    }
+
     /// The tunnel: forwards `local` (a Unix socket on this machine) to `remote` (the daemon's
     /// socket there) and nothing else. `ClearAllForwardings` is not used: it drops the `-L`
     /// given on the command line too (checked with OpenSSH 10.5), so [`check_forwards`]
@@ -179,9 +242,9 @@ impl Ssh {
     /// `LocalForward`s still come along; without `ExitOnForwardFailure` a port one of them
     /// can't bind is a warning, not a tunnel that fails forever (the tunnel is up once its
     /// socket answers).
-    pub fn tunnel_command(&self, local: &Path, remote: &str) -> Command {
+    pub fn try_tunnel_command(&self, local: &Path, remote: &str) -> Result<Command, String> {
         let mut cmd = Command::new(&self.program);
-        cmd.args(self.base_args())
+        cmd.args(self.try_base_args()?)
             .args([
                 "-N",
                 "-T",
@@ -197,7 +260,45 @@ impl Ssh {
             ])
             .arg(format!("{}:{remote}", local.display()))
             .arg(&self.target);
-        cmd
+        Ok(cmd)
+    }
+
+    /// On-demand SSH agent reverse-forward command (`-R remote_sock:local_sock`), keeping
+    /// `ForwardAgent=no` so only this explicit socket forward lends the agent.
+    pub fn agent_forward_command(
+        &self,
+        remote_sock: &str,
+        local_sock: &Path,
+    ) -> Result<Command, String> {
+        validate_remote_forward_socket(remote_sock)?;
+        let local_str = local_sock
+            .to_str()
+            .ok_or_else(|| "local SSH agent socket path is not valid UTF-8".to_owned())?;
+        thurm_config::validate_concrete_socket_str(local_str)?;
+        if local_str.contains(':') {
+            return Err("local SSH agent socket path must not contain ':'".into());
+        }
+        // OpenSSH passes `-R` through `vdollar_percent_expand()`, so `%` in the local socket
+        // path must be escaped as `%%` (while `$`, `\`, and unsafe scalars are rejected above).
+        let escaped_local = local_str.replace('%', "%%");
+        let mut cmd = Command::new(&self.program);
+        cmd.args(self.try_base_args()?)
+            .args([
+                "-N",
+                "-T",
+                "-o",
+                "StreamLocalBindUnlink=yes",
+                "-o",
+                "StreamLocalBindMask=0177",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "Compression=no",
+                "-R",
+            ])
+            .arg(format!("{remote_sock}:{escaped_local}"))
+            .arg(&self.target);
+        Ok(cmd)
     }
 
     /// The effective client config for the host (`ssh -G`), for [`check_forwards`].
@@ -205,18 +306,19 @@ impl Ssh {
         if self.config == generated_config_path() {
             prepare_dir().map_err(|e| SshError::Attention(format!("ssh config: {e}")))?;
         }
+        let args = self.try_base_args().map_err(SshError::Attention)?;
         let mut cmd = Command::new(&self.program);
-        cmd.args(self.base_args()).arg("-G").arg(&self.target);
+        cmd.args(args).arg("-G").arg(&self.target);
         run_command(&mut cmd, None, Duration::from_secs(10))
     }
 
     /// `GIT_SSH_COMMAND` for git talking to this host with the same hardening.
-    pub fn git_ssh_command(&self) -> String {
+    pub fn try_git_ssh_command(&self) -> Result<String, String> {
         let mut parts = vec![shell_word(&self.program.display().to_string())];
-        parts.extend(self.base_args().iter().map(|a| shell_word(a)));
+        parts.extend(self.try_base_args()?.iter().map(|a| shell_word(a)));
         parts.push("-o".into());
         parts.push("ClearAllForwardings=yes".into());
-        parts.join(" ")
+        Ok(parts.join(" "))
     }
 
     /// A git URL for `path` (absolute) on this host.
@@ -228,6 +330,47 @@ impl Ssh {
             format!("{}:{path}", self.target)
         }
     }
+}
+
+/// Validates a remote Unix socket path before passing it to OpenSSH `-R`: strict ASCII
+/// path allowlist (`/._-+@` + alphanumerics), no `..` or `.` components, and no `%`/`$`/`\`.
+pub fn validate_remote_forward_socket(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err(format!(
+            "remote SSH agent socket path {path:?} must be absolute"
+        ));
+    }
+    if !path
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | '@'))
+    {
+        return Err(format!(
+            "remote SSH agent socket path {path:?} contains disallowed characters"
+        ));
+    }
+    let mut comps = Path::new(path).components();
+    if comps.next() != Some(Component::RootDir) {
+        return Err(format!(
+            "remote SSH agent socket path {path:?} must be absolute"
+        ));
+    }
+    let mut has_file = false;
+    for comp in comps {
+        match comp {
+            Component::Normal(_) => has_file = true,
+            _ => {
+                return Err(format!(
+                    "remote SSH agent socket path {path:?} must not contain '.' or '..' components"
+                ));
+            }
+        }
+    }
+    if !has_file {
+        return Err(format!(
+            "remote SSH agent socket path {path:?} must point to a socket file"
+        ));
+    }
+    Ok(())
 }
 
 /// Rejects destinations ssh would take as an option, or that are not one word.
@@ -339,6 +482,15 @@ pub fn run_command(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<String, SshError> {
+    run_command_cancellable(cmd, input, timeout, None)
+}
+
+fn run_command_cancellable(
+    cmd: &mut Command,
+    input: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, SshError> {
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -371,6 +523,14 @@ pub fn run_command(
     let deadline = Instant::now() + timeout;
     let mut poll_delay = Duration::from_millis(1);
     let status = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = writer.join();
+            let _ = out_t.join();
+            let _ = err_t.join();
+            return Err(SshError::Transient("cancelled".into()));
+        }
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) => {
@@ -380,6 +540,9 @@ pub fn run_command(
                 else {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = writer.join();
+                    let _ = out_t.join();
+                    let _ = err_t.join();
                     return Err(SshError::Transient(format!(
                         "ssh did not finish within {} s",
                         timeout.as_secs()
@@ -392,7 +555,14 @@ pub fn run_command(
                     _ => Duration::from_millis(10),
                 };
             }
-            Err(e) => return Err(SshError::Transient(e.to_string())),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = writer.join();
+                let _ = out_t.join();
+                let _ = err_t.join();
+                return Err(SshError::Transient(e.to_string()));
+            }
         }
     };
     let _ = writer.join();
@@ -476,6 +646,7 @@ mod tests {
             config: "/c".into(),
             program: "ssh".into(),
             extra: vec![],
+            ssh_agent: SshAgentConfig::default(),
         };
         let cmd = ssh.command("echo \"$1\"", &["a b"]).unwrap();
         let args: Vec<String> = cmd
@@ -489,6 +660,10 @@ mod tests {
             args.windows(2)
                 .any(|w| w == ["-o", "ClearAllForwardings=yes"])
         );
+        assert!(
+            !args.iter().any(|a| a.starts_with("IdentityAgent=")),
+            "system default must not override ~/.ssh/config IdentityAgent"
+        );
         assert!(ssh.command("echo 'x'", &[]).is_err());
         assert!(ssh.command("true", &["a\\b"]).is_err());
     }
@@ -500,9 +675,11 @@ mod tests {
             config: "/c".into(),
             program: "ssh".into(),
             extra: vec![],
+            ssh_agent: SshAgentConfig::default(),
         };
         let args: Vec<String> = ssh
-            .tunnel_command(Path::new("/l.sock"), "/r.sock")
+            .try_tunnel_command(Path::new("/l.sock"), "/r.sock")
+            .unwrap()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
@@ -537,8 +714,10 @@ mod tests {
                 config: "/c".into(),
                 program: "ssh".into(),
                 extra,
+                ssh_agent: SshAgentConfig::default(),
             };
-            ssh.tunnel_command(Path::new("/l.sock"), "/r.sock")
+            ssh.try_tunnel_command(Path::new("/l.sock"), "/r.sock")
+                .unwrap()
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect()
@@ -575,7 +754,159 @@ mod tests {
             "ssh://me@box:2222/home/me/m.git"
         );
         ssh.program = "/usr/bin/ssh".into();
-        assert!(ssh.git_ssh_command().starts_with("/usr/bin/ssh -F "));
+        assert!(ssh.try_git_ssh_command().unwrap().starts_with("/usr/bin/ssh -F "));
+    }
+
+    #[test]
+    fn identity_agent_escapes_percent_quotes_and_rejects_bad_paths() {
+        assert_eq!(
+            format_identity_agent_option(Path::new("/tmp/100%/agent sock.sock")).unwrap(),
+            "IdentityAgent=\"/tmp/100%%/agent sock.sock\""
+        );
+        for bad in [
+            "/tmp/bad\"quote.sock",
+            "/tmp/bad\nline.sock",
+            "/tmp/${AWS_SECRET_ACCESS_KEY}/agent.sock",
+            "/tmp/$HOME/agent.sock",
+            "/tmp/back\\slash.sock",
+            "relative.sock",
+        ] {
+            assert!(
+                format_identity_agent_option(Path::new(bad)).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_ssh_agent_wires_identity_agent_and_agent_forward_command() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = PathBuf::from(format!("/tmp/thurm-ssh-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("100%agent.sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let ssh = Ssh::new("me@box")
+            .unwrap()
+            .with_ssh_agent(thurm_config::SshAgent::Custom, sock.to_string_lossy().into_owned());
+        let args = ssh.try_base_args().unwrap();
+        let expected = format!("IdentityAgent=\"{}\"", sock.display().to_string().replace('%', "%%"));
+        assert!(args.windows(2).any(|w| w == ["-o", expected.as_str()]), "{args:?}");
+
+        let fwd = ssh
+            .agent_forward_command("/home/me/.cache/thurm/agent/abc.sock", &sock)
+            .unwrap();
+        let fargs: Vec<String> = fwd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(fargs.windows(2).any(|w| w == ["-o", "ForwardAgent=no"]));
+        assert!(fargs.windows(2).any(|w| w == ["-o", "ExitOnForwardFailure=yes"]));
+        assert!(fargs.windows(2).any(|w| w == ["-o", "StreamLocalBindMask=0177"]));
+        assert!(fargs.windows(2).any(|w| w == ["-o", "StreamLocalBindUnlink=yes"]));
+        let expected_local = sock.display().to_string().replace('%', "%%");
+        assert!(
+            fargs
+                .windows(2)
+                .any(|w| w[0] == "-R" && w[1] == format!("/home/me/.cache/thurm/agent/abc.sock:{expected_local}")),
+            "{fargs:?}"
+        );
+
+        // Reject ${VAR}, %, \, spaces, and .. in remote socket path.
+        for bad_remote in [
+            "/tmp/${AWS_SECRET_ACCESS_KEY}/abc.sock",
+            "/tmp/100%/abc.sock",
+            "/tmp/a\\b/abc.sock",
+            "/tmp/../abc.sock",
+            "/tmp/with space/abc.sock",
+        ] {
+            assert!(
+                ssh.agent_forward_command(bad_remote, &sock).is_err(),
+                "expected rejection for {bad_remote:?}"
+            );
+        }
+
+        // Verify with real `ssh -G` when `ssh` is on PATH: 1Password spaces, `%` escaping in
+        // both IdentityAgent and `-R`, and single-quote-safe `try_git_ssh_command()`.
+        if thurm_config::which("ssh").is_some() {
+            let group_dir = dir.join("Group Containers");
+            std::fs::create_dir(&group_dir).unwrap();
+            std::fs::set_permissions(&group_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let space_sock = group_dir.join("100%agent.sock");
+            let _ls = UnixListener::bind(&space_sock).unwrap();
+            std::fs::set_permissions(&space_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let empty_cfg = dir.join("empty_ssh_config");
+            std::fs::write(&empty_cfg, "").unwrap();
+            let mut real_ssh = Ssh::new("me@box")
+                .unwrap()
+                .with_ssh_agent(thurm_config::SshAgent::Custom, space_sock.to_string_lossy().into_owned());
+            real_ssh.config = empty_cfg;
+
+            let eff = real_ssh.effective_config().unwrap();
+            let id_line = eff
+                .lines()
+                .find(|l| l.starts_with("identityagent "))
+                .expect("identityagent in ssh -G output");
+            assert_eq!(id_line, format!("identityagent {}", space_sock.display()));
+
+            let fwd_g = real_ssh
+                .agent_forward_command("/home/me/.cache/thurm/agent/abc.sock", &space_sock)
+                .unwrap();
+            // Strip `-N` and `-T` and pass `-G` to parse the `-R` line with OpenSSH itself.
+            let mut g_args: Vec<String> = fwd_g
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .filter(|a| a != "-N" && a != "-T")
+                .collect();
+            let target = g_args.pop().unwrap();
+            g_args.push("-G".into());
+            g_args.push(target);
+            let out = Command::new("ssh").args(&g_args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "ssh -G failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let g_stdout = String::from_utf8_lossy(&out.stdout);
+            let rf_line = g_stdout
+                .lines()
+                .find(|l| l.starts_with("remoteforward "))
+                .expect("remoteforward in ssh -G output");
+            assert_eq!(
+                rf_line,
+                format!(
+                    "remoteforward /home/me/.cache/thurm/agent/abc.sock {}",
+                    space_sock.display()
+                )
+            );
+
+            // `try_git_ssh_command()` with an `IdentityAgent` containing spaces & `%` must parse
+            // cleanly when invoked through `sh -c`.
+            let git_ssh = real_ssh.try_git_ssh_command().unwrap();
+            let sh_out = Command::new("sh")
+                .arg("-c")
+                .arg(format!("{git_ssh} -G me@box"))
+                .output()
+                .unwrap();
+            assert!(
+                sh_out.status.success(),
+                "GIT_SSH_COMMAND failed: {}",
+                String::from_utf8_lossy(&sh_out.stderr)
+            );
+            let sh_stdout = String::from_utf8_lossy(&sh_out.stdout);
+            assert!(
+                sh_stdout
+                    .lines()
+                    .any(|l| l == format!("identityagent {}", space_sock.display())),
+                "{sh_stdout}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

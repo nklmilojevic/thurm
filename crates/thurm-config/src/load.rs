@@ -265,6 +265,7 @@ impl Config {
         if self.cursor.shader_custom_path.contains('\0') {
             return Err("cursor.shader_custom_path must not contain NUL bytes".to_owned());
         }
+        crate::ssh_agent::validate_ssh_agent_socket_str(&self.ssh_agent_socket)?;
         for (name, wg) in &self.wireguard {
             validate_wireguard_profile(name, wg)?;
         }

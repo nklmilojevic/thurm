@@ -30,7 +30,7 @@ pub trait Host {
     /// A URL git on this machine can push to for `path` there.
     fn git_url(&self, path: &str) -> String;
     /// Environment for local git talking to the host.
-    fn git_env(&self) -> Vec<(String, String)>;
+    fn git_env(&self) -> Result<Vec<(String, String)>, String>;
 }
 
 /// A `[[remote]]` host reached with [`Ssh`].
@@ -59,8 +59,11 @@ impl Host for SshHost {
         self.ssh.git_url(path)
     }
 
-    fn git_env(&self) -> Vec<(String, String)> {
-        vec![("GIT_SSH_COMMAND".into(), self.ssh.git_ssh_command())]
+    fn git_env(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(vec![(
+            "GIT_SSH_COMMAND".into(),
+            self.ssh.try_git_ssh_command()?,
+        )])
     }
 }
 
@@ -96,8 +99,8 @@ impl Host for LocalHost {
         path.to_owned()
     }
 
-    fn git_env(&self) -> Vec<(String, String)> {
-        Vec::new()
+    fn git_env(&self) -> Result<Vec<(String, String)>, String> {
+        Ok(Vec::new())
     }
 }
 
@@ -453,7 +456,7 @@ pub fn prepare(host: &dyn Host, path: &Path, branch: Option<&str>) -> Result<Han
     let url = host.git_url(&mirror);
 
     let mut push = git(&repo);
-    push.envs(host.git_env()).args([
+    push.envs(host.git_env()?).args([
         "push",
         "--quiet",
         "--no-verify",
@@ -520,7 +523,7 @@ pub fn prepare(host: &dyn Host, path: &Path, branch: Option<&str>) -> Result<Han
 pub fn fetch(host: &dyn Host, h: &mut Handoff) -> Result<String, String> {
     let repo = PathBuf::from(&h.repo);
     let mut c = git(&repo);
-    c.envs(host.git_env()).args([
+    c.envs(host.git_env()?).args([
         "fetch",
         "--quiet",
         "--no-tags",

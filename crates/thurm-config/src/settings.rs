@@ -121,6 +121,15 @@ const RESUME_PROGRAMS: &[&str] = &["off", "rules", "all"];
 const UPDATE_CHANNEL: &[&str] = &["auto", "release", "tip"];
 const QUICK_POSITION: &[&str] = &["top", "bottom", "left", "right", "center"];
 const QUICK_SCREEN: &[&str] = &["mouse", "main"];
+const SSH_AGENT: &[&str] = &[
+    "system",
+    "1password",
+    "secretive",
+    "bitwarden",
+    "yubikey_agent",
+    "gpg_agent",
+    "custom",
+];
 
 /// Every option, in the order the window shows them. The notification matrix follows
 /// `notifications.bell_badge`.
@@ -457,6 +466,8 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("programs.define", "Custom programs", Kind::Table),
     ("push.relay", "Push relay", Kind::Text),
     ("push.code", "Push relay code", Kind::Text),
+    ("ssh_agent", "SSH agent", Kind::Enum(SSH_AGENT)),
+    ("ssh_agent_socket", "Custom socket path", Kind::Text),
     ("tailscale.enabled", "Serve over Tailscale", Kind::Bool),
     ("tailscale.web", "Browser client", Kind::Bool),
     ("tailscale.hostname", "Tailnet hostname", Kind::Text),
@@ -922,7 +933,9 @@ fn section_of(key: &str) -> &'static str {
     match key.split('.').next() {
         Some("colors" | "cursor") => "appearance",
         Some("keybindings" | "commands" | "on") => "keys",
-        Some("remote" | "push" | "tailscale" | "wireguard") => "remotes",
+        Some("remote" | "push" | "tailscale" | "wireguard" | "ssh_agent" | "ssh_agent_socket") => {
+            "remotes"
+        }
         Some(top) => SECTIONS
             .iter()
             .find(|(id, _)| *id == top)

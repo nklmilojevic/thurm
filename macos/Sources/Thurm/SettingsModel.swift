@@ -223,8 +223,14 @@ struct SettingGroup {
 }
 
 enum SettingGroups {
-    private static let tables = ["colors": "Colors", "cursor": "Cursor", "tailscale": "Tailscale"]
-    private static let headingOrder = ["Theme", "Colors", "Cursor"]
+    private static let tables = [
+        "colors": "Colors",
+        "cursor": "Cursor",
+        "ssh_agent": "SSH Agent",
+        "ssh_agent_socket": "SSH Agent",
+        "tailscale": "Tailscale",
+    ]
+    private static let headingOrder = ["Theme", "Colors", "Cursor", "SSH Agent"]
 
     static func heading(for item: SettingItem) -> String? {
         if item.key == "colors.theme" { return "Theme" }

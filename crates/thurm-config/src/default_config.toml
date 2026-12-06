@@ -5,6 +5,13 @@
 # written, then raises this. Leave it as it is.
 config_version = 9
 
+# SSH agent used for remote connections and `thurm remote forward --ssh-agent`:
+# "system" ($SSH_AUTH_SOCK / ~/.ssh/config), "1password", "secretive", "bitwarden",
+# "yubikey_agent", "gpg_agent", or "custom".
+ssh_agent = "system"
+# Custom SSH agent Unix socket path (used when `ssh_agent = "custom"`, supports leading `~/`).
+ssh_agent_socket = ""
+
 [font]
 # A family or a face name ("TX-02 Retina ExtraCondensed"). JetBrains Mono ships with Thurm.
 family = "JetBrains Mono"
