@@ -29,14 +29,10 @@ die() { echo "error: $*" >&2; exit 1; }
 [[ -d "$APP" ]] || die "Run macos/build.sh first"
 [[ "$PREVIEW" == 0 || "$NOTARIZE" == 0 ]] || die "A preview cannot be notarized"
 
-IDENTITY="${THURM_SIGN_IDENTITY:-}"
-if [[ -z "$IDENTITY" && -f "$HERE/.sign-identity" ]]; then
-    IDENTITY="$(head -n1 "$HERE/.sign-identity")"
-fi
+# shellcheck source=release/sign-identity.sh
+source "$HERE/release/sign-identity.sh"
 if [[ "$PREVIEW" == 0 ]]; then
-    [[ -n "$IDENTITY" && "$IDENTITY" != - ]] || die "Set THURM_SIGN_IDENTITY to a Developer ID Application certificate"
-    security find-identity -v -p codesigning | grep -F "$IDENTITY" | grep -q '"Developer ID Application:' \
-        || die "A valid Developer ID Application identity is required"
+    resolve_sign_identity "$HERE/.sign-identity" 1
     SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
     for binary in "$APP" "$APP/Contents/Helpers/thurm" "$APP/Contents/Helpers/Thurm Daemon.app" \
         "$APP/Contents/Helpers/thurm-nvim" "$APP/Contents/Helpers/thurm-intelligence" \
@@ -78,7 +74,7 @@ cp "$HERE/Resources/dmg-layout.DS_Store" "$WORK/stage/.DS_Store"
 hdiutil create -volname Thurm -srcfolder "$WORK/stage" -fs HFS+ -format UDZO \
     -imagekey zlib-level=9 "$WORK/Thurm.dmg"
 if [[ "$PREVIEW" == 0 ]]; then
-    codesign --force --timestamp --sign "$IDENTITY" "$WORK/Thurm.dmg"
+    codesign --force --timestamp --sign "$SIGN_IDENTITY" "$WORK/Thurm.dmg"
     codesign --verify --strict "$WORK/Thurm.dmg"
 fi
 if [[ "$NOTARIZE" == 1 ]]; then

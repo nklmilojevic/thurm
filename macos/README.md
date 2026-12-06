@@ -32,7 +32,13 @@ open macos/build/Thurm.app
    `Contents/Helpers/{Thurm Daemon.app,thurm,thurm-nvim}`,
    `Contents/Frameworks/Sparkle.framework`, resources, and `Info.plist` with the version,
    build number and (release builds only) the update feed;
-5. signs the bundle: ad hoc, or with `THURM_SIGN_IDENTITY` (inside out, hardened runtime).
+5. signs the bundle (inside out, hardened runtime): uses `THURM_SIGN_IDENTITY` or
+   `macos/.sign-identity` (gitignored) when set; otherwise local non-CI builds auto-detect a
+   single valid *Developer ID Application* or *Apple Development* certificate from your keychain
+   so macOS privacy grants (Downloads, Automation, etc.) survive rebuilds. Falls back to ad hoc
+   when no matching certificate (or more than one) is found, or when `THURM_SIGN_IDENTITY=-` is
+   set. Without an Apple Developer certificate, you can create a self-signed Code Signing
+   certificate in Keychain Access and put its name in `macos/.sign-identity`.
 
 To work on the Swift code, build once with the script, then open `macos/Package.swift` in
 Xcode or run `swift build` in `macos/` (set `THURM_LIB_DIR` if the Rust library lives somewhere
