@@ -345,7 +345,7 @@ fn prune_finished_terminal_bridges() -> Vec<thurm_remote::wireguard::WgTcpBridge
 }
 
 fn retain_terminal_bridge(bridge: thurm_remote::wireguard::WgTcpBridge) -> Result<(), String> {
-    let finished = {
+    let (finished, full) = {
         let mut guard = TERMINAL_BRIDGES.lock();
         let mut finished = Vec::new();
         let mut active = Vec::with_capacity(guard.len());
@@ -357,13 +357,16 @@ fn retain_terminal_bridge(bridge: thurm_remote::wireguard::WgTcpBridge) -> Resul
             }
         }
         *guard = active;
-        if guard.len() >= MAX_TERMINAL_BRIDGES {
-            return Err("too many active WireGuard terminal sessions".into());
+        let full = guard.len() >= MAX_TERMINAL_BRIDGES;
+        if !full {
+            guard.push(bridge);
         }
-        guard.push(bridge);
-        finished
+        (finished, full)
     };
     drop(finished);
+    if full {
+        return Err("too many active WireGuard terminal sessions".into());
+    }
     Ok(())
 }
 
@@ -480,21 +483,12 @@ pub extern "C" fn thurm_remotes_stop() {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_remote_kick(name: *const c_char, restart: bool) {
     let name = unsafe { opt_str(name) };
-    let mut wg_to_invalidate = Vec::new();
     if let Some(m) = MANAGER.lock().as_ref() {
         for (n, s) in &m.supervisors {
             if name.is_none_or(|x| x == n) {
-                if restart
-                    && let Some((_, _, _, Some(wg_name), _)) = m.destinations.get(n)
-                {
-                    wg_to_invalidate.push(format!("profile:{wg_name}"));
-                }
                 s.supervisor.kick(restart);
             }
         }
-    }
-    for key in wg_to_invalidate {
-        thurm_remote::wireguard::WgPool::shared().invalidate(&key);
     }
 }
 

@@ -803,7 +803,9 @@ impl WgPool {
                     }
                 }
                 if !guard.in_flight.contains(profile_key) {
-                    while guard.tunnels.len() >= MAX_POOLED_TUNNELS {
+                    while guard.tunnels.len().saturating_add(guard.in_flight.len())
+                        >= MAX_POOLED_TUNNELS
+                    {
                         if let Some(victim) = take_oldest_idle_locked(&mut guard) {
                             stale_to_drop.push(victim);
                         } else {
@@ -1082,8 +1084,11 @@ impl WgTcpBridge {
                 let conn_done_notify = Arc::new(tokio::sync::Notify::new());
                 rt.block_on(async move {
                     if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
-                        let accept_deadline =
-                            opts.accept_timeout.map(|d| tokio::time::Instant::now() + d);
+                        let accept_deadline = opts.accept_timeout.map(|d| {
+                            let now = tokio::time::Instant::now();
+                            now.checked_add(d)
+                                .unwrap_or_else(|| now + Duration::from_secs(86_400))
+                        });
                         let mut accepted_total = 0usize;
                         loop {
                             if thread_stop.load(Ordering::Acquire) || *stop_accept_rx.borrow() {
@@ -1165,12 +1170,14 @@ impl WgTcpBridge {
 
                     while active_conns.load(Ordering::Acquire) > 0 && !*shutdown_rx.borrow() {
                         let notified = conn_done_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
                         if active_conns.load(Ordering::Acquire) == 0 {
                             break;
                         }
                         tokio::select! {
                             _ = shutdown_rx.changed() => break,
-                            _ = notified => {}
+                            _ = &mut notified => {}
                         }
                     }
                 });

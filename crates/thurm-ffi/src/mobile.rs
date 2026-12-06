@@ -3783,8 +3783,8 @@ mod tests {
         let psk = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
 
         // Pre-populated `*err` pointer is reset cleanly on success.
-        let c_stale = std::ffi::CString::new("stale error").unwrap();
-        let mut err: *mut c_char = c_stale.into_raw();
+        let mut dummy: c_char = 0;
+        let mut err: *mut c_char = &mut dummy;
 
         // 1. wg-quick .conf document
         let conf = format!(

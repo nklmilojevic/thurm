@@ -2425,7 +2425,9 @@ fn direct_serve_wg_supports_shells_blocks_udp_mosh_and_reconnects_over_tunnel() 
         let mut ready_tx = Some(ready_tx);
         let mut proxies = Vec::new();
         while !stop_srv.load(Ordering::Acquire) {
-            let listener = peer_b_srv.bind_listener(2223).expect("bind wg ssh port");
+            let Ok(listener) = peer_b_srv.bind_listener(2223) else {
+                break;
+            };
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(());
             }

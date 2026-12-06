@@ -1321,7 +1321,10 @@ impl Session {
                     (h, Some(keepalive), None)
                 }
                 ConnectTransport::WgSpec { spec, host, port } => {
-                    let deadline = tokio::time::Instant::now() + timeout;
+                    let now = tokio::time::Instant::now();
+                    let deadline = now
+                        .checked_add(timeout)
+                        .unwrap_or_else(|| now + Duration::from_secs(86_400));
                     let joined = await_cancellable(
                         tokio::time::timeout_at(
                             deadline,

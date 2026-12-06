@@ -2060,7 +2060,9 @@ fn ssh_connects_over_real_wireguard_tunnel_and_enforces_host_keys_and_allowed_ip
         let mut ready_tx = Some(ready_tx);
         let mut proxies = Vec::new();
         while !stop_srv.load(Ordering::Acquire) {
-            let listener = peer_b_srv.bind_listener(2222).expect("bind wg ssh port");
+            let Ok(listener) = peer_b_srv.bind_listener(2222) else {
+                break;
+            };
             if let Some(tx) = ready_tx.take() {
                 let _ = tx.send(());
             }
