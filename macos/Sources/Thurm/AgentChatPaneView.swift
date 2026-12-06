@@ -303,8 +303,38 @@ final class AgentChatPaneViewModel: ObservableObject {
 final class AgentChatHostView: NSView {
     weak var controller: AgentChatPaneController?
     var previewURL: URL?
+    var pinchZoom = PinchZoomAccumulator()
 
     override var isFlipped: Bool { true }
+
+    override func magnify(with event: NSEvent) {
+        handleMagnify(
+            phase: event.phase,
+            magnification: event.magnification
+        )
+    }
+
+    func handleMagnify(
+        phase: NSEvent.Phase,
+        magnification: CGFloat,
+        pinchToZoomEnabled: Bool? = nil,
+        applyDelta: ((CGFloat) -> Void)? = nil
+    ) {
+        let enabled = pinchToZoomEnabled ?? SessionManager.shared.config.pinchToZoom
+        guard enabled else { return }
+        let steps = pinchZoom.step(
+            magnification: magnification,
+            begins: phase == .began || phase == .mayBegin,
+            ends: phase == .ended || phase == .cancelled
+        )
+        if steps != 0 {
+            if let applyDelta {
+                applyDelta(CGFloat(steps))
+            } else {
+                SessionManager.shared.changeFontSize(by: CGFloat(steps))
+            }
+        }
+    }
 
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
         MainActor.assumeIsolated { previewURL != nil && window != nil }
@@ -3759,8 +3789,9 @@ struct AgentMacComposerTextView: NSViewRepresentable {
         let targetFont = NSFont.systemFont(ofSize: typography.composer)
         if tv.font?.pointSize != targetFont.pointSize {
             tv.font = targetFont
-            DispatchQueue.main.async {
-                context.coordinator.updateHeight()
+            let coordinator = context.coordinator
+            DispatchQueue.main.async { [weak coordinator] in
+                coordinator?.updateHeight()
             }
         }
 

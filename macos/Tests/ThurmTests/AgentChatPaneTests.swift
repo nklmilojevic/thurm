@@ -14,6 +14,7 @@ final class AgentChatPaneTests: XCTestCase {
     private var savedCapChecker: (@MainActor (HostId) -> Bool)!
     private var savedPanes: [PaneKey: PaneInfo] = [:]
     private var savedConfig = AppConfig()
+    private var savedFontSizeOverride: CGFloat?
 
     override func setUp() async throws {
         try await super.setUp()
@@ -26,12 +27,14 @@ final class AgentChatPaneTests: XCTestCase {
         savedCapChecker = SessionManager.shared.agentStreamCapabilityChecker
         savedPanes = SessionManager.shared.panes
         savedConfig = SessionManager.shared.config
+        savedFontSizeOverride = SessionManager.shared.fontSizeOverride
     }
 
     override func tearDown() async throws {
         SessionManager.shared.agentStreamCapabilityChecker = savedCapChecker
         SessionManager.shared.panes = savedPanes
         SessionManager.shared.config = savedConfig
+        SessionManager.shared.fontSizeOverride = savedFontSizeOverride
         AgentStreamStore.shared.hasCapability = savedHasCap
         AgentStreamStore.shared.isConnected = savedIsConn
         AgentStreamStore.shared.requestAsync = savedReqAsync
@@ -896,5 +899,53 @@ final class AgentChatPaneTests: XCTestCase {
         let fLarge = try XCTUnwrap(attrLarge.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
         XCTAssertEqual(fDefault.pointSize, 13.5)
         XCTAssertEqual(fLarge.pointSize, 27)
+    }
+
+    func testChatHostViewMagnifyScalesFontSizeIdenticallyToTerminalView() throws {
+        let p1 = PaneKey.local(9001)
+        let cfg = AppConfig()
+        cfg.fontSize = 14
+        cfg.pinchToZoom = false
+        SessionManager.shared.config = cfg
+        SessionManager.shared.fontSizeOverride = nil
+
+        let controller = AgentChatPaneController(
+            pane: p1,
+            onSwitchToTerminal: {},
+            onFocusPane: {}
+        )
+        let hostView = try XCTUnwrap(controller.view as? AgentChatHostView)
+        XCTAssertIdentical(hostView.controller, controller)
+
+        // Disabled pinchToZoom must ignore magnification.
+        hostView.handleMagnify(phase: .began, magnification: 0.30)
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 14)
+
+        // Enable pinchToZoom and verify sub-threshold accumulation + step parity with TerminalView.
+        cfg.pinchToZoom = true
+        SessionManager.shared.config = cfg
+        let revBefore = AgentStreamStore.shared.themeRevision
+
+        hostView.handleMagnify(phase: .began, magnification: 0.08)
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 14)
+        hostView.handleMagnify(phase: .changed, magnification: 0.06) // total 0.14 >= 0.12 -> +1 step
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 15)
+        XCTAssertGreaterThan(AgentStreamStore.shared.themeRevision, revBefore)
+
+        // Remaining 0.02 + 0.24 = 0.26 -> +2 steps -> 17pt.
+        hostView.handleMagnify(phase: .changed, magnification: 0.24)
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 17)
+        XCTAssertEqual(
+            AgentChatTypography(baseSize: SessionManager.shared.effectiveFontSize).baseSize,
+            17
+        )
+
+        // Ending resets accumulator so leftover delta does not leak into next gesture.
+        hostView.handleMagnify(phase: .ended, magnification: 0.0)
+        XCTAssertEqual(hostView.pinchZoom.accumulated, 0)
+
+        // Pinching out decreases font size.
+        hostView.handleMagnify(phase: .began, magnification: -0.25) // -2 steps -> 15pt
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 15)
     }
 }
