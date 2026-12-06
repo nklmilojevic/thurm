@@ -61,7 +61,7 @@ jobs:
           # Everything the crates build, embed or test with, and this workflow.
           rust='crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|shell-integration/|completions/|skills/|examples/plugins/leaf/init\.lua$|licenses/|config\.example\.toml$|macos/Resources/fonts/|scripts/third-party-licenses\.py$|\.github/workflows/ci\.yml$'
           area rust "^($rust)"
-          area macos '^(macos/(Sources/|Tests/|Resources/|Package\.(swift|resolved)$)|crates/thurm-ffi/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
+          area macos '^(macos/(Sources/|Tests/|Resources/|Package\.(swift|resolved)$|release/extract-appintents\.sh$)|crates/thurm-ffi/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
           area release-scripts '^(macos/build\.sh$|macos/compile-icon\.sh$|macos/package-dmg\.sh$|macos/release/|\.github/workflows/ci\.yml$)'
           area app-icon '^(macos/Resources/AppIcon\.icon/|macos/compile-icon\.sh$|macos/build\.sh$|\.github/workflows/ci\.yml$)'
           area docs '^(docs/|config\.example\.toml$|\.github/workflows/ci\.yml$)'
@@ -129,8 +129,12 @@ jobs:
         env:
           THURM_LIB_DIR: ${{ github.workspace }}/target/debug
         run: |
+          xcodebuild -version
           swift --version
-          THURM_SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)" swift build -c release --arch arm64
+          SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+          THURM_SDK_VERSION="$SDK_VERSION" swift build --build-system swiftbuild -c release --arch arm64
+          BIN_DIR="$(THURM_SDK_VERSION="$SDK_VERSION" swift build --build-system swiftbuild -c release --arch arm64 --show-bin-path)"
+          ./release/extract-appintents.sh "$PWD" "$BIN_DIR" "$RUNNER_TEMP/appintents-resources"
       - name: Build tests
         working-directory: macos
         env:
