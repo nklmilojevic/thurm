@@ -1372,10 +1372,10 @@ private struct FontPicker: View {
                     .strokeBorder(isHovered ? theme.cardBorder : Color.clear, lineWidth: 0.75)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .frame(maxWidth: 220, alignment: .trailing)
+            .onHover { isHovered = $0 }
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .frame(maxWidth: 220, alignment: .trailing)
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             FontPickerPopover(
                 currentValue: item.text,

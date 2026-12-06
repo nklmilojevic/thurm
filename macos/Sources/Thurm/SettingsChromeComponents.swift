@@ -487,10 +487,10 @@ struct ThemePickerButton: View {
                     .strokeBorder(isHovered ? theme.cardBorder : Color.clear, lineWidth: 0.75)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .frame(maxWidth: maxWidth, alignment: .trailing)
+            .onHover { isHovered = $0 }
         }
         .buttonStyle(.plain)
-        .onHover { isHovered = $0 }
+        .frame(maxWidth: maxWidth, alignment: .trailing)
         .onAppear {
             catalog.loadSwatches(for: [currentName])
         }
