@@ -272,7 +272,7 @@ final class ThemeCatalog: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.loadedNames.formUnion(chunk)
-                for (k, v) in finalBatch {
+                for (k, v) in finalBatch where self.swatches[k] == nil {
                     self.swatches[k] = v
                 }
                 self.loadTask = nil

@@ -869,6 +869,7 @@ extension SessionManager {
     // MARK: - Config, fonts, and sidebar settings
 
     func reloadConfig(notifyDaemon: Bool, showToast: Bool? = nil, forceThemeReload: Bool = false) {
+        prePreviewTheme = nil
         if notifyDaemon {
             Core.shared.requestAsync(object: "ReloadConfig", timeout: Core.mainThreadTimeout) { resp in
                 if let dict = resp as? [String: Any], let err = dict["error"] as? String {
