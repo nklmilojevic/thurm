@@ -516,6 +516,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("keybindings", "Key bindings", Kind::Table),
     ("commands", "Commands", Kind::Table),
     ("on", "Event hooks", Kind::Table),
+    ("wireguard", "WireGuard tunnels", Kind::Table),
     ("remote", "Remote hosts", Kind::Table),
 ];
 
@@ -559,8 +560,10 @@ pub fn view_at(config: &Path) -> Json {
         ),
         Err(e) => (defaults.clone(), vec![], Some(e.message)),
     };
-    let base: Table = toml::from_str(&base_text).unwrap_or_default();
-    let overlay_table: Table = toml::from_str(&overlay_text).unwrap_or_default();
+    let mut base: Table = toml::from_str(&base_text).unwrap_or_default();
+    redact_wireguard_toml(&mut base);
+    let mut overlay_table: Table = toml::from_str(&overlay_text).unwrap_or_default();
+    redact_wireguard_toml(&mut overlay_table);
     let applied = overlay::merge(&base_text, &overlay_text)
         .map(|merged| merged.applied)
         .unwrap_or_default();
@@ -643,6 +646,32 @@ pub fn view_at(config: &Path) -> Json {
         "warnings": warnings,
         "error": error,
     })
+}
+
+fn redact_wireguard_toml(root: &mut Table) {
+    if let Some(wg) = root.get_mut("wireguard") {
+        redact_toml_value_secrets(wg);
+    }
+}
+
+fn redact_toml_value_secrets(value: &mut toml::Value) {
+    match value {
+        toml::Value::Table(table) => {
+            for (k, v) in table.iter_mut() {
+                if matches!(k.as_str(), "private_key" | "preshared_key") {
+                    *v = toml::Value::String("[REDACTED]".to_owned());
+                } else {
+                    redact_toml_value_secrets(v);
+                }
+            }
+        }
+        toml::Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_toml_value_secrets(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// [`view_at`] for the config file of this user.
@@ -888,7 +917,7 @@ fn section_of(key: &str) -> &'static str {
     match key.split('.').next() {
         Some("colors" | "cursor") => "appearance",
         Some("keybindings" | "commands" | "on") => "keys",
-        Some("remote" | "push" | "tailscale") => "remotes",
+        Some("remote" | "push" | "tailscale" | "wireguard") => "remotes",
         Some(top) => SECTIONS
             .iter()
             .find(|(id, _)| *id == top)

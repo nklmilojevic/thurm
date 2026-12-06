@@ -224,6 +224,7 @@ fn add_ssh(o: &AddOptions, target: &str, saved: &[RemoteConfig]) -> R {
         forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: normalized_icon(o.icon.as_deref()),
+        wireguard: None,
     };
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());
@@ -274,6 +275,7 @@ fn add_tailnet_only(o: &AddOptions, address: &str, saved: &[RemoteConfig]) -> R 
         forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: normalized_icon(o.icon.as_deref()),
+        wireguard: None,
     };
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());
@@ -315,6 +317,7 @@ fn add_tailnet(o: &AddOptions, tailnet: &str, saved: &[RemoteConfig]) -> R {
         forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: normalized_icon(o.icon.as_deref()),
+        wireguard: None,
     };
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());
@@ -395,6 +398,9 @@ fn host_label(r: &RemoteConfig) -> &str {
 
 /// How a host is reached, for lists.
 fn transport_label(r: &RemoteConfig, s: Option<&Status>) -> String {
+    if r.wireguard.is_some() {
+        return "wireguard".into();
+    }
     if r.tailnet.is_none() {
         return "ssh".into();
     }
@@ -635,13 +641,15 @@ fn offer_fix(
 }
 
 pub fn doctor_cmd(name: Option<&str>, fix: bool, assume: Option<bool>, json: bool) -> R {
+    let cfg = Config::load()?;
     let names: Vec<String> = match name {
-        Some(n) => vec![remote_config(n)?.name],
-        None => Config::load()?
-            .remote
-            .iter()
-            .map(|r| r.name.clone())
-            .collect(),
+        Some(n) => {
+            let r = cfg
+                .remote(n)
+                .ok_or_else(|| format!("no remote named {n:?}"))?;
+            vec![r.name.clone()]
+        }
+        None => cfg.remote.iter().map(|r| r.name.clone()).collect(),
     };
     if json && fix {
         // Fixes ask and report as they go, which JSON output can't carry.
@@ -657,9 +665,11 @@ pub fn doctor_cmd(name: Option<&str>, fix: bool, assume: Option<bool>, json: boo
     let mut healthy = true;
     let mut reports = Vec::new();
     for (i, n) in names.iter().enumerate() {
-        let r = remote_config(n)?;
-        let ssh = match thurm_remote::ssh_for(&r) {
-            Ok(ssh) => ssh,
+        let r = cfg
+            .remote(n)
+            .ok_or_else(|| format!("no remote named {n:?}"))?;
+        let ep = match thurm_remote::wireguard::ssh_endpoint_for_config(&cfg, n) {
+            Ok(ep) => ep,
             // Asked for by name: that host can't be checked. Among all of them: it is skipped.
             Err(e) if name.is_some() => return Err(e.into()),
             Err(e) => {
@@ -669,19 +679,24 @@ pub fn doctor_cmd(name: Option<&str>, fix: bool, assume: Option<bool>, json: boo
                     if i > 0 {
                         println!();
                     }
-                    println!("{n} ({})\n  - {e}", host_label(&r));
+                    println!("{n} ({})\n  - {e}", host_label(r));
                 }
                 continue;
             }
         };
-        let mut report = match doctor::run(&ssh, n, r.socket.as_deref(), local_bins().as_deref()) {
+        let mut report = match doctor::run(
+            &ep.ssh,
+            n,
+            ep.remote.socket.as_deref(),
+            local_bins().as_deref(),
+        ) {
             Ok(rep) => rep,
             Err(e) => {
                 healthy = false;
                 if json {
                     reports.push(serde_json::json!({"name": n, "error": e.to_string()}));
                 } else {
-                    println!("{n} ({})\n  ✗ ssh  {e}", host_label(&r));
+                    println!("{n} ({})\n  ✗ ssh  {e}", host_label(&ep.remote));
                 }
                 continue;
             }
@@ -694,10 +709,16 @@ pub fn doctor_cmd(name: Option<&str>, fix: bool, assume: Option<bool>, json: boo
         if i > 0 {
             println!();
         }
-        print_report(n, &ssh.target, &report);
+        print_report(n, &ep.unbridged_ssh.target, &report);
         if fix && !settled(&report) {
             println!();
-            report = fix_flow(&ssh, n, r.socket.as_deref(), &report, assume)?;
+            report = fix_flow(
+                &ep.ssh,
+                n,
+                ep.remote.socket.as_deref(),
+                &report,
+                assume,
+            )?;
             reload_app();
         } else if !settled(&report) {
             println!("  fix: thurm remote doctor {n} --fix");
@@ -715,11 +736,14 @@ pub fn doctor_cmd(name: Option<&str>, fix: bool, assume: Option<bool>, json: boo
 }
 
 pub fn install_cmd(name: &str, assume: Option<bool>) -> R {
-    let r = remote_config(name)?;
-    let ssh = thurm_remote::ssh_for(&r)?;
-    thurm_remote::ssh::prepare_dir()?;
-    let plan = install::plan(&ssh, r.socket.as_deref(), local_bins().as_deref())?;
-    install_flow(&ssh, name, r.socket.as_deref(), plan, assume)?;
+    let cfg = Config::load()?;
+    let ep = thurm_remote::wireguard::ssh_endpoint_for_config(&cfg, name)?;
+    let plan = install::plan(
+        &ep.ssh,
+        ep.remote.socket.as_deref(),
+        local_bins().as_deref(),
+    )?;
+    install_flow(&ep.ssh, name, ep.remote.socket.as_deref(), plan, assume)?;
     reload_app();
     Ok(ExitCode::SUCCESS)
 }
@@ -880,10 +904,11 @@ pub fn handoff_cmd(o: HandoffOptions, json: bool) -> R {
         let mut h = reg
             .get(&id)
             .ok_or_else(|| format!("no handoff {id:?} (see `thurm handoff --list`)"))?;
-        let r = remote_config(&h.host)?;
+        let cfg = Config::load()?;
+        let ep = thurm_remote::wireguard::ssh_endpoint_for_config(&cfg, &h.host)?;
         let host = SshHost {
-            name: r.name.clone(),
-            ssh: thurm_remote::ssh_for(&r)?,
+            name: ep.remote.name.clone(),
+            ssh: ep.ssh.clone(),
         };
         if o.cleanup.is_some() {
             let out = handoff::cleanup(&host, &mut h, o.force);
@@ -907,10 +932,11 @@ pub fn handoff_cmd(o: HandoffOptions, json: bool) -> R {
     }
 
     let name = o.remote.ok_or("which host? pass --remote NAME")?;
-    let r = remote_config(&name)?;
+    let cfg = Config::load()?;
+    let ep = thurm_remote::wireguard::ssh_endpoint_for_config(&cfg, &name)?;
     let host = SshHost {
-        name: r.name.clone(),
-        ssh: thurm_remote::ssh_for(&r)?,
+        name: ep.remote.name.clone(),
+        ssh: ep.ssh.clone(),
     };
     // The agent's tab opens through the app: it must be connected.
     let client = connect_remote(&name)?;

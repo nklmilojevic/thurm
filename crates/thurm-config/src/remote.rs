@@ -43,6 +43,9 @@ pub struct RemoteConfig {
     /// `globe`), or an SF Symbol name on macOS. Unset = the default globe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Named `[wireguard.<name>]` profile to route connections to this host through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<String>,
 }
 
 impl RemoteConfig {
@@ -249,6 +252,15 @@ pub fn with_remote_added(text: &str, remote: &RemoteConfig) -> Result<String, St
         validate_remote_icon(icon)?;
         t["icon"] = toml_edit::value(icon);
     }
+    if let Some(wg) = remote
+        .wireguard
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        crate::wireguard::validate_wireguard_name(wg)?;
+        t["wireguard"] = toml_edit::value(wg);
+    }
     tables.push(t);
     let out = doc.to_string();
     check_edit(text, &out)?;
@@ -298,13 +310,15 @@ pub fn with_remote_setting(
         .get(key)
         .and_then(toml_edit::Item::as_str)
         .unwrap_or("");
-    if matches!(key, "host" | "tailnet" | "socket")
+    if matches!(key, "host" | "tailnet" | "socket" | "wireguard")
         && old.trim() != value.as_str().unwrap_or("").trim()
     {
         table.remove("daemon_id");
     }
     if key == "icon" && value.as_str().is_some_and(|s| s.trim().is_empty()) {
         table.remove("icon");
+    } else if key == "wireguard" && value.as_str().is_some_and(|s| s.trim().is_empty()) {
+        table.remove("wireguard");
     } else {
         table[key] = toml_edit::Item::Value(value);
     }
@@ -387,6 +401,7 @@ clipboard_read = "always"
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         };
         let added = with_remote_added(text, &r).unwrap();
         assert!(added.starts_with("# my config") && added.contains("# big"));
@@ -424,6 +439,7 @@ clipboard_read = "always"
             forward_links: true,
             daemon_id: None,
             icon: Some("mac-mini".into()),
+            wireguard: None,
         };
         let added = with_remote_added("", &r).unwrap();
         assert!(added.contains("tailnet = \"wss://bastion.tail1234.ts.net/v1/connect\""));
@@ -449,6 +465,7 @@ clipboard_read = "always"
             forward_links: true,
             daemon_id: Some("0123abcd".into()),
             icon: None,
+            wireguard: None,
         };
         let added = with_remote_added("", &r).unwrap();
         assert!(!added.contains("host"), "{added}");

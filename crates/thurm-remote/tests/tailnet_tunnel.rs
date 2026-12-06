@@ -56,6 +56,7 @@ fn remote(name: &str, tailnet: &str) -> RemoteConfig {
         forward_links: true,
         daemon_id: None,
         icon: None,
+        wireguard: None,
     }
 }
 

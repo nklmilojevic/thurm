@@ -14,14 +14,18 @@ use smoltcp::socket::tcp::{
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpEndpoint, Ipv4Address, Ipv6Address};
 use std::collections::VecDeque;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, ToSocketAddrs, UdpSocket as StdUdpSocket,
 };
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll as TaskPoll, Waker as TaskWaker};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Maximum number of concurrent in-tunnel TCP sockets.
 pub const MAX_SOCKETS: usize = 64;
@@ -84,7 +88,7 @@ struct SocketIo {
     reader_dropped: bool,
     writer_dropped: bool,
     local_closed: bool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     listener_bound: bool,
     rx_buf: VecDeque<u8>,
     tx_buf: VecDeque<u8>,
@@ -92,6 +96,9 @@ struct SocketIo {
     local_addr: Option<SocketAddr>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
+    connect_waker: Option<TaskWaker>,
+    read_waker: Option<TaskWaker>,
+    write_waker: Option<TaskWaker>,
 }
 
 impl SocketIo {
@@ -108,7 +115,7 @@ impl SocketIo {
             reader_dropped: false,
             writer_dropped: false,
             local_closed: false,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             listener_bound: false,
             rx_buf: VecDeque::with_capacity(4096),
             tx_buf: VecDeque::with_capacity(4096),
@@ -116,8 +123,19 @@ impl SocketIo {
             local_addr: None,
             read_timeout: None,
             write_timeout: None,
+            connect_waker: None,
+            read_waker: None,
+            write_waker: None,
         }
     }
+}
+
+fn take_wakers(io: &mut SocketIo) -> [Option<TaskWaker>; 3] {
+    [
+        io.connect_waker.take(),
+        io.read_waker.take(),
+        io.write_waker.take(),
+    ]
 }
 
 /// Non-secret routing and interface configuration passed to the background driver thread.
@@ -160,6 +178,13 @@ impl SocketShared {
             notify: Condvar::new(),
         }
     }
+
+    fn notify_waiters(&self, wakers: [Option<TaskWaker>; 3]) {
+        self.notify.notify_all();
+        for waker in wakers.into_iter().flatten() {
+            waker.wake();
+        }
+    }
 }
 
 enum Command {
@@ -167,7 +192,7 @@ enum Command {
         addr: SocketAddr,
         shared: Arc<SocketShared>,
     },
-    #[cfg(test)]
+    #[cfg(any(test, feature = "testing"))]
     Listen {
         port: u16,
         shared: Arc<SocketShared>,
@@ -281,12 +306,18 @@ impl WgTunnel {
         &self.config
     }
 
-    /// Open a TCP stream through the WireGuard tunnel to `addr`.
-    ///
-    /// Fails closed with [`WgError::AddressNotAllowed`] if `addr.ip()` is not covered by
-    /// the peer's `AllowedIPs`, is unspecified/multicast/broadcast, or lacks a matching
-    /// local interface address family.
-    pub fn dial_tcp(&self, addr: SocketAddr, timeout: Duration) -> Result<WgTcpStream, WgError> {
+    /// Return `true` while the background WireGuard driver thread is alive.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Signal the background driver thread to shut down promptly.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.waker.wake();
+    }
+
+    fn validate_dial_addr(&self, addr: SocketAddr) -> Result<(), WgError> {
         if addr.port() == 0 {
             return Err(WgError::Config("destination port must be non-zero".into()));
         }
@@ -299,6 +330,16 @@ impl WgTunnel {
         if !self.alive.load(Ordering::Acquire) {
             return Err(WgError::TunnelClosed);
         }
+        Ok(())
+    }
+
+    /// Open a TCP stream through the WireGuard tunnel to `addr`.
+    ///
+    /// Fails closed with [`WgError::AddressNotAllowed`] if `addr.ip()` is not covered by
+    /// the peer's `AllowedIPs`, is unspecified/multicast/broadcast, or lacks a matching
+    /// local interface address family.
+    pub fn dial_tcp(&self, addr: SocketAddr, timeout: Duration) -> Result<WgTcpStream, WgError> {
+        self.validate_dial_addr(addr)?;
 
         let shared = Arc::new(SocketShared::new(Some(addr)));
         self.inbox.push(Command::Dial {
@@ -310,10 +351,39 @@ impl WgTunnel {
         wait_for_socket_ready(shared, &self.waker, &self.alive, timeout)
     }
 
+    /// Asynchronously open a TCP stream through the WireGuard tunnel to `addr`.
+    ///
+    /// Returns a [`WgTcpStream`] implementing [`tokio::io::AsyncRead`] + [`tokio::io::AsyncWrite`].
+    /// Fails closed with [`WgError::AddressNotAllowed`] if `addr.ip()` is not covered by
+    /// the peer's `AllowedIPs`, is unspecified/multicast/broadcast, or lacks a matching
+    /// local interface address family.
+    pub async fn connect_tcp(
+        &self,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<WgTcpStream, WgError> {
+        self.validate_dial_addr(addr)?;
+
+        let shared = Arc::new(SocketShared::new(Some(addr)));
+        self.inbox.push(Command::Dial {
+            addr,
+            shared: Arc::clone(&shared),
+        })?;
+        self.waker.wake()?;
+
+        wait_for_socket_ready_async(
+            shared,
+            Arc::clone(&self.waker),
+            Arc::clone(&self.alive),
+            timeout,
+        )
+        .await
+    }
+
     /// Bind a listening TCP socket inside the tunnel's `smoltcp` stack and wait until
     /// `smoltcp` places it in `Listen` state.
-    #[cfg(test)]
-    pub(crate) fn bind_listener(&self, port: u16) -> Result<WgListener, WgError> {
+    #[cfg(any(test, feature = "testing"))]
+    pub fn bind_listener(&self, port: u16) -> Result<WgListener, WgError> {
         if port == 0 {
             return Err(WgError::Config("listen port must be non-zero".into()));
         }
@@ -333,7 +403,9 @@ impl WgTunnel {
         loop {
             if let ConnectStatus::Failed(reason) = io.connect_status {
                 io.local_closed = true;
+                let wakers = take_wakers(&mut io);
                 drop(io);
+                shared.notify_waiters(wakers);
                 let _ = self.waker.wake();
                 return Err(reason.into_wg_error());
             }
@@ -351,7 +423,9 @@ impl WgTunnel {
             let now = Instant::now();
             if now >= deadline {
                 io.local_closed = true;
+                let wakers = take_wakers(&mut io);
                 drop(io);
+                shared.notify_waiters(wakers);
                 let _ = self.waker.wake();
                 return Err(WgError::ConnectTimeout);
             }
@@ -360,16 +434,26 @@ impl WgTunnel {
     }
 }
 
-#[cfg(test)]
-pub(crate) struct WgListener {
+impl fmt::Debug for WgTunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WgTunnel")
+            .field("local_udp_addr", &self.local_udp_addr)
+            .field("alive", &self.is_alive())
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+#[cfg(any(test, feature = "testing"))]
+pub struct WgListener {
     shared: Arc<SocketShared>,
     waker: Arc<Waker>,
     alive: Arc<AtomicBool>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl WgListener {
-    pub(crate) fn accept(self, timeout: Duration) -> Result<WgTcpStream, WgError> {
+    pub fn accept(self, timeout: Duration) -> Result<WgTcpStream, WgError> {
         wait_for_socket_ready(self.shared, &self.waker, &self.alive, timeout)
     }
 }
@@ -404,7 +488,9 @@ fn wait_for_socket_ready(
             }
             ConnectStatus::Failed(reason) => {
                 io.local_closed = true;
+                let wakers = take_wakers(&mut io);
                 drop(io);
+                shared.notify_waiters(wakers);
                 let _ = waker.wake();
                 return Err(reason.into_wg_error());
             }
@@ -416,7 +502,9 @@ fn wait_for_socket_ready(
                     let now = Instant::now();
                     if now >= dl {
                         io.local_closed = true;
+                        let wakers = take_wakers(&mut io);
                         drop(io);
+                        shared.notify_waiters(wakers);
                         let _ = waker.wake();
                         return Err(WgError::ConnectTimeout);
                     }
@@ -426,6 +514,71 @@ fn wait_for_socket_ready(
                 }
             }
         }
+    }
+}
+
+async fn wait_for_socket_ready_async(
+    shared: Arc<SocketShared>,
+    waker: Arc<Waker>,
+    alive: Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<WgTcpStream, WgError> {
+    struct DialCancelGuard {
+        shared: Arc<SocketShared>,
+        waker: Arc<Waker>,
+        armed: bool,
+    }
+    impl Drop for DialCancelGuard {
+        fn drop(&mut self) {
+            if self.armed {
+                let mut io = self.shared.state.lock();
+                io.local_closed = true;
+                let wakers = take_wakers(&mut io);
+                drop(io);
+                self.shared.notify_waiters(wakers);
+                let _ = self.waker.wake();
+            }
+        }
+    }
+
+    let mut guard = DialCancelGuard {
+        shared: Arc::clone(&shared),
+        waker: Arc::clone(&waker),
+        armed: true,
+    };
+
+    let wait_fut = std::future::poll_fn(|cx| {
+        let mut io = shared.state.lock();
+        match io.connect_status {
+            ConnectStatus::Connected => TaskPoll::Ready(Ok(())),
+            ConnectStatus::Failed(reason) => {
+                io.local_closed = true;
+                let wakers = take_wakers(&mut io);
+                drop(io);
+                shared.notify_waiters(wakers);
+                let _ = waker.wake();
+                TaskPoll::Ready(Err(reason.into_wg_error()))
+            }
+            ConnectStatus::Pending => {
+                if !alive.load(Ordering::Acquire) {
+                    return TaskPoll::Ready(Err(WgError::TunnelClosed));
+                }
+                io.connect_waker = Some(cx.waker().clone());
+                TaskPoll::Pending
+            }
+        }
+    });
+
+    match tokio::time::timeout(timeout, wait_fut).await {
+        Ok(Ok(())) => {
+            guard.armed = false;
+            Ok(WgTcpStream::new(shared, waker, alive))
+        }
+        Ok(Err(e)) => {
+            guard.armed = false;
+            Err(e)
+        }
+        Err(_) => Err(WgError::ConnectTimeout),
     }
 }
 
@@ -443,8 +596,9 @@ impl Drop for ReaderGuard {
         if io.writer_dropped {
             io.local_closed = true;
         }
+        let wakers = take_wakers(&mut io);
         drop(io);
-        self.shared.notify.notify_all();
+        self.shared.notify_waiters(wakers);
         let _ = self.waker.wake();
     }
 }
@@ -462,8 +616,9 @@ impl Drop for WriterGuard {
         if io.reader_dropped {
             io.local_closed = true;
         }
+        let wakers = take_wakers(&mut io);
         drop(io);
-        self.shared.notify.notify_all();
+        self.shared.notify_waiters(wakers);
         let _ = self.waker.wake();
     }
 }
@@ -571,8 +726,9 @@ impl WgTcpStream {
                 io.rx_buf.clear();
             }
         }
+        let wakers = take_wakers(&mut io);
         drop(io);
-        self.shared.notify.notify_all();
+        self.shared.notify_waiters(wakers);
         let _ = self.waker.wake();
         Ok(())
     }
@@ -639,8 +795,9 @@ impl WgTcpWriter {
     pub fn shutdown(&self) -> io::Result<()> {
         let mut io = self.shared.state.lock();
         io.local_shutdown_write = true;
+        let wakers = take_wakers(&mut io);
         drop(io);
-        self.shared.notify.notify_all();
+        self.shared.notify_waiters(wakers);
         let _ = self.waker.wake();
         Ok(())
     }
@@ -654,6 +811,215 @@ impl Write for WgTcpWriter {
     fn flush(&mut self) -> io::Result<()> {
         flush_shared(&self.shared, &self.waker, &self.tunnel_alive)
     }
+}
+
+impl AsyncRead for WgTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> TaskPoll<io::Result<()>> {
+        poll_read_shared(&self.shared, &self.waker, &self.tunnel_alive, cx, buf)
+    }
+}
+
+impl AsyncWrite for WgTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> TaskPoll<io::Result<usize>> {
+        poll_write_shared(&self.shared, &self.waker, &self.tunnel_alive, cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> TaskPoll<io::Result<()>> {
+        poll_flush_shared(&self.shared, &self.waker, &self.tunnel_alive, cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> TaskPoll<io::Result<()>> {
+        poll_shutdown_shared(&self.shared, &self.waker, &self.tunnel_alive, cx)
+    }
+}
+
+impl AsyncRead for WgTcpReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> TaskPoll<io::Result<()>> {
+        poll_read_shared(&self.shared, &self.waker, &self.tunnel_alive, cx, buf)
+    }
+}
+
+impl AsyncWrite for WgTcpWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> TaskPoll<io::Result<usize>> {
+        poll_write_shared(&self.shared, &self.waker, &self.tunnel_alive, cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> TaskPoll<io::Result<()>> {
+        poll_flush_shared(&self.shared, &self.waker, &self.tunnel_alive, cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> TaskPoll<io::Result<()>> {
+        poll_shutdown_shared(&self.shared, &self.waker, &self.tunnel_alive, cx)
+    }
+}
+
+fn poll_read_shared(
+    shared: &SocketShared,
+    waker: &Waker,
+    tunnel_alive: &AtomicBool,
+    cx: &mut Context<'_>,
+    buf: &mut ReadBuf<'_>,
+) -> TaskPoll<io::Result<()>> {
+    if buf.remaining() == 0 {
+        return TaskPoll::Ready(Ok(()));
+    }
+    let mut io = shared.state.lock();
+    if io.local_shutdown_read {
+        return TaskPoll::Ready(Ok(()));
+    }
+    if !io.rx_buf.is_empty() {
+        let n = buf.remaining().min(io.rx_buf.len());
+        let dst = buf.initialize_unfilled_to(n);
+        for slot in dst {
+            *slot = io.rx_buf.pop_front().expect("checked non-empty");
+        }
+        buf.advance(n);
+        drop(io);
+        let _ = waker.wake();
+        return TaskPoll::Ready(Ok(()));
+    }
+    if io.remote_closed || io.local_closed {
+        return TaskPoll::Ready(Ok(()));
+    }
+    if io.reset {
+        return TaskPoll::Ready(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "TCP connection reset by peer",
+        )));
+    }
+    if !tunnel_alive.load(Ordering::Acquire) {
+        return TaskPoll::Ready(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "WireGuard tunnel closed",
+        )));
+    }
+    io.read_waker = Some(cx.waker().clone());
+    TaskPoll::Pending
+}
+
+fn poll_write_shared(
+    shared: &SocketShared,
+    waker: &Waker,
+    tunnel_alive: &AtomicBool,
+    cx: &mut Context<'_>,
+    buf: &[u8],
+) -> TaskPoll<io::Result<usize>> {
+    if buf.is_empty() {
+        return TaskPoll::Ready(Ok(0));
+    }
+    let mut io = shared.state.lock();
+    if io.local_shutdown_write || io.local_closed {
+        return TaskPoll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "write half closed",
+        )));
+    }
+    if io.reset || io.write_reset {
+        return TaskPoll::Ready(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "TCP connection reset by peer",
+        )));
+    }
+    if !tunnel_alive.load(Ordering::Acquire) {
+        return TaskPoll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "WireGuard tunnel closed",
+        )));
+    }
+    let avail = TCP_BUFFER_SIZE.saturating_sub(io.tx_buf.len());
+    if avail > 0 {
+        let n = buf.len().min(avail);
+        io.tx_buf.extend(&buf[..n]);
+        drop(io);
+        let _ = waker.wake();
+        return TaskPoll::Ready(Ok(n));
+    }
+    io.write_waker = Some(cx.waker().clone());
+    TaskPoll::Pending
+}
+
+fn poll_flush_shared(
+    shared: &SocketShared,
+    waker: &Waker,
+    tunnel_alive: &AtomicBool,
+    cx: &mut Context<'_>,
+) -> TaskPoll<io::Result<()>> {
+    let mut io = shared.state.lock();
+    if io.tx_buf.is_empty() {
+        return TaskPoll::Ready(Ok(()));
+    }
+    if io.reset || io.write_reset {
+        return TaskPoll::Ready(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "TCP connection reset by peer",
+        )));
+    }
+    if io.local_closed || !tunnel_alive.load(Ordering::Acquire) {
+        return TaskPoll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "TCP stream closed before flush completed",
+        )));
+    }
+    io.write_waker = Some(cx.waker().clone());
+    drop(io);
+    let _ = waker.wake();
+    TaskPoll::Pending
+}
+
+fn poll_shutdown_shared(
+    shared: &SocketShared,
+    waker: &Waker,
+    tunnel_alive: &AtomicBool,
+    cx: &mut Context<'_>,
+) -> TaskPoll<io::Result<()>> {
+    let mut io = shared.state.lock();
+    let was_shutdown = io.local_shutdown_write;
+    io.local_shutdown_write = true;
+    if io.tx_buf.is_empty() || io.local_closed {
+        let wakers = if !was_shutdown {
+            take_wakers(&mut io)
+        } else {
+            [None, None, None]
+        };
+        drop(io);
+        if !was_shutdown {
+            shared.notify_waiters(wakers);
+        }
+        let _ = waker.wake();
+        return TaskPoll::Ready(Ok(()));
+    }
+    if io.reset || io.write_reset {
+        return TaskPoll::Ready(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "TCP connection reset by peer",
+        )));
+    }
+    if !tunnel_alive.load(Ordering::Acquire) {
+        return TaskPoll::Ready(Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "WireGuard tunnel closed",
+        )));
+    }
+    io.write_waker = Some(cx.waker().clone());
+    drop(io);
+    let _ = waker.wake();
+    TaskPoll::Pending
 }
 
 fn validate_timeout(dur: Option<Duration>) -> io::Result<()> {
@@ -983,26 +1349,29 @@ fn run_driver(
     shutdown_cleanup(&inbox, &active_sockets, &alive);
 }
 
-fn shutdown_cleanup(inbox: &DriverInbox, active: &[ActiveSocket], alive: &AtomicBool) {
-    {
-        let mut cmds = inbox.commands.lock();
-        while let Some(cmd) = cmds.pop_front() {
-            let shared = match cmd {
-                Command::Dial { shared, .. } => shared,
-                #[cfg(test)]
-                Command::Listen { shared, .. } => shared,
-            };
-            {
-                let mut io = shared.state.lock();
-                io.connect_status = ConnectStatus::Failed(ConnectFailure::TunnelClosed);
-                io.reset = true;
-                io.write_reset = true;
-            }
-            shared.notify.notify_all();
-        }
+fn fail_queued_commands(inbox: &DriverInbox) {
+    let mut cmds = inbox.commands.lock();
+    while let Some(cmd) = cmds.pop_front() {
+        let shared = match cmd {
+            Command::Dial { shared, .. } => shared,
+            #[cfg(any(test, feature = "testing"))]
+            Command::Listen { shared, .. } => shared,
+        };
+        let wakers = {
+            let mut io = shared.state.lock();
+            io.connect_status = ConnectStatus::Failed(ConnectFailure::TunnelClosed);
+            io.reset = true;
+            io.write_reset = true;
+            take_wakers(&mut io)
+        };
+        shared.notify_waiters(wakers);
     }
+}
+
+fn shutdown_cleanup(inbox: &DriverInbox, active: &[ActiveSocket], alive: &AtomicBool) {
+    fail_queued_commands(inbox);
     for entry in active {
-        {
+        let wakers = {
             let mut io = entry.shared.state.lock();
             if io.connect_status == ConnectStatus::Pending {
                 io.connect_status = ConnectStatus::Failed(ConnectFailure::TunnelClosed);
@@ -1011,12 +1380,20 @@ fn shutdown_cleanup(inbox: &DriverInbox, active: &[ActiveSocket], alive: &Atomic
                 io.reset = true;
             }
             io.write_reset = true;
-        }
-        entry.shared.notify.notify_all();
+            take_wakers(&mut io)
+        };
+        entry.shared.notify_waiters(wakers);
     }
     alive.store(false, Ordering::Release);
+    // Re-drain commands that slipped into `inbox` before `alive` became false so callers fail
+    // immediately with `TunnelClosed` instead of waiting for their connect timeout.
+    fail_queued_commands(inbox);
     for entry in active {
-        entry.shared.notify.notify_all();
+        let wakers = {
+            let mut io = entry.shared.state.lock();
+            take_wakers(&mut io)
+        };
+        entry.shared.notify_waiters(wakers);
     }
 }
 
@@ -1039,7 +1416,7 @@ fn process_commands(
 
         let is_cancelled = match &cmd {
             Command::Dial { shared, .. } => shared.state.lock().local_closed,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             Command::Listen { shared, .. } => shared.state.lock().local_closed,
         };
         if is_cancelled {
@@ -1049,37 +1426,40 @@ fn process_commands(
         if active_sockets.len() >= MAX_SOCKETS {
             let shared = match cmd {
                 Command::Dial { shared, .. } => shared,
-                #[cfg(test)]
+                #[cfg(any(test, feature = "testing"))]
                 Command::Listen { shared, .. } => shared,
             };
-            {
+            let wakers = {
                 let mut io = shared.state.lock();
                 io.connect_status = ConnectStatus::Failed(ConnectFailure::TooManySockets);
                 io.local_closed = true;
-            }
-            shared.notify.notify_all();
+                take_wakers(&mut io)
+            };
+            shared.notify_waiters(wakers);
             continue;
         }
 
         match cmd {
             Command::Dial { addr, shared } => {
                 let Some(local_ip) = config.select_local_ip(addr.ip()) else {
-                    {
+                    let wakers = {
                         let mut io = shared.state.lock();
                         io.connect_status = ConnectStatus::Failed(ConnectFailure::Protocol);
                         io.local_closed = true;
-                    }
-                    shared.notify.notify_all();
+                        take_wakers(&mut io)
+                    };
+                    shared.notify_waiters(wakers);
                     continue;
                 };
                 let Some(local_port) = alloc_ephemeral_port(active_sockets, next_ephemeral_port)
                 else {
-                    {
+                    let wakers = {
                         let mut io = shared.state.lock();
                         io.connect_status = ConnectStatus::Failed(ConnectFailure::TooManySockets);
                         io.local_closed = true;
-                    }
-                    shared.notify.notify_all();
+                        take_wakers(&mut io)
+                    };
+                    shared.notify_waiters(wakers);
                     continue;
                 };
 
@@ -1089,12 +1469,13 @@ fn process_commands(
                 let remote_ep = IpEndpoint::new(to_smol_ip(addr.ip()), addr.port());
                 if let Err(err) = tcp.connect(iface.context(), remote_ep, local_ep) {
                     log::debug!("thurm-wg smoltcp connect error: {err:?}");
-                    {
+                    let wakers = {
                         let mut io = shared.state.lock();
                         io.connect_status = ConnectStatus::Failed(ConnectFailure::Protocol);
                         io.local_closed = true;
-                    }
-                    shared.notify.notify_all();
+                        take_wakers(&mut io)
+                    };
+                    shared.notify_waiters(wakers);
                     continue;
                 }
 
@@ -1109,17 +1490,18 @@ fn process_commands(
                     abort_polls: 0,
                 });
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "testing"))]
             Command::Listen { port, shared } => {
                 let mut tcp = new_tcp_socket();
                 if let Err(err) = tcp.listen(port) {
                     log::debug!("thurm-wg smoltcp listen error: {err:?}");
-                    {
+                    let wakers = {
                         let mut io = shared.state.lock();
                         io.connect_status = ConnectStatus::Failed(ConnectFailure::Protocol);
                         io.local_closed = true;
-                    }
-                    shared.notify.notify_all();
+                        take_wakers(&mut io)
+                    };
+                    shared.notify_waiters(wakers);
                     continue;
                 }
                 let handle = sockets.add(tcp);
@@ -1131,8 +1513,12 @@ fn process_commands(
                     aborted: false,
                     abort_polls: 0,
                 });
-                shared.state.lock().listener_bound = true;
-                shared.notify.notify_all();
+                let wakers = {
+                    let mut io = shared.state.lock();
+                    io.listener_bound = true;
+                    take_wakers(&mut io)
+                };
+                shared.notify_waiters(wakers);
             }
         }
     }
@@ -1450,9 +1836,14 @@ fn pump_sockets(
             entry.linger_deadline = Some(Instant::now() + SOCKET_LINGER_TIMEOUT);
         }
 
+        let wakers = if notify {
+            take_wakers(&mut io)
+        } else {
+            [None, None, None]
+        };
         drop(io);
         if notify {
-            entry.shared.notify.notify_all();
+            entry.shared.notify_waiters(wakers);
         }
     }
 }
@@ -1613,13 +2004,14 @@ fn from_smol_ep(ep: IpEndpoint) -> SocketAddr {
     SocketAddr::new(ip, ep.port)
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "testing"))]
+pub mod testing {
     use super::*;
     use crate::config::{IpCidr, SecretKey, WgConfig, WgEndpoint, WgPeerConfig};
-    use std::sync::mpsc;
 
-    fn make_peer_pair(mtu: u16) -> (WgTunnel, WgTunnel) {
+    /// Create a connected loopback pair of in-process [`WgTunnel`]s:
+    /// `peer_a` (`10.66.66.2/24`) <-> `peer_b` (`10.66.66.1/24`).
+    pub fn make_peer_pair(mtu: u16) -> (WgTunnel, WgTunnel) {
         let key_a = SecretKey::generate();
         let pub_a = key_a.public_key();
         let key_b = SecretKey::generate();
@@ -1659,6 +2051,17 @@ mod tests {
         };
         let peer_a = WgTunnel::connect(cfg_a).expect("connect peer A");
         (peer_a, peer_b)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{SecretKey, WgConfig, WgEndpoint, WgPeerConfig};
+    use std::sync::mpsc;
+
+    fn make_peer_pair(mtu: u16) -> (WgTunnel, WgTunnel) {
+        testing::make_peer_pair(mtu)
     }
 
     #[test]
@@ -2195,5 +2598,74 @@ mod tests {
         assert_eq!(n, 64);
         assert_eq!(u32::from_le_bytes(reply[..4].try_into().unwrap()), 3);
         let _ = attacker_addr;
+    }
+
+    #[tokio::test]
+    async fn async_connect_tcp_and_bidirectional_io() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (peer_a, peer_b) = make_peer_pair(1280);
+        let listener = peer_b.bind_listener(2230).expect("bind listener");
+
+        let server = tokio::task::spawn_blocking(move || {
+            let mut stream = listener.accept(Duration::from_secs(5)).expect("accept");
+            let mut buf = [0u8; 11];
+            std::io::Read::read_exact(&mut stream, &mut buf).unwrap();
+            assert_eq!(&buf, b"hello async");
+            std::io::Write::write_all(&mut stream, b"pong async").unwrap();
+            std::io::Write::flush(&mut stream).unwrap();
+            stream.shutdown(Shutdown::Both).unwrap();
+            drop(stream);
+            peer_b
+        });
+
+        let mut stream = peer_a
+            .connect_tcp("10.66.66.1:2230".parse().unwrap(), Duration::from_secs(5))
+            .await
+            .expect("async connect_tcp");
+        AsyncWriteExt::write_all(&mut stream, b"hello async")
+            .await
+            .unwrap();
+        AsyncWriteExt::flush(&mut stream).await.unwrap();
+        let mut out = Vec::new();
+        AsyncReadExt::read_to_end(&mut stream, &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, b"pong async");
+        AsyncWriteExt::shutdown(&mut stream).await.unwrap();
+
+        let _peer_b = server.await.unwrap();
+        let dbg = format!("{peer_a:?}");
+        assert!(!dbg.is_empty());
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn dial_cancel_closes_socket_even_if_transitioned_to_connected() {
+        let poll = mio::Poll::new().unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), WAKE_TOKEN).unwrap());
+        let shared = Arc::new(SocketShared::new(None));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let shared_bg = Arc::clone(&shared);
+        let fut = wait_for_socket_ready_async(
+            Arc::clone(&shared),
+            waker,
+            alive,
+            Duration::from_secs(5),
+        );
+        let mut pinned = Box::pin(fut);
+        // Poll once to arm `DialCancelGuard` in Pending state.
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(noop_waker);
+        assert!(matches!(pinned.as_mut().poll(&mut cx), TaskPoll::Pending));
+
+        // Race: socket becomes Connected just before future is cancelled/dropped.
+        shared_bg.state.lock().connect_status = ConnectStatus::Connected;
+        drop(pinned);
+        assert!(
+            shared.state.lock().local_closed,
+            "DialCancelGuard::drop must set local_closed even after ConnectStatus::Connected"
+        );
     }
 }

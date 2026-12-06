@@ -76,6 +76,8 @@ pub enum Transport {
     #[default]
     Ssh,
     Tailnet,
+    #[serde(rename = "wireguard")]
+    WireGuard,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -162,7 +164,9 @@ impl Status {
 }
 
 fn transport_of(remote: &RemoteConfig) -> Transport {
-    if remote.tailnet.is_some() {
+    if remote.wireguard.is_some() {
+        Transport::WireGuard
+    } else if remote.tailnet.is_some() {
         Transport::Tailnet
     } else {
         Transport::Ssh
@@ -336,6 +340,8 @@ struct Inner {
     remote: Mutex<RemoteConfig>,
     /// `None` for a host reached over the tailnet only.
     ssh: Mutex<Option<Ssh>>,
+    /// Optional `[wireguard.<name>]` profile config paired with `remote.wireguard`.
+    wireguard: Mutex<Option<thurm_config::WireGuardConfig>>,
     status: Mutex<Status>,
     /// Retry now; with `restart`, also drop a connected tunnel first.
     wake: Mutex<Option<bool>>,
@@ -359,6 +365,8 @@ struct Destination {
     ssh: Option<Ssh>,
     socket: Option<String>,
     tailnet: Option<String>,
+    wireguard_name: Option<String>,
+    wireguard_config: Option<thurm_config::WireGuardConfig>,
 }
 
 /// Keeps one host's tunnel up on a background thread.
@@ -377,10 +385,23 @@ impl Supervisor {
         write_state: bool,
         listener: impl Fn(&Status) + Send + Sync + 'static,
     ) -> Supervisor {
+        Self::start_with_wireguard(remote, ssh, None, write_state, listener)
+    }
+
+    /// Like [`Supervisor::start`], supplying the resolved `[wireguard.<name>]` profile when
+    /// `remote.wireguard` is configured.
+    pub fn start_with_wireguard(
+        remote: RemoteConfig,
+        ssh: Option<Ssh>,
+        wireguard: Option<thurm_config::WireGuardConfig>,
+        write_state: bool,
+        listener: impl Fn(&Status) + Send + Sync + 'static,
+    ) -> Supervisor {
         let inner = Arc::new(Inner {
             status: Mutex::new(Status::new(&remote)),
             remote: Mutex::new(remote),
             ssh: Mutex::new(ssh),
+            wireguard: Mutex::new(wireguard),
             wake: Mutex::new(None),
             reconfigured: AtomicBool::new(false),
             settings: AtomicU64::new(0),
@@ -427,15 +448,27 @@ impl Supervisor {
     /// Picks up an edited `[[remote]]` entry (the tunnel is replaced when the host or the
     /// socket changed).
     pub fn update(&self, remote: RemoteConfig) -> Result<(), String> {
+        self.update_with_wireguard(remote, None)
+    }
+
+    /// Like [`Supervisor::update`], supplying the updated `[wireguard.<name>]` profile config.
+    pub fn update_with_wireguard(
+        &self,
+        remote: RemoteConfig,
+        wireguard: Option<thurm_config::WireGuardConfig>,
+    ) -> Result<(), String> {
         let ssh = remote.ssh_target().map(Ssh::new).transpose()?;
         let (changed, moved) = {
-            // The ssh target, the remote entry and the settings number change together, under
-            // the lock `connect` takes its destination under: a connection never pairs the new
-            // number with the old target.
+            // The ssh target, the remote entry, wireguard profile, and settings number change
+            // together, under the lock `connect` takes its destination under: a connection never
+            // pairs the new number with the old target.
             let mut cur = self.inner.remote.lock();
+            let mut cur_wg = self.inner.wireguard.lock();
             let moved = cur.host != remote.host
                 || cur.socket != remote.socket
-                || cur.tailnet != remote.tailnet;
+                || cur.tailnet != remote.tailnet
+                || cur.wireguard != remote.wireguard
+                || *cur_wg != wireguard;
             let changed = moved || cur.enabled != remote.enabled;
             if moved {
                 let mut current = self.inner.ssh.lock();
@@ -444,6 +477,7 @@ impl Supervisor {
                     extra: extra.unwrap_or(ssh.extra.clone()),
                     ..ssh
                 });
+                *cur_wg = wireguard;
                 self.inner.settings.fetch_add(1, Ordering::SeqCst);
             }
             *cur = remote.clone();
@@ -503,6 +537,9 @@ struct Tunnel {
     child: Child,
     stderr: Arc<Mutex<String>>,
     eof_r: Option<OwnedFd>,
+    _wg_bridge: Option<crate::wireguard::WgTcpBridge>,
+    wg_tunnel: Option<Arc<thurm_wg::WgTunnel>>,
+    wg_pool_key: Option<String>,
 }
 
 impl Tunnel {
@@ -1107,11 +1144,14 @@ impl Inner {
     /// read under the one lock `update` changes them under.
     fn destination(&self) -> Destination {
         let remote = self.remote.lock();
+        let wg_cfg = self.wireguard.lock().clone();
         Destination {
             settings: self.settings.load(Ordering::SeqCst),
             ssh: self.ssh.lock().clone(),
             socket: remote.socket.clone(),
             tailnet: remote.tailnet.clone(),
+            wireguard_name: remote.wireguard.clone(),
+            wireguard_config: wg_cfg,
         }
     }
 
@@ -1125,6 +1165,12 @@ impl Inner {
         self.reconfigured.store(false, Ordering::SeqCst);
         let dest = self.destination();
         *self.connecting.lock() = Some(dest.clone());
+        if dest.tailnet.is_some() && dest.wireguard_name.is_some() {
+            return Err(Failure::Attention(format!(
+                "remote {:?} cannot combine tailnet and wireguard transports",
+                self.remote.lock().name
+            )));
+        }
         match &dest.tailnet {
             Some(t) => self.connect_tailnet(t).map(Link::Tailnet),
             None => self.connect_ssh(&dest).map(Link::Ssh),
@@ -1245,6 +1291,9 @@ impl Inner {
             .lock()
             .clone()
             .unwrap_or_else(|| self.destination());
+        if dest.wireguard_name.is_some() {
+            return Err("tailnet fallback must not bypass wireguard".into());
+        }
         let name = self.remote.lock().name.clone();
         let (ssh, configured) = (dest.ssh, dest.socket);
         let ssh = ssh.ok_or_else(|| crate::no_ssh_target(&name))?;
@@ -1262,17 +1311,68 @@ impl Inner {
     }
 
     fn connect_ssh(&self, dest: &Destination) -> Result<Tunnel, Failure> {
-        let Some(ssh) = dest.ssh.clone() else {
+        let Some(mut ssh) = dest.ssh.clone() else {
             return Err(Failure::Attention(crate::no_ssh_target(
                 &self.remote.lock().name,
             )));
         };
         let configured_socket = dest.socket.clone();
         crate::ssh::prepare_dir().map_err(|e| Failure::Attention(e.to_string()))?;
+
         let effective = ssh.effective_config()?;
         crate::ssh::check_forwards(&effective).map_err(Failure::Attention)?;
+
+        let (wg_tunnel, wg_bridge, wg_pool_key) = if let Some(wg_name) = &dest.wireguard_name {
+            let wg_cfg = dest.wireguard_config.as_ref().ok_or_else(|| {
+                Failure::Attention(format!(
+                    "remote {:?} references unknown wireguard profile {:?}",
+                    self.remote.lock().name,
+                    wg_name
+                ))
+            })?;
+            let resolved = crate::wireguard::resolve_wg_config(wg_name, wg_cfg)
+                .map_err(Failure::Attention)?;
+            let pool_key = format!("profile:{wg_name}");
+            let tunnel = crate::wireguard::WgPool::shared()
+                .get_or_connect(&pool_key, resolved)
+                .map_err(|e| match e {
+                    thurm_wg::WgError::Config(_) | thurm_wg::WgError::AddressNotAllowed(_) => {
+                        Failure::Attention(e.to_string())
+                    }
+                    other => Failure::Transient(other.to_string()),
+                })?;
+            let (bridged, bridge) = crate::wireguard::ssh_over_wireguard_from_effective(
+                &ssh,
+                &effective,
+                Arc::clone(&tunnel),
+                crate::wireguard::WgBridgeOptions {
+                    max_conns: None,
+                    accept_timeout: Some(Duration::from_secs(60)),
+                },
+            )?;
+            ssh = bridged;
+            (Some(tunnel), Some(bridge), Some(pool_key))
+        } else {
+            (None, None, None)
+        };
+
+        let invalidate_stale_wg = |err: &Failure| {
+            if matches!(err, Failure::Transient(_))
+                && let (Some(key), Some(tunnel)) = (wg_pool_key.as_deref(), wg_tunnel.as_ref())
+            {
+                crate::wireguard::WgPool::shared().invalidate_if_same(key, tunnel);
+            }
+        };
+
         let (host, start_rc): (HostInfo, Option<i32>) =
-            probe_and_start(&ssh, configured_socket.as_deref())?;
+            match probe_and_start(&ssh, configured_socket.as_deref()) {
+                Ok(res) => res,
+                Err(e) => {
+                    let f: Failure = e.into();
+                    invalidate_stale_wg(&f);
+                    return Err(f);
+                }
+            };
         self.set(|s| {
             s.os = Some(host.os.clone());
             s.arch = Some(host.arch.clone());
@@ -1361,6 +1461,9 @@ impl Inner {
             child,
             stderr,
             eof_r,
+            _wg_bridge: wg_bridge,
+            wg_tunnel: wg_tunnel.clone(),
+            wg_pool_key: wg_pool_key.clone(),
         };
         let need_daemon_id = host
             .info
@@ -1368,7 +1471,18 @@ impl Inner {
             .and_then(|i| i.daemon_id.as_ref())
             .is_none();
         let (version, build, capabilities, daemon_id) =
-            self.await_tunnel(&mut tunnel, &local, need_daemon_id)?;
+            match self.await_tunnel(&mut tunnel, &local, need_daemon_id) {
+                Ok(res) => res,
+                Err(e) => {
+                    invalidate_stale_wg(&e);
+                    return Err(e);
+                }
+            };
+        // Stop accepting new TCP connections on the bridge listener now that `ssh -N -L` is
+        // connected and verified; its active forward connection remains alive until drop.
+        if let Some(ref bridge) = tunnel._wg_bridge {
+            bridge.stop_accepting();
+        }
         let daemon_id = daemon_id.or(host.info.as_ref().and_then(|i| i.daemon_id.clone()));
         if !thurm_proto::hello_compatible(version, &capabilities) {
             return Err(Failure::Upgrade(format!(
@@ -1542,6 +1656,9 @@ impl Inner {
     fn hold(&self, mut tunnel: Tunnel) -> String {
         let local = self.local_socket();
         loop {
+            if tunnel.wg_tunnel.as_ref().is_some_and(|t| !t.is_alive()) {
+                return "WireGuard tunnel closed".into();
+            }
             if let Ok(Some(status)) = tunnel.child.try_wait() {
                 let err = tunnel.stderr();
                 return if err.is_empty() {
@@ -1566,7 +1683,14 @@ impl Inner {
                     Err(PingError::Protocol(_)) => {
                         return "the daemon there now speaks another protocol".into();
                     }
-                    Err(_) => return "the connection stopped answering".into(),
+                    Err(_) => {
+                        if let (Some(key), Some(wg)) =
+                            (tunnel.wg_pool_key.as_deref(), tunnel.wg_tunnel.as_ref())
+                        {
+                            crate::wireguard::WgPool::shared().invalidate_if_same(key, wg);
+                        }
+                        return "the connection stopped answering".into();
+                    }
                 }
             }
         }
@@ -1663,6 +1787,7 @@ mod tests {
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         };
         let sup = Supervisor::start(
             remote("me@one"),
@@ -1713,6 +1838,7 @@ mod tests {
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         };
         let sup = Supervisor::start(
             remote("me@one", ClipboardRead::Ask),
@@ -1822,6 +1948,7 @@ mod tests {
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         };
         let s = Status::new(&r);
         let json = serde_json::to_string(&s).unwrap();
@@ -1842,6 +1969,7 @@ mod tests {
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         };
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -2151,10 +2279,12 @@ mod tests {
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         };
         let inner = Inner {
             remote: Mutex::new(remote),
             ssh: Mutex::new(None),
+            wireguard: Mutex::new(None),
             status: Mutex::new(Status::new(&RemoteConfig {
                 name: "await-test".into(),
                 host: "me@nowhere".into(),
@@ -2165,6 +2295,7 @@ mod tests {
                 forward_links: true,
                 daemon_id: None,
                 icon: None,
+                wireguard: None,
             })),
             wake: Mutex::new(None),
             reconfigured: AtomicBool::new(false),
@@ -2190,6 +2321,9 @@ mod tests {
             child,
             stderr: Arc::new(Mutex::new(String::new())),
             eof_r: Some(_eof_r),
+            _wg_bridge: None,
+            wg_tunnel: None,
+            wg_pool_key: None,
         };
         let local_bg = local.clone();
         let server_thread = std::thread::spawn(move || {
@@ -2246,6 +2380,9 @@ mod tests {
             child: child2,
             stderr: stderr2,
             eof_r: Some(eof_r2),
+            _wg_bridge: None,
+            wg_tunnel: None,
+            wg_pool_key: None,
         };
         let local2 = dir.join("missing.sock");
         let started = Instant::now();

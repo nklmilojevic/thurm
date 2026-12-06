@@ -58,6 +58,9 @@ pub struct Target {
     /// `CAP_DEFLATE`/`CAP_DEFLATE_V2`; `None`/`Some(false)` keeps SSH transport uncompressed).
     #[serde(default)]
     pub ssh_compression: Option<bool>,
+    /// Optional WireGuard tunnel config (`conf` or structured fields) for dialing over `thurm-wg`.
+    #[serde(default)]
+    pub wireguard: Option<thurm_remote::wireguard::WireGuardSpec>,
 }
 
 /// The device's public key in `authorized_keys` form, for pairing.
@@ -842,12 +845,24 @@ async fn await_cancellable<T>(
 enum ConnectTransport {
     Tcp((String, u16)),
     Fd(OwnedFd),
+    Stream(thurm_remote::wireguard::BoxedAsyncStream),
+    Wg {
+        tunnel: Arc<thurm_wg::WgTunnel>,
+        host: String,
+        port: u16,
+    },
+    WgSpec {
+        spec: thurm_remote::wireguard::WireGuardSpec,
+        host: String,
+        port: u16,
+    },
 }
 
 /// A connected, authenticated ssh session. Blocking API; the session runs on its own runtime.
 pub struct Session {
     rt: Option<tokio::runtime::Runtime>,
     handle: Handle<Handler>,
+    _wg_tunnel: Option<Arc<thurm_wg::WgTunnel>>,
 }
 
 impl Drop for Session {
@@ -863,6 +878,11 @@ impl Drop for Session {
 impl Session {
     fn runtime(&self) -> &tokio::runtime::Runtime {
         self.rt.as_ref().expect("session runtime active until drop")
+    }
+
+    /// The underlying userspace WireGuard tunnel backing this session, if connected over WireGuard.
+    pub fn wg_tunnel(&self) -> Option<&Arc<thurm_wg::WgTunnel>> {
+        self._wg_tunnel.as_ref()
     }
     /// Connecting and authenticating (a Face ID prompt included) each get `timeout`.
     pub fn connect(
@@ -899,6 +919,17 @@ impl Session {
         Self::connect_checked_with_auth(target, auth, timeout, ssh_compression)
     }
 
+    fn transport_for(target: &Target) -> ConnectTransport {
+        match &target.wireguard {
+            Some(spec) => ConnectTransport::WgSpec {
+                spec: spec.clone(),
+                host: target.host.clone(),
+                port: target.port,
+            },
+            None => ConnectTransport::Tcp((target.host.clone(), target.port)),
+        }
+    }
+
     /// Like [`Session::connect_checked_with`], with explicit authentication options (Tailscale SSH
     /// `none`/check-URL approval and cancellation).
     pub fn connect_checked_with_auth(
@@ -908,7 +939,7 @@ impl Session {
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
         Self::connect_transport(
-            ConnectTransport::Tcp((target.host.clone(), target.port)),
+            Self::transport_for(target),
             target,
             DirectAuth {
                 base: auth,
@@ -928,7 +959,100 @@ impl Session {
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
         Self::connect_transport(
-            ConnectTransport::Tcp((target.host.clone(), target.port)),
+            Self::transport_for(target),
+            target,
+            auth,
+            true,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Like [`Session::connect_checked_with_auth`], over an already-connected async stream.
+    pub fn connect_stream_checked_with_auth<S>(
+        stream: S,
+        target: &Target,
+        auth: AuthOptions,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::connect_transport(
+            ConnectTransport::Stream(Box::new(stream)),
+            target,
+            DirectAuth {
+                base: auth,
+                ..Default::default()
+            },
+            false,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Direct-host connect over an already-connected async stream.
+    pub fn connect_direct_stream_with<S>(
+        stream: S,
+        target: &Target,
+        auth: DirectAuth,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::connect_transport(
+            ConnectTransport::Stream(Box::new(stream)),
+            target,
+            auth,
+            true,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Like [`Session::connect_checked_with_auth`], dialing `target.host:target.port` through an
+    /// active [`thurm_wg::WgTunnel`].
+    pub fn connect_wg_checked_with_auth(
+        tunnel: Arc<thurm_wg::WgTunnel>,
+        target: &Target,
+        auth: AuthOptions,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
+        Self::connect_transport(
+            ConnectTransport::Wg {
+                tunnel,
+                host: target.host.clone(),
+                port: target.port,
+            },
+            target,
+            DirectAuth {
+                base: auth,
+                ..Default::default()
+            },
+            false,
+            timeout,
+            ssh_compression,
+        )
+    }
+
+    /// Direct-host connect dialing `target.host:target.port` through an active [`thurm_wg::WgTunnel`].
+    pub fn connect_direct_wg_with(
+        tunnel: Arc<thurm_wg::WgTunnel>,
+        target: &Target,
+        auth: DirectAuth,
+        timeout: Duration,
+        ssh_compression: bool,
+    ) -> Result<Session, SessionError> {
+        Self::connect_transport(
+            ConnectTransport::Wg {
+                tunnel,
+                host: target.host.clone(),
+                port: target.port,
+            },
             target,
             auth,
             true,
@@ -971,6 +1095,12 @@ impl Session {
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
+        if target.wireguard.is_some() {
+            return Err(SshError::Attention(
+                "wireguard cannot be combined with an fd connection".into(),
+            )
+            .into());
+        }
         Self::connect_transport(
             ConnectTransport::Fd(fd),
             target,
@@ -992,6 +1122,12 @@ impl Session {
         timeout: Duration,
         ssh_compression: bool,
     ) -> Result<Session, SessionError> {
+        if target.wireguard.is_some() {
+            return Err(SshError::Attention(
+                "wireguard cannot be combined with an fd connection".into(),
+            )
+            .into());
+        }
         Self::connect_transport(
             ConnectTransport::Fd(fd),
             target,
@@ -1124,16 +1260,17 @@ impl Session {
                     .await?,
                 );
             }
-            let mut handle = match transport {
+            let (mut handle, wg_tunnel, pooled_wg_key) = match transport {
                 ConnectTransport::Tcp(addr) => {
-                    Self::await_handshake(
+                    let h = Self::await_handshake(
                         client::connect(config, addr, handler),
                         timeout,
                         cancel_ref,
                         &rejection,
                         pinned_any,
                     )
-                    .await?
+                    .await?;
+                    (h, None, None)
                 }
                 ConnectTransport::Fd(fd) => {
                     let socket = UnixStream::from(fd);
@@ -1142,17 +1279,129 @@ impl Session {
                         .map_err(|e| SshError::Transient(format!("ssh: socket: {e}")))?;
                     let stream = tokio::net::UnixStream::from_std(socket)
                         .map_err(|e| SshError::Transient(format!("ssh: socket: {e}")))?;
-                    Self::await_handshake(
+                    let h = Self::await_handshake(
                         client::connect_stream(config, stream, handler),
                         timeout,
                         cancel_ref,
                         &rejection,
                         pinned_any,
                     )
-                    .await?
+                    .await?;
+                    (h, None, None)
+                }
+                ConnectTransport::Stream(stream) => {
+                    let h = Self::await_handshake(
+                        client::connect_stream(config, stream, handler),
+                        timeout,
+                        cancel_ref,
+                        &rejection,
+                        pinned_any,
+                    )
+                    .await?;
+                    (h, None, None)
+                }
+                ConnectTransport::Wg { tunnel, host, port } => {
+                    let keepalive = Arc::clone(&tunnel);
+                    let dialer = thurm_remote::wireguard::TcpDialer::WireGuard(tunnel);
+                    let stream = await_cancellable(dialer.connect(&host, port, timeout), cancel_ref)
+                        .await?
+                        .map_err(|e| match e {
+                            thurm_wg::WgError::Config(_)
+                            | thurm_wg::WgError::AddressNotAllowed(_) => {
+                                SshError::Attention(e.to_string())
+                            }
+                            other => SshError::Transient(other.to_string()),
+                        })?;
+                    let h = Self::await_handshake(
+                        client::connect_stream(config, stream, handler),
+                        timeout,
+                        cancel_ref,
+                        &rejection,
+                        pinned_any,
+                    )
+                    .await?;
+                    (h, Some(keepalive), None)
+                }
+                ConnectTransport::WgSpec { spec, host, port } => {
+                    let now = tokio::time::Instant::now();
+                    let deadline = now
+                        .checked_add(timeout)
+                        .unwrap_or_else(|| now + Duration::from_secs(86_400));
+                    let joined = await_cancellable(
+                        tokio::time::timeout_at(
+                            deadline,
+                            tokio::task::spawn_blocking(move || resolve_pooled_wg(&spec)),
+                        ),
+                        cancel_ref,
+                    )
+                    .await?;
+                    let (tunnel, pool_key) = match joined {
+                        Err(_) => {
+                            return Err(SshError::Transient(
+                                "wireguard handshake timed out".into(),
+                            )
+                            .into());
+                        }
+                        Ok(Err(e)) => {
+                            return Err(SshError::Transient(format!(
+                                "wireguard worker failed: {e}"
+                            ))
+                            .into());
+                        }
+                        Ok(Ok(res)) => res?,
+                    };
+                    let keepalive = Arc::clone(&tunnel);
+                    let dialer = thurm_remote::wireguard::TcpDialer::WireGuard(tunnel);
+                    let Some(rem) = deadline
+                        .checked_duration_since(tokio::time::Instant::now())
+                        .filter(|d| !d.is_zero())
+                    else {
+                        return Err(SshError::Transient("wireguard connect timed out".into()).into());
+                    };
+                    let dialed = await_cancellable(dialer.connect(&host, port, rem), cancel_ref).await;
+                    let stream = match dialed {
+                        Err(e) => return Err(e),
+                        Ok(Err(e)) => {
+                            let mapped = match e {
+                                thurm_wg::WgError::Config(_)
+                                | thurm_wg::WgError::AddressNotAllowed(_) => {
+                                    SshError::Attention(e.to_string())
+                                }
+                                other => {
+                                    thurm_remote::wireguard::WgPool::shared()
+                                        .invalidate_if_same(&pool_key, &keepalive);
+                                    SshError::Transient(other.to_string())
+                                }
+                            };
+                            return Err(mapped.into());
+                        }
+                        Ok(Ok(s)) => s,
+                    };
+                    let hs_rem = deadline
+                        .checked_duration_since(tokio::time::Instant::now())
+                        .unwrap_or(Duration::from_millis(1));
+                    let h = match Self::await_handshake(
+                        client::connect_stream(config, stream, handler),
+                        hs_rem,
+                        cancel_ref,
+                        &rejection,
+                        pinned_any,
+                    )
+                    .await
+                    {
+                        Ok(h) => h,
+                        Err(e) => {
+                            if matches!(e, SessionError::Ssh(SshError::Transient(_))) {
+                                thurm_remote::wireguard::WgPool::shared()
+                                    .invalidate_if_same(&pool_key, &keepalive);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    (h, Some(keepalive), Some(pool_key))
                 }
             };
-            Self::authenticate_session(
+            if let Err(e) = Self::authenticate_session(
                 &mut handle,
                 &user,
                 device_key,
@@ -1167,13 +1416,22 @@ impl Session {
                 timeout,
                 check_timeout,
             )
-            .await?;
-            Ok(handle)
+            .await
+            {
+                if matches!(e, SessionError::Ssh(SshError::Transient(_)))
+                    && let (Some(key), Some(tunnel)) = (pooled_wg_key.as_deref(), wg_tunnel.as_ref())
+                {
+                    thurm_remote::wireguard::WgPool::shared().invalidate_if_same(key, tunnel);
+                }
+                return Err(e);
+            }
+            Ok((handle, wg_tunnel))
         });
         match result {
-            Ok(handle) => Ok(Session {
+            Ok((handle, wg_tunnel)) => Ok(Session {
                 rt: Some(rt),
                 handle,
+                _wg_tunnel: wg_tunnel,
             }),
             Err(e) => {
                 // Dropping the runtime would wait for a signing call that never returns.
@@ -2283,6 +2541,60 @@ pub fn connect_fd_with_auth(
         Session::connect_fd_checked_with_auth(fd, target, auth, CONNECT_TIMEOUT, ssh_compression)
             .map_err(map_session_error)?;
     connect_remote(session, target, client_name, on_event, on_disconnect)
+}
+
+/// Like [`connect`], dialing through an active [`thurm_wg::WgTunnel`].
+pub fn connect_wg(
+    tunnel: Arc<thurm_wg::WgTunnel>,
+    target: &Target,
+    key: Arc<dyn DeviceKey>,
+    client_name: &str,
+    on_event: impl Fn(Event) + Send + 'static,
+    on_disconnect: impl FnOnce() + Send + 'static,
+) -> Result<Remote, ConnectError> {
+    let auth = AuthOptions {
+        device_key: Some(key),
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ..Default::default()
+    };
+    connect_wg_with_auth(tunnel, target, auth, client_name, on_event, on_disconnect)
+}
+
+/// Like [`connect_wg`], with explicit [`AuthOptions`].
+pub fn connect_wg_with_auth(
+    tunnel: Arc<thurm_wg::WgTunnel>,
+    target: &Target,
+    auth: AuthOptions,
+    client_name: &str,
+    on_event: impl Fn(Event) + Send + 'static,
+    on_disconnect: impl FnOnce() + Send + 'static,
+) -> Result<Remote, ConnectError> {
+    let ssh_compression = target.ssh_compression.unwrap_or(false);
+    let session = Session::connect_wg_checked_with_auth(
+        tunnel,
+        target,
+        auth,
+        CONNECT_TIMEOUT,
+        ssh_compression,
+    )
+    .map_err(map_session_error)?;
+    connect_remote(session, target, client_name, on_event, on_disconnect)
+}
+
+fn resolve_pooled_wg(
+    spec: &thurm_remote::wireguard::WireGuardSpec,
+) -> Result<(Arc<thurm_wg::WgTunnel>, String), SessionError> {
+    let cfg = spec.resolve().map_err(SshError::Attention)?;
+    let key = spec.pool_key(&cfg);
+    let tunnel = thurm_remote::wireguard::WgPool::shared()
+        .get_or_connect(&key, cfg)
+        .map_err(|e| match e {
+            thurm_wg::WgError::Config(_) | thurm_wg::WgError::AddressNotAllowed(_) => {
+                SshError::Attention(e.to_string())
+            }
+            other => SshError::Transient(other.to_string()),
+        })?;
+    Ok((tunnel, key))
 }
 
 fn map_session_error(e: SessionError) -> ConnectError {

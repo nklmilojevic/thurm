@@ -12,6 +12,8 @@ thurm-config.workspace = true
 thurm-term.workspace = true
 thurm-ssh.workspace = true
 thurm-mosh.workspace = true
+thurm-remote.workspace = true
+thurm-wg.workspace = true
 log.workspace = true
 serde.workspace = true
 parking_lot.workspace = true
@@ -19,5 +21,5 @@ tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 thurm-client.workspace = true
-thurm-remote.workspace = true
 thurm-ssh = { workspace = true, features = ["testing"] }
+thurm-wg = { workspace = true, features = ["testing"] }

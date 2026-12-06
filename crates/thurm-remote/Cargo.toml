@@ -11,6 +11,7 @@ thurm-proto.workspace = true
 thurm-config.workspace = true
 thurm-client.workspace = true
 thurm-tailnet-client.workspace = true
+thurm-wg.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true
@@ -18,8 +19,11 @@ log.workspace = true
 libc.workspace = true
 sha2 = "0.11"
 base64.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync"] }
+zeroize = "1.9"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "macros"] }
+thurm-wg = { workspace = true, features = ["testing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

@@ -566,3 +566,195 @@ fn smooth_resize_and_cursor_shader_settings_parse_and_roundtrip() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wireguard_profiles_parse_validate_and_redact_secrets() {
+    let valid_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    let valid_psk = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+    let toml = format!(
+        r#"
+[wireguard.home]
+endpoint = "vpn.example.com:51820"
+server_public_key = "{valid_pub}"
+private_key = "{valid_priv}"
+preshared_key = "{valid_psk}"
+client_ip = "10.0.10.2/24"
+mtu = 1380
+persistent_keepalive_secs = 25
+allowed_ips = ["10.0.10.0/24"]
+
+[[remote]]
+name = "homelab"
+host = "me@10.0.10.5"
+wireguard = "home"
+"#
+    );
+    let (cfg, warnings) = Config::parse_with_warnings(&toml).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let wg = cfg.wireguard("home").expect("wireguard profile");
+    assert_eq!(wg.endpoint.as_deref(), Some("vpn.example.com:51820"));
+    assert_eq!(wg.address.as_deref(), Some("10.0.10.2/24"));
+    assert_eq!(wg.mtu, Some(1380));
+    assert_eq!(wg.persistent_keepalive_secs, Some(25));
+    assert_eq!(
+        cfg.remote("homelab").and_then(|r| r.wireguard.as_deref()),
+        Some("home")
+    );
+
+    // Secrets must NEVER appear in Debug, Display, or UI JSON serialization.
+    let dbg = format!("{cfg:?}");
+    assert!(!dbg.contains(valid_priv), "private_key leaked in Debug");
+    assert!(!dbg.contains(valid_psk), "preshared_key leaked in Debug");
+    assert!(dbg.contains("[REDACTED]"));
+
+    let ui_json = cfg.ui_json(true);
+    assert!(!ui_json.contains(valid_priv), "private_key leaked in ui_json");
+    assert!(!ui_json.contains(valid_psk), "preshared_key leaked in ui_json");
+    assert!(ui_json.contains("[REDACTED]"));
+
+    // config_file profile without inline keys is valid.
+    let cf = Config::parse(
+        r#"
+[wireguard.unifi]
+config_file = "~/.config/thurm/unifi.conf"
+
+[[remote]]
+name = "box"
+host = "me@10.0.10.5"
+wireguard = "unifi"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        cf.wireguard("unifi").unwrap().config_file.as_deref(),
+        Some("~/.config/thurm/unifi.conf")
+    );
+
+    // Reject unknown profile reference, all-zero keys, key+file ambiguity, bad endpoint/CIDR/MTU.
+    for bad in [
+        "[[remote]]\nname = \"x\"\nhost = \"me@10.0.10.5\"\nwireguard = \"missing\"\n",
+        &format!(
+            "[wireguard.bad]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key = \"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\naddress = \"10.0.0.2/24\"\n"
+        ),
+        &format!(
+            "[wireguard.bad]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\nprivate_key_file = \"/tmp/k\"\naddress = \"10.0.0.2/24\"\n"
+        ),
+        &format!(
+            "[wireguard.bad]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key_file = \"/tmp/k\"\naddress = \"10.0.0.2/24\"\nmtu = 0\n"
+        ),
+        &format!(
+            "[wireguard.bad]\nendpoint = \"1.2.3.4:0\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key_file = \"/tmp/k\"\naddress = \"10.0.0.2/24\"\n"
+        ),
+        &format!(
+            "[wireguard.bad]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key_file = \"/tmp/k\"\naddress = \"10.0.0.2/33\"\n"
+        ),
+        &format!(
+            "[wireguard.bad]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key_file = \"/tmp/k\"\naddress = \"10.0.0.2/24\"\nallowed_ips = []\n"
+        ),
+        &format!(
+            "[wireguard.home]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\naddress = \"10.0.0.2/24\"\n\
+             [[remote]]\nname = \"box\"\nhost = \"me@10.0.0.5\"\ntailnet = \"wss://box.ts.net/v1/connect\"\nwireguard = \"home\"\n"
+        ),
+        &format!(
+            "[wireguard.home]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\naddress = \"10.0.0.2/24\"\n\
+             [[remote]]\nname = \"box\"\nhost = \"me@10.0.0.5\"\nwireguard = \" home \"\n"
+        ),
+    ] {
+        assert!(Config::parse(bad).is_err(), "expected error for:\n{bad}");
+    }
+
+    // Round-trip via with_remote_added and with_remote_setting.
+    let base = format!(
+        "[wireguard.home]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+         private_key_file = \"/tmp/wg.key\"\naddress = \"10.0.10.2/24\"\n"
+    );
+    let r = RemoteConfig {
+        name: "homelab".into(),
+        host: "me@10.0.10.5".into(),
+        socket: None,
+        enabled: true,
+        clipboard_read: ClipboardRead::Ask,
+        tailnet: None,
+        daemon_id: Some("id-1".into()),
+        forward_links: true,
+        icon: None,
+        wireguard: Some("home".into()),
+    };
+    let added = with_remote_added(&base, &r).unwrap();
+    assert!(added.contains("wireguard = \"home\""), "{added}");
+    assert_eq!(Config::parse(&added).unwrap().remote, vec![r]);
+    let cleared = with_remote_setting(&added, "homelab", "wireguard", "\"\"").unwrap();
+    let parsed = Config::parse(&cleared).unwrap();
+    assert_eq!(parsed.remote[0].wireguard, None);
+    assert_eq!(parsed.remote[0].daemon_id, None);
+}
+
+#[test]
+fn settings_view_at_redacts_wireguard_secrets_for_valid_and_invalid_configs() {
+    let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    let secret_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let secret_psk = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+    let dir = std::env::temp_dir().join(format!("thurm-settings-wg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+
+    // 1. Valid config: both value and file_value must redact private_key and preshared_key.
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{secret_priv}\"\n\
+             preshared_key = \"{secret_psk}\"\n\
+             address = \"10.0.10.2/24\"\n"
+        ),
+    )
+    .unwrap();
+    let view_valid = crate::settings::view_at(&cfg_path).to_string();
+    assert!(!view_valid.contains(secret_priv), "leaked private_key: {view_valid}");
+    assert!(!view_valid.contains(secret_psk), "leaked preshared_key: {view_valid}");
+    assert!(view_valid.contains("[REDACTED]"));
+
+    // 2. Invalid config (e.g. out-of-range mtu) hitting error fallback must STILL redact file_value.
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{secret_priv}\"\n\
+             preshared_key = \"{secret_psk}\"\n\
+             address = \"10.0.10.2/24\"\n\
+             mtu = 0\n"
+        ),
+    )
+    .unwrap();
+    let view_invalid = crate::settings::view_at(&cfg_path);
+    assert!(view_invalid["error"].is_string());
+    let serialized = view_invalid.to_string();
+    assert!(!serialized.contains(secret_priv), "leaked private_key on error fallback: {serialized}");
+    assert!(!serialized.contains(secret_psk), "leaked preshared_key on error fallback: {serialized}");
+    let wg_entry = view_invalid["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "wireguard")
+        .unwrap();
+    assert_eq!(wg_entry["file_value"]["home"]["private_key"], "[REDACTED]");
+    assert_eq!(wg_entry["file_value"]["home"]["preshared_key"], "[REDACTED]");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

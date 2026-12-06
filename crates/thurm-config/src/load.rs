@@ -8,6 +8,7 @@ use crate::remote::{validate_remote_icon, validate_remote_name};
 use crate::resume::{ResumeProgramsMode, resume_rule_warnings};
 use crate::schema::{ConfigError, HookEvent};
 use crate::themes::ThemeSpec;
+use crate::wireguard::validate_wireguard_profile;
 
 /// The theme chosen in this process when the config file cannot record it (read-only, e.g.
 /// managed by Nix or Home Manager): [`Config::load`] puts it over the file's for this session.
@@ -264,6 +265,9 @@ impl Config {
         if self.cursor.shader_custom_path.contains('\0') {
             return Err("cursor.shader_custom_path must not contain NUL bytes".to_owned());
         }
+        for (name, wg) in &self.wireguard {
+            validate_wireguard_profile(name, wg)?;
+        }
         let mut seen = std::collections::HashSet::new();
         for r in &self.remote {
             validate_remote_name(&r.name)?;
@@ -281,6 +285,28 @@ impl Config {
             }
             if let Some(icon) = &r.icon {
                 validate_remote_icon(icon)?;
+            }
+            if r.tailnet.is_some() && r.wireguard.is_some() {
+                return Err(format!(
+                    "remote {:?} cannot combine tailnet and wireguard transports",
+                    r.name
+                ));
+            }
+            if let Some(wg_name) = &r.wireguard {
+                if wg_name.trim() != wg_name
+                    || crate::wireguard::validate_wireguard_name(wg_name).is_err()
+                {
+                    return Err(format!(
+                        "remote {:?} has invalid wireguard profile name {:?}",
+                        r.name, wg_name
+                    ));
+                }
+                if !self.wireguard.contains_key(wg_name) {
+                    return Err(format!(
+                        "remote {:?} references unknown wireguard profile {:?}",
+                        r.name, wg_name
+                    ));
+                }
             }
         }
         Ok(())

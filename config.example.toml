@@ -365,6 +365,19 @@ serve_socket = false
 # Needs enabled.
 web = false
 
+# Userspace WireGuard tunnels (`[wireguard.<name>]`): connect to remote hosts over an in-app
+# WireGuard tunnel without root or an OS VPN profile.
+# [wireguard.home]
+# endpoint = "vpn.example.com:51820"
+# server_public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+# private_key_file = "~/.config/thurm/wg-home.key"
+# preshared_key_file = "~/.config/thurm/wg-home.psk"   # optional
+# address = "10.0.10.2/24"
+# mtu = 1280
+# persistent_keepalive_secs = 25
+# allowed_ips = ["10.0.10.0/24"]
+# config_file = "~/.config/thurm/home.conf"          # optional wg-quick .conf
+
 # Remote workspaces: thurmd on another machine, reached with the system ssh, or over
 # Tailscale when `tailnet` is set (ssh still installs, checks and hands off).
 # `thurm remote add devbox devbox` checks the connection and writes an entry.
@@ -377,3 +390,4 @@ web = false
 # forward_links = true     # cmd-click on a localhost link forwards that port here
 # icon = "mac-studio"      # sidebar icon: mac-studio, mac-mini, macbook, imac, mac-pro, pc, server, cloud, cpu, drive, terminal, or an SF Symbol
 # tailnet = "wss://devbox.YOUR-TAILNET.ts.net/v1/connect"   # over Tailscale instead of ssh
+# wireguard = "home"       # optional [wireguard.<name>] tunnel profile

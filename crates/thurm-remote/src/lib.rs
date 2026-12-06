@@ -27,6 +27,7 @@ pub mod ssh;
 pub mod tailnet;
 pub mod transfer;
 pub mod tunnel;
+pub mod wireguard;
 
 use std::time::Duration;
 

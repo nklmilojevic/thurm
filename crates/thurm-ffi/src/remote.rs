@@ -33,19 +33,34 @@ struct Manager {
     destinations: HashMap<String, Destination>,
 }
 
-/// Where a `[[remote]]` reaches its daemon: its ssh target, socket and tailnet address. A host
-/// whose destination changes under the same name is another machine to its forwards.
-type Destination = (String, Option<String>, Option<String>);
+/// Where a `[[remote]]` reaches its daemon: its ssh target, socket, tailnet address, and
+/// WireGuard profile configuration. A host whose destination changes under the same name is another
+/// machine to its forwards.
+type Destination = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<thurm_config::WireGuardConfig>,
+);
 
-fn destination(r: &thurm_config::RemoteConfig) -> Destination {
-    (r.host.clone(), r.socket.clone(), r.tailnet.clone())
+fn destination(r: &thurm_config::RemoteConfig, cfg: &Config) -> Destination {
+    (
+        r.host.clone(),
+        r.socket.clone(),
+        r.tailnet.clone(),
+        r.wireguard.clone(),
+        r.wireguard
+            .as_deref()
+            .and_then(|name| cfg.wireguard(name).cloned()),
+    )
 }
 
 /// The hosts of `cfg` that point elsewhere than they did in `before`.
 fn moved(before: &HashMap<String, Destination>, cfg: &Config) -> Vec<String> {
     cfg.remote
         .iter()
-        .filter(|r| before.get(&r.name).is_some_and(|d| *d != destination(r)))
+        .filter(|r| before.get(&r.name).is_some_and(|d| *d != destination(r, cfg)))
         .map(|r| r.name.clone())
         .collect()
 }
@@ -176,7 +191,7 @@ fn reconcile_forwards(
     *destinations = cfg
         .remote
         .iter()
-        .map(|r| (r.name.clone(), destination(r)))
+        .map(|r| (r.name.clone(), destination(r, cfg)))
         .collect();
     let enabled: Vec<&str> = cfg
         .remote
@@ -187,23 +202,37 @@ fn reconcile_forwards(
     f.retain_hosts(&enabled);
 }
 
+struct SyncResult {
+    removed: Vec<ManagedSupervisor>,
+    retain_wg: Option<Vec<String>>,
+}
+
 /// Starts or stops supervisors so they match the config's enabled remotes; updates changed
 /// ones. Returns removed supervisors so callers can stop them outside `MANAGER.lock()`.
-fn sync(m: &mut Manager) -> Vec<ManagedSupervisor> {
+fn sync(m: &mut Manager) -> SyncResult {
     sync_with(m, Config::load().map_err(|e| e.to_string()))
 }
 
 /// [`sync`] with the config `loaded`. One that could not be read (being rewritten) changes
 /// nothing: taken for no hosts, it would stop every tunnel, and every forward with it.
-fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> Vec<ManagedSupervisor> {
+fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> SyncResult {
     let cfg = match loaded {
         Ok(cfg) => cfg,
         Err(e) => {
             log::warn!("remotes kept as they are: the config could not be read: {e}");
-            return Vec::new();
+            return SyncResult {
+                removed: Vec::new(),
+                retain_wg: None,
+            };
         }
     };
     reconcile_forwards(forwards(), &mut m.destinations, Ok(&cfg));
+    let retain_wg: Vec<String> = cfg
+        .remote
+        .iter()
+        .filter(|r| r.enabled)
+        .filter_map(|r| r.wireguard.clone())
+        .collect();
     let wanted: HashMap<String, thurm_config::RemoteConfig> = cfg
         .remote
         .iter()
@@ -223,8 +252,12 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> Vec<ManagedSupe
         s.stopped.store(true, Ordering::Release);
     }
     for (name, r) in wanted {
+        let wg_cfg = r
+            .wireguard
+            .as_deref()
+            .and_then(|wg| cfg.wireguard(wg).cloned());
         match m.supervisors.get(&name) {
-            Some(s) => match s.supervisor.update(r) {
+            Some(s) => match s.supervisor.update_with_wireguard(r, wg_cfg) {
                 // Forwards to a moved host open again once a connection with these settings
                 // (the new destination's) is up.
                 Ok(()) => forwards().await_settings(&name, s.supervisor.settings()),
@@ -248,7 +281,7 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> Vec<ManagedSupe
                 let stopped = Arc::new(AtomicBool::new(false));
                 let cb_stopped = stopped.clone();
                 let tunnel = forwards().host_started(&name);
-                let sup = Supervisor::start(r, ssh, true, move |status| {
+                let sup = Supervisor::start_with_wireguard(r, ssh, wg_cfg, true, move |status| {
                     if status.phase == thurm_remote::tunnel::Phase::Connected {
                         forwards().host_connected(&status.name, tunnel, status.settings);
                     }
@@ -275,19 +308,88 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> Vec<ManagedSupe
             }
         }
     }
-    removed
+    SyncResult {
+        removed,
+        retain_wg: Some(retain_wg),
+    }
 }
 
-/// Stops `supervisors` on another thread: stopping joins the tunnel thread, which must not
-/// hold up the caller. Must be called outside `MANAGER.lock()`.
-fn stop_later(supervisors: Vec<ManagedSupervisor>) {
-    if supervisors.is_empty() {
+fn finish_sync(result: SyncResult) {
+    let evicted_wg = result
+        .retain_wg
+        .map(|keep| {
+            let refs: Vec<&str> = keep.iter().map(String::as_str).collect();
+            thurm_remote::wireguard::WgPool::shared().retain_profiles(&refs)
+        })
+        .unwrap_or_default();
+    let stale_bridges = prune_finished_terminal_bridges();
+    stop_later_all(result.removed, evicted_wg, stale_bridges);
+}
+
+const MAX_TERMINAL_BRIDGES: usize = 64;
+static TERMINAL_BRIDGES: Mutex<Vec<thurm_remote::wireguard::WgTcpBridge>> = Mutex::new(Vec::new());
+
+fn prune_finished_terminal_bridges() -> Vec<thurm_remote::wireguard::WgTcpBridge> {
+    let mut guard = TERMINAL_BRIDGES.lock();
+    let mut finished = Vec::new();
+    let mut active = Vec::with_capacity(guard.len());
+    for bridge in guard.drain(..) {
+        if bridge.is_finished() {
+            finished.push(bridge);
+        } else {
+            active.push(bridge);
+        }
+    }
+    *guard = active;
+    finished
+}
+
+fn retain_terminal_bridge(bridge: thurm_remote::wireguard::WgTcpBridge) -> Result<(), String> {
+    let (finished, full) = {
+        let mut guard = TERMINAL_BRIDGES.lock();
+        let mut finished = Vec::new();
+        let mut active = Vec::with_capacity(guard.len());
+        for existing in guard.drain(..) {
+            if existing.is_finished() {
+                finished.push(existing);
+            } else {
+                active.push(existing);
+            }
+        }
+        *guard = active;
+        let full = guard.len() >= MAX_TERMINAL_BRIDGES;
+        if !full {
+            guard.push(bridge);
+        }
+        (finished, full)
+    };
+    drop(finished);
+    if full {
+        return Err("too many active WireGuard terminal sessions".into());
+    }
+    Ok(())
+}
+
+fn clear_terminal_bridges() {
+    let drained: Vec<_> = TERMINAL_BRIDGES.lock().drain(..).collect();
+    drop(drained);
+}
+
+/// Stops `supervisors` (and any evicted WireGuard tunnels/bridges) on another thread so
+/// joining background threads never blocks the UI main thread. Must be called outside
+/// `MANAGER.lock()`.
+fn stop_later_all(
+    supervisors: Vec<ManagedSupervisor>,
+    wg_tunnels: Vec<Arc<thurm_wg::WgTunnel>>,
+    bridges: Vec<thurm_remote::wireguard::WgTcpBridge>,
+) {
+    if supervisors.is_empty() && wg_tunnels.is_empty() && bridges.is_empty() {
         return;
     }
     for s in &supervisors {
         s.stopped.store(true, Ordering::Release);
     }
-    let slot = Arc::new(Mutex::new(Some(supervisors)));
+    let slot = Arc::new(Mutex::new(Some((supervisors, wg_tunnels, bridges))));
     let theirs = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("remote-stop".into())
@@ -301,11 +403,14 @@ fn stop_later(supervisors: Vec<ManagedSupervisor>) {
 }
 
 fn sync_manager() {
-    let removed = {
+    let result = {
         let mut g = MANAGER.lock();
-        g.as_mut().map(sync).unwrap_or_default()
+        g.as_mut().map(sync).unwrap_or(SyncResult {
+            removed: Vec::new(),
+            retain_wg: None,
+        })
     };
-    stop_later(removed);
+    finish_sync(result);
 }
 
 fn start_with_config(
@@ -319,7 +424,7 @@ fn start_with_config(
         cb: on_status,
         ctx: Ctx(ctx),
     });
-    let removed = {
+    let result = {
         let mut g = MANAGER.lock();
         if let Some(m) = g.as_mut() {
             m.cb_gen = my_gen;
@@ -327,20 +432,22 @@ fn start_with_config(
             for s in &old {
                 s.stopped.store(true, Ordering::Release);
             }
-            old.extend(sync_with(m, loaded));
-            old
+            let mut res = sync_with(m, loaded);
+            old.extend(res.removed);
+            res.removed = old;
+            res
         } else {
             let mut m = Manager {
                 supervisors: HashMap::new(),
                 cb_gen: my_gen,
                 destinations: HashMap::new(),
             };
-            let removed = sync_with(&mut m, loaded);
+            let res = sync_with(&mut m, loaded);
             *g = Some(m);
-            removed
+            res
         }
     };
-    stop_later(removed);
+    finish_sync(result);
 }
 
 /// Starts supervising every enabled `[[remote]]`. `on_status` gets each host's status JSON
@@ -367,6 +474,8 @@ pub extern "C" fn thurm_remotes_stop() {
     }
     *FORWARD_CB.write() = None;
     drop(taken);
+    clear_terminal_bridges();
+    thurm_remote::wireguard::WgPool::shared().clear();
 }
 
 /// Retry `name` (NULL: every host) now. With `restart`, check a connected tunnel and replace
@@ -610,24 +719,37 @@ impl RemoteExec for LocalShell {
     }
 }
 
-fn remote(name: &str) -> Result<thurm_config::RemoteConfig, String> {
-    Config::load()
-        .map_err(|e| e.to_string())?
-        .remote(name)
-        .cloned()
-        .ok_or_else(|| format!("no remote named {name:?}"))
+struct HandoffEndpoint {
+    ssh_host: SshHost,
+    _wg_bridge: Option<thurm_remote::wireguard::WgTcpBridge>,
 }
 
-fn ssh_for(name: &str) -> Result<(thurm_config::RemoteConfig, Ssh), String> {
-    let r = remote(name)?;
-    let ssh = thurm_remote::ssh_for(&r)?;
-    thurm_remote::ssh::prepare_dir().map_err(|e| e.to_string())?;
-    Ok((r, ssh))
+fn ssh_for(name: &str) -> Result<thurm_remote::wireguard::SshEndpoint, String> {
+    let cfg = Config::load().map_err(|e| e.to_string())?;
+    thurm_remote::wireguard::ssh_endpoint_for_config(&cfg, name)
 }
 
-fn host_for(name: &str) -> Result<SshHost, String> {
-    let (r, ssh) = ssh_for(name)?;
-    Ok(SshHost { name: r.name, ssh })
+fn ssh_for_terminal(name: &str) -> Result<thurm_remote::wireguard::SshEndpoint, String> {
+    let cfg = Config::load().map_err(|e| e.to_string())?;
+    thurm_remote::wireguard::ssh_endpoint_for_config_with_options(
+        &cfg,
+        name,
+        thurm_remote::wireguard::WgBridgeOptions {
+            max_conns: Some(1),
+            accept_timeout: Some(std::time::Duration::from_secs(15)),
+        },
+    )
+}
+
+fn host_for(name: &str) -> Result<HandoffEndpoint, String> {
+    let ep = ssh_for(name)?;
+    Ok(HandoffEndpoint {
+        ssh_host: SshHost {
+            name: ep.remote.name,
+            ssh: ep.ssh,
+        },
+        _wg_bridge: ep._wg_bridge,
+    })
 }
 
 fn handoff(id: &str) -> Result<handoff::Handoff, String> {
@@ -653,10 +775,10 @@ fn call(c: Call) -> Result<Value, String> {
             json!(list)
         }
         Call::Plan { name, bins } => {
-            let (r, ssh) = ssh_for(&name)?;
+            let ep = ssh_for(&name)?;
             let plan = install::plan(
-                &ssh,
-                r.socket.as_deref(),
+                &ep.ssh,
+                ep.remote.socket.as_deref(),
                 bins.as_deref().map(std::path::Path::new),
             )
             .map_err(|e| e.to_string())?;
@@ -665,10 +787,10 @@ fn call(c: Call) -> Result<Value, String> {
             v
         }
         Call::Install { name, method, bins } => {
-            let (_, ssh) = ssh_for(&name)?;
-            let host = thurm_remote::probe(&ssh).map_err(|e| e.to_string())?;
+            let ep = ssh_for(&name)?;
+            let host = thurm_remote::probe(&ep.ssh).map_err(|e| e.to_string())?;
             let bins = bins.map(PathBuf::from);
-            let info = install::install(&ssh, &host, method, bins.as_deref())
+            let info = install::install(&ep.ssh, &host, method, bins.as_deref())
                 .map_err(|e| e.to_string())?;
             json!(info)
         }
@@ -676,11 +798,12 @@ fn call(c: Call) -> Result<Value, String> {
             name,
             allow_restart,
         } => {
-            let (r, ssh) = ssh_for(&name)?;
-            let plan = install::plan(&ssh, r.socket.as_deref(), None).map_err(|e| e.to_string())?;
+            let ep = ssh_for(&name)?;
+            let plan = install::plan(&ep.ssh, ep.remote.socket.as_deref(), None)
+                .map_err(|e| e.to_string())?;
             match install::upgrade_daemon(
-                &ssh,
-                r.socket.as_deref(),
+                &ep.ssh,
+                ep.remote.socket.as_deref(),
                 plan.daemon.as_ref(),
                 allow_restart,
             ) {
@@ -733,11 +856,11 @@ fn call(c: Call) -> Result<Value, String> {
             json!("Ok")
         }
         Call::Doctor { name, bins } => {
-            let (r, ssh) = ssh_for(&name)?;
+            let ep = ssh_for(&name)?;
             let report = doctor::run(
-                &ssh,
+                &ep.ssh,
                 &name,
-                r.socket.as_deref(),
+                ep.remote.socket.as_deref(),
                 bins.as_deref().map(std::path::Path::new),
             )
             .map_err(|e| e.to_string())?;
@@ -749,10 +872,10 @@ fn call(c: Call) -> Result<Value, String> {
             bins,
             allow_restart,
         } => {
-            let (r, ssh) = ssh_for(&name)?;
+            let ep = ssh_for(&name)?;
             let out = doctor::fix(
-                &ssh,
-                r.socket.as_deref(),
+                &ep.ssh,
+                ep.remote.socket.as_deref(),
                 bins.as_deref().map(std::path::Path::new),
                 &id,
                 allow_restart,
@@ -761,8 +884,12 @@ fn call(c: Call) -> Result<Value, String> {
             json!({ "output": out })
         }
         Call::TerminalArgv { name, script } => {
-            let (_, ssh) = ssh_for(&name)?;
-            json!(ssh.interactive_argv(&script)?)
+            let ep = ssh_for_terminal(&name)?;
+            let argv = ep.ssh.interactive_argv(&script)?;
+            if let Some(bridge) = ep._wg_bridge {
+                retain_terminal_bridge(bridge)?;
+            }
+            json!(argv)
         }
         Call::AllowClipboard { name } => {
             thurm_config::edit_remotes(|t| {
@@ -783,8 +910,9 @@ fn call(c: Call) -> Result<Value, String> {
             json!(LINKS.link(Config::load().ok(), host.as_deref(), &url))
         }
         Call::HandoffPrepare { host, path, branch } => {
+            let ep = host_for(&host)?;
             let h = handoff::prepare_registered(
-                &host_for(&host)?,
+                &ep.ssh_host,
                 std::path::Path::new(&path),
                 branch.as_deref(),
                 &reg,
@@ -799,7 +927,8 @@ fn call(c: Call) -> Result<Value, String> {
         }
         Call::HandoffFetch { id } => {
             let mut h = handoff(&id)?;
-            let res = handoff::fetch(&host_for(&h.host)?, &mut h);
+            let ep = host_for(&h.host)?;
+            let res = handoff::fetch(&ep.ssh_host, &mut h);
             let h = reg.record_fetch(&h)?.unwrap_or(h);
             match res {
                 Ok(_) => json!(h),
@@ -808,11 +937,13 @@ fn call(c: Call) -> Result<Value, String> {
         }
         Call::HandoffCheck { id } => {
             let h = handoff(&id)?;
-            json!(handoff::check_cleanup(&host_for(&h.host)?, &h)?)
+            let ep = host_for(&h.host)?;
+            json!(handoff::check_cleanup(&ep.ssh_host, &h)?)
         }
         Call::HandoffCleanup { id, force } => {
             let mut h = handoff(&id)?;
-            match handoff::cleanup(&host_for(&h.host)?, &mut h, force) {
+            let ep = host_for(&h.host)?;
+            match handoff::cleanup(&ep.ssh_host, &mut h, force) {
                 Ok(out) => {
                     reg.remove(&id)?;
                     json!(out)
@@ -859,18 +990,29 @@ fn call(c: Call) -> Result<Value, String> {
         }
         Call::AuthorizeDevice { name, key } => {
             let key = pairing::DeviceKey::parse(&key)?;
-            let (r, ssh) = ssh_for(&name)?;
+            let ep = ssh_for(&name)?;
             let pending = pairing::PendingPushRevokes::default();
-            let journal_key = pairing::journal_host_key(&name, &ssh)?;
+            let journal_key = match (
+                ep.remote.wireguard.as_deref(),
+                ep.wg_server_public_key.as_deref(),
+            ) {
+                (Some(wg_name), Some(pub_b64)) => pairing::journal_host_key_for_wireguard(
+                    &name,
+                    &ep.unbridged_ssh,
+                    wg_name,
+                    pub_b64,
+                )?,
+                _ => pairing::journal_host_key(&name, &ep.unbridged_ssh)?,
+            };
             // Cleanup goes to the daemon behind the same ssh target the key edit uses, not
             // through the remote's tunnel, which may lead elsewhere (its tailnet route).
             match pairing::authorize_with_push_cleanup(
-                &ssh,
+                &ep.ssh,
                 &key,
                 &name,
                 &pending,
                 &journal_key,
-                || pairing::connect_remote_daemon(&ssh, &name, r.socket.as_deref()),
+                || pairing::connect_remote_daemon(&ep.ssh, &name, ep.remote.socket.as_deref()),
             ) {
                 Ok(replaced) => json!({ "device": key.device, "replaced": replaced }),
                 Err(e @ pairing::PairingError::CleanupPending(_)) => json!({
@@ -886,13 +1028,13 @@ fn call(c: Call) -> Result<Value, String> {
             }
         }
         Call::RevokeDevice { name, device } => {
-            let (_, ssh) = ssh_for(&name)?;
-            pairing::revoke(&ssh, &device).map_err(|e| e.to_string())?;
+            let ep = ssh_for(&name)?;
+            pairing::revoke(&ep.ssh, &device).map_err(|e| e.to_string())?;
             json!("Ok")
         }
         Call::PairedDevices { name } => {
-            let (_, ssh) = ssh_for(&name)?;
-            json!(pairing::devices(&ssh).map_err(|e| e.to_string())?)
+            let ep = ssh_for(&name)?;
+            json!(pairing::devices(&ep.ssh).map_err(|e| e.to_string())?)
         }
         Call::ForwardOpen {
             host,
@@ -972,6 +1114,13 @@ fn remote_setting_literal(key: &str, value: &serde_json::Value) -> Result<String
         ("icon", serde_json::Value::String(s)) => {
             thurm_config::validate_remote_icon(s)?;
             Ok(json!(s.trim()).to_string())
+        }
+        ("wireguard", serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                thurm_config::validate_wireguard_name(trimmed)?;
+            }
+            Ok(json!(trimmed).to_string())
         }
         _ => Err(format!("{key} can't be set to {value}")),
     }
@@ -1053,6 +1202,7 @@ fn add_ssh(
         forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: None,
+        wireguard: None,
     })?;
     Ok(json!({ "name": name, "host": host }))
 }
@@ -1085,6 +1235,7 @@ fn add_tailnet(
         forward_links: true,
         daemon_id: candidate.daemon_id.clone(),
         icon: None,
+        wireguard: None,
     })?;
     Ok(json!({ "name": name, "tailnet": checked }))
 }
@@ -1183,6 +1334,7 @@ mod tests {
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         };
         let sup = Supervisor::start(
             remote("devbox"),
@@ -1224,6 +1376,7 @@ mod tests {
             forward_links: true,
             daemon_id: None,
             icon: None,
+            wireguard: None,
         };
         let cfg = |host: &str| {
             let mut c = Config::parse("").unwrap();
@@ -1338,14 +1491,15 @@ mod tests {
     fn a_host_pointed_elsewhere_has_moved() {
         let cfg = |devbox: &str| {
             Config::parse(&format!(
-                "[[remote]]\nname = \"devbox\"\n{devbox}\n[[remote]]\nname = \"pi\"\nhost = \"pi\"\n"
+                "[wireguard.home]\nendpoint = \"203.0.113.10:51820\"\nserver_public_key = \"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\"\nprivate_key = \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"\naddress = \"10.0.10.2/24\"\n[[remote]]\nname = \"devbox\"\n{devbox}\n[[remote]]\nname = \"pi\"\nhost = \"pi\"\n"
             ))
             .unwrap()
         };
-        let before: HashMap<String, Destination> = cfg("host = \"a\"")
+        let initial = cfg("host = \"a\"");
+        let before: HashMap<String, Destination> = initial
             .remote
             .iter()
-            .map(|r| (r.name.clone(), destination(r)))
+            .map(|r| (r.name.clone(), destination(r, &initial)))
             .collect();
         // Settings that keep the destination: not moved.
         assert!(
@@ -1356,7 +1510,7 @@ mod tests {
             .is_empty()
         );
         assert!(moved(&before, &cfg("host = \"a\"\nenabled = false")).is_empty());
-        // Another ssh target, socket or tailnet address under the same name: moved.
+        // Another ssh target, socket, tailnet address, or wireguard profile under the same name: moved.
         assert_eq!(moved(&before, &cfg("host = \"b\"")), ["devbox"]);
         assert_eq!(
             moved(&before, &cfg("host = \"a\"\nsocket = \"/run/x.sock\"")),
@@ -1369,6 +1523,22 @@ mod tests {
             ),
             ["devbox"]
         );
+        assert_eq!(
+            moved(&before, &cfg("host = \"a\"\nwireguard = \"home\"")),
+            ["devbox"]
+        );
+        // Changing an active wireguard profile's endpoint also counts as moving the host.
+        let wg_before_cfg = cfg("host = \"a\"\nwireguard = \"home\"");
+        let wg_before: HashMap<String, Destination> = wg_before_cfg
+            .remote
+            .iter()
+            .map(|r| (r.name.clone(), destination(r, &wg_before_cfg)))
+            .collect();
+        let wg_moved_cfg = Config::parse(
+            "[wireguard.home]\nendpoint = \"203.0.113.20:51820\"\nserver_public_key = \"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\"\nprivate_key = \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"\naddress = \"10.0.10.2/24\"\n[[remote]]\nname = \"devbox\"\nhost = \"a\"\nwireguard = \"home\"\n[[remote]]\nname = \"pi\"\nhost = \"pi\"\n",
+        )
+        .unwrap();
+        assert_eq!(moved(&wg_before, &wg_moved_cfg), ["devbox"]);
         // A host added since: nothing to move.
         assert!(moved(&HashMap::new(), &cfg("host = \"b\"")).is_empty());
     }
@@ -1476,6 +1646,70 @@ mod tests {
             "\"wss://bastion.tail1234.ts.net\""
         );
         assert!(remote_setting_literal("tailnet", &json!("https://bastion")).is_err());
+        assert_eq!(
+            remote_setting_literal("wireguard", &json!(" home ")).unwrap(),
+            "\"home\""
+        );
+        assert_eq!(
+            remote_setting_literal("wireguard", &json!("")).unwrap(),
+            "\"\""
+        );
+        assert!(remote_setting_literal("wireguard", &json!("bad name")).is_err());
+        assert!(remote_setting_literal("wireguard", &json!(1)).is_err());
+    }
+
+    #[test]
+    fn sync_with_wireguard_config_tracks_profile_changes_without_moving_stale_forwards() {
+        let _serial = REMOTE_CB_TEST_LOCK.lock();
+        let cfg_v1 = Config::parse(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\"\n\
+             private_key = \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"\n\
+             address = \"10.0.10.2/24\"\n\
+             [[remote]]\n\
+             name = \"wg-sync\"\n\
+             host = \"me@10.0.10.10\"\n\
+             wireguard = \"home\"\n\
+             enabled = false\n",
+        )
+        .unwrap();
+        let cfg_v2 = Config::parse(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.20:51820\"\n\
+             server_public_key = \"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\"\n\
+             private_key = \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"\n\
+             address = \"10.0.10.2/24\"\n\
+             [[remote]]\n\
+             name = \"wg-sync\"\n\
+             host = \"me@10.0.10.10\"\n\
+             wireguard = \"home\"\n\
+             enabled = false\n",
+        )
+        .unwrap();
+
+        let mut m = Manager {
+            supervisors: HashMap::new(),
+            cb_gen: 0,
+            destinations: HashMap::new(),
+        };
+        let _ = sync_with(&mut m, Ok(cfg_v1));
+        let sup = &m.supervisors["wg-sync"].supervisor;
+        assert_eq!(
+            sup.status().transport,
+            thurm_remote::tunnel::Transport::WireGuard
+        );
+        let s1 = sup.settings();
+
+        let _ = sync_with(&mut m, Ok(cfg_v2));
+        let s2 = m.supervisors["wg-sync"].supervisor.settings();
+        assert!(
+            s2 > s1,
+            "updating [wireguard.home] endpoint must bump supervisor settings"
+        );
+
+        let cleared = sync_with(&mut m, Ok(Config::parse("").unwrap()));
+        finish_sync(cleared);
     }
 
     static REMOTE_CB_TEST_LOCK: Mutex<()> = Mutex::new(());

@@ -25,7 +25,7 @@ struct RemoteStatus: Sendable {
     var os: String?
     var arch: String?
     var linger: String?
-    /// "ssh" or "tailnet".
+    /// "ssh", "tailnet", or "wireguard".
     var transport: String
     /// For a tailnet host once connected: "node" (Thurm's own Tailscale) or "system".
     var via: String?
@@ -49,6 +49,7 @@ struct RemoteStatus: Sendable {
 
     /// How the host is reached, for its details.
     var transportLabel: String {
+        if transport == "wireguard" { return "WireGuard" }
         guard transport == "tailnet" else { return "SSH" }
         switch via {
         case "node": return "Tailscale, through Thurm's own node"
