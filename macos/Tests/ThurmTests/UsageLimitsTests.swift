@@ -192,10 +192,11 @@ final class UsageLimitsTests: XCTestCase {
         }
         let siblings = SiblingStore()
         let stop = DispatchSemaphore(value: 0)
-        let spawnerDone = DispatchGroup()
-        spawnerDone.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { spawnerDone.leave() }
+        let spawnerDone = DispatchSemaphore(value: 0)
+        // Use a dedicated Thread rather than DispatchQueue.global so the test never stalls if
+        // preceding headless AppKit tests saturate libdispatch's global worker pool.
+        Thread.detachNewThread {
+            defer { spawnerDone.signal() }
             while stop.wait(timeout: .now()) == .timedOut {
                 let sleeper = Process()
                 sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -230,6 +231,23 @@ final class UsageLimitsTests: XCTestCase {
             )
             XCTAssertEqual(out, Data("ok-\(i)\n".utf8), "iteration \(i) timed out or lost output")
         }
+
+        // Verify outputLimitExceeded and launchFailed paths cleanly under kqueue.
+        let capped = BoundedProcess.run(
+            executable: "/bin/echo",
+            arguments: ["0123456789"],
+            timeout: 1.5,
+            maxBytes: 4
+        )
+        XCTAssertEqual(capped, .outputLimitExceeded)
+
+        let exactCap = BoundedProcess.run(
+            executable: "/bin/echo",
+            arguments: ["123"],
+            timeout: 1.5,
+            maxBytes: 4
+        )
+        XCTAssertEqual(exactCap, .exited(status: 0, output: Data("123\n".utf8)))
 
         if case .launchFailed = BoundedProcess.run(
             executable: "/nonexistent/thurm-bounded-process-test",

@@ -33,41 +33,64 @@ enum BoundedProcessResult: Equatable, Sendable {
 /// Runs a subprocess off any pipe-buffer deadlock with a hard wall-clock timeout
 /// (`SIGTERM`, then `SIGKILL` after 100 ms) and a bounded stdout/stderr byte limit.
 enum BoundedProcess {
-    private final class OutputBuffer: @unchecked Sendable {
-        // Synchronizes `data` and `exceeded` across pipe readability callbacks and wait completion.
-        private let lock = NSLock()
-        private var data = Data()
-        private var exceeded = false
+    private static func makeTimespec(_ seconds: TimeInterval) -> timespec {
+        let clamped = min(max(0.0, seconds), 86_400.0 * 365.0)
+        let sec = Int(clamped)
+        let nsec = min(999_999_999, max(0, Int((clamped - Double(sec)) * 1_000_000_000)))
+        return timespec(tv_sec: sec, tv_nsec: nsec)
+    }
 
-        var isExceeded: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return exceeded
-        }
-
-        func append(bytes: UnsafePointer<UInt8>, count: Int, maxBytes: Int) -> Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            if data.count + count > maxBytes {
-                exceeded = true
-                return false
-            }
-            data.append(bytes, count: count)
-            return true
-        }
-
-        func get() -> Data {
-            lock.lock()
-            defer { lock.unlock() }
-            return data
+    private static func setNonBlocking(_ fd: Int32) {
+        let flags = Darwin.fcntl(fd, F_GETFL)
+        if flags < 0 || Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 {
+            let err = errno
+            processLog.warning("failed to set O_NONBLOCK on pipe fd \(fd): errno \(err)")
         }
     }
 
-    private static func terminateProcess(_ process: Process, pid: Int32, exited: DispatchSemaphore) {
-        process.terminate()
-        if exited.wait(timeout: .now() + 0.1) == .timedOut, process.isRunning, pid > 0 {
+    private static func waitForExit(kq: Int32, process: Process, exited: inout Bool, timeout: TimeInterval) {
+        guard !exited else { return }
+        if !process.isRunning {
+            exited = true
+            return
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + max(0, timeout)
+        while !exited {
+            if !process.isRunning {
+                exited = true
+                return
+            }
+            let remaining = deadline - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 { return }
+            var ev = kevent64_s()
+            var ts = makeTimespec(remaining)
+            let n = Darwin.kevent64(kq, nil, 0, &ev, 1, 0, &ts)
+            if n > 0 {
+                if ev.filter == Int16(EVFILT_PROC) {
+                    exited = true
+                    return
+                }
+            } else if n == 0 {
+                if !process.isRunning { exited = true }
+                return
+            } else if errno != EINTR {
+                if !process.isRunning { exited = true }
+                return
+            }
+        }
+    }
+
+    private static func terminateProcess(_ process: Process, pid: Int32, kq: Int32, exited: inout Bool) {
+        if !exited && process.isRunning {
+            process.terminate()
+            waitForExit(kq: kq, process: process, exited: &exited, timeout: 0.1)
+        }
+        if !exited && process.isRunning && pid > 0 {
             kill(pid, SIGKILL)
-            _ = exited.wait(timeout: .now() + 0.2)
+            waitForExit(kq: kq, process: process, exited: &exited, timeout: 0.2)
+        }
+        if exited || !process.isRunning {
+            process.waitUntilExit()
         }
     }
 
@@ -107,14 +130,6 @@ enum BoundedProcess {
         p.arguments = arguments
         if let environment { p.environment = environment }
 
-        let exited = DispatchSemaphore(value: 0)
-        let readDone = DispatchSemaphore(value: 0)
-        let wakeup = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in
-            exited.signal()
-            wakeup.signal()
-        }
-
         let pipe: Pipe
         do {
             spawnLock.lock()
@@ -125,7 +140,6 @@ enum BoundedProcess {
             p.standardError = combineStderr ? pipe : FileHandle.nullDevice
             try p.run()
         } catch {
-            p.terminationHandler = nil
             try? pipe.fileHandleForReading.close()
             try? pipe.fileHandleForWriting.close()
             return .launchFailed(error.localizedDescription)
@@ -133,64 +147,179 @@ enum BoundedProcess {
 
         let pid = p.processIdentifier
         let limit = max(0, maxBytes)
-        let buffer = OutputBuffer()
         let reader = pipe.fileHandleForReading
-        DispatchQueue.global(qos: .userInitiated).async {
-            let fd = reader.fileDescriptor
-            var chunk = [UInt8](repeating: 0, count: 8192)
-            var remaining = limit
-            var hitLimit = false
-            while true {
-                let toRead = remaining < chunk.count ? remaining + 1 : chunk.count
+        let fd = reader.fileDescriptor
+        var readerClosed = false
+        func closeReader() {
+            guard !readerClosed else { return }
+            readerClosed = true
+            try? reader.close()
+        }
+        defer { closeReader() }
+
+        setNonBlocking(fd)
+
+        // Drive stdout reading and process exit notification directly via kqueue on the calling
+        // thread so BoundedProcess never depends on libdispatch's global thread pool (which can
+        // saturate under AppKit animation bursts or heavy concurrency).
+        let kq = Darwin.kqueue()
+        if kq < 0 {
+            let err = errno
+            closeReader()
+            if p.isRunning {
+                p.terminate()
+                usleep(50_000)
+                if p.isRunning && pid > 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
+            p.waitUntilExit()
+            return .launchFailed("kqueue failed: errno \(err)")
+        }
+        defer { Darwin.close(kq) }
+        let kqFlags = Darwin.fcntl(kq, F_GETFD)
+        if kqFlags >= 0 {
+            _ = Darwin.fcntl(kq, F_SETFD, kqFlags | FD_CLOEXEC)
+        }
+
+        var processExited = !p.isRunning
+        var changes = [
+            kevent64_s(
+                ident: UInt64(fd),
+                filter: Int16(EVFILT_READ),
+                flags: UInt16(EV_ADD | EV_ENABLE | EV_RECEIPT),
+                fflags: 0,
+                data: 0,
+                udata: 0,
+                ext: (0, 0)
+            ),
+        ]
+        if !processExited && pid > 0 {
+            changes.append(
+                kevent64_s(
+                    ident: UInt64(pid),
+                    filter: Int16(EVFILT_PROC),
+                    flags: UInt16(EV_ADD | EV_ENABLE | EV_ONESHOT | EV_RECEIPT),
+                    fflags: UInt32(NOTE_EXIT),
+                    data: 0,
+                    udata: 0,
+                    ext: (0, 0)
+                )
+            )
+        }
+        var receipts = [kevent64_s](repeating: kevent64_s(), count: changes.count)
+        let regCount = Darwin.kevent64(kq, &changes, Int32(changes.count), &receipts, Int32(receipts.count), 0, nil)
+        if regCount > 0 {
+            for i in 0..<Int(regCount) {
+                let r = receipts[i]
+                if r.filter == Int16(EVFILT_PROC) && (r.flags & UInt16(EV_ERROR)) != 0 && r.data == Int64(ESRCH) {
+                    processExited = true
+                }
+            }
+        }
+        if !p.isRunning { processExited = true }
+
+        var data = Data()
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        var pipeEOF = false
+        var hitLimit = false
+
+        func drainPipe() {
+            while !pipeEOF && !hitLimit {
+                let remaining = limit - data.count
+                let toRead = min(chunk.count, remaining + 1)
                 let n = chunk.withUnsafeMutableBytes { raw in
                     Darwin.read(fd, raw.baseAddress, toRead)
                 }
                 if n > 0 {
-                    let appended = chunk.withUnsafeBufferPointer { ptr in
-                        guard let base = ptr.baseAddress else { return false }
-                        return buffer.append(bytes: base, count: n, maxBytes: limit)
-                    }
-                    if !appended {
+                    if data.count + n > limit {
                         hitLimit = true
                         break
                     }
-                    remaining -= n
+                    data.append(chunk, count: n)
                 } else if n == 0 {
+                    pipeEOF = true
                     break
-                } else if errno != EINTR {
+                } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                    break
+                } else if errno == EINTR {
+                    continue
+                } else {
+                    pipeEOF = true
                     break
                 }
             }
-            try? reader.close()
-            readDone.signal()
-            if hitLimit {
-                wakeup.signal()
+            if pipeEOF {
+                closeReader()
             }
         }
 
-        if wakeup.wait(timeout: .now() + max(0, timeout)) == .timedOut {
-            terminateProcess(p, pid: pid, exited: exited)
-            _ = readDone.wait(timeout: .now() + 0.2)
-            return buffer.isExceeded ? .outputLimitExceeded : .timedOut
+        let clampedTimeout = max(0, timeout)
+        let runDeadline = ProcessInfo.processInfo.systemUptime + clampedTimeout
+        var drainDeadline: TimeInterval? = processExited
+            ? ProcessInfo.processInfo.systemUptime + max(0.5, clampedTimeout)
+            : nil
+        var events = [kevent64_s](repeating: kevent64_s(), count: 2)
+
+        drainPipe()
+        while !(pipeEOF && processExited) && !hitLimit {
+            let now = ProcessInfo.processInfo.systemUptime
+            let activeDeadline = processExited ? (drainDeadline ?? runDeadline) : runDeadline
+            let remaining = activeDeadline - now
+            if remaining <= 0 {
+                break
+            }
+            var ts = makeTimespec(remaining)
+            let n = Darwin.kevent64(kq, nil, 0, &events, Int32(events.count), 0, &ts)
+            if n > 0 {
+                for i in 0..<Int(n) {
+                    let ev = events[i]
+                    if ev.filter == Int16(EVFILT_READ) {
+                        drainPipe()
+                    } else if ev.filter == Int16(EVFILT_PROC) {
+                        processExited = true
+                        if drainDeadline == nil {
+                            drainDeadline = ProcessInfo.processInfo.systemUptime + max(0.5, clampedTimeout)
+                        }
+                    }
+                }
+                if processExited && !pipeEOF && !hitLimit {
+                    drainPipe()
+                }
+            } else if n == 0 {
+                if !processExited && !p.isRunning {
+                    processExited = true
+                    drainDeadline = ProcessInfo.processInfo.systemUptime + max(0.5, clampedTimeout)
+                    drainPipe()
+                } else {
+                    break
+                }
+            } else if errno != EINTR {
+                break
+            }
         }
 
-        if buffer.isExceeded {
-            if exited.wait(timeout: .now() + 0.05) == .timedOut {
-                terminateProcess(p, pid: pid, exited: exited)
+        if hitLimit {
+            closeReader()
+            if !processExited {
+                waitForExit(kq: kq, process: p, exited: &processExited, timeout: 0.05)
             }
-            _ = readDone.wait(timeout: .now() + 0.2)
-            if !p.isRunning { p.waitUntilExit() }
+            if !processExited {
+                terminateProcess(p, pid: pid, kq: kq, exited: &processExited)
+            } else {
+                p.waitUntilExit()
+            }
             return .outputLimitExceeded
+        }
+
+        if !processExited || !pipeEOF {
+            closeReader()
+            terminateProcess(p, pid: pid, kq: kq, exited: &processExited)
+            return .timedOut
         }
 
         p.waitUntilExit()
-        if readDone.wait(timeout: .now() + max(0.5, timeout)) == .timedOut {
-            return buffer.isExceeded ? .outputLimitExceeded : .timedOut
-        }
-        if buffer.isExceeded {
-            return .outputLimitExceeded
-        }
-        return .exited(status: p.terminationStatus, output: buffer.get())
+        return .exited(status: p.terminationStatus, output: data)
     }
 }
 
