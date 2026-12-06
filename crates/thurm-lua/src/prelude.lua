@@ -408,15 +408,37 @@ local function resolve_pane(pane, usage)
   return pane
 end
 
+local function is_unicode_whitespace(cp)
+  return cp == 0x20
+    or (cp >= 0x09 and cp <= 0x0D)
+    or cp == 0x85
+    or cp == 0xA0
+    or cp == 0x1680
+    or (cp >= 0x2000 and cp <= 0x200A)
+    or cp == 0x2028
+    or cp == 0x2029
+    or cp == 0x202F
+    or cp == 0x205F
+    or cp == 0x3000
+end
+
 local function sanitize_denial_reason(raw)
   check(type(raw) == "string", "usage: thurm.answer reason must be a string")
   local normalized = raw:gsub("\r\n", " "):gsub("[\r\n]", " ")
   check(utf8.len(normalized) ~= nil, "invalid denial reason")
-  for _, cp in utf8.codes(normalized) do
+  local first_pos = nil
+  local last_end = 0
+  for pos, cp in utf8.codes(normalized) do
     check(not ((cp >= 0x00 and cp <= 0x1F) or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F)),
       "invalid denial reason")
+    if not is_unicode_whitespace(cp) then
+      if first_pos == nil then
+        first_pos = pos
+      end
+      last_end = (utf8.offset(normalized, 2, pos) or (#normalized + 1)) - 1
+    end
   end
-  local trimmed = normalized:match("^%s*(.-)%s*$")
+  local trimmed = first_pos and normalized:sub(first_pos, last_end) or ""
   check(trimmed ~= "", "invalid denial reason")
   check(#trimmed <= 4096, "denial reason is too long")
   return trimmed

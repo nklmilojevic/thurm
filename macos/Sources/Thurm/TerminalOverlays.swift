@@ -299,8 +299,11 @@ extension TerminalView {
         )
     }
 
-    private func hidePermissionDockOverlay() {
+    private func hidePermissionDockOverlay(info: PaneInfo?) {
         guard let overlay = permissionDockOverlay else { return }
+        if overlay.model.info != nil || info != nil {
+            overlay.model.info = info
+        }
         let heldFocus = (window?.firstResponder as? NSView)?.isDescendant(of: overlay) == true
         overlay.isHidden = true
         if heldFocus {
@@ -309,12 +312,12 @@ extension TerminalView {
     }
 
     func updatePermissionDockOverlay() {
+        let info = SessionManager.shared.panes[pane]
         guard !isDetached, !isOffline, !isHiddenOrHasHiddenAncestor else {
-            hidePermissionDockOverlay()
+            hidePermissionDockOverlay(info: (isDetached || isOffline) ? nil : info)
             layoutOverlays()
             return
         }
-        let info = SessionManager.shared.panes[pane]
         let store = PendingPermissionStore.shared
         let prompt = store.effectivePrompt(for: pane, info: info)
         let isWorkingPill = prompt == nil
@@ -322,7 +325,7 @@ extension TerminalView {
             && info?.agent?.status == .working
             && store.supportsAgentInterrupt(pane.host)
         guard prompt != nil || isWorkingPill else {
-            hidePermissionDockOverlay()
+            hidePermissionDockOverlay(info: info)
             layoutOverlays()
             return
         }

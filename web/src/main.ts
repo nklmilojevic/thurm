@@ -21,6 +21,7 @@ import {
   applyPendingPrompt,
   buildInterruptRequest,
   buildPermissionAnswerRequest,
+  ensurePanePermissionNotice,
   hasVerbatimRequest,
   isPaneAlive,
   isStalePermissionError,
@@ -718,21 +719,8 @@ async function loadPanes() {
     notices = syncAllPanePermissionNotices(notices, infos);
     for (const p of infos.values()) {
       if (isPaneAlive(p) && p.agent?.permission != null) {
-        const permId = p.agent.permission;
-        if (!notices.some((x) => x.pane === p.id && x.permission === permId)) {
-          notices = addNotice(
-            notices,
-            {
-              pane: p.id,
-              title: p.agent.name || "Agent",
-              body: p.agent.message || "is waiting for your input",
-              permission: permId,
-              request: null,
-            },
-            permId,
-          );
-        }
-        hydratePendingPromptIfNeeded(p.id, permId);
+        notices = ensurePanePermissionNotice(notices, p);
+        hydratePendingPromptIfNeeded(p.id, p.agent.permission);
       }
       if (!isPaneAlive(p) || p.agent?.status !== "Working") {
         interruptBusyPanes.delete(p.id);
@@ -1341,6 +1329,7 @@ function event(ev: Record<string, any> | string) {
     const v = views.get(p.id);
     if (v) syncPaneChatToggle(p.id, v.el);
     notices = syncPanePermissionNotices(notices, p);
+    notices = ensurePanePermissionNotice(notices, p);
     if (!isPaneAlive(p) || p.agent?.permission == null) {
       attemptedPromptHydrations.delete(p.id);
       inflightPromptHydrations.delete(p.id);

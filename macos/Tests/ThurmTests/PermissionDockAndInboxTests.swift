@@ -788,6 +788,241 @@ final class PermissionDockAndInboxTests: XCTestCase {
         SessionManager.shared.panes[p1] = try makePaneInfo(id: 803, status: "Idle", permission: nil)
         tv.updatePermissionDockOverlay()
         XCTAssertTrue(dock.isHidden)
+        XCTAssertEqual(dock.model.info?.agent?.status, .idle)
         XCTAssertTrue(wc.window?.firstResponder === tv)
+    }
+
+    func testReconcileItemsExitsDenialReasonModeOnPromptChangeOrTransitionOutOfPermission() throws {
+        var panes: [PaneKey: PaneInfo] = [:]
+        var sentInterrupts: [PaneKey] = []
+        var dismissCount = 0
+
+        let store = PendingPermissionStore(
+            isConnected: { _ in true },
+            supportsPendingPrompt: { _ in true },
+            supportsPermissionActions: { _ in true },
+            supportsAgentInterrupt: { _ in true },
+            fetchPendingPrompt: { _, _ in },
+            answerPermissionRPC: { _, _, _, completion in completion(.success(())) },
+            interruptAgentRPC: { pane, completion in
+                sentInterrupts.append(pane)
+                completion(.interrupted)
+            },
+            paneInfoProvider: { panes[$0] },
+            withdrawPermissionNotification: { _ in },
+            markUserInteraction: { _ in },
+            refreshPaneAfterStale: { _ in }
+        )
+
+        let p1 = PaneKey.local(804)
+        panes[p1] = try makePaneInfo(id: 804, status: "NeedsInput", permission: 100)
+        store.recordNotifyPrompt(pane: p1, title: "Claude", body: "summary", permission: 100, request: nil)
+
+        let model = AgentAttentionInboxModel(
+            permissionStore: store,
+            isConnected: { _ in true },
+            paneInfoProvider: { panes[$0] },
+            captureTail: { _, _, completion in completion(nil) }
+        )
+        model.onDismissAndRestoreFocus = { dismissCount += 1 }
+
+        func rebuild() {
+            let built = AgentAttentionInboxBuilder.buildItems(
+                panes: panes,
+                orderedKeys: [p1],
+                prompts: store.prompts
+            )
+            model.reconcileItems(primary: built.primary, working: built.working)
+        }
+
+        rebuild()
+        XCTAssertTrue(model.handleKey(.character("r")))
+        XCTAssertTrue(model.isEditingDenialReason)
+        model.denyReasonDraft = "old draft"
+
+        // Same prompt ID hydrating verbatim request MUST preserve denial reason editing state.
+        store.recordNotifyPrompt(pane: p1, title: "Claude", body: "summary", permission: 100, request: "Bash: ls")
+        rebuild()
+        XCTAssertTrue(model.isEditingDenialReason)
+        XCTAssertEqual(model.denyReasonDraft, "old draft")
+
+        // New prompt ID on the same pane MUST exit denial reason mode and clear stale draft.
+        panes[p1] = try makePaneInfo(id: 804, status: "NeedsInput", permission: 101)
+        store.recordNotifyPrompt(pane: p1, title: "Claude", body: "next", permission: 101, request: "Bash: pwd")
+        rebuild()
+        XCTAssertFalse(model.isEditingDenialReason)
+        XCTAssertEqual(model.denyReasonDraft, "")
+
+        // Re-enter reason mode on prompt 101, then transition same pane to Working -> must exit and allow 'x'.
+        XCTAssertTrue(model.handleKey(.character("r")))
+        XCTAssertTrue(model.isEditingDenialReason)
+        model.denyReasonDraft = "stale"
+
+        panes[p1] = try makePaneInfo(id: 804, status: "Working", permission: nil)
+        store.syncPaneInfo(panes[p1]!)
+        rebuild()
+        XCTAssertFalse(model.isEditingDenialReason)
+        XCTAssertEqual(model.denyReasonDraft, "")
+        XCTAssertTrue(model.handleKey(.character("x")))
+        XCTAssertEqual(sentInterrupts, [p1])
+        XCTAssertTrue(model.handleKey(.character("q")))
+        XCTAssertEqual(dismissCount, 1)
+    }
+
+    func testInboxPanelRoutesTriageShortcutsWhenNonEditableTextSelectionViewIsFirstResponder() throws {
+        var panes: [PaneKey: PaneInfo] = [:]
+        var sentAnswers: [(PaneKey, UInt64, PermissionAction)] = []
+
+        let store = PendingPermissionStore(
+            isConnected: { _ in true },
+            supportsPendingPrompt: { _ in true },
+            supportsPermissionActions: { _ in true },
+            supportsAgentInterrupt: { _ in true },
+            fetchPendingPrompt: { _, _ in },
+            answerPermissionRPC: { pane, promptId, action, completion in
+                sentAnswers.append((pane, promptId, action))
+                completion(.success(()))
+            },
+            interruptAgentRPC: { _, _ in },
+            paneInfoProvider: { panes[$0] },
+            withdrawPermissionNotification: { _ in },
+            markUserInteraction: { _ in },
+            refreshPaneAfterStale: { _ in }
+        )
+
+        let p1 = PaneKey.local(805)
+        let p2 = PaneKey.local(806)
+        panes[p1] = try makePaneInfo(id: 805, status: "NeedsInput", permission: 100)
+        panes[p2] = try makePaneInfo(id: 806, status: "NeedsInput", permission: 200)
+        store.recordNotifyPrompt(pane: p1, title: "Claude", body: "Needs Bash", permission: 100, request: "Bash: pwd")
+        store.recordNotifyPrompt(pane: p2, title: "Codex", body: "Needs Bash", permission: 200, request: "Bash: ls")
+
+        let inbox = AgentAttentionInboxController(
+            model: AgentAttentionInboxModel(
+                permissionStore: store,
+                isConnected: { _ in true },
+                paneInfoProvider: { panes[$0] },
+                captureTail: { _, _, completion in completion(nil) }
+            )
+        )
+        defer { inbox.closeWithoutRestoringFocus() }
+        inbox.show(from: nil)
+
+        let built = AgentAttentionInboxBuilder.buildItems(
+            panes: panes,
+            orderedKeys: [p1, p2],
+            prompts: store.prompts
+        )
+        inbox.model.reconcileItems(primary: built.primary, working: built.working)
+        XCTAssertEqual(inbox.model.selectedPane, p1)
+
+        // Simulate SwiftUI `.textSelection(.enabled)` making a non-editable NSTextView firstResponder.
+        let panel = try XCTUnwrap(inbox.inboxPanelForTesting)
+        let textSelectionView = NSTextView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        textSelectionView.isEditable = false
+        textSelectionView.isSelectable = true
+        textSelectionView.string = "Bash: pwd"
+        panel.contentView = textSelectionView
+        panel.makeFirstResponder(textSelectionView)
+        XCTAssertTrue(panel.firstResponder === textSelectionView)
+
+        let jEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            characters: "j",
+            charactersIgnoringModifiers: "j",
+            isARepeat: false,
+            keyCode: 38
+        ))
+        panel.sendEvent(jEvent)
+        XCTAssertEqual(inbox.model.selectedPane, p2)
+
+        let yEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            characters: "y",
+            charactersIgnoringModifiers: "y",
+            isARepeat: false,
+            keyCode: 16
+        ))
+        panel.sendEvent(yEvent)
+        XCTAssertEqual(sentAnswers.count, 1)
+        XCTAssertEqual(sentAnswers[0].0, p2)
+        XCTAssertEqual(sentAnswers[0].1, 200)
+        XCTAssertEqual(sentAnswers[0].2, .allowOnce)
+
+        // Cmd+C must still bypass triage and reach the selection responder without submitting anything.
+        let cmdCEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: panel.windowNumber,
+            context: nil,
+            characters: "c",
+            charactersIgnoringModifiers: "c",
+            isARepeat: false,
+            keyCode: 8
+        ))
+        panel.sendEvent(cmdCEvent)
+        XCTAssertEqual(sentAnswers.count, 1)
+    }
+
+    func testEffectivePromptConsistentWithInboxWhenNotifyArrivesBeforePaneInfo() throws {
+        var panes: [PaneKey: PaneInfo] = [:]
+        var sentAnswers: [(PaneKey, UInt64, PermissionAction)] = []
+
+        let store = PendingPermissionStore(
+            isConnected: { _ in true },
+            supportsPendingPrompt: { _ in true },
+            supportsPermissionActions: { _ in true },
+            supportsAgentInterrupt: { _ in true },
+            fetchPendingPrompt: { _, _ in },
+            answerPermissionRPC: { pane, promptId, action, completion in
+                sentAnswers.append((pane, promptId, action))
+                completion(.success(()))
+            },
+            interruptAgentRPC: { _, _ in },
+            paneInfoProvider: { panes[$0] },
+            withdrawPermissionNotification: { _ in },
+            markUserInteraction: { _ in },
+            refreshPaneAfterStale: { _ in }
+        )
+
+        let p1 = PaneKey.local(807)
+        let infoBeforePerm = try makePaneInfo(id: 807, alive: true, status: "NeedsInput", permission: nil)
+        panes[p1] = infoBeforePerm
+        store.recordNotifyPrompt(pane: p1, title: "Claude", body: "Needs Bash", permission: 88, request: "Bash: echo hi")
+
+        // Both InboxBuilder and PendingPermissionStore.effectivePrompt must expose the cached verbatim prompt.
+        let built = AgentAttentionInboxBuilder.buildItems(panes: panes, orderedKeys: [p1], prompts: store.prompts)
+        guard case .permission(let inboxPrompt) = built.primary.first?.kind else {
+            XCTFail("Expected .permission classification")
+            return
+        }
+        let storePrompt = store.effectivePrompt(for: p1, info: infoBeforePerm)
+        XCTAssertEqual(inboxPrompt?.id, 88)
+        XCTAssertEqual(storePrompt?.id, 88)
+        XCTAssertEqual(storePrompt?.verbatimRequest, "Bash: echo hi")
+
+        var answerResult: Result<Void, PermissionRequestError>?
+        store.answerPermission(pane: p1, promptId: 88, action: .allowOnce) { answerResult = $0 }
+        if case .success = answerResult {} else {
+            XCTFail("Expected AllowOnce to succeed when NotifyPrompt arrived before PaneInfo, got \(String(describing: answerResult))")
+        }
+        XCTAssertEqual(sentAnswers.count, 1)
+
+        // Dead pane (!alive) must still suppress cached prompt.
+        store.recordNotifyPrompt(pane: p1, title: "Claude", body: "Needs Bash", permission: 89, request: "Bash: pwd")
+        let deadInfo = try makePaneInfo(id: 807, alive: false, status: "NeedsInput", permission: nil)
+        XCTAssertNil(store.effectivePrompt(for: p1, info: deadInfo))
     }
 }

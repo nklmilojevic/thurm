@@ -7,6 +7,7 @@ import {
   applyPendingPrompt,
   buildInterruptRequest,
   buildPermissionAnswerRequest,
+  ensurePanePermissionNotice,
   hasVerbatimRequest,
   isStalePermissionError,
   renderNoticeElement,
@@ -297,6 +298,48 @@ describe("permission notice lifecycle & PaneRead invariant", () => {
     // Pane 3's prompt is no longer active -> withdrawn on PaneRead.
     list = withdrawPaneReadNotices(list, 3, null);
     expect(list.map((n) => n.pane)).toEqual([1]);
+  });
+
+  test("PaneRead before PaneInfo preserves NotifyPrompt verbatim request and PaneInfo confirms/restores it", () => {
+    // 1. NotifyPrompt arrives while infos still has permission: null.
+    let list = addNotice(
+      [],
+      {
+        pane: 7,
+        title: "Claude",
+        body: "Needs permission",
+        permission: 42,
+        request: "Bash: rm -rf /tmp/test",
+      },
+      null,
+    );
+    expect(list).toHaveLength(1);
+    expect(list[0].awaitingPaneInfo).toBe(true);
+
+    // 2. PaneRead arrives before PaneInfo sets agent.permission -> must NOT purge NotifyPrompt!
+    list = withdrawPaneReadNotices(list, 7, null);
+    expect(list).toHaveLength(1);
+    expect(list[0].permission).toBe(42);
+    expect(list[0].request).toBe("Bash: rm -rf /tmp/test");
+
+    // 3. PaneInfo(permission: 42) confirms notice and clears awaitingPaneInfo.
+    const pane42 = { id: 7, alive: true, agent: { name: "Claude", permission: 42 } };
+    list = syncPanePermissionNotices(list, pane42);
+    list = ensurePanePermissionNotice(list, pane42);
+    expect(list).toHaveLength(1);
+    expect(list[0].request).toBe("Bash: rm -rf /tmp/test");
+    expect(list[0].awaitingPaneInfo).toBeUndefined();
+
+    // 4. Subsequent PaneInfo(permission: null) withdraws it, and PaneInfo(permission: 43) ensures new notice.
+    list = syncPanePermissionNotices(list, { id: 7, alive: true, agent: { permission: null } });
+    expect(list).toHaveLength(0);
+    list = ensurePanePermissionNotice(list, {
+      id: 7,
+      alive: true,
+      agent: { name: "Claude", message: "Needs approval", permission: 43 },
+    });
+    expect(list).toHaveLength(1);
+    expect(list[0].permission).toBe(43);
   });
 
   test("withdraws permission notices strictly on PaneInfo (cleared/changed/!alive), PaneClosed, PaneExited", () => {

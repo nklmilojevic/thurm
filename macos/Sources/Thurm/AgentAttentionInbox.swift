@@ -290,6 +290,7 @@ final class AgentAttentionInboxModel: ObservableObject {
     func reconcileItems(primary: [AgentAttentionInboxItem], working: [AgentAttentionInboxItem]) {
         let oldItems = allItems
         let prevPane = selectedPane
+        let oldSelectedItem = selectedItem
         let prevIndex = prevPane.flatMap { pane in oldItems.firstIndex { $0.pane == pane } } ?? 0
 
         primaryItems = primary
@@ -303,6 +304,13 @@ final class AgentAttentionInboxModel: ObservableObject {
 
         if let prevPane, liveSet.contains(prevPane) {
             selectedPane = prevPane
+            let newSelectedItem = selectedItem
+            switch (oldSelectedItem?.kind, newSelectedItem?.kind) {
+            case (.permission(let oldPrompt?), .permission(let newPrompt?)) where oldPrompt.id == newPrompt.id:
+                break
+            default:
+                exitDenialReasonMode()
+            }
         } else if updated.isEmpty {
             selectedPane = nil
             exitDenialReasonMode()
@@ -528,6 +536,16 @@ private final class InboxPanel: NSPanel {
     override var canBecomeMain: Bool { false }
     var onKeyEvent: ((NSEvent) -> Bool)?
 
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown {
+            let isEditingField = (firstResponder as? NSTextView)?.isEditable == true
+            if !isEditingField, onKeyEvent?(event) == true {
+                return
+            }
+        }
+        super.sendEvent(event)
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if onKeyEvent?(event) == true {
             return true
@@ -549,7 +567,7 @@ final class AgentAttentionInboxController: NSObject, NSWindowDelegate {
 
     private var panel: InboxPanel?
     private var hostingController: NSHostingController<AgentAttentionInboxView>?
-    let model = AgentAttentionInboxModel()
+    let model: AgentAttentionInboxModel
     private(set) weak var sourceController: TerminalWindowController?
     private nonisolated(unsafe) var refreshTimer: Timer?
     private nonisolated(unsafe) var captureTimer: Timer?
@@ -558,7 +576,8 @@ final class AgentAttentionInboxController: NSObject, NSWindowDelegate {
     var isVisible: Bool { panel?.isVisible ?? false }
     var inboxPanelForTesting: NSPanel? { panel }
 
-    override init() {
+    init(model: AgentAttentionInboxModel = AgentAttentionInboxModel()) {
+        self.model = model
         super.init()
     }
 

@@ -30,6 +30,7 @@ export type Notice = {
   body: string;
   permission: number | null;
   request?: string | null;
+  awaitingPaneInfo?: boolean;
   reasonOpen?: boolean;
   reasonDraft?: string;
   error?: string | null;
@@ -172,11 +173,22 @@ export function addNotice(notices: Notice[], n: Notice, pending: number | null):
       : hasVerbatimRequest(existing.request)
         ? existing.request
         : n.request;
+    const confirmed = pending === n.permission || existing.awaitingPaneInfo === false;
+    const { awaitingPaneInfo: _drop, ...existingRest } = existing;
+    const { awaitingPaneInfo: _dropN, ...nRest } = n;
     next = {
-      ...existing,
-      ...n,
+      ...existingRest,
+      ...nRest,
+      ...(confirmed ? {} : { awaitingPaneInfo: true }),
       ...(mergedRequest !== undefined ? { request: mergedRequest } : {}),
     };
+  } else if (n.permission !== null) {
+    if (pending !== n.permission) {
+      next = { ...n, awaitingPaneInfo: true };
+    } else if (n.awaitingPaneInfo) {
+      const { awaitingPaneInfo: _drop, ...rest } = n;
+      next = rest;
+    }
   }
   return [next, ...notices.filter((x) => x.pane !== n.pane)];
 }
@@ -217,6 +229,7 @@ export function withdrawPaneReadNotices(
   return notices.filter((x) => {
     if (x.pane !== pane) return true;
     if (x.permission === null) return false;
+    if (x.awaitingPaneInfo) return true;
     return activePermission !== null && activePermission !== undefined && x.permission === activePermission;
   });
 }
@@ -224,10 +237,40 @@ export function withdrawPaneReadNotices(
 /** Updates/withdraws permission notices for one pane when `PaneInfo` arrives. */
 export function syncPanePermissionNotices(notices: Notice[], info: NoticePaneInfo): Notice[] {
   const activePerm = isPaneAlive(info) ? (info.agent?.permission ?? null) : null;
-  return notices.filter((x) => {
-    if (x.pane !== info.id || x.permission === null) return true;
-    return activePerm !== null && x.permission === activePerm;
-  });
+  const out: Notice[] = [];
+  for (const x of notices) {
+    if (x.pane !== info.id || x.permission === null) {
+      out.push(x);
+      continue;
+    }
+    if (activePerm !== null && x.permission === activePerm) {
+      if (x.awaitingPaneInfo) {
+        const { awaitingPaneInfo: _drop, ...rest } = x;
+        out.push(rest);
+      } else {
+        out.push(x);
+      }
+    }
+  }
+  return out;
+}
+
+/** Ensures an alive pane with an active `agent.permission` has a notice entry. */
+export function ensurePanePermissionNotice(notices: Notice[], info: NoticePaneInfo): Notice[] {
+  if (!isPaneAlive(info) || info.agent?.permission == null) return notices;
+  const permId = info.agent.permission;
+  if (notices.some((x) => x.pane === info.id && x.permission === permId)) return notices;
+  return addNotice(
+    notices,
+    {
+      pane: info.id,
+      title: info.agent.name || "Agent",
+      body: info.agent.message || "is waiting for your input",
+      permission: permId,
+      request: null,
+    },
+    permId,
+  );
 }
 
 /** Reconciles all permission notices against a fresh `ListPanes` snapshot. */

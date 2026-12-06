@@ -99,19 +99,20 @@ final class PendingPermissionStore: ObservableObject {
     func effectivePrompt(for pane: PaneKey, info: PaneInfo? = nil) -> PermissionPrompt? {
         let resolvedInfo = info ?? paneInfoProvider(pane)
         if let resolvedInfo {
-            guard resolvedInfo.alive, let permId = resolvedInfo.agent?.permission else {
-                return nil
+            guard resolvedInfo.alive else { return nil }
+            if let permId = resolvedInfo.agent?.permission {
+                if let cached = prompts[pane], cached.id == permId {
+                    return cached
+                }
+                return PermissionPrompt(
+                    pane: pane,
+                    id: permId,
+                    title: resolvedInfo.agent?.name ?? "Agent",
+                    body: resolvedInfo.agent?.statusDetail(blockedKind: resolvedInfo.blockedKind) ?? "Needs permission",
+                    verbatimRequest: nil
+                )
             }
-            if let cached = prompts[pane], cached.id == permId {
-                return cached
-            }
-            return PermissionPrompt(
-                pane: pane,
-                id: permId,
-                title: resolvedInfo.agent?.name ?? "Agent",
-                body: resolvedInfo.agent?.statusDetail(blockedKind: resolvedInfo.blockedKind) ?? "Needs permission",
-                verbatimRequest: nil
-            )
+            return prompts[pane]
         }
         return prompts[pane]
     }

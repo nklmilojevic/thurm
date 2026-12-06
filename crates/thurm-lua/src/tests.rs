@@ -2230,6 +2230,7 @@ fn lua_pending_answer_and_interrupt_validate_and_send_expected_wire_payloads() {
             assert(thurm.answer({ pane = 7, action = "deny_with_reason", reason = "  line1\r\nline2\nline3  " }) == true)
             assert(thurm.answer({ pane = 7, prompt = 42, action = "allow_once" }) == true)
             assert(thurm.answer({ pane = 7, prompt = 42, action = "deny" }) == true)
+            assert(thurm.answer({ pane = 7, prompt = 42, action = "deny_with_reason", reason = "\u{00A0}" .. string.rep("a", 4096) .. "\u{3000}" }) == true)
             assert(thurm.interrupt(7) == true)
 
             -- Validation failures (must not send wire requests)
@@ -2238,6 +2239,7 @@ fn lua_pending_answer_and_interrupt_validate_and_send_expected_wire_payloads() {
             assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason" }))
             assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "" }))
             assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "   \n " }))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "\u{00A0}\u{2003}\u{3000}" }))
             assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "bad\x1besc" }))
             assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "bad\x7fdel" }))
             assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "bad\u{0085}nel" }))
@@ -2303,6 +2305,13 @@ fn lua_pending_answer_and_interrupt_validate_and_send_expected_wire_payloads() {
             }),
             json!({ "AnswerPermissionWith": { "pane": 7, "prompt": 42, "action": "AllowOnce" } }),
             json!({ "AnswerPermissionWith": { "pane": 7, "prompt": 42, "action": "Deny" } }),
+            json!({
+                "AnswerPermissionWith": {
+                    "pane": 7,
+                    "prompt": 42,
+                    "action": { "DenyWithReason": { "reason": "a".repeat(4096) } }
+                }
+            }),
             json!({ "InterruptAgent": { "pane": 7 } }),
             json!({ "GetPendingPrompt": { "pane": 8 } }),
         ]
