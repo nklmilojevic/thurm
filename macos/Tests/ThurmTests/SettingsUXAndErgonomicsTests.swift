@@ -276,16 +276,33 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
             }
         )
 
-        model.setRGB(0x10141A, for: .background)
-        model.setRGB(0xFF5533, for: .ansi(1))
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        // Rapid consecutive color-picker ticks on the same slot coalesce into one undo snapshot.
+        model.setRGB(0x10141A, for: .background, now: t0)
+        model.setRGB(0x11151B, for: .background, now: t0.addingTimeInterval(0.1))
+        model.setRGB(0x12161C, for: .background, now: t0.addingTimeInterval(0.2))
+        XCTAssertEqual(model.undoStack.count, 1)
+        // Editing a different slot or after >0.5s pushes a new snapshot.
+        model.setRGB(0xFF5533, for: .ansi(1), now: t0.addingTimeInterval(0.25))
+        XCTAssertEqual(model.undoStack.count, 2)
         XCTAssertTrue(model.canUndo)
         XCTAssertTrue(model.canReset)
-        XCTAssertEqual(previews.last??.background, 0x10141A)
+        XCTAssertEqual(previews.last??.background, 0x12161C)
         XCTAssertEqual(previews.last??.palette[1], 0xFF5533)
 
         model.undo()
-        XCTAssertEqual(model.draft.background, 0x10141A)
+        XCTAssertEqual(model.draft.background, 0x12161C)
         XCTAssertEqual(model.draft.palette[1], 0x556677)
+        // After undo(), editing the same slot again pushes a fresh snapshot instead of coalescing.
+        model.setRGB(0x13171D, for: .background, now: t0.addingTimeInterval(0.3))
+        XCTAssertEqual(model.undoStack.count, 2)
+        model.undo()
+        XCTAssertEqual(model.draft.background, 0x12161C)
+        // Undoing the coalesced drag reverts straight back to base background.
+        model.undo()
+        XCTAssertEqual(model.draft.background, base.background)
+        // Restore background edit for the rest of the test.
+        model.setRGB(0x10141A, for: .background, now: t0.addingTimeInterval(2.0))
 
         // Switching base theme preserves previous draft + baseTheme across undo()
         let altBase = Theme(

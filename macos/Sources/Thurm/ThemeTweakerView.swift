@@ -69,6 +69,9 @@ final class ThemeTweakerModel: ObservableObject {
     private let onSave: (Theme) -> String?
     private let onCompleteSave: () -> Void
     private var savedOrClosed = false
+    private var lastEditSlot: ThemeColorSlot?
+    private var lastEditTime: Date = .distantPast
+    static let undoCoalesceWindow: TimeInterval = 0.5
 
     init(
         baseTheme: Theme,
@@ -154,10 +157,16 @@ final class ThemeTweakerModel: ObservableObject {
         return String(format: "#%06x", value & 0xFFFFFF)
     }
 
-    func setRGB(_ value: UInt32, for slot: ThemeColorSlot) {
+    func setRGB(_ value: UInt32, for slot: ThemeColorSlot, now: Date = Date()) {
         let masked = value & 0xFFFFFF
         guard rgb(for: slot) != masked else { return }
-        pushUndoSnapshot()
+        let shouldCoalesce = lastEditSlot == slot
+            && now.timeIntervalSince(lastEditTime) <= Self.undoCoalesceWindow
+        if !shouldCoalesce {
+            pushUndoSnapshot()
+        }
+        lastEditSlot = slot
+        lastEditTime = now
         switch slot {
         case .background: draft.background = masked
         case .foreground: draft.foreground = masked
@@ -177,6 +186,7 @@ final class ThemeTweakerModel: ObservableObject {
     func loadBaseTheme(_ theme: Theme) {
         let normalized = Self.normalizedTheme(theme)
         pushUndoSnapshot()
+        lastEditSlot = nil
         baseTheme = normalized
         draft = normalized
         errorMessage = nil
@@ -185,6 +195,7 @@ final class ThemeTweakerModel: ObservableObject {
 
     func undo() {
         guard let previous = undoStack.popLast() else { return }
+        lastEditSlot = nil
         baseTheme = previous.baseTheme
         draft = previous.draft
         errorMessage = nil
@@ -194,6 +205,7 @@ final class ThemeTweakerModel: ObservableObject {
     func resetToBase() {
         guard draft != baseTheme else { return }
         pushUndoSnapshot()
+        lastEditSlot = nil
         draft = baseTheme
         errorMessage = nil
         onPreview(draft)

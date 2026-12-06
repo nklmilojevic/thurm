@@ -96,6 +96,7 @@ struct SettingPictogramPicker: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(option.label)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
     }

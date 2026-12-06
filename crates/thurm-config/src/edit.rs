@@ -21,7 +21,9 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String
     }
     let segments: Vec<&str> = key.split('.').collect();
     if key.is_empty() || segments.len() > 4 || segments.iter().any(|s| s.is_empty()) {
-        return Err(format!("expected section.key or key, got {key:?}"));
+        return Err(format!(
+            "expected a dotted key of 1 to 4 non-empty segments, got {key:?}"
+        ));
     }
     let value: toml_edit::Value = value.parse().map_err(|e| format!("{value:?}: {e}"))?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
