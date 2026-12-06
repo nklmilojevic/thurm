@@ -326,7 +326,18 @@ impl Direct {
         resolve: Arc<WakeResolver>,
         timeout: Duration,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if self.inner.fd_backed || self.inner.has_wireguard() {
+        if self.inner.has_wireguard() {
+            if !self.inner.wg_explicit
+                && let Some(spec) = self.inner.target.wireguard.as_ref()
+                && let Some(tunnel) = self.inner.wg_tunnel.lock().take()
+                && let Ok(cfg) = spec.resolve()
+            {
+                let key = spec.pool_key(&cfg);
+                thurm_remote::wireguard::WgPool::shared().invalidate_if_same(&key, &tunnel);
+            }
+            return None;
+        }
+        if self.inner.fd_backed {
             return None;
         }
         let hostname = self.inner.target.host.parse::<IpAddr>().is_err()
@@ -391,14 +402,17 @@ pub fn serve_with_auth(
         return Err(DirectError::AuthCancelled);
     }
     prepare_direct_auth(&mut auth)?;
-    if let Some(spec) = target.wireguard.as_ref() {
-        let wg_cfg = spec.resolve().map_err(DirectError::Failed)?;
-        let pool_key = spec.pool_key(&wg_cfg);
-        let tunnel = thurm_remote::wireguard::WgPool::shared()
-            .get_or_connect(&pool_key, wg_cfg)
-            .map_err(|e| DirectError::Failed(format!("wireguard: {e}")))?;
-        let session = connect_wg_with_auth(&tunnel, &target, &auth, None)?;
-        return serve_with_session(target, auth, session, None, false, Some((tunnel, false)));
+    if target.wireguard.is_some() {
+        let session = connect_wg_spec_with_auth(&target, &auth, None, None)?;
+        let tunnel = session.wg_tunnel().cloned();
+        return serve_with_session(
+            target,
+            auth,
+            session,
+            None,
+            false,
+            tunnel.map(|t| (t, false)),
+        );
     }
     let (session, ip) = connect_with_auth(&target, &auth, None, None)?;
     serve_with_session(target, auth, session, Some(ip), false, None)
@@ -1151,7 +1165,50 @@ fn connect_wg_with_auth(
     tunnel: &Arc<thurm_wg::WgTunnel>,
     target: &DirectTarget,
     auth: &DirectAuth,
+    cancel: Option<(Arc<AtomicBool>, Arc<CancelToken>)>,
+) -> Result<Session, DirectError> {
+    if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+        return Err(DirectError::AuthCancelled);
+    }
+    if cancel.as_ref().is_some_and(|(f, _)| f.load(Ordering::SeqCst)) {
+        return Err(DirectError::Failed("the connection is closing".into()));
+    }
+    let ssh_compression = target.ssh_compression.unwrap_or(true);
+    let t = Target {
+        host: target.host.clone(),
+        port: target.port,
+        user: target.user.clone(),
+        host_keys: target.host_keys.clone(),
+        socket: None,
+        allow_tailscale_ssh: target.allow_tailscale_ssh,
+        ssh_compression: target.ssh_compression,
+        wireguard: None,
+    };
+    let mut dial_auth = auth.clone();
+    if let Some((c, token)) = cancel {
+        if let Some(k) = dial_auth.base.device_key.take() {
+            dial_auth.base.device_key = Some(Arc::new(CancelKey {
+                inner: k,
+                cancel: c,
+            }));
+        }
+        dial_auth.base.cancel = Some(token);
+    }
+    Session::connect_direct_wg_with(
+        Arc::clone(tunnel),
+        &t,
+        dial_auth,
+        CONNECT_TIMEOUT,
+        ssh_compression,
+    )
+    .map_err(Into::into)
+}
+
+fn connect_wg_spec_with_auth(
+    target: &DirectTarget,
+    auth: &DirectAuth,
     cancel: Option<Arc<AtomicBool>>,
+    cancel_token: Option<Arc<CancelToken>>,
 ) -> Result<Session, DirectError> {
     if auth.base.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
         return Err(DirectError::AuthCancelled);
@@ -1168,7 +1225,7 @@ fn connect_wg_with_auth(
         socket: None,
         allow_tailscale_ssh: target.allow_tailscale_ssh,
         ssh_compression: target.ssh_compression,
-        wireguard: None,
+        wireguard: target.wireguard.clone(),
     };
     let mut dial_auth = auth.clone();
     if let Some(c) = &cancel
@@ -1179,14 +1236,11 @@ fn connect_wg_with_auth(
             cancel: c.clone(),
         }));
     }
-    Session::connect_direct_wg_with(
-        Arc::clone(tunnel),
-        &t,
-        dial_auth,
-        CONNECT_TIMEOUT,
-        ssh_compression,
-    )
-    .map_err(Into::into)
+    if let Some(token) = cancel_token {
+        dial_auth.base.cancel = Some(token);
+    }
+    Session::connect_direct_with(&t, dial_auth, CONNECT_TIMEOUT, ssh_compression)
+        .map_err(Into::into)
 }
 
 /// Connects over ssh by racing the host's resolved addresses (Happy Eyeballs). The winning
@@ -1515,6 +1569,7 @@ struct WakeDnsState {
     pending_resolve: Option<(Arc<WakeResolver>, Duration)>,
     active_gate: Option<Arc<AuthGate>>,
     cancel_flag: Arc<AtomicBool>,
+    wg_cancel: Arc<CancelToken>,
 }
 
 impl WakeDnsState {
@@ -1527,6 +1582,7 @@ impl WakeDnsState {
             pending_resolve: None,
             active_gate: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            wg_cancel: CancelToken::new(),
         }
     }
 }
@@ -2034,15 +2090,16 @@ impl Inner {
                 inner: self,
                 armed: true,
             };
-            let (cancel_flag, gate) = {
+            let (cancel_flag, wg_cancel, gate) = {
                 let mut dns = self.wake_dns.lock();
                 if self.closed.load(Ordering::SeqCst) || dns.cancel_flag.load(Ordering::SeqCst) {
                     return Err("the connection is closing".into());
                 }
                 let cancel_flag = dns.cancel_flag.clone();
+                let wg_cancel = dns.wg_cancel.clone();
                 let gate = Arc::new(AuthGate::new_with_cancel(cancel_flag.clone()));
                 dns.active_gate = Some(gate.clone());
-                (cancel_flag, gate)
+                (cancel_flag, wg_cancel, gate)
             };
             struct ActiveGateGuard<'a>(&'a Inner);
             impl Drop for ActiveGateGuard<'_> {
@@ -2054,35 +2111,29 @@ impl Inner {
             let res: Result<(Session, Option<IpAddr>), DirectError> = if self.wg_explicit {
                 let maybe_tunnel = self.wg_tunnel.lock().clone();
                 match maybe_tunnel {
-                    Some(tunnel) if tunnel.is_alive() => {
-                        connect_wg_with_auth(&tunnel, &self.target, &self.auth, Some(cancel_flag))
-                            .map(|s| (s, None))
-                    }
+                    Some(tunnel) if tunnel.is_alive() => connect_wg_with_auth(
+                        &tunnel,
+                        &self.target,
+                        &self.auth,
+                        Some((cancel_flag, wg_cancel)),
+                    )
+                    .map(|s| (s, None)),
                     _ => Err(DirectError::Failed(
                         "wireguard tunnel closed; reconnect required".into(),
                     )),
                 }
-            } else if let Some(spec) = self.target.wireguard.as_ref() {
-                match spec.resolve() {
-                    Ok(wg_cfg) => {
-                        let pool_key = spec.pool_key(&wg_cfg);
-                        match thurm_remote::wireguard::WgPool::shared()
-                            .get_or_connect(&pool_key, wg_cfg)
-                        {
-                            Ok(tunnel) => {
-                                *self.wg_tunnel.lock() = Some(Arc::clone(&tunnel));
-                                connect_wg_with_auth(
-                                    &tunnel,
-                                    &self.target,
-                                    &self.auth,
-                                    Some(cancel_flag),
-                                )
-                                .map(|s| (s, None))
-                            }
-                            Err(e) => Err(DirectError::Failed(format!("wireguard: {e}"))),
-                        }
+            } else if self.target.wireguard.is_some() {
+                match connect_wg_spec_with_auth(
+                    &self.target,
+                    &self.auth,
+                    Some(cancel_flag),
+                    Some(wg_cancel),
+                ) {
+                    Ok(s) => {
+                        *self.wg_tunnel.lock() = s.wg_tunnel().cloned();
+                        Ok((s, None))
                     }
-                    Err(e) => Err(DirectError::Failed(e)),
+                    Err(e) => Err(e),
                 }
             } else {
                 connect_with_auth(&self.target, &self.auth, Some(cancel_flag), Some(gate))
@@ -2196,15 +2247,16 @@ impl Inner {
             let _slot = self.session.lock();
             self.closed.store(true, Ordering::SeqCst);
         }
-        let gate = {
+        let (gate, wg_cancel) = {
             let mut dns = self.wake_dns.lock();
             dns.cancel_flag.store(true, Ordering::SeqCst);
             if let Some(task) = dns.active_task.take() {
                 task.abort();
             }
             dns.pending_resolve = None;
-            dns.active_gate.clone()
+            (dns.active_gate.clone(), dns.wg_cancel.clone())
         };
+        wg_cancel.cancel();
         if let Some(gate) = gate {
             gate.cancel();
         }
@@ -2221,15 +2273,16 @@ impl Inner {
             let _slot = self.session.lock();
             self.closed.store(true, Ordering::SeqCst);
         }
-        let gate = {
+        let (gate, wg_cancel) = {
             let mut dns = self.wake_dns.lock();
             dns.cancel_flag.store(true, Ordering::SeqCst);
             if let Some(task) = dns.active_task.take() {
                 task.abort();
             }
             dns.pending_resolve = None;
-            dns.active_gate.clone()
+            (dns.active_gate.clone(), dns.wg_cancel.clone())
         };
+        wg_cancel.cancel();
         if let Some(gate) = gate {
             gate.cancel();
         }
@@ -2261,6 +2314,7 @@ impl Inner {
             kill(&session, &matching);
             session.disconnect();
         }
+        *self.wg_tunnel.lock() = None;
     }
 
     fn handle(self: &Arc<Self>, req: Request) -> Result<Response, String> {

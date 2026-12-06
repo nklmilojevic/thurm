@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::fmt;
 use std::io::Read as _;
-use std::net::{IpAddr, SocketAddr, SocketAddrV4, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::Arc;
@@ -26,7 +26,10 @@ use zeroize::Zeroizing;
 use crate::ssh::{Ssh, SshError, check_forwards};
 
 const MAX_KEY_FILE_BYTES: usize = 4096;
+const MAX_ALLOWED_IPS: usize = 256;
+const MAX_POOLED_TUNNELS: usize = 16;
 const DEFAULT_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
+const WG_POOL_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 const BRIDGE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BRIDGE_CONNS: usize = 64;
 
@@ -88,10 +91,18 @@ impl TcpDialer {
                 Ok(Box::new(stream))
             }
             Self::WireGuard(tunnel) => {
-                let candidates = resolve_addrs_for_tunnel(tunnel, host, port).await?;
+                let candidates = resolve_addrs_for_tunnel(tunnel, host, port)?;
+                let deadline = Instant::now().checked_add(timeout);
                 let mut last_err = None;
                 for addr in candidates {
-                    match tunnel.connect_tcp(addr, timeout).await {
+                    let rem = deadline
+                        .map(|dl| dl.saturating_duration_since(Instant::now()))
+                        .unwrap_or(timeout);
+                    if rem.is_zero() {
+                        last_err = Some(WgError::ConnectTimeout);
+                        break;
+                    }
+                    match tunnel.connect_tcp(addr, rem).await {
                         Ok(stream) => return Ok(Box::new(stream)),
                         Err(e) => last_err = Some(e),
                     }
@@ -154,7 +165,7 @@ fn parse_ip_literal(host: &str) -> Option<IpAddr> {
     unbracketed.parse::<IpAddr>().ok().map(normalize_ip)
 }
 
-async fn resolve_addrs_for_tunnel(
+fn resolve_addrs_for_tunnel(
     tunnel: &WgTunnel,
     host: &str,
     port: u16,
@@ -163,37 +174,16 @@ async fn resolve_addrs_for_tunnel(
         return Err(WgError::Config("destination port must be non-zero".into()));
     }
     let cfg = tunnel.config();
-    if let Some(ip) = parse_ip_literal(host) {
-        if !cfg.matches_allowed_ips(ip) || !cfg.has_address_family(ip) {
-            return Err(WgError::AddressNotAllowed(ip));
-        }
-        return Ok(vec![SocketAddr::new(ip, port)]);
+    let Some(ip) = parse_ip_literal(host) else {
+        return Err(WgError::Config(format!(
+            "target host {host:?} must be an IPv4 or IPv6 literal when using WireGuard \
+             (OS DNS resolution is disabled inside the tunnel to prevent DNS leaks)"
+        )));
+    };
+    if !cfg.matches_allowed_ips(ip) || !cfg.has_address_family(ip) {
+        return Err(WgError::AddressNotAllowed(ip));
     }
-
-    let resolved = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|e| WgError::ResolveFailed(format!("{host}:{port}: {e}")))?;
-    let mut allowed = Vec::new();
-    let mut first_rejected = None;
-    for raw in resolved {
-        let addr = normalize_socket_addr(raw);
-        if cfg.matches_allowed_ips(addr.ip()) && cfg.has_address_family(addr.ip()) {
-            if !allowed.contains(&addr) {
-                allowed.push(addr);
-            }
-        } else if first_rejected.is_none() {
-            first_rejected = Some(addr.ip());
-        }
-    }
-    if allowed.is_empty() {
-        return match first_rejected {
-            Some(ip) => Err(WgError::AddressNotAllowed(ip)),
-            None => Err(WgError::ResolveFailed(format!(
-                "{host}:{port} resolved to no addresses"
-            ))),
-        };
-    }
-    Ok(allowed)
+    Ok(vec![SocketAddr::new(ip, port)])
 }
 
 fn resolve_addrs_for_tunnel_sync(
@@ -201,41 +191,7 @@ fn resolve_addrs_for_tunnel_sync(
     host: &str,
     port: u16,
 ) -> Result<Vec<SocketAddr>, WgError> {
-    if port == 0 {
-        return Err(WgError::Config("destination port must be non-zero".into()));
-    }
-    let cfg = tunnel.config();
-    if let Some(ip) = parse_ip_literal(host) {
-        if !cfg.matches_allowed_ips(ip) || !cfg.has_address_family(ip) {
-            return Err(WgError::AddressNotAllowed(ip));
-        }
-        return Ok(vec![SocketAddr::new(ip, port)]);
-    }
-
-    let resolved = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| WgError::ResolveFailed(format!("{host}:{port}: {e}")))?;
-    let mut allowed = Vec::new();
-    let mut first_rejected = None;
-    for raw in resolved {
-        let addr = normalize_socket_addr(raw);
-        if cfg.matches_allowed_ips(addr.ip()) && cfg.has_address_family(addr.ip()) {
-            if !allowed.contains(&addr) {
-                allowed.push(addr);
-            }
-        } else if first_rejected.is_none() {
-            first_rejected = Some(addr.ip());
-        }
-    }
-    if allowed.is_empty() {
-        return match first_rejected {
-            Some(ip) => Err(WgError::AddressNotAllowed(ip)),
-            None => Err(WgError::ResolveFailed(format!(
-                "{host}:{port} resolved to no addresses"
-            ))),
-        };
-    }
-    Ok(allowed)
+    resolve_addrs_for_tunnel(tunnel, host, port)
 }
 
 /// Securely read a secret file (e.g. `private_key_file`, `preshared_key_file`, `config_file`).
@@ -300,20 +256,37 @@ pub fn read_secret_file(raw_path: &str, max_bytes: usize) -> Result<Zeroizing<St
     }
 
     let mut file = std::fs::File::from(owned);
-    let mut raw = Zeroizing::new(Vec::with_capacity(
-        usize::try_from(st.st_size).unwrap_or(0).min(max_bytes),
-    ));
-    let mut limited = (&mut file).take((max_bytes as u64).saturating_add(1));
-    limited
-        .read_to_end(&mut raw)
-        .map_err(|e| format!("cannot read {}: {e}", expanded.display()))?;
-    if raw.len() > max_bytes {
-        return Err(format!(
-            "{} exceeds maximum size of {max_bytes} bytes",
-            expanded.display()
-        ));
+    // Pre-allocate once at the bounded size so Vec never reallocates and leaves unzeroized
+    // plaintext key material behind on the heap.
+    let cap = usize::try_from(st.st_size)
+        .unwrap_or(0)
+        .min(max_bytes)
+        .saturating_add(1);
+    let mut buf = Zeroizing::new(vec![0u8; cap]);
+    let mut n = 0usize;
+    loop {
+        if n >= buf.len() {
+            return Err(format!(
+                "{} exceeds maximum size of {max_bytes} bytes",
+                expanded.display()
+            ));
+        }
+        match file.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => {
+                n += k;
+                if n > max_bytes {
+                    return Err(format!(
+                        "{} exceeds maximum size of {max_bytes} bytes",
+                        expanded.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("cannot read {}: {e}", expanded.display())),
+        }
     }
-    let text = std::str::from_utf8(&raw)
+    let text = std::str::from_utf8(&buf[..n])
         .map_err(|_| format!("{} is not valid UTF-8", expanded.display()))?;
     let trimmed = Zeroizing::new(text.trim().to_owned());
     if trimmed.is_empty() {
@@ -341,6 +314,11 @@ fn parse_cidrs_csv(raw: &str, label: &str) -> Result<Vec<IpCidr>, String> {
 fn parse_allowed_ips_list(items: &[String], label: &str) -> Result<Vec<IpCidr>, String> {
     if items.is_empty() {
         return Err(format!("{label}: allowed_ips must not be empty"));
+    }
+    if items.len() > MAX_ALLOWED_IPS {
+        return Err(format!(
+            "{label}: allowed_ips exceeds maximum of {MAX_ALLOWED_IPS} entries"
+        ));
     }
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -406,7 +384,7 @@ pub fn resolve_wg_config(name: &str, cfg: &WireGuardConfig) -> Result<WgConfig, 
         }
     };
 
-    let mut resolved = if let Some(config_file) = &cfg.config_file {
+    let resolved = if let Some(config_file) = &cfg.config_file {
         let conf_text = read_secret_file(config_file, MAX_CONF_BYTES)?;
         let mut base = WgConfig::from_wg_quick(&conf_text).map_err(|e| format!("{label}: {e}"))?;
         if let Some(sk) = private_key_override {
@@ -481,12 +459,6 @@ pub fn resolve_wg_config(name: &str, cfg: &WireGuardConfig) -> Result<WgConfig, 
     };
 
     resolved.validate().map_err(|e| format!("{label}: {e}"))?;
-    if resolved.peer.persistent_keepalive.is_none()
-        && cfg.config_file.is_none()
-        && cfg.persistent_keepalive_secs.is_none()
-    {
-        resolved.peer.persistent_keepalive = Some(WG_DEFAULT_KEEPALIVE_SECS);
-    }
     Ok(resolved)
 }
 
@@ -646,6 +618,11 @@ impl WireGuardSpec {
 
 /// Parse either a JSON [`WireGuardSpec`] or a raw `wg-quick` `.conf` document.
 pub fn resolve_wg_input(input: &str) -> Result<WgConfig, String> {
+    if input.len() > MAX_CONF_BYTES {
+        return Err(format!(
+            "wireguard configuration exceeds maximum size of {MAX_CONF_BYTES} bytes"
+        ));
+    }
     let trimmed = input.trim();
     if trimmed.starts_with('{') {
         let spec: WireGuardSpec =
@@ -805,6 +782,7 @@ impl WgPool {
         config: WgConfig,
     ) -> Result<Arc<WgTunnel>, WgError> {
         let fp = config_fingerprint(&config);
+        let wait_deadline = Instant::now() + WG_POOL_WAIT_TIMEOUT;
         let mut stale_to_drop: Vec<Arc<WgTunnel>> = Vec::new();
         {
             let mut guard = self.state.inner.lock();
@@ -825,10 +803,29 @@ impl WgPool {
                     }
                 }
                 if !guard.in_flight.contains(profile_key) {
+                    while guard.tunnels.len() >= MAX_POOLED_TUNNELS {
+                        if let Some(victim) = take_oldest_idle_locked(&mut guard) {
+                            stale_to_drop.push(victim);
+                        } else {
+                            drop(guard);
+                            drop(stale_to_drop);
+                            return Err(WgError::Config(format!(
+                                "WireGuard tunnel pool capacity ({MAX_POOLED_TUNNELS}) exhausted"
+                            )));
+                        }
+                    }
                     guard.in_flight.insert(profile_key.to_owned());
                     break;
                 }
-                self.state.cv.wait(&mut guard);
+                let Some(rem) = wait_deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    drop(guard);
+                    drop(stale_to_drop);
+                    return Err(WgError::ConnectTimeout);
+                };
+                let _ = self.state.cv.wait_for(&mut guard, rem);
             }
         }
         drop(stale_to_drop);
@@ -850,24 +847,34 @@ impl WgPool {
         };
 
         let tunnel = Arc::new(WgTunnel::connect(config)?);
-        let mut replaced = None;
+        let mut evicted_for_cap: Vec<Arc<WgTunnel>> = Vec::new();
         {
             let mut guard = self.state.inner.lock();
             if !guard.stop {
-                replaced = guard
-                    .tunnels
-                    .insert(
-                        profile_key.to_owned(),
-                        PooledTunnel {
-                            tunnel: Arc::clone(&tunnel),
-                            fingerprint: fp,
-                            last_used: Instant::now(),
-                        },
-                    )
-                    .map(|p| p.tunnel);
+                if !guard.tunnels.contains_key(profile_key) {
+                    while guard.tunnels.len() >= MAX_POOLED_TUNNELS {
+                        if let Some(victim) = take_oldest_idle_locked(&mut guard) {
+                            evicted_for_cap.push(victim);
+                        } else {
+                            drop(guard);
+                            drop(evicted_for_cap);
+                            return Ok(tunnel);
+                        }
+                    }
+                }
+                if let Some(old) = guard.tunnels.insert(
+                    profile_key.to_owned(),
+                    PooledTunnel {
+                        tunnel: Arc::clone(&tunnel),
+                        fingerprint: fp,
+                        last_used: Instant::now(),
+                    },
+                ) {
+                    evicted_for_cap.push(old.tunnel);
+                }
             }
         }
-        drop(replaced);
+        drop(evicted_for_cap);
         self.ensure_reaper();
         Ok(tunnel)
     }
@@ -895,25 +902,43 @@ impl WgPool {
         existed
     }
 
-    /// Retain only profile keys listed in `keep` (matched either directly or as `profile:<name>`),
-    /// dropping any removed tunnels outside the lock.
-    pub fn retain_profiles(&self, keep: &[&str]) {
-        let removed: Vec<Arc<WgTunnel>> = {
+    /// Remove `profile_key` only if the cached entry is still `tunnel` (`Arc::ptr_eq`), dropping
+    /// it outside the lock. Prevents a stale dial error from evicting a newer healthy tunnel.
+    pub fn invalidate_if_same(&self, profile_key: &str, tunnel: &Arc<WgTunnel>) -> bool {
+        let removed = {
             let mut guard = self.state.inner.lock();
-            let mut dropped = Vec::new();
-            let keys: Vec<String> = guard.tunnels.keys().cloned().collect();
-            for k in keys {
-                let bare = k.strip_prefix("profile:").unwrap_or(&k);
-                if !keep.contains(&k.as_str())
-                    && !keep.contains(&bare)
-                    && let Some(old) = guard.tunnels.remove(&k)
-                {
-                    dropped.push(old.tunnel);
-                }
+            if guard
+                .tunnels
+                .get(profile_key)
+                .is_some_and(|e| Arc::ptr_eq(&e.tunnel, tunnel))
+            {
+                guard.tunnels.remove(profile_key).map(|p| p.tunnel)
+            } else {
+                None
             }
-            dropped
         };
+        let existed = removed.is_some();
         drop(removed);
+        existed
+    }
+
+    /// Retain only profile keys listed in `keep` (matched either directly or as `profile:<name>`),
+    /// returning removed tunnels so callers can drop them off hot/UI threads.
+    #[must_use = "drop returned evicted tunnels off the UI main thread"]
+    pub fn retain_profiles(&self, keep: &[&str]) -> Vec<Arc<WgTunnel>> {
+        let mut guard = self.state.inner.lock();
+        let mut dropped = Vec::new();
+        let keys: Vec<String> = guard.tunnels.keys().cloned().collect();
+        for k in keys {
+            let bare = k.strip_prefix("profile:").unwrap_or(&k);
+            if !keep.contains(&k.as_str())
+                && !keep.contains(&bare)
+                && let Some(old) = guard.tunnels.remove(&k)
+            {
+                dropped.push(old.tunnel);
+            }
+        }
+        dropped
     }
 
     /// Remove and drop all pooled tunnels outside the lock.
@@ -967,14 +992,38 @@ fn take_idle_locked(guard: &mut PoolInner, idle_ttl: Duration) -> Vec<Arc<WgTunn
         .collect()
 }
 
+fn take_oldest_idle_locked(guard: &mut PoolInner) -> Option<Arc<WgTunnel>> {
+    let victim = guard
+        .tunnels
+        .iter()
+        .filter(|(_, entry)| Arc::strong_count(&entry.tunnel) == 1)
+        .min_by_key(|(_, entry)| entry.last_used)
+        .map(|(k, _)| k.clone())?;
+    guard.tunnels.remove(&victim).map(|p| p.tunnel)
+}
+
+/// Configuration options for [`WgTcpBridge::start_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WgBridgeOptions {
+    /// Optional cap on total accepted TCP connections before the listening socket closes.
+    pub max_conns: Option<usize>,
+    /// Optional deadline to wait for incoming connections while accepting; once expired, the
+    /// listening socket closes (existing active proxy streams continue until closed).
+    pub accept_timeout: Option<Duration>,
+}
+
 /// Loopback TCP bridge forwarding accepted `127.0.0.1:<ephemeral>` connections to a fixed
 /// destination `SocketAddr` through an active [`WgTunnel`].
 ///
-/// Used on desktop so the system `ssh` binary (and `git` over `GIT_SSH_COMMAND`) can reach hosts
-/// inside a userspace WireGuard tunnel while preserving `~/.ssh/config`, SSH agents, and `known_hosts`.
+/// Uses a loopback `TcpListener` bounded by `max_conns`, `accept_timeout`, and explicit
+/// `stop_accepting()` rather than Unix-domain `ProxyCommand` helpers so system `ssh` works
+/// portably across the macOS `.app` sandbox and Linux without requiring external proxy tools
+/// (`nc -U`, etc.).
 pub struct WgTcpBridge {
     local_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    stop_accept_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     shutdown_tx: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -982,71 +1031,146 @@ pub struct WgTcpBridge {
 impl WgTcpBridge {
     /// Start a loopback TCP bridge on `127.0.0.1:0` forwarding to `remote_addr` through `tunnel`.
     pub fn start(tunnel: Arc<WgTunnel>, remote_addr: SocketAddr) -> Result<Self, WgError> {
+        Self::start_with_options(tunnel, remote_addr, WgBridgeOptions::default())
+    }
+
+    /// Start a loopback TCP bridge with explicit acceptance limits (`max_conns`, `accept_timeout`).
+    pub fn start_with_options(
+        tunnel: Arc<WgTunnel>,
+        remote_addr: SocketAddr,
+        opts: WgBridgeOptions,
+    ) -> Result<Self, WgError> {
+        if remote_addr.port() == 0 {
+            return Err(WgError::Config("destination port must be non-zero".into()));
+        }
+        let remote_addr = normalize_socket_addr(remote_addr);
+        let cfg = tunnel.config();
+        if !cfg.matches_allowed_ips(remote_addr.ip()) || !cfg.has_address_family(remote_addr.ip()) {
+            return Err(WgError::AddressNotAllowed(remote_addr.ip()));
+        }
+        if !tunnel.is_alive() {
+            return Err(WgError::TunnelClosed);
+        }
+
         let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         std_listener.set_nonblocking(true)?;
         let local_addr = std_listener.local_addr()?;
 
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .thread_name("thurm-wg-bridge")
+        let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(WgError::Io)?;
 
         let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (stop_accept_tx, mut stop_accept_rx) = tokio::sync::watch::channel(false);
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
         let thread_stop = Arc::clone(&stop);
+        let thread_done = Arc::clone(&done);
 
         let thread = std::thread::Builder::new()
-            .name("thurm-wg-bridge-accept".into())
+            .name("thurm-wg-bridge".into())
             .spawn(move || {
+                struct DoneGuard(Arc<AtomicBool>);
+                impl Drop for DoneGuard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _done_guard = DoneGuard(thread_done);
                 let active_conns = Arc::new(AtomicUsize::new(0));
+                let conn_done_notify = Arc::new(tokio::sync::Notify::new());
                 rt.block_on(async move {
-                    let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) else {
-                        return;
-                    };
-                    loop {
-                        if thread_stop.load(Ordering::Acquire) {
+                    if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
+                        let accept_deadline =
+                            opts.accept_timeout.map(|d| tokio::time::Instant::now() + d);
+                        let mut accepted_total = 0usize;
+                        loop {
+                            if thread_stop.load(Ordering::Acquire) || *stop_accept_rx.borrow() {
+                                break;
+                            }
+                            if let Some(max) = opts.max_conns
+                                && accepted_total >= max
+                            {
+                                break;
+                            }
+                            let accept_fut = listener.accept();
+                            let accepted = if let Some(dl) = accept_deadline {
+                                let sleep = tokio::time::sleep_until(dl);
+                                tokio::pin!(sleep);
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = stop_accept_rx.changed() => break,
+                                    _ = &mut sleep => break,
+                                    res = accept_fut => res,
+                                }
+                            } else {
+                                tokio::select! {
+                                    _ = shutdown_rx.changed() => break,
+                                    _ = stop_accept_rx.changed() => break,
+                                    res = accept_fut => res,
+                                }
+                            };
+                            let Ok((mut local, peer)) = accepted else {
+                                break;
+                            };
+                            if !peer.ip().is_loopback() {
+                                continue;
+                            }
+                            let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_BRIDGE_CONNS {
+                                active_conns.fetch_sub(1, Ordering::AcqRel);
+                                continue;
+                            }
+                            accepted_total += 1;
+                            let _ = local.set_nodelay(true);
+                            let tunnel = Arc::clone(&tunnel);
+                            let conns = Arc::clone(&active_conns);
+                            let notify = Arc::clone(&conn_done_notify);
+                            let mut conn_shutdown = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                struct ConnGuard {
+                                    conns: Arc<AtomicUsize>,
+                                    notify: Arc<tokio::sync::Notify>,
+                                }
+                                impl Drop for ConnGuard {
+                                    fn drop(&mut self) {
+                                        if self.conns.fetch_sub(1, Ordering::AcqRel) == 1 {
+                                            self.notify.notify_waiters();
+                                        }
+                                    }
+                                }
+                                let _guard = ConnGuard { conns, notify };
+                                let connect_res = tokio::select! {
+                                    _ = conn_shutdown.changed() => return,
+                                    res = tunnel.connect_tcp(remote_addr, BRIDGE_CONNECT_TIMEOUT) => res,
+                                };
+                                let Ok(mut wg_stream) = connect_res else {
+                                    return;
+                                };
+                                tokio::select! {
+                                    _ = conn_shutdown.changed() => {}
+                                    _ = tokio::io::copy_bidirectional(&mut local, &mut wg_stream) => {}
+                                }
+                            });
+                            if let Some(max) = opts.max_conns
+                                && accepted_total >= max
+                            {
+                                break;
+                            }
+                        }
+                        // Close the listening socket immediately while keeping established streams live.
+                        drop(listener);
+                    }
+
+                    while active_conns.load(Ordering::Acquire) > 0 && !*shutdown_rx.borrow() {
+                        let notified = conn_done_notify.notified();
+                        if active_conns.load(Ordering::Acquire) == 0 {
                             break;
                         }
                         tokio::select! {
-                            _ = shutdown_rx.changed() => {
-                                break;
-                            }
-                            accepted = listener.accept() => {
-                                let Ok((mut local, peer)) = accepted else {
-                                    break;
-                                };
-                                if !peer.ip().is_loopback() {
-                                    continue;
-                                }
-                                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                                if prev >= MAX_BRIDGE_CONNS {
-                                    active_conns.fetch_sub(1, Ordering::AcqRel);
-                                    continue;
-                                }
-                                let _ = local.set_nodelay(true);
-                                let tunnel = Arc::clone(&tunnel);
-                                let conns = Arc::clone(&active_conns);
-                                let mut conn_shutdown = shutdown_rx.clone();
-                                tokio::spawn(async move {
-                                    struct ConnGuard(Arc<AtomicUsize>);
-                                    impl Drop for ConnGuard {
-                                        fn drop(&mut self) {
-                                            self.0.fetch_sub(1, Ordering::AcqRel);
-                                        }
-                                    }
-                                    let _guard = ConnGuard(conns);
-                                    if let Ok(mut wg_stream) =
-                                        tunnel.connect_tcp(remote_addr, BRIDGE_CONNECT_TIMEOUT).await
-                                    {
-                                        tokio::select! {
-                                            _ = conn_shutdown.changed() => {}
-                                            _ = tokio::io::copy_bidirectional(&mut local, &mut wg_stream) => {}
-                                        }
-                                    }
-                                });
-                            }
+                            _ = shutdown_rx.changed() => break,
+                            _ = notified => {}
                         }
                     }
                 });
@@ -1054,12 +1178,15 @@ impl WgTcpBridge {
             })
             .map_err(|e| {
                 stop.store(true, Ordering::Release);
+                done.store(true, Ordering::Release);
                 WgError::Io(e)
             })?;
 
         Ok(Self {
             local_addr,
             stop,
+            done,
+            stop_accept_tx: Mutex::new(Some(stop_accept_tx)),
             shutdown_tx: Mutex::new(Some(shutdown_tx)),
             thread: Some(thread),
         })
@@ -1072,11 +1199,27 @@ impl WgTcpBridge {
     pub fn local_port(&self) -> u16 {
         self.local_addr.port()
     }
+
+    /// Close the accepting TCP listener immediately while allowing already-established
+    /// connections to continue running until closed or dropped.
+    pub fn stop_accepting(&self) {
+        if let Some(tx) = self.stop_accept_tx.lock().as_ref() {
+            let _ = tx.send(true);
+        }
+    }
+
+    /// Whether the bridge thread has exited (no listener and zero active connections).
+    pub fn is_finished(&self) -> bool {
+        self.done.load(Ordering::Acquire)
+    }
 }
 
 impl Drop for WgTcpBridge {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        if let Some(tx) = self.stop_accept_tx.lock().take() {
+            let _ = tx.send(true);
+        }
         if let Some(tx) = self.shutdown_tx.lock().take() {
             let _ = tx.send(true);
         }
@@ -1084,26 +1227,6 @@ impl Drop for WgTcpBridge {
             let _ = handle.join();
         }
     }
-}
-
-fn parse_effective_ssh_endpoint(effective: &str) -> (Option<String>, Option<u16>) {
-    let mut hostname = None;
-    let mut port = None;
-    for line in effective.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(k) = parts.next() else {
-            continue;
-        };
-        let Some(v) = parts.next() else {
-            continue;
-        };
-        if k.eq_ignore_ascii_case("hostname") && hostname.is_none() {
-            hostname = Some(v.to_owned());
-        } else if k.eq_ignore_ascii_case("port") && port.is_none() {
-            port = v.parse::<u16>().ok().filter(|&p| p > 0);
-        }
-    }
-    (hostname, port)
 }
 
 fn fallback_host_port_from_target(target: &str) -> (String, u16) {
@@ -1132,6 +1255,78 @@ fn fallback_host_port_from_target(target: &str) -> (String, u16) {
     (host_port.to_owned(), 22)
 }
 
+fn validate_host_key_alias(alias: &str) -> Result<(), SshError> {
+    if alias.is_empty()
+        || alias.starts_with('-')
+        || alias.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\'' | '"' | '\\' | '%' | '*' | '?' | ',')
+        })
+    {
+        return Err(SshError::Attention(format!(
+            "invalid ssh HostKeyAlias {alias:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Resolved SSH handle for a remote host, keeping any loopback WireGuard bridge alive for its
+/// lifetime and preserving `unbridged_ssh` + `wg_server_public_key` for pairing keys.
+pub struct SshEndpoint {
+    pub remote: thurm_config::RemoteConfig,
+    pub ssh: Ssh,
+    pub unbridged_ssh: Ssh,
+    pub wg_server_public_key: Option<String>,
+    pub _wg_bridge: Option<WgTcpBridge>,
+}
+
+/// Resolve `name` in `cfg` into an [`SshEndpoint`], dialing through [`WgPool::shared()`] when
+/// `remote.wireguard` is configured.
+pub fn ssh_endpoint_for_config(cfg: &thurm_config::Config, name: &str) -> Result<SshEndpoint, String> {
+    ssh_endpoint_for_config_with_options(cfg, name, WgBridgeOptions::default())
+}
+
+/// Like [`ssh_endpoint_for_config`], passing custom [`WgBridgeOptions`] to [`WgTcpBridge`].
+pub fn ssh_endpoint_for_config_with_options(
+    cfg: &thurm_config::Config,
+    name: &str,
+    opts: WgBridgeOptions,
+) -> Result<SshEndpoint, String> {
+    let r = cfg
+        .remote(name)
+        .cloned()
+        .ok_or_else(|| format!("no remote named {name:?}"))?;
+    let ssh = crate::ssh_for(&r)?;
+    crate::ssh::prepare_dir().map_err(|e| e.to_string())?;
+    if let Some(wg_name) = r.wireguard.as_deref() {
+        let wg_profile = cfg
+            .wireguard(wg_name)
+            .ok_or_else(|| format!("wireguard profile {wg_name:?} not found in config"))?;
+        let wg_cfg = resolve_wg_config(wg_name, wg_profile)?;
+        let server_pub_b64 = wg_cfg.peer.public_key.to_base64();
+        let tunnel = WgPool::shared()
+            .get_or_connect(&format!("profile:{wg_name}"), wg_cfg)
+            .map_err(|e| format!("wireguard: {e}"))?;
+        let (bridged_ssh, bridge) = ssh_over_wireguard_with_options(&ssh, tunnel, opts)
+            .map_err(|e| e.to_string())?;
+        return Ok(SshEndpoint {
+            remote: r,
+            ssh: bridged_ssh,
+            unbridged_ssh: ssh,
+            wg_server_public_key: Some(server_pub_b64),
+            _wg_bridge: Some(bridge),
+        });
+    }
+    Ok(SshEndpoint {
+        remote: r,
+        unbridged_ssh: ssh.clone(),
+        ssh,
+        wg_server_public_key: None,
+        _wg_bridge: None,
+    })
+}
+
 /// Rewrite `ssh` to dial through a local [`WgTcpBridge`] backed by `tunnel`, preserving `known_hosts`
 /// verification against the resolved target hostname (`HostKeyAlias`) and rejecting disallowed
 /// SSH forwards (`RemoteForward` / `DynamicForward`).
@@ -1139,31 +1334,45 @@ pub fn ssh_over_wireguard(
     ssh: &Ssh,
     tunnel: Arc<WgTunnel>,
 ) -> Result<(Ssh, WgTcpBridge), SshError> {
+    ssh_over_wireguard_with_options(ssh, tunnel, WgBridgeOptions::default())
+}
+
+/// Like [`ssh_over_wireguard`], using explicit [`WgBridgeOptions`].
+pub fn ssh_over_wireguard_with_options(
+    ssh: &Ssh,
+    tunnel: Arc<WgTunnel>,
+    opts: WgBridgeOptions,
+) -> Result<(Ssh, WgTcpBridge), SshError> {
     let effective = ssh.effective_config()?;
     check_forwards(&effective).map_err(SshError::Attention)?;
+    ssh_over_wireguard_from_effective(ssh, &effective, tunnel, opts)
+}
 
-    let (eff_host, eff_port) = parse_effective_ssh_endpoint(&effective);
-    let (fb_host, fb_port) = fallback_host_port_from_target(&ssh.target);
-    let remote_host = eff_host.unwrap_or(fb_host);
-    let remote_port = eff_port.unwrap_or(fb_port);
-    if remote_host.is_empty()
-        || remote_host
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '\'' || c == '\\')
-    {
-        return Err(SshError::Attention(format!(
-            "invalid resolved ssh hostname {remote_host:?}"
-        )));
+pub(crate) fn ssh_over_wireguard_from_effective(
+    ssh: &Ssh,
+    effective: &str,
+    tunnel: Arc<WgTunnel>,
+    opts: WgBridgeOptions,
+) -> Result<(Ssh, WgTcpBridge), SshError> {
+    let mut eff = crate::pairing::parse_effective(effective, &crate::pairing::home());
+    if eff.hostname.is_empty() {
+        let (fb_host, fb_port) = fallback_host_port_from_target(&ssh.target);
+        eff.hostname = fb_host;
+        if eff.port == 22 && fb_port != 22 {
+            eff.port = fb_port;
+        }
     }
-
-    let addrs = resolve_addrs_for_tunnel_sync(&tunnel, &remote_host, remote_port).map_err(|e| {
+    let addrs = resolve_addrs_for_tunnel_sync(&tunnel, &eff.hostname, eff.port).map_err(|e| {
         match e {
             WgError::AddressNotAllowed(_) | WgError::Config(_) => SshError::Attention(e.to_string()),
             other => SshError::Transient(other.to_string()),
         }
     })?;
+    let host_key_alias = crate::pairing::known_hosts_name(&eff);
+    validate_host_key_alias(&host_key_alias)?;
+
     let remote_addr = addrs[0];
-    let bridge = WgTcpBridge::start(tunnel, remote_addr).map_err(|e| match e {
+    let bridge = WgTcpBridge::start_with_options(tunnel, remote_addr, opts).map_err(|e| match e {
         WgError::Config(_) | WgError::AddressNotAllowed(_) => SshError::Attention(e.to_string()),
         other => SshError::Transient(other.to_string()),
     })?;
@@ -1175,9 +1384,15 @@ pub fn ssh_over_wireguard(
         "-o".to_owned(),
         format!("Port={}", bridge.local_port()),
         "-o".to_owned(),
-        format!("HostKeyAlias={remote_host}"),
+        format!("HostKeyAlias={host_key_alias}"),
         "-o".to_owned(),
         "CheckHostIP=no".to_owned(),
+        "-o".to_owned(),
+        "ProxyCommand=none".to_owned(),
+        "-o".to_owned(),
+        "ProxyJump=none".to_owned(),
+        "-o".to_owned(),
+        "CanonicalizeHostname=no".to_owned(),
     ];
     prefix.extend(bridged.extra);
     bridged.extra = prefix;
@@ -1320,10 +1535,66 @@ mod tests {
         assert_eq!(pool.evict_idle(), 0);
         assert_eq!(pool.len(), 1);
 
-        // Once all external holders drop, idle eviction tears it down.
+        // Once all external holders drop, idle eviction tears it down (deadline-polled).
         drop(t3);
-        std::thread::sleep(Duration::from_millis(80));
+        let evict_deadline = Instant::now() + Duration::from_secs(2);
+        while !pool.is_empty() && Instant::now() < evict_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn wg_pool_invalidate_if_same_and_capacity_cap() {
+        let key_a = SecretKey::generate();
+        let (peer_a, peer_b) = thurm_wg::testing::make_peer_pair(1280);
+        let pub_b = peer_b.config().peer.public_key;
+        let cfg = WgConfig {
+            private_key: key_a,
+            addresses: vec!["10.66.66.2/24".parse().unwrap()],
+            mtu: 1280,
+            dns: vec![],
+            peer: WgPeerConfig {
+                public_key: pub_b,
+                preshared_key: None,
+                endpoint: WgEndpoint::Ip(peer_b.local_udp_addr()),
+                allowed_ips: vec!["10.66.66.1/32".parse().unwrap()],
+                persistent_keepalive: None,
+            },
+        };
+        let pool = WgPool::with_idle_ttl(Duration::from_secs(60));
+        let t1 = pool.get_or_connect("profile:a", cfg.clone()).unwrap();
+        let t_other = Arc::new(peer_a);
+        assert!(!pool.invalidate_if_same("profile:a", &t_other));
+        assert_eq!(pool.len(), 1);
+        assert!(pool.invalidate_if_same("profile:a", &t1));
+        assert_eq!(pool.len(), 0);
+        drop(t_other);
+        drop(t1);
+
+        // Pool cap evicts idle entries when inserting up to/above MAX_POOLED_TUNNELS, and
+        // fails closed when MAX_POOLED_TUNNELS active held tunnels exist.
+        let mut held = Vec::new();
+        for i in 0..MAX_POOLED_TUNNELS {
+            let mut c = cfg.clone();
+            c.mtu = 1280 + i as u16;
+            held.push(pool.get_or_connect(&format!("profile:held-{i}"), c).unwrap());
+        }
+        assert_eq!(pool.len(), MAX_POOLED_TUNNELS);
+        let mut over = cfg.clone();
+        over.mtu = 1400;
+        let err = pool.get_or_connect("profile:over", over.clone()).unwrap_err();
+        assert!(matches!(err, WgError::Config(_)), "{err:?}");
+
+        // Dropping one holder lets the pool evict it as idle and admit the new entry.
+        drop(held.pop());
+        let _new = pool.get_or_connect("profile:over", over).unwrap();
+        assert_eq!(pool.len(), MAX_POOLED_TUNNELS);
+        let evicted = pool.retain_profiles(&["profile:over"]);
+        assert_eq!(evicted.len(), MAX_POOLED_TUNNELS - 1);
+        drop(evicted);
+        drop(held);
+        drop(peer_b);
     }
 
     #[tokio::test]
@@ -1358,13 +1629,17 @@ mod tests {
         assert_eq!(&reply, b"pong");
         srv1.await.unwrap();
 
-        // Disallowed destination fails closed.
+        // Hostname target fails closed without OS DNS lookup; disallowed IP fails closed.
+        let hostname_err = dialer
+            .connect("devbox.internal", 22, Duration::from_secs(1))
+            .await;
+        assert!(matches!(hostname_err, Err(WgError::Config(_))));
         let disallowed = dialer
             .connect("8.8.8.8", 22, Duration::from_secs(1))
             .await;
         assert!(matches!(disallowed, Err(WgError::AddressNotAllowed(_))));
 
-        // 2. Test WgTcpBridge carrying std::net::TcpStream traffic into the tunnel.
+        // 2. Single-use WgTcpBridge closes listener immediately after 1st connection and self-reaps.
         let listener2 = peer_b.bind_listener(2302).unwrap();
         let srv2 = tokio::task::spawn_blocking(move || {
             let mut s = listener2.accept(Duration::from_secs(5)).unwrap();
@@ -1376,20 +1651,50 @@ mod tests {
             peer_b
         });
 
-        let bridge = WgTcpBridge::start(
+        let bridge = WgTcpBridge::start_with_options(
             Arc::clone(&peer_a),
             "10.66.66.1:2302".parse().unwrap(),
+            WgBridgeOptions {
+                max_conns: Some(1),
+                accept_timeout: Some(Duration::from_secs(5)),
+            },
         )
         .unwrap();
-        let mut local_tcp = std::net::TcpStream::connect(bridge.local_addr()).unwrap();
+        let bridge_addr = bridge.local_addr();
+        let mut local_tcp = std::net::TcpStream::connect(bridge_addr).unwrap();
         local_tcp.write_all(b"bridge").unwrap();
         local_tcp.flush().unwrap();
         let mut out = [0u8; 9];
         local_tcp.read_exact(&mut out).unwrap();
         assert_eq!(&out, b"bridge-ok");
-
         drop(local_tcp);
-        drop(bridge);
         let _peer_b = srv2.await.unwrap();
+
+        let fin_deadline = Instant::now() + Duration::from_secs(2);
+        while !bridge.is_finished() && Instant::now() < fin_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(bridge.is_finished(), "single-use bridge must self-reap after connection closes");
+        assert!(std::net::TcpStream::connect(bridge_addr).is_err());
+
+        // 3. Verify ssh_over_wireguard options (ProxyCommand/ProxyJump/CanonicalizeHostname) and
+        // non-22 port HostKeyAlias formatting + alias sanitization.
+        let non_22 = Ssh::new("ssh://me@10.66.66.1:2222").unwrap();
+        let (bridged_2222, bridge_2222) = ssh_over_wireguard(&non_22, Arc::clone(&peer_a)).unwrap();
+        assert!(bridged_2222.extra.contains(&"HostKeyAlias=[10.66.66.1]:2222".to_owned()));
+        assert!(bridged_2222.extra.contains(&"ProxyCommand=none".to_owned()));
+        assert!(bridged_2222.extra.contains(&"ProxyJump=none".to_owned()));
+        assert!(bridged_2222.extra.contains(&"CanonicalizeHostname=no".to_owned()));
+        bridge_2222.stop_accepting();
+        let eff_bad_alias = "hostname 10.66.66.1\nport 22\nhostkeyalias bad*alias\nuser me\n";
+        assert!(matches!(
+            ssh_over_wireguard_from_effective(
+                &non_22,
+                eff_bad_alias,
+                peer_a,
+                WgBridgeOptions::default(),
+            ),
+            Err(SshError::Attention(_))
+        ));
     }
 }

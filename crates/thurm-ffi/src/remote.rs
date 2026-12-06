@@ -1,7 +1,7 @@
 //! Remote workspaces for the app: the tunnel supervisors (one per enabled `[[remote]]`), the
 //! install and handoff operations, and the policy for remote panes. See `thurm.h`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -315,29 +315,56 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> SyncResult {
 }
 
 fn finish_sync(result: SyncResult) {
-    stop_later(result.removed);
-    if let Some(keep) = result.retain_wg {
-        let refs: Vec<&str> = keep.iter().map(String::as_str).collect();
-        thurm_remote::wireguard::WgPool::shared().retain_profiles(&refs);
-    }
+    let evicted_wg = result
+        .retain_wg
+        .map(|keep| {
+            let refs: Vec<&str> = keep.iter().map(String::as_str).collect();
+            thurm_remote::wireguard::WgPool::shared().retain_profiles(&refs)
+        })
+        .unwrap_or_default();
+    let stale_bridges = prune_finished_terminal_bridges();
+    stop_later_all(result.removed, evicted_wg, stale_bridges);
 }
 
-const MAX_TERMINAL_BRIDGES: usize = 8;
-static TERMINAL_BRIDGES: Mutex<VecDeque<thurm_remote::wireguard::WgTcpBridge>> =
-    Mutex::new(VecDeque::new());
+const MAX_TERMINAL_BRIDGES: usize = 64;
+static TERMINAL_BRIDGES: Mutex<Vec<thurm_remote::wireguard::WgTcpBridge>> = Mutex::new(Vec::new());
 
-fn retain_terminal_bridge(bridge: thurm_remote::wireguard::WgTcpBridge) {
-    let evicted = {
-        let mut guard = TERMINAL_BRIDGES.lock();
-        let evicted = if guard.len() >= MAX_TERMINAL_BRIDGES {
-            guard.pop_front()
+fn prune_finished_terminal_bridges() -> Vec<thurm_remote::wireguard::WgTcpBridge> {
+    let mut guard = TERMINAL_BRIDGES.lock();
+    let mut finished = Vec::new();
+    let mut active = Vec::with_capacity(guard.len());
+    for bridge in guard.drain(..) {
+        if bridge.is_finished() {
+            finished.push(bridge);
         } else {
-            None
-        };
-        guard.push_back(bridge);
-        evicted
+            active.push(bridge);
+        }
+    }
+    *guard = active;
+    finished
+}
+
+fn retain_terminal_bridge(bridge: thurm_remote::wireguard::WgTcpBridge) -> Result<(), String> {
+    let finished = {
+        let mut guard = TERMINAL_BRIDGES.lock();
+        let mut finished = Vec::new();
+        let mut active = Vec::with_capacity(guard.len());
+        for existing in guard.drain(..) {
+            if existing.is_finished() {
+                finished.push(existing);
+            } else {
+                active.push(existing);
+            }
+        }
+        *guard = active;
+        if guard.len() >= MAX_TERMINAL_BRIDGES {
+            return Err("too many active WireGuard terminal sessions".into());
+        }
+        guard.push(bridge);
+        finished
     };
-    drop(evicted);
+    drop(finished);
+    Ok(())
 }
 
 fn clear_terminal_bridges() {
@@ -345,16 +372,21 @@ fn clear_terminal_bridges() {
     drop(drained);
 }
 
-/// Stops `supervisors` on another thread: stopping joins the tunnel thread, which must not
-/// hold up the caller. Must be called outside `MANAGER.lock()`.
-fn stop_later(supervisors: Vec<ManagedSupervisor>) {
-    if supervisors.is_empty() {
+/// Stops `supervisors` (and any evicted WireGuard tunnels/bridges) on another thread so
+/// joining background threads never blocks the UI main thread. Must be called outside
+/// `MANAGER.lock()`.
+fn stop_later_all(
+    supervisors: Vec<ManagedSupervisor>,
+    wg_tunnels: Vec<Arc<thurm_wg::WgTunnel>>,
+    bridges: Vec<thurm_remote::wireguard::WgTcpBridge>,
+) {
+    if supervisors.is_empty() && wg_tunnels.is_empty() && bridges.is_empty() {
         return;
     }
     for s in &supervisors {
         s.stopped.store(true, Ordering::Release);
     }
-    let slot = Arc::new(Mutex::new(Some(supervisors)));
+    let slot = Arc::new(Mutex::new(Some((supervisors, wg_tunnels, bridges))));
     let theirs = slot.clone();
     let spawned = std::thread::Builder::new()
         .name("remote-stop".into())
@@ -448,12 +480,21 @@ pub extern "C" fn thurm_remotes_stop() {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_remote_kick(name: *const c_char, restart: bool) {
     let name = unsafe { opt_str(name) };
+    let mut wg_to_invalidate = Vec::new();
     if let Some(m) = MANAGER.lock().as_ref() {
         for (n, s) in &m.supervisors {
             if name.is_none_or(|x| x == n) {
+                if restart
+                    && let Some((_, _, _, Some(wg_name), _)) = m.destinations.get(n)
+                {
+                    wg_to_invalidate.push(format!("profile:{wg_name}"));
+                }
                 s.supervisor.kick(restart);
             }
         }
+    }
+    for key in wg_to_invalidate {
+        thurm_remote::wireguard::WgPool::shared().invalidate(&key);
     }
 }
 
@@ -684,46 +725,26 @@ impl RemoteExec for LocalShell {
     }
 }
 
-struct SshEndpoint {
-    remote: thurm_config::RemoteConfig,
-    ssh: Ssh,
-    _wg_bridge: Option<thurm_remote::wireguard::WgTcpBridge>,
-}
-
 struct HandoffEndpoint {
     ssh_host: SshHost,
     _wg_bridge: Option<thurm_remote::wireguard::WgTcpBridge>,
 }
 
-fn ssh_for(name: &str) -> Result<SshEndpoint, String> {
+fn ssh_for(name: &str) -> Result<thurm_remote::wireguard::SshEndpoint, String> {
     let cfg = Config::load().map_err(|e| e.to_string())?;
-    let r = cfg
-        .remote(name)
-        .cloned()
-        .ok_or_else(|| format!("no remote named {name:?}"))?;
-    let ssh = thurm_remote::ssh_for(&r)?;
-    thurm_remote::ssh::prepare_dir().map_err(|e| e.to_string())?;
-    if let Some(wg_name) = r.wireguard.as_deref() {
-        let wg_profile = cfg
-            .wireguard(wg_name)
-            .ok_or_else(|| format!("wireguard profile {wg_name:?} not found in config"))?;
-        let wg_cfg = thurm_remote::wireguard::resolve_wg_config(wg_name, wg_profile)?;
-        let tunnel = thurm_remote::wireguard::WgPool::shared()
-            .get_or_connect(&format!("profile:{wg_name}"), wg_cfg)
-            .map_err(|e| format!("wireguard: {e}"))?;
-        let (bridged_ssh, bridge) = thurm_remote::wireguard::ssh_over_wireguard(&ssh, tunnel)
-            .map_err(|e| e.to_string())?;
-        return Ok(SshEndpoint {
-            remote: r,
-            ssh: bridged_ssh,
-            _wg_bridge: Some(bridge),
-        });
-    }
-    Ok(SshEndpoint {
-        remote: r,
-        ssh,
-        _wg_bridge: None,
-    })
+    thurm_remote::wireguard::ssh_endpoint_for_config(&cfg, name)
+}
+
+fn ssh_for_terminal(name: &str) -> Result<thurm_remote::wireguard::SshEndpoint, String> {
+    let cfg = Config::load().map_err(|e| e.to_string())?;
+    thurm_remote::wireguard::ssh_endpoint_for_config_with_options(
+        &cfg,
+        name,
+        thurm_remote::wireguard::WgBridgeOptions {
+            max_conns: Some(1),
+            accept_timeout: Some(std::time::Duration::from_secs(15)),
+        },
+    )
 }
 
 fn host_for(name: &str) -> Result<HandoffEndpoint, String> {
@@ -869,10 +890,10 @@ fn call(c: Call) -> Result<Value, String> {
             json!({ "output": out })
         }
         Call::TerminalArgv { name, script } => {
-            let ep = ssh_for(&name)?;
+            let ep = ssh_for_terminal(&name)?;
             let argv = ep.ssh.interactive_argv(&script)?;
             if let Some(bridge) = ep._wg_bridge {
-                retain_terminal_bridge(bridge);
+                retain_terminal_bridge(bridge)?;
             }
             json!(argv)
         }
@@ -977,7 +998,18 @@ fn call(c: Call) -> Result<Value, String> {
             let key = pairing::DeviceKey::parse(&key)?;
             let ep = ssh_for(&name)?;
             let pending = pairing::PendingPushRevokes::default();
-            let journal_key = pairing::journal_host_key(&name, &ep.ssh)?;
+            let journal_key = match (
+                ep.remote.wireguard.as_deref(),
+                ep.wg_server_public_key.as_deref(),
+            ) {
+                (Some(wg_name), Some(pub_b64)) => pairing::journal_host_key_for_wireguard(
+                    &name,
+                    &ep.unbridged_ssh,
+                    wg_name,
+                    pub_b64,
+                )?,
+                _ => pairing::journal_host_key(&name, &ep.unbridged_ssh)?,
+            };
             // Cleanup goes to the daemon behind the same ssh target the key edit uses, not
             // through the remote's tunnel, which may lead elsewhere (its tailnet route).
             match pairing::authorize_with_push_cleanup(

@@ -2420,18 +2420,24 @@ fn direct_serve_wg_supports_shells_blocks_udp_mosh_and_reconnects_over_tunnel() 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&stop);
     let peer_b_srv = Arc::clone(&peer_b);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
     let bridge_thread = std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
+        let mut proxies = Vec::new();
         while !stop_srv.load(Ordering::Acquire) {
             let listener = peer_b_srv.bind_listener(2223).expect("bind wg ssh port");
-            let wg_stream = match listener.accept(Duration::from_millis(200)) {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+            let wg_stream = match listener.accept(Duration::from_secs(5)) {
                 Ok(s) => s,
                 Err(_) => continue,
             };
             let tcp = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
-            let (mut wg_r, mut wg_w) = wg_stream.into_split();
-            let mut tcp_r = tcp.try_clone().unwrap();
-            let mut tcp_w = tcp;
-            std::thread::spawn(move || {
+            proxies.push(std::thread::spawn(move || {
+                let (mut wg_r, mut wg_w) = wg_stream.into_split();
+                let mut tcp_r = tcp.try_clone().unwrap();
+                let mut tcp_w = tcp;
                 let up = std::thread::spawn(move || {
                     let _ = std::io::copy(&mut wg_r, &mut tcp_w);
                     let _ = tcp_w.shutdown(std::net::Shutdown::Both);
@@ -2439,9 +2445,15 @@ fn direct_serve_wg_supports_shells_blocks_udp_mosh_and_reconnects_over_tunnel() 
                 let _ = std::io::copy(&mut tcp_r, &mut wg_w);
                 let _ = wg_w.shutdown();
                 let _ = up.join();
-            });
+            }));
+        }
+        for p in proxies {
+            let _ = p.join();
         }
     });
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("direct bridge listener ready");
 
     let wg_target = |mode: Mode| DirectTarget {
         host: "10.66.66.1".into(),
@@ -2566,11 +2578,14 @@ fn direct_serve_wg_supports_shells_blocks_udp_mosh_and_reconnects_over_tunnel() 
         assert_ne!(pane2, pane);
         assert!(direct.inner.session.lock().session_id > prev_id);
 
+        let wg_cancel = direct.inner.wake_dns.lock().wg_cancel.clone();
         drop(client);
         drop(direct);
+        assert!(wg_cancel.is_cancelled());
     }
 
     stop.store(true, Ordering::Release);
+    peer_b.shutdown();
     drop(peer_a);
     drop(peer_b);
     let _ = bridge_thread.join();

@@ -187,7 +187,7 @@ pub fn host_entry(remote: &RemoteConfig, ssh: &Ssh) -> HostEntry {
     entry
 }
 
-fn home() -> String {
+pub(crate) fn home() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".into())
 }
 
@@ -679,6 +679,19 @@ pub fn journal_host_key(name: &str, ssh: &Ssh) -> Result<String, String> {
         "remote:{name}\0{}@{}:{}\0{alias}",
         e.user, e.hostname, e.port
     ))
+}
+
+/// Like [`journal_host_key`], computed from the **unbridged** `Ssh` target and anchored with a
+/// stable WireGuard tunnel identity (`wg_profile`, `server_public_key_b64`) so retries and
+/// mutual exclusion never depend on a transient `127.0.0.1:<ephemeral>` bridge port.
+pub fn journal_host_key_for_wireguard(
+    name: &str,
+    unbridged_ssh: &Ssh,
+    wg_profile: &str,
+    server_public_key_b64: &str,
+) -> Result<String, String> {
+    let base = journal_host_key(name, unbridged_ssh)?;
+    Ok(format!("{base}\0wg:{wg_profile}:{server_public_key_b64}"))
 }
 
 /// Holds one host and device's replacement (pending check, key edit, revoke, journal removal)
@@ -1618,5 +1631,33 @@ mod tests {
             t.join().unwrap();
         }
         assert_eq!(overlapped.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn journal_host_key_for_wireguard_is_stable_across_ephemeral_bridges() {
+        let (peer_a, _peer_b) = thurm_wg::testing::make_peer_pair(1280);
+        let peer_a = Arc::new(peer_a);
+        let pub_b = peer_a.config().peer.public_key.to_base64();
+        let raw_ssh = Ssh::new("me@10.66.66.1").unwrap();
+
+        let (bridged_1, bridge_1) =
+            crate::wireguard::ssh_over_wireguard(&raw_ssh, Arc::clone(&peer_a)).unwrap();
+        let (bridged_2, bridge_2) =
+            crate::wireguard::ssh_over_wireguard(&raw_ssh, Arc::clone(&peer_a)).unwrap();
+        assert_ne!(bridge_1.local_port(), bridge_2.local_port());
+
+        // Bridged Ssh differs in ephemeral Port, while unbridged + WireGuard identity stays identical.
+        let k_bridged_1 = journal_host_key("homelab", &bridged_1).unwrap();
+        let k_bridged_2 = journal_host_key("homelab", &bridged_2).unwrap();
+        assert_ne!(k_bridged_1, k_bridged_2);
+
+        let k_wg_1 = journal_host_key_for_wireguard("homelab", &raw_ssh, "home", &pub_b).unwrap();
+        let k_wg_2 = journal_host_key_for_wireguard("homelab", &raw_ssh, "home", &pub_b).unwrap();
+        assert_eq!(k_wg_1, k_wg_2);
+        assert!(k_wg_1.contains(&pub_b));
+        assert!(!k_wg_1.contains("127.0.0.1"));
+
+        drop(bridge_1);
+        drop(bridge_2);
     }
 }

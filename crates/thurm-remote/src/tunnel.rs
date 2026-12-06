@@ -539,6 +539,7 @@ struct Tunnel {
     eof_r: Option<OwnedFd>,
     _wg_bridge: Option<crate::wireguard::WgTcpBridge>,
     wg_tunnel: Option<Arc<thurm_wg::WgTunnel>>,
+    wg_pool_key: Option<String>,
 }
 
 impl Tunnel {
@@ -1164,6 +1165,12 @@ impl Inner {
         self.reconfigured.store(false, Ordering::SeqCst);
         let dest = self.destination();
         *self.connecting.lock() = Some(dest.clone());
+        if dest.tailnet.is_some() && dest.wireguard_name.is_some() {
+            return Err(Failure::Attention(format!(
+                "remote {:?} cannot combine tailnet and wireguard transports",
+                self.remote.lock().name
+            )));
+        }
         match &dest.tailnet {
             Some(t) => self.connect_tailnet(t).map(Link::Tailnet),
             None => self.connect_ssh(&dest).map(Link::Ssh),
@@ -1284,6 +1291,9 @@ impl Inner {
             .lock()
             .clone()
             .unwrap_or_else(|| self.destination());
+        if dest.wireguard_name.is_some() {
+            return Err("tailnet fallback must not bypass wireguard".into());
+        }
         let name = self.remote.lock().name.clone();
         let (ssh, configured) = (dest.ssh, dest.socket);
         let ssh = ssh.ok_or_else(|| crate::no_ssh_target(&name))?;
@@ -1309,7 +1319,10 @@ impl Inner {
         let configured_socket = dest.socket.clone();
         crate::ssh::prepare_dir().map_err(|e| Failure::Attention(e.to_string()))?;
 
-        let (wg_tunnel, wg_bridge) = if let Some(wg_name) = &dest.wireguard_name {
+        let effective = ssh.effective_config()?;
+        crate::ssh::check_forwards(&effective).map_err(Failure::Attention)?;
+
+        let (wg_tunnel, wg_bridge, wg_pool_key) = if let Some(wg_name) = &dest.wireguard_name {
             let wg_cfg = dest.wireguard_config.as_ref().ok_or_else(|| {
                 Failure::Attention(format!(
                     "remote {:?} references unknown wireguard profile {:?}",
@@ -1319,26 +1332,47 @@ impl Inner {
             })?;
             let resolved = crate::wireguard::resolve_wg_config(wg_name, wg_cfg)
                 .map_err(Failure::Attention)?;
+            let pool_key = format!("profile:{wg_name}");
             let tunnel = crate::wireguard::WgPool::shared()
-                .get_or_connect(&format!("profile:{wg_name}"), resolved)
+                .get_or_connect(&pool_key, resolved)
                 .map_err(|e| match e {
                     thurm_wg::WgError::Config(_) | thurm_wg::WgError::AddressNotAllowed(_) => {
                         Failure::Attention(e.to_string())
                     }
                     other => Failure::Transient(other.to_string()),
                 })?;
-            let (bridged, bridge) =
-                crate::wireguard::ssh_over_wireguard(&ssh, Arc::clone(&tunnel))?;
+            let (bridged, bridge) = crate::wireguard::ssh_over_wireguard_from_effective(
+                &ssh,
+                &effective,
+                Arc::clone(&tunnel),
+                crate::wireguard::WgBridgeOptions {
+                    max_conns: None,
+                    accept_timeout: Some(Duration::from_secs(60)),
+                },
+            )?;
             ssh = bridged;
-            (Some(tunnel), Some(bridge))
+            (Some(tunnel), Some(bridge), Some(pool_key))
         } else {
-            (None, None)
+            (None, None, None)
         };
 
-        let effective = ssh.effective_config()?;
-        crate::ssh::check_forwards(&effective).map_err(Failure::Attention)?;
+        let invalidate_stale_wg = |err: &Failure| {
+            if matches!(err, Failure::Transient(_))
+                && let (Some(key), Some(tunnel)) = (wg_pool_key.as_deref(), wg_tunnel.as_ref())
+            {
+                crate::wireguard::WgPool::shared().invalidate_if_same(key, tunnel);
+            }
+        };
+
         let (host, start_rc): (HostInfo, Option<i32>) =
-            probe_and_start(&ssh, configured_socket.as_deref())?;
+            match probe_and_start(&ssh, configured_socket.as_deref()) {
+                Ok(res) => res,
+                Err(e) => {
+                    let f: Failure = e.into();
+                    invalidate_stale_wg(&f);
+                    return Err(f);
+                }
+            };
         self.set(|s| {
             s.os = Some(host.os.clone());
             s.arch = Some(host.arch.clone());
@@ -1428,7 +1462,8 @@ impl Inner {
             stderr,
             eof_r,
             _wg_bridge: wg_bridge,
-            wg_tunnel,
+            wg_tunnel: wg_tunnel.clone(),
+            wg_pool_key: wg_pool_key.clone(),
         };
         let need_daemon_id = host
             .info
@@ -1436,7 +1471,18 @@ impl Inner {
             .and_then(|i| i.daemon_id.as_ref())
             .is_none();
         let (version, build, capabilities, daemon_id) =
-            self.await_tunnel(&mut tunnel, &local, need_daemon_id)?;
+            match self.await_tunnel(&mut tunnel, &local, need_daemon_id) {
+                Ok(res) => res,
+                Err(e) => {
+                    invalidate_stale_wg(&e);
+                    return Err(e);
+                }
+            };
+        // Stop accepting new TCP connections on the bridge listener now that `ssh -N -L` is
+        // connected and verified; its active forward connection remains alive until drop.
+        if let Some(ref bridge) = tunnel._wg_bridge {
+            bridge.stop_accepting();
+        }
         let daemon_id = daemon_id.or(host.info.as_ref().and_then(|i| i.daemon_id.clone()));
         if !thurm_proto::hello_compatible(version, &capabilities) {
             return Err(Failure::Upgrade(format!(
@@ -1637,7 +1683,14 @@ impl Inner {
                     Err(PingError::Protocol(_)) => {
                         return "the daemon there now speaks another protocol".into();
                     }
-                    Err(_) => return "the connection stopped answering".into(),
+                    Err(_) => {
+                        if let (Some(key), Some(wg)) =
+                            (tunnel.wg_pool_key.as_deref(), tunnel.wg_tunnel.as_ref())
+                        {
+                            crate::wireguard::WgPool::shared().invalidate_if_same(key, wg);
+                        }
+                        return "the connection stopped answering".into();
+                    }
                 }
             }
         }
@@ -2270,6 +2323,7 @@ mod tests {
             eof_r: Some(_eof_r),
             _wg_bridge: None,
             wg_tunnel: None,
+            wg_pool_key: None,
         };
         let local_bg = local.clone();
         let server_thread = std::thread::spawn(move || {
@@ -2328,6 +2382,7 @@ mod tests {
             eof_r: Some(eof_r2),
             _wg_bridge: None,
             wg_tunnel: None,
+            wg_pool_key: None,
         };
         let local2 = dir.join("missing.sock");
         let started = Instant::now();

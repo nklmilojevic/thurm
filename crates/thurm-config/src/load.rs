@@ -286,9 +286,22 @@ impl Config {
             if let Some(icon) = &r.icon {
                 validate_remote_icon(icon)?;
             }
+            if r.tailnet.is_some() && r.wireguard.is_some() {
+                return Err(format!(
+                    "remote {:?} cannot combine tailnet and wireguard transports",
+                    r.name
+                ));
+            }
             if let Some(wg_name) = &r.wireguard {
-                let trimmed = wg_name.trim();
-                if trimmed.is_empty() || !self.wireguard.contains_key(trimmed) {
+                if wg_name.trim() != wg_name
+                    || crate::wireguard::validate_wireguard_name(wg_name).is_err()
+                {
+                    return Err(format!(
+                        "remote {:?} has invalid wireguard profile name {:?}",
+                        r.name, wg_name
+                    ));
+                }
+                if !self.wireguard.contains_key(wg_name) {
                     return Err(format!(
                         "remote {:?} references unknown wireguard profile {:?}",
                         r.name, wg_name

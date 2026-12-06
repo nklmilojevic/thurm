@@ -1678,6 +1678,9 @@ pub unsafe extern "C" fn thurm_wg_inspect_config(
     config_or_json: *const c_char,
     err: *mut *mut c_char,
 ) -> *mut c_char {
+    if !err.is_null() {
+        unsafe { *err = std::ptr::null_mut() };
+    }
     let Some(input) = (unsafe { opt_str(config_or_json) }) else {
         set_err(
             err,
@@ -3779,13 +3782,16 @@ mod tests {
         let pub_key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
         let psk = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
 
+        // Pre-populated `*err` pointer is reset cleanly on success.
+        let c_stale = std::ffi::CString::new("stale error").unwrap();
+        let mut err: *mut c_char = c_stale.into_raw();
+
         // 1. wg-quick .conf document
         let conf = format!(
             "[Interface]\nPrivateKey = {priv_key}\nAddress = 10.0.10.2/24\nMTU = 1380\n\n\
              [Peer]\nPublicKey = {pub_key}\nPresharedKey = {psk}\nEndpoint = 203.0.113.5:51820\nAllowedIPs = 10.0.10.0/24\nPersistentKeepalive = 25\n"
         );
         let c_conf = std::ffi::CString::new(conf).unwrap();
-        let mut err: *mut c_char = std::ptr::null_mut();
         let res = unsafe { thurm_wg_inspect_config(c_conf.as_ptr(), &mut err) };
         assert!(err.is_null());
         assert!(!res.is_null());
@@ -3850,6 +3856,20 @@ mod tests {
         assert!(!err_str.contains(priv_key));
         let ev: serde_json::Value = serde_json::from_str(&err_str).unwrap();
         assert_eq!(ev["kind"], "invalid_config");
+
+        // 4. Oversized input rejected before JSON parsing.
+        let huge = format!("{{\"endpoint\":\"{}\"}}", "x".repeat(thurm_wg::config::MAX_CONF_BYTES + 1));
+        let c_huge = std::ffi::CString::new(huge).unwrap();
+        let mut err4: *mut c_char = std::ptr::null_mut();
+        let res4 = unsafe { thurm_wg_inspect_config(c_huge.as_ptr(), &mut err4) };
+        assert!(res4.is_null());
+        assert!(!err4.is_null());
+        let err_str4 = unsafe { std::ffi::CStr::from_ptr(err4) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(err4) };
+        assert!(err_str4.contains("maximum size"), "{err_str4}");
     }
 
     #[test]
@@ -3939,7 +3959,5 @@ mod tests {
             .to_owned();
         unsafe { crate::thurm_string_free(err2) };
         assert!(err_s2.contains("fd connection"), "{err_s2}");
-
-        thurm_wg_pool_clear();
     }
 }

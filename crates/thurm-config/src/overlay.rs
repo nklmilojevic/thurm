@@ -196,11 +196,11 @@ pub fn edit_remotes(
 ) -> Result<PathBuf, String> {
     let file = path_beside(config);
     let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
-    let base_hosts = base
+    let base_doc = base
         .parse::<DocumentMut>()
-        .map_err(|e| format!("{}: {e}", config.display()))?
-        .remove("remote")
-        .and_then(host_tables);
+        .map_err(|e| format!("{}: {e}", config.display()))?;
+    let base_hosts = base_doc.get("remote").cloned().and_then(host_tables);
+    let base_wg = base_doc.get("wireguard").cloned();
     let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     let mut doc: DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
     // Comments with no settings under them would end up below the hosts.
@@ -222,9 +222,25 @@ pub fn edit_remotes(
     if let Some(hosts) = hosts {
         doc.insert("remote", hosts);
     }
+    // Supply `[wireguard.*]` definitions from `config.toml` only for `edit`'s validation when the
+    // overlay itself doesn't define `wireguard`, then restore so the overlay stays clean.
+    let orig_overlay_wg = doc.get("wireguard").cloned();
+    if orig_overlay_wg.is_none()
+        && let Some(wg) = base_wg
+    {
+        doc.insert("wireguard", wg);
+    }
     let mut doc: DocumentMut = edit(&doc.to_string())?
         .parse()
         .map_err(|e| format!("{e}"))?;
+    match orig_overlay_wg {
+        Some(wg) => {
+            doc.insert("wireguard", wg);
+        }
+        None => {
+            doc.remove("wireguard");
+        }
+    }
     if base_hosts.is_some() && !doc.contains_key("remote") {
         doc.insert("remote", toml_edit::value(toml_edit::Array::new()));
     }
@@ -769,5 +785,45 @@ mod tests {
             cfg.keybindings.get("cmd+t").map(String::as_str),
             Some("new_tab")
         );
+    }
+
+    #[test]
+    fn edit_remotes_preserves_and_validates_wireguard_on_readonly_base() {
+        let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let base = format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key_file = \"/tmp/wg.key\"\n\
+             address = \"10.0.10.2/24\"\n\n\
+             [[remote]]\n\
+             name = \"homelab\"\n\
+             host = \"me@10.0.10.5\"\n\
+             wireguard = \"home\"\n"
+        );
+        let config = temp_config("wg-readonly", &base);
+        let file = edit_remotes(&config, |t| {
+            crate::with_remote_setting(t, "homelab", "enabled", "false")
+        })
+        .unwrap();
+        let overlay_text = std::fs::read_to_string(&file).unwrap();
+        assert!(!overlay_text.contains("[wireguard"), "{overlay_text}");
+        let (cfg, _) = Config::load_with_warnings_from(&config).unwrap();
+        assert!(!cfg.remote("homelab").unwrap().enabled);
+        assert_eq!(cfg.remote("homelab").unwrap().wireguard.as_deref(), Some("home"));
+
+        // Setting an unknown wireguard profile still fails closed without corrupting settings.toml.
+        let err = edit_remotes(&config, |t| {
+            crate::with_remote_setting(t, "homelab", "wireguard", "\"unknown\"")
+        })
+        .unwrap_err();
+        assert!(err.contains("unknown"), "{err}");
+        let (cfg_after, _) = Config::load_with_warnings_from(&config).unwrap();
+        assert_eq!(
+            cfg_after.remote("homelab").unwrap().wireguard.as_deref(),
+            Some("home")
+        );
+
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 }

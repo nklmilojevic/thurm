@@ -659,6 +659,16 @@ wireguard = "unifi"
             "[wireguard.bad]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
              private_key_file = \"/tmp/k\"\naddress = \"10.0.0.2/24\"\nallowed_ips = []\n"
         ),
+        &format!(
+            "[wireguard.home]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\naddress = \"10.0.0.2/24\"\n\
+             [[remote]]\nname = \"box\"\nhost = \"me@10.0.0.5\"\ntailnet = \"wss://box.ts.net/v1/connect\"\nwireguard = \"home\"\n"
+        ),
+        &format!(
+            "[wireguard.home]\nendpoint = \"1.2.3.4:51820\"\nserver_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\naddress = \"10.0.0.2/24\"\n\
+             [[remote]]\nname = \"box\"\nhost = \"me@10.0.0.5\"\nwireguard = \" home \"\n"
+        ),
     ] {
         assert!(Config::parse(bad).is_err(), "expected error for:\n{bad}");
     }
@@ -687,4 +697,64 @@ wireguard = "unifi"
     let parsed = Config::parse(&cleared).unwrap();
     assert_eq!(parsed.remote[0].wireguard, None);
     assert_eq!(parsed.remote[0].daemon_id, None);
+}
+
+#[test]
+fn settings_view_at_redacts_wireguard_secrets_for_valid_and_invalid_configs() {
+    let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    let secret_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let secret_psk = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+    let dir = std::env::temp_dir().join(format!("thurm-settings-wg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+
+    // 1. Valid config: both value and file_value must redact private_key and preshared_key.
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{secret_priv}\"\n\
+             preshared_key = \"{secret_psk}\"\n\
+             address = \"10.0.10.2/24\"\n"
+        ),
+    )
+    .unwrap();
+    let view_valid = crate::settings::view_at(&cfg_path).to_string();
+    assert!(!view_valid.contains(secret_priv), "leaked private_key: {view_valid}");
+    assert!(!view_valid.contains(secret_psk), "leaked preshared_key: {view_valid}");
+    assert!(view_valid.contains("[REDACTED]"));
+
+    // 2. Invalid config (e.g. out-of-range mtu) hitting error fallback must STILL redact file_value.
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{secret_priv}\"\n\
+             preshared_key = \"{secret_psk}\"\n\
+             address = \"10.0.10.2/24\"\n\
+             mtu = 0\n"
+        ),
+    )
+    .unwrap();
+    let view_invalid = crate::settings::view_at(&cfg_path);
+    assert!(view_invalid["error"].is_string());
+    let serialized = view_invalid.to_string();
+    assert!(!serialized.contains(secret_priv), "leaked private_key on error fallback: {serialized}");
+    assert!(!serialized.contains(secret_psk), "leaked preshared_key on error fallback: {serialized}");
+    let wg_entry = view_invalid["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "wireguard")
+        .unwrap();
+    assert_eq!(wg_entry["file_value"]["home"]["private_key"], "[REDACTED]");
+    assert_eq!(wg_entry["file_value"]["home"]["preshared_key"], "[REDACTED]");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

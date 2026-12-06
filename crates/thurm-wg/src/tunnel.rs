@@ -532,13 +532,11 @@ async fn wait_for_socket_ready_async(
         fn drop(&mut self) {
             if self.armed {
                 let mut io = self.shared.state.lock();
-                if matches!(io.connect_status, ConnectStatus::Pending) {
-                    io.local_closed = true;
-                    let wakers = take_wakers(&mut io);
-                    drop(io);
-                    self.shared.notify_waiters(wakers);
-                    let _ = self.waker.wake();
-                }
+                io.local_closed = true;
+                let wakers = take_wakers(&mut io);
+                drop(io);
+                self.shared.notify_waiters(wakers);
+                let _ = self.waker.wake();
             }
         }
     }
@@ -1351,25 +1349,27 @@ fn run_driver(
     shutdown_cleanup(&inbox, &active_sockets, &alive);
 }
 
-fn shutdown_cleanup(inbox: &DriverInbox, active: &[ActiveSocket], alive: &AtomicBool) {
-    {
-        let mut cmds = inbox.commands.lock();
-        while let Some(cmd) = cmds.pop_front() {
-            let shared = match cmd {
-                Command::Dial { shared, .. } => shared,
-                #[cfg(any(test, feature = "testing"))]
-                Command::Listen { shared, .. } => shared,
-            };
-            let wakers = {
-                let mut io = shared.state.lock();
-                io.connect_status = ConnectStatus::Failed(ConnectFailure::TunnelClosed);
-                io.reset = true;
-                io.write_reset = true;
-                take_wakers(&mut io)
-            };
-            shared.notify_waiters(wakers);
-        }
+fn fail_queued_commands(inbox: &DriverInbox) {
+    let mut cmds = inbox.commands.lock();
+    while let Some(cmd) = cmds.pop_front() {
+        let shared = match cmd {
+            Command::Dial { shared, .. } => shared,
+            #[cfg(any(test, feature = "testing"))]
+            Command::Listen { shared, .. } => shared,
+        };
+        let wakers = {
+            let mut io = shared.state.lock();
+            io.connect_status = ConnectStatus::Failed(ConnectFailure::TunnelClosed);
+            io.reset = true;
+            io.write_reset = true;
+            take_wakers(&mut io)
+        };
+        shared.notify_waiters(wakers);
     }
+}
+
+fn shutdown_cleanup(inbox: &DriverInbox, active: &[ActiveSocket], alive: &AtomicBool) {
+    fail_queued_commands(inbox);
     for entry in active {
         let wakers = {
             let mut io = entry.shared.state.lock();
@@ -1385,6 +1385,9 @@ fn shutdown_cleanup(inbox: &DriverInbox, active: &[ActiveSocket], alive: &Atomic
         entry.shared.notify_waiters(wakers);
     }
     alive.store(false, Ordering::Release);
+    // Re-drain commands that slipped into `inbox` before `alive` became false so callers fail
+    // immediately with `TunnelClosed` instead of waiting for their connect timeout.
+    fail_queued_commands(inbox);
     for entry in active {
         let wakers = {
             let mut io = entry.shared.state.lock();
@@ -2635,5 +2638,34 @@ mod tests {
         let dbg = format!("{peer_a:?}");
         assert!(!dbg.is_empty());
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn dial_cancel_closes_socket_even_if_transitioned_to_connected() {
+        let poll = mio::Poll::new().unwrap();
+        let waker = Arc::new(mio::Waker::new(poll.registry(), WAKE_TOKEN).unwrap());
+        let shared = Arc::new(SocketShared::new(None));
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let shared_bg = Arc::clone(&shared);
+        let fut = wait_for_socket_ready_async(
+            Arc::clone(&shared),
+            waker,
+            alive,
+            Duration::from_secs(5),
+        );
+        let mut pinned = Box::pin(fut);
+        // Poll once to arm `DialCancelGuard` in Pending state.
+        let noop_waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(noop_waker);
+        assert!(matches!(pinned.as_mut().poll(&mut cx), TaskPoll::Pending));
+
+        // Race: socket becomes Connected just before future is cancelled/dropped.
+        shared_bg.state.lock().connect_status = ConnectStatus::Connected;
+        drop(pinned);
+        assert!(
+            shared.state.lock().local_closed,
+            "DialCancelGuard::drop must set local_closed even after ConnectStatus::Connected"
+        );
     }
 }
