@@ -165,3 +165,124 @@ fn cli_wireguard_import_stdin_list_show_remote_edit_remove_and_completions() {
 
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn cli_wireguard_link_traversal_and_writable_base_force_remove() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = std::env::temp_dir().join(format!("thurm-cli-wg-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("config")).unwrap();
+    std::fs::create_dir_all(home.join("work")).unwrap();
+
+    // Writable config.toml defines [wireguard.home] + [[remote]] box referencing home.
+    std::fs::write(
+        home.join("config/config.toml"),
+        format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{PUB_KEY}\"\n\
+             private_key = \"{PRIV_KEY}\"\n\
+             address = \"10.66.66.2/24\"\n\n\
+             [[remote]]\n\
+             name = \"box\"\n\
+             host = \"me@10.66.66.10\"\n\
+             wireguard = \"home\"\n"
+        ),
+    )
+    .unwrap();
+
+    // 1. --link rejects 0o644 permissions, accepts 0o600, and absolutizes relative paths without
+    // dereferencing a final symlink (so Nix / Home Manager symlinks stay intact).
+    let target_conf = home.join("work/real.conf");
+    std::fs::write(&target_conf, sample_conf()).unwrap();
+    std::fs::set_permissions(&target_conf, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let out = thurm(
+        &home,
+        &["wg", "import", "linked", target_conf.to_str().unwrap(), "--link"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("permissions are too open"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    std::fs::set_permissions(&target_conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let link_conf = home.join("work/link.conf");
+    std::os::unix::fs::symlink(&target_conf, &link_conf).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_thurm"))
+        .current_dir(home.join("work"))
+        .env("THURM_CONFIG_DIR", home.join("config"))
+        .env("THURM_SOCKET", home.join("nonexistent.sock"))
+        .args(["wg", "import", "linked", "./link.conf", "--link"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_no_secrets(&out);
+
+    let show_text = thurm(&home, &["wg", "show", "linked"]);
+    assert!(show_text.status.success());
+    assert_no_secrets(&show_text);
+    let show_str = String::from_utf8_lossy(&show_text.stdout);
+    assert!(show_str.contains("(from config_file)"), "{show_str}");
+
+    let show_json_out = thurm(&home, &["wg", "show", "linked", "--json"]);
+    assert!(show_json_out.status.success());
+    assert_no_secrets(&show_json_out);
+    let show_json: serde_json::Value = serde_json::from_slice(&show_json_out.stdout).unwrap();
+    let saved_cf = show_json["config_file"].as_str().unwrap();
+    assert!(Path::new(saved_cf).is_absolute(), "{saved_cf}");
+    assert!(
+        saved_cf.ends_with("/work/link.conf"),
+        "expected preserved symlink path, got {saved_cf}"
+    );
+
+    // 2. Rejects `..` in .conf path (both inline and --link) and invalid/traversal profile names.
+    for args in [
+        &["wg", "import", "bad", "../work/real.conf"][..],
+        &["wg", "import", "bad", "../work/real.conf", "--link"],
+        &["wg", "import", "../evil", target_conf.to_str().unwrap()],
+        &["wg", "import", "a/b", target_conf.to_str().unwrap()],
+        &["wg", "show", "../evil"],
+        &["wg", "show", "a/b"],
+        &["wg", "remove", "../evil"],
+        &["wg", "remove", "a/b"],
+    ] {
+        let out = thurm(&home, args);
+        assert!(
+            !out.status.success(),
+            "expected failure for {args:?}, got stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 3. With `linked` in settings.toml, `thurm wg remove home --force` detaches `box` in
+    // writable config.toml and removes [wireguard.home] cleanly.
+    let out = thurm(&home, &["wg", "remove", "home", "--force", "--json"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rem: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rem["removed"], true);
+    assert_eq!(rem["detached_remotes"], serde_json::json!(["box"]));
+
+    let remotes_after: serde_json::Value =
+        serde_json::from_slice(&thurm(&home, &["remote", "list", "--json"]).stdout).unwrap();
+    assert_eq!(remotes_after[0]["wireguard"], serde_json::Value::Null);
+
+    let list_after: serde_json::Value =
+        serde_json::from_slice(&thurm(&home, &["wg", "list", "--json"]).stdout).unwrap();
+    assert_eq!(list_after.as_array().unwrap().len(), 1);
+    assert_eq!(list_after[0]["name"], "linked");
+
+    let _ = std::fs::remove_dir_all(&home);
+}

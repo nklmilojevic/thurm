@@ -375,42 +375,18 @@ pub fn import(name: &str, path: &str, link: bool, json: bool) -> R {
 pub fn remove(name: &str, force: bool, json: bool) -> R {
     thurm_config::validate_wireguard_name(name)?;
     let config_path = thurm_config::config_path();
-    let cfg = Config::load()?;
-    if cfg.wireguard(name).is_none() {
-        return Err(format!("no wireguard profile named {name:?}").into());
-    }
-    let remotes = referencing_remotes(&cfg, name);
-    let mut detached = Vec::new();
-    if !remotes.is_empty() && force {
-        if thurm_config::config_read_only(&config_path)
-            && std::fs::read_to_string(&config_path)
-                .ok()
-                .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
-                .and_then(|t| t.get("wireguard").cloned())
-                .and_then(|v| v.as_table().cloned())
-                .is_some_and(|wg| wg.contains_key(name))
-        {
-            return Err(format!(
-                "wireguard profile {name:?} is defined in read-only config.toml; remove it there"
-            )
-            .into());
-        }
-        thurm_config::edit_remotes(|text| {
-            let mut out = text.to_owned();
-            for r_name in &remotes {
-                out = thurm_config::with_remote_setting(&out, r_name, "wireguard", "\"\"")?;
+    let detached = if force {
+        thurm_config::remove_wireguard_profile_force(&config_path, name)?
+    } else {
+        if let Err(e) = thurm_config::remove_wireguard_profile(&config_path, name) {
+            if e.contains("still used by remote host") || e.contains("still referenced in config.toml")
+            {
+                return Err(format!("{e} (pass --force to detach and remove)").into());
             }
-            Ok(out)
-        })?;
-        detached = remotes;
-    }
-
-    if let Err(e) = thurm_config::remove_wireguard_profile(&config_path, name) {
-        if !force && e.contains("still used by remote host") {
-            return Err(format!("{e} (pass --force to detach and remove)").into());
+            return Err(e.into());
         }
-        return Err(e.into());
-    }
+        Vec::new()
+    };
     let reloaded = super::remote::reload_app();
     if json {
         println!(
@@ -628,6 +604,115 @@ mod tests {
             // Removing nonexistent profile errors cleanly.
             let err = remove("office", false, false).unwrap_err().to_string();
             assert!(err.contains("no wireguard profile"), "{err}");
+        });
+    }
+
+    #[test]
+    fn remove_force_detaches_writable_config_when_settings_holds_other_profile() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_config_dir("force-writable-base", |dir| {
+            let cfg_file = dir.join("config.toml");
+            std::fs::write(
+                &cfg_file,
+                format!(
+                    "[wireguard.home]\n\
+                     endpoint = \"vpn.example.com:51820\"\n\
+                     server_public_key = \"{TEST_PUB_KEY}\"\n\
+                     private_key = \"{TEST_PRIV_KEY}\"\n\
+                     address = \"10.66.66.2/24\"\n\n\
+                     [[remote]]\n\
+                     name = \"box\"\n\
+                     host = \"me@10.0.0.1\"\n\
+                     wireguard = \"home\"\n"
+                ),
+            )
+            .unwrap();
+
+            let office_conf = dir.join("office.conf");
+            std::fs::write(&office_conf, sample_conf()).unwrap();
+            std::fs::set_permissions(&office_conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let _ = import("office", office_conf.to_str().unwrap(), false, false).unwrap();
+
+            let _ = remove("home", true, false).unwrap();
+
+            let cfg = Config::load().unwrap();
+            assert!(cfg.wireguard("home").is_none());
+            assert!(cfg.wireguard("office").is_some());
+            assert_eq!(cfg.remote("box").unwrap().wireguard, None);
+
+            let standalone = Config::parse(&std::fs::read_to_string(&cfg_file).unwrap()).unwrap();
+            assert!(standalone.wireguard("home").is_none());
+            assert_eq!(standalone.remote("box").unwrap().wireguard, None);
+        });
+    }
+
+    #[test]
+    fn remove_force_readonly_base_with_overlay_override_resets_override_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_config_dir("force-ro-override", |dir| {
+            let cfg_file = dir.join("config.toml");
+            std::fs::write(
+                &cfg_file,
+                format!(
+                    "[wireguard.home]\n\
+                     endpoint = \"vpn.example.com:51820\"\n\
+                     server_public_key = \"{TEST_PUB_KEY}\"\n\
+                     private_key = \"{TEST_PRIV_KEY}\"\n\
+                     address = \"10.66.66.2/24\"\n\n\
+                     [[remote]]\n\
+                     name = \"box\"\n\
+                     host = \"me@10.0.0.1\"\n\
+                     wireguard = \"home\"\n"
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+            let override_conf = dir.join("override.conf");
+            std::fs::write(&override_conf, sample_conf()).unwrap();
+            std::fs::set_permissions(&override_conf, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            let _ = import("home", override_conf.to_str().unwrap(), false, false).unwrap();
+
+            // `remove --force` resets only the settings.toml override and keeps config.toml intact.
+            let _ = remove("home", true, false).unwrap();
+            let cfg = Config::load().unwrap();
+            assert_eq!(
+                cfg.wireguard("home").unwrap().endpoint.as_deref(),
+                Some("vpn.example.com:51820")
+            );
+            assert_eq!(cfg.remote("box").unwrap().wireguard.as_deref(), Some("home"));
+
+            // A second `remove --force` fails closed with the read-only config.toml error.
+            let err = remove("home", true, false).unwrap_err().to_string();
+            assert!(err.contains("read-only config.toml"), "{err}");
+
+            std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        });
+    }
+
+    #[test]
+    fn import_show_remove_reject_invalid_and_traversal_profile_names() {
+        with_temp_config_dir("invalid-names", |dir| {
+            let conf_path = dir.join("valid.conf");
+            std::fs::write(&conf_path, sample_conf()).unwrap();
+            let long_name = "a".repeat(33);
+            for bad in ["../evil", "a/b", "", long_name.as_str()] {
+                assert!(
+                    import(bad, conf_path.to_str().unwrap(), false, false).is_err(),
+                    "import accepted invalid profile name {bad:?}"
+                );
+                assert!(
+                    show(bad, false).is_err(),
+                    "show accepted invalid profile name {bad:?}"
+                );
+                assert!(
+                    remove(bad, false, false).is_err(),
+                    "remove accepted invalid profile name {bad:?}"
+                );
+            }
         });
     }
 }

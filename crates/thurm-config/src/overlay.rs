@@ -578,6 +578,25 @@ pub(crate) fn upsert_wireguard_profile_with_validator(
 /// definition (and any remote hosts referencing it) stay intact. Refuses if full removal would
 /// orphan a `[[remote]]` host, or if `name` is defined only in a read-only `config.toml`.
 pub(crate) fn remove_wireguard_profile(config: &Path, name: &str) -> Result<(), String> {
+    remove_wireguard_profile_impl(config, name, false).map(|_| ())
+}
+
+/// Atomically detach `[wireguard.<name>]` from any referencing `[[remote]]` hosts (across
+/// `settings.toml` and writable `config.toml`) and remove `[wireguard.<name>]`. Returns the names
+/// of the effective remote hosts detached (empty when resetting a `settings.toml` override over a
+/// read-only `config.toml`).
+pub(crate) fn remove_wireguard_profile_force(
+    config: &Path,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    remove_wireguard_profile_impl(config, name, true)
+}
+
+fn remove_wireguard_profile_impl(
+    config: &Path,
+    name: &str,
+    force: bool,
+) -> Result<Vec<String>, String> {
     crate::validate_wireguard_name(name)?;
     let _lock = lock_beside(config)?;
     let file = path_beside(config);
@@ -631,22 +650,23 @@ pub(crate) fn remove_wireguard_profile(config: &Path, name: &str) -> Result<(), 
         if has_secrets {
             crate::wireguard::zeroize_string(&mut new_overlay);
         }
-        return result;
+        return result.map(|()| Vec::new());
     }
 
-    let users: Vec<&str> = merged_cfg
+    let merged_users: Vec<String> = merged_cfg
         .remote
         .iter()
         .filter(|r| r.wireguard.as_deref() == Some(name))
-        .map(|r| r.name.as_str())
+        .map(|r| r.name.clone())
         .collect();
-    if !users.is_empty() {
+    if !force && !merged_users.is_empty() {
         return Err(format!(
             "cannot remove wireguard profile {name:?}: still used by remote host(s): {}",
-            users.join(", ")
+            merged_users.join(", ")
         ));
     }
 
+    let mut base_detached = false;
     if in_base {
         let base_cfg = Config::parse(&base)?;
         let base_users: Vec<&str> = base_cfg
@@ -656,23 +676,34 @@ pub(crate) fn remove_wireguard_profile(config: &Path, name: &str) -> Result<(), 
             .map(|r| r.name.as_str())
             .collect();
         if !base_users.is_empty() {
-            return Err(format!(
-                "cannot remove wireguard profile {name:?}: still referenced in config.toml by remote host(s): {}",
-                base_users.join(", ")
-            ));
+            if !force {
+                return Err(format!(
+                    "cannot remove wireguard profile {name:?}: still referenced in config.toml by remote host(s): {}",
+                    base_users.join(", ")
+                ));
+            }
+            base_detached = detach_wireguard_in_doc(&mut base_doc, name);
         }
         remove_wireguard_entry(&mut base_doc, name);
     }
+    let overlay_detached = if force {
+        detach_wireguard_in_doc(&mut overlay_doc, name)
+    } else {
+        false
+    };
     if in_overlay {
         remove_wireguard_entry(&mut overlay_doc, name);
     }
 
-    let mut new_base = if in_base {
+    let write_base = in_base || base_detached;
+    let write_overlay = in_overlay || overlay_detached;
+
+    let mut new_base = if write_base {
         base_doc.to_string()
     } else {
         base.clone()
     };
-    let mut new_overlay = if in_overlay {
+    let mut new_overlay = if write_overlay {
         overlay_doc.to_string()
     } else {
         text.clone()
@@ -682,31 +713,45 @@ pub(crate) fn remove_wireguard_profile(config: &Path, name: &str) -> Result<(), 
     let overlay_has_secrets = has_inline_wireguard_secrets(&new_overlay);
 
     let result = (|| {
-        if in_base {
+        if write_base {
             Config::parse_with_warnings(&new_base)?;
         }
         let remerged = merge(&new_base, &new_overlay)?;
-        Config::parse_with_warnings(&remerged.text)?;
+        let (remerged_cfg, _) = Config::parse_with_warnings(&remerged.text)?;
+        if remerged_cfg.wireguard(name).is_some() {
+            return Err(format!(
+                "wireguard profile {name:?} could not be removed cleanly"
+            ));
+        }
+        if remerged_cfg
+            .remote
+            .iter()
+            .any(|r| r.wireguard.as_deref() == Some(name))
+        {
+            return Err(format!(
+                "cannot remove wireguard profile {name:?}: still referenced by a remote host"
+            ));
+        }
 
-        if in_base {
+        if write_base {
             if let Some(dir) = config.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
             write_file(config, &new_base, base_has_secrets)
                 .map_err(|e| format!("{}: {e}", config.display()))?;
         }
-        if in_overlay {
+        if write_overlay {
             if let Some(dir) = file.parent() {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
             }
             if let Err(e) = write_file(&file, &new_overlay, overlay_has_secrets) {
-                if in_base {
+                if write_base {
                     let _ = write_file(config, &base, orig_base_has_secrets);
                 }
                 return Err(format!("{}: {e}", file.display()));
             }
         }
-        Ok(())
+        Ok(if force { merged_users } else { Vec::new() })
     })();
 
     if base_has_secrets {
@@ -716,6 +761,36 @@ pub(crate) fn remove_wireguard_profile(config: &Path, name: &str) -> Result<(), 
         crate::wireguard::zeroize_string(&mut new_overlay);
     }
     result
+}
+
+fn detach_wireguard_in_doc(doc: &mut DocumentMut, profile_name: &str) -> bool {
+    let mut changed = false;
+    let Some(remote_item) = doc.get_mut("remote") else {
+        return false;
+    };
+    if let Some(tables) = remote_item.as_array_of_tables_mut() {
+        for t in tables.iter_mut() {
+            if t.get("wireguard").and_then(Item::as_str).map(str::trim) == Some(profile_name) {
+                t.remove("wireguard");
+                t.remove("daemon_id");
+                changed = true;
+            }
+        }
+    } else if let Some(arr) = remote_item.as_array_mut() {
+        for item in arr.iter_mut() {
+            if let Some(t) = item.as_inline_table_mut()
+                && t.get("wireguard")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    == Some(profile_name)
+            {
+                t.remove("wireguard");
+                t.remove("daemon_id");
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn remove_wireguard_entry(doc: &mut DocumentMut, name: &str) {
@@ -1747,6 +1822,85 @@ mod tests {
         let after_base = std::fs::read_to_string(&config).unwrap();
         assert_eq!(after_base, base_text);
 
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_wireguard_profile_force_detaches_writable_config_and_overlay_atomically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let valid_pub = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let valid_priv = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let base_text = format!(
+            "[wireguard.home]\n\
+             endpoint = \"203.0.113.10:51820\"\n\
+             server_public_key = \"{valid_pub}\"\n\
+             private_key = \"{valid_priv}\"\n\
+             address = \"10.0.10.2/24\"\n\n\
+             [[remote]]\n\
+             name = \"box\"\n\
+             host = \"me@10.0.10.5\"\n\
+             wireguard = \"home\"\n"
+        );
+        let config = temp_config("wg-force-detach", &base_text);
+        let dir = config.parent().unwrap();
+
+        // Add a second profile in settings.toml (which causes overlay_holds(config, "wireguard")).
+        let office = crate::WireGuardConfig {
+            endpoint: Some("203.0.113.20:51820".into()),
+            server_public_key: Some(valid_pub.into()),
+            private_key: Some(crate::RedactedSecret::from(valid_priv)),
+            address: Some("10.0.20.2/24".into()),
+            ..Default::default()
+        };
+        crate::upsert_wireguard_profile(&config, "office", &office, false).unwrap();
+
+        // Forced removal detaches `box` in config.toml and removes [wireguard.home], keeping
+        // [wireguard.office] in settings.toml and leaving config.toml valid standalone TOML.
+        let detached = remove_wireguard_profile_force(&config, "home").unwrap();
+        assert_eq!(detached, vec!["box"]);
+
+        let (cfg, warnings) = Config::load_with_warnings_from(&config).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(cfg.wireguard("home").is_none());
+        assert!(cfg.wireguard("office").is_some());
+        assert_eq!(cfg.remote("box").unwrap().wireguard, None);
+
+        let standalone_base = Config::parse(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        assert!(standalone_base.wireguard("home").is_none());
+        assert_eq!(standalone_base.remote("box").unwrap().wireguard, None);
+
+        // Read-only config.toml with an overlay override + referencing remote: force resets ONLY
+        // the overlay override and keeps config.toml's profile & remote intact; a second call
+        // fails closed without mutating anything.
+        let ro_config = temp_config("wg-force-ro-override", &base_text);
+        let ro_dir = ro_config.parent().unwrap();
+        std::fs::set_permissions(&ro_config, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let override_home = crate::WireGuardConfig {
+            endpoint: Some("203.0.113.88:51820".into()),
+            server_public_key: Some(valid_pub.into()),
+            address: Some("10.0.10.2/24".into()),
+            ..Default::default()
+        };
+        crate::upsert_wireguard_profile(&ro_config, "home", &override_home, true).unwrap();
+
+        let ro_detached = remove_wireguard_profile_force(&ro_config, "home").unwrap();
+        assert!(ro_detached.is_empty(), "{ro_detached:?}");
+        let (ro_cfg, _) = Config::load_with_warnings_from(&ro_config).unwrap();
+        assert_eq!(
+            ro_cfg.wireguard("home").unwrap().endpoint.as_deref(),
+            Some("203.0.113.10:51820")
+        );
+        assert_eq!(
+            ro_cfg.remote("box").unwrap().wireguard.as_deref(),
+            Some("home")
+        );
+        let err = remove_wireguard_profile_force(&ro_config, "home").unwrap_err();
+        assert!(err.contains("read-only config.toml"), "{err}");
+
+        std::fs::set_permissions(&ro_config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::remove_dir_all(ro_dir).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

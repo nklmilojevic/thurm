@@ -282,7 +282,7 @@ fn add_ssh(o: &AddOptions, target: &str, wireguard: Option<&str>, cfg: &Config) 
     let report = doctor::run(&ssh, &o.name, o.socket.as_deref(), local_bins().as_deref())?;
     print_report(&o.name, target, &report);
     if !settled(&report) {
-        fix_flow(&ssh, &o.name, o.socket.as_deref(), &report, o.assume)?;
+        fix_flow(&ssh, target, &o.name, o.socket.as_deref(), &report, o.assume)?;
     }
     println!("{}", added_sentence(&o.name, reload_app()));
     Ok(ExitCode::SUCCESS)
@@ -654,6 +654,7 @@ fn run_in_terminal(ssh: &Ssh, script: &str) -> Result<bool, Box<dyn std::error::
 /// checks (installing an agent adds its sign-in and hooks), offered in the next round.
 fn fix_flow(
     ssh: &Ssh,
+    display_target: &str,
     name: &str,
     socket: Option<&str>,
     report: &Report,
@@ -686,11 +687,11 @@ fn fix_flow(
         report = doctor::run(ssh, name, socket, bins.as_deref())?;
     }
     println!();
-    print_report(name, &ssh.target, &report);
+    print_report(name, display_target, &report);
     if !later.is_empty() {
         println!("\nThese need you at a terminal on {name}:");
         for (title, script) in later {
-            println!("  {title}: ssh -t {} '{script}'", ssh.target);
+            println!("  {title}: ssh -t {display_target} '{script}'");
         }
     }
     Ok(report)
@@ -831,6 +832,7 @@ pub fn doctor_cmd(name: Option<&str>, fix: bool, assume: Option<bool>, json: boo
             println!();
             report = fix_flow(
                 &ep.ssh,
+                &ep.unbridged_ssh.target,
                 n,
                 ep.remote.socket.as_deref(),
                 &report,
