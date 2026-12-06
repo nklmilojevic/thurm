@@ -10,6 +10,31 @@ import {
 import { Osc52Fallback } from "./clipboard";
 import { Conn, type Hello, type Incoming } from "./conn";
 import { formatCopyModePill, type CopyModeKeyResult, type CopyModeSnapshot } from "./copy-mode";
+import {
+  DIFF_PROMPT_TIMEOUT_MS,
+  PromptQueueManager,
+  buildGitCommitsRequest,
+  buildGitDiffRequest,
+  buildLineRangeTarget,
+  diffRefreshKey,
+  extractHunkTarget,
+  fileStatusBadge,
+  fileStatusLabel,
+  formatDiffReviewPrompt,
+  formatDiffReviewSingleLine,
+  formatRelativeTimestamp,
+  formatTargetLabel,
+  isAgentBusyStatus,
+  isSelectableDiffLine,
+  parseDiffPatch,
+  scopeKey,
+  type DiffLine,
+  type DiffReviewTarget,
+  type GitCommitInfo,
+  type GitDiff,
+  type GitDiffFile,
+  type GitDiffScope,
+} from "./diff";
 import { DEFAULT_UNSUBSCRIBE_GRACE_MS, UnsubscribeGrace } from "./grace";
 import { Input, isMac } from "./input";
 import { type Rect, type Tab, leaves, place, tabsOf } from "./layout";
@@ -72,6 +97,16 @@ export type ProgramRecord = {
 export type PaneInfo = AgentPaneMeta & {
   alive?: boolean;
   programs?: ProgramRecord[];
+  cwd?: string | null;
+  git?: {
+    root: string;
+    branch: string;
+    added: number;
+    removed: number;
+    dirty?: boolean;
+    ahead?: number;
+    behind?: number;
+  } | null;
 };
 
 const PROGRAM_RANK: Record<string, number> = {
@@ -259,10 +294,39 @@ let findPane: number | null = null;
 let findSeq = 0;
 let fontSeq = 0;
 let todoSupported = false;
+let gitDiffSupported = false;
+let gitDiffScopesSupported = false;
 let todoDrawerOpen = false;
+let inspectorTab: "tasks" | "diff" = "tasks";
 let todoPinnedList: TodoListKey | null = null;
 let todoFilter = "";
 const todoStore = new TodoClientStore();
+
+let diffScope: GitDiffScope = "working";
+let diffData: GitDiff | null = null;
+let diffLoading = false;
+let diffError: string | null = null;
+let diffGeneration = 0;
+let diffLastKey = "";
+let diffKnownFilesKey = "";
+let diffRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+const diffExpandedFiles = new Set<string>();
+let diffCommitsOpen = false;
+let diffCommitsLoading = false;
+let diffCommitsError: string | null = null;
+let diffCommits: GitCommitInfo[] = [];
+let diffCommitsGeneration = 0;
+let diffCommitsPane: number | null = null;
+let diffSelection: { filePath: string; anchorIndex: number; endIndex: number } | null = null;
+let diffReviewTarget: DiffReviewTarget | null = null;
+let diffReviewDraft = "";
+let diffReviewNotice: string | null = null;
+let diffCopiedPath: string | null = null;
+let diffCopiedTimer: ReturnType<typeof setTimeout> | undefined;
+const diffParsedCache = new Map<string, { patch: string; lines: DiffLine[] }>();
+const diffQueue = new PromptQueueManager(() => {
+  if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
+});
 
 function banner(text: string | null) {
   const b = $("banner");
@@ -317,12 +381,27 @@ async function hello(h: Hello) {
   await loadPanes();
   await loadLayout();
   todoSupported = Array.isArray(h.capabilities) && h.capabilities.includes("todo");
-  syncTodoToggle();
+  gitDiffSupported = Array.isArray(h.capabilities) && h.capabilities.includes("git-diff");
+  gitDiffScopesSupported = Array.isArray(h.capabilities) && h.capabilities.includes("git-diff-scopes");
+  if (!gitDiffScopesSupported && diffScope !== "working") {
+    diffScope = "working";
+  }
+  syncInspectorChrome();
   if (todoSupported) {
     void loadTodos();
   } else {
     todoStore.clear();
-    setTodoDrawerOpen(false);
+  }
+  if (!todoSupported && !gitDiffSupported) {
+    setInspectorDrawer(false);
+  } else if (todoDrawerOpen) {
+    if (inspectorTab === "tasks" && !todoSupported && gitDiffSupported) {
+      setInspectorDrawer(true, "diff");
+    } else if (inspectorTab === "diff" && !gitDiffSupported && todoSupported) {
+      setInspectorDrawer(true, "tasks");
+    } else if (inspectorTab === "diff" && gitDiffSupported) {
+      scheduleDiffRefresh(0, true);
+    }
   }
 }
 
@@ -351,7 +430,7 @@ function syncTodoToggle() {
   const btn = document.getElementById("todo-toggle");
   if (!btn) return;
   btn.hidden = !todoSupported;
-  btn.setAttribute("aria-expanded", String(todoDrawerOpen));
+  btn.setAttribute("aria-expanded", String(todoDrawerOpen && inspectorTab === "tasks"));
   const key = activeTodoListKey();
   const sum = key ? todoSummary(todoStore.get(key)) : null;
   btn.classList.remove("has-items", "all-done");
@@ -363,13 +442,69 @@ function syncTodoToggle() {
   }
 }
 
-function setTodoDrawerOpen(open: boolean) {
-  todoDrawerOpen = open && todoSupported;
+function syncDiffToggle() {
+  const btn = document.getElementById("diff-toggle");
+  if (!btn) return;
+  btn.hidden = !gitDiffSupported;
+  btn.setAttribute("aria-expanded", String(todoDrawerOpen && inspectorTab === "diff"));
+  const git = focusedPane !== null ? infos.get(focusedPane)?.git : undefined;
+  const hasChanges = Boolean(git && (git.added > 0 || git.removed > 0));
+  btn.classList.toggle("has-changes", hasChanges);
+  btn.textContent = hasChanges ? `Diff +${git!.added}/-${git!.removed}` : "Diff";
+}
+
+function syncInspectorChrome() {
   const drawer = document.getElementById("todo-drawer");
-  if (drawer) drawer.hidden = !todoDrawerOpen;
+  if (drawer) {
+    drawer.hidden = !todoDrawerOpen;
+    drawer.classList.toggle("diff-mode", todoDrawerOpen && inspectorTab === "diff");
+  }
+  const tasksTab = document.getElementById("inspector-tab-tasks");
+  if (tasksTab) {
+    tasksTab.hidden = !todoSupported;
+    tasksTab.setAttribute("aria-selected", String(inspectorTab === "tasks"));
+  }
+  const diffTab = document.getElementById("inspector-tab-diff");
+  if (diffTab) {
+    diffTab.hidden = !gitDiffSupported;
+    diffTab.setAttribute("aria-selected", String(inspectorTab === "diff"));
+  }
+  const todoPanel = document.getElementById("todo-panel");
+  if (todoPanel) todoPanel.hidden = inspectorTab !== "tasks";
+  const diffPanel = document.getElementById("diff-panel");
+  if (diffPanel) diffPanel.hidden = inspectorTab !== "diff";
   syncTodoToggle();
-  renderTodoDrawer();
+  syncDiffToggle();
+}
+
+function setInspectorDrawer(open: boolean, tab?: "tasks" | "diff") {
+  if (tab) inspectorTab = tab;
+  if (inspectorTab === "tasks" && !todoSupported && gitDiffSupported) {
+    inspectorTab = "diff";
+  } else if (inspectorTab === "diff" && !gitDiffSupported && todoSupported) {
+    inspectorTab = "tasks";
+  }
+  todoDrawerOpen = open && (todoSupported || gitDiffSupported);
+  syncInspectorChrome();
+  if (todoDrawerOpen) {
+    if (inspectorTab === "tasks") {
+      renderTodoDrawer();
+    } else {
+      renderDiffPanel();
+      scheduleDiffRefresh(0);
+    }
+  }
   if (compatible) showTab();
+}
+
+function toggleInspectorTab(tab: "tasks" | "diff") {
+  if (tab === "tasks" && !todoSupported) return;
+  if (tab === "diff" && !gitDiffSupported) return;
+  if (todoDrawerOpen && inspectorTab === tab) {
+    setInspectorDrawer(false);
+  } else {
+    setInspectorDrawer(true, tab);
+  }
 }
 
 function mutateTodo(list: TodoListKey, op: unknown) {
@@ -443,17 +578,17 @@ function renderHighlighted(text: string, matched: Set<number>): DocumentFragment
 }
 
 function renderTodoDrawer() {
-  const drawer = document.getElementById("todo-drawer");
-  if (!drawer || !todoDrawerOpen) return;
+  const panel = document.getElementById("todo-panel");
+  if (!panel || !todoDrawerOpen || inspectorTab !== "tasks") return;
   const activeEl = document.activeElement as HTMLElement | null;
-  const prevScrollTop = drawer.querySelector<HTMLElement>(".todo-body")?.scrollTop ?? 0;
+  const prevScrollTop = panel.querySelector<HTMLElement>(".todo-body")?.scrollTop ?? 0;
   const focusRestore:
     | { kind: "id"; id: string }
     | { kind: "select" }
     | { kind: "checkbox"; itemId: string }
     | { kind: "row-btn"; itemId: string; action: string }
     | null =
-    activeEl && drawer.contains(activeEl)
+    activeEl && panel.contains(activeEl)
       ? activeEl.id === "todo-filter-input" || activeEl.id === "todo-add-input"
         ? { kind: "id", id: activeEl.id }
         : activeEl.classList.contains("todo-select")
@@ -465,7 +600,7 @@ function renderTodoDrawer() {
               : null
       : null;
   const prevAddVal = (document.getElementById("todo-add-input") as HTMLInputElement | null)?.value ?? "";
-  drawer.replaceChildren();
+  panel.replaceChildren();
 
   if (todoPinnedList && !todoStore.get(todoPinnedList)) {
     todoPinnedList = null;
@@ -509,14 +644,7 @@ function renderTodoDrawer() {
     count.textContent = `${sum.done}/${sum.total}`;
     head.append(count);
   }
-  const closeBtn = document.createElement("button");
-  closeBtn.type = "button";
-  closeBtn.className = "todo-icon-btn";
-  closeBtn.textContent = "×";
-  closeBtn.title = "Hide checklist";
-  closeBtn.onclick = () => setTodoDrawerOpen(false);
-  head.append(closeBtn);
-  drawer.append(head);
+  panel.append(head);
 
   // Filter bar
   const filterWrap = document.createElement("div");
@@ -532,7 +660,7 @@ function renderTodoDrawer() {
     renderTodoDrawer();
   };
   filterWrap.append(filterInput);
-  drawer.append(filterWrap);
+  panel.append(filterWrap);
 
   // Body
   const body = document.createElement("div");
@@ -630,7 +758,7 @@ function renderTodoDrawer() {
       body.append(empty);
     }
   }
-  drawer.append(body);
+  panel.append(body);
   body.scrollTop = prevScrollTop;
 
   // Footer add form + Next button
@@ -660,7 +788,7 @@ function renderTodoDrawer() {
       nextBtn.onclick = () => mutateTodo(key, "next");
       form.append(nextBtn);
     }
-    drawer.append(form);
+    panel.append(form);
   }
 
   if (focusRestore) {
@@ -671,17 +799,826 @@ function renderTodoDrawer() {
         restore.setSelectionRange(restore.value.length, restore.value.length);
       }
     } else if (focusRestore.kind === "select") {
-      drawer.querySelector<HTMLElement>(".todo-select")?.focus();
+      panel.querySelector<HTMLElement>(".todo-select")?.focus();
     } else if (focusRestore.kind === "checkbox") {
-      drawer
+      panel
         .querySelector<HTMLElement>(`.todo-checkbox[data-item-id="${CSS.escape(focusRestore.itemId)}"]`)
         ?.focus();
     } else if (focusRestore.kind === "row-btn") {
-      drawer
+      panel
         .querySelector<HTMLElement>(
           `.todo-row-btn[data-item-id="${CSS.escape(focusRestore.itemId)}"][data-action="${CSS.escape(focusRestore.action)}"]`,
         )
         ?.focus();
+    }
+  }
+}
+
+function getParsedDiffLines(file: GitDiffFile): DiffLine[] {
+  const cached = diffParsedCache.get(file.path);
+  if (cached && cached.patch === file.patch) return cached.lines;
+  const lines = parseDiffPatch(file.patch);
+  if (diffParsedCache.size >= 200) {
+    const firstKey = diffParsedCache.keys().next().value;
+    if (firstKey !== undefined) diffParsedCache.delete(firstKey);
+  }
+  diffParsedCache.set(file.path, { patch: file.patch, lines });
+  return lines;
+}
+
+async function sendAgentPromptToDaemon(pane: number, text: string): Promise<void> {
+  await conn.request({
+    AgentPrompt: {
+      pane,
+      text,
+      wait: false,
+      timeout_ms: DIFF_PROMPT_TIMEOUT_MS,
+    },
+  });
+}
+
+function copyDiffText(text: string, markPath?: string) {
+  if (!navigator.clipboard?.writeText) return;
+  void navigator.clipboard
+    .writeText(text)
+    .then(() => {
+      if (!markPath) return;
+      diffCopiedPath = markPath;
+      clearTimeout(diffCopiedTimer);
+      diffCopiedTimer = setTimeout(() => {
+        diffCopiedPath = null;
+        if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
+      }, 1500);
+      if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
+    })
+    .catch(() => {});
+}
+
+function scheduleDiffRefresh(delayMs = 180, force = false) {
+  clearTimeout(diffRefreshTimer);
+  if (!todoDrawerOpen || inspectorTab !== "diff" || !gitDiffSupported || focusedPane === null) return;
+  const caps = { gitDiff: gitDiffSupported, gitDiffScopes: gitDiffScopesSupported };
+  const key = diffRefreshKey(focusedPane, infos.get(focusedPane), diffScope, caps);
+  if (!force && key === diffLastKey && diffData !== null && !diffError) return;
+  if (delayMs <= 0) {
+    void fetchDiffNow(force);
+  } else {
+    diffRefreshTimer = setTimeout(() => void fetchDiffNow(force), delayMs);
+  }
+}
+
+async function fetchDiffNow(force = false) {
+  if (!gitDiffSupported || focusedPane === null) return;
+  const pane = focusedPane;
+  const scope = diffScope;
+  const caps = { gitDiff: gitDiffSupported, gitDiffScopes: gitDiffScopesSupported };
+  const key = diffRefreshKey(pane, infos.get(pane), scope, caps);
+  if (!force && key === diffLastKey && diffData !== null && !diffError) return;
+
+  const built = buildGitDiffRequest(pane, scope, caps);
+  if (!built.ok) {
+    diffLoading = false;
+    diffError = built.error;
+    renderDiffPanel();
+    return;
+  }
+
+  const epoch = connEpoch;
+  const gen = ++diffGeneration;
+  diffLoading = true;
+  diffError = null;
+  renderDiffPanel();
+
+  try {
+    const r = (await conn.request(built.request)) as { GitDiff?: GitDiff };
+    if (connEpoch !== epoch || gen !== diffGeneration || pane !== focusedPane) return;
+    const next = r?.GitDiff ?? null;
+    diffLoading = false;
+    diffData = next;
+    diffLastKey = diffRefreshKey(pane, infos.get(pane), scope, caps);
+    const scopeId = `${pane}|${scopeKey(scope)}|${next?.root ?? ""}`;
+    if (next) {
+      if (diffKnownFilesKey !== scopeId) {
+        diffKnownFilesKey = scopeId;
+        diffExpandedFiles.clear();
+        const autoCount = next.files.length <= 5 ? next.files.length : 2;
+        for (let i = 0; i < autoCount; i++) {
+          diffExpandedFiles.add(next.files[i].path);
+        }
+        diffSelection = null;
+        diffReviewTarget = null;
+      } else {
+        const present = new Set(next.files.map((f) => f.path));
+        for (const p of [...diffExpandedFiles]) {
+          if (!present.has(p)) diffExpandedFiles.delete(p);
+        }
+        if (diffSelection && !present.has(diffSelection.filePath)) diffSelection = null;
+        if (diffReviewTarget && !present.has(diffReviewTarget.path)) diffReviewTarget = null;
+      }
+    }
+    renderDiffPanel();
+  } catch (err) {
+    if (connEpoch !== epoch || gen !== diffGeneration || pane !== focusedPane) return;
+    diffLoading = false;
+    diffError = err instanceof Error ? err.message : String(err);
+    renderDiffPanel();
+  }
+}
+
+async function fetchCommitsNow() {
+  if (focusedPane === null) return;
+  const pane = focusedPane;
+  const built = buildGitCommitsRequest(pane, 25, { gitDiffScopes: gitDiffScopesSupported });
+  if (!built.ok) {
+    diffCommitsLoading = false;
+    diffCommitsError = built.error;
+    diffCommits = [];
+    renderDiffPanel();
+    return;
+  }
+  const epoch = connEpoch;
+  const gen = ++diffCommitsGeneration;
+  diffCommitsPane = pane;
+  diffCommitsLoading = true;
+  diffCommitsError = null;
+  renderDiffPanel();
+  try {
+    const r = (await conn.request(built.request)) as { GitCommits?: GitCommitInfo[] };
+    if (connEpoch !== epoch || gen !== diffCommitsGeneration || pane !== focusedPane) return;
+    diffCommitsLoading = false;
+    diffCommits = Array.isArray(r?.GitCommits) ? r.GitCommits : [];
+    renderDiffPanel();
+  } catch (err) {
+    if (connEpoch !== epoch || gen !== diffCommitsGeneration || pane !== focusedPane) return;
+    diffCommitsLoading = false;
+    diffCommitsError = err instanceof Error ? err.message : String(err);
+    renderDiffPanel();
+  }
+}
+
+async function submitDiffReview() {
+  if (focusedPane === null || !diffReviewTarget) return;
+  const pane = focusedPane;
+  const target = diffReviewTarget;
+  const promptText = formatDiffReviewPrompt(target, diffReviewDraft);
+  const singleLine = formatDiffReviewSingleLine(target, diffReviewDraft);
+  const res = await diffQueue.enqueueOrSend(
+    pane,
+    formatTargetLabel(target),
+    promptText,
+    singleLine,
+    infos.get(pane),
+    sendAgentPromptToDaemon,
+  );
+  if (res.outcome === "sent" || res.outcome === "queued") {
+    diffReviewDraft = "";
+    diffReviewTarget = null;
+    diffSelection = null;
+    diffReviewNotice = null;
+    renderDiffPanel();
+  } else if (res.outcome === "failed") {
+    diffReviewDraft = "";
+    diffReviewTarget = null;
+    diffSelection = null;
+    diffReviewNotice = null;
+    renderDiffPanel();
+  } else {
+    diffReviewNotice = res.error;
+    renderDiffPanel();
+  }
+}
+
+function renderDiffPanel() {
+  const panel = document.getElementById("diff-panel");
+  if (!panel || !todoDrawerOpen || inspectorTab !== "diff") return;
+  const activeEl = document.activeElement as HTMLElement | null;
+  const prevScrollTop = panel.querySelector<HTMLElement>(".diff-body")?.scrollTop ?? 0;
+  let restoreReviewInput: { start: number | null; end: number | null } | null = null;
+  if (activeEl && activeEl.id === "diff-review-input" && panel.contains(activeEl)) {
+    const ta = activeEl as HTMLTextAreaElement;
+    restoreReviewInput = { start: ta.selectionStart, end: ta.selectionEnd };
+  }
+  panel.replaceChildren();
+
+  const pane = focusedPane;
+  const paneInfo = pane !== null ? infos.get(pane) : undefined;
+
+  // Header & Scope bar
+  const head = document.createElement("div");
+  head.className = "diff-head";
+  const top = document.createElement("div");
+  top.className = "diff-head-top";
+  const branchBadge = document.createElement("span");
+  branchBadge.className = "diff-branch-badge";
+  branchBadge.textContent = diffData?.branch || paneInfo?.git?.branch || "git";
+  if (diffData?.root) branchBadge.title = diffData.root;
+
+  const meta = document.createElement("span");
+  meta.className = "diff-head-meta";
+  if (diffData) {
+    const totAdd = diffData.files.reduce((acc, f) => acc + (f.added || 0), 0);
+    const totDel = diffData.files.reduce((acc, f) => acc + (f.removed || 0), 0);
+    meta.textContent = `${diffData.files.length} file${diffData.files.length === 1 ? "" : "s"} · +${totAdd} -${totDel}`;
+  } else if (diffLoading) {
+    meta.textContent = "Loading…";
+  } else {
+    meta.textContent = paneInfo?.cwd ?? "";
+  }
+
+  const headActions = document.createElement("div");
+  headActions.className = "diff-head-actions";
+  if (diffData && diffData.files.length > 0) {
+    const allExpanded = diffData.files.every((f) => diffExpandedFiles.has(f.path));
+    const toggleAllBtn = document.createElement("button");
+    toggleAllBtn.type = "button";
+    toggleAllBtn.className = "diff-mini-btn";
+    toggleAllBtn.textContent = allExpanded ? "Collapse" : "Expand";
+    toggleAllBtn.title = allExpanded ? "Collapse all files" : "Expand all files";
+    toggleAllBtn.onclick = () => {
+      if (!diffData) return;
+      if (allExpanded) diffExpandedFiles.clear();
+      else for (const f of diffData.files) diffExpandedFiles.add(f.path);
+      renderDiffPanel();
+    };
+    headActions.append(toggleAllBtn);
+  }
+  const refreshBtn = document.createElement("button");
+  refreshBtn.type = "button";
+  refreshBtn.className = "diff-mini-btn";
+  refreshBtn.textContent = "↻";
+  refreshBtn.title = "Refresh diff";
+  refreshBtn.disabled = pane === null || !gitDiffSupported || diffLoading;
+  refreshBtn.onclick = () => void fetchDiffNow(true);
+  headActions.append(refreshBtn);
+
+  top.append(branchBadge, meta, headActions);
+  head.append(top);
+
+  const scopes = document.createElement("div");
+  scopes.className = "diff-scopes";
+  const selectScope = (next: GitDiffScope) => {
+    if (!gitDiffScopesSupported && next !== "working") return;
+    diffScope = next;
+    diffCommitsOpen = false;
+    diffSelection = null;
+    diffReviewTarget = null;
+    void fetchDiffNow(true);
+  };
+  const scopeButtons: Array<{ label: string; scope: "working" | "staged" | "unstaged"; needsScopes: boolean }> = [
+    { label: "Working", scope: "working", needsScopes: false },
+    { label: "Staged", scope: "staged", needsScopes: true },
+    { label: "Unstaged", scope: "unstaged", needsScopes: true },
+  ];
+  for (const sb of scopeButtons) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `diff-scope-btn${diffScope === sb.scope ? " active" : ""}`;
+    btn.textContent = sb.label;
+    if (sb.needsScopes && !gitDiffScopesSupported) {
+      btn.disabled = true;
+      btn.title = "Requires newer thurmd (git-diff-scopes)";
+    }
+    btn.onclick = () => selectScope(sb.scope);
+    scopes.append(btn);
+  }
+  const isCommitScope = typeof diffScope === "object" && "commit" in diffScope;
+  const commitRev = typeof diffScope === "object" && "commit" in diffScope ? diffScope.commit.rev : null;
+  const commitBtn = document.createElement("button");
+  commitBtn.type = "button";
+  commitBtn.className = `diff-scope-btn${isCommitScope ? " active" : ""}`;
+  commitBtn.textContent = isCommitScope ? `Commit ${commitRev ? commitRev.slice(0, 7) : "HEAD"} ▾` : "Commit ▾";
+  if (!gitDiffScopesSupported) {
+    commitBtn.disabled = true;
+    commitBtn.title = "Requires newer thurmd (git-diff-scopes)";
+  }
+  commitBtn.onclick = () => {
+    diffCommitsOpen = !diffCommitsOpen;
+    if (diffCommitsOpen && (diffCommitsPane !== pane || diffCommits.length === 0)) {
+      void fetchCommitsNow();
+    } else {
+      renderDiffPanel();
+    }
+  };
+  scopes.append(commitBtn);
+  head.append(scopes);
+  panel.append(head);
+
+  // Commit picker dropdown
+  if (diffCommitsOpen && gitDiffScopesSupported) {
+    const box = document.createElement("div");
+    box.className = "diff-commits-box";
+    const headCommitBtn = document.createElement("button");
+    headCommitBtn.type = "button";
+    headCommitBtn.className = `diff-commit-row${isCommitScope && !commitRev ? " active" : ""}`;
+    const hcTitle = document.createElement("span");
+    hcTitle.className = "diff-commit-summary";
+    hcTitle.textContent = "HEAD (Latest Commit)";
+    headCommitBtn.append(hcTitle);
+    headCommitBtn.onclick = () => selectScope({ commit: { rev: null } });
+    box.append(headCommitBtn);
+
+    if (diffCommitsLoading) {
+      const msg = document.createElement("div");
+      msg.className = "diff-file-note";
+      msg.textContent = "Loading recent commits…";
+      box.append(msg);
+    } else if (diffCommitsError) {
+      const err = document.createElement("div");
+      err.className = "diff-banner error";
+      err.textContent = diffCommitsError;
+      box.append(err);
+    } else if (diffCommits.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "diff-file-note";
+      empty.textContent = "No commits found.";
+      box.append(empty);
+    } else {
+      for (const c of diffCommits) {
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = `diff-commit-row${isCommitScope && commitRev === c.oid ? " active" : ""}`;
+        const rowTop = document.createElement("div");
+        rowTop.className = "diff-commit-top";
+        const oid = document.createElement("span");
+        oid.className = "diff-commit-oid";
+        oid.textContent = c.short_oid;
+        const sum = document.createElement("span");
+        sum.className = "diff-commit-summary";
+        sum.textContent = c.summary;
+        rowTop.append(oid, sum);
+        const rowMeta = document.createElement("div");
+        rowMeta.className = "diff-commit-meta";
+        const rel = formatRelativeTimestamp(c.timestamp);
+        rowMeta.textContent = rel ? `${c.author} · ${rel}` : c.author;
+        row.append(rowTop, rowMeta);
+        row.onclick = () => selectScope({ commit: { rev: c.oid } });
+        box.append(row);
+      }
+    }
+    panel.append(box);
+  }
+
+  // Queue / Failure / Status banners
+  const qState = pane !== null ? diffQueue.getState(pane) : null;
+  if (
+    pane !== null &&
+    qState &&
+    (diffReviewNotice || qState.failedPrompt || qState.queued.length > 0 || qState.lastStatusMessage)
+  ) {
+    const qArea = document.createElement("div");
+    qArea.className = "diff-queue-area";
+
+    if (diffReviewNotice) {
+      const bannerEl = document.createElement("div");
+      bannerEl.className = "diff-banner error";
+      const row = document.createElement("div");
+      row.className = "diff-banner-row";
+      const txt = document.createElement("span");
+      txt.textContent = diffReviewNotice;
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "diff-mini-btn";
+      close.textContent = "×";
+      close.onclick = () => {
+        diffReviewNotice = null;
+        renderDiffPanel();
+      };
+      row.append(txt, close);
+      bannerEl.append(row);
+      qArea.append(bannerEl);
+    }
+
+    if (qState.failedPrompt) {
+      const fp = qState.failedPrompt;
+      const bannerEl = document.createElement("div");
+      bannerEl.className = "diff-banner error";
+      const msg = document.createElement("div");
+      msg.textContent = `${fp.item.locationLabel}: ${fp.errorMessage}`;
+      bannerEl.append(msg);
+      const acts = document.createElement("div");
+      acts.className = "diff-banner-actions";
+      if (fp.kind === "bracketed_paste") {
+        const singleBtn = document.createElement("button");
+        singleBtn.type = "button";
+        singleBtn.className = "diff-banner-primary";
+        singleBtn.textContent = "Send Single-Line";
+        singleBtn.onclick = () =>
+          void diffQueue.sendSingleLineFailed(pane, infos.get(pane), sendAgentPromptToDaemon);
+        acts.append(singleBtn);
+      } else {
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "diff-banner-primary";
+        retryBtn.textContent = "Retry";
+        retryBtn.onclick = () =>
+          void diffQueue.retryFailed(pane, infos.get(pane), sendAgentPromptToDaemon);
+        acts.append(retryBtn);
+      }
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.textContent = fp.kind === "bracketed_paste" ? "Copy Full Review" : "Copy";
+      copyBtn.onclick = () => copyDiffText(fp.item.promptText);
+      const discardBtn = document.createElement("button");
+      discardBtn.type = "button";
+      discardBtn.textContent = "Discard";
+      discardBtn.onclick = () => diffQueue.discardFailed(pane);
+      acts.append(copyBtn, discardBtn);
+      bannerEl.append(acts);
+      qArea.append(bannerEl);
+    }
+
+    if (qState.queued.length > 0) {
+      const qHead = document.createElement("div");
+      qHead.className = "diff-banner-row";
+      const qTitle = document.createElement("span");
+      qTitle.textContent = `Queued reviews (${qState.queued.length})`;
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.className = "diff-mini-btn";
+      clearBtn.textContent = "Clear";
+      clearBtn.onclick = () => diffQueue.clearPane(pane);
+      qHead.append(qTitle, clearBtn);
+      qArea.append(qHead);
+
+      for (const item of qState.queued) {
+        const row = document.createElement("div");
+        row.className = "diff-queue-item";
+        const lbl = document.createElement("span");
+        lbl.className = "diff-queue-label";
+        lbl.textContent = item.locationLabel;
+        lbl.title = item.promptText;
+        const sendNowBtn = document.createElement("button");
+        sendNowBtn.type = "button";
+        sendNowBtn.className = "diff-mini-btn";
+        sendNowBtn.textContent = "Send";
+        sendNowBtn.disabled = qState.isSending;
+        sendNowBtn.onclick = () =>
+          void diffQueue.sendNow(pane, item.id, infos.get(pane), sendAgentPromptToDaemon);
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "diff-mini-btn";
+        rmBtn.textContent = "×";
+        rmBtn.title = "Remove from queue";
+        rmBtn.onclick = () => diffQueue.remove(pane, item.id);
+        row.append(lbl, sendNowBtn, rmBtn);
+        qArea.append(row);
+      }
+    }
+
+    if (qState.lastStatusMessage && !qState.failedPrompt) {
+      const okEl = document.createElement("div");
+      okEl.className = "diff-banner ok";
+      const row = document.createElement("div");
+      row.className = "diff-banner-row";
+      const txt = document.createElement("span");
+      txt.textContent = qState.lastStatusMessage;
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "diff-mini-btn";
+      dismiss.textContent = "×";
+      dismiss.onclick = () => diffQueue.clearStatus(pane);
+      row.append(txt, dismiss);
+      okEl.append(row);
+      qArea.append(okEl);
+    }
+
+    panel.append(qArea);
+  }
+
+  // Diff body
+  const body = document.createElement("div");
+  body.className = "diff-body";
+
+  if (diffError) {
+    const errEl = document.createElement("div");
+    errEl.className = "diff-banner error";
+    const row = document.createElement("div");
+    row.className = "diff-banner-row";
+    const msg = document.createElement("span");
+    msg.textContent = diffError;
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "diff-mini-btn";
+    retry.textContent = "Retry";
+    retry.onclick = () => void fetchDiffNow(true);
+    row.append(msg, retry);
+    errEl.append(row);
+    body.append(errEl);
+  }
+
+  if (pane === null) {
+    const empty = document.createElement("div");
+    empty.className = "todo-empty";
+    empty.textContent = "Select a pane to inspect git changes.";
+    body.append(empty);
+  } else if (!gitDiffSupported) {
+    const empty = document.createElement("div");
+    empty.className = "todo-empty";
+    empty.textContent = "Update host Thurm to inspect git diffs.";
+    body.append(empty);
+  } else if (diffLoading && !diffData) {
+    const empty = document.createElement("div");
+    empty.className = "todo-empty";
+    empty.textContent = "Loading diff…";
+    body.append(empty);
+  } else if (diffData) {
+    if (diffData.truncated && diffData.files.length === 0) {
+      const warn = document.createElement("div");
+      warn.className = "diff-banner warn";
+      warn.textContent = "Diff unavailable: repository filter drivers or size limits prevented diffing.";
+      body.append(warn);
+    } else if (diffData.files.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "todo-empty";
+      empty.textContent = "No changes in this scope.";
+      body.append(empty);
+    } else {
+      if (diffData.truncated) {
+        const warn = document.createElement("div");
+        warn.className = "diff-banner warn";
+        warn.textContent = "Diff output was truncated due to size or file limits.";
+        body.append(warn);
+      }
+
+      for (const file of diffData.files) {
+        const expanded = diffExpandedFiles.has(file.path);
+        const card = document.createElement("section");
+        card.className = `diff-file${expanded ? " expanded" : ""}`;
+
+        const fHead = document.createElement("div");
+        fHead.className = "diff-file-head";
+
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "diff-file-toggle";
+        toggle.setAttribute("aria-expanded", String(expanded));
+        toggle.onclick = () => {
+          if (expanded) diffExpandedFiles.delete(file.path);
+          else diffExpandedFiles.add(file.path);
+          renderDiffPanel();
+        };
+
+        const chev = document.createElement("span");
+        chev.className = "diff-chevron";
+        chev.textContent = expanded ? "▾" : "▸";
+
+        const badge = document.createElement("span");
+        badge.className = `diff-status-badge ${file.status}`;
+        badge.textContent = fileStatusBadge(file.status);
+        badge.title = fileStatusLabel(file.status);
+
+        const pathEl = document.createElement("span");
+        pathEl.className = "diff-file-path";
+        const displayPath = file.old_path ? `${file.old_path} → ${file.path}` : file.path;
+        pathEl.textContent = displayPath;
+        pathEl.title = displayPath;
+
+        const counts = document.createElement("span");
+        counts.className = "diff-file-counts";
+        if (file.binary) {
+          counts.textContent = "BIN";
+        } else {
+          if (file.added > 0) {
+            const a = document.createElement("span");
+            a.className = "diff-cnt-add";
+            a.textContent = `+${file.added}`;
+            counts.append(a);
+          }
+          if (file.removed > 0) {
+            const d = document.createElement("span");
+            d.className = "diff-cnt-del";
+            d.textContent = `-${file.removed}`;
+            counts.append(d);
+          }
+        }
+        toggle.append(chev, badge, pathEl, counts);
+
+        const fActions = document.createElement("div");
+        fActions.className = "diff-file-actions";
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "diff-mini-btn";
+        copyBtn.textContent = diffCopiedPath === file.path ? "Copied" : "Copy";
+        copyBtn.title = "Copy relative file path";
+        copyBtn.onclick = () => copyDiffText(file.path, file.path);
+
+        const reviewBtn = document.createElement("button");
+        reviewBtn.type = "button";
+        reviewBtn.className = "diff-mini-btn";
+        reviewBtn.textContent = "Review";
+        reviewBtn.title = "Write inline review comment for file";
+        reviewBtn.onclick = () => {
+          diffSelection = null;
+          diffReviewTarget = { kind: "file", path: file.path };
+          diffReviewNotice = null;
+          if (!diffExpandedFiles.has(file.path)) diffExpandedFiles.add(file.path);
+          renderDiffPanel();
+          document.getElementById("diff-review-input")?.focus();
+        };
+
+        fActions.append(copyBtn, reviewBtn);
+        fHead.append(toggle, fActions);
+        card.append(fHead);
+
+        if (expanded) {
+          if (file.binary) {
+            const note = document.createElement("div");
+            note.className = "diff-file-note";
+            note.textContent = "Binary file changed.";
+            card.append(note);
+          } else if (!file.patch && file.truncated) {
+            const note = document.createElement("div");
+            note.className = "diff-file-note";
+            note.textContent = "Diff omitted (file too large).";
+            card.append(note);
+          } else if (!file.patch) {
+            const note = document.createElement("div");
+            note.className = "diff-file-note";
+            note.textContent = "No text changes.";
+            card.append(note);
+          } else {
+            const lines = getParsedDiffLines(file);
+            const wrap = document.createElement("div");
+            wrap.className = "diff-patch-wrap";
+            const selLo =
+              diffSelection?.filePath === file.path
+                ? Math.min(diffSelection.anchorIndex, diffSelection.endIndex)
+                : -1;
+            const selHi =
+              diffSelection?.filePath === file.path
+                ? Math.max(diffSelection.anchorIndex, diffSelection.endIndex)
+                : -1;
+
+            for (const line of lines) {
+              if (line.kind === "meta") {
+                const row = document.createElement("div");
+                row.className = "diff-line meta";
+                row.textContent = line.text;
+                wrap.append(row);
+              } else if (line.kind === "hunk") {
+                const row = document.createElement("div");
+                row.className = "diff-line hunk";
+                const hText = document.createElement("span");
+                hText.className = "diff-hunk-text";
+                hText.textContent = line.text;
+                const hBtn = document.createElement("button");
+                hBtn.type = "button";
+                hBtn.className = "diff-hunk-btn";
+                hBtn.textContent = "Review hunk";
+                hBtn.onclick = () => {
+                  if (line.hunkIndex === null) return;
+                  const target = extractHunkTarget(file.path, lines, line.hunkIndex);
+                  if (!target) return;
+                  diffSelection = null;
+                  diffReviewTarget = target;
+                  diffReviewNotice = null;
+                  renderDiffPanel();
+                  document.getElementById("diff-review-input")?.focus();
+                };
+                row.append(hText, hBtn);
+                wrap.append(row);
+              } else {
+                const isSelected = selLo >= 0 && line.index >= selLo && line.index <= selHi;
+                const row = document.createElement("div");
+                row.className = `diff-line ${line.kind}${isSelected ? " selected" : ""}`;
+                const oldEl = document.createElement("span");
+                oldEl.className = "diff-ln-num";
+                oldEl.textContent = line.oldLine !== null ? String(line.oldLine) : "";
+                const newEl = document.createElement("span");
+                newEl.className = "diff-ln-num";
+                newEl.textContent = line.newLine !== null ? String(line.newLine) : "";
+                const codeEl = document.createElement("span");
+                codeEl.className = "diff-ln-code";
+                codeEl.textContent = line.text;
+                row.append(oldEl, newEl, codeEl);
+                if (isSelectableDiffLine(line)) {
+                  row.onclick = (e) => {
+                    if (e.shiftKey && diffSelection && diffSelection.filePath === file.path) {
+                      diffSelection = {
+                        filePath: file.path,
+                        anchorIndex: diffSelection.anchorIndex,
+                        endIndex: line.index,
+                      };
+                    } else if (
+                      diffSelection &&
+                      diffSelection.filePath === file.path &&
+                      diffSelection.anchorIndex === line.index &&
+                      diffSelection.endIndex === line.index &&
+                      diffReviewTarget?.kind === "lineRange"
+                    ) {
+                      diffSelection = null;
+                      diffReviewTarget = null;
+                      renderDiffPanel();
+                      return;
+                    } else {
+                      diffSelection = {
+                        filePath: file.path,
+                        anchorIndex: line.index,
+                        endIndex: line.index,
+                      };
+                    }
+                    diffReviewTarget = buildLineRangeTarget(
+                      file.path,
+                      lines,
+                      diffSelection.anchorIndex,
+                      diffSelection.endIndex,
+                    );
+                    diffReviewNotice = null;
+                    renderDiffPanel();
+                    document.getElementById("diff-review-input")?.focus();
+                  };
+                }
+                wrap.append(row);
+              }
+            }
+            card.append(wrap);
+          }
+        }
+
+        if (diffReviewTarget && diffReviewTarget.path === file.path) {
+          const composer = document.createElement("div");
+          composer.className = "diff-composer";
+
+          const cHead = document.createElement("div");
+          cHead.className = "diff-composer-head";
+          const targetChip = document.createElement("span");
+          targetChip.className = "diff-composer-target";
+          targetChip.textContent = formatTargetLabel(diffReviewTarget);
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "diff-mini-btn";
+          cancelBtn.textContent = "×";
+          cancelBtn.title = "Cancel review comment (Escape)";
+          cancelBtn.onclick = () => {
+            diffReviewTarget = null;
+            diffSelection = null;
+            diffReviewNotice = null;
+            renderDiffPanel();
+          };
+          cHead.append(targetChip, cancelBtn);
+
+          const ta = document.createElement("textarea");
+          ta.id = "diff-review-input";
+          ta.className = "diff-composer-input";
+          ta.placeholder = "Write review comment… (Enter sends, Shift+Enter newline)";
+          ta.value = diffReviewDraft;
+          ta.oninput = () => {
+            diffReviewDraft = ta.value;
+          };
+          ta.addEventListener("keydown", (e) => {
+            if (e.key === "Escape") {
+              e.preventDefault();
+              diffReviewTarget = null;
+              diffSelection = null;
+              diffReviewNotice = null;
+              renderDiffPanel();
+            } else if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+              e.preventDefault();
+              void submitDiffReview();
+            }
+          });
+
+          const cFoot = document.createElement("div");
+          cFoot.className = "diff-composer-foot";
+          const hasAgent = Boolean(paneInfo?.agent);
+          const busyOrSending = Boolean(
+            qState?.isSending || (qState && qState.queued.length > 0) || isAgentBusyStatus(paneInfo?.agent?.status),
+          );
+          const hint = document.createElement("span");
+          hint.className = "diff-composer-hint";
+          hint.textContent = !hasAgent
+            ? "Start a coding agent in this pane to send review comments."
+            : busyOrSending
+              ? "Agent is busy — review will be queued."
+              : "Shift+Click lines for range · Enter to send";
+
+          const sendBtn = document.createElement("button");
+          sendBtn.type = "button";
+          sendBtn.className = "diff-composer-send";
+          sendBtn.disabled = !hasAgent;
+          sendBtn.textContent = busyOrSending ? "Queue Review" : "Send Review";
+          sendBtn.onclick = () => void submitDiffReview();
+
+          cFoot.append(hint, sendBtn);
+          composer.append(cHead, ta, cFoot);
+          card.append(composer);
+        }
+
+        body.append(card);
+      }
+    }
+  }
+
+  panel.append(body);
+  body.scrollTop = prevScrollTop;
+
+  if (restoreReviewInput) {
+    const ta = document.getElementById("diff-review-input") as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.focus();
+      if (restoreReviewInput.start !== null && restoreReviewInput.end !== null) {
+        ta.setSelectionRange(restoreReviewInput.start, restoreReviewInput.end);
+      }
     }
   }
 }
@@ -699,6 +1636,7 @@ async function newBundle(): Promise<boolean> {
 
 async function loadPanes() {
   try {
+    const prevInfos = new Map(infos);
     const r = (await conn.request("ListPanes")) as { Panes?: PaneInfo[] };
     infos.clear();
     for (const p of r.Panes ?? []) infos.set(p.id, p);
@@ -719,6 +1657,13 @@ async function loadPanes() {
     for (const [pane, v] of views) syncPaneChatToggle(pane, v.el);
     notices = syncAllPanePermissionNotices(notices, infos);
     for (const p of infos.values()) {
+      diffQueue.onPaneStatusChanged(
+        p.id,
+        prevInfos.get(p.id)?.agent?.status,
+        p.agent?.status,
+        p,
+        sendAgentPromptToDaemon,
+      );
       if (isPaneAlive(p) && p.agent?.permission != null) {
         notices = ensurePanePermissionNotice(notices, p);
         hydratePendingPromptIfNeeded(p.id, p.agent.permission);
@@ -731,6 +1676,8 @@ async function loadPanes() {
     renderNotices();
     renderWorkingAgents();
     renderProgramStatus();
+    syncDiffToggle();
+    if (todoDrawerOpen && inspectorTab === "diff") scheduleDiffRefresh(0);
   } catch {
     // Shown as a closed connection.
   }
@@ -1040,6 +1987,8 @@ function showTab() {
     focusedPane = null;
     syncCopyModeUi(null);
     renderProgramStatus();
+    syncDiffToggle();
+    if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
   }
 }
 
@@ -1084,7 +2033,18 @@ function focusPane(pane: number) {
   syncCopyModeUi(pane);
   renderProgramStatus();
   syncTodoToggle();
-  renderTodoDrawer();
+  syncDiffToggle();
+  if (todoDrawerOpen) {
+    if (inspectorTab === "tasks") renderTodoDrawer();
+    else {
+      diffCommitsOpen = false;
+      diffSelection = null;
+      diffReviewTarget = null;
+      diffReviewNotice = null;
+      renderDiffPanel();
+      scheduleDiffRefresh(0, true);
+    }
+  }
   if (!chatPanes.has(pane)) {
     input.focus();
   }
@@ -1320,8 +2280,10 @@ function event(ev: Record<string, any> | string) {
   if (typeof ev !== "object") return;
   if (ev.PaneInfo) {
     const p = ev.PaneInfo as PaneInfo;
+    const prevStatus = infos.get(p.id)?.agent?.status;
     const known = infos.has(p.id);
     infos.set(p.id, p);
+    diffQueue.onPaneStatusChanged(p.id, prevStatus, p.agent?.status, p, sendAgentPromptToDaemon);
     if (chatPanes.has(p.id) && !isAgentChatSupported(p, daemonCapabilities)) {
       togglePaneChat(p.id);
     } else {
@@ -1352,7 +2314,13 @@ function event(ev: Record<string, any> | string) {
     if (!known && !tabs.some((t) => leaves(t.root).includes(p.id))) void loadLayout();
     else {
       renderTabs();
-      if (p.id === focusedPane) renderProgramStatus();
+      if (p.id === focusedPane) {
+        renderProgramStatus();
+        syncDiffToggle();
+        if (todoDrawerOpen && inspectorTab === "diff") {
+          scheduleDiffRefresh(180);
+        }
+      }
     }
   } else if (ev.PaneExited) {
     const exitedPane = ev.PaneExited.pane as number;
@@ -1390,6 +2358,12 @@ function event(ev: Record<string, any> | string) {
     if (findPane === closedPane) closeFindBar(false);
     infos.delete(closedPane);
     promptHydrations.clearPane(closedPane);
+    diffQueue.clearPane(closedPane);
+    if (diffCommitsPane === closedPane) {
+      diffCommitsPane = null;
+      diffCommits = [];
+      diffCommitsOpen = false;
+    }
     interruptBusyPanes.delete(closedPane);
     interruptErrors.delete(closedPane);
     const nextNotices = notices.filter((x) => x.pane !== closedPane);
@@ -1397,7 +2371,15 @@ function event(ev: Record<string, any> | string) {
     notices = nextNotices;
     if (noticesChanged) renderNotices();
     renderWorkingAgents();
-    if (closedPane === focusedPane) renderProgramStatus();
+    if (closedPane === focusedPane) {
+      renderProgramStatus();
+      diffData = null;
+      diffError = null;
+      diffSelection = null;
+      diffReviewTarget = null;
+      syncDiffToggle();
+      if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
+    }
     void loadLayout();
   } else if (ev.AgentStream || ev.AgentStreamV2) {
     const delta = unwrapAgentStreamEvent(ev);
@@ -1710,15 +2692,29 @@ async function main() {
       capPendingPrompt = false;
       capPermissionActions = false;
       capAgentInterrupt = false;
+      gitDiffSupported = false;
+      gitDiffScopesSupported = false;
+      clearTimeout(diffRefreshTimer);
+      diffGeneration++;
+      diffCommitsGeneration++;
+      diffLoading = false;
+      diffCommitsLoading = false;
+      diffData = null;
+      diffError = null;
+      diffCommits = [];
+      diffCommitsOpen = false;
+      diffQueue.onDisconnected();
       notices = notices.filter((n) => n.permission === null);
       renderNotices();
       renderWorkingAgents();
       focusedPane = null;
       syncCopyModeUi(null);
       todoStore.clear();
-      syncTodoToggle();
+      todoDrawerOpen = false;
+      syncInspectorChrome();
       renderProgramStatus();
       renderTodoDrawer();
+      renderDiffPanel();
     }
   });
   input = new Input(conn, {
@@ -1857,7 +2853,11 @@ async function main() {
     });
   }
 
-  $("todo-toggle").onclick = () => setTodoDrawerOpen(!todoDrawerOpen);
+  $("todo-toggle").onclick = () => toggleInspectorTab("tasks");
+  $("diff-toggle").onclick = () => toggleInspectorTab("diff");
+  $("inspector-tab-tasks").onclick = () => setInspectorDrawer(true, "tasks");
+  $("inspector-tab-diff").onclick = () => setInspectorDrawer(true, "diff");
+  $("inspector-close").onclick = () => setInspectorDrawer(false);
   $("disconnect").onclick = () => {
     if (conn.open) {
       conn.disconnect();

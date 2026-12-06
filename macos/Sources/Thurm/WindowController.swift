@@ -399,63 +399,112 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private(set) var tabSplit: TabSplitViewController?
     var sidebar: TabSidebarViewController? { tabSplit?.sidebar }
 
-    /// Right-side interactive todo checklist inspector for this window.
-    private(set) lazy var todoInspector: TodoInspectorController = {
-        let vc = TodoInspectorController(focusedPane: focusedPane)
+    /// Right-side unified inspector drawer (`Tasks | Diff`) for this window.
+    private(set) lazy var inspectorController: InspectorController = {
+        let vc = InspectorController(focusedPane: focusedPane)
         vc.onClose = { [weak self] in
-            self?.setTodoInspector(open: false, list: nil, host: nil)
+            self?.setInspector(open: false, mode: nil)
         }
         return vc
     }()
 
-    /// Native-tab mode container split (left: `content`, right: `todoInspector`).
+    /// Compatibility accessor for existing `TodoInspector` callers.
+    var todoInspector: InspectorController { inspectorController }
+
+    var inspectorMode: InspectorMode {
+        get { inspectorController.mode }
+        set { inspectorController.mode = newValue }
+    }
+
+    /// Native-tab mode container split (left: `content`, right: `inspectorController`).
     private var nativeInspectorSplit: NSSplitView?
+    private var nativeInspectorSplitDelegate: NativeInspectorSplitDelegate?
     private var nativeInspectorOpen = false
 
-    var isTodoInspectorOpen: Bool {
+    var isInspectorOpen: Bool {
         if let tabSplit { return tabSplit.isInspectorOpen }
         return nativeInspectorOpen
     }
 
+    var isTodoInspectorOpen: Bool {
+        isInspectorOpen && inspectorMode == .tasks
+    }
+
     @objc func toggleTodoInspector(_ sender: Any?) {
-        setTodoInspector(open: !isTodoInspectorOpen, list: nil, host: nil)
+        if isInspectorOpen && inspectorMode == .tasks {
+            setInspector(open: false, mode: nil)
+        } else {
+            setInspector(open: true, mode: .tasks)
+        }
+    }
+
+    @objc func toggleDiffInspector(_ sender: Any?) {
+        if isInspectorOpen && inspectorMode == .diff {
+            setInspector(open: false, mode: nil)
+        } else {
+            setInspector(open: true, mode: .diff)
+        }
     }
 
     func setTodoInspector(open: Bool?, list: TodoListKey?, host: HostId?) {
         guard !isQuick else { return }
         if let list, let host {
-            todoInspector.selectList(host: host, key: list)
-        } else if open == true {
-            todoInspector.updateFocus(focusedPane)
+            inspectorController.selectList(host: host, key: list)
         }
-        let targetOpen = open ?? !isTodoInspectorOpen
+        let targetOpen: Bool
+        if let open {
+            targetOpen = open
+        } else if list != nil {
+            targetOpen = true
+        } else {
+            targetOpen = !(isInspectorOpen && inspectorMode == .tasks)
+        }
+        setInspector(open: targetOpen, mode: targetOpen ? .tasks : nil)
+    }
+
+    func setInspector(open: Bool, mode: InspectorMode?) {
+        guard !isQuick else { return }
+        if let mode {
+            inspectorController.mode = mode
+        }
+        if open {
+            inspectorController.updateFocus(focusedPane)
+        }
         if let tabSplit {
-            tabSplit.setInspectorOpen(targetOpen, animated: true)
+            tabSplit.setInspectorOpen(open, animated: true)
             return
         }
         guard let window else { return }
-        nativeInspectorOpen = targetOpen
-        if targetOpen {
+        nativeInspectorOpen = open
+        if open {
             if nativeInspectorSplit == nil {
                 let split = NSSplitView(frame: window.contentLayoutRect)
                 split.isVertical = true
                 split.dividerStyle = .thin
                 split.autoresizingMask = [.width, .height]
+                let delegate = NativeInspectorSplitDelegate(inspector: inspectorController)
+                delegate.isPlacingDivider = true
+                split.delegate = delegate
+                nativeInspectorSplitDelegate = delegate
                 content.removeFromSuperview()
                 split.addSubview(content)
-                let inspView = todoInspector.view
+                let inspView = inspectorController.view
                 inspView.removeFromSuperview()
                 split.addSubview(inspView)
                 window.contentView = split
                 split.adjustSubviews()
                 let total = split.bounds.width
-                if total > 540 {
-                    split.setPosition(total - 300, ofDividerAt: 0)
+                let targetWidth = inspectorController.preferredWidth
+                if total > targetWidth + 240 {
+                    split.setPosition(total - targetWidth, ofDividerAt: 0)
                 }
+                delegate.isPlacingDivider = false
                 nativeInspectorSplit = split
             }
-        } else if nativeInspectorSplit != nil {
-            todoInspector.view.removeFromSuperview()
+        } else if let split = nativeInspectorSplit {
+            split.delegate = nil
+            nativeInspectorSplitDelegate = nil
+            inspectorController.view.removeFromSuperview()
             content.removeFromSuperview()
             nativeInspectorSplit = nil
             content.frame = window.contentLayoutRect
@@ -466,7 +515,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func syncTodoInspectorFocus() {
-        todoInspector.updateFocus(focusedPane)
+        syncInspectorFocus()
+    }
+
+    func syncInspectorFocus() {
+        inspectorController.updateFocus(focusedPane)
     }
 
     // MARK: Multi-tab hosting (single-window sidebar mode)
@@ -713,7 +766,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             window.titlebarAppearsTransparent = true
             let wasOpen = nativeInspectorOpen
             if let split = nativeInspectorSplit {
-                todoInspector.view.removeFromSuperview()
+                split.delegate = nil
+                nativeInspectorSplitDelegate = nil
+                inspectorController.view.removeFromSuperview()
                 content.removeFromSuperview()
                 split.removeFromSuperview()
                 nativeInspectorSplit = nil
@@ -723,7 +778,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             let split = TabSplitViewController(
                 content: content,
                 width: cfg.sidebarWidth,
-                inspector: isQuick ? nil : todoInspector
+                inspector: isQuick ? nil : inspectorController
             )
             split.sidebar.controller = self
             window.contentViewController = split
@@ -744,7 +799,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             window.sidebarSplitView = nil
             if hadSplit {
                 tabSplit?.detachContent()
-                todoInspector.view.removeFromSuperview()
+                inspectorController.view.removeFromSuperview()
                 window.contentViewController = nil
                 content.removeFromSuperview()
                 tabSplit = nil
@@ -757,7 +812,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             }
             if hadSplit { window.setFrame(frame, display: true) }
             if wasOpen && !nativeInspectorOpen {
-                setTodoInspector(open: true, list: nil, host: nil)
+                setInspector(open: true, mode: inspectorController.mode)
             }
             if !isQuick, window.tabStrip == nil {
                 let strip = TabStrip()
@@ -1357,6 +1412,58 @@ extension TerminalWindowController: NSMenuItemValidation {
             return SessionManager.shared.canMoveCards(selectedTab) && content.isFloating(content.focusedPane)
         default:
             return true
+        }
+    }
+}
+
+/// Constrains and persists the right-side inspector width in native-tab mode (`sidebarTabs == false`).
+@MainActor
+private final class NativeInspectorSplitDelegate: NSObject, NSSplitViewDelegate {
+    weak var inspector: InspectorController?
+    var isPlacingDivider = false
+
+    init(inspector: InspectorController) {
+        self.inspector = inspector
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMinCoordinate proposedMinimumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        guard dividerIndex == 0 else { return proposedMinimumPosition }
+        let total = splitView.bounds.width
+        return max(240, total - InspectorController.maxWidth)
+    }
+
+    func splitView(_ splitView: NSSplitView, constrainMaxCoordinate proposedMaximumPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        guard dividerIndex == 0 else { return proposedMaximumPosition }
+        let total = splitView.bounds.width
+        return max(240, total - InspectorController.minWidth)
+    }
+
+    func splitView(_ splitView: NSSplitView, resizeSubviewsWithOldSize oldSize: NSSize) {
+        guard splitView.subviews.count == 2 else {
+            splitView.adjustSubviews()
+            return
+        }
+        let bounds = splitView.bounds
+        let divider = splitView.dividerThickness
+        let available = max(0, bounds.width - divider)
+        let preferred = inspector?.preferredWidth ?? InspectorController.defaultWidth
+        let rightWidth = min(InspectorController.maxWidth, max(InspectorController.minWidth, preferred))
+        let clampedRight = available > 240 + InspectorController.minWidth
+            ? min(rightWidth, available - 240)
+            : min(rightWidth, available / 2)
+        let leftWidth = max(0, available - clampedRight)
+        splitView.subviews[0].frame = NSRect(x: 0, y: 0, width: leftWidth, height: bounds.height)
+        splitView.subviews[1].frame = NSRect(x: leftWidth + divider, y: 0, width: clampedRight, height: bounds.height)
+    }
+
+    func splitViewDidResizeSubviews(_ notification: Notification) {
+        guard !isPlacingDivider,
+              let splitView = notification.object as? NSSplitView,
+              splitView.subviews.count == 2,
+              splitView.window?.inLiveResize != true else { return }
+        let width = splitView.subviews[1].frame.width
+        if width >= InspectorController.minWidth && width <= InspectorController.maxWidth {
+            inspector?.preferredWidth = width
         }
     }
 }

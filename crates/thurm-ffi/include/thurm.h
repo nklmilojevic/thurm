@@ -274,6 +274,47 @@ char *thurm_answer_permission_with(thurm_client *client, thurm_pane_id pane,
 char *thurm_interrupt_agent(thurm_client *client, thurm_pane_id pane);
 
 /* ---------------------------------------------------------------------------------------
+ * Scoped Git Diff & Commits (`git-diff` and `git-diff-scopes` capabilities).
+ * ------------------------------------------------------------------------------------- */
+
+/* Whether the connected daemon advertises `git-diff`. */
+bool thurm_supports_git_diff(thurm_client *client);
+
+/* Whether the connected daemon advertises `git-diff-scopes`. */
+bool thurm_supports_git_diff_scopes(thurm_client *client);
+
+/* Asynchronously fetch a scoped git diff for `pane`.
+ * `scope_json` may be NULL (defaults to `"working"`), or a JSON-encoded `GitDiffScope`:
+ * `"working"`, `"staged"`, `"unstaged"`, or `{"commit":{"rev":null|"..."}}`.
+ * When `timeout_ms == 0`, defaults to `12000` ms (12 s; unlike `thurm_request_async` where
+ * `0` is unbounded, so UI callers never hang indefinitely).
+ * Falls back to `Request::GitDiff` ONLY when scope is `"working"` and the daemon lacks
+ * `git-diff-scopes` (while having `git-diff`). Other scopes fail with `{"error":"..."}`
+ * if `git-diff-scopes` is absent.
+ * Invokes `cb(ctx, json)` with `{"GitDiff":{...}}` or `{"error":"..."}` (free `json` with
+ * `thurm_string_free()`). Guarantees `cb` is invoked on every exit path. */
+void thurm_git_diff_scoped_async(thurm_client *client, thurm_pane_id pane,
+                                 const char *scope_json, uint64_t timeout_ms,
+                                 thurm_response_cb cb, void *ctx);
+
+/* Synchronous convenience wrapper over `thurm_git_diff_scoped_async` (12 s default timeout).
+ * Returns heap-allocated JSON (`{"GitDiff":{...}}` or `{"error":"..."}`; free with
+ * `thurm_string_free()`). */
+char *thurm_git_diff_scoped(thurm_client *client, thurm_pane_id pane, const char *scope_json);
+
+/* Asynchronously fetch up to `limit` recent commits (`0` defaults to 20; clamped to 1..=50
+ * by the daemon) for `pane`'s repository. Requires `git-diff-scopes`.
+ * When `timeout_ms == 0`, defaults to `12000` ms (12 s).
+ * Invokes `cb(ctx, json)` with `{"GitCommits":[...]}` or `{"error":"..."}` (free `json`
+ * with `thurm_string_free()`). Guarantees `cb` is invoked on every exit path. */
+void thurm_git_commits_async(thurm_client *client, thurm_pane_id pane, uint32_t limit,
+                             uint64_t timeout_ms, thurm_response_cb cb, void *ctx);
+
+/* Synchronous convenience wrapper (12 s timeout). Returns heap-allocated JSON
+ * (`{"GitCommits":[...]}` or `{"error":"..."}`; free with `thurm_string_free()`). */
+char *thurm_git_commits(thurm_client *client, thurm_pane_id pane, uint32_t limit);
+
+/* ---------------------------------------------------------------------------------------
  * Hot paths (asynchronous, no JSON).
  * ------------------------------------------------------------------------------------- */
 

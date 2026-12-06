@@ -381,4 +381,90 @@ final class MainMenuTests: XCTestCase {
         XCTAssertFalse(MainMenu.commandKeyFallback(synthCmdShiftC, in: main, unshiftedLayoutCharacters: { _ in nil }))
         XCTAssertEqual(receiver.calls, 2)
     }
+
+    func testToggleDiffInspectorMenuActionAndShortcut() throws {
+        _ = NSApplication.shared
+        let main = MainMenu.build()
+        let warnings = MainMenu.applyKeys([:], commands: [], in: main)
+        XCTAssertEqual(warnings, [])
+
+        let diffItem = try XCTUnwrap(MainMenu.item(forAction: "toggle_diff_inspector", in: main))
+        XCTAssertEqual(diffItem.title, "Show Diff Inspector")
+        XCTAssertEqual(diffItem.keyEquivalent, "g")
+        XCTAssertEqual(diffItem.keyEquivalentModifierMask, [.command, .option])
+        XCTAssertEqual(diffItem.action, #selector(AppDelegate.toggleDiffInspector(_:)))
+
+        // Confirm no shortcut collision with find_previous (Cmd+Shift+G) or toggle_todo_inspector (Cmd+Opt+B).
+        XCTAssertEqual(
+            MainMenu.keyedItem("g", [.command, .option], in: main)?.identifier,
+            MainMenu.actionIdentifier("toggle_diff_inspector")
+        )
+        XCTAssertEqual(
+            MainMenu.keyedItem("g", [.command, .shift], in: main)?.identifier,
+            MainMenu.actionIdentifier("find_previous")
+        )
+        XCTAssertEqual(
+            MainMenu.keyedItem("b", [.command, .option], in: main)?.identifier,
+            MainMenu.actionIdentifier("toggle_todo_inspector")
+        )
+
+        // Verify custom keybinding override works cleanly.
+        let overrideWarnings = MainMenu.applyKeys(["cmd+ctrl+g": "toggle_diff_inspector"], commands: [], in: main)
+        XCTAssertEqual(overrideWarnings, [])
+        XCTAssertEqual(
+            MainMenu.keyedItem("g", [.command, .control], in: main)?.identifier,
+            MainMenu.actionIdentifier("toggle_diff_inspector")
+        )
+        MainMenu.applyKeys([:], commands: [], in: main)
+    }
+
+    func testInspectorMenuValidationReflectsActiveMode() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        _ = try XCTUnwrap(MetalContext.shared, "Metal pipeline initialization failed")
+        _ = NSApplication.shared
+
+        let main = MainMenu.build()
+        let todoItem = try XCTUnwrap(MainMenu.item(forAction: "toggle_todo_inspector", in: main))
+        let diffItem = try XCTUnwrap(MainMenu.item(forAction: "toggle_diff_inspector", in: main))
+
+        let p1 = PaneKey.local(9001)
+        let tab = TabItem(root: .leaf(p1), focused: p1, zoomed: nil)
+        let wc = SessionManager.shared.makeController(tabs: [tab], selectedIndex: 0, frame: NSRect(x: 0, y: 0, width: 1000, height: 640))
+        defer {
+            wc.keySequenceController.teardown()
+            tab.content.detachAll()
+            wc.close()
+        }
+        wc.window?.makeKeyAndOrderFront(nil)
+
+        let delegate = AppDelegate()
+        wc.setInspector(open: false, mode: nil)
+        XCTAssertTrue(delegate.validateMenuItem(todoItem))
+        XCTAssertTrue(delegate.validateMenuItem(diffItem))
+        XCTAssertEqual(todoItem.title, "Show Todo Inspector")
+        XCTAssertEqual(diffItem.title, "Show Diff Inspector")
+
+        wc.toggleDiffInspector(nil)
+        XCTAssertTrue(wc.isInspectorOpen)
+        XCTAssertEqual(wc.inspectorMode, .diff)
+        XCTAssertTrue(delegate.validateMenuItem(todoItem))
+        XCTAssertTrue(delegate.validateMenuItem(diffItem))
+        XCTAssertEqual(todoItem.title, "Show Todo Inspector")
+        XCTAssertEqual(diffItem.title, "Hide Diff Inspector")
+
+        wc.toggleTodoInspector(nil)
+        XCTAssertTrue(wc.isInspectorOpen)
+        XCTAssertEqual(wc.inspectorMode, .tasks)
+        XCTAssertTrue(delegate.validateMenuItem(todoItem))
+        XCTAssertTrue(delegate.validateMenuItem(diffItem))
+        XCTAssertEqual(todoItem.title, "Hide Todo Inspector")
+        XCTAssertEqual(diffItem.title, "Show Diff Inspector")
+
+        wc.toggleTodoInspector(nil)
+        XCTAssertFalse(wc.isInspectorOpen)
+        XCTAssertTrue(delegate.validateMenuItem(todoItem))
+        XCTAssertTrue(delegate.validateMenuItem(diffItem))
+        XCTAssertEqual(todoItem.title, "Show Todo Inspector")
+        XCTAssertEqual(diffItem.title, "Show Diff Inspector")
+    }
 }

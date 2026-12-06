@@ -1,0 +1,751 @@
+import AppKit
+import Metal
+import XCTest
+@testable import Thurm
+
+@MainActor
+final class GitDiffInspectorTests: XCTestCase {
+    private func requireMetal() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        _ = try XCTUnwrap(MetalContext.shared, "Metal pipeline initialization failed")
+    }
+
+    private func makeAgent(
+        name: String = "Claude Code",
+        kind: String = "claude",
+        status: AgentStatus = .idle,
+        permission: UInt64? = nil
+    ) -> AgentState {
+        AgentState(
+            name: name,
+            kind: kind,
+            status: status,
+            sessionId: nil,
+            message: nil,
+            turnMs: nil,
+            turns: 1,
+            hooked: true,
+            topic: nil,
+            permission: permission
+        )
+    }
+
+    private func makePaneInfo(
+        host: HostId = localHost,
+        id: UInt64 = 1,
+        cwd: String? = "/tmp/repo",
+        agent: AgentState? = nil,
+        git: GitInfo? = nil
+    ) -> PaneInfo {
+        var payload: [String: Any] = [
+            "id": id,
+            "title": "Pane \(id)",
+            "alive": true,
+            "password_input": false,
+            "at_prompt": true,
+            "restored": false,
+        ]
+        if let cwd {
+            payload["cwd"] = cwd
+        }
+        if let agent {
+            var agentDict: [String: Any] = [
+                "name": agent.name,
+                "kind": agent.kind,
+                "status": agent.status.rawValue,
+                "turns": agent.turns,
+                "hooked": agent.hooked,
+            ]
+            if let perm = agent.permission {
+                agentDict["permission"] = perm
+            }
+            payload["agent"] = agentDict
+        }
+        if let git {
+            payload["git"] = [
+                "root": git.root,
+                "branch": git.branch,
+                "added": git.added,
+                "removed": git.removed,
+            ]
+        }
+        return PaneInfo(json: payload, host: host)!
+    }
+
+    override func tearDown() async throws {
+        AgentPromptQueue.shared.resetAllForTesting()
+        AgentPromptQueue.shared.agentForPane = { pane in SessionManager.shared.panes[pane]?.agent }
+        AgentPromptQueue.shared.submitPrompt = { pane, text, timeoutMs, completion in
+            Core.shared.submitAgentPromptAsync(pane, text: text, timeoutMs: timeoutMs, completion: completion)
+        }
+        AgentPromptQueue.shared.refreshPaneInfo = { pane in
+            guard Core.shared.isConnected(pane.host) else { return }
+            Core.shared.requestAsync(
+                object: ["PaneInfo": ["pane": pane.number]],
+                host: pane.host,
+                timeout: 4
+            ) { resp in
+                guard let v = JSON.variant(resp),
+                      ["PaneInfo", "PaneActivity"].contains(v.name),
+                      let info = PaneInfo(json: v.payload, host: pane.host) else { return }
+                SessionManager.shared.paneInfoUpdated(info)
+                AgentPromptQueue.shared.handlePaneInfoUpdated(info)
+            }
+        }
+        try await super.tearDown()
+    }
+
+    // MARK: - Models & Protocol Decoding
+
+    func testGitDiffAndCommitDecodingWithClampingAndSaturatingTotals() throws {
+        let json: [String: Any] = [
+            "GitDiff": [
+                "root": "/Users/dev/project",
+                "branch": "feat/diff",
+                "truncated": true,
+                "files": [
+                    [
+                        "path": "src/main.swift",
+                        "status": "modified",
+                        "added": 12,
+                        "removed": -5,
+                        "patch": "@@ -1,2 +1,3 @@\n line1\n+added\n",
+                        "binary": false,
+                        "truncated": false,
+                    ],
+                    [
+                        "path": "assets/icon.png",
+                        "old_path": "assets/old.png",
+                        "status": "renamed",
+                        "added": UInt64(UInt32.max),
+                        "removed": 4_294_967_999 as Int64,
+                        "patch": "",
+                        "binary": true,
+                        "truncated": false,
+                    ],
+                    [
+                        "path": "huge.txt",
+                        "status": "type_changed",
+                        "added": 10,
+                        "removed": 2,
+                        "patch": "",
+                        "binary": false,
+                        "truncated": true,
+                    ],
+                ],
+            ],
+        ]
+
+        let diff = try XCTUnwrap(GitDiff(json: json))
+        XCTAssertEqual(diff.root, "/Users/dev/project")
+        XCTAssertEqual(diff.branch, "feat/diff")
+        XCTAssertTrue(diff.truncated)
+        XCTAssertEqual(diff.files.count, 3)
+
+        XCTAssertEqual(diff.files[0].status, .modified)
+        XCTAssertEqual(diff.files[0].status.badge, "M")
+        XCTAssertEqual(diff.files[0].removed, 0, "Negative numbers must clamp to 0")
+        XCTAssertEqual(diff.files[1].status, .renamed)
+        XCTAssertEqual(diff.files[1].status.badge, "R")
+        XCTAssertEqual(diff.files[1].oldPath, "assets/old.png")
+        XCTAssertEqual(diff.files[1].removed, UInt32.max, "Overflowing integers must clamp to UInt32.max")
+        XCTAssertEqual(diff.files[2].status, .typeChanged)
+        XCTAssertEqual(diff.files[2].status.badge, "T")
+
+        XCTAssertEqual(diff.totalAdded, UInt32.max, "totalAdded must saturate instead of trapping")
+        XCTAssertEqual(diff.totalRemoved, UInt32.max, "totalRemoved must saturate instead of trapping")
+
+        XCTAssertEqual(
+            GitDiffInspectorState.emptyPatchMessage(for: diff.files[1]),
+            "Binary file changed."
+        )
+        XCTAssertEqual(
+            GitDiffInspectorState.emptyPatchMessage(for: diff.files[2]),
+            "Diff omitted (file too large)."
+        )
+
+        let commitsJSON: [String: Any] = [
+            "GitCommits": [
+                [
+                    "oid": "abcdef1234567890",
+                    "short_oid": "abcdef1",
+                    "summary": "Add scoped diff",
+                    "author": "Alice",
+                    "timestamp": 1_700_000_000,
+                ],
+            ],
+        ]
+        let commits = try XCTUnwrap(GitCommitInfo.decodeList(from: commitsJSON))
+        XCTAssertEqual(commits.count, 1)
+        XCTAssertEqual(commits[0].shortOid, "abcdef1")
+        XCTAssertEqual(commits[0].relativeTimestamp(now: Date(timeIntervalSince1970: 1_700_000_180)), "3m ago")
+    }
+
+    func testCommitRefValidationAndScopeEncoding() {
+        XCTAssertEqual(GitDiffScope.validateCommitRef("  HEAD~1 \n"), "HEAD~1")
+        XCTAssertEqual(GitDiffScope.validateCommitRef("v1.2.3"), "v1.2.3")
+        XCTAssertNil(GitDiffScope.validateCommitRef("--upload-pack=evil"))
+        XCTAssertNil(GitDiffScope.validateCommitRef("-n"))
+        XCTAssertNil(GitDiffScope.validateCommitRef("HEAD..main"))
+        XCTAssertNil(GitDiffScope.validateCommitRef("bad ref"))
+        XCTAssertNil(GitDiffScope.validateCommitRef("bad\u{0007}ref"))
+        XCTAssertNil(GitDiffScope.validateCommitRef(String(repeating: "a", count: 257)))
+
+        XCTAssertEqual(GitDiffScope.working.wireJSONString, "\"working\"")
+        XCTAssertEqual(GitDiffScope.staged.wireJSONString, "\"staged\"")
+        XCTAssertEqual(GitDiffScope.unstaged.wireJSONString, "\"unstaged\"")
+        XCTAssertTrue(GitDiffScope.commit(rev: "abc123").wireJSONString.contains("\"abc123\""))
+    }
+
+    // MARK: - DiffLine Parsing & Hunk Slicing
+
+    func testDiffLineParseLineNumbersCombinedHeadersAndFirstChangedLine() throws {
+        let patch = """
+        diff --git a/src/lib.rs b/src/lib.rs
+        index 1111111..2222222 100644
+        --- a/src/lib.rs
+        +++ b/src/lib.rs
+        @@ -10,4 +10,5 @@ fn demo() {
+         let a = 1;
+        -let b = 2;
+        +let b = 3;
+        +let c = 4;
+        \\ No newline at end of file
+        """
+        let lines = DiffLine.parse(patch)
+        XCTAssertEqual(lines.filter { $0.kind == .hunk }.count, 1)
+        let hunkIdx = try XCTUnwrap(lines.firstIndex { $0.kind == .hunk })
+        XCTAssertEqual(lines[hunkIdx + 1].kind, .context)
+        XCTAssertEqual(lines[hunkIdx + 1].oldLine, 10)
+        XCTAssertEqual(lines[hunkIdx + 1].newLine, 10)
+        XCTAssertEqual(lines[hunkIdx + 2].kind, .removed)
+        XCTAssertEqual(lines[hunkIdx + 2].oldLine, 11)
+        XCTAssertNil(lines[hunkIdx + 2].newLine)
+        XCTAssertEqual(lines[hunkIdx + 3].kind, .added)
+        XCTAssertNil(lines[hunkIdx + 3].oldLine)
+        XCTAssertEqual(lines[hunkIdx + 3].newLine, 11)
+        XCTAssertEqual(lines[hunkIdx + 4].newLine, 12)
+        XCTAssertEqual(lines[hunkIdx + 5].kind, .meta)
+
+        XCTAssertEqual(DiffLine.firstChangedLine(in: lines), 11)
+
+        let hunkInfo = try XCTUnwrap(DiffLine.hunkInfo(in: lines, startingAt: hunkIdx))
+        XCTAssertEqual(hunkInfo.oldRange, 10...11)
+        XCTAssertEqual(hunkInfo.newRange, 10...12)
+        XCTAssertTrue(hunkInfo.patchSlice.contains("+let b = 3;"))
+
+        // Combined merge diff header (`@@@ ... @@@`).
+        let combined = """
+        @@@ -1,2 -1,2 +1,3 @@@
+          base
+        ++added_both
+        """
+        let combinedLines = DiffLine.parse(combined)
+        XCTAssertEqual(combinedLines[0].kind, .hunk)
+        XCTAssertEqual(combinedLines[1].kind, .context)
+        XCTAssertEqual(combinedLines[2].kind, .added)
+        XCTAssertEqual(combinedLines[2].splitMarkerAndCode.marker, "++")
+        XCTAssertEqual(combinedLines[2].splitMarkerAndCode.code, "added_both")
+    }
+
+    // MARK: - Path Security & Symlink Containment
+
+    func testDiffPathSecurityRejectsTraversalAndUnsafeScalars() {
+        XCTAssertEqual(try? DiffPathSecurity.validateRelativePath("Sources/App.swift"), "Sources/App.swift")
+        XCTAssertEqual(try? DiffPathSecurity.validateRelativePath("-weird-name.txt"), "-weird-name.txt")
+
+        XCTAssertThrowsError(try DiffPathSecurity.validateRelativePath("")) {
+            XCTAssertEqual($0 as? DiffPathSecurity.PathError, .emptyPath)
+        }
+        XCTAssertThrowsError(try DiffPathSecurity.validateRelativePath(".")) {
+            XCTAssertEqual($0 as? DiffPathSecurity.PathError, .emptyPath)
+        }
+        XCTAssertThrowsError(try DiffPathSecurity.validateRelativePath("/etc/passwd")) {
+            XCTAssertEqual($0 as? DiffPathSecurity.PathError, .unsafeLeadingCharacter)
+        }
+        XCTAssertThrowsError(try DiffPathSecurity.validateRelativePath("~/.ssh/id_rsa")) {
+            XCTAssertEqual($0 as? DiffPathSecurity.PathError, .unsafeLeadingCharacter)
+        }
+        XCTAssertThrowsError(try DiffPathSecurity.validateRelativePath("Sources/../../secret")) {
+            XCTAssertEqual($0 as? DiffPathSecurity.PathError, .pathTraversal)
+        }
+        for bad in [
+            "a\0b.txt",
+            "a\nb.txt",
+            "a\u{007F}b.txt",
+            "a\u{200B}b.txt",
+            "a\u{202E}b.txt",
+            "a\u{2028}b.txt",
+            "a\u{0600}b.txt",
+        ] {
+            XCTAssertThrowsError(try DiffPathSecurity.validateRelativePath(bad), "Expected rejection for \(bad)") {
+                XCTAssertEqual($0 as? DiffPathSecurity.PathError, .unsafeCharacter)
+            }
+        }
+    }
+
+    func testDiffPathSecurityResolveLocalFileRejectsSymlinkEscape() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent("thurm-diff-sec-\(UUID().uuidString)", isDirectory: true)
+        let repo = base.appendingPathComponent("repo", isDirectory: true)
+        let outside = base.appendingPathComponent("outside.txt")
+        let inside = repo.appendingPathComponent("inside.txt")
+        let escapedLink = repo.appendingPathComponent("escape.txt")
+
+        try fm.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        try "secret".write(to: outside, atomically: true, encoding: .utf8)
+        try "hello".write(to: inside, atomically: true, encoding: .utf8)
+        try fm.createSymbolicLink(at: escapedLink, withDestinationURL: outside)
+
+        let resolvedInside = try DiffPathSecurity.resolveLocalFile(root: repo.path, relativePath: "inside.txt")
+        XCTAssertEqual(resolvedInside.path, inside.resolvingSymlinksInPath().standardizedFileURL.path)
+
+        XCTAssertThrowsError(try DiffPathSecurity.resolveLocalFile(root: repo.path, relativePath: "escape.txt")) {
+            XCTAssertEqual($0 as? DiffPathSecurity.PathError, .symlinkEscapesRoot)
+        }
+        XCTAssertThrowsError(try DiffPathSecurity.resolveLocalFile(root: repo.path, relativePath: "missing.txt")) {
+            XCTAssertEqual($0 as? DiffPathSecurity.PathError, .unreadableFile)
+        }
+    }
+
+    // MARK: - Canonical DiffReviewFormatter & Sanitization
+
+    func testDiffReviewFormatterTargetsAndSingleLineFallback() throws {
+        let fileTarget = DiffReviewTarget.file(path: "Sources/Foo.swift")
+        XCTAssertEqual(fileTarget.locationLabel, "Sources/Foo.swift")
+        XCTAssertEqual(
+            DiffReviewFormatter.format(target: fileTarget, comment: ""),
+            "Please review and explain the changes in `Sources/Foo.swift`."
+        )
+        XCTAssertEqual(
+            DiffReviewFormatter.format(target: fileTarget, comment: "Check error handling"),
+            "Review `Sources/Foo.swift`:\nCheck error handling"
+        )
+
+        let patch = """
+        @@ -10,4 +10,4 @@
+         keep
+        -oldOne
+        -oldTwo
+        +newOne
+        """
+        let lines = DiffLine.parse(patch)
+
+        // Single line target
+        let single = try XCTUnwrap(DiffReviewFormatter.lineRangeTarget(
+            path: "Sources/Foo.swift",
+            lines: lines,
+            startIndex: 4,
+            endIndex: 4
+        ))
+        XCTAssertEqual(single.locationLabel, "Sources/Foo.swift:L11")
+
+        // Reversed bottom-to-top selection normalization (indices 4 -> 1)
+        let reversed = try XCTUnwrap(DiffReviewFormatter.lineRangeTarget(
+            path: "Sources/Foo.swift",
+            lines: lines,
+            startIndex: 4,
+            endIndex: 1
+        ))
+        XCTAssertEqual(reversed.locationLabel, "Sources/Foo.swift:L10-L11")
+
+        // Old-only removed lines fall back to `(old)`
+        let oldOnly = try XCTUnwrap(DiffReviewFormatter.lineRangeTarget(
+            path: "Sources/Foo.swift",
+            lines: lines,
+            startIndex: 2,
+            endIndex: 3
+        ))
+        XCTAssertEqual(oldOnly.locationLabel, "Sources/Foo.swift:L11-L12 (old)")
+
+        // Backtick fence safety when code contains triple backticks
+        let fencedTarget = DiffReviewTarget.lineRange(
+            path: "README.md",
+            startLine: 1,
+            endLine: 3,
+            side: .new,
+            snippet: "+```swift\n+let x = 1\n+```"
+        )
+        let formatted = DiffReviewFormatter.format(target: fencedTarget, comment: "Line 1\r\nLine 2\u{0007}")
+        XCTAssertTrue(formatted.contains("Review `README.md:L1-L3`:"))
+        XCTAssertTrue(formatted.contains("Line 1\nLine 2"))
+        XCTAssertFalse(formatted.contains("\u{0007}"))
+        XCTAssertTrue(formatted.contains("````diff"))
+
+        // Single-line fallback guarantees no newlines and 512-char clamp
+        let longComment = String(repeating: "word ", count: 140) + "\nnext line"
+        let singleLine = DiffReviewFormatter.formatSingleLine(target: fencedTarget, comment: longComment)
+        XCTAssertFalse(singleLine.contains("\n"))
+        XCTAssertFalse(singleLine.contains("\r"))
+        XCTAssertLessThanOrEqual(singleLine.count, DiffReviewFormatter.maxSingleLineChars)
+        XCTAssertTrue(singleLine.hasPrefix("Review `README.md:L1-L3`: "))
+    }
+
+    // MARK: - AgentPromptQueue Lifecycle, Auto-Dispatch & Recovery
+
+    func testAgentPromptQueueRejectsEmptyAndMissingAgent() {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey.local(101)
+        queue.agentForPane = { _ in nil }
+
+        var results: [AgentPromptQueue.EnqueueResult] = []
+        queue.enqueueOrSend(
+            pane: pane,
+            locationLabel: "a.swift",
+            promptText: "   \n ",
+            singleLineFallback: " "
+        ) { results.append($0) }
+        XCTAssertEqual(results, [.rejected("Review comment cannot be empty.")])
+
+        queue.enqueueOrSend(
+            pane: pane,
+            locationLabel: "a.swift",
+            promptText: "Review `a.swift`",
+            singleLineFallback: "Review `a.swift`"
+        ) { results.append($0) }
+        XCTAssertEqual(results, [
+            .rejected("Review comment cannot be empty."),
+            .rejected("No coding agent is active in this pane."),
+        ])
+    }
+
+    func testAgentPromptQueueQueuesWhenBusyAndDrainsOnIdleTransition() {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey.local(102)
+        var currentStatus: AgentStatus = .working
+        var sentTexts: [String] = []
+
+        queue.agentForPane = { _ in self.makeAgent(status: currentStatus) }
+        queue.submitPrompt = { _, text, _, completion in
+            sentTexts.append(text)
+            completion(.success(()))
+        }
+
+        var firstResult: AgentPromptQueue.EnqueueResult?
+        var secondResult: AgentPromptQueue.EnqueueResult?
+        queue.enqueueOrSend(
+            pane: pane,
+            locationLabel: "src/a.rs:L10",
+            promptText: "First review",
+            singleLineFallback: "First review"
+        ) { firstResult = $0 }
+        queue.enqueueOrSend(
+            pane: pane,
+            locationLabel: "src/b.rs:L20",
+            promptText: "Second review",
+            singleLineFallback: "Second review"
+        ) { secondResult = $0 }
+
+        XCTAssertEqual(firstResult, .queued(position: 1))
+        XCTAssertEqual(secondResult, .queued(position: 2))
+        XCTAssertEqual(sentTexts, [])
+
+        // Simulate working -> idle transition via PaneInfo update
+        queue.handlePaneInfoUpdated(makePaneInfo(id: 102, agent: makeAgent(status: .working)))
+        XCTAssertEqual(sentTexts, [], "Staying working must not drain queue")
+
+        currentStatus = .idle
+        queue.handlePaneInfoUpdated(makePaneInfo(id: 102, agent: makeAgent(status: .idle)))
+        XCTAssertEqual(sentTexts, ["First review"])
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Second review"])
+
+        queue.sendNextNow(for: pane)
+        XCTAssertEqual(sentTexts, ["First review", "Second review"])
+        XCTAssertTrue(queue.state(for: pane).queued.isEmpty)
+    }
+
+    func testAgentPromptQueueNonBusyErrorsDoNotWedgeQueueAndSupportBracketedPasteRecovery() {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey.local(103)
+        queue.agentForPane = { _ in self.makeAgent(status: .idle) }
+
+        enum MockError: LocalizedError {
+            case msg(String)
+            var errorDescription: String? {
+                if case .msg(let s) = self { return s }
+                return nil
+            }
+        }
+
+        // 1. "already pending" must NOT push back into queued (would wedge at index 0)
+        queue.submitPrompt = { _, _, _, completion in
+            completion(.failure(MockError.msg("an agent prompt is already pending")))
+        }
+        var res: AgentPromptQueue.EnqueueResult?
+        queue.enqueueOrSend(
+            pane: pane,
+            locationLabel: "src/a.rs:L1",
+            promptText: "Multi\nline",
+            singleLineFallback: "Single line"
+        ) { res = $0 }
+
+        XCTAssertEqual(res, .rejected("an agent prompt is already pending"))
+        XCTAssertTrue(queue.state(for: pane).queued.isEmpty, "Non-busy rejection must not loop-requeue")
+        XCTAssertEqual(queue.state(for: pane).failedPrompt?.kind, .alreadyPending)
+
+        // 2. Bracketed paste error offers single-line retry without mutating promptText
+        queue.submitPrompt = { _, text, _, completion in
+            if text.contains("\n") {
+                completion(.failure(MockError.msg("the agent must enable bracketed paste for a multiline prompt")))
+            } else {
+                completion(.success(()))
+            }
+        }
+        queue.retryFailedPrompt(for: pane, singleLine: false) { res = $0 }
+        XCTAssertEqual(queue.state(for: pane).failedPrompt?.kind, .bracketedPaste)
+
+        queue.retryFailedPrompt(for: pane, singleLine: true) { res = $0 }
+        XCTAssertEqual(res, .sent)
+        XCTAssertNil(queue.state(for: pane).failedPrompt)
+
+        // 3. Busy-race error re-queues cleanly at front without creating failedPrompt
+        queue.submitPrompt = { _, _, _, completion in
+            completion(.failure(MockError.msg("the agent is working")))
+        }
+        queue.refreshPaneInfo = { _ in }
+        queue.enqueueOrSend(
+            pane: pane,
+            locationLabel: "src/c.rs:L5",
+            promptText: "Race prompt",
+            singleLineFallback: "Race prompt"
+        ) { res = $0 }
+        XCTAssertEqual(res, .queued(position: 1))
+        XCTAssertNil(queue.state(for: pane).failedPrompt)
+        XCTAssertEqual(queue.state(for: pane).queued.count, 1)
+
+        // 4. Disconnect clears in-flight sending flag; PaneClosed clears pane state
+        queue.clearQueue(for: pane)
+        XCTAssertTrue(queue.state(for: pane).queued.isEmpty)
+    }
+
+    func testAgentPromptQueueDisconnectResetsIsSendingAndPaneClosedClearsState() {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey.local(104)
+        queue.agentForPane = { _ in self.makeAgent(status: .idle) }
+        // Hold completion so isSending remains true
+        queue.submitPrompt = { _, _, _, _ in }
+
+        queue.enqueueOrSend(
+            pane: pane,
+            locationLabel: "a.swift:L1",
+            promptText: "Hold me",
+            singleLineFallback: "Hold me"
+        )
+        XCTAssertTrue(queue.state(for: pane).isSending)
+
+        queue.handleDisconnect(host: localHost)
+        XCTAssertFalse(queue.state(for: pane).isSending)
+
+        queue.clearPane(pane)
+        XCTAssertEqual(queue.state(for: pane), AgentPromptQueue.PaneQueueState())
+    }
+
+    // MARK: - GitDiffInspectorState & Review Coordinator
+
+    func testGitDiffInspectorStateGenerationGuardAndExpansionPolicy() {
+        let pane = PaneKey.local(201)
+        let state = GitDiffInspectorState(focusedPane: pane)
+        state.isConnected = { _ in true }
+        state.supportsGitDiff = { _ in true }
+        state.supportsGitDiffScopes = { _ in true }
+
+        var pendingCallbacks: [(GitDiffScope, @MainActor @Sendable (Result<GitDiff, Error>) -> Void)] = []
+        state.fetchDiff = { _, scope, completion in
+            pendingCallbacks.append((scope, completion))
+        }
+
+        let info = makePaneInfo(id: 201, git: GitInfo(root: "/repo", branch: "main", added: 1, removed: 0))
+        state.reloadIfNeeded(paneInfo: info, force: true)
+        state.selectScope(.staged, paneInfo: info)
+        XCTAssertEqual(pendingCallbacks.count, 2)
+
+        // Complete stale first callback AFTER newer scope request; stale reply must be discarded!
+        let staleDiff = GitDiff(root: "/repo", branch: "main", files: [GitDiffFile(path: "stale.txt", status: .modified)])
+        pendingCallbacks[0].1(.success(staleDiff))
+        XCTAssertNil(state.diff, "Out-of-order stale diff reply must be ignored")
+        XCTAssertTrue(state.loading)
+
+        let sixFiles = (0..<6).map { GitDiffFile(path: "file\($0).swift", status: .modified) }
+        let stagedDiff = GitDiff(root: "/repo", branch: "main", files: sixFiles)
+        pendingCallbacks[1].1(.success(stagedDiff))
+        XCTAssertEqual(state.diff?.files.count, 6)
+        XCTAssertFalse(state.loading)
+        // >5 files auto-expands first 2
+        XCTAssertEqual(state.expandedFiles, Set(["file0.swift", "file1.swift"]))
+
+        // User toggles file3 open and file0 closed; same-scope refresh preserves overrides
+        state.toggleFileExpanded("file0.swift")
+        state.toggleFileExpanded("file3.swift")
+        state.reloadIfNeeded(paneInfo: info, force: true)
+        pendingCallbacks[2].1(.success(stagedDiff))
+        XCTAssertEqual(state.expandedFiles, Set(["file1.swift", "file3.swift"]))
+    }
+
+    func testGitDiffReviewCoordinatorSelectionAndSubmissionFlow() throws {
+        let pane = PaneKey.local(301)
+        let diffState = GitDiffInspectorState(focusedPane: pane)
+        let coordinator = GitDiffReviewCoordinator()
+
+        let file = GitDiffFile(
+            path: "Sources/Demo.swift",
+            status: .modified,
+            added: 2,
+            removed: 1,
+            patch: "@@ -1,3 +1,4 @@\n line1\n-old\n+newA\n+newB\n"
+        )
+        let lines = DiffLine.parse(file.patch)
+
+        // Clicking non-selectable hunk header does nothing
+        coordinator.tapLine(file: file, lines: lines, index: 0, extendRange: false)
+        XCTAssertNil(coordinator.activeTarget)
+
+        // Click line index 3 (+newA, newLine 2) -> single line selection
+        coordinator.tapLine(file: file, lines: lines, index: 3, extendRange: false)
+        XCTAssertEqual(coordinator.selectedFilePath, "Sources/Demo.swift")
+        XCTAssertEqual(coordinator.selectedLineIndices, 3...3)
+        XCTAssertEqual(coordinator.activeTarget?.locationLabel, "Sources/Demo.swift:L2")
+
+        // Shift+Click line index 4 (+newB, newLine 3) -> contiguous range
+        coordinator.tapLine(file: file, lines: lines, index: 4, extendRange: true)
+        XCTAssertEqual(coordinator.selectedLineIndices, 3...4)
+        XCTAssertEqual(coordinator.activeTarget?.locationLabel, "Sources/Demo.swift:L2-L3")
+
+        // Rejected send when no agent active keeps draft intact and sets composerError
+        let queue = AgentPromptQueue.shared
+        queue.agentForPane = { _ in nil }
+        coordinator.commentDraft = "Use guard let here"
+        coordinator.submitReview(pane: pane, agentName: nil, promptQueue: queue, diffState: diffState)
+        XCTAssertEqual(coordinator.commentDraft, "Use guard let here")
+        XCTAssertEqual(coordinator.composerError, "No coding agent is active in this pane.")
+
+        // Successful send clears draft + selection and sets statusNotice
+        var deliveredPrompt = ""
+        queue.agentForPane = { _ in self.makeAgent(name: "Codex", status: .idle) }
+        queue.submitPrompt = { _, text, _, completion in
+            deliveredPrompt = text
+            completion(.success(()))
+        }
+        coordinator.submitReview(pane: pane, agentName: "Codex", promptQueue: queue, diffState: diffState)
+        XCTAssertTrue(deliveredPrompt.contains("Review `Sources/Demo.swift:L2-L3`:"))
+        XCTAssertTrue(deliveredPrompt.contains("Use guard let here"))
+        XCTAssertNil(coordinator.activeTarget)
+        XCTAssertNil(coordinator.selectedLineIndices)
+        XCTAssertEqual(coordinator.commentDraft, "")
+        XCTAssertEqual(diffState.statusNotice, "Sent to Codex")
+    }
+
+    // MARK: - Quick Actions & Floating Pane Guard
+
+    func testGitDiffQuickActionsSafetyGatingAndFloatingGuard() throws {
+        // `--` separator protects filenames starting with `-`
+        let cmdWithLine = try GitDiffQuickActions.nvimSplitCommand(relativePath: "-weird file.swift", line: 42)
+        XCTAssertEqual(cmdWithLine, ["nvim", "+42", "--", "-weird file.swift"])
+        let cmdNoLine = try GitDiffQuickActions.nvimSplitCommand(relativePath: "src/a.rs", line: nil)
+        XCTAssertEqual(cmdNoLine, ["nvim", "--", "src/a.rs"])
+
+        XCTAssertThrowsError(try GitDiffQuickActions.nvimSplitCommand(relativePath: "../secret", line: 1))
+
+        let localPane = PaneKey.local(401)
+        let remotePane = PaneKey("devbox", 1)
+        let diff = GitDiff(root: "/repo", branch: "main", files: [])
+        let normalFile = GitDiffFile(path: "src/a.swift", status: .modified)
+        let deletedFile = GitDiffFile(path: "src/deleted.swift", status: .deleted)
+        let traversalFile = GitDiffFile(path: "../evil", status: .modified)
+
+        // Deleted files cannot open in Neovim, Leaf, or Quick Look, but can Copy Path
+        XCTAssertFalse(GitDiffQuickActions.canOpenInNeovim(file: deletedFile, pane: localPane, isConnected: { _ in true }))
+        XCTAssertNil(GitDiffQuickActions.leafAction(file: deletedFile, diff: diff, pane: localPane, paneCwd: "/repo", hasAction: { _ in true }))
+        XCTAssertFalse(GitDiffQuickActions.canQuickLook(file: deletedFile, diff: diff, pane: localPane, paneCwd: "/repo"))
+
+        var copied: String?
+        XCTAssertTrue(GitDiffQuickActions.copyRelativePath(file: deletedFile, writePasteboard: { copied = $0; return true }))
+        XCTAssertEqual(copied, "src/deleted.swift")
+        XCTAssertFalse(GitDiffQuickActions.copyRelativePath(file: traversalFile, writePasteboard: { _ in true }))
+
+        // Disconnected host & remote transfer gating
+        XCTAssertFalse(GitDiffQuickActions.canOpenInNeovim(file: normalFile, pane: localPane, isConnected: { _ in false }))
+        XCTAssertTrue(GitDiffQuickActions.canOpenInNeovim(file: normalFile, pane: localPane, isConnected: { _ in true }))
+        XCTAssertFalse(GitDiffQuickActions.canQuickLook(
+            file: normalFile,
+            diff: diff,
+            pane: remotePane,
+            paneCwd: "/repo",
+            isConnected: { _ in true },
+            canTransfer: { _ in false }
+        ))
+        XCTAssertTrue(GitDiffQuickActions.canQuickLook(
+            file: normalFile,
+            diff: diff,
+            pane: remotePane,
+            paneCwd: "/repo",
+            isConnected: { _ in true },
+            canTransfer: { _ in true }
+        ))
+
+        // Floating pane guard requires Metal TabContentView
+        try requireMetal()
+        let tiledPane = PaneKey.local(402)
+        let floatingPane = PaneKey.local(403)
+        let content = TabContentView(
+            root: .leaf(tiledPane),
+            focused: tiledPane,
+            zoomed: nil,
+            floating: [FloatingPane(pane: floatingPane, frame: [0.1, 0.1, 0.4, 0.4])]
+        )
+        defer { content.detachAll() }
+
+        XCTAssertEqual(GitDiffQuickActions.neovimOpenMode(for: tiledPane, in: content), .split)
+        XCTAssertEqual(GitDiffQuickActions.neovimOpenMode(for: floatingPane, in: content), .tab)
+        XCTAssertEqual(GitDiffQuickActions.neovimOpenMode(for: PaneKey.local(999), in: content), .tab)
+    }
+
+    // MARK: - InspectorController & Composer Key Policy
+
+    func testInspectorControllerModeSwitchingFocusAndWidthClamping() {
+        XCTAssertEqual(InspectorController.clampWidth(120), InspectorController.minWidth)
+        XCTAssertEqual(InspectorController.clampWidth(900), InspectorController.maxWidth)
+        XCTAssertEqual(InspectorController.clampWidth(380), 380)
+
+        let p1 = PaneKey.local(501)
+        let p2 = PaneKey.local(502)
+        let controller = InspectorController(focusedPane: p1, mode: .tasks)
+        XCTAssertEqual(controller.mode, .tasks)
+
+        controller.mode = .diff
+        XCTAssertEqual(controller.state.mode, .diff)
+
+        controller.updateFocus(p2)
+        XCTAssertEqual(controller.state.focusedPane, p2)
+        XCTAssertEqual(controller.todoState.focusedPane, p2)
+        XCTAssertEqual(controller.diffState.focusedPane, p2)
+
+        controller.selectList(host: localHost, key: .named("sprint"))
+        XCTAssertEqual(controller.mode, .tasks)
+        XCTAssertEqual(controller.todoState.pinnedList?.key, .named("sprint"))
+    }
+
+    func testDiffReviewComposerKeyPolicy() {
+        XCTAssertEqual(
+            DiffReviewComposerKeyPolicy.action(keyCode: 36, modifiers: [], hasMarkedText: false),
+            .submit
+        )
+        XCTAssertEqual(
+            DiffReviewComposerKeyPolicy.action(keyCode: 36, modifiers: [.shift], hasMarkedText: false),
+            .insertNewline
+        )
+        XCTAssertEqual(
+            DiffReviewComposerKeyPolicy.action(keyCode: 53, modifiers: [], hasMarkedText: false),
+            .cancel
+        )
+        XCTAssertEqual(
+            DiffReviewComposerKeyPolicy.action(keyCode: 36, modifiers: [], hasMarkedText: true),
+            .passToAppKit
+        )
+        XCTAssertEqual(
+            DiffReviewComposerKeyPolicy.action(keyCode: 53, modifiers: [], hasMarkedText: true),
+            .passToAppKit
+        )
+    }
+}

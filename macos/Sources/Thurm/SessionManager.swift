@@ -344,6 +344,132 @@ final class SessionManager: NSObject, CoreDelegate {
         return key
     }
 
+    enum CreatePaneError: LocalizedError, Sendable {
+        case notConnected(HostId, String)
+        case daemon(String)
+        case invalidResponse
+
+        var errorDescription: String? {
+            switch self {
+            case .notConnected(let host, let phase):
+                return phase.isEmpty ? "\(host) is not connected." : "\(host) is not connected (\(phase))."
+            case .daemon(let message):
+                return message
+            case .invalidResponse:
+                return "Unexpected daemon response while creating pane."
+            }
+        }
+    }
+
+    private var earlyExitWatchers: [PaneKey: (task: Task<Void, Never>, onEarlyExit: @MainActor () -> Void)] = [:]
+
+    /// Watches `pane` for an immediate unexpected exit within `timeout` seconds (e.g. missing command).
+    func watchEarlyPaneExit(
+        _ pane: PaneKey,
+        timeout: TimeInterval = 1.5,
+        onEarlyExit: @escaping @MainActor () -> Void
+    ) {
+        cancelEarlyPaneExitWatch(pane)
+        let nanos = UInt64(max(0.1, timeout) * 1_000_000_000)
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            self?.earlyExitWatchers.removeValue(forKey: pane)
+        }
+        earlyExitWatchers[pane] = (task: task, onEarlyExit: onEarlyExit)
+    }
+
+    func cancelEarlyPaneExitWatch(_ pane: PaneKey) {
+        if let existing = earlyExitWatchers.removeValue(forKey: pane) {
+            existing.task.cancel()
+        }
+    }
+
+    /// Asynchronously creates a pane in `host`'s daemon without blocking `@MainActor` on slow tunnels.
+    func createPaneAsync(
+        cols: Int,
+        rows: Int,
+        inheritFrom: PaneKey?,
+        preset: String? = nil,
+        forkFrom: PaneKey? = nil,
+        host: HostId? = nil,
+        cwd: String? = nil,
+        command: [String]? = nil,
+        hold: Bool = false,
+        timeout: TimeInterval = Core.mainThreadTimeout,
+        completion: @escaping @MainActor @Sendable (Result<PaneKey, Error>) -> Void
+    ) {
+        let targetHost = host ?? forkFrom?.host ?? inheritFrom?.host ?? localHost
+        guard Core.shared.isConnected(targetHost) else {
+            let phase = Remotes.shared.phaseLabel(targetHost)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(.failure(CreatePaneError.notConnected(targetHost, phase)))
+                }
+            }
+            return
+        }
+        let request = createPanePayload(
+            cols: cols,
+            rows: rows,
+            inheritFrom: inheritFrom,
+            preset: preset,
+            forkFrom: forkFrom,
+            host: targetHost,
+            cwd: cwd,
+            command: command,
+            hold: hold
+        )
+        let start = CACurrentMediaTime()
+        Core.shared.requestAsync(object: request, host: targetHost, timeout: timeout) { [weak self] resp in
+            guard let self else { return }
+            let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
+            guard let v = JSON.variant(resp),
+                  v.name == "PaneCreated",
+                  let payload = v.payload as? [String: Any],
+                  let id = jsonUInt64(payload["pane"]) else {
+                DiagnosticsCollector.shared.recordRPC(
+                    host: targetHost,
+                    method: "CreatePane",
+                    durationMs: elapsedMs,
+                    isError: true,
+                    summary: "failed"
+                )
+                if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                    completion(.failure(CreatePaneError.daemon(err)))
+                } else if resp == nil {
+                    completion(.failure(CreatePaneError.notConnected(targetHost, Remotes.shared.phaseLabel(targetHost))))
+                } else {
+                    completion(.failure(CreatePaneError.invalidResponse))
+                }
+                return
+            }
+            DiagnosticsCollector.shared.recordRPC(
+                host: targetHost,
+                method: "CreatePane",
+                durationMs: elapsedMs,
+                isError: false,
+                summary: "pane \(id)"
+            )
+            let key = PaneKey(targetHost, id)
+            if key.isRemote {
+                self.pendingCreatedRemotePanes[targetHost, default: []].insert(key)
+            }
+            Core.shared.requestAsync(
+                object: ["PaneInfo": ["pane": key.number]],
+                host: targetHost,
+                timeout: Core.mainThreadTimeout
+            ) { [weak self] infoResp in
+                guard let self,
+                      let iv = JSON.variant(infoResp),
+                      ["PaneInfo", "PaneActivity"].contains(iv.name),
+                      let info = PaneInfo(json: iv.payload, host: targetHost) else { return }
+                self.panes[key] = info
+            }
+            completion(.success(key))
+        }
+    }
+
     func createPanePayload(cols: Int, rows: Int, inheritFrom: PaneKey?, preset: String? = nil,
                            forkFrom: PaneKey? = nil, host: HostId, cwd: String? = nil,
                            command: [String]? = nil, hold: Bool = false) -> [String: Any] {
@@ -718,6 +844,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     /// Cmd+W: close the focused pane (confirming when a program is running).
     func userClosePane(_ id: PaneKey) {
+        cancelEarlyPaneExitWatch(id)
         // A handoff tab's last pane: close the tab, which asks about the agent and its worktree.
         if let t = tab(for: id), t.handoffID != nil, t.content.paneIds == [id] {
             closeTab(t)
@@ -751,6 +878,10 @@ final class SessionManager: NSObject, CoreDelegate {
 
     /// Removes a pane's view; closes the tab when it was the last pane.
     func removePaneFromUI(_ id: PaneKey) {
+        if let watcher = earlyExitWatchers.removeValue(forKey: id) {
+            watcher.task.cancel()
+            watcher.onEarlyExit()
+        }
         guard let t = tab(for: id), let c = t.windowController else {
             removePaneFromBackgroundWorkspaces(id)
             return

@@ -76,6 +76,7 @@ final class TodoInspectorController: NSViewController {
 struct TodoInspectorView: View {
     @ObservedObject var store: TodoStore
     @ObservedObject var state: TodoInspectorState
+    var showCloseButton: Bool = true
     let onClose: () -> Void
 
     @State private var collapsedGroups: Set<String> = []
@@ -241,14 +242,16 @@ struct TodoInspectorView: View {
             .buttonStyle(.plain)
             .help("Filter items")
 
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                    .frame(width: 22, height: 22)
+            if showCloseButton {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("Hide Todo Inspector")
             }
-            .buttonStyle(.plain)
-            .help("Hide Todo Inspector")
         }
         .padding(.horizontal, 12)
         .padding(.top, 10)

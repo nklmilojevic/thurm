@@ -9,6 +9,7 @@ mod agent_prompt;
 mod attach;
 mod clip;
 mod cp;
+mod diff;
 mod events;
 mod ext;
 mod hook_pgrp;
@@ -551,6 +552,10 @@ enum Cmd {
     },
     /// Live interactive todo checklist for a pane or shared named list.
     Todo(todo::TodoArgs),
+    /// Show scoped git diff for a pane's repository.
+    Diff(diff::DiffArgs),
+    /// Show recent git commits for a pane's repository.
+    Commits(diff::CommitsArgs),
     /// The app's workspaces.
     Workspace {
         #[command(subcommand)]
@@ -1824,6 +1829,8 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
             targets,
         } => return open::run(c, pane, leaf, &targets, json, remote.is_some()),
         Cmd::Todo(args) => return todo::run(c, args, json),
+        Cmd::Diff(args) => return diff::run_diff(c, args, json),
+        Cmd::Commits(args) => return diff::run_commits(c, args, json),
         Cmd::List => {
             let panes = list(c)?;
             if json {

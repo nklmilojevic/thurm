@@ -445,6 +445,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.currentController?.toggleTodoInspector(sender)
     }
 
+    /// Cmd+Option+G: collapse or expand the right-side git diff inspector drawer of the front window.
+    @objc func toggleDiffInspector(_ sender: Any?) {
+        SessionManager.shared.currentController?.toggleDiffInspector(sender)
+    }
+
     @objc func toggleQuickTerminal(_ sender: Any?) {
         QuickTerminal.shared.toggle()
     }
@@ -502,7 +507,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
                 menuItem.title = "Show Todo Inspector"
                 return false
             }
-            menuItem.title = ctrl.isTodoInspectorOpen ? "Hide Todo Inspector" : "Show Todo Inspector"
+            menuItem.title = (ctrl.isInspectorOpen && ctrl.inspectorMode == .tasks)
+                ? "Hide Todo Inspector"
+                : "Show Todo Inspector"
+        }
+        if menuItem.action == #selector(toggleDiffInspector(_:)) {
+            guard let ctrl = SessionManager.shared.currentController, !ctrl.isQuick else {
+                menuItem.title = "Show Diff Inspector"
+                return false
+            }
+            menuItem.title = (ctrl.isInspectorOpen && ctrl.inspectorMode == .diff)
+                ? "Hide Diff Inspector"
+                : "Show Diff Inspector"
         }
         if menuItem.action == #selector(toggleSidebarTabs(_:)) {
             menuItem.state = SessionManager.shared.config.sidebarTabs ? .on : .off
