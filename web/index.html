@@ -20,14 +20,51 @@
     <section id="notices" aria-label="Agent notices"></section>
     <footer>
       <span id="whoami"></span>
-      <button id="fullscreen" type="button" title="Fullscreen, with the browser's shortcuts going to the terminal where supported">Fullscreen</button>
-      <button id="disconnect" type="button">Disconnect</button>
+      <div class="footer-actions">
+        <button id="find-toggle" type="button" aria-expanded="false" aria-controls="find-bar" title="Find in scrollback (Cmd+F / Ctrl+Shift+F)">Find</button>
+        <button id="copy-mode-toggle" type="button" aria-pressed="false" title="Toggle Vim Copy Mode (Cmd+Shift+C / Ctrl+Shift+C)">Copy</button>
+        <button id="font-toggle" type="button" aria-expanded="false" aria-controls="font-popover" aria-haspopup="dialog" title="Font family and size">Font</button>
+        <button id="fullscreen" type="button" title="Fullscreen, with the browser's shortcuts going to the terminal where supported">Fullscreen</button>
+        <button id="disconnect" type="button">Disconnect</button>
+      </div>
     </footer>
   </aside>
-  <main id="panes" aria-label="Terminal"></main>
+  <main id="panes" aria-label="Terminal">
+    <div id="find-bar" role="search" aria-label="Scrollback search" hidden>
+      <input id="find-input" type="search" placeholder="Find in scrollback…" aria-label="Find in scrollback" autocomplete="off" spellcheck="false">
+      <span id="find-status" class="find-status" aria-live="polite"></span>
+      <button id="find-prev" type="button" aria-label="Previous match" title="Previous match (Enter)">↑</button>
+      <button id="find-next" type="button" aria-label="Next match" title="Next match (Shift+Enter)">↓</button>
+      <button id="find-close" type="button" aria-label="Close find bar" title="Close (Escape)">×</button>
+    </div>
+  </main>
   <aside id="todo-drawer" aria-label="Todo checklist" hidden></aside>
 </div>
+<div id="font-popover" popover role="dialog" aria-label="Font preferences">
+  <div class="font-popover-row">
+    <label for="font-family-input">Font family</label>
+    <input id="font-family-input" type="text" list="font-family-presets" autocomplete="off" spellcheck="false">
+    <datalist id="font-family-presets"></datalist>
+  </div>
+  <div class="font-popover-row">
+    <label for="font-size-input">Font size</label>
+    <div class="font-size-controls">
+      <button id="font-size-dec" type="button" aria-label="Decrease font size">−</button>
+      <input id="font-size-input" type="number" min="9" max="32" step="1" aria-label="Font size in pixels">
+      <button id="font-size-inc" type="button" aria-label="Increase font size">+</button>
+    </div>
+  </div>
+  <div class="font-popover-actions">
+    <button id="font-reset" type="button">Reset</button>
+    <button id="font-close" type="button">Done</button>
+  </div>
+</div>
 <div id="banner" hidden></div>
+<div id="clipboard-toast" role="status" aria-live="polite" hidden>
+  <span class="clipboard-msg">A program copied text to the clipboard.</span>
+  <button id="clipboard-copy-btn" type="button">Copy from terminal</button>
+  <button id="clipboard-dismiss-btn" type="button">Dismiss</button>
+</div>
 <textarea id="input" aria-label="Terminal input" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
 </body>
 </html>

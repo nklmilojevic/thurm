@@ -119,6 +119,48 @@ impl Client {
             .resize(pane(id), size(cols, rows, cell_width, cell_height));
     }
 
+    pub fn set_appearance(&mut self, dark: bool) {
+        self.session.set_appearance(dark);
+    }
+
+    pub fn copy_mode_enter(&mut self, id: f64) -> Option<String> {
+        self.session
+            .copy_mode_enter(pane(id))
+            .map(|v| v.to_string())
+    }
+
+    pub fn copy_mode_exit(&mut self, id: f64) -> bool {
+        self.session.copy_mode_exit(pane(id))
+    }
+
+    pub fn copy_mode_state(&self, id: f64) -> Option<String> {
+        self.session
+            .copy_mode_state(pane(id))
+            .map(|v| v.to_string())
+    }
+
+    pub fn copy_mode_key(
+        &mut self,
+        id: f64,
+        code: &str,
+        key: &str,
+        mods: u8,
+        action: u8,
+    ) -> String {
+        let action = match action {
+            1 => KeyAction::Repeat,
+            2 => KeyAction::Release,
+            _ => KeyAction::Press,
+        };
+        self.session
+            .copy_mode_key(pane(id), code, key, mods, action)
+            .to_string()
+    }
+
+    pub fn copy_mode_text(&mut self, id: f64, text: &str) -> String {
+        self.session.copy_mode_text(pane(id), text).to_string()
+    }
+
     pub fn focus(&mut self, id: f64, focused: bool) {
         self.session.focus(pane(id), focused);
     }
