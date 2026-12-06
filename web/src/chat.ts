@@ -243,6 +243,78 @@ export type ResolvedMediaSource = {
   fetchable: boolean;
 };
 
+export function normalizeSafePosixPath(raw: string): { abs: boolean; path: string } | null {
+  const local = normalizeLocalImagePath(raw);
+  if (!local) return null;
+  const abs = local.startsWith("/");
+  const segs: string[] = [];
+  for (const part of local.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") return null;
+    segs.push(part);
+  }
+  if (segs.length === 0) return null;
+  return { abs, path: abs ? `/${segs.join("/")}` : segs.join("/") };
+}
+
+function normalizeSafeDir(raw: string | null | undefined): string | null {
+  if (!raw || /[\u0000-\u001f\u007f]/.test(raw)) return null;
+  let s = raw.trim();
+  if (s.toLowerCase().startsWith("file://")) {
+    try {
+      const u = new URL(s);
+      if (u.protocol !== "file:") return null;
+      s = decodeURIComponent(u.pathname);
+    } catch {
+      return null;
+    }
+  }
+  if (!s.startsWith("/")) return null;
+  const segs: string[] = [];
+  for (const part of s.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") return null;
+    segs.push(part);
+  }
+  return segs.length > 0 ? `/${segs.join("/")}` : "/";
+}
+
+export function matchAttachmentForMarkdown(
+  source: string,
+  attachments: AgentMediaRef[],
+  fallbackCwd?: string | null,
+): AgentMediaRef | null {
+  const normSource = normalizeSafePosixPath(source);
+  if (!normSource) return null;
+
+  const pathRefs: Array<{ ref: AgentMediaRef; normPath: string; normCwd: string | null }> = [];
+  for (const ref of attachments) {
+    if (!("Path" in ref)) continue;
+    const normAtt = normalizeSafePosixPath(ref.Path.path);
+    if (!normAtt || !normAtt.abs) continue;
+    pathRefs.push({
+      ref,
+      normPath: normAtt.path,
+      normCwd: normalizeSafeDir(ref.Path.cwd) ?? normalizeSafeDir(fallbackCwd),
+    });
+  }
+  if (pathRefs.length === 0) return null;
+
+  if (normSource.abs) {
+    return pathRefs.find((e) => e.normPath === normSource.path)?.ref ?? null;
+  }
+
+  for (const e of pathRefs) {
+    if (e.normCwd) {
+      const base = e.normCwd === "/" ? "" : e.normCwd;
+      if (`${base}/${normSource.path}` === e.normPath) return e.ref;
+    }
+  }
+
+  const suffix = `/${normSource.path}`;
+  return pathRefs.find((e) => e.normPath.endsWith(suffix))?.ref ?? null;
+}
+
 export function mediaRefDisplayTitle(ref: AgentMediaRef): string {
   const alt = ("Inline" in ref ? ref.Inline.alt : ref.Path.alt)?.trim();
   if (alt) return alt;
@@ -2324,30 +2396,30 @@ export class ChatPaneController {
     wrap.className = "chat-assistant";
 
     const blocks = splitMarkdownBlocks(item.text);
-    const attachmentByPath = new Map<string, ResolvedMediaSource>();
-    for (const att of item.attachments) {
-      const s = mediaRefToSource(att);
-      if (s.path) attachmentByPath.set(s.path, s);
-    }
-
     const renderedKeys = new Set<string>();
+    const resolveImageSource = (alt: string, source: string): ResolvedMediaSource => {
+      const matched = matchAttachmentForMarkdown(source, item.attachments, this.info?.cwd);
+      const src: ResolvedMediaSource = matched
+        ? mediaRefToSource(matched)
+        : {
+            key: `md:${source}`,
+            id: null,
+            alt: alt || source.split(/[/\\]/).pop() || source,
+            mime: mimeForPathOrUrl(source),
+            path: source,
+            width: null,
+            height: null,
+            fetchable: false,
+          };
+      renderedKeys.add(src.key);
+      return src;
+    };
+
     for (const b of blocks) {
       if (b.kind === "image") {
-        const matched = attachmentByPath.get(b.source);
-        const src: ResolvedMediaSource = matched ?? {
-          key: `md:${b.source}`,
-          id: null,
-          alt: b.alt || b.source.split(/[/\\]/).pop() || b.source,
-          mime: mimeForPathOrUrl(b.source),
-          path: b.source,
-          width: null,
-          height: null,
-          fetchable: false,
-        };
-        renderedKeys.add(src.key);
-        wrap.append(this.renderMediaGallery([src]));
+        wrap.append(this.renderMediaGallery([resolveImageSource(b.alt, b.source)]));
       } else {
-        wrap.append(this.renderMarkdownBlock(b));
+        wrap.append(this.renderMarkdownBlock(b, resolveImageSource));
       }
     }
 
@@ -2365,7 +2437,10 @@ export class ChatPaneController {
     return wrap;
   }
 
-  private renderMarkdownBlock(block: MarkdownBlock): HTMLElement {
+  private renderMarkdownBlock(
+    block: MarkdownBlock,
+    resolveImageSource?: (alt: string, source: string) => ResolvedMediaSource,
+  ): HTMLElement {
     switch (block.kind) {
       case "heading": {
         const tag = `h${Math.min(6, Math.max(1, block.level))}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
@@ -2465,7 +2540,7 @@ export class ChatPaneController {
       case "blockquote": {
         const bq = document.createElement("blockquote");
         bq.className = "chat-md-quote";
-        for (const child of block.blocks) bq.append(this.renderMarkdownBlock(child));
+        for (const child of block.blocks) bq.append(this.renderMarkdownBlock(child, resolveImageSource));
         return bq;
       }
       case "rule": {
@@ -2474,18 +2549,19 @@ export class ChatPaneController {
         return hr;
       }
       case "image": {
-        return this.renderMediaGallery([
-          {
-            key: `md:${block.source}`,
-            id: null,
-            alt: block.alt || block.source,
-            mime: mimeForPathOrUrl(block.source),
-            path: block.source,
-            width: null,
-            height: null,
-            fetchable: false,
-          },
-        ]);
+        const src = resolveImageSource
+          ? resolveImageSource(block.alt, block.source)
+          : {
+              key: `md:${block.source}`,
+              id: null,
+              alt: block.alt || block.source,
+              mime: mimeForPathOrUrl(block.source),
+              path: block.source,
+              width: null,
+              height: null,
+              fetchable: false,
+            };
+        return this.renderMediaGallery([src]);
       }
     }
   }

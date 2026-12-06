@@ -13,7 +13,9 @@ import {
   groupDisplayItems,
   isAgentChatSupported,
   isAllowedLocalImageSource,
+  matchAttachmentForMarkdown,
   normalizeAllowedMime,
+  normalizeSafePosixPath,
   parseInlineTokens,
   sanitizeMediaRef,
   scanMarkdownImages,
@@ -577,5 +579,195 @@ describe("composer key handling", () => {
     expect(classifyComposerKeydown({ key: "Enter", shiftKey: false, isComposing: true }, false)).toBe("passthrough");
     expect(classifyComposerKeydown({ key: "Enter", shiftKey: false, keyCode: 229 }, false)).toBe("passthrough");
     expect(classifyComposerKeydown({ key: "Enter", shiftKey: false }, true)).toBe("autocomplete");
+  });
+});
+
+describe("assistant markdown image matching", () => {
+  test("renderAssistantTurn matches relative markdown image to resolved V2 Path attachment", async () => {
+    type StubEl = {
+      tagName: string;
+      className: string;
+      dataset: Record<string, string>;
+      style: Record<string, string>;
+      children: StubEl[];
+      attributes: Record<string, string>;
+      hidden: boolean;
+      disabled: boolean;
+      open: boolean;
+      isConnected: boolean;
+      src: string;
+      alt: string;
+      loading: string;
+      href: string;
+      download: string;
+      rows: number;
+      tabIndex: number;
+      placeholder: string;
+      value: string;
+      scrollHeight: number;
+      scrollTop: number;
+      clientHeight: number;
+      draggable: boolean;
+      returnValue: string;
+      _text: string;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: () => void;
+      removeEventListener: () => void;
+      append: (...nodes: Array<StubEl | string>) => void;
+      replaceChildren: (...nodes: Array<StubEl | string>) => void;
+      remove: () => void;
+      showModal: () => void;
+      close: () => void;
+      focus: () => void;
+      setSelectionRange: () => void;
+      getBoundingClientRect: () => { left: number; right: number; top: number; bottom: number };
+      classList: { toggle: () => void; add: () => void; remove: () => void };
+      textContent: string;
+    };
+
+    const makeEl = (tag: string): StubEl => {
+      const el: StubEl = {
+        tagName: tag.toUpperCase(),
+        className: "",
+        dataset: {},
+        style: {},
+        children: [],
+        attributes: {},
+        hidden: false,
+        disabled: false,
+        open: false,
+        isConnected: true,
+        src: "",
+        alt: "",
+        loading: "",
+        href: "",
+        download: "",
+        rows: 1,
+        tabIndex: 0,
+        placeholder: "",
+        value: "",
+        scrollHeight: 0,
+        scrollTop: 0,
+        clientHeight: 0,
+        draggable: false,
+        returnValue: "",
+        _text: "",
+        setAttribute: (k, v) => {
+          el.attributes[k] = v;
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        append: (...nodes) => {
+          for (const n of nodes) if (typeof n !== "string") el.children.push(n);
+        },
+        replaceChildren: (...nodes) => {
+          el.children = [];
+          for (const n of nodes) if (typeof n !== "string") el.children.push(n);
+        },
+        remove: () => {
+          el.isConnected = false;
+        },
+        showModal: () => {
+          el.open = true;
+        },
+        close: () => {
+          el.open = false;
+        },
+        focus: () => {},
+        setSelectionRange: () => {},
+        getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
+        classList: { toggle: () => {}, add: () => {}, remove: () => {} },
+        get textContent() {
+          return el._text;
+        },
+        set textContent(v: string) {
+          el._text = v;
+        },
+      };
+      return el;
+    };
+
+    const countClass = (node: StubEl, cls: string): number => {
+      let n = node.className.split(/\s+/).includes(cls) ? 1 : 0;
+      for (const c of node.children) n += countClass(c, cls);
+      return n;
+    };
+
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevDlg = (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement;
+    (globalThis as { document?: unknown }).document = {
+      createElement: (tag: string) => makeEl(tag),
+      createTextNode: (t: string) => t,
+      body: makeEl("body"),
+    };
+    (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement = { prototype: { closedBy: true } };
+
+    try {
+      const cache = new MediaBlobCache({
+        createObjectURL: () => "blob:chart/1",
+        revokeObjectURL: () => {},
+      });
+      const id = "f".repeat(64);
+      await cache.load(5, id, async () => ({
+        mime: "image/webp",
+        data: [0x52, 0x49, 0x46, 0x46],
+        total_bytes: 4,
+        eof: true,
+      }));
+
+      const ctrl = new ChatPaneController({
+        pane: 5,
+        transport: { request: async () => ({}), capabilities: () => ["agent-stream", "agent-media"] },
+        mediaCache: cache,
+        onToggleTerminal: () => {},
+        onFocusPane: () => {},
+      });
+
+      ctrl.applyDelta({
+        pane: 5,
+        supported: true,
+        reset: true,
+        has_more: false,
+        total_items: 1,
+        items: [
+          {
+            seq: 1,
+            kind: { Assistant: { text: "See:\n![Chart](./assets/chart.webp)" } },
+            attachments: [
+              { Path: { id, path: "/repo/assets/chart.webp", cwd: "/repo", mime: "image/webp", alt: "Chart" } },
+            ],
+          },
+        ],
+      });
+
+      expect(countClass(ctrl.root as unknown as StubEl, "chat-media-fallback")).toBe(0);
+      expect(countClass(ctrl.root as unknown as StubEl, "chat-media-img")).toBe(1);
+      ctrl.dispose(false);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+      if (prevDlg === undefined) delete (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement;
+      else (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement = prevDlg;
+    }
+  });
+
+  test("matchAttachmentForMarkdown normalizes ./ and file:// while rejecting .. traversal", () => {
+    const id = "f".repeat(64);
+    const att: AgentMediaRef = {
+      Path: { id, path: "/repo/assets/chart.webp", cwd: "/repo", mime: "image/webp", alt: "Chart" },
+    };
+
+    expect(normalizeSafePosixPath("./assets/./chart.webp")).toEqual({ abs: false, path: "assets/chart.webp" });
+    expect(normalizeSafePosixPath("file:///repo/assets/chart.webp")).toEqual({
+      abs: true,
+      path: "/repo/assets/chart.webp",
+    });
+    expect(normalizeSafePosixPath("../assets/chart.webp")).toBeNull();
+    expect(normalizeSafePosixPath("assets/../../etc/passwd.png")).toBeNull();
+
+    expect(matchAttachmentForMarkdown("./assets/chart.webp", [att])).toEqual(att);
+    expect(matchAttachmentForMarkdown("file:///repo/assets/chart.webp", [att])).toEqual(att);
+    expect(matchAttachmentForMarkdown("../repo/assets/chart.webp", [att])).toBeNull();
+    expect(matchAttachmentForMarkdown("assets/../assets/chart.webp", [att])).toBeNull();
   });
 });
