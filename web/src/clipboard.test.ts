@@ -97,3 +97,62 @@ test("dismiss clears buffered text without writing to clipboard", async () => {
   expect(written).toEqual([]);
   expect(completed).toBe(1);
 });
+
+test("stale writeText rejection or resolution cannot resurrect cleared secret or wipe newer prompt", async () => {
+  const events: string[] = [];
+  const pendingWrites: { text: string; resolve: () => void; reject: (e: Error) => void }[] = [];
+  const written: string[] = [];
+  let triggerCopy: (() => void) | null = null;
+
+  const osc = new Osc52Fallback(
+    {
+      show: (onCopy) => {
+        events.push("show");
+        triggerCopy = onCopy;
+      },
+      hide: () => {
+        events.push("hide");
+        triggerCopy = null;
+      },
+    },
+    {
+      writeText: (text) =>
+        new Promise<void>((resolve, reject) => {
+          pendingWrites.push({ text, resolve, reject });
+        }),
+    },
+  );
+
+  // 1. Stale rejection after clear() must not resurrect pendingText or show prompt.
+  const stalePromise = osc.handleStore("stale-secret");
+  osc.clear();
+  pendingWrites.shift()!.reject(new Error("NotAllowedError"));
+  await stalePromise;
+  expect(osc.hasPending()).toBe(false);
+  expect(events).toEqual(["hide"]);
+
+  // 2. Stale resolution after a newer handleStore() rejected must not wipe the newer prompt.
+  events.length = 0;
+  const firstPromise = osc.handleStore("first-secret");
+  const firstWrite = pendingWrites.shift()!;
+  const secondPromise = osc.handleStore("second-secret");
+  const secondWrite = pendingWrites.shift()!;
+
+  secondWrite.reject(new Error("NotAllowedError"));
+  await secondPromise;
+  expect(osc.hasPending()).toBe(true);
+  expect(events).toEqual(["show"]);
+
+  firstWrite.resolve();
+  await firstPromise;
+  expect(osc.hasPending()).toBe(true);
+  expect(events).toEqual(["show"]);
+
+  triggerCopy!();
+  const copyWrite = pendingWrites.shift()!;
+  written.push(copyWrite.text);
+  copyWrite.resolve();
+  await Promise.resolve();
+  expect(written).toEqual(["second-secret"]);
+  expect(osc.hasPending()).toBe(false);
+});

@@ -3,7 +3,9 @@ import {
   CELL_WORDS,
   type Colors,
   DEFAULT_BG,
+  type DrawMeta,
   NO_COLOR,
+  PaneView,
   SEARCH_FG,
   SEARCH_FOCUS,
   SEARCH_FOCUS_BG,
@@ -75,4 +77,93 @@ test("osc8LinkAt hit-tests contiguous link cells and enforces http/https only", 
   // Blocked schemes must never hit-test as clickable links.
   expect(osc8LinkAt(buf, links, cols, rows, 0, 4)).toBeNull();
   expect(osc8LinkAt(buf, links, cols, rows, 1, 0)).toBeNull();
+});
+
+test("PaneView.paint clears stale hoveredLink underline when dirty row overwrites the link", () => {
+  const strokes: { fillText?: string; strokeCount: number } = { strokeCount: 0 };
+  const fakeCtx = {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    font: "",
+    globalAlpha: 1,
+    fillRect: () => {},
+    fillText: () => {},
+    beginPath: () => {},
+    setLineDash: () => {},
+    moveTo: () => {},
+    lineTo: () => {},
+    stroke: () => {
+      strokes.strokeCount++;
+    },
+    strokeRect: () => {},
+  };
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    style: { width: "", height: "", cursor: "" },
+    getContext: () => fakeCtx,
+  };
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  (globalThis as { document?: unknown }).document = {
+    createElement: () => fakeCanvas,
+  };
+
+  try {
+    const view = new PaneView({ family: "monospace", size: 13, dpr: 1, cw: 8, ch: 16, baseline: 12 });
+    const cols = 20;
+    const rows = 1;
+    const makeRow = (text: string) => {
+      const buf = new Uint32Array(cols * CELL_WORDS);
+      for (let c = 0; c < text.length && c < cols; c++) {
+        buf[c * CELL_WORDS] = text.codePointAt(c)!;
+        buf[c * CELL_WORDS + 1] = palette.foreground;
+        buf[c * CELL_WORDS + 2] = palette.background;
+        buf[c * CELL_WORDS + 3] = NO_COLOR;
+        buf[c * CELL_WORDS + 4] = DEFAULT_BG;
+      }
+      return buf;
+    };
+    const meta = (dirty: number[]): DrawMeta => ({
+      cols,
+      rows,
+      cursor: { col: 0, row: 0, shape: "Hidden", blinking: false, wide: false },
+      display_offset: 0,
+      history_size: 0,
+      modes: 0,
+      colors: palette,
+      title: "",
+      dirty,
+      clusters: [],
+      links: [],
+    });
+
+    view.paint(meta([0]), makeRow("https://thurm.sh"));
+    const hit = view.linkAt(2, 0);
+    expect(hit).not.toBeNull();
+    expect(view.setHover(hit)).toBe(true);
+    expect(fakeCanvas.style.cursor).toBe("pointer");
+    expect(strokes.strokeCount).toBeGreaterThan(0);
+
+    // Dirty row keeps the same link -> hover stays intact.
+    strokes.strokeCount = 0;
+    view.paint(meta([0]), makeRow("https://thurm.sh"));
+    expect(fakeCanvas.style.cursor).toBe("pointer");
+    expect(strokes.strokeCount).toBeGreaterThan(0);
+
+    // Dirty row overwrites the link with plain text -> hover clears and final repaint has zero strokes.
+    view.paint(meta([0]), makeRow("overwritten text"));
+    expect(fakeCanvas.style.cursor).toBe("");
+    // Calling setHover(null) again returns false (already cleared).
+    expect(view.setHover(null)).toBe(false);
+    strokes.strokeCount = 0;
+    view.paint(meta([0]), makeRow("overwritten text"));
+    expect(strokes.strokeCount).toBe(0);
+  } finally {
+    if (prevDoc === undefined) {
+      delete (globalThis as { document?: unknown }).document;
+    } else {
+      (globalThis as { document?: unknown }).document = prevDoc;
+    }
+  }
 });

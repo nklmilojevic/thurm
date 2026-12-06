@@ -315,6 +315,7 @@ impl Session {
     }
 
     fn fallback_subscribe(&mut self, pane: PaneId) {
+        self.pending_subscribe_reqs.retain(|_, &mut p| p != pane);
         self.retained_pending.remove(&pane);
         self.remove_retained(pane);
         if !self.panes.contains_key(&pane) {
@@ -323,6 +324,7 @@ impl Session {
     }
 
     fn apply_attach(&mut self, pane: PaneId, size: PaneSize, state: &[u8]) {
+        self.pending_subscribe_reqs.retain(|_, &mut p| p != pane);
         self.retained_pending.remove(&pane);
         self.remove_retained(pane);
         let mut term = Terminal::new(size, self.engine.clone());
@@ -490,6 +492,7 @@ impl Session {
                 if let Event::PaneClosed { pane } = &other {
                     self.panes.remove(pane);
                     self.pending_attach_chunks.remove(pane);
+                    self.pending_subscribe_reqs.retain(|_, &mut p| p != *pane);
                     self.retained_pending.remove(pane);
                     self.remove_retained(*pane);
                 }
@@ -523,6 +526,7 @@ impl Session {
             self.notify(Request::Resize { pane, size });
             return;
         }
+        self.pending_subscribe_reqs.retain(|_, &mut p| p != pane);
         self.retained_pending.remove(&pane);
         self.remove_retained(pane);
         self.notify(Request::Subscribe { pane });
@@ -531,6 +535,7 @@ impl Session {
 
     pub fn unsubscribe(&mut self, pane: PaneId) {
         self.pending_attach_chunks.remove(&pane);
+        self.pending_subscribe_reqs.retain(|_, &mut p| p != pane);
         self.retained_pending.remove(&pane);
         if let Some(p) = self.panes.remove(&pane)
             && self.daemon_delta_attach
@@ -1641,5 +1646,82 @@ mod tests {
         assert!(evs.iter().any(|e| e["kind"] == "frame" && e["pane"] == 1));
         let light_bg = s.draw(1).unwrap().meta.colors.background;
         assert_ne!(dark_bg, light_bg);
+    }
+
+    #[test]
+    fn subscribe_since_pruned_on_unsubscribe_pane_closed_and_attach() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        sent(&mut s);
+
+        // Helper: attach pane with seq=10, unsubscribe so it's retained, then subscribe() -> SubscribeSince.
+        let setup_pending_since = |s: &mut Session, pane: PaneId| -> u64 {
+            attach(s, pane, b"data");
+            s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+                pane,
+                seq: 10,
+                data: Vec::new(),
+            })))
+            .unwrap();
+            s.unsubscribe(pane);
+            sent(s);
+            s.subscribe(pane, size());
+            let out = sent(s);
+            assert!(matches!(
+                out[0].request,
+                Request::SubscribeSince {
+                    pane: p,
+                    since_seq: 10
+                } if p == pane
+            ));
+            out[0].id
+        };
+
+        // 1. unsubscribe(pane) while SubscribeSince is pending -> Err response emits no Subscribe.
+        let sub_id_1 = setup_pending_since(&mut s, 1);
+        s.unsubscribe(1);
+        sent(&mut s);
+        s.receive(&server(&ServerMessage::Response {
+            id: sub_id_1,
+            result: Err("unsubscribed".into()),
+        }))
+        .unwrap();
+        assert!(
+            !sent(&mut s)
+                .iter()
+                .any(|e| matches!(e.request, Request::Subscribe { pane: 1 }))
+        );
+
+        // 2. Event::PaneClosed while SubscribeSince is pending -> Err response emits no Subscribe.
+        let sub_id_2 = setup_pending_since(&mut s, 2);
+        s.receive(&server(&ServerMessage::Event(Event::PaneClosed {
+            pane: 2,
+        })))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Response {
+            id: sub_id_2,
+            result: Err("closed".into()),
+        }))
+        .unwrap();
+        assert!(
+            !sent(&mut s)
+                .iter()
+                .any(|e| matches!(e.request, Request::Subscribe { pane: 2 }))
+        );
+
+        // 3. apply_attach while SubscribeSince is pending -> Err response emits no Subscribe.
+        let sub_id_3 = setup_pending_since(&mut s, 3);
+        attach(&mut s, 3, b"fresh");
+        assert!(s.pending_subscribe_reqs.is_empty());
+        s.receive(&server(&ServerMessage::Response {
+            id: sub_id_3,
+            result: Err("stale".into()),
+        }))
+        .unwrap();
+        assert!(
+            !sent(&mut s)
+                .iter()
+                .any(|e| matches!(e.request, Request::Subscribe { pane: 3 }))
+        );
     }
 }

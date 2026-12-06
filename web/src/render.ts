@@ -192,6 +192,7 @@ export class PaneView {
     for (const [row, col, text] of meta.clusters) {
       clusters.set(row * 65536 + col, text);
     }
+    let hoveredRowDirty = false;
     meta.dirty.forEach((row, i) => {
       const slice = cells.subarray(i * meta.cols * CELL_WORDS, (i + 1) * meta.cols * CELL_WORDS);
       if (row >= 0 && row < this.rows) {
@@ -201,9 +202,23 @@ export class PaneView {
           if (cr === row) rowClusters.set(cc, ct);
         }
         this.clustersByRow.set(row, rowClusters);
+        if (this.hoveredLink?.row === row) hoveredRowDirty = true;
       }
       this.paintRow(meta, row, slice, clusters);
     });
+    if (hoveredRowDirty && this.hoveredLink) {
+      const prev = this.hoveredLink;
+      const current = this.linkAt(prev.startCol, prev.row);
+      if (
+        !current ||
+        current.url !== prev.url ||
+        current.startCol !== prev.startCol ||
+        current.endCol !== prev.endCol ||
+        current.linkId !== prev.linkId
+      ) {
+        this.setHover(null);
+      }
+    }
   }
 
   private paintRow(meta: DrawMeta, row: number, cells: Uint32Array, clusters: Map<number, string>) {

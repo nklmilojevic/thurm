@@ -121,6 +121,9 @@ export class Input {
     });
     window.addEventListener("keydown", (e) => this.syncModifierHover(e));
     window.addEventListener("keyup", (e) => this.syncModifierHover(e));
+    window.addEventListener("pointerup", () => {
+      this.pendingLinkClick = null;
+    });
     window.addEventListener("blur", () => this.clearHover());
   }
 
@@ -136,6 +139,7 @@ export class Input {
   }
 
   private clearHover() {
+    this.pendingLinkClick = null;
     if (this.hovered) {
       this.hovered.view.setHover(null);
       this.hovered = null;
@@ -224,6 +228,7 @@ export class Input {
           return;
         }
       }
+      if (e.key === "Dead" || e.key === "Process") return;
       if (e.key.length > 1 || e.ctrlKey || e.altKey || e.metaKey) {
         e.preventDefault();
       }

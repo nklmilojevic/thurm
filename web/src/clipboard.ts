@@ -41,6 +41,7 @@ export type ClipboardPromptUI = {
 
 export class Osc52Fallback {
   private pendingText: string | null = null;
+  private opSeq = 0;
 
   constructor(
     private ui: ClipboardPromptUI,
@@ -53,15 +54,18 @@ export class Osc52Fallback {
   }
 
   async handleStore(text: string): Promise<"copied" | "prompt" | "empty"> {
+    const seq = ++this.opSeq;
     if (!text) {
       this.clear();
       return "empty";
     }
     try {
       await this.deps.writeText(text);
+      if (seq !== this.opSeq) return "copied";
       this.clear();
       return "copied";
     } catch {
+      if (seq !== this.opSeq) return "prompt";
       this.pendingText = text;
       this.ui.show(
         () => {
@@ -74,6 +78,7 @@ export class Osc52Fallback {
   }
 
   async copyPending(): Promise<boolean> {
+    this.opSeq++;
     const text = this.pendingText;
     this.pendingText = null;
     this.ui.hide();
@@ -98,6 +103,7 @@ export class Osc52Fallback {
   }
 
   clear() {
+    this.opSeq++;
     this.pendingText = null;
     this.ui.hide();
   }
