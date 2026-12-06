@@ -291,7 +291,7 @@ struct ThemeTweakerView: View {
         .frame(minWidth: 560, minHeight: 540)
         .background(alignment: .top) {
             WindowDragArea()
-                .frame(height: 52)
+                .frame(height: 36)
         }
         .background(theme.windowBackground)
         .foregroundStyle(theme.primaryText)
@@ -578,6 +578,7 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
             }
         )
         let hosting = NSHostingController(rootView: view)
+        hosting.sizingOptions = []
         let win = NSWindow(contentViewController: hosting)
         win.title = "Customize Theme"
         win.styleMask = NSWindow.StyleMask([.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
@@ -587,6 +588,7 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
         win.titlebarSeparatorStyle = .none
         win.delegate = self
         win.setContentSize(NSSize(width: 600, height: 580))
+        win.contentMinSize = NSSize(width: 560, height: 540)
         win.center()
         themeBox.theme.apply(to: win)
         window = win

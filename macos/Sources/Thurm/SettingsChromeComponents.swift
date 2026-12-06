@@ -14,6 +14,10 @@ struct WindowDragArea: NSViewRepresentable {
 
     private final class DragView: NSView {
         override var mouseDownCanMoveWindow: Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
     }
 }
 
@@ -83,14 +87,15 @@ struct ThemedPopupPicker<MenuContent: View>: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .frame(maxWidth: 220, alignment: .trailing)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(isHovered && isEnabled ? theme.controlFill : Color.clear)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .frame(maxWidth: 220, alignment: .trailing)
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
         .menuIndicator(.hidden)
         .fixedSize()
         .onHover { isHovered = $0 }
@@ -102,7 +107,7 @@ struct ThemedPopupPicker<MenuContent: View>: View {
     }
 }
 
-/// Sleek native capsule segmented pill control for compact 2–5 option enums.
+/// Sleek native capsule segmented pill control for compact 2–3 option enums.
 struct ThemedSegmentedControl: View {
     let choices: [SettingSegmentedChoice]
     let selectedValue: String
@@ -111,6 +116,15 @@ struct ThemedSegmentedControl: View {
     @Environment(\.settingsTheme) private var theme
     @Environment(\.isEnabled) private var isEnabled
     @State private var hoveredValue: String?
+    @MainActor
+    private static var symbolCache: [String: Bool] = [:]
+
+    private static func hasSymbol(_ name: String) -> Bool {
+        if let cached = symbolCache[name] { return cached }
+        let exists = NSImage(systemSymbolName: name, accessibilityDescription: nil) != nil
+        symbolCache[name] = exists
+        return exists
+    }
 
     var body: some View {
         HStack(spacing: 2) {
@@ -123,8 +137,7 @@ struct ThemedSegmentedControl: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        if let symbol = choice.symbol,
-                           NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil {
+                        if let symbol = choice.symbol, Self.hasSymbol(symbol) {
                             Image(systemName: symbol)
                                 .font(.system(size: 10.5, weight: .medium))
                         }
@@ -132,16 +145,16 @@ struct ThemedSegmentedControl: View {
                             .font(.system(size: 12, weight: isSelected ? .medium : .regular))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(isSelected ? theme.primaryText : (isHovered ? theme.primaryText : theme.secondaryText))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
+                    .foregroundStyle(isSelected ? theme.segmentedSelectedText : (isHovered ? theme.primaryText : theme.segmentedInactiveText))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
                     .background(
                         Capsule()
-                            .fill(isSelected ? theme.sidebarSelectionFill : (isHovered ? theme.sidebarHoverFill : Color.clear))
+                            .fill(isSelected ? theme.segmentedSelectedFill : (isHovered ? theme.sidebarHoverFill : Color.clear))
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(isSelected ? theme.sidebarSelectionStroke : Color.clear, lineWidth: 0.75)
+                            .strokeBorder(isSelected ? theme.segmentedSelectedStroke : Color.clear, lineWidth: 0.75)
                     )
                     .contentShape(Capsule())
                 }
@@ -156,12 +169,13 @@ struct ThemedSegmentedControl: View {
         .padding(2.5)
         .background(
             Capsule()
-                .fill(theme.controlFill)
+                .fill(theme.segmentedTrackFill)
         )
         .overlay(
             Capsule()
                 .strokeBorder(theme.cardBorder, lineWidth: 0.5)
         )
+        .fixedSize()
         .opacity(isEnabled ? 1 : 0.5)
     }
 }
@@ -243,15 +257,15 @@ struct SidebarSquircleIcon: View {
         case "keys":
             return (Color(red: 0.46, green: 0.49, blue: 0.55), Color(red: 0.33, green: 0.36, blue: 0.42))
         case "quick_terminal":
-            return (Color(red: 0.10, green: 0.64, blue: 0.90), Color(red: 0.03, green: 0.46, blue: 0.72))
+            return (Color(red: 0.06, green: 0.52, blue: 0.80), Color(red: 0.03, green: 0.39, blue: 0.66))
         case "notifications":
-            return (Color(red: 0.98, green: 0.37, blue: 0.30), Color(red: 0.84, green: 0.18, blue: 0.16))
+            return (Color(red: 0.92, green: 0.33, blue: 0.26), Color(red: 0.78, green: 0.16, blue: 0.14))
         case "session":
-            return (Color(red: 0.10, green: 0.70, blue: 0.65), Color(red: 0.06, green: 0.49, blue: 0.46))
+            return (Color(red: 0.05, green: 0.56, blue: 0.52), Color(red: 0.03, green: 0.42, blue: 0.39))
         case "agents":
             return (Color(red: 0.92, green: 0.30, blue: 0.60), Color(red: 0.74, green: 0.13, blue: 0.42))
         case "programs":
-            return (Color(red: 0.96, green: 0.49, blue: 0.14), Color(red: 0.80, green: 0.31, blue: 0.06))
+            return (Color(red: 0.86, green: 0.40, blue: 0.07), Color(red: 0.72, green: 0.28, blue: 0.04))
         case "ai":
             return (Color(red: 0.68, green: 0.36, blue: 0.96), Color(red: 0.41, green: 0.37, blue: 0.92))
         case "plugins":
@@ -464,7 +478,6 @@ struct ThemePickerButton: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .frame(maxWidth: maxWidth, alignment: .trailing)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(isHovered ? theme.controlFill : Color.clear)
@@ -474,6 +487,7 @@ struct ThemePickerButton: View {
                     .strokeBorder(isHovered ? theme.cardBorder : Color.clear, lineWidth: 0.75)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .frame(maxWidth: maxWidth, alignment: .trailing)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }

@@ -293,13 +293,19 @@ struct SettingGroup {
 
 enum SettingGroups {
     private static let tables = [
+        "remote": "Remote Hosts",
+        "push": "Push Relay",
+        "wireguard": "WireGuard",
         "colors": "Colors",
         "cursor": "Cursor",
         "ssh_agent": "SSH Agent",
         "ssh_agent_socket": "SSH Agent",
         "tailscale": "Tailscale",
     ]
-    private static let headingOrder = ["Theme", "Colors", "Cursor", "SSH Agent"]
+    private static let headingOrder = [
+        "Theme", "Colors", "Cursor",
+        "Remote Hosts", "Push Relay", "WireGuard", "SSH Agent", "Tailscale",
+    ]
 
     static func heading(for item: SettingItem) -> String? {
         if item.key == "colors.theme" { return "Theme" }
@@ -392,7 +398,6 @@ enum SettingSegmentedCatalog {
         "session.quit",
         "updates.channel",
         "terminal.custom_url_schemes",
-        "window.option_as_alt",
     ]
 
     static func choices(for item: SettingItem) -> [SettingSegmentedChoice]? {
@@ -403,27 +408,17 @@ enum SettingSegmentedCatalog {
             SettingSegmentedChoice(
                 value: option,
                 label: shortLabel(for: item.key, option: option),
-                symbol: symbol(for: item.key, option: option)
+                symbol: nil
             )
         }
     }
 
     private static func shortLabel(for key: String, option: String) -> String {
         switch (key, option) {
-        case ("window.padding_extend", "automatic"), ("window.option_as_alt", "automatic"):
+        case ("window.padding_extend", "automatic"):
             return "Auto"
         default:
             return SettingText.optionTitle(option)
-        }
-    }
-
-    private static func symbol(for key: String, option: String) -> String? {
-        guard key == "cursor.style" else { return nil }
-        switch option {
-        case "block": return "square.fill"
-        case "beam": return "character.cursor.ibeam"
-        case "underline": return "underline"
-        default: return nil
         }
     }
 }

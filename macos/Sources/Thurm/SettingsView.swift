@@ -234,7 +234,7 @@ private struct SettingsSidebar: View {
 
     @ViewBuilder
     private var daemonAppBadge: some View {
-        if let appIcon = NSApp.applicationIconImage {
+        if let appIcon = NSApp?.applicationIconImage {
             Image(nsImage: appIcon)
                 .resizable()
                 .aspectRatio(contentMode: .fit)
@@ -345,8 +345,9 @@ private struct DetailPane: View {
     @State private var isMenuHovered = false
 
     var body: some View {
+        let currentGroups = groups
         VStack(alignment: .leading, spacing: 0) {
-            detailHeader
+            detailHeader(groups: currentGroups)
             ThemedHairline()
             if let notice = store.doc?.notice {
                 NoticeBar(notice: notice, store: store)
@@ -358,7 +359,7 @@ private struct DetailPane: View {
                     subtitle: "Check that config.toml and settings.toml are readable.",
                     symbol: "exclamationmark.triangle"
                 )
-            } else if groups.isEmpty {
+            } else if currentGroups.isEmpty {
                 if store.query.isEmpty {
                     emptyState(
                         title: "No settings",
@@ -377,7 +378,7 @@ private struct DetailPane: View {
                     ScrollView {
                         if store.query.isEmpty {
                             VStack(alignment: .leading, spacing: 20) {
-                                ForEach(groups) { formGroup in
+                                ForEach(currentGroups) { formGroup in
                                     groupCard(formGroup)
                                 }
                             }
@@ -386,7 +387,7 @@ private struct DetailPane: View {
                             .padding(.bottom, 28)
                         } else {
                             LazyVStack(alignment: .leading, spacing: 20) {
-                                ForEach(groups) { formGroup in
+                                ForEach(currentGroups) { formGroup in
                                     groupCard(formGroup)
                                 }
                             }
@@ -411,7 +412,7 @@ private struct DetailPane: View {
         .remoteHostSheets(store: store)
     }
 
-    private var detailHeader: some View {
+    private func detailHeader(groups currentGroups: [FormGroup]) -> some View {
         HStack(spacing: 12) {
             historyPill
 
@@ -421,7 +422,7 @@ private struct DetailPane: View {
                     .foregroundStyle(theme.primaryText)
                     .lineLimit(1)
                 if !store.query.isEmpty {
-                    let count = matchCount
+                    let count = currentGroups.reduce(0) { $0 + $1.group.items.count }
                     Text("\(count) \(count == 1 ? "match" : "matches")")
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(theme.secondaryText)
@@ -459,10 +460,12 @@ private struct DetailPane: View {
                     )
                     .contentShape(Circle())
             }
-            .menuStyle(.borderlessButton)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
             .menuIndicator(.hidden)
             .fixedSize()
             .onHover { isMenuHovered = $0 }
+            .accessibilityLabel("Configuration files and tools")
             .help("Configuration files and tools")
         }
         .padding(.horizontal, 18)
@@ -544,7 +547,6 @@ private struct DetailPane: View {
                     store: store
                 )
             } else if let remoteItem = items.first(where: { $0.key == "remote" }) {
-                let otherItems = items.filter { $0.key != "remote" }
                 VStack(alignment: .leading, spacing: 20) {
                     VStack(alignment: .leading, spacing: 6) {
                         if formGroup.title != nil || !store.query.isEmpty {
@@ -554,37 +556,13 @@ private struct DetailPane: View {
                                 store: store
                             )
                             .padding(.leading, 4)
-                        } else {
-                            Text("Remote Hosts")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(theme.primaryText)
-                                .padding(.leading, 4)
                         }
-                        RemoteHostRows(
-                            item: remoteItem,
-                            store: store,
-                            showConnectOtherDevices: store.query.isEmpty
-                        )
-                        .id(remoteItem.key)
-                        .settingSpotlight(isSpotlit: store.spotlightKey == remoteItem.key, theme: theme)
+                        RemoteHostRows(item: remoteItem, store: store)
+                            .id(remoteItem.key)
                     }
 
-                    if !otherItems.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(otherItems.allSatisfy { $0.key.hasPrefix("push.") } ? "Push Relay" : "Other")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(theme.primaryText)
-                                .padding(.leading, 4)
-                            SettingsCard {
-                                ForEach(Array(otherItems.enumerated()), id: \.element.key) { index, item in
-                                    if index > 0 {
-                                        ThemedHairline()
-                                            .padding(.leading, 14)
-                                    }
-                                    rowContent(for: item)
-                                }
-                            }
-                        }
+                    if store.query.isEmpty {
+                        ConnectOtherDevicesCard(store: store)
                     }
                 }
             } else {
@@ -674,6 +652,7 @@ private struct DetailPane: View {
                     || !item.text.isEmpty
                     || !store.query.isEmpty
                     || store.spotlightKey == item.key
+                    || store.revealedKeysInSection.contains(item.key)
             }
             return true
         }
@@ -701,10 +680,6 @@ private struct DetailPane: View {
                 return FormGroup(id: "\(entry.section.id)/\(group.heading ?? "")", title: headingTitle, group: group)
             }
         }
-    }
-
-    private var matchCount: Int {
-        groups.reduce(0) { $0 + $1.group.items.count }
     }
 
     private func scrollToSpotlight(using proxy: ScrollViewProxy) {
@@ -750,7 +725,7 @@ private struct SearchableSectionHeader: View {
     }
 }
 
-private extension View {
+extension View {
     @ViewBuilder
     func settingSpotlight(isSpotlit: Bool, theme: SettingsTheme) -> some View {
         self
@@ -987,6 +962,7 @@ private struct SshAgentGroupView: View {
                             .foregroundStyle(theme.secondaryText)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Re-check SSH agent socket")
                     .help("Re-check SSH agent socket")
                 }
                 .padding(.horizontal, 4)
@@ -1387,7 +1363,6 @@ private struct FontPicker: View {
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .frame(maxWidth: 220, alignment: .trailing)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(isHovered ? theme.controlFill : Color.clear)
@@ -1397,6 +1372,7 @@ private struct FontPicker: View {
                     .strokeBorder(isHovered ? theme.cardBorder : Color.clear, lineWidth: 0.75)
             )
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .frame(maxWidth: 220, alignment: .trailing)
         }
         .buttonStyle(.plain)
         .onHover { isHovered = $0 }
@@ -1832,7 +1808,23 @@ private struct TrustedURLSchemesRow: View {
             HStack(spacing: 16) {
                 RowLabel(item: item)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !store.query.isEmpty {
+                            store.selectSearchResult(item)
+                        }
+                    }
                 HStack(spacing: 8) {
+                    if !store.query.isEmpty {
+                        Button {
+                            store.selectSearchResult(item)
+                        } label: {
+                            Image(systemName: "arrow.right.circle")
+                                .foregroundStyle(theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
+                    }
                     ThemedInputField(
                         placeholder: "e.g. vscode",
                         text: $draft,
@@ -2091,7 +2083,7 @@ private struct SoundPicker: View {
             )) {
                 Text("Default").tag("default")
                 Text("None").tag("none")
-                if !known.contains(item.text) {
+                if !item.text.isEmpty && !known.contains(item.text) {
                     Text(item.text).tag(item.text)
                 }
                 if !sounds.isEmpty {

@@ -1,13 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// Settings › Remotes: Remote Hosts card with below-card "Add Host…" pill and
-/// the two-column "Connect Other Devices" card.
+/// Settings › Remotes: Remote Hosts card with below-card "Add Host…" pill.
 @MainActor
 struct RemoteHostRows: View {
     let item: SettingItem
     @ObservedObject var store: SettingsStore
-    var showConnectOtherDevices: Bool = false
     @ObservedObject private var remotes = RemoteHosts.shared
     @Environment(\.settingsTheme) private var theme
 
@@ -15,50 +13,70 @@ struct RemoteHostRows: View {
     private var readOnly: Bool { store.doc?.configReadOnly == true }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            VStack(alignment: .leading, spacing: 10) {
-                SettingsCard {
-                    if item.isOverridden {
-                        OverlayHostsNote(item: item, store: store)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 10)
-                        ThemedHairline()
-                            .padding(.leading, 14)
-                    }
-                    if hosts.isEmpty {
+        VStack(alignment: .leading, spacing: 10) {
+            SettingsCard {
+                if item.isOverridden {
+                    OverlayHostsNote(item: item, store: store)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    ThemedHairline()
+                        .padding(.leading, 14)
+                }
+                if hosts.isEmpty {
+                    HStack(spacing: 12) {
                         Text("No remote hosts configured yet. Add Host\u{2026} connects over SSH or Tailscale.")
                             .font(.system(size: 13))
                             .foregroundStyle(theme.secondaryText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 12)
-                            .frame(minHeight: 40, alignment: .leading)
-                    } else {
-                        ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
-                            if index > 0 {
-                                ThemedHairline()
-                                    .padding(.leading, 14)
+                        Spacer(minLength: 8)
+                        if !store.query.isEmpty {
+                            Button {
+                                store.selectSearchResult(item)
+                            } label: {
+                                Image(systemName: "arrow.right.circle")
+                                    .foregroundStyle(theme.accent)
                             }
-                            HostRow(host: host, remotes: remotes)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
+                            .buttonStyle(.plain)
+                            .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
                         }
                     }
-                }
-
-                HStack(spacing: 12) {
-                    if readOnly && !item.isOverridden {
-                        Text("config.toml is managed by another tool; added hosts are saved to settings.toml.")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(theme.secondaryText)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 40, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !store.query.isEmpty {
+                            store.selectSearchResult(item)
+                        }
                     }
-                    Spacer()
-                    Button("Add Host\u{2026}") { remotes.sheet = .add }
-                        .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
+                } else {
+                    ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
+                        if index > 0 {
+                            ThemedHairline()
+                                .padding(.leading, 14)
+                        }
+                        HostRow(host: host, remotes: remotes)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if !store.query.isEmpty {
+                                    store.selectSearchResult(item)
+                                }
+                            }
+                    }
                 }
             }
+            .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
 
-            if showConnectOtherDevices {
-                ConnectOtherDevicesCard(store: store, remotes: remotes)
+            HStack(spacing: 12) {
+                if readOnly && !item.isOverridden {
+                    Text("config.toml is managed by another tool; added hosts are saved to settings.toml.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(theme.secondaryText)
+                }
+                Spacer()
+                Button("Add Host\u{2026}") { remotes.sheet = .add }
+                    .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
             }
         }
     }
@@ -66,9 +84,9 @@ struct RemoteHostRows: View {
 
 /// Two-column Remotes card for pairing iOS devices and quick Tailscale / config access.
 @MainActor
-private struct ConnectOtherDevicesCard: View {
+struct ConnectOtherDevicesCard: View {
     @ObservedObject var store: SettingsStore
-    @ObservedObject var remotes: RemoteHosts
+    @ObservedObject private var remotes = RemoteHosts.shared
     @ObservedObject private var tailscale = TailscaleService.shared
     @Environment(\.settingsTheme) private var theme
 
