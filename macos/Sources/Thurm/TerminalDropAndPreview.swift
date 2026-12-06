@@ -136,6 +136,14 @@ extension TerminalView {
     }
 
     @objc func copy(_ sender: Any?) {
+        if isInCopyMode {
+            guard let state = copyModeState, state.pending == .none, state.selectionKind != nil else {
+                return
+            }
+            dispatchCopyModeKeyJSON(CopyModeKeyTranslator.charKeyEventJSON("y"))
+            return
+        }
+        clearTransientCopyPulseSpans()
         guard let text = selectedText() else { return }
         PasteboardCache.shared.writeString(text)
         triggerCopyPulse()
@@ -161,6 +169,7 @@ extension TerminalView {
     }
 
     @objc func paste(_ sender: Any?) {
+        if isInCopyMode { return }
         closeCompletion()
         SessionManager.shared.paneDidReceiveUserInteraction(pane)
         paste(from: NSPasteboard.general)
@@ -190,7 +199,7 @@ extension TerminalView {
     }
 
     func paste(from pb: NSPasteboard) {
-        if isOffline { return }
+        if isOffline || isInCopyMode { return }
         if hostTakesFiles {
             switch Self.uploadPlan(pb, pasting: true) {
             case .none: break
@@ -245,7 +254,7 @@ extension TerminalView {
     // MARK: Drag and drop
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if isOffline { return [] }
+        if isOffline || isInCopyMode { return [] }
         let pb = sender.draggingPasteboard
         if pane.isRemote {
             if hostTakesFiles {
@@ -267,7 +276,7 @@ extension TerminalView {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        if isOffline { return false }
+        if isOffline || isInCopyMode { return false }
         let pb = sender.draggingPasteboard
         if hostTakesFiles {
             switch Self.uploadPlan(pb, pasting: false) {
@@ -952,6 +961,7 @@ extension TerminalView {
     }
 
     @objc override func selectAll(_ sender: Any?) {
+        if isInCopyMode { return }
         Core.shared.send(object: ["Selection": ["pane": pane.number, "op": "SelectAll"]], host: pane.host)
     }
 
@@ -1197,6 +1207,26 @@ extension TerminalView: @preconcurrency QLPreviewPanelDataSource {
 
 extension TerminalView: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(enterCopyMode(_:)) {
+            menuItem.title = isInCopyMode ? "Exit Copy Mode" : "Enter Copy Mode"
+            return !isDetached && !isOffline
+        }
+        if isInCopyMode {
+            switch menuItem.action {
+            case #selector(paste(_:)),
+                 #selector(selectAll(_:)),
+                 #selector(insertPath(_:)),
+                 #selector(insertFiles(_:)),
+                 #selector(insertPhotos(_:)),
+                 #selector(clearScreen(_:)),
+                 #selector(clearScrollback(_:)):
+                return false
+            case #selector(copy(_:)):
+                return copyModeState?.pending == CopyModePendingKey.none && copyModeState?.selectionKind != nil
+            default:
+                break
+            }
+        }
         if menuItem.action == #selector(explainLastCommand(_:)) {
             return SessionManager.shared.config.aiExplain
         }

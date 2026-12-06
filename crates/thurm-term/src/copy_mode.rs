@@ -348,10 +348,15 @@ impl CopyKey {
             }
             Key::Char(c) => {
                 if has_ctrl {
-                    if c.is_ascii_alphabetic() && ev.mods & mods::SHIFT != 0 {
+                    let effective = if c.is_ascii() {
+                        c
+                    } else {
+                        ev.base_layout.filter(|b| b.is_ascii()).unwrap_or(c)
+                    };
+                    if effective.is_ascii_alphabetic() && ev.mods & mods::SHIFT != 0 {
                         return None;
                     }
-                    let lower = c.to_ascii_lowercase();
+                    let lower = effective.to_ascii_lowercase();
                     return if lower == '[' {
                         Some(Self::Escape)
                     } else {
@@ -3073,5 +3078,48 @@ mod tests {
         let view = t0.copy_mode_view().unwrap();
         assert_eq!(view.visible_matches.len(), 1);
         assert_eq!(view.visible_matches[0].start.row, 0);
+    }
+
+    #[test]
+    fn non_latin_ctrl_keys_fall_back_to_base_layout() {
+        let ctrl_c = KeyEvent {
+            key: Key::Char('с'), // Cyrillic es on 'c' key
+            mods: mods::CTRL,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: Some('c'),
+        };
+        assert_eq!(CopyKey::from_key_event(&ctrl_c), Some(CopyKey::Ctrl('c')));
+
+        let ctrl_u = KeyEvent {
+            key: Key::Char('г'), // Cyrillic ghe on 'u' key
+            mods: mods::CTRL,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: Some('u'),
+        };
+        assert_eq!(CopyKey::from_key_event(&ctrl_u), Some(CopyKey::Ctrl('u')));
+
+        let ctrl_esc = KeyEvent {
+            key: Key::Char('х'), // Cyrillic ha on '[' key
+            mods: mods::CTRL,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: Some('['),
+        };
+        assert_eq!(CopyKey::from_key_event(&ctrl_esc), Some(CopyKey::Escape));
+
+        let ctrl_shift_c = KeyEvent {
+            key: Key::Char('с'),
+            mods: mods::CTRL | mods::SHIFT,
+            action: KeyAction::Press,
+            text: String::new(),
+            shifted: None,
+            base_layout: Some('c'),
+        };
+        assert_eq!(CopyKey::from_key_event(&ctrl_shift_c), None);
     }
 }

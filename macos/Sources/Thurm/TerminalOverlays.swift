@@ -150,10 +150,43 @@ extension TerminalView {
             badge.frame = NSRect(x: bounds.width - 26, y: 6, width: 18, height: 18)
         }
         offlineOverlay?.frame = bounds
+        var bottomY = bounds.height - 10
+        if let pill = copyModePill, !pill.isHidden {
+            pill.refit(maxWidth: max(44, bounds.width - 24))
+            let size = pill.frame.size
+            pill.setFrameOrigin(NSPoint(x: max(10, (bounds.width - size.width) / 2), y: bottomY - size.height))
+            bottomY -= size.height + 6
+        }
         if let toast = toastView {
             let size = toast.frame.size
-            toast.setFrameOrigin(NSPoint(x: (bounds.width - size.width) / 2, y: bounds.height - size.height - 12))
+            toast.setFrameOrigin(NSPoint(x: (bounds.width - size.width) / 2, y: bottomY - size.height - 2))
         }
+    }
+
+    func updateCopyModeOverlay() {
+        guard let state = copyModeState else {
+            copyModePill?.removeFromSuperview()
+            copyModePill = nil
+            layoutOverlays()
+            return
+        }
+        let hasHeader = container.map { $0.showsHeaders || $0.isFloating(pane) } ?? false
+        let includeModeBadge = !hasHeader
+        guard let text = CopyModeStatusPresentation.bottomPillText(for: state, includeModeBadge: includeModeBadge) else {
+            copyModePill?.removeFromSuperview()
+            copyModePill = nil
+            layoutOverlays()
+            return
+        }
+        let pill = copyModePill ?? {
+            let p = CopyModeStatusPillView()
+            addSubview(p)
+            copyModePill = p
+            return p
+        }()
+        pill.isHidden = false
+        pill.update(text: text, maxWidth: max(44, bounds.width - 24))
+        layoutOverlays()
     }
 
     func setLockBadgeVisible(_ visible: Bool) {
@@ -193,6 +226,11 @@ extension TerminalView {
             offlineOverlay?.removeFromSuperview()
             offlineOverlay = nil
             return
+        }
+        if isInCopyMode {
+            exitCopyModeSession()
+        } else {
+            clearCopyModeUI()
         }
         let overlay = offlineOverlay ?? OfflineOverlay()
         overlay.message = message

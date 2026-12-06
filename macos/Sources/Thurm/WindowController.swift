@@ -1167,15 +1167,27 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     @objc func movePaneDown(_ sender: Any?) { content.movePane(.down) }
 
     @objc func showFind(_ sender: Any?) {
+        if let tv = content.focusedView, tv.isInCopyMode {
+            tv.beginCopyModeSearch(forward: true)
+            return
+        }
         content.showFindBar()
     }
 
     @objc func findNext(_ sender: Any?) {
+        if let tv = content.focusedView, tv.isInCopyMode {
+            tv.stepCopyModeSearch(forward: true)
+            return
+        }
         content.showFindBar()
         content.findBar?.findNext(sender)
     }
 
     @objc func findPrevious(_ sender: Any?) {
+        if let tv = content.focusedView, tv.isInCopyMode {
+            tv.stepCopyModeSearch(forward: false)
+            return
+        }
         content.showFindBar()
         content.findBar?.findPrevious(sender)
     }

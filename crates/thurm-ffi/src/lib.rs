@@ -25,7 +25,10 @@ use thurm_proto::{
 };
 use thurm_term::keys::{StandaloneKeyEncoder, key_mode};
 use thurm_term::vt::CompressOutcome;
-use thurm_term::{ClientView, EngineConfig, MouseOutcome, TermEvent, Terminal};
+use thurm_term::{
+    ClientView, CopyModeSnapshot, CopyOutcome, CopySelectionKind, EngineConfig, MouseOutcome,
+    PendingKey, TermEvent, Terminal,
+};
 
 pub type thurm_event_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
 pub type thurm_frame_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, pane: u64)>;
@@ -4085,15 +4088,19 @@ pub unsafe extern "C" fn thurm_mouse(
             send_checked(&c.client, Request::Mouse { pane, event });
             return;
         };
-        let had = l.term.has_selection();
-        let (outcome, bytes) = l.term.mouse(&event);
-        let copy = outcome == MouseOutcome::SelectionDone
-            && c.shared.engine.lock().cfg.terminal.copy_on_select;
-        let cleared = had && !l.term.has_selection();
-        let should_fire =
-            cleared || (outcome != MouseOutcome::None && outcome != MouseOutcome::Reported);
-        local.sync_key_state(&mut l.term);
-        (should_fire, copy.then(|| l.term.selection_text()), bytes)
+        if l.term.is_copy_mode() {
+            (false, None, Vec::new())
+        } else {
+            let had = l.term.has_selection();
+            let (outcome, bytes) = l.term.mouse(&event);
+            let copy = outcome == MouseOutcome::SelectionDone
+                && c.shared.engine.lock().cfg.terminal.copy_on_select;
+            let cleared = had && !l.term.has_selection();
+            let should_fire =
+                cleared || (outcome != MouseOutcome::None && outcome != MouseOutcome::Reported);
+            local.sync_key_state(&mut l.term);
+            (should_fire, copy.then(|| l.term.selection_text()), bytes)
+        }
     };
     if should_fire {
         fire_frame(c.on_frame, &c.ctx, pane);
@@ -4140,7 +4147,12 @@ pub unsafe extern "C" fn thurm_wheel(
                     );
                     return;
                 };
-                let bytes = l.term.wheel(lines, col, row, mods);
+                let bytes = if l.term.is_copy_mode() {
+                    l.term.scroll(thurm_proto::ScrollCmd::Lines(lines));
+                    Vec::new()
+                } else {
+                    l.term.wheel(lines, col, row, mods)
+                };
                 local.sync_key_state(&mut l.term);
                 bytes
             };
@@ -4506,6 +4518,228 @@ pub unsafe extern "C" fn thurm_image_unlock(client: *mut thurm_client, pane: u64
             locked.remove(&(pane, image));
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keyboard Copy Mode
+// ---------------------------------------------------------------------------------------------
+
+fn copy_mode_snapshot_json(snap: &CopyModeSnapshot) -> serde_json::Value {
+    let selection_kind = snap.selection_kind.map(|k| match k {
+        CopySelectionKind::Char => "char",
+        CopySelectionKind::Line => "line",
+        CopySelectionKind::Block => "block",
+    });
+    let pending = match snap.pending {
+        PendingKey::None => "none",
+        PendingKey::G => "g",
+        PendingKey::Find {
+            forward: true,
+            till: false,
+        } => "f",
+        PendingKey::Find {
+            forward: false,
+            till: false,
+        } => "F",
+        PendingKey::Find {
+            forward: true,
+            till: true,
+        } => "t",
+        PendingKey::Find {
+            forward: false,
+            till: true,
+        } => "T",
+        PendingKey::Search { forward: true } => "search_forward",
+        PendingKey::Search { forward: false } => "search_backward",
+    };
+    serde_json::json!({
+        "active": true,
+        "selection_kind": selection_kind,
+        "pending": pending,
+        "count": snap.count,
+        "search_query": snap.search_query,
+        "search_forward": snap.search_forward,
+        "match_count": snap.match_count,
+        "focused_match_index": snap.focused_match_index,
+        "cursor_row": snap.cursor.row,
+        "cursor_col": snap.cursor.col,
+        "total_rows": snap.total_rows,
+        "viewport_top_row": snap.viewport_top_row,
+        "viewport_rows": snap.viewport_rows,
+        "cols": snap.cols,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct CopyModeKeyInput {
+    key: Key,
+    #[serde(default)]
+    mods: u8,
+    #[serde(default)]
+    action: KeyAction,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    shifted: Option<char>,
+    #[serde(default)]
+    base_layout: Option<char>,
+}
+
+impl CopyModeKeyInput {
+    fn into_key_event(self) -> KeyEvent {
+        KeyEvent {
+            key: self.key,
+            mods: self.mods,
+            action: self.action,
+            text: self.text,
+            shifted: self.shifted,
+            base_layout: self.base_layout,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_copy_mode_enter(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let snap = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return std::ptr::null_mut();
+        };
+        let snap = l.term.enter_copy_mode();
+        local.sync_key_state(&mut l.term);
+        snap
+    };
+    fire_frame(c.on_frame, &c.ctx, pane);
+    into_c(copy_mode_snapshot_json(&snap).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_copy_mode_exit(client: *mut thurm_client, pane: u64) -> bool {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return false;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return false;
+    };
+    let exited = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return false;
+        };
+        let exited = l.term.exit_copy_mode();
+        if exited {
+            local.sync_key_state(&mut l.term);
+        }
+        exited
+    };
+    if exited {
+        fire_frame(c.on_frame, &c.ctx, pane);
+    }
+    exited
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_copy_mode_state(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let snap = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        l.term.copy_mode_snapshot()
+    };
+    match snap {
+        Some(s) => into_c(copy_mode_snapshot_json(&s).to_string()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+const MAX_COPY_MODE_KEY_JSON_BYTES: usize = 4096;
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_copy_mode_key(
+    client: *mut thurm_client,
+    pane: u64,
+    key_json: *const c_char,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    if key_json.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw_bytes = unsafe { CStr::from_ptr(key_json) }.to_bytes();
+    if raw_bytes.len() > MAX_COPY_MODE_KEY_JSON_BYTES {
+        return std::ptr::null_mut();
+    }
+    let Ok(raw) = std::str::from_utf8(raw_bytes) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(input) = serde_json::from_str::<CopyModeKeyInput>(raw) else {
+        return std::ptr::null_mut();
+    };
+    let ev = input.into_key_event();
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let (outcome, snap) = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return std::ptr::null_mut();
+        };
+        let outcome = l.term.copy_mode_key_event(&ev);
+        let snap = match &outcome {
+            CopyOutcome::Handled | CopyOutcome::Ignored => l.term.copy_mode_snapshot(),
+            CopyOutcome::Exit | CopyOutcome::Yank(_) => None,
+        };
+        if !matches!(outcome, CopyOutcome::Ignored) {
+            local.sync_key_state(&mut l.term);
+        }
+        (outcome, snap)
+    };
+    if !matches!(outcome, CopyOutcome::Ignored) {
+        schedule_idle_compress(&c.shared, pane, &local);
+        fire_frame(c.on_frame, &c.ctx, pane);
+    }
+    let json = match outcome {
+        CopyOutcome::Ignored => {
+            let mut obj = serde_json::json!({ "outcome": "ignored" });
+            if let Some(s) = &snap {
+                obj["snapshot"] = copy_mode_snapshot_json(s);
+            }
+            obj
+        }
+        CopyOutcome::Handled => {
+            let mut obj = serde_json::json!({ "outcome": "handled" });
+            if let Some(s) = &snap {
+                obj["snapshot"] = copy_mode_snapshot_json(s);
+            }
+            obj
+        }
+        CopyOutcome::Exit => serde_json::json!({ "outcome": "exit" }),
+        CopyOutcome::Yank(text) => serde_json::json!({
+            "outcome": "yank",
+            "yanked": text,
+        }),
+    };
+    into_c(json.to_string())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -9752,5 +9986,244 @@ mod tests {
                 Request::UndoClose,
             ] if panes == &[9, 10]
         ));
+    }
+
+    #[test]
+    fn copy_mode_ffi_lifecycle_search_yank_sgr8_null_safety_and_unlock_before_fire_frame() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+        // Null-pointer & missing-pane safety.
+        unsafe {
+            assert!(thurm_pane_copy_mode_enter(std::ptr::null_mut(), 1).is_null());
+            assert!(!thurm_pane_copy_mode_exit(std::ptr::null_mut(), 1));
+            assert!(thurm_pane_copy_mode_state(std::ptr::null_mut(), 1).is_null());
+            assert!(
+                thurm_pane_copy_mode_key(std::ptr::null_mut(), 1, c"{}".as_ptr()).is_null()
+            );
+        }
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<Request>();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                let _ = req_tx.send(env.request);
+            }
+        });
+
+        struct FrameProbe {
+            shared: std::sync::Mutex<Option<Arc<Shared>>>,
+            frames: Mutex<Vec<(PaneId, bool)>>,
+        }
+        unsafe extern "C" fn on_frame(ctx: *mut c_void, pane: u64) {
+            let probe = unsafe { &*ctx.cast::<FrameProbe>() };
+            let lock_free = probe
+                .shared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.local_entry(pane))
+                .is_some_and(|e| e.pane.try_lock().is_some());
+            probe.frames.lock().push((pane, lock_free));
+        }
+        unsafe extern "C" fn on_drop(ctx: *mut c_void) {
+            drop(unsafe { Box::from_raw(ctx.cast::<FrameProbe>()) });
+        }
+
+        let probe = Box::new(FrameProbe {
+            shared: std::sync::Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
+        });
+        let probe_ptr: *mut FrameProbe = Box::into_raw(probe);
+        let client = new_connection(None, Some(on_frame), probe_ptr.cast(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        unsafe { thurm_client_set_ctx_drop(client, Some(on_drop)) };
+
+        let c = unsafe { client_ref(client) }.unwrap();
+        unsafe {
+            *(*probe_ptr).shared.lock().unwrap() = Some(Arc::clone(&c.shared));
+        }
+
+        // Null key_json / oversized key_json / invalid JSON / unknown pane return NULL or false.
+        let oversized = std::ffi::CString::new(format!("{{\"key\":{{\"Char\":\"a\"}},\"text\":\"{}\"}}", "x".repeat(5000))).unwrap();
+        unsafe {
+            assert!(thurm_pane_copy_mode_enter(client, 99).is_null());
+            assert!(!thurm_pane_copy_mode_exit(client, 99));
+            assert!(thurm_pane_copy_mode_state(client, 99).is_null());
+            assert!(thurm_pane_copy_mode_key(client, 1, std::ptr::null()).is_null());
+            assert!(thurm_pane_copy_mode_key(client, 1, oversized.as_ptr()).is_null());
+            assert!(thurm_pane_copy_mode_key(client, 1, c"not-json".as_ptr()).is_null());
+        }
+
+        let size = PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut term = Terminal::new(size, EngineConfig::default());
+        // Enable mouse reporting mode (1000) & scrollback lines, plus SGR 8 concealed text.
+        for i in 0..8 {
+            let line = format!("hist-{i}\r\n");
+            term.advance(line.as_bytes());
+        }
+        term.advance(b"\x1b[?1000h");
+        term.advance(b"alpha \x1b[8mSECRET\x1b[28m omega\r\n");
+        term.advance(b"needle one needle two\r\n");
+        let entry = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        // Inactive state returns NULL.
+        assert!(unsafe { thurm_pane_copy_mode_state(client, 1) }.is_null());
+        assert!(!unsafe { thurm_pane_copy_mode_exit(client, 1) });
+
+        let take_json = |ptr: *mut c_char| -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { std::ffi::CStr::from_ptr(ptr) }
+                .to_str()
+                .unwrap()
+                .to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap()
+        };
+
+        // Enter Copy Mode -> snapshot active, frame fired outside LocalPane lock.
+        let enter = take_json(unsafe { thurm_pane_copy_mode_enter(client, 1) });
+        assert_eq!(enter["active"], true);
+        assert_eq!(enter["pending"], "none");
+        assert!(enter["total_rows"].as_u64().unwrap() >= 6);
+        let state = take_json(unsafe { thurm_pane_copy_mode_state(client, 1) });
+        assert_eq!(state["cursor_row"], enter["cursor_row"]);
+
+        let send_key = |json: &str| -> serde_json::Value {
+            let cs = std::ffi::CString::new(json).unwrap();
+            take_json(unsafe { thurm_pane_copy_mode_key(client, 1, cs.as_ptr()) })
+        };
+
+        // Incremental search `/needle` + Enter + `n`.
+        let r = send_key(r#"{"key":{"Char":"/"},"mods":0,"action":"Press","text":"/","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "handled");
+        assert_eq!(r["snapshot"]["pending"], "search_forward");
+        for ch in ['n', 'e', 'e', 'd', 'l', 'e'] {
+            let payload = serde_json::json!({
+                "key": {"Char": ch.to_string()},
+                "mods": 0,
+                "action": "Press",
+                "text": ch.to_string(),
+                "shifted": serde_json::Value::Null,
+                "base_layout": serde_json::Value::Null,
+            });
+            let r = send_key(&payload.to_string());
+            assert_eq!(r["outcome"], "handled");
+        }
+        let r = send_key(r#"{"key":{"Named":"Enter"},"mods":0,"action":"Press","text":"","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "handled");
+        assert_eq!(r["snapshot"]["pending"], "none");
+        assert_eq!(r["snapshot"]["search_query"], "needle");
+        assert_eq!(r["snapshot"]["match_count"], 2);
+        assert_eq!(r["snapshot"]["focused_match_index"], 0);
+
+        let r = send_key(r#"{"key":{"Char":"n"},"mods":0,"action":"Press","text":"n","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "handled");
+        assert_eq!(r["snapshot"]["focused_match_index"], 1);
+
+        // Start selection (`v`) + check `thurm_grid_lock` exposes block cursor &
+        // SELECTED / SEARCH_MATCH / SEARCH_FOCUS cell flags end-to-end.
+        let r = send_key(r#"{"key":{"Char":"v"},"mods":0,"action":"Press","text":"v","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["snapshot"]["selection_kind"], "char");
+        let top_before_wheel = r["snapshot"]["viewport_top_row"].as_u64().unwrap();
+        let mut grid_info = thurm_grid_info::default();
+        let mut cells_ptr: *const thurm_cell = std::ptr::null();
+        assert!(unsafe { thurm_grid_lock(client, 1, &mut grid_info, &mut cells_ptr) });
+        let cells = unsafe {
+            std::slice::from_raw_parts(cells_ptr, grid_info.cols as usize * grid_info.rows as usize)
+        };
+        assert_eq!(grid_info.cursor_shape, thurm_proto::CursorShape::Block as u8);
+        assert!(cells.iter().any(|c| c.flags & thurm_proto::cell_flags::SELECTED != 0));
+        assert!(cells.iter().any(|c| c.flags & thurm_proto::cell_flags::SEARCH_MATCH != 0));
+        assert!(cells.iter().any(|c| c.flags & thurm_proto::cell_flags::SEARCH_FOCUS != 0));
+        unsafe { thurm_grid_unlock(client, 1) };
+        let _ = send_key(r#"{"key":{"Named":"Escape"},"mods":0,"action":"Press","text":"","shifted":null,"base_layout":null}"#);
+
+        // Mouse and wheel while in Copy Mode: no PTY input bytes leaked, no VT selection started,
+        // and wheel scrolls the local viewport.
+        let mouse_ev = thurm_mouse_event {
+            kind: 0,
+            button: 0,
+            mods: 0,
+            clicks: 1,
+            col: 2,
+            row: 1,
+            right_half: false,
+            x: 16,
+            y: 16,
+        };
+        unsafe { thurm_mouse(client, 1, &mouse_ev) };
+        unsafe { thurm_wheel(client, 1, 2, 2, 1, 0) };
+        let after_wheel = take_json(unsafe { thurm_pane_copy_mode_state(client, 1) });
+        assert!(after_wheel["viewport_top_row"].as_u64().unwrap() < top_before_wheel);
+        assert!(req_rx.try_recv().is_err(), "mouse/wheel in Copy Mode must not send PTY input");
+
+        // Count + pending `3g`: check count and pending fields before second `g`.
+        let r = send_key(r#"{"key":{"Char":"3"},"mods":0,"action":"Press","text":"3","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["snapshot"]["count"], 3);
+        let r = send_key(r#"{"key":{"Char":"g"},"mods":0,"action":"Press","text":"g","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["snapshot"]["pending"], "g");
+        let r = send_key(r#"{"key":{"Char":"g"},"mods":0,"action":"Press","text":"g","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["snapshot"]["pending"], "none");
+
+        // Jump to line with `alpha`, select line (`V`), yank (`y`) -> blanks SGR 8 "SECRET".
+        let _ = send_key(r#"{"key":{"Char":"9"},"mods":0,"action":"Press","text":"9","shifted":null,"base_layout":null}"#);
+        let _ = send_key(r#"{"key":{"Char":"G"},"mods":1,"action":"Press","text":"G","shifted":"G","base_layout":null}"#);
+        let r = send_key(r#"{"key":{"Char":"V"},"mods":1,"action":"Press","text":"V","shifted":"V","base_layout":null}"#);
+        assert_eq!(r["snapshot"]["selection_kind"], "line");
+        let r = send_key(r#"{"key":{"Char":"y"},"mods":0,"action":"Press","text":"y","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "yank");
+        let yanked = r["yanked"].as_str().unwrap();
+        assert!(yanked.contains("alpha"), "got {yanked:?}");
+        assert!(yanked.contains("omega"), "got {yanked:?}");
+        assert!(!yanked.contains("SECRET"), "SGR 8 concealed text leaked: {yanked:?}");
+        assert!(unsafe { thurm_pane_copy_mode_state(client, 1) }.is_null());
+
+        // Re-enter and exit explicitly.
+        let _ = take_json(unsafe { thurm_pane_copy_mode_enter(client, 1) });
+        assert!(unsafe { thurm_pane_copy_mode_exit(client, 1) });
+        assert!(!unsafe { thurm_pane_copy_mode_exit(client, 1) });
+
+        // Re-enter and exit via `q`.
+        let _ = take_json(unsafe { thurm_pane_copy_mode_enter(client, 1) });
+        let r = send_key(r#"{"key":{"Char":"q"},"mods":0,"action":"Press","text":"q","shifted":null,"base_layout":null}"#);
+        assert_eq!(r["outcome"], "exit");
+        assert!(unsafe { thurm_pane_copy_mode_state(client, 1) }.is_null());
+
+        // Every fire_frame call observed `entry.pane` unlocked.
+        let frames = unsafe { &*probe_ptr }.frames.lock().clone();
+        assert!(!frames.is_empty());
+        assert!(frames.iter().all(|(p, free)| *p == 1 && *free));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
     }
 }

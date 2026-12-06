@@ -485,6 +485,8 @@ enum MainMenu {
     private static func editMenu() -> NSMenu {
         let menu = NSMenu(title: "Edit")
         menu.addItem(item("Copy", #selector(TerminalView.copy(_:)), "c", name: "copy"))
+        menu.addItem(item("Enter Copy Mode", #selector(TerminalView.enterCopyMode(_:)), "c", [.command, .shift],
+                          name: "enter_copy_mode"))
         menu.addItem(item("Paste", #selector(TerminalView.paste(_:)), "v", name: "paste"))
         menu.addItem(item("Insert Path…", #selector(TerminalView.insertPath(_:)), "p", [.command, .option],
                           name: "insert_path"))

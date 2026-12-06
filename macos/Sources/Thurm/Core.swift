@@ -940,6 +940,38 @@ final class Core {
         thurm_grid_set_smooth_scroll(c, pane.id, active)
     }
 
+    // MARK: Keyboard Copy Mode
+
+    func enterCopyMode(_ pane: PaneKey) -> CopyModeState? {
+        guard let c = clients[pane.host],
+              let raw = thurm_pane_copy_mode_enter(c, pane.id) else { return nil }
+        defer { thurm_string_free(raw) }
+        return CopyModeState(jsonString: String(cString: raw))
+    }
+
+    @discardableResult
+    func exitCopyMode(_ pane: PaneKey) -> Bool {
+        guard let c = clients[pane.host] else { return false }
+        return thurm_pane_copy_mode_exit(c, pane.id)
+    }
+
+    func copyModeState(_ pane: PaneKey) -> CopyModeState? {
+        guard let c = clients[pane.host],
+              let raw = thurm_pane_copy_mode_state(c, pane.id) else { return nil }
+        defer { thurm_string_free(raw) }
+        return CopyModeState(jsonString: String(cString: raw))
+    }
+
+    func handleCopyModeKey(_ pane: PaneKey, keyJSON: String) -> CopyModeKeyResult? {
+        guard let c = clients[pane.host] else { return nil }
+        let raw: UnsafeMutablePointer<CChar>? = keyJSON.withCString { ptr in
+            thurm_pane_copy_mode_key(c, pane.id, ptr)
+        }
+        guard let raw else { return nil }
+        defer { thurm_string_free(raw) }
+        return CopyModeKeyResult(jsonString: String(cString: raw))
+    }
+
     /// Asynchronously writes `data` to a new private file on `host` (in its daemon's runtime
     /// directory), invoking `completion` on the main actor with the remote path or an error.
     func writeTempFileAsync(

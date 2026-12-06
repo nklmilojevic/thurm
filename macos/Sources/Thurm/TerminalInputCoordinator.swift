@@ -234,6 +234,197 @@ extension TerminalView {
                              height: max(label.frame.height, rect.height))
     }
 
+    // MARK: Keyboard Copy Mode
+
+    @objc func enterCopyMode(_ sender: Any?) {
+        guard !isDetached, !isOffline else { return }
+        if isInCopyMode {
+            exitCopyModeSession()
+        } else {
+            enterCopyModeSession()
+        }
+    }
+
+    func enterCopyModeSession() {
+        guard !isDetached, !isOffline else { return }
+        if completion.isVisible {
+            closeCompletion()
+        }
+        container?.hideFindBar()
+        unmarkText()
+        inputContext?.discardMarkedText()
+        if let wc = window?.windowController as? TerminalWindowController {
+            wc.keySequenceController.focusLost()
+        }
+        guard let snap = copyModeEnterForTesting?(pane) ?? Core.shared.enterCopyMode(pane) else {
+            return
+        }
+        copyModeState = snap
+        updateCopyModeOverlay()
+        container?.refreshHeaders()
+        needsRender = true
+    }
+
+    func exitCopyModeSession() {
+        _ = copyModeExitForTesting?(pane) ?? Core.shared.exitCopyMode(pane)
+        clearCopyModeUI()
+        if !isDetached {
+            needsRender = true
+        }
+    }
+
+    func clearCopyModeUI() {
+        unmarkText()
+        inputContext?.discardMarkedText()
+        guard copyModeState != nil || copyModePill != nil else { return }
+        copyModeState = nil
+        updateCopyModeOverlay()
+        container?.refreshHeaders()
+    }
+
+    func syncCopyModeStateFromCore() {
+        let next = copyModeStateForTesting?(pane) ?? Core.shared.copyModeState(pane)
+        guard next != copyModeState else { return }
+        if !isCopyModeTextInputPending(next?.pending), hasMarkedText() {
+            unmarkText()
+            inputContext?.discardMarkedText()
+        }
+        copyModeState = next
+        updateCopyModeOverlay()
+        container?.refreshHeaders()
+    }
+
+    func beginCopyModeSearch(forward: Bool) {
+        guard isInCopyMode, copyModeState?.pending == CopyModePendingKey.none else { return }
+        dispatchCopyModeKeyJSON(CopyModeKeyTranslator.charKeyEventJSON(forward ? "/" : "?"))
+    }
+
+    func stepCopyModeSearch(forward: Bool) {
+        guard isInCopyMode, copyModeState?.pending == CopyModePendingKey.none else { return }
+        let mods: UInt8 = forward ? 0 : KeyMods.shift
+        dispatchCopyModeKeyJSON(CopyModeKeyTranslator.charKeyEventJSON(forward ? "n" : "N", mods: mods, shifted: "N"))
+    }
+
+    private func isCopyModeTextInputPending(_ pending: CopyModePendingKey?) -> Bool {
+        guard let pending else { return false }
+        switch pending {
+        case .searchForward, .searchBackward, .f, .F, .t, .T:
+            return true
+        case .none, .g:
+            return false
+        }
+    }
+
+    func dispatchCopyModeTextInput(_ text: String) {
+        for ch in text {
+            guard isInCopyMode, isCopyModeTextInputPending(copyModeState?.pending) else { break }
+            let scalars = ch.unicodeScalars
+            guard scalars.allSatisfy({ CopyModeKeyTranslator.isPrintableScalar($0.value) }) else { continue }
+            dispatchCopyModeKeyJSON(CopyModeKeyTranslator.charKeyEventJSON(ch))
+        }
+    }
+
+    func dispatchCopyModeKeyJSON(_ keyJSON: String) {
+        guard isInCopyMode else { return }
+        if let result = copyModeKeyForTesting?(pane, keyJSON) ?? Core.shared.handleCopyModeKey(pane, keyJSON: keyJSON) {
+            applyCopyModeKeyResult(result)
+        } else {
+            syncCopyModeStateFromCore()
+        }
+    }
+
+    @discardableResult
+    func handleCopyModeKeyEvent(_ event: NSEvent) -> Bool {
+        guard isInCopyMode else { return false }
+        if completion.isVisible {
+            closeCompletion()
+        }
+        guard let keyJSON = CopyModeKeyTranslator.keyEventJSON(from: event, optionAsAlt: config.optionAsAlt) else {
+            return true
+        }
+        dispatchCopyModeKeyJSON(keyJSON)
+        return true
+    }
+
+    private func handleCopyModeKeyDown(_ event: NSEvent) {
+        let flags = event.modifierFlags
+        let optionIsAlt = KeyMapping.optionActsAsAlt(event, setting: config.optionAsAlt)
+        let isNamed = KeyMapping.named[event.keyCode] != nil
+        if isCopyModeTextInputPending(copyModeState?.pending),
+           !flags.contains(.control),
+           !optionIsAlt,
+           (!isNamed || hasMarkedText()) {
+            let hadMarked = hasMarkedText()
+            keyTextAccumulator = []
+            keyCommandIssued = false
+            interpretKeyEvents([event])
+            let committed = keyTextAccumulator ?? []
+            keyTextAccumulator = nil
+
+            if !committed.isEmpty {
+                let text = committed.joined()
+                dispatchCopyModeTextInput(text)
+                if keyCommandIssued {
+                    _ = handleCopyModeKeyEvent(event)
+                }
+                return
+            }
+            if hadMarked || hasMarkedText() {
+                if keyCommandIssued && !hasMarkedText() {
+                    _ = handleCopyModeKeyEvent(event)
+                }
+                return
+            }
+        }
+        _ = handleCopyModeKeyEvent(event)
+    }
+
+    func applyCopyModeKeyResult(_ result: CopyModeKeyResult) {
+        switch result.outcome {
+        case .ignored:
+            if let snap = result.snapshot {
+                if !isCopyModeTextInputPending(snap.pending), hasMarkedText() {
+                    unmarkText()
+                    inputContext?.discardMarkedText()
+                }
+                if snap != copyModeState {
+                    copyModeState = snap
+                    updateCopyModeOverlay()
+                    container?.refreshHeaders()
+                }
+            } else {
+                clearCopyModeUI()
+                needsRender = true
+            }
+        case .handled:
+            if let snap = result.snapshot {
+                if !isCopyModeTextInputPending(snap.pending), hasMarkedText() {
+                    unmarkText()
+                    inputContext?.discardMarkedText()
+                }
+                copyModeState = snap
+                updateCopyModeOverlay()
+                container?.refreshHeaders()
+                needsRender = true
+            } else {
+                clearCopyModeUI()
+                needsRender = true
+            }
+        case .exit:
+            clearCopyModeUI()
+            needsRender = true
+        case .yank:
+            if let yanked = result.yanked, !yanked.isEmpty {
+                copyModeClipboardWriter(yanked)
+                captureTransientCopyPulseSpans(from: copyModeState)
+                copyModePulseTriggeredForTesting?()
+                triggerCopyPulse()
+            }
+            clearCopyModeUI()
+            needsRender = true
+        }
+    }
+
     // MARK: Keyboard
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -266,15 +457,23 @@ extension TerminalView {
         flushPendingFallbackTab()
         completionQuery &+= 1
         let flags = event.modifierFlags
-        if handleCompletionKey(event) { return }
         let action = event.isARepeat ? KeyActionCode.repeating : KeyActionCode.press
 
         if flags.contains(.command) {
+            if isInCopyMode {
+                _ = handleCommandFallback(event, allowLineEdit: false)
+                return
+            }
             // Not a menu shortcut: a few fallbacks, otherwise forward with the Super modifier.
             if handleCommandFallback(event) { return }
             sendKey(event, action: action, text: nil, optionIsAlt: false)
             return
         }
+        if isInCopyMode {
+            handleCopyModeKeyDown(event)
+            return
+        }
+        if handleCompletionKey(event) { return }
 
         let optionIsAlt = KeyMapping.optionActsAsAlt(event, setting: config.optionAsAlt)
         let hadMarked = hasMarkedText()
@@ -325,7 +524,7 @@ extension TerminalView {
     }
 
     override func keyUp(with event: NSEvent) {
-        if isOffline { return }
+        if isOffline || isInCopyMode { return }
         guard Self.shouldForwardKeyRelease(
             modes: snapshotModes,
             hasCommand: event.modifierFlags.contains(.command),
@@ -337,7 +536,7 @@ extension TerminalView {
 
     override func flagsChanged(with event: NSEvent) {
         updateHover(modifiers: event.modifierFlags)
-        if isOffline { return }
+        if isOffline || isInCopyMode { return }
         let flags = event.modifierFlags
         let optionIsAlt = config.optionAsAlt != .none
         let mods = KeyMapping.mods(flags, optionIsAlt: optionIsAlt)
@@ -406,12 +605,13 @@ extension TerminalView {
     }
 
     /// Command shortcuts that the menu may not match on every layout.
-    func handleCommandFallback(_ event: NSEvent) -> Bool {
+    func handleCommandFallback(_ event: NSEvent, allowLineEdit: Bool = true) -> Bool {
         if MainMenu.physicalFallback(event) { return true }
         let flags = event.modifierFlags
         // Line editing as in other macOS terminals: Cmd+Backspace deletes to its start (Ctrl+U),
         // Cmd+Left/Right go to its start/end (Ctrl+A/Ctrl+E).
-        if let text = TerminalTextInputLogic.commandLineEditSequence(
+        if allowLineEdit,
+           let text = TerminalTextInputLogic.commandLineEditSequence(
             keyCode: event.keyCode,
             hasShift: flags.contains(.shift),
             hasControl: flags.contains(.control),
@@ -456,6 +656,12 @@ extension TerminalView {
         }
         // Outside keyDown (character palette, dictation, ...): plain text.
         if isOffline { return }
+        if isInCopyMode {
+            if isCopyModeTextInputPending(copyModeState?.pending) {
+                dispatchCopyModeTextInput(text)
+            }
+            return
+        }
         if window?.firstResponder === self {
             reportFocus()
         }
@@ -567,7 +773,7 @@ extension TerminalView {
     }
 
     func sendMouse(_ event: NSEvent, kind: UInt8, button: UInt8) {
-        if isOffline { return }
+        if isOffline || isInCopyMode { return }
         let p = cellPosition(convert(event.locationInWindow, from: nil))
         let clicks = (event.type == .mouseMoved) ? 1 : max(1, event.clickCount)
         Core.shared.mouse(pane, kind: kind, button: button, mods: mouseMods(event.modifierFlags), clicks: clicks,
@@ -608,24 +814,29 @@ extension TerminalView {
                 return
             }
         }
+        if isInCopyMode {
+            pressedButton = nil
+            return
+        }
         pressedButton = MouseButtonCode.left
         sendMouse(event, kind: MouseKindCode.press, button: MouseButtonCode.left)
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard pressedButton != nil else { return }
+        guard pressedButton != nil, !isInCopyMode else { return }
         sendMouse(event, kind: MouseKindCode.move, button: MouseButtonCode.left)
     }
 
     override func mouseUp(with event: NSEvent) {
         guard pressedButton != nil else { return }
         pressedButton = nil
+        if isInCopyMode { return }
         sendMouse(event, kind: MouseKindCode.release, button: MouseButtonCode.left)
     }
 
     override func rightMouseDown(with event: NSEvent) {
         closeCompletion()
-        let reporting = (snapshotModes & TermMode.mouseAny) != 0
+        let reporting = !isInCopyMode && (snapshotModes & TermMode.mouseAny) != 0
         if reporting && !event.modifierFlags.contains(.shift) {
             rightPressReported = true
             sendMouse(event, kind: MouseKindCode.press, button: MouseButtonCode.right)
@@ -674,14 +885,17 @@ extension TerminalView {
 
     override func otherMouseDown(with event: NSEvent) {
         closeCompletion()
+        if isInCopyMode { return }
         sendMouse(event, kind: MouseKindCode.press, button: otherButton(event))
     }
 
     override func otherMouseUp(with event: NSEvent) {
+        if isInCopyMode { return }
         sendMouse(event, kind: MouseKindCode.release, button: otherButton(event))
     }
 
     override func otherMouseDragged(with event: NSEvent) {
+        if isInCopyMode { return }
         sendMouse(event, kind: MouseKindCode.move, button: otherButton(event))
     }
 
@@ -694,7 +908,7 @@ extension TerminalView {
             NSCursor.iBeam.set()
         }
         updateHover(modifiers: event.modifierFlags)
-        if (snapshotModes & TermMode.mouseMotion) != 0 {
+        if !isInCopyMode, (snapshotModes & TermMode.mouseMotion) != 0 {
             sendMouse(event, kind: MouseKindCode.move, button: MouseButtonCode.none)
         }
     }
@@ -714,8 +928,8 @@ extension TerminalView {
             hasPreciseDeltas: event.hasPreciseScrollingDeltas,
             cellHeightPoints: CGFloat(s.cellHeight) / backingScale
         )
-        let raw = (snapshotModes & TermMode.mouseAny) != 0
-        let altScreen = (snapshotModes & TermMode.altScreen) != 0
+        let raw = !isInCopyMode && (snapshotModes & TermMode.mouseAny) != 0
+        let altScreen = !isInCopyMode && (snapshotModes & TermMode.altScreen) != 0
         if !raw && !altScreen && config.smoothScroll && event.hasPreciseScrollingDeltas && renderer.snapshot.valid {
             let info = renderer.snapshot.info
             let wasActive = smoothScroll.active

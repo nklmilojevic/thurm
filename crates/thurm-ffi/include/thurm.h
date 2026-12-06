@@ -531,6 +531,36 @@ void thurm_image_unlock(thurm_client *client, thurm_pane_id pane, uint32_t image
 uint64_t thurm_image_serial(thurm_client *client, thurm_pane_id pane, uint32_t image);
 
 /* ---------------------------------------------------------------------------------------
+ * Keyboard Copy Mode.
+ * ------------------------------------------------------------------------------------- */
+
+/* Enter Vim-style keyboard Copy Mode on `pane` (or return the active snapshot if already
+ * active). Returns a JSON object:
+ *   {"active":true,"selection_kind":null|"char"|"line"|"block",
+ *    "pending":"none"|"g"|"f"|"F"|"t"|"T"|"search_forward"|"search_backward",
+ *    "count":number|null,"search_query":"...","search_forward":bool,
+ *    "match_count":number,"focused_match_index":number|null,
+ *    "cursor_row":number,"cursor_col":number,"total_rows":number,
+ *    "viewport_top_row":number,"viewport_rows":number,"cols":number}
+ * or NULL if `client` is NULL or `pane` has no local terminal state. Free with
+ * thurm_string_free(). */
+char *thurm_pane_copy_mode_enter(thurm_client *client, thurm_pane_id pane);
+
+/* Exit keyboard Copy Mode on `pane` if active. Returns true if Copy Mode was active. */
+bool thurm_pane_copy_mode_exit(thurm_client *client, thurm_pane_id pane);
+
+/* Current Copy Mode snapshot JSON for `pane` (same schema as thurm_pane_copy_mode_enter),
+ * or NULL when Copy Mode is inactive or `pane` is unavailable. Free with thurm_string_free(). */
+char *thurm_pane_copy_mode_state(thurm_client *client, thurm_pane_id pane);
+
+/* Dispatch a JSON-encoded `KeyEvent` (`{"key":{"Char":"j"}|{"Named":"Escape"},"mods":0,
+ * "action":"Press","text":"j","shifted":null,"base_layout":null}`) to `pane`'s active Copy
+ * Mode session. Returns JSON:
+ *   {"outcome":"ignored"|"handled"|"exit"|"yank","yanked":"..."?,"snapshot":{...}?}
+ * or NULL on NULL/invalid arguments. Free with thurm_string_free(). */
+char *thurm_pane_copy_mode_key(thurm_client *client, thurm_pane_id pane, const char *key_json);
+
+/* ---------------------------------------------------------------------------------------
  * Configuration.
  * ------------------------------------------------------------------------------------- */
 

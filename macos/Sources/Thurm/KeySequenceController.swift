@@ -226,6 +226,10 @@ final class KeySequenceController {
         if let tv = window.firstResponder as? TerminalView, tv.hasMarkedText() {
             return false
         }
+        if let tv = window.firstResponder as? TerminalView, tv.isInCopyMode,
+           !event.modifierFlags.contains(.command), !engine.isActive {
+            return false
+        }
 
         // Ignore key-repeat while entering/advancing a sequence prefix (repeats inside sticky
         // mode are useful for e.g. resize h/j/k/l!).

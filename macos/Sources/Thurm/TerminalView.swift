@@ -82,6 +82,7 @@ private struct RenderStateStamp: Equatable {
     let selectionCornerRadius: Float
     let copyPulseProgress: Float
     let copyPulseIntensity: Float
+    let transientPulseSpans: [CopyPulseSpan]
     let smoothResizeProgress: Float
 }
 
@@ -160,6 +161,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var keySenderForTesting: ((PaneKey, UInt32, UInt32, UInt8, UInt8, String?) -> Void)?
     var plainInputSenderForTesting: ((PaneKey, String) -> Void)?
     var completionFocusOverrideForTesting: Bool?
+    var copyModeEnterForTesting: ((PaneKey) -> CopyModeState?)?
+    var copyModeExitForTesting: ((PaneKey) -> Bool)?
+    var copyModeStateForTesting: ((PaneKey) -> CopyModeState?)?
+    var copyModeKeyForTesting: ((PaneKey, String) -> CopyModeKeyResult?)?
+    var copyModeClipboardWriter: (String) -> Void = { PasteboardCache.shared.writeString($0) }
+    var copyModePulseTriggeredForTesting: (() -> Void)?
     private static var daemonFocusSuppressionDepth = 0
     var focusSenderForTesting: ((PaneKey, Bool) -> Void)?
     var focusReportEnvOverrideForTesting: (() -> Bool)?
@@ -218,6 +225,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private var lastBlinkOn = true
     private var flashStart: CFTimeInterval = 0
     private var copyPulseStart: CFTimeInterval = 0
+    var transientCopyPulseSpans: [CopyPulseSpan] = []
+    private var transientCopyPulseGridSize: (cols: Int, rows: Int)?
     private var smoothResizeStart: CFTimeInterval = 0
     nonisolated private static let smoothResizeDuration: TimeInterval = 0.14
     /// The unfocused-split dim, eased in and out as focus moves between the panes of a tab.
@@ -230,6 +239,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private(set) var programHeaderColorDrawn: (rgb: UInt32, color: NSColor)?
 
     // Overlays & transfers.
+    var copyModeState: CopyModeState?
+    var isInCopyMode: Bool { copyModeState != nil }
+    var copyModePill: CopyModeStatusPillView?
     var lockBadge: NSImageView?
     var markedLabel: NSTextField?
     var toastView: NSView?
@@ -571,9 +583,16 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     func detach() {
         isDetached = true
         copyPulseStart = 0
+        transientCopyPulseSpans = []
+        transientCopyPulseGridSize = nil
         smoothResizeStart = 0
         renderer.clearResizeTransition()
         pendingFallbackTab = nil
+        if isInCopyMode {
+            exitCopyModeSession()
+        } else {
+            clearCopyModeUI()
+        }
         closeCompletion()
         if smoothScroll.active {
             smoothScroll.reset()
@@ -1100,10 +1119,15 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         let perfGrid = perfEnabled ? CACurrentMediaTime() : 0
         _ = Core.shared.consumeDirty(pane)
         if renderer.snapshot.update(pane: pane) { accessibilityGridChanged() }
+        if copyModeState != nil {
+            syncCopyModeStateFromCore()
+        }
         let frameNow = CACurrentMediaTime()
         let reduceMotion = reduceMotionOverrideForTesting ?? Motion.reduced
         if prevGridValid && renderer.snapshot.valid
             && (prevGridCols != renderer.snapshot.cols || prevGridRows != renderer.snapshot.rows) {
+            transientCopyPulseSpans = []
+            transientCopyPulseGridSize = nil
             let resizeDuration = reduceMotion ? 0 : Self.smoothResizeDuration * config.animationSpeed.scale
             if hasDrawn && RowReflowPlanner.shouldAnimate(oldModes: prevGridModes,
                                                           newModes: renderer.snapshot.info.modes,
@@ -1162,15 +1186,27 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             }
         }
         var copyPulseProgress: Float = -1
+        var activeTransientPulseSpans: [CopyPulseSpan] = []
         if copyPulseStart > 0 {
-            let pulseDuration = Motion.duration(TerminalRenderer.copyPulseDuration * config.animationSpeed.scale)
-            if !config.copyPulse || Motion.reduced || !hasActiveSelection || pulseDuration <= 0 {
+            let pulseDuration = reduceMotion ? 0 : TerminalRenderer.copyPulseDuration * config.animationSpeed.scale
+            if let expected = transientCopyPulseGridSize,
+               renderer.snapshot.cols != expected.cols || renderer.snapshot.rows != expected.rows {
+                transientCopyPulseSpans = []
+                transientCopyPulseGridSize = nil
+            }
+            let hasTarget = hasActiveSelection || !transientCopyPulseSpans.isEmpty
+            if !config.copyPulse || reduceMotion || !hasTarget || pulseDuration <= 0 {
                 copyPulseStart = 0
+                transientCopyPulseSpans = []
+                transientCopyPulseGridSize = nil
             } else if let p = TerminalRenderer.copyPulseProgress(elapsed: frameNow - copyPulseStart,
                                                                  duration: pulseDuration) {
                 copyPulseProgress = p
+                activeTransientPulseSpans = transientCopyPulseSpans
             } else {
                 copyPulseStart = 0
+                transientCopyPulseSpans = []
+                transientCopyPulseGridSize = nil
             }
         }
         let copyPulseIntensity: Float = copyPulseProgress >= 0 ? 1 : 0
@@ -1236,6 +1272,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             selectionCornerRadius: selectionCornerRadius,
             copyPulseProgress: copyPulseProgress,
             copyPulseIntensity: copyPulseIntensity,
+            transientPulseSpans: activeTransientPulseSpans,
             smoothResizeProgress: smoothResizeProgress
         )
         if hasDrawn, !renderer.wantsAnotherFrame, !resizeSettled, !resizeEndedNeedsRedraw, stamp == lastDrawnStamp {
@@ -1283,6 +1320,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                                   selectionCornerRadius: selectionCornerRadius,
                                   copyPulseProgress: copyPulseProgress,
                                   copyPulseIntensity: copyPulseIntensity,
+                                  transientPulseSpans: activeTransientPulseSpans,
                                   smoothResizeProgress: smoothResizeProgress,
                                   backgroundInLayer: backgroundInLayer,
                                   onSubmit: submitHandler)
@@ -1418,9 +1456,65 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         }
     }
 
+    func clearTransientCopyPulseSpans() {
+        transientCopyPulseSpans = []
+        transientCopyPulseGridSize = nil
+    }
+
+    /// Captures selected cell spans (or yanked line range for `Y`) so the copy pulse
+    /// animates cleanly even after Rust clears Copy Mode selection on yank.
+    func captureTransientCopyPulseSpans(from state: CopyModeState?) {
+        guard renderer.snapshot.valid else { return }
+        let cols = renderer.snapshot.cols
+        let rows = renderer.snapshot.rows
+        guard cols > 0, rows > 0, renderer.snapshot.cells.count == cols * rows else { return }
+        var captured: [CopyPulseSpan] = []
+        for r in 0..<rows {
+            var runStart = -1
+            for c in 0...cols {
+                let isSel: Bool
+                if c < cols {
+                    let flags = renderer.snapshot.cells[r * cols + c].flags
+                    isSel = (flags & CellFlag.selected) != 0
+                        && (flags & (CellFlag.searchFocus | CellFlag.searchMatch)) == 0
+                } else {
+                    isSel = false
+                }
+                if isSel {
+                    if runStart < 0 { runStart = c }
+                } else if runStart >= 0 {
+                    captured.append(CopyPulseSpan(row: r, startCol: runStart, endCol: c))
+                    runStart = -1
+                }
+            }
+        }
+        if captured.isEmpty, let state {
+            let vrow = state.cursorRow - state.viewportTopRow
+            if vrow >= 0, vrow < rows {
+                let startCol = max(0, min(cols - 1, state.cursorCol))
+                var lastNonBlank = startCol
+                for c in startCol..<cols {
+                    let ch = renderer.snapshot.cells[vrow * cols + c].ch
+                    if ch != 0 && ch != 0x20 {
+                        lastNonBlank = c
+                    }
+                }
+                captured.append(CopyPulseSpan(row: vrow, startCol: startCol, endCol: min(cols, lastNonBlank + 1)))
+            }
+        }
+        transientCopyPulseSpans = captured
+        transientCopyPulseGridSize = captured.isEmpty ? nil : (cols, rows)
+    }
+
     /// Brief glossy specular highlight sweep across the active selection on copy.
     func triggerCopyPulse(at now: CFTimeInterval = CACurrentMediaTime()) {
-        guard !isDetached, config.copyPulse, !Motion.reduced, hasActiveSelection else { return }
+        let reduceMotion = reduceMotionOverrideForTesting ?? Motion.reduced
+        guard !isDetached, config.copyPulse, !reduceMotion,
+              hasActiveSelection || !transientCopyPulseSpans.isEmpty else {
+            transientCopyPulseSpans = []
+            transientCopyPulseGridSize = nil
+            return
+        }
         copyPulseStart = now
         needsRender = true
         wakeLink()

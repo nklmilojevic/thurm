@@ -29,7 +29,10 @@ final class PaneHeader: NSView {
     private let dot = NSView()
     private let title = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
+    private let copyBadgeContainer = NSView()
+    private let copyBadgeLabel = NSTextField(labelWithString: "")
     private let todoButton = NSButton(title: "", target: nil, action: nil)
+    private let badgeStack = NSStackView()
     private let buttons = NSStackView()
     private var splitButtons: [NSButton] = []
     private var floatButton: NSButton?
@@ -81,6 +84,33 @@ final class PaneHeader: NSView {
         todoButton.setContentHuggingPriority(.required, for: .horizontal)
         todoButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         todoButton.isHidden = true
+        copyBadgeContainer.wantsLayer = true
+        copyBadgeContainer.layer?.cornerRadius = 9
+        copyBadgeContainer.layer?.borderWidth = 0.5
+        copyBadgeContainer.setContentHuggingPriority(.required, for: .horizontal)
+        copyBadgeContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+        copyBadgeContainer.isHidden = true
+        copyBadgeLabel.font = .monospacedSystemFont(ofSize: 10, weight: .bold)
+        copyBadgeLabel.lineBreakMode = .byTruncatingTail
+        copyBadgeLabel.maximumNumberOfLines = 1
+        copyBadgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        copyBadgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        copyBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        copyBadgeContainer.addSubview(copyBadgeLabel)
+        NSLayoutConstraint.activate([
+            copyBadgeLabel.leadingAnchor.constraint(equalTo: copyBadgeContainer.leadingAnchor, constant: 7),
+            copyBadgeLabel.trailingAnchor.constraint(equalTo: copyBadgeContainer.trailingAnchor, constant: -7),
+            copyBadgeLabel.centerYAnchor.constraint(equalTo: copyBadgeContainer.centerYAnchor),
+            copyBadgeContainer.heightAnchor.constraint(equalToConstant: 19),
+        ])
+        badgeStack.orientation = .horizontal
+        badgeStack.spacing = 6
+        badgeStack.alignment = .centerY
+        badgeStack.setContentHuggingPriority(.required, for: .horizontal)
+        badgeStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        badgeStack.addArrangedSubview(copyBadgeContainer)
+        badgeStack.addArrangedSubview(todoButton)
+        todoButton.heightAnchor.constraint(equalToConstant: 19).isActive = true
         buttons.orientation = .horizontal
         buttons.spacing = 0
         for (symbol, label, action) in [
@@ -104,7 +134,7 @@ final class PaneHeader: NSView {
             if action == #selector(toggleFloat) { floatButton = b }
             if action == #selector(minimize) { minimizeButton = b }
         }
-        for v in [icon, dot, title, statusLabel, todoButton, buttons] as [NSView] {
+        for v in [icon, dot, title, statusLabel, badgeStack, buttons] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
@@ -121,11 +151,10 @@ final class PaneHeader: NSView {
             title.centerYAnchor.constraint(equalTo: centerYAnchor),
             statusLabel.leadingAnchor.constraint(equalTo: title.trailingAnchor, constant: 8),
             statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: todoButton.leadingAnchor, constant: -6),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: todoButton.leadingAnchor, constant: -6),
-            todoButton.trailingAnchor.constraint(equalTo: buttons.leadingAnchor, constant: -6),
-            todoButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            todoButton.heightAnchor.constraint(equalToConstant: 19),
+            statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeStack.leadingAnchor, constant: -6),
+            title.trailingAnchor.constraint(lessThanOrEqualTo: badgeStack.leadingAnchor, constant: -6),
+            badgeStack.trailingAnchor.constraint(equalTo: buttons.leadingAnchor, constant: -6),
+            badgeStack.centerYAnchor.constraint(equalTo: centerYAnchor),
             buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             buttons.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
@@ -138,8 +167,12 @@ final class PaneHeader: NSView {
 
     override var isFlipped: Bool { true }
 
+    var copyBadgeTextForTesting: String? {
+        copyBadgeContainer.isHidden ? nil : copyBadgeLabel.stringValue
+    }
+
     /// Refreshes the icon, title and colors from the pane's info and the theme.
-    func update(focused: Bool) {
+    func update(focused: Bool, copyMode: CopyModeState? = nil) {
         self.focused = focused
         let cfg = SessionManager.shared.config
         let info = SessionManager.shared.panes[pane]
@@ -202,6 +235,19 @@ final class PaneHeader: NSView {
         let status = info?.agent?.status
         dot.isHidden = status == nil || status == .idle
         dot.layer?.backgroundColor = status?.color.cgColor
+        if let activeCopyMode = copyMode ?? content?.copyModeState(for: pane) {
+            let badgeText = CopyModeStatusPresentation.headerBadgeText(for: activeCopyMode)
+            if copyBadgeLabel.stringValue != badgeText {
+                copyBadgeLabel.stringValue = badgeText
+            }
+            let badgeTint = activeCopyMode.selectionKind != nil ? cfg.chrome.warning : cfg.chrome.accent
+            copyBadgeLabel.textColor = badgeTint
+            copyBadgeContainer.layer?.backgroundColor = badgeTint.withAlphaComponent(cfg.chrome.isDark ? 0.18 : 0.14).cgColor
+            copyBadgeContainer.layer?.borderColor = badgeTint.withAlphaComponent(0.35).cgColor
+            if copyBadgeContainer.isHidden { copyBadgeContainer.isHidden = false }
+        } else if !copyBadgeContainer.isHidden {
+            copyBadgeContainer.isHidden = true
+        }
         if let todo = TodoStore.shared.summary(for: pane), todo.total > 0 {
             let pillTint = todo.isAllDone ? cfg.chrome.success : (todo.active > 0 ? cfg.chrome.info : cfg.chrome.contentSecondary)
             let symbol = todo.isAllDone ? "checkmark.circle.fill" : "checklist"
