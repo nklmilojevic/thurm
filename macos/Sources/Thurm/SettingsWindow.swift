@@ -49,11 +49,13 @@ final class SettingsWindow: NSObject {
         controller.sizingOptions = []
         let w = NSWindow(contentViewController: controller)
         w.title = "Settings"
-        w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         w.isReleasedWhenClosed = false
+        w.titleVisibility = .hidden
         w.titlebarAppearsTransparent = true
-        w.setContentSize(NSSize(width: 820, height: 580))
-        w.contentMinSize = NSSize(width: 680, height: 440)
+        w.titlebarSeparatorStyle = .none
+        w.setContentSize(NSSize(width: 840, height: 600))
+        w.contentMinSize = NSSize(width: 720, height: 480)
         // A frame saved by an earlier launch wins; only a first open is centered.
         if !w.setFrameUsingName("SettingsWindow") { w.center() }
         w.setFrameAutosaveName("SettingsWindow")
@@ -69,10 +71,26 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var doc: SettingsDocument?
     @Published private(set) var theme: SettingsTheme = SettingsTheme.from(theme: .fallback)
     @Published private(set) var systemSounds: [String] = []
+    @Published private(set) var isDaemonConnected: Bool = Core.shared.isConnected
+    @Published private(set) var backStack: [String] = []
+    @Published private(set) var forwardStack: [String] = []
     /// The section shown, or `nil` while searching, so that clicking any section (even the one
     /// shown before the search) leaves the results for it.
     @Published var selectedSection: String? {
         didSet {
+            if !isApplyingHistoryNavigation, let next = selectedSection {
+                let previous = oldValue ?? sectionBeforeSearch
+                sectionBeforeSearch = nil
+                if let previous, previous != next {
+                    if backStack.last != previous {
+                        backStack.append(previous)
+                        if backStack.count > Self.maxHistoryDepth {
+                            backStack.removeFirst(backStack.count - Self.maxHistoryDepth)
+                        }
+                    }
+                    forwardStack.removeAll()
+                }
+            }
             if selectedSection != nil && !query.isEmpty { query = "" }
         }
     }
@@ -95,8 +113,11 @@ final class SettingsStore: ObservableObject {
     /// monotonic generation so re-highlighting the same key re-scrolls reliably.
     @Published private(set) var spotlightRequest: SpotlightRequest?
     var spotlightKey: String? { spotlightRequest?.key }
+    private static let maxHistoryDepth = 64
     private var sectionBeforeSearch: String?
+    private var isApplyingHistoryNavigation = false
     private nonisolated(unsafe) var spotlightWork: DispatchWorkItem?
+    private nonisolated(unsafe) var daemonObserver: NSObjectProtocol?
     private var spotlightGeneration: UInt64 = 0
     private var soundsLoaded = false
     private var soundsTask: Task<Void, Never>?
@@ -105,9 +126,85 @@ final class SettingsStore: ObservableObject {
     var onCommitForTesting: ((String, Any) -> Void)?
     weak var window: NSWindow?
 
+    init() {
+        daemonObserver = NotificationCenter.default.addObserver(
+            forName: Core.localDaemonConnectionDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isDaemonConnected = Core.shared.isConnected
+            }
+        }
+    }
+
     deinit {
         spotlightWork?.cancel()
         soundsTask?.cancel()
+        if let daemonObserver {
+            NotificationCenter.default.removeObserver(daemonObserver)
+        }
+    }
+
+    var canGoBack: Bool { !backStack.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+
+    func goBack() {
+        guard !backStack.isEmpty else { return }
+        var nextBack = backStack
+        let validIDs: Set<String>? = doc.map { Set($0.populatedSections.map(\.id)) }
+        var target: String?
+        while let candidate = nextBack.popLast() {
+            if validIDs == nil || validIDs?.contains(candidate) == true {
+                target = candidate
+                break
+            }
+        }
+        guard let target else {
+            backStack = []
+            return
+        }
+        let current = selectedSection ?? sectionBeforeSearch
+        var nextForward = forwardStack
+        if let current, current != target, validIDs == nil || validIDs?.contains(current) == true {
+            nextForward.append(current)
+        }
+        isApplyingHistoryNavigation = true
+        defer { isApplyingHistoryNavigation = false }
+        backStack = nextBack
+        forwardStack = nextForward
+        sectionBeforeSearch = nil
+        if !query.isEmpty { query = "" }
+        selectedSection = target
+    }
+
+    func goForward() {
+        guard !forwardStack.isEmpty else { return }
+        var nextForward = forwardStack
+        let validIDs: Set<String>? = doc.map { Set($0.populatedSections.map(\.id)) }
+        var target: String?
+        while let candidate = nextForward.popLast() {
+            if validIDs == nil || validIDs?.contains(candidate) == true {
+                target = candidate
+                break
+            }
+        }
+        guard let target else {
+            forwardStack = []
+            return
+        }
+        let current = selectedSection ?? sectionBeforeSearch
+        var nextBack = backStack
+        if let current, current != target, validIDs == nil || validIDs?.contains(current) == true {
+            nextBack.append(current)
+        }
+        isApplyingHistoryNavigation = true
+        defer { isApplyingHistoryNavigation = false }
+        forwardStack = nextForward
+        backStack = nextBack
+        sectionBeforeSearch = nil
+        if !query.isEmpty { query = "" }
+        selectedSection = target
     }
 
     var sections: [SettingSection] { doc?.populatedSections ?? [] }
@@ -137,6 +234,7 @@ final class SettingsStore: ObservableObject {
 
     /// Re-reads the settings from Rust and shows them again.
     func reload() {
+        isDaemonConnected = Core.shared.isConnected
         let raw = thurm_settings_json()
         let text = raw.map { String(cString: $0) } ?? ""
         if let raw { thurm_string_free(raw) }
@@ -159,7 +257,9 @@ final class SettingsStore: ObservableObject {
             return
         }
         if let id = selectedSection, ids.contains(id) { return }
+        isApplyingHistoryNavigation = true
         selectedSection = ids.first
+        isApplyingHistoryNavigation = false
     }
 
     func setting(_ key: String) -> SettingItem? {

@@ -1,6 +1,22 @@
 import AppKit
 import SwiftUI
 
+// MARK: - Window Drag Region
+
+/// Transparent AppKit region allowing window dragging from empty header/titlebar bands
+/// under `.fullSizeContentView` without hijacking clicks on controls above it.
+struct WindowDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        DragView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class DragView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+    }
+}
+
 // MARK: - Shared Themed Card & Control Primitives
 
 /// Rounded card container styled from `@Environment(\.settingsTheme)`.
@@ -21,12 +37,12 @@ struct SettingsCard<Content: View>: View {
         .padding(padding)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(theme.cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(theme.cardBorder, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(theme.cardBorder, lineWidth: 0.75)
         )
     }
 }
@@ -38,6 +54,217 @@ struct ThemedHairline: View {
         Rectangle()
             .fill(theme.rowDivider)
             .frame(height: 1)
+    }
+}
+
+/// Native borderless inline pop-up button with subtle hover pill and up/down chevron.
+struct ThemedPopupPicker<MenuContent: View>: View {
+    let title: String
+    var isMuted: Bool = false
+    @ViewBuilder let menuContent: () -> MenuContent
+
+    @Environment(\.settingsTheme) private var theme
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovered = false
+
+    var body: some View {
+        Menu {
+            menuContent()
+        } label: {
+            HStack(spacing: 5) {
+                Text(title)
+                    .font(.system(size: 13))
+                    .foregroundStyle(textColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(isEnabled ? theme.secondaryText : theme.tertiaryText)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(maxWidth: 220, alignment: .trailing)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHovered && isEnabled ? theme.controlFill : Color.clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { isHovered = $0 }
+    }
+
+    private var textColor: Color {
+        if !isEnabled { return theme.tertiaryText }
+        return isMuted ? theme.secondaryText : theme.primaryText
+    }
+}
+
+/// Sleek native capsule segmented pill control for compact 2–5 option enums.
+struct ThemedSegmentedControl: View {
+    let choices: [SettingSegmentedChoice]
+    let selectedValue: String
+    let onSelect: (String) -> Void
+
+    @Environment(\.settingsTheme) private var theme
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hoveredValue: String?
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(choices) { choice in
+                let isSelected = choice.value == selectedValue
+                let isHovered = hoveredValue == choice.value
+                Button {
+                    if choice.value != selectedValue {
+                        onSelect(choice.value)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        if let symbol = choice.symbol,
+                           NSImage(systemSymbolName: symbol, accessibilityDescription: nil) != nil {
+                            Image(systemName: symbol)
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        Text(choice.label)
+                            .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(isSelected ? theme.primaryText : (isHovered ? theme.primaryText : theme.secondaryText))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule()
+                            .fill(isSelected ? theme.sidebarSelectionFill : (isHovered ? theme.sidebarHoverFill : Color.clear))
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(isSelected ? theme.sidebarSelectionStroke : Color.clear, lineWidth: 0.75)
+                    )
+                    .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(choice.label)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+                .onHover { over in
+                    hoveredValue = over ? choice.value : (hoveredValue == choice.value ? nil : hoveredValue)
+                }
+            }
+        }
+        .padding(2.5)
+        .background(
+            Capsule()
+                .fill(theme.controlFill)
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(theme.cardBorder, lineWidth: 0.5)
+        )
+        .opacity(isEnabled ? 1 : 0.5)
+    }
+}
+
+/// Calm capsule button style for secondary actions ("Add Host…", "Pair iPhone…", etc.).
+struct ThemedPillButtonStyle: ButtonStyle {
+    enum Variant { case secondary, prominent }
+
+    var variant: Variant = .secondary
+    @Environment(\.settingsTheme) private var theme
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 12.5, weight: .medium))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .foregroundStyle(variant == .prominent ? theme.accentText : theme.primaryText)
+            .background(
+                Capsule()
+                    .fill(backgroundColor(pressed: configuration.isPressed))
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(variant == .prominent ? Color.clear : theme.cardBorder, lineWidth: 0.75)
+            )
+            .opacity(isEnabled ? 1 : 0.5)
+    }
+
+    private func backgroundColor(pressed: Bool) -> Color {
+        switch variant {
+        case .secondary:
+            return pressed ? theme.controlHoverFill : theme.controlFill
+        case .prominent:
+            return pressed ? theme.accent.opacity(0.84) : theme.accent
+        }
+    }
+}
+
+/// Native macOS-style squircle sidebar icon (22x22, 5.5pt continuous corner radius) with
+/// subtle top-to-bottom shading gradient and crisp white SF Symbol.
+struct SidebarSquircleIcon: View {
+    let sectionID: String
+    let symbol: String
+
+    private var palette: (top: Color, bottom: Color) {
+        Self.colors(for: sectionID)
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [palette.top, palette.bottom],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+            RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+            Image(systemName: symbol)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.white)
+        }
+        .frame(width: 22, height: 22)
+    }
+
+    private static func colors(for sectionID: String) -> (top: Color, bottom: Color) {
+        switch sectionID {
+        case "appearance":
+            return (Color(red: 0.56, green: 0.36, blue: 0.96), Color(red: 0.42, green: 0.22, blue: 0.86))
+        case "font":
+            return (Color(red: 0.24, green: 0.53, blue: 0.96), Color(red: 0.13, green: 0.36, blue: 0.84))
+        case "window":
+            return (Color(red: 0.44, green: 0.50, blue: 0.58), Color(red: 0.31, green: 0.37, blue: 0.45))
+        case "terminal":
+            return (Color(red: 0.16, green: 0.64, blue: 0.36), Color(red: 0.09, green: 0.47, blue: 0.25))
+        case "keys":
+            return (Color(red: 0.46, green: 0.49, blue: 0.55), Color(red: 0.33, green: 0.36, blue: 0.42))
+        case "quick_terminal":
+            return (Color(red: 0.10, green: 0.64, blue: 0.90), Color(red: 0.03, green: 0.46, blue: 0.72))
+        case "notifications":
+            return (Color(red: 0.98, green: 0.37, blue: 0.30), Color(red: 0.84, green: 0.18, blue: 0.16))
+        case "session":
+            return (Color(red: 0.10, green: 0.70, blue: 0.65), Color(red: 0.06, green: 0.49, blue: 0.46))
+        case "agents":
+            return (Color(red: 0.92, green: 0.30, blue: 0.60), Color(red: 0.74, green: 0.13, blue: 0.42))
+        case "programs":
+            return (Color(red: 0.96, green: 0.49, blue: 0.14), Color(red: 0.80, green: 0.31, blue: 0.06))
+        case "ai":
+            return (Color(red: 0.68, green: 0.36, blue: 0.96), Color(red: 0.41, green: 0.37, blue: 0.92))
+        case "plugins":
+            return (Color(red: 0.51, green: 0.28, blue: 0.92), Color(red: 0.36, green: 0.16, blue: 0.74))
+        case "remotes":
+            return (Color(red: 0.40, green: 0.42, blue: 0.94), Color(red: 0.27, green: 0.25, blue: 0.78))
+        case "security":
+            return (Color(red: 0.18, green: 0.46, blue: 0.92), Color(red: 0.12, green: 0.30, blue: 0.74))
+        case "updates":
+            return (Color(red: 0.08, green: 0.56, blue: 0.84), Color(red: 0.04, green: 0.40, blue: 0.66))
+        default:
+            return (Color(red: 0.47, green: 0.50, blue: 0.56), Color(red: 0.34, green: 0.37, blue: 0.43))
+        }
     }
 }
 
@@ -197,11 +424,12 @@ struct ThemePickerButton: View {
     let choices: [ThemeChoice]
     let onSelect: (String) -> Void
     var onChooseFile: (() -> Void)? = nil
-    var minWidth: CGFloat = 196
+    var maxWidth: CGFloat = 240
 
     @Environment(\.settingsTheme) private var theme
     @ObservedObject private var catalog = ThemeCatalog.shared
     @State private var isPresented = false
+    @State private var isHovered = false
     @State private var searchText = ""
 
     private var displayTitle: String {
@@ -220,34 +448,35 @@ struct ThemePickerButton: View {
             searchText = ""
             isPresented = true
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 7) {
                 ThemeSwatchDots(
                     swatch: catalog.swatch(for: currentName),
                     fallbackDark: currentChoice?.dark ?? theme.isDark
                 )
                 Text(displayTitle)
-                    .font(.callout)
+                    .font(.system(size: 13))
                     .foregroundStyle(theme.primaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Spacer(minLength: 4)
                 Image(systemName: "chevron.up.chevron.down")
-                    .font(.caption2.weight(.semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(theme.secondaryText)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .frame(minWidth: minWidth)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(maxWidth: maxWidth, alignment: .trailing)
             .background(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(theme.inputBackground)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHovered ? theme.controlFill : Color.clear)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .strokeBorder(theme.inputBorder, lineWidth: 1)
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isHovered ? theme.cardBorder : Color.clear, lineWidth: 0.75)
             )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
         .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
         .onAppear {
             catalog.loadSwatches(for: [currentName])
         }
@@ -434,6 +663,7 @@ private struct ThemePickerPopover: View {
 /// and reused cleanly across theme states.
 struct AppearanceThemeBanner: View {
     let activeTheme: Theme
+    var onCustomize: (() -> Void)? = nil
     @Environment(\.settingsTheme) private var theme
 
     var body: some View {
@@ -446,15 +676,37 @@ struct AppearanceThemeBanner: View {
                 }
                 Text(activeTheme.name)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(rgbColor(activeTheme.foreground).opacity(0.85))
+                    .foregroundStyle(rgbColor(activeTheme.foreground).opacity(0.88))
                     .lineLimit(1)
-                Spacer()
                 Text(activeTheme.isDark ? "Dark" : "Light")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(rgbColor(activeTheme.foreground).opacity(0.7))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1.5)
                     .background(rgbColor(activeTheme.foreground).opacity(0.1), in: Capsule())
+                Spacer()
+                if let onCustomize {
+                    Button {
+                        onCustomize()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text("Customize\u{2026}")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundStyle(rgbColor(activeTheme.foreground).opacity(0.92))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3.5)
+                        .background(rgbColor(activeTheme.foreground).opacity(0.13), in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(rgbColor(activeTheme.foreground).opacity(0.20), lineWidth: 0.75)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Customize palette, cursor, and selection colors live")
+                }
             }
 
             HStack(spacing: 6) {

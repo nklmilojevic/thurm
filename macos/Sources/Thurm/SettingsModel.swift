@@ -331,6 +331,103 @@ enum SettingGroups {
     }
 }
 
+/// Groups populated Settings sections into native System Settings sidebar clusters while preserving
+/// every section (unknown or future sections cleanly fall into the last group).
+enum SettingsSidebarGroups {
+    static let groupOrder: [[String]] = [
+        ["appearance", "font", "window"],
+        ["terminal", "keys", "quick_terminal", "notifications"],
+        ["session", "agents", "programs", "ai", "plugins"],
+        ["remotes", "security", "updates"],
+    ]
+
+    static func grouped(_ sections: [SettingSection]) -> [[SettingSection]] {
+        guard !sections.isEmpty else { return [] }
+        var byID: [String: [SettingSection]] = [:]
+        var knownIDs = Set<String>()
+        for group in groupOrder {
+            knownIDs.formUnion(group)
+        }
+        var unknown: [SettingSection] = []
+        for section in sections {
+            if knownIDs.contains(section.id) {
+                byID[section.id, default: []].append(section)
+            } else {
+                unknown.append(section)
+            }
+        }
+        var result: [[SettingSection]] = []
+        for (index, groupIDs) in groupOrder.enumerated() {
+            var bucket: [SettingSection] = []
+            for id in groupIDs {
+                if let matched = byID[id] {
+                    bucket.append(contentsOf: matched)
+                }
+            }
+            if index == groupOrder.count - 1 {
+                bucket.append(contentsOf: unknown)
+            }
+            if !bucket.isEmpty {
+                result.append(bucket)
+            }
+        }
+        return result
+    }
+}
+
+/// Compact metadata for enum settings rendered as capsule segmented pills instead of popup menus.
+struct SettingSegmentedChoice: Equatable, Identifiable {
+    let value: String
+    let label: String
+    let symbol: String?
+
+    var id: String { value }
+}
+
+enum SettingSegmentedCatalog {
+    static let supportedKeys: Set<String> = [
+        "cursor.style",
+        "window.animation_speed",
+        "window.padding_extend",
+        "session.quit",
+        "updates.channel",
+        "terminal.custom_url_schemes",
+        "window.option_as_alt",
+    ]
+
+    static func choices(for item: SettingItem) -> [SettingSegmentedChoice]? {
+        guard item.kind == .enum, supportedKeys.contains(item.key), !item.options.isEmpty else {
+            return nil
+        }
+        return item.options.map { option in
+            SettingSegmentedChoice(
+                value: option,
+                label: shortLabel(for: item.key, option: option),
+                symbol: symbol(for: item.key, option: option)
+            )
+        }
+    }
+
+    private static func shortLabel(for key: String, option: String) -> String {
+        switch (key, option) {
+        case ("window.padding_extend", "automatic"), ("window.option_as_alt", "automatic"):
+            return "Auto"
+        default:
+            return SettingText.optionTitle(option)
+        }
+    }
+
+    private static func symbol(for key: String, option: String) -> String? {
+        guard key == "cursor.style" else { return nil }
+        switch option {
+        case "block": return "square.fill"
+        case "beam": return "character.cursor.ibeam"
+        case "underline": return "underline"
+        default: return nil
+        }
+    }
+}
+
 /// The SF Symbol of each section's tile in the sidebar.
 enum SettingsSectionIcons {
     private static let symbols = [
@@ -344,6 +441,7 @@ enum SettingsSectionIcons {
         "agents": "sparkles",
         "ai": "apple.intelligence",
         "programs": "app.badge",
+        "plugins": "puzzlepiece.extension",
         "updates": "arrow.down.circle",
         "quick_terminal": "rectangle.topthird.inset.filled",
         "keys": "keyboard",

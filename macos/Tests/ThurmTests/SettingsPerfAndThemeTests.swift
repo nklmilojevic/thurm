@@ -557,4 +557,119 @@ final class SettingsPerfAndThemeTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - 10. SettingsStore Back/Forward History Navigation
+
+    func testSettingsStoreHistoryBackForwardDeduplicationAndSearchBehavior() {
+        let store = SettingsStore()
+        XCTAssertFalse(store.canGoBack)
+        XCTAssertFalse(store.canGoForward)
+
+        // First section assignment establishes baseline without pushing history.
+        store.selectedSection = "appearance"
+        XCTAssertFalse(store.canGoBack)
+        XCTAssertFalse(store.canGoForward)
+
+        // Navigating to new sections records backStack.
+        store.selectedSection = "font"
+        store.selectedSection = "window"
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+        XCTAssertEqual(store.forwardStack, [])
+        XCTAssertTrue(store.canGoBack)
+        XCTAssertFalse(store.canGoForward)
+
+        // Deduplicate consecutive same-section clicks.
+        store.selectedSection = "window"
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+
+        // Back moves to font and pushes window to forwardStack.
+        store.goBack()
+        XCTAssertEqual(store.selectedSection, "font")
+        XCTAssertEqual(store.backStack, ["appearance"])
+        XCTAssertEqual(store.forwardStack, ["window"])
+        XCTAssertTrue(store.canGoForward)
+
+        // Clicking already-selected section does not wipe forwardStack.
+        store.selectedSection = "font"
+        XCTAssertEqual(store.forwardStack, ["window"])
+
+        // Back to appearance, then forward to font.
+        store.goBack()
+        XCTAssertEqual(store.selectedSection, "appearance")
+        XCTAssertEqual(store.forwardStack, ["window", "font"])
+        XCTAssertFalse(store.canGoBack)
+
+        store.goForward()
+        XCTAssertEqual(store.selectedSection, "font")
+        XCTAssertEqual(store.backStack, ["appearance"])
+        XCTAssertEqual(store.forwardStack, ["window"])
+
+        // Navigating to a fresh section clears forwardStack.
+        store.selectedSection = "terminal"
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+        XCTAssertEqual(store.forwardStack, [])
+
+        // Search and clear restores previous section without mutating history.
+        store.query = "blink"
+        XCTAssertNil(store.selectedSection)
+        store.query = ""
+        XCTAssertEqual(store.selectedSection, "terminal")
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+        XCTAssertEqual(store.forwardStack, [])
+
+        // Selecting a different section from search records the pre-search section.
+        store.query = "tailscale"
+        XCTAssertNil(store.selectedSection)
+        store.selectedSection = "remotes"
+        XCTAssertEqual(store.query, "")
+        XCTAssertEqual(store.selectedSection, "remotes")
+        XCTAssertEqual(store.backStack, ["appearance", "font", "terminal"])
+
+        // Pressing Back while actively searching clears search and steps back.
+        store.query = "ssh"
+        XCTAssertNil(store.selectedSection)
+        store.goBack()
+        XCTAssertEqual(store.query, "")
+        XCTAssertEqual(store.selectedSection, "terminal")
+        XCTAssertEqual(store.forwardStack, ["remotes"])
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+    }
+
+    // MARK: - 11. SettingsSidebarGroups Clustering & Unknown Section Preservation
+
+    func testSettingsSidebarGroupsCoversEverySectionAndAppendsUnknownSections() {
+        XCTAssertTrue(SettingsSidebarGroups.grouped([]).isEmpty)
+
+        let allKnownIDs = [
+            "appearance", "font", "window",
+            "terminal", "keys", "quick_terminal", "notifications",
+            "session", "agents", "programs", "ai", "plugins",
+            "remotes", "security", "updates",
+        ]
+        // Shuffle input to verify grouping places every section in its cluster cleanly.
+        let shuffled = allKnownIDs.reversed().map { SettingSection(id: $0, label: $0.capitalized) }
+        let grouped = SettingsSidebarGroups.grouped(shuffled)
+
+        XCTAssertEqual(grouped.count, 4)
+        XCTAssertEqual(grouped[0].map(\.id), ["appearance", "font", "window"])
+        XCTAssertEqual(grouped[1].map(\.id), ["terminal", "keys", "quick_terminal", "notifications"])
+        XCTAssertEqual(grouped[2].map(\.id), ["session", "agents", "programs", "ai", "plugins"])
+        XCTAssertEqual(grouped[3].map(\.id), ["remotes", "security", "updates"])
+
+        let flattenedIDs = grouped.flatMap { $0 }.map(\.id)
+        XCTAssertEqual(flattenedIDs.count, allKnownIDs.count)
+        XCTAssertEqual(Set(flattenedIDs), Set(allKnownIDs))
+
+        // Unknown / future sections fall cleanly into the last group even when Group 4 is otherwise empty.
+        let partialWithUnknown = [
+            SettingSection(id: "appearance", label: "Appearance"),
+            SettingSection(id: "experimental", label: "Experimental"),
+            SettingSection(id: "future_tools", label: "Future Tools"),
+        ]
+        let partialGrouped = SettingsSidebarGroups.grouped(partialWithUnknown)
+        XCTAssertEqual(partialGrouped.map { $0.map(\.id) }, [
+            ["appearance"],
+            ["experimental", "future_tools"],
+        ])
+    }
 }

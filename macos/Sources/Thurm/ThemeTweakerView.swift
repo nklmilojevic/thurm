@@ -269,9 +269,10 @@ struct ThemeTweakerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             headerBar
+                .padding(.top, 22)
             ThemePreviewSample(theme: model.draft)
             ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 18) {
                     coreColorsSection
                     ansiPaletteSection
                 }
@@ -284,10 +285,17 @@ struct ThemeTweakerView: View {
             }
             footerBar
         }
-        .padding(18)
-        .frame(minWidth: 540, minHeight: 520)
+        .padding(.horizontal, 18)
+        .padding(.bottom, 18)
+        .padding(.top, 14)
+        .frame(minWidth: 560, minHeight: 540)
+        .background(alignment: .top) {
+            WindowDragArea()
+                .frame(height: 52)
+        }
         .background(theme.windowBackground)
         .foregroundStyle(theme.primaryText)
+        .ignoresSafeArea(.container, edges: .top)
         .onDisappear {
             model.cancelIfNeeded()
         }
@@ -297,10 +305,10 @@ struct ThemeTweakerView: View {
         HStack(spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Customize Theme")
-                    .font(.title2.weight(.semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(theme.primaryText)
                 Text("Live changes preview across open panes without writing to disk until saved.")
-                    .font(.caption)
+                    .font(.system(size: 11.5))
                     .foregroundStyle(theme.secondaryText)
             }
             Spacer()
@@ -315,18 +323,18 @@ struct ThemeTweakerView: View {
                             model.loadBaseTheme(loaded)
                         }
                     },
-                    minWidth: 190
+                    maxWidth: 220
                 )
             }
         }
     }
 
     private var coreColorsSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("CORE COLORS")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(theme.secondaryText)
-                .padding(.horizontal, 4)
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Core Colors")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+                .padding(.leading, 4)
             SettingsCard(padding: 12) {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                     ForEach(ThemeColorSlot.coreSlots) { slot in
@@ -338,11 +346,11 @@ struct ThemeTweakerView: View {
     }
 
     private var ansiPaletteSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("ANSI PALETTE (0\u{2013}15)")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(theme.secondaryText)
-                .padding(.horizontal, 4)
+        VStack(alignment: .leading, spacing: 6) {
+            Text("ANSI Palette (0\u{2013}15)")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+                .padding(.leading, 4)
             SettingsCard(padding: 12) {
                 LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     ForEach(0..<16, id: \.self) { idx in
@@ -572,10 +580,13 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
         let hosting = NSHostingController(rootView: view)
         let win = NSWindow(contentViewController: hosting)
         win.title = "Customize Theme"
-        win.styleMask = NSWindow.StyleMask([.titled, .closable, .miniaturizable, .resizable])
+        win.styleMask = NSWindow.StyleMask([.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView])
         win.isReleasedWhenClosed = false
+        win.titleVisibility = .hidden
+        win.titlebarAppearsTransparent = true
+        win.titlebarSeparatorStyle = .none
         win.delegate = self
-        win.setContentSize(NSSize(width: 580, height: 560))
+        win.setContentSize(NSSize(width: 600, height: 580))
         win.center()
         themeBox.theme.apply(to: win)
         window = win
