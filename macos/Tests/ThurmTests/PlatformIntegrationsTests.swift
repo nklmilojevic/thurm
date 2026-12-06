@@ -646,18 +646,20 @@ final class PlatformIntegrationsTests: XCTestCase {
         let fetchedMany = try await PaneEntityQuery().entities(for: (1...160).map { "local:\($0)" })
         XCTAssertEqual(fetchedMany.count, AppIntentsBridge.maxQueryResults)
 
-        // Cold-launch wait flips from false -> true before timeout.
+        // Cold-launch wait flips from false -> true deterministically after initial poll.
         AppIntentsBridge.bridge = bridge
         var becameReady = false
-        AppIntentsBridge.isSessionReady = { becameReady }
-        AppIntentsBridge.sessionWaitTimeout = .milliseconds(500)
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(30))
-            becameReady = true
+        var readyChecks = 0
+        AppIntentsBridge.isSessionReady = {
+            readyChecks += 1
+            if readyChecks >= 2 { becameReady = true }
+            return becameReady
         }
+        AppIntentsBridge.sessionWaitTimeout = .seconds(3)
         let delayedIntent = FocusPaneIntent(pane: panes[1])
         _ = try await delayedIntent.perform()
         XCTAssertTrue(becameReady)
+        XCTAssertGreaterThanOrEqual(readyChecks, 2)
         XCTAssertEqual(rec.focusedPanes.last, PaneKey("devbox", 42))
     }
 
@@ -791,13 +793,10 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertNil(localActivity.userInfo?["workspace"])
         XCTAssertEqual(localActivity.userInfo?["host"] as? String, "Studio MacBook Pro")
         XCTAssertEqual((localActivity.userInfo?["pane"] as? NSNumber)?.uint64Value, 7)
-        XCTAssertEqual(
-            localActivity.webpageURL?.absoluteString,
-            "https://thurm.sh/open?host=Studio%20MacBook%20Pro&pane=7"
-        )
+        XCTAssertNil(localActivity.webpageURL)
         XCTAssertEqual(HandoffPayload.decode(from: localActivity), localPayload)
 
-        // Remote payload never leaks remote hostname in activity title.
+        // Remote payload never leaks remote hostname in activity title or webpageURL.
         let remotePayload = try XCTUnwrap(HandoffPayload(
             host: "secret-prod-bastion",
             pane: 42
@@ -806,7 +805,7 @@ final class PlatformIntegrationsTests: XCTestCase {
         remotePayload.apply(to: remoteActivity, isLocalOrigin: false, workspaceLabel: "Ops")
         XCTAssertEqual(remoteActivity.title, "Thurm")
         XCTAssertFalse(remoteActivity.isEligibleForPublicIndexing)
-        XCTAssertEqual(remoteActivity.webpageURL?.absoluteString, "https://thurm.sh/open?host=secret-prod-bastion&pane=42")
+        XCTAssertNil(remoteActivity.webpageURL)
         XCTAssertEqual(HandoffPayload.decode(from: remoteActivity), remotePayload)
 
         // Interop with webpageURL fallbacks (HTTPS & thurm://).
@@ -890,10 +889,7 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertEqual(coordinator.currentPayload?.pane, 1)
         XCTAssertEqual(coordinator.currentActivity?.activityType, "com.thurm.view-pane")
         XCTAssertEqual(coordinator.currentActivity?.isEligibleForHandoff, true)
-        XCTAssertEqual(
-            coordinator.currentActivity?.webpageURL?.absoluteString,
-            "https://thurm.sh/open?host=Studio%20MacBook%20Pro&pane=1"
-        )
+        XCTAssertNil(coordinator.currentActivity?.webpageURL)
 
         coordinator.resignActive()
         XCTAssertEqual(coordinator.currentActivity?.isEligibleForHandoff, false)
@@ -953,11 +949,12 @@ final class PlatformIntegrationsTests: XCTestCase {
         }
         XCTAssertNil(coordinator.resolveIncomingHost(""))
 
-        // Incoming local pane with unknown id opens a local tab cleanly.
-        let localFallback = NSUserActivity(activityType: "com.thurm.view-pane")
-        localFallback.userInfo = ["host": "studio-mbp", "pane": NSNumber(value: 9999)]
-        XCTAssertTrue(coordinator.handleIncoming(localFallback))
-        XCTAssertEqual(rec.openedTabs.last?.host, localHost)
+        // Incoming local pane with unknown id fails closed without spawning a new shell.
+        let openedBefore = rec.openedTabs.count
+        let missingLocal = NSUserActivity(activityType: "com.thurm.view-pane")
+        missingLocal.userInfo = ["host": "studio-mbp", "pane": NSNumber(value: 9999)]
+        XCTAssertFalse(coordinator.handleIncoming(missingLocal))
+        XCTAssertEqual(rec.openedTabs.count, openedBefore)
 
         // Unknown remote host fails closed.
         let unknownHost = NSUserActivity(activityType: "com.thurm.view-pane")
@@ -991,7 +988,11 @@ final class PlatformIntegrationsTests: XCTestCase {
             localizedName: "Studio MacBook Pro",
             hostName: "studio-mbp.local"
         ))
-        try await Task.sleep(for: .milliseconds(30))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while (coordinator.pendingIncomingPayload != nil || rec.focusedPanes.isEmpty),
+              ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         XCTAssertNil(coordinator.pendingIncomingPayload)
         XCTAssertEqual(rec.focusedPanes, [PaneKey(localHost, 1)])
 

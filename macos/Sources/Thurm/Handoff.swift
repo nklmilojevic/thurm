@@ -28,19 +28,8 @@ struct HandoffPayload: Equatable, Sendable {
         return true
     }
 
-    static func webpageURL(host: String, pane: UInt64) -> URL? {
-        var comps = URLComponents()
-        comps.scheme = "https"
-        comps.host = "thurm.sh"
-        comps.path = "/open"
-        comps.queryItems = [
-            URLQueryItem(name: "host", value: host),
-            URLQueryItem(name: "pane", value: String(pane)),
-        ]
-        return comps.url
-    }
-
     /// Encodes into `NSUserActivity` matching `thurm-ios` (`com.thurm.view-pane`) with privacy-safe defaults.
+    /// `webpageURL` is intentionally left `nil` so non-Thurm targets never receive hostnames in URLs/history.
     func apply(to activity: NSUserActivity, isLocalOrigin: Bool = false, workspaceLabel: String? = nil) {
         activity.isEligibleForHandoff = true
         activity.isEligibleForSearch = false
@@ -59,7 +48,7 @@ struct HandoffPayload: Equatable, Sendable {
             "pane": NSNumber(value: pane),
         ]
         activity.requiredUserInfoKeys = ["host", "pane"]
-        activity.webpageURL = Self.webpageURL(host: host, pane: pane)
+        activity.webpageURL = nil
     }
 
     static func decode(from activity: NSUserActivity) -> HandoffPayload? {
@@ -387,7 +376,7 @@ final class HandoffCoordinator {
         }
 
         if targetHost == localHost {
-            return (try? bridge.openTerminal(directory: nil, host: localHost, newWindow: false, activate: true)) != nil
+            return false
         }
 
         do {

@@ -208,7 +208,7 @@ fi
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
 TOOLCHAIN_DIR="$(cd "$(dirname "$(xcrun --find swiftc)")/../.." && pwd)"
 XCODE_VER="$(xcodebuild -version 2>/dev/null | awk '/Build version/ { print $3 }' || true)"
-[[ -n "$XCODE_VER" ]] || XCODE_VER="17A0"
+[[ -n "$XCODE_VER" ]] || die "could not determine the Xcode build version from xcodebuild -version"
 xcrun appintentsmetadataprocessor \
     --output "$APP/Contents/Resources" \
     --toolchain-dir "$TOOLCHAIN_DIR" \
