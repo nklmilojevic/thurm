@@ -413,25 +413,32 @@ struct ThemeTweakerView: View {
     }
 
     private func binding(for slot: ThemeColorSlot) -> Binding<Color> {
-        Binding(
-            get: { colorFromHex(model.rgb(for: slot)) },
+        let displayP3 = theme.displayP3
+        return Binding(
+            get: { Self.colorFromHex(model.rgb(for: slot), displayP3: displayP3) },
             set: { newColor in
-                guard let srgb = NSColor(newColor).usingColorSpace(.sRGB) else { return }
-                let r = UInt32(max(0, min(255, round(srgb.redComponent * 255))))
-                let g = UInt32(max(0, min(255, round(srgb.greenComponent * 255))))
-                let b = UInt32(max(0, min(255, round(srgb.blueComponent * 255))))
-                model.setRGB((r << 16) | (g << 8) | b, for: slot)
+                guard let rgb = Self.rgbFromColor(newColor, displayP3: displayP3) else { return }
+                model.setRGB(rgb, for: slot)
             }
         )
     }
 
-    private func colorFromHex(_ rgb: UInt32) -> Color {
+    static func colorFromHex(_ rgb: UInt32, displayP3: Bool) -> Color {
         Color(
-            theme.displayP3 ? .displayP3 : .sRGB,
+            displayP3 ? .displayP3 : .sRGB,
             red: Double((rgb >> 16) & 0xFF) / 255.0,
             green: Double((rgb >> 8) & 0xFF) / 255.0,
             blue: Double(rgb & 0xFF) / 255.0
         )
+    }
+
+    static func rgbFromColor(_ color: Color, displayP3: Bool) -> UInt32? {
+        let space: NSColorSpace = displayP3 ? .displayP3 : .sRGB
+        guard let converted = NSColor(color).usingColorSpace(space) else { return nil }
+        let r = UInt32(max(0, min(255, round(converted.redComponent * 255))))
+        let g = UInt32(max(0, min(255, round(converted.greenComponent * 255))))
+        let b = UInt32(max(0, min(255, round(converted.blueComponent * 255))))
+        return (r << 16) | (g << 8) | b
     }
 }
 
@@ -492,7 +499,7 @@ private struct ThemePreviewSample: View {
     }
 }
 
-/// Hosts the live Theme Tweaker in a dedicated floating/standard window without persisting until Save.
+/// Observes `SettingsThemeBox` so `ThemeTweakerView` updates live when the active theme changes.
 @MainActor
 private struct ThemeTweakerRootView: View {
     @ObservedObject var themeBox: SettingsThemeBox
@@ -513,6 +520,7 @@ private struct ThemeTweakerRootView: View {
     }
 }
 
+/// Hosts the live Theme Tweaker in a dedicated floating/standard window without persisting until Save.
 @MainActor
 final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
     static let shared = ThemeTweakerWindowController()

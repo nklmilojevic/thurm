@@ -540,4 +540,21 @@ final class SettingsPerfAndThemeTests: XCTestCase {
         catalog.invalidate(name: name)
         XCTAssertNil(catalog.swatch(for: name))
     }
+
+    // MARK: - 9. ThemeTweaker Display-P3 & sRGB Color Round-Trip
+
+    func testThemeTweakerColorRoundTripMatchesColorSpaceWithoutDrift() {
+        let samples: [UInt32] = [0x000000, 0xFFFFFF, 0xFF3366, 0x1A8FE3, 0x22CC88, 0x7AA2F7, 0xC0CAF5]
+        for displayP3 in [false, true] {
+            for rgb in samples {
+                let swiftUIColor = ThemeTweakerView.colorFromHex(rgb, displayP3: displayP3)
+                let roundTripped = ThemeTweakerView.rgbFromColor(swiftUIColor, displayP3: displayP3)
+                XCTAssertEqual(
+                    roundTripped,
+                    rgb,
+                    "color round-trip drifted for #\(String(format: "%06x", rgb)) (displayP3=\(displayP3))"
+                )
+            }
+        }
+    }
 }

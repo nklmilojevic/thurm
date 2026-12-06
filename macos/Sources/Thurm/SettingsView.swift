@@ -57,22 +57,40 @@ private struct SettingsSidebar: View {
             ScrollView {
                 LazyVStack(spacing: 2) {
                     ForEach(store.sections) { section in
-                        SidebarSectionRow(
-                            section: section,
-                            isSelected: store.query.isEmpty && store.selectedSection == section.id,
-                            isHovered: hoveredSection == section.id,
-                            hasOverrides: store.doc?.overriddenSections.contains(section.id) == true
-                        )
+                        let isSelected = store.query.isEmpty && store.selectedSection == section.id
+                        Button {
+                            store.selectedSection = section.id
+                        } label: {
+                            SidebarSectionRow(
+                                section: section,
+                                isSelected: isSelected,
+                                isHovered: hoveredSection == section.id,
+                                hasOverrides: store.doc?.overriddenSections.contains(section.id) == true
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(section.label)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                         .onHover { over in
                             hoveredSection = over ? section.id : (hoveredSection == section.id ? nil : hoveredSection)
-                        }
-                        .onTapGesture {
-                            store.selectedSection = section.id
                         }
                     }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
+            }
+            .onMoveCommand { direction in
+                let sections = store.sections
+                guard !sections.isEmpty else { return }
+                let currentIndex = sections.firstIndex { $0.id == store.selectedSection } ?? 0
+                switch direction {
+                case .up:
+                    store.selectedSection = sections[max(0, currentIndex - 1)].id
+                case .down:
+                    store.selectedSection = sections[min(sections.count - 1, currentIndex + 1)].id
+                default:
+                    break
+                }
             }
 
             ThemedHairline()

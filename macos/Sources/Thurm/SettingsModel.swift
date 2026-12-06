@@ -191,8 +191,7 @@ struct SettingsDocument {
 
         searchIndex = decodedSettings.map { item in
             let sectionLabel = labelsById[item.section] ?? item.section
-            let haystack = "\(item.label) \(item.key) \(item.doc) \(sectionLabel)".lowercased()
-            return (item: item, haystack: haystack)
+            return (item: item, haystack: SettingsSearch.haystack(item: item, sectionLabel: sectionLabel))
         }
     }
 
@@ -211,7 +210,7 @@ struct SettingsDocument {
 
     /// The settings matching `query` (see `SettingsSearch`), grouped by section in order.
     func groups(matching query: String) -> [(section: SettingSection, items: [SettingItem])] {
-        let words = query.lowercased().components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+        let words = SettingsSearch.words(query)
         let matches: [SettingItem]
         if words.isEmpty {
             matches = settings
@@ -437,14 +436,22 @@ enum TrustedURLSchemeList {
 /// Search over settings: a query matches when each of its words appears in the setting's label,
 /// key, comment or section (case-insensitively).
 enum SettingsSearch {
+    static func words(_ query: String) -> [String] {
+        query.lowercased().components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+    }
+
+    static func haystack(item: SettingItem, sectionLabel: String) -> String {
+        [item.label, item.key, item.doc, sectionLabel]
+            .joined(separator: " ")
+            .lowercased()
+    }
+
     static func matches(_ items: [SettingItem], query: String, sectionLabel: (String) -> String) -> [SettingItem] {
-        let words = query.lowercased().components(separatedBy: .whitespaces).filter { !$0.isEmpty }
-        guard !words.isEmpty else { return items }
+        let queryWords = words(query)
+        guard !queryWords.isEmpty else { return items }
         return items.filter { item in
-            let haystack = [item.label, item.key, item.doc, sectionLabel(item.section)]
-                .joined(separator: " ")
-                .lowercased()
-            return words.allSatisfy { haystack.contains($0) }
+            let text = haystack(item: item, sectionLabel: sectionLabel(item.section))
+            return queryWords.allSatisfy { text.contains($0) }
         }
     }
 }
