@@ -138,6 +138,7 @@ final class RendererPolishTests: XCTestCase {
                             selectionCornerRadius: Float = 0,
                             copyPulseProgress: Float = -1,
                             copyPulseIntensity: Float = 0,
+                            transientPulseSpans: [CopyPulseSpan] = [],
                             displayP3: Bool = false) -> RenderParams {
         RenderParams(
             pane: .local(1),
@@ -164,6 +165,7 @@ final class RendererPolishTests: XCTestCase {
             selectionCornerRadius: selectionCornerRadius,
             copyPulseProgress: copyPulseProgress,
             copyPulseIntensity: copyPulseIntensity,
+            transientPulseSpans: transientPulseSpans,
             bandScroll: bandScroll
         )
     }
@@ -719,6 +721,126 @@ final class RendererPolishTests: XCTestCase {
         let lightPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
         XCTAssertGreaterThan(lightPix.bgra(x: vw / 2, y: ch / 2).r, 0xE0)
         XCTAssertLessThan(lightPix.bgra(x: Int(Float(vw) * 0.28), y: ch / 2).r, 0xD6)
+    }
+
+    func testTransientPulseSpansRenderWithoutSelectedCellsAndCoalesceOverlaps() throws {
+        // 1. Pure span-coalescing check: overlapping / duplicate spans on the same row must merge
+        //    identically to the canonical non-overlapping spans (no duplicate quads or split artifacts).
+        let merged = TerminalRenderer.selectionQuads(
+            spansPerRow: [
+                [(x0: 10, x1: 90), (x0: 10, x1: 90), (x0: 50, x1: 110)],
+                [(x0: 10, x1: 60), (x0: 60, x1: 100)],
+            ],
+            rowY: { Float($0) * 20 },
+            cellHeight: 20,
+            radius: 4,
+            color: SIMD4<Float>(0.5, 0.6, 0.7, 1)
+        )
+        let canonical = TerminalRenderer.selectionQuads(
+            spansPerRow: [
+                [(x0: 10, x1: 110)],
+                [(x0: 10, x1: 100)],
+            ],
+            rowY: { Float($0) * 20 },
+            cellHeight: 20,
+            radius: 4,
+            color: SIMD4<Float>(0.5, 0.6, 0.7, 1)
+        )
+        XCTAssertEqual(merged.quads.count, canonical.quads.count,
+                       "overlapping and adjacent spans per row must coalesce without duplicate quads")
+        XCTAssertEqual(merged.bounds, canonical.bounds)
+        for (a, b) in zip(merged.quads, canonical.quads) {
+            XCTAssertEqual(a.rect, b.rect)
+            XCTAssertEqual(a.uv, b.uv)
+            XCTAssertEqual(a.kind, b.kind)
+            XCTAssertEqual(a.pad0, b.pad0)
+        }
+
+        // 2. Real Metal GPU check: transientPulseSpans must render selection/pulse pixels even when
+        //    zero cells carry CellFlag.selected (e.g. after clearSelection() or Copy Mode yank).
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer()
+        let layer = PolishMetalLayer()
+        layer.device = ctx.device
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let cols = 12
+        let rows = 2
+        let vw = cw * cols
+        let vh = ch * rows
+        layer.drawableSize = CGSize(width: vw, height: vh)
+
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(rows)
+        info.foreground = 0x111111
+        info.background = 0xFFFFFF
+        info.selection_bg = 0x8098B8
+        info.selection_fg = 0x111111
+
+        // Baseline: unselected cells with no transientPulseSpans -> pure white background.
+        let unselectedCells = (0..<(cols * rows)).map { _ in
+            makeCell(fg: 0x111111, bg: 0xFFFFFF, flags: CellFlag.defaultBackground)
+        }
+        renderer.snapshot.applyTestFrame(info: info, cells: unselectedCells)
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(
+            shaper: shaper, vw: vw, vh: vh,
+            selectionCornerRadius: 6,
+            copyPulseProgress: -1,
+            copyPulseIntensity: 0
+        )))
+        let baselinePix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        let baseCenter = baselinePix.bgra(x: vw / 2, y: ch / 2)
+        XCTAssertEqual(baseCenter.r, 0xFF)
+        XCTAssertEqual(baseCenter.g, 0xFF)
+        XCTAssertEqual(baseCenter.b, 0xFF)
+
+        // With transientPulseSpans and ZERO selected cells -> pulse quad must render!
+        let spans = [CopyPulseSpan(row: 0, startCol: 0, endCol: cols)]
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(
+            shaper: shaper, vw: vw, vh: vh,
+            selectionCornerRadius: 6,
+            copyPulseProgress: 0.5,
+            copyPulseIntensity: 1.0,
+            transientPulseSpans: spans
+        )))
+        let transientPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        let transientCenter = transientPix.bgra(x: vw / 2, y: ch / 2)
+        XCTAssertLessThan(transientCenter.r, 0xF0, "transient copy pulse must render selection/shimmer even when CellFlag.selected is cleared")
+
+        // With BOTH CellFlag.selected AND identical transientPulseSpans -> rendered pixel must match
+        // single-quad selection+pulse (no double-drawn darkening/alpha stacking).
+        info.generation &+= 1
+        info.dirty_rows = UInt64.max
+        let selectedRow0Cells = (0..<(cols * rows)).map { idx in
+            let row = idx / cols
+            let flags = CellFlag.defaultBackground | (row == 0 ? CellFlag.selected : 0)
+            return makeCell(fg: 0x111111, bg: 0xFFFFFF, flags: flags)
+        }
+        renderer.snapshot.applyTestFrame(info: info, cells: selectedRow0Cells)
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(
+            shaper: shaper, vw: vw, vh: vh,
+            selectionCornerRadius: 6,
+            copyPulseProgress: 0.5,
+            copyPulseIntensity: 1.0,
+            transientPulseSpans: []
+        )))
+        let selectedOnlyPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(
+            shaper: shaper, vw: vw, vh: vh,
+            selectionCornerRadius: 6,
+            copyPulseProgress: 0.5,
+            copyPulseIntensity: 1.0,
+            transientPulseSpans: spans
+        )))
+        let overlappedPix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        let p1 = overlappedPix.bgra(x: vw / 2, y: ch / 2)
+        let p2 = selectedOnlyPix.bgra(x: vw / 2, y: ch / 2)
+        XCTAssertEqual(p1.r, p2.r, "overlapping CellFlag.selected and transientPulseSpans must coalesce into a single quad")
+        XCTAssertEqual(p1.g, p2.g)
+        XCTAssertEqual(p1.b, p2.b)
+        XCTAssertEqual(p1.a, p2.a)
     }
 
     func testLinearBlendingLightAndDarkPolarityAndP3Weights() throws {
