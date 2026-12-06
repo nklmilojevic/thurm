@@ -1061,6 +1061,18 @@ extension SessionManager {
             view.setOffline(nil)
             view.resubscribe()
         }
+        for t in liveTabs {
+            for pane in t.content.chatPanes where pane.host == host {
+                AgentStreamStore.shared.subscribe(pane)
+            }
+        }
+        for ws in workspaces where !isShown(ws) {
+            for tab in ws.cachedTabs ?? [] {
+                for pane in tab.content.chatPanes where pane.host == host {
+                    AgentStreamStore.shared.subscribe(pane)
+                }
+            }
+        }
         // Panes the layout doesn't know about: new tabs in the host's workspace.
         var known = Set(liveTabs.flatMap { $0.content.paneIds })
         known.formUnion(workspaces.flatMap { $0.hiddenTabs.flatMap { $0.panes } })
@@ -1779,6 +1791,7 @@ final class RemoteHosts: ObservableObject {
     func remove(_ host: HostId, done: @escaping @MainActor @Sendable (String?) -> Void) {
         edit(["op": "remove", "name": host]) { error in
             if error == nil {
+                AgentMediaLoader.shared.purgeHost(host)
                 self.reports[host] = nil
                 self.busy[host] = nil
                 if self.sheet == .details(host) { self.sheet = nil }

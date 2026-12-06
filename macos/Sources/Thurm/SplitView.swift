@@ -1168,8 +1168,12 @@ final class TabContentView: NSView {
                 restack()
             }
             if !alreadyActive {
+                SessionManager.shared.paneDidReceiveUserInteraction(pane)
+                AgentStreamStore.shared.subscribe(pane)
                 layoutPanes()
                 refreshHeaders()
+            } else if userInitiated {
+                SessionManager.shared.paneDidReceiveUserInteraction(pane)
             }
             if pane == focusedPane, let responder = activeResponder(for: pane) {
                 window?.makeFirstResponder(responder)
@@ -1223,6 +1227,7 @@ final class TabContentView: NSView {
         if clearExplicit {
             explicitTerminalPanes.remove(pane)
         }
+        AgentStreamStore.shared.unsubscribe(pane)
         if let ctrl = chatControllers.removeValue(forKey: pane) {
             ctrl.teardown()
             ctrl.view.removeFromSuperview()

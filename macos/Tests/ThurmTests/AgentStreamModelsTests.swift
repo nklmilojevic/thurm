@@ -403,4 +403,118 @@ final class AgentStreamModelsTests: XCTestCase {
             XCTFail("Unexpected error: \(error)")
         }
     }
+
+    func testAgentMediaRefVersionKeyIsDeterministicAndSensitiveToMetadata() {
+        let a = AgentMediaRef.path(id: "id-1", path: "/tmp/out/plot.png", cwd: "/repo", mime: "image/png", alt: "plot")
+        let b = AgentMediaRef.path(id: "id-1", path: "/tmp/out/plot.png", cwd: "/repo", mime: "image/png", alt: "different-alt")
+        XCTAssertEqual(a.versionKey, b.versionKey)
+        XCTAssertEqual(
+            a.versionKey,
+            "path:id-1:image/png:\(AgentMediaRef.deterministicDigest("/repo\n/tmp/out/plot.png"))"
+        )
+
+        let diffPath = AgentMediaRef.path(id: "id-1", path: "/tmp/out/other.png", cwd: "/repo", mime: "image/png", alt: nil)
+        let diffCwd = AgentMediaRef.path(id: "id-1", path: "/tmp/out/plot.png", cwd: "/other-repo", mime: "image/png", alt: nil)
+        XCTAssertNotEqual(a.versionKey, diffPath.versionKey)
+        XCTAssertNotEqual(a.versionKey, diffCwd.versionKey)
+    }
+
+    func testMediaLoaderCancellingOneWaiterDoesNotAbortSharedFetch() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-media-waiters-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let loader = AgentMediaLoader(cacheRoot: tempRoot)
+
+        let img = NSImage(size: NSSize(width: 8, height: 8))
+        img.lockFocus(); NSColor.systemTeal.setFill(); NSRect(x: 0, y: 0, width: 8, height: 8).fill(); img.unlockFocus()
+        let pngData = try XCTUnwrap(img.tiffRepresentation.flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) })
+
+        let media = AgentMediaRef.inline(
+            id: "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+            mime: "image/png",
+            width: 8,
+            height: 8,
+            byteLen: UInt64(pngData.count),
+            alt: nil
+        )
+        let scope = AgentMediaLoader.Scope(hostId: "host-a", daemonIdOrEpoch: "d1", paneId: 7, media: media)
+
+        final class Gate: @unchecked Sendable {
+            private let lock = NSLock()
+            var fetchCalls = 0
+            private var releaseCont: CheckedContinuation<Void, Never>?
+            private var arrivedCont: CheckedContinuation<Void, Never>?
+            private var started = false
+            private var released = false
+
+            func waitUntilStarted() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    if started {
+                        lock.unlock()
+                        cont.resume()
+                    } else {
+                        arrivedCont = cont
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func awaitRelease() async {
+                await withCheckedContinuation { cont in
+                    lock.lock()
+                    fetchCalls += 1
+                    started = true
+                    let a = arrivedCont
+                    arrivedCont = nil
+                    if released {
+                        lock.unlock()
+                        a?.resume()
+                        cont.resume()
+                    } else {
+                        releaseCont = cont
+                        lock.unlock()
+                        a?.resume()
+                    }
+                }
+            }
+
+            func release() {
+                lock.lock()
+                released = true
+                let r = releaseCont
+                releaseCont = nil
+                lock.unlock()
+                r?.resume()
+            }
+        }
+
+        let gate = Gate()
+        let fetcher: AgentMediaLoader.FetchHandler = { _, _ in
+            await gate.awaitRelease()
+            try Task.checkCancellation()
+            return ("image/png", pngData)
+        }
+
+        let waiter1 = Task {
+            try await loader.loadOriginalData(scope: scope, fetcher: fetcher)
+        }
+        let waiter2 = Task {
+            try await loader.loadOriginalData(scope: scope, fetcher: fetcher)
+        }
+
+        await gate.waitUntilStarted()
+        waiter1.cancel()
+        do {
+            _ = try await waiter1.value
+            XCTFail("Cancelled waiter1 should throw CancellationError")
+        } catch is CancellationError {
+            // Expected
+        }
+
+        gate.release()
+        let loaded = try await waiter2.value
+        XCTAssertEqual(loaded.data, pngData)
+        XCTAssertEqual(gate.fetchCalls, 1)
+    }
 }

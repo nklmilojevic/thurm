@@ -226,7 +226,10 @@ final class AgentStreamStore: ObservableObject {
         let reqName = useV2 ? "SubscribeAgentV2" : "SubscribeAgent"
         let epoch = connectionEpoch(pane.host)
         requestAsync([reqName: ["pane": pane.number, "limit": NSNumber(value: limit)]], pane.host, Core.mainThreadTimeout) { [weak self] resp in
-            guard let self else { return }
+            guard let self else {
+                s.isLoading = false
+                return
+            }
             guard self.subscribedPanes.contains(pane), self.connectionEpoch(pane.host) == epoch else {
                 s.isLoading = false
                 return
@@ -267,7 +270,10 @@ final class AgentStreamStore: ObservableObject {
             pane.host,
             Core.mainThreadTimeout
         ) { [weak self] resp in
-            guard let self else { return }
+            guard let self else {
+                s.isLoadingOlder = false
+                return
+            }
             guard self.subscribedPanes.contains(pane), self.connectionEpoch(pane.host) == epoch else {
                 s.isLoadingOlder = false
                 return
@@ -484,7 +490,10 @@ final class AgentStreamStore: ObservableObject {
         let epoch = connectionEpoch(pane.host)
 
         materializeAttachments(pane: pane, attachments: attachments) { [weak self] resolvedResult in
-            guard let self else { return }
+            guard let self else {
+                completion(.failure(AgentStoreError(message: "Cancelled")))
+                return
+            }
             guard self.connectionEpoch(pane.host) == epoch, self.isConnected(pane.host) else {
                 self.sendingPanes.remove(pane)
                 completion(.failure(AgentStoreError(message: "\(pane.host) disconnected")))
@@ -506,7 +515,10 @@ final class AgentStreamStore: ObservableObject {
                     pane.host,
                     15
                 ) { [weak self] resp in
-                    guard let self else { return }
+                    guard let self else {
+                        completion(.failure(AgentStoreError(message: "Cancelled")))
+                        return
+                    }
                     self.sendingPanes.remove(pane)
                     if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
                         completion(.failure(AgentStoreError(message: err)))
@@ -528,12 +540,10 @@ final class AgentStreamStore: ObservableObject {
 
     nonisolated static func composePromptText(text: String, attachmentPaths: [String]) -> String {
         guard !attachmentPaths.isEmpty else { return text }
-        let formattedPaths = attachmentPaths.map { path -> String in
-            if path.contains(where: { $0.isWhitespace || $0 == "\"" }) {
-                return TerminalTextInputLogic.shellEscape(path) ?? path
-            }
-            return path
+        let formattedPaths = attachmentPaths.compactMap { path -> String? in
+            TerminalTextInputLogic.shellEscape(path)
         }
+        guard !formattedPaths.isEmpty else { return text }
         let header = formattedPaths.joined(separator: "\n")
         return text.isEmpty ? header : "\(header)\n\n\(text)"
     }
@@ -552,6 +562,12 @@ final class AgentStreamStore: ObservableObject {
                 var paths: [String] = []
                 for item in attachments {
                     if let url = item.localURL {
+                        guard await MainActor.run(body: { TerminalTextInputLogic.shellEscape(url.path) != nil }) else {
+                            await MainActor.run {
+                                completion(.failure(AgentStoreError(message: "Attachment path contains unsafe control characters.")))
+                            }
+                            return
+                        }
                         paths.append(url.path)
                     } else if let data = item.imageData {
                         guard let url = Self.writePrivateDropImage(data: data, filename: item.filename) else {
@@ -625,8 +641,9 @@ final class AgentStreamStore: ObservableObject {
                 completion(.failure(AgentStoreError(message: "Upload failed for \(item.name): \(error)")))
                 return
             }
-            guard let remotePath = written.path else {
-                completion(.failure(AgentStoreError(message: "Upload returned no path for \(item.name)")))
+            guard let remotePath = written.path,
+                  TerminalTextInputLogic.shellEscape(remotePath) != nil else {
+                completion(.failure(AgentStoreError(message: "Upload returned invalid path for \(item.name)")))
                 return
             }
             self.uploadTempPayloads(
@@ -696,12 +713,14 @@ final class AgentStreamStore: ObservableObject {
         let readChunked = self.readAgentMediaAll
 
         return { paneId, media in
-            if supportsMediaRPC {
+            let isSynthesizedFallback = media.mediaID.hasPrefix("md-") || media.mediaID.hasPrefix("v1-")
+            if supportsMediaRPC && !isSynthesizedFallback && AgentMediaPolicy.isValidMediaID(media.mediaID) {
                 do {
                     return try await readChunked(host, paneId, media.mediaID)
                 } catch {
-                    // Fall through to local safe open only for local `.path` references when RPC isn't registered.
-                    if isRemote || media.filePath == nil {
+                    let canFallbackLocal = !isRemote && media.filePath != nil
+                    let canFallbackRemote = isRemote && supportsTransfer && media.filePath != nil
+                    if !canFallbackLocal && !canFallbackRemote {
                         throw error
                     }
                 }

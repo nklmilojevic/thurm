@@ -1,4 +1,5 @@
 import Combine
+import CryptoKit
 import Foundation
 import os
 
@@ -352,13 +353,52 @@ enum AgentMediaRef: Equatable, Hashable, Sendable, Identifiable {
         return "image-\(mediaID.prefix(8))"
     }
 
-    /// Version fingerprint for disk/thumbnail cache invalidation when media metadata changes.
+    /// Deterministic SHA-256 hex digest helper (shared between macOS and iOS cache/ID logic).
+    static func deterministicDigest(_ material: String) -> String {
+        let digest = SHA256.hash(data: Data(material.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Matches a markdown image `![alt](source)` target against daemon-provided `attachments`,
+    /// mirroring `AgentMarkdownImageBlockView` so V2 `ReadAgentMedia` IDs resolve cleanly.
+    static func matchingAttachment(forMarkdownSource source: String, in attachments: [AgentMediaRef]) -> AgentMediaRef? {
+        let normalizedSource = ImageReferenceExtractor.normalizedLocalPath(source) ?? source
+        let sourceName = (normalizedSource as NSString).lastPathComponent
+        if let exact = attachments.first(where: { ref in
+            guard let path = ref.filePath else { return false }
+            return path == normalizedSource || path == source
+        }) {
+            return exact
+        }
+        guard !sourceName.isEmpty else { return nil }
+        return attachments.first { ref in
+            guard let path = ref.filePath else { return false }
+            return (path as NSString).lastPathComponent == sourceName
+        }
+    }
+
+    /// Returns wire `attachments` not already represented by a markdown `.image` block.
+    static func unmatchedAttachments(notReferencedIn sources: [String], from attachments: [AgentMediaRef]) -> [AgentMediaRef] {
+        guard !attachments.isEmpty else { return [] }
+        let referencedSources = sources.map { ImageReferenceExtractor.normalizedLocalPath($0) ?? $0 }
+        guard !referencedSources.isEmpty else { return attachments }
+        return attachments.filter { ref in
+            guard let path = ref.filePath else { return true }
+            let fileName = (path as NSString).lastPathComponent
+            let isMatched = referencedSources.contains { src in
+                src == path || (!fileName.isEmpty && (src as NSString).lastPathComponent == fileName)
+            }
+            return !isMatched
+        }
+    }
+
+    /// Deterministic version fingerprint for disk/thumbnail cache invalidation when media metadata changes.
     var versionKey: String {
         switch self {
         case .inline(let id, let mime, let w, let h, let byteLen, _):
             return "inline:\(id):\(mime):\(w ?? 0)x\(h ?? 0):\(byteLen)"
-        case .path(let id, let path, _, let mime, _):
-            return "path:\(id):\(mime ?? ""):\(path.hashValue)"
+        case .path(let id, let path, let cwd, let mime, _):
+            return "path:\(id):\(mime ?? ""):\(Self.deterministicDigest("\(cwd ?? "")\n\(path)"))"
         }
     }
 

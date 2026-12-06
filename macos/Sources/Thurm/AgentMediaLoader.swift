@@ -137,6 +137,19 @@ final class AgentMediaLoader: @unchecked Sendable {
         let cacheDigest: String
     }
 
+    private final class FetchWaiter: @unchecked Sendable {
+        let id = UUID()
+        var cont: CheckedContinuation<LoadedMedia, Error>?
+        var cancelled = false
+        var attached = false
+    }
+
+    private struct InFlightEntry: Sendable {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: FetchWaiter] = [:]
+    }
+
     private struct DiskEntry: Sendable {
         let url: URL
         let hostDirName: String
@@ -146,7 +159,7 @@ final class AgentMediaLoader: @unchecked Sendable {
 
     private struct State: Sendable {
         var memoryCache: MemoryCache
-        var inFlightFetches: [InFlightKey: Task<LoadedMedia, Error>] = [:]
+        var inFlightFetches: [InFlightKey: InFlightEntry] = [:]
         var diskInitialized = false
         var diskEntries: [String: DiskEntry] = [:]
         var diskTotalBytes: Int64 = 0
@@ -251,62 +264,146 @@ final class AgentMediaLoader: @unchecked Sendable {
         try Task.checkCancellation()
 
         // 2. Deduplicate concurrent remote fetches within the same (host, pane, digest).
+        // Each caller tracks its own waiter continuation so cancelling one view cancels the
+        // underlying fetch ONLY when the last waiter leaves.
         let inFlightKey = InFlightKey(hostId: scope.hostId, paneId: scope.paneId, cacheDigest: digest)
-        let task: Task<LoadedMedia, Error> = stateLock.withLock { state in
-            if let existing = state.inFlightFetches[inFlightKey] {
-                return existing
-            }
-            let newTask = Task<LoadedMedia, Error>(priority: .userInitiated) { [weak self] in
-                guard let self else { throw AgentMediaError.cancelled }
-                let fetched = try await fetcher(scope.paneId, scope.media)
-                try Task.checkCancellation()
-                let resolvedMime = try Self.validateRasterPayload(
-                    fetched.data,
-                    declaredMime: fetched.mime ?? scope.media.mimeType
-                )
-                let diskURL = try await self.writeDiskCache(
-                    data: fetched.data,
-                    hostDirName: hostDir,
-                    digest: digest,
-                    mimeType: resolvedMime
-                )
-                return LoadedMedia(data: fetched.data, mimeType: resolvedMime, diskURL: diskURL)
-            }
-            state.inFlightFetches[inFlightKey] = newTask
-            return newTask
-        }
-
-        defer {
-            _ = stateLock.withLock { state in
-                state.inFlightFetches.removeValue(forKey: inFlightKey)
-            }
-        }
+        let waiter = FetchWaiter()
 
         return try await withTaskCancellationHandler {
-            try await task.value
+            try await withCheckedThrowingContinuation { cont in
+                let resumeCancelledNow: Bool = stateLock.withLock { state in
+                    if waiter.cancelled {
+                        return true
+                    }
+                    waiter.cont = cont
+                    waiter.attached = true
+                    if var existing = state.inFlightFetches[inFlightKey] {
+                        existing.waiters[waiter.id] = waiter
+                        state.inFlightFetches[inFlightKey] = existing
+                        return false
+                    }
+                    let entryID = UUID()
+                    let newTask = Task<Void, Never>(priority: .userInitiated) { [weak self] in
+                        let outcome: Result<LoadedMedia, Error>
+                        do {
+                            guard let self else { throw AgentMediaError.cancelled }
+                            let fetched = try await fetcher(scope.paneId, scope.media)
+                            try Task.checkCancellation()
+                            let resolvedMime = try Self.validateRasterPayload(
+                                fetched.data,
+                                declaredMime: fetched.mime ?? scope.media.mimeType
+                            )
+                            let diskURL = try await self.writeDiskCache(
+                                data: fetched.data,
+                                hostDirName: hostDir,
+                                digest: digest,
+                                mimeType: resolvedMime
+                            )
+                            outcome = .success(LoadedMedia(data: fetched.data, mimeType: resolvedMime, diskURL: diskURL))
+                        } catch {
+                            outcome = .failure(error)
+                        }
+                        self?.finishInFlightFetch(key: inFlightKey, entryID: entryID, result: outcome)
+                    }
+                    state.inFlightFetches[inFlightKey] = InFlightEntry(
+                        id: entryID,
+                        task: newTask,
+                        waiters: [waiter.id: waiter]
+                    )
+                    return false
+                }
+                if resumeCancelledNow {
+                    cont.resume(throwing: CancellationError())
+                }
+            }
         } onCancel: {
-            task.cancel()
+            let (immediateCont, taskToCancel) = stateLock.withLock { state -> (CheckedContinuation<LoadedMedia, Error>?, Task<Void, Never>?) in
+                waiter.cancelled = true
+                let c = waiter.cont
+                waiter.cont = nil
+                guard waiter.attached, var entry = state.inFlightFetches[inFlightKey] else {
+                    return (c, nil)
+                }
+                entry.waiters.removeValue(forKey: waiter.id)
+                if entry.waiters.isEmpty {
+                    state.inFlightFetches.removeValue(forKey: inFlightKey)
+                    return (c, entry.task)
+                }
+                state.inFlightFetches[inFlightKey] = entry
+                return (c, nil)
+            }
+            taskToCancel?.cancel()
+            immediateCont?.resume(throwing: CancellationError())
+        }
+    }
+
+    private func finishInFlightFetch(
+        key: InFlightKey,
+        entryID: UUID,
+        result: Result<LoadedMedia, Error>
+    ) {
+        let continuations = stateLock.withLock { state -> [CheckedContinuation<LoadedMedia, Error>] in
+            guard let entry = state.inFlightFetches[key], entry.id == entryID else {
+                return []
+            }
+            state.inFlightFetches.removeValue(forKey: key)
+            var out: [CheckedContinuation<LoadedMedia, Error>] = []
+            out.reserveCapacity(entry.waiters.count)
+            for waiter in entry.waiters.values {
+                if let cont = waiter.cont {
+                    waiter.cont = nil
+                    out.append(cont)
+                }
+            }
+            return out
+        }
+        for cont in continuations {
+            cont.resume(with: result)
         }
     }
 
     func cancelPane(hostId: String, paneId: UInt64) {
-        let tasksToCancel = stateLock.withLock { state -> [Task<LoadedMedia, Error>] in
+        let (tasksToCancel, conts) = stateLock.withLock { state -> ([Task<Void, Never>], [CheckedContinuation<LoadedMedia, Error>]) in
             let keys = state.inFlightFetches.keys.filter { $0.hostId == hostId && $0.paneId == paneId }
-            return keys.compactMap { state.inFlightFetches.removeValue(forKey: $0) }
+            var tasks: [Task<Void, Never>] = []
+            var conts: [CheckedContinuation<LoadedMedia, Error>] = []
+            for key in keys {
+                if let entry = state.inFlightFetches.removeValue(forKey: key) {
+                    tasks.append(entry.task)
+                    for waiter in entry.waiters.values {
+                        if let cont = waiter.cont {
+                            waiter.cont = nil
+                            conts.append(cont)
+                        }
+                    }
+                }
+            }
+            return (tasks, conts)
         }
-        for task in tasksToCancel {
-            task.cancel()
-        }
+        for task in tasksToCancel { task.cancel() }
+        for cont in conts { cont.resume(throwing: AgentMediaError.cancelled) }
     }
 
     func cancelHost(_ hostId: String) {
-        let tasksToCancel = stateLock.withLock { state -> [Task<LoadedMedia, Error>] in
+        let (tasksToCancel, conts) = stateLock.withLock { state -> ([Task<Void, Never>], [CheckedContinuation<LoadedMedia, Error>]) in
             let keys = state.inFlightFetches.keys.filter { $0.hostId == hostId }
-            return keys.compactMap { state.inFlightFetches.removeValue(forKey: $0) }
+            var tasks: [Task<Void, Never>] = []
+            var conts: [CheckedContinuation<LoadedMedia, Error>] = []
+            for key in keys {
+                if let entry = state.inFlightFetches.removeValue(forKey: key) {
+                    tasks.append(entry.task)
+                    for waiter in entry.waiters.values {
+                        if let cont = waiter.cont {
+                            waiter.cont = nil
+                            conts.append(cont)
+                        }
+                    }
+                }
+            }
+            return (tasks, conts)
         }
-        for task in tasksToCancel {
-            task.cancel()
-        }
+        for task in tasksToCancel { task.cancel() }
+        for cont in conts { cont.resume(throwing: AgentMediaError.cancelled) }
     }
 
     func purgeHost(_ hostId: String) {
@@ -331,13 +428,25 @@ final class AgentMediaLoader: @unchecked Sendable {
     }
 
     func purgeAll() {
-        let allTasks = stateLock.withLock { state -> [Task<LoadedMedia, Error>] in
-            let tasks = Array(state.inFlightFetches.values)
+        let (allTasks, conts) = stateLock.withLock { state -> ([Task<Void, Never>], [CheckedContinuation<LoadedMedia, Error>]) in
+            let entries = Array(state.inFlightFetches.values)
             state.inFlightFetches.removeAll()
             state.memoryCache.removeAll(forHost: nil)
-            return tasks
+            var tasks: [Task<Void, Never>] = []
+            var conts: [CheckedContinuation<LoadedMedia, Error>] = []
+            for entry in entries {
+                tasks.append(entry.task)
+                for waiter in entry.waiters.values {
+                    if let cont = waiter.cont {
+                        waiter.cont = nil
+                        conts.append(cont)
+                    }
+                }
+            }
+            return (tasks, conts)
         }
         for t in allTasks { t.cancel() }
+        for c in conts { c.resume(throwing: AgentMediaError.cancelled) }
         diskQueue.sync {
             _ = try? FileManager.default.removeItem(at: cacheRoot)
             stateLock.withLock { state in

@@ -439,7 +439,9 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
 
     func teardown() {
         isTornDown = true
-        if let panel = QLPreviewPanel.shared(), panel.currentController as AnyObject? === hostView {
+        if QLPreviewPanel.sharedPreviewPanelExists(),
+           let panel = QLPreviewPanel.shared(),
+           panel.currentController as AnyObject? === hostView {
             hostView?.previewURL = nil
             panel.orderOut(nil)
             panel.updateController()
@@ -770,9 +772,8 @@ struct AgentChatPaneView: View {
                             HStack {
                                 Spacer()
                                 Button {
-                                    if let seq = stream.earliestSeq {
+                                    if stream.earliestSeq != nil {
                                         store.loadOlder(pane, limit: 150)
-                                        _ = seq
                                     }
                                 } label: {
                                     HStack(spacing: 6) {
@@ -964,10 +965,11 @@ struct AgentChatPaneView: View {
                 },
                 onQuickLookMedia: onQuickLookMedia
             )
-        case .assistant(_, let text, _):
+        case .assistant(let seq, let text, _):
             AgentMacAssistantTurnView(
                 pane: pane,
                 text: text,
+                attachments: stream.attachments(forSeq: seq),
                 turnSummary: turnSummary,
                 chrome: chrome,
                 store: store,
@@ -1051,7 +1053,7 @@ struct AgentChatPaneView: View {
         let cwd = paneInfo?.cwd
         return ImageReferenceExtractor.extract(from: text).map { ref in
             .path(
-                id: "v1-\(seq)-\(ref.source.hashValue)",
+                id: "v1-\(seq)-\(AgentMediaRef.deterministicDigest(ref.source))",
                 path: ref.source,
                 cwd: cwd,
                 mime: AgentMediaPolicy.mimeType(forPathOrURL: ref.source),
@@ -1245,20 +1247,34 @@ private struct AgentMacUserTurnView: View {
     @State private var isHovered = false
     @State private var isExpanded = false
 
+    private var cleanedText: String {
+        guard !attachments.isEmpty else { return text }
+        let attachmentNames = Set(attachments.compactMap { ref -> String? in
+            guard let p = ref.filePath else { return nil }
+            return (p as NSString).lastPathComponent.lowercased()
+        })
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+        let kept = lines.filter { lineSub in
+            let trimmed = lineSub.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("[image:") && trimmed.hasSuffix("]") {
+                return false
+            }
+            if let local = ImageReferenceExtractor.normalizedLocalPath(trimmed),
+               attachmentNames.contains((local as NSString).lastPathComponent.lowercased()) {
+                return false
+            }
+            return true
+        }
+        return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private var isCollapsible: Bool {
-        AgentUserPasteCollapsePolicy.shouldCollapse(text)
+        AgentUserPasteCollapsePolicy.shouldCollapse(cleanedText)
     }
 
     private var totalLines: Int {
-        AgentUserPasteCollapsePolicy.lineCount(text)
-    }
-
-    private var surfaceFill: Color {
-        let base = Color(nsColor: chrome.surfaceRaised)
-        let wash = Color(nsColor: chrome.accent).opacity(chrome.isDark ? 0.08 : 0.06)
-        return base
-            .opacity(1) // overlaid cleanly below
-            .overlayColorIgnored(wash)
+        AgentUserPasteCollapsePolicy.lineCount(cleanedText)
     }
 
     var body: some View {
@@ -1275,8 +1291,8 @@ private struct AgentMacUserTurnView: View {
                     )
                 }
 
-                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(text)
+                if !cleanedText.isEmpty {
+                    Text(cleanedText)
                         .font(.system(size: 13.5))
                         .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                         .textSelection(.enabled)
@@ -1369,15 +1385,12 @@ private struct AgentMacUserTurnView: View {
     }
 }
 
-private extension Color {
-    func overlayColorIgnored(_ other: Color) -> Color { self }
-}
-
 // MARK: - Assistant Turn View & SelectableProseTextView
 
 private struct AgentMacAssistantTurnView: View {
     let pane: PaneKey
     let text: String
+    let attachments: [AgentMediaRef]
     let turnSummary: AgentTurnSummary?
     let chrome: ChromePalette
     let store: AgentStreamStore
@@ -1404,6 +1417,27 @@ private struct AgentMacAssistantTurnView: View {
                 return id
             }
         }
+    }
+
+    private func resolvedMediaRef(alt: String, source: String) -> AgentMediaRef {
+        if let matched = AgentMediaRef.matchingAttachment(forMarkdownSource: source, in: attachments) {
+            return matched
+        }
+        return .path(
+            id: "md-\(AgentMediaRef.deterministicDigest(source))",
+            path: source,
+            cwd: SessionManager.shared.panes[pane]?.cwd,
+            mime: AgentMediaPolicy.mimeType(forPathOrURL: source),
+            alt: alt.isEmpty ? nil : alt
+        )
+    }
+
+    private var extraAttachments: [AgentMediaRef] {
+        let sources = segments.compactMap { seg -> String? in
+            if case .image(_, _, let source) = seg { return source }
+            return nil
+        }
+        return AgentMediaRef.unmatchedAttachments(notReferencedIn: sources, from: attachments)
     }
 
     private var segments: [RenderSegment] {
@@ -1467,19 +1501,17 @@ private struct AgentMacAssistantTurnView: View {
                 case .table(_, let headers, let alignments, let rows):
                     AgentMacTableCard(headers: headers, alignments: alignments, rows: rows, chrome: chrome)
                 case .image(_, let alt, let source):
-                    let ref = AgentMediaRef.path(
-                        id: "md-\(source.hashValue)",
-                        path: source,
-                        cwd: SessionManager.shared.panes[pane]?.cwd,
-                        mime: AgentMediaPolicy.mimeType(forPathOrURL: source),
-                        alt: alt.isEmpty ? nil : alt
-                    )
+                    let ref = resolvedMediaRef(alt: alt, source: source)
                     AgentMacMediaGrid(
                         pane: pane,
                         items: [ref],
                         chrome: chrome,
                         store: store,
-                        onOpenLightbox: onOpenLightbox,
+                        onOpenLightbox: { _, _ in
+                            let gallery = attachments.isEmpty ? [ref] : attachments
+                            let idx = gallery.firstIndex(where: { $0.id == ref.id }) ?? 0
+                            onOpenLightbox(gallery, idx)
+                        },
                         onQuickLook: onQuickLookMedia
                     )
                 case .rule:
@@ -1488,6 +1520,22 @@ private struct AgentMacAssistantTurnView: View {
                         .frame(height: 0.5)
                         .padding(.vertical, 4)
                 }
+            }
+
+            if !extraAttachments.isEmpty {
+                AgentMacMediaGrid(
+                    pane: pane,
+                    items: extraAttachments,
+                    chrome: chrome,
+                    store: store,
+                    onOpenLightbox: { _, idx in
+                        let gallery = attachments.isEmpty ? extraAttachments : attachments
+                        let tapped = extraAttachments[idx]
+                        let mappedIdx = gallery.firstIndex(where: { $0.id == tapped.id }) ?? idx
+                        onOpenLightbox(gallery, mappedIdx)
+                    },
+                    onQuickLook: onQuickLookMedia
+                )
             }
 
             if let summary = turnSummary, summary.hasContent {
@@ -1933,11 +1981,15 @@ enum AgentMacFileMenuBuilder {
         }
     }
 
-    private static func openInEditorSplit(editorPane: PaneKey, path: String, line: Int?) {
-        let escaped = TerminalTextInputLogic.shellEscape(path) ?? path
+    static var editorInputDispatcher: @MainActor (PaneKey, String, String) -> Void = { pane, escape, command in
+        Core.shared.input(pane, text: escape)
+        Core.shared.paste(pane, text: command)
+    }
+
+    static func openInEditorSplit(editorPane: PaneKey, path: String, line: Int?) {
+        guard let escaped = TerminalTextInputLogic.shellEscape(path) else { return }
         let cmd = line.map { ":e +\($0) \(escaped)\r" } ?? ":e \(escaped)\r"
-        Core.shared.input(editorPane, text: "\u{1b}")
-        Core.shared.paste(editorPane, text: cmd)
+        editorInputDispatcher(editorPane, "\u{1b}", cmd)
     }
 
     @MainActor

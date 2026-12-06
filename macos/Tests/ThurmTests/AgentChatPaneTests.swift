@@ -9,6 +9,8 @@ final class AgentChatPaneTests: XCTestCase {
     private var savedIsConn: (@MainActor (HostId) -> Bool)!
     private var savedReqAsync: (@MainActor (Any, HostId, TimeInterval, @escaping @MainActor @Sendable (Any?) -> Void) -> Void)!
     private var savedSendOneWay: (@MainActor (Any, HostId) -> Void)!
+    private var savedReadMediaAll: (@MainActor @Sendable (HostId, UInt64, String) async throws -> (mime: String?, data: Data))!
+    private var savedEditorDispatcher: (@MainActor (PaneKey, String, String) -> Void)!
     private var savedCapChecker: (@MainActor (HostId) -> Bool)!
     private var savedPanes: [PaneKey: PaneInfo] = [:]
     private var savedConfig = AppConfig()
@@ -19,6 +21,8 @@ final class AgentChatPaneTests: XCTestCase {
         savedIsConn = AgentStreamStore.shared.isConnected
         savedReqAsync = AgentStreamStore.shared.requestAsync
         savedSendOneWay = AgentStreamStore.shared.sendOneWay
+        savedReadMediaAll = AgentStreamStore.shared.readAgentMediaAll
+        savedEditorDispatcher = AgentMacFileMenuBuilder.editorInputDispatcher
         savedCapChecker = SessionManager.shared.agentStreamCapabilityChecker
         savedPanes = SessionManager.shared.panes
         savedConfig = SessionManager.shared.config
@@ -32,6 +36,8 @@ final class AgentChatPaneTests: XCTestCase {
         AgentStreamStore.shared.isConnected = savedIsConn
         AgentStreamStore.shared.requestAsync = savedReqAsync
         AgentStreamStore.shared.sendOneWay = savedSendOneWay
+        AgentStreamStore.shared.readAgentMediaAll = savedReadMediaAll
+        AgentMacFileMenuBuilder.editorInputDispatcher = savedEditorDispatcher
         for key in [PaneKey.local(9001), .local(9002), .local(9003)] {
             AgentStreamStore.shared.clearPane(key)
         }
@@ -526,5 +532,132 @@ final class AgentChatPaneTests: XCTestCase {
         let taken = AgentStreamStore.shared.takeQueuedPromptForEditing(for: pane)
         XCTAssertEqual(taken?.text, "Next task")
         XCTAssertNil(AgentStreamStore.shared.queuedPrompts[pane])
+    }
+
+    // MARK: 7. Gate 2 Regression Tests (B1 Subscribe/Unsubscribe, B2 Media Matching, B3 Shell Escape Guard)
+
+    func testInPlaceSwapTriggersSubscribeAndUnsubscribeAndMarksInteraction() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let p2 = PaneKey.local(9002)
+
+        var requestsSent: [String] = []
+        var oneWaySent: [String] = []
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in
+            cap == "agent-stream" || cap == "agent-media"
+        }
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], let key = dict.keys.first {
+                requestsSent.append(key)
+            }
+            completion(nil)
+        }
+        AgentStreamStore.shared.sendOneWay = { obj, _ in
+            if let dict = obj as? [String: Any], let key = dict.keys.first {
+                oneWaySent.append(key)
+            }
+        }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+        SessionManager.shared.panes[p2] = try makePaneInfo(id: 9002, agentKind: nil)
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 960, height: 640))
+        defer { wc.keySequenceController.teardown(); tab.content.detachAll(); wc.close() }
+
+        tab.content.setChatActive(true, for: p1, userInitiated: true)
+        XCTAssertTrue(requestsSent.contains("SubscribeAgentV2"), "Entering Chat must subscribe to agent stream")
+
+        tab.content.setChatActive(false, for: p1, userInitiated: true)
+        XCTAssertTrue(oneWaySent.contains("UnsubscribeAgent"), "Exiting Chat must unsubscribe from agent stream")
+    }
+
+    func testMarkdownImageMatchesV2WireAttachmentsAndExtraAttachments() async throws {
+        let hexID1 = String(repeating: "a", count: 64)
+        let hexID2 = String(repeating: "b", count: 64)
+        let wirePath = AgentMediaRef.path(
+            id: hexID1,
+            path: "/tmp/repo/out/chart.png",
+            cwd: "/tmp/repo",
+            mime: "image/png",
+            alt: "chart"
+        )
+        let wireInline = AgentMediaRef.inline(
+            id: hexID2,
+            mime: "image/png",
+            width: 32,
+            height: 32,
+            byteLen: 128,
+            alt: "extra"
+        )
+
+        let matched = AgentMediaRef.matchingAttachment(
+            forMarkdownSource: "./out/chart.png",
+            in: [wirePath, wireInline]
+        )
+        XCTAssertEqual(matched, wirePath)
+        XCTAssertEqual(matched?.mediaID, hexID1)
+
+        let extras = AgentMediaRef.unmatchedAttachments(
+            notReferencedIn: ["./out/chart.png"],
+            from: [wirePath, wireInline]
+        )
+        XCTAssertEqual(extras, [wireInline])
+
+        // Synthesized V1 fallback IDs ("md-<sha256>") must NOT be passed to ReadAgentMedia RPC.
+        let p1 = PaneKey.local(9001)
+        var mediaRPCCalls: [String] = []
+        AgentStreamStore.shared.hasCapability = { _, cap in
+            cap == "agent-stream" || cap == "agent-media"
+        }
+        AgentStreamStore.shared.readAgentMediaAll = { _, _, id in
+            mediaRPCCalls.append(id)
+            throw AgentMediaError.fetchFailed("should not reach RPC for synthesized id")
+        }
+
+        let syntheticRef = AgentMediaRef.path(
+            id: "md-\(AgentMediaRef.deterministicDigest("/nonexistent/chart.png"))",
+            path: "/nonexistent/chart.png",
+            cwd: "/tmp",
+            mime: "image/png",
+            alt: nil
+        )
+        let fetcher = AgentStreamStore.shared.mediaFetcher(for: p1)
+        _ = try? await fetcher(p1.id, syntheticRef)
+        XCTAssertTrue(mediaRPCCalls.isEmpty, "Non-hex fallback IDs must skip ReadAgentMedia RPC")
+    }
+
+    func testOpenInEditorSplitAndComposePromptRejectControlAndFormatScalars() {
+        var dispatched: [(PaneKey, String, String)] = []
+        AgentMacFileMenuBuilder.editorInputDispatcher = { pane, esc, cmd in
+            dispatched.append((pane, esc, cmd))
+        }
+        let targetPane = PaneKey.local(9001)
+
+        AgentMacFileMenuBuilder.openInEditorSplit(editorPane: targetPane, path: "src/main.rs", line: nil)
+        AgentMacFileMenuBuilder.openInEditorSplit(editorPane: targetPane, path: "src/my file.rs", line: 42)
+        XCTAssertEqual(dispatched.count, 2)
+        XCTAssertEqual(dispatched[0].2, ":e src/main.rs\r")
+        XCTAssertEqual(dispatched[1].2, ":e +42 src/my\\ file.rs\r")
+
+        // Unsafe scalars MUST be rejected completely (never pasted raw).
+        AgentMacFileMenuBuilder.openInEditorSplit(editorPane: targetPane, path: "src/a.rs\n:!rm -rf /", line: nil)
+        AgentMacFileMenuBuilder.openInEditorSplit(editorPane: targetPane, path: "src/a\u{0600}.rs", line: 10)
+        AgentMacFileMenuBuilder.openInEditorSplit(editorPane: targetPane, path: "src/a\u{2028}.rs", line: nil)
+        XCTAssertEqual(dispatched.count, 2, "Control and format scalars must never pass through openInEditorSplit")
+
+        let composed = AgentStreamStore.composePromptText(
+            text: "Review clean path only",
+            attachmentPaths: ["/tmp/evil\ncommand.png", "/tmp/bidi\u{0600}.png", "/tmp/good.png"]
+        )
+        XCTAssertFalse(composed.contains("evil"))
+        XCTAssertFalse(composed.contains("bidi"))
+        XCTAssertTrue(composed.contains("/tmp/good.png"))
     }
 }
