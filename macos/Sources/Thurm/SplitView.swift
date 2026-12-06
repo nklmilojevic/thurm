@@ -1146,6 +1146,10 @@ final class TabContentView: NSView {
 
     // MARK: Pane headers
 
+    func copyModeState(for pane: PaneKey) -> CopyModeState? {
+        views[pane]?.copyModeState
+    }
+
     /// Re-reads titles and focus into the headers (pane info changed, focus moved, theme).
     func refreshHeaders() {
         for (id, header) in headers { header.update(focused: id == focusedPane) }

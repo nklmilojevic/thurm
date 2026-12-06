@@ -160,6 +160,12 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var keySenderForTesting: ((PaneKey, UInt32, UInt32, UInt8, UInt8, String?) -> Void)?
     var plainInputSenderForTesting: ((PaneKey, String) -> Void)?
     var completionFocusOverrideForTesting: Bool?
+    var copyModeEnterForTesting: ((PaneKey) -> CopyModeState?)?
+    var copyModeExitForTesting: ((PaneKey) -> Bool)?
+    var copyModeStateForTesting: ((PaneKey) -> CopyModeState?)?
+    var copyModeKeyForTesting: ((PaneKey, String) -> CopyModeKeyResult?)?
+    var copyModeClipboardWriter: (String) -> Void = { PasteboardCache.shared.writeString($0) }
+    var copyModePulseTriggeredForTesting: (() -> Void)?
     private static var daemonFocusSuppressionDepth = 0
     var focusSenderForTesting: ((PaneKey, Bool) -> Void)?
     var focusReportEnvOverrideForTesting: (() -> Bool)?
@@ -230,6 +236,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     private(set) var programHeaderColorDrawn: (rgb: UInt32, color: NSColor)?
 
     // Overlays & transfers.
+    var copyModeState: CopyModeState?
+    var isInCopyMode: Bool { copyModeState != nil }
+    var copyModePill: CopyModeStatusPillView?
     var lockBadge: NSImageView?
     var markedLabel: NSTextField?
     var toastView: NSView?
@@ -574,6 +583,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         smoothResizeStart = 0
         renderer.clearResizeTransition()
         pendingFallbackTab = nil
+        clearCopyModeUI()
         closeCompletion()
         if smoothScroll.active {
             smoothScroll.reset()
@@ -1100,6 +1110,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         let perfGrid = perfEnabled ? CACurrentMediaTime() : 0
         _ = Core.shared.consumeDirty(pane)
         if renderer.snapshot.update(pane: pane) { accessibilityGridChanged() }
+        if copyModeState != nil {
+            syncCopyModeStateFromCore()
+        }
         let frameNow = CACurrentMediaTime()
         let reduceMotion = reduceMotionOverrideForTesting ?? Motion.reduced
         if prevGridValid && renderer.snapshot.valid

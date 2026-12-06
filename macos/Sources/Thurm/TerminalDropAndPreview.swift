@@ -136,6 +136,21 @@ extension TerminalView {
     }
 
     @objc func copy(_ sender: Any?) {
+        if isInCopyMode, copyModeState?.selectionKind != nil {
+            let yankJSON = JSON.encode([
+                "key": ["Char": "y"],
+                "mods": 0,
+                "action": "Press",
+                "text": "y",
+                "shifted": NSNull(),
+                "base_layout": NSNull(),
+            ])
+            if let result = copyModeKeyForTesting?(pane, yankJSON) ?? Core.shared.handleCopyModeKey(pane, keyJSON: yankJSON),
+               result.outcome == .yank {
+                applyCopyModeKeyResult(result)
+                return
+            }
+        }
         guard let text = selectedText() else { return }
         PasteboardCache.shared.writeString(text)
         triggerCopyPulse()
@@ -1195,6 +1210,10 @@ extension TerminalView: @preconcurrency QLPreviewPanelDataSource {
 
 extension TerminalView: NSMenuItemValidation {
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(enterCopyMode(_:)) {
+            menuItem.title = isInCopyMode ? "Exit Copy Mode" : "Enter Copy Mode"
+            return !isDetached && !isOffline
+        }
         if menuItem.action == #selector(explainLastCommand(_:)) {
             return SessionManager.shared.config.aiExplain
         }

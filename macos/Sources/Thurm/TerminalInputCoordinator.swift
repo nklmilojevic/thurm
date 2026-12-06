@@ -234,6 +234,96 @@ extension TerminalView {
                              height: max(label.frame.height, rect.height))
     }
 
+    // MARK: Keyboard Copy Mode
+
+    @objc func enterCopyMode(_ sender: Any?) {
+        guard !isDetached, !isOffline else { return }
+        if isInCopyMode {
+            exitCopyModeSession()
+        } else {
+            enterCopyModeSession()
+        }
+    }
+
+    func enterCopyModeSession() {
+        guard !isDetached, !isOffline else { return }
+        if completion.isVisible {
+            closeCompletion()
+        }
+        guard let snap = copyModeEnterForTesting?(pane) ?? Core.shared.enterCopyMode(pane) else {
+            return
+        }
+        copyModeState = snap
+        updateCopyModeOverlay()
+        container?.refreshHeaders()
+        needsRender = true
+    }
+
+    func exitCopyModeSession() {
+        _ = copyModeExitForTesting?(pane) ?? Core.shared.exitCopyMode(pane)
+        clearCopyModeUI()
+        needsRender = true
+    }
+
+    func clearCopyModeUI() {
+        guard copyModeState != nil || copyModePill != nil else { return }
+        copyModeState = nil
+        updateCopyModeOverlay()
+        container?.refreshHeaders()
+    }
+
+    func syncCopyModeStateFromCore() {
+        let next = copyModeStateForTesting?(pane) ?? Core.shared.copyModeState(pane)
+        guard next != copyModeState else { return }
+        copyModeState = next
+        updateCopyModeOverlay()
+        container?.refreshHeaders()
+    }
+
+    @discardableResult
+    func handleCopyModeKeyEvent(_ event: NSEvent) -> Bool {
+        guard isInCopyMode else { return false }
+        if completion.isVisible {
+            closeCompletion()
+        }
+        guard let keyJSON = CopyModeKeyTranslator.keyEventJSON(from: event, optionAsAlt: config.optionAsAlt),
+              let result = copyModeKeyForTesting?(pane, keyJSON) ?? Core.shared.handleCopyModeKey(pane, keyJSON: keyJSON)
+        else {
+            return true
+        }
+        applyCopyModeKeyResult(result)
+        return true
+    }
+
+    func applyCopyModeKeyResult(_ result: CopyModeKeyResult) {
+        switch result.outcome {
+        case .ignored:
+            if let snap = result.snapshot, snap != copyModeState {
+                copyModeState = snap
+                updateCopyModeOverlay()
+                container?.refreshHeaders()
+            }
+        case .handled:
+            if let snap = result.snapshot {
+                copyModeState = snap
+            }
+            updateCopyModeOverlay()
+            container?.refreshHeaders()
+            needsRender = true
+        case .exit:
+            clearCopyModeUI()
+            needsRender = true
+        case .yank:
+            if let yanked = result.yanked {
+                copyModeClipboardWriter(yanked)
+            }
+            copyModePulseTriggeredForTesting?()
+            triggerCopyPulse()
+            clearCopyModeUI()
+            needsRender = true
+        }
+    }
+
     // MARK: Keyboard
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -265,7 +355,6 @@ extension TerminalView {
         flushPendingFallbackTab()
         completionQuery &+= 1
         let flags = event.modifierFlags
-        if handleCompletionKey(event) { return }
         let action = event.isARepeat ? KeyActionCode.repeating : KeyActionCode.press
 
         if flags.contains(.command) {
@@ -274,6 +363,11 @@ extension TerminalView {
             sendKey(event, action: action, text: nil, optionIsAlt: false)
             return
         }
+        if isInCopyMode {
+            _ = handleCopyModeKeyEvent(event)
+            return
+        }
+        if handleCompletionKey(event) { return }
 
         let optionIsAlt = KeyMapping.optionActsAsAlt(event, setting: config.optionAsAlt)
         let hadMarked = hasMarkedText()
@@ -324,7 +418,7 @@ extension TerminalView {
     }
 
     override func keyUp(with event: NSEvent) {
-        if isOffline { return }
+        if isOffline || isInCopyMode { return }
         guard Self.shouldForwardKeyRelease(
             modes: snapshotModes,
             hasCommand: event.modifierFlags.contains(.command),
@@ -336,7 +430,7 @@ extension TerminalView {
 
     override func flagsChanged(with event: NSEvent) {
         updateHover(modifiers: event.modifierFlags)
-        if isOffline { return }
+        if isOffline || isInCopyMode { return }
         let flags = event.modifierFlags
         let optionIsAlt = config.optionAsAlt != .none
         let mods = KeyMapping.mods(flags, optionIsAlt: optionIsAlt)

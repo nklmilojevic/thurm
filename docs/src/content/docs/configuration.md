@@ -149,6 +149,7 @@ the defaults alone.
 | `close_pane` | Shell > Close Pane |
 | `close_tab` | Shell > Close Tab |
 | `copy` | Edit > Copy |
+| `enter_copy_mode` | Edit > Enter Copy Mode |
 | `paste` | Edit > Paste |
 | `insert_path` | Edit > Insert Path… |
 | `insert_files` | Edit > Insert Files… |

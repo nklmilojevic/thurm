@@ -150,10 +150,41 @@ extension TerminalView {
             badge.frame = NSRect(x: bounds.width - 26, y: 6, width: 18, height: 18)
         }
         offlineOverlay?.frame = bounds
+        var bottomY = bounds.height - 10
+        if let pill = copyModePill, !pill.isHidden {
+            let size = pill.frame.size
+            pill.setFrameOrigin(NSPoint(x: max(10, (bounds.width - size.width) / 2), y: bottomY - size.height))
+            bottomY -= size.height + 6
+        }
         if let toast = toastView {
             let size = toast.frame.size
-            toast.setFrameOrigin(NSPoint(x: (bounds.width - size.width) / 2, y: bounds.height - size.height - 12))
+            toast.setFrameOrigin(NSPoint(x: (bounds.width - size.width) / 2, y: bottomY - size.height - 2))
         }
+    }
+
+    func updateCopyModeOverlay() {
+        guard let state = copyModeState else {
+            copyModePill?.removeFromSuperview()
+            copyModePill = nil
+            layoutOverlays()
+            return
+        }
+        let includeModeBadge = container?.showsHeaders != true
+        guard let text = CopyModeStatusPresentation.bottomPillText(for: state, includeModeBadge: includeModeBadge) else {
+            copyModePill?.removeFromSuperview()
+            copyModePill = nil
+            layoutOverlays()
+            return
+        }
+        let pill = copyModePill ?? {
+            let p = CopyModeStatusPillView()
+            addSubview(p)
+            copyModePill = p
+            return p
+        }()
+        pill.isHidden = false
+        pill.update(text: text, maxWidth: max(80, bounds.width - 24))
+        layoutOverlays()
     }
 
     func setLockBadgeVisible(_ visible: Bool) {
