@@ -300,9 +300,15 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertTrue(buildScript.contains("Resources/Thurm.sdef"))
         XCTAssertTrue(buildScript.contains("Contents/Resources/Thurm.sdef"))
         XCTAssertTrue(buildScript.contains("THURM_SWIFT_BUILD_SYSTEM:-swiftbuild"))
-        XCTAssertTrue(buildScript.contains("Release/Thurm-p.build"))
-        XCTAssertTrue(buildScript.contains("appintentsmetadataprocessor"))
-        XCTAssertTrue(buildScript.contains("Metadata.appintents/extract.actionsdata"))
+        XCTAssertTrue(buildScript.contains("release/extract-appintents.sh"))
+
+        let extractScriptURL = repoRoot().appendingPathComponent("macos/release/extract-appintents.sh")
+        let extractScript = try String(contentsOf: extractScriptURL, encoding: .utf8)
+        XCTAssertTrue(extractScript.contains("Thurm-p.build"))
+        XCTAssertTrue(extractScript.contains("Thurm-product.build"))
+        XCTAssertTrue(extractScript.contains("Thurm.build"))
+        XCTAssertTrue(extractScript.contains("appintentsmetadataprocessor"))
+        XCTAssertTrue(extractScript.contains("Metadata.appintents/extract.actionsdata"))
 
         let ciURL = repoRoot().appendingPathComponent(".github/workflows/ci.yml")
         let ciText = try String(contentsOf: ciURL, encoding: .utf8)
