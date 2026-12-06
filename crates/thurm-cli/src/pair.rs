@@ -158,7 +158,7 @@ fn payload(
     if !routes.plain.is_empty() {
         d["tailnet_plain"] = routes.plain.clone().into();
     }
-    if !push.relay.is_empty() {
+    if push.enabled && !push.relay.is_empty() {
         d["relay"] = push.relay.clone().into();
         if !push.code.is_empty() {
             d["code"] = push.code.clone().into();
@@ -440,6 +440,7 @@ mod tests {
     #[test]
     fn link_carries_the_push_relay() {
         let push = PushConfig {
+            enabled: true,
             relay: "https://push.example".into(),
             code: "abc".into(),
         };
@@ -452,13 +453,20 @@ mod tests {
         assert_eq!(p["code"], "abc");
         let no_code = PushConfig {
             code: String::new(),
-            ..push
+            ..push.clone()
         };
         assert!(
             payload("b", "b", "me", &routes, &no_code)
                 .get("code")
                 .is_none()
         );
+        let disabled = PushConfig {
+            enabled: false,
+            ..push
+        };
+        let p_disabled = payload("b", "b", "me", &routes, &disabled);
+        assert!(p_disabled.get("relay").is_none());
+        assert!(p_disabled.get("code").is_none());
     }
 
     #[test]

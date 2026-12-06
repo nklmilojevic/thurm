@@ -351,9 +351,11 @@ notifications = true
 explain = true
 
 [push]
-# Agent notifications on paired iPhones and iPads go through this push relay (empty: off).
+# Allow paired phones to register for agent push notifications and Live Activity updates.
+enabled = true
+# Custom push relay URL (optional: leave empty to use each paired phone's HTTPS relay).
 relay = ""
-# The code the relay asks of new devices; Pair iPhone puts it in the pairing code.
+# Optional registration code for a custom relay; Pair iPhone puts it in the pairing code.
 code = ""
 
 [tailscale]

@@ -3306,10 +3306,7 @@ impl Daemon {
             .then(|| Store::new(state_dir.clone()));
         let git_channel = crossbeam_channel::bounded(256);
         let ai_channel = crossbeam_channel::bounded(64);
-        let push = Arc::new(crate::push::Pusher::new(
-            &state_dir,
-            !config.push.relay.is_empty(),
-        ));
+        let push = Arc::new(crate::push::Pusher::new(&state_dir, config.push.enabled));
         push.set_configured_relay(&config.push.relay);
         let tailnet = crate::tailnet::Tailnet::new(socket.clone(), state_dir.join("tailscale"));
         let daemon = Arc::new(Daemon {
@@ -3952,7 +3949,7 @@ impl Daemon {
         *self.engine.write() = EngineConfig::from_config(&cfg, self.dark.load(Ordering::Relaxed));
         *self.agent_defs.write() = cfg.agent_defs();
         *self.program_defs.write() = cfg.program_defs();
-        self.push.set_enabled(!cfg.push.relay.is_empty());
+        self.push.set_enabled(cfg.push.enabled);
         self.push.set_configured_relay(&cfg.push.relay);
         self.tailnet.configure(&cfg.tailscale);
         let session_titles = cfg.agents.session_titles;

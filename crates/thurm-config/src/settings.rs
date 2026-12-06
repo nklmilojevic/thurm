@@ -507,6 +507,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("programs.detect", "Detect programs", Kind::Bool),
     ("programs.names", "Show program names", Kind::Bool),
     ("programs.define", "Custom programs", Kind::Table),
+    ("push.enabled", "Allow phone push notifications", Kind::Bool),
     ("push.relay", "Push relay", Kind::Text),
     ("push.code", "Push relay code", Kind::Text),
     ("ssh_agent", "SSH agent", Kind::Enum(SSH_AGENT)),

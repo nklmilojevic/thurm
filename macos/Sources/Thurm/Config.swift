@@ -336,6 +336,7 @@ final class AppConfig {
 
     // [push]
     struct Push: Sendable {
+        var enabled = true
         var relay: String?
         var code: String?
     }
@@ -597,7 +598,8 @@ final class AppConfig {
             aiExplain = (jsonBool(ai["enabled"]) ?? false) && (jsonBool(ai["explain"]) ?? true)
         }
         if let p = c["push"] as? [String: Any] {
-            push = Push(relay: jsonString(p["relay"]).flatMap { $0.isEmpty ? nil : $0 },
+            push = Push(enabled: jsonBool(p["enabled"]) ?? true,
+                        relay: jsonString(p["relay"]).flatMap { $0.isEmpty ? nil : $0 },
                         code: jsonString(p["code"]).flatMap { $0.isEmpty ? nil : $0 })
         }
         if let u = c["updates"] as? [String: Any] {
