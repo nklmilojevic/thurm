@@ -1,9 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Settings › Remotes: a row per `[[remote]]` host with its state and Details…, and Add Host….
-/// Hosts are changed through `RemoteHosts`: in config.toml, or in settings.toml when config.toml
-/// can't be written or settings.toml already sets them.
+/// Settings › Remotes: Remote Hosts card with below-card "Add Host…" pill.
 @MainActor
 struct RemoteHostRows: View {
     let item: SettingItem
@@ -15,41 +13,188 @@ struct RemoteHostRows: View {
     private var readOnly: Bool { store.doc?.configReadOnly == true }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if item.isOverridden {
-                OverlayHostsNote(item: item, store: store)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
-                ThemedHairline()
-            }
-            if hosts.isEmpty {
-                Text("No hosts yet. Add Host\u{2026} connects to one over ssh or Tailscale.")
-                    .foregroundStyle(theme.secondaryText)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                ThemedHairline()
-            } else {
-                ForEach(hosts) { host in
-                    HostRow(host: host, remotes: remotes)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
+        VStack(alignment: .leading, spacing: 10) {
+            SettingsCard {
+                if item.isOverridden {
+                    OverlayHostsNote(item: item, store: store)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
                     ThemedHairline()
+                        .padding(.leading, 14)
+                }
+                if hosts.isEmpty {
+                    HStack(spacing: 12) {
+                        Text("No remote hosts configured yet. Add Host\u{2026} connects over SSH or Tailscale.")
+                            .font(.system(size: 13))
+                            .foregroundStyle(theme.secondaryText)
+                        Spacer(minLength: 8)
+                        if !store.query.isEmpty {
+                            Button {
+                                store.selectSearchResult(item)
+                            } label: {
+                                Image(systemName: "arrow.right.circle")
+                                    .foregroundStyle(theme.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .frame(minHeight: 40, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !store.query.isEmpty {
+                            store.selectSearchResult(item)
+                        }
+                    }
+                } else {
+                    ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
+                        if index > 0 {
+                            ThemedHairline()
+                                .padding(.leading, 14)
+                        }
+                        HostRow(host: host, remotes: remotes)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                if !store.query.isEmpty {
+                                    store.selectSearchResult(item)
+                                }
+                            }
+                    }
                 }
             }
-            HStack(spacing: 10) {
+            .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
+
+            HStack(spacing: 12) {
                 if readOnly && !item.isOverridden {
-                    Text("config.toml is managed by another tool: hosts added here go in settings.toml.")
-                        .font(.caption)
+                    Text("config.toml is managed by another tool; added hosts are saved to settings.toml.")
+                        .font(.system(size: 11.5))
                         .foregroundStyle(theme.secondaryText)
                 }
                 Spacer()
-                Button("Pair iPhone\u{2026}") { remotes.sheet = .pairPhone }
-                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                 Button("Add Host\u{2026}") { remotes.sheet = .add }
-                    .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                    .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+        }
+    }
+}
+
+/// Two-column Remotes card for pairing iOS devices and quick Tailscale / config access.
+@MainActor
+struct ConnectOtherDevicesCard: View {
+    @ObservedObject var store: SettingsStore
+    @ObservedObject private var remotes = RemoteHosts.shared
+    @ObservedObject private var tailscale = TailscaleService.shared
+    @Environment(\.settingsTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Connect Other Devices")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+                .padding(.leading, 4)
+
+            SettingsCard {
+                HStack(alignment: .center, spacing: 0) {
+                    VStack(spacing: 8) {
+                        Image(systemName: "iphone.and.ipad")
+                            .font(.system(size: 24, weight: .regular))
+                            .foregroundStyle(theme.secondaryText)
+                            .frame(height: 28)
+                        Text("Use on iPhone & iPad")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.primaryText)
+                        Text("Access panes and push alerts on iOS.")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.secondaryText)
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                        Button("Pair iPhone\u{2026}") {
+                            remotes.sheet = .pairPhone
+                        }
+                        .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
+                        .padding(.top, 2)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 16)
+
+                    Rectangle()
+                        .fill(theme.rowDivider)
+                        .frame(width: 1)
+
+                    VStack(spacing: 8) {
+                        Image(systemName: "network")
+                            .font(.system(size: 24, weight: .regular))
+                            .foregroundStyle(theme.secondaryText)
+                            .frame(height: 28)
+                        Text("Remote & Tailscale")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.primaryText)
+                        tailscaleSummary
+                        tailscaleActionButton
+                            .padding(.top, 2)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 16)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tailscaleSummary: some View {
+        if let s = tailscale.status {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(tailscaleDotColor(s))
+                    .frame(width: 6.5, height: 6.5)
+                Text(s.label)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.secondaryText)
+                    .lineLimit(1)
+            }
+        } else if let unavailable = tailscale.unavailable, !unavailable.isEmpty {
+            Text(unavailable)
+                .font(.system(size: 11.5))
+                .foregroundStyle(theme.secondaryText)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+        } else {
+            Text("Serve or reach daemons over SSH & Tailscale.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(theme.secondaryText)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+        }
+    }
+
+    @ViewBuilder
+    private var tailscaleActionButton: some View {
+        if let s = tailscale.status, s.state == "needs_login" {
+            Button(s.authURL == nil ? "Sign In\u{2026}" : "Open Sign-In\u{2026}") {
+                tailscale.signIn()
+            }
+            .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
+        } else {
+            Button("Open settings.toml") {
+                store.openOverlay()
+            }
+            .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
+        }
+    }
+
+    private func tailscaleDotColor(_ s: TailscaleStatus) -> Color {
+        switch s.state {
+        case "running": return s.https == "ready" ? theme.success : theme.warning
+        case "starting", "needs_login", "needs_machine_auth": return theme.warning
+        case "error": return theme.danger
+        default: return theme.tertiaryText
         }
     }
 }
@@ -110,30 +255,51 @@ private struct HostRow: View {
     var body: some View {
         HStack(spacing: 12) {
             HStack(spacing: 10) {
-                StatusDot(host: host.name)
                 Image(systemName: RemoteIcon.symbol(for: host.icon))
-                    .font(.system(size: 14))
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundStyle(theme.secondaryText)
-                    .frame(width: 20)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(theme.controlFill)
+                    )
                 VStack(alignment: .leading, spacing: 2) {
                     Text(host.name)
-                        .font(.body.weight(.medium))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(theme.primaryText)
-                    Text(host.target.isEmpty ? host.tailnet ?? "" : host.target)
-                        .font(.caption)
-                        .foregroundStyle(theme.secondaryText)
-                        .lineLimit(1)
+                    let subtitle = host.target.isEmpty ? (host.tailnet ?? "") : host.target
+                    if !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(theme.secondaryText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
             }
             Spacer(minLength: 12)
             HStack(spacing: 10) {
-                Text(RemoteHostState.label(host.name, busy: remotes.busy[host.name]))
-                    .font(.callout)
-                    .foregroundStyle(theme.secondaryText)
-                Button("Details\u{2026}") { remotes.showDetails(host.name) }
-                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                HStack(spacing: 6) {
+                    StatusDot(host: host.name)
+                    Text(RemoteHostState.label(host.name, busy: remotes.busy[host.name]))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(theme.secondaryText)
+                }
+                Button {
+                    remotes.showDetails(host.name)
+                } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 15, weight: .regular))
+                        .foregroundStyle(theme.secondaryText)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Host details\u{2026}")
+                .accessibilityLabel("Details for \(host.name)")
             }
         }
+        .frame(minHeight: 36)
     }
 }
 
@@ -298,16 +464,18 @@ private struct HostDetails: View {
                                 }
                                 ThemedHairline()
                                 detailRow("Clipboard reads") {
-                                    Picker("", selection: Binding(
-                                        get: { host.clipboardRead },
-                                        set: { save("clipboard_read", $0) }
-                                    )) {
-                                        Text("Ask every time").tag("ask")
-                                        Text("Always allow").tag("always")
-                                        Text("Never").tag("never")
+                                    ThemedPopupPicker(title: clipboardLabel(host.clipboardRead)) {
+                                        Picker("", selection: Binding(
+                                            get: { host.clipboardRead },
+                                            set: { save("clipboard_read", $0) }
+                                        )) {
+                                            Text("Ask every time").tag("ask")
+                                            Text("Always allow").tag("always")
+                                            Text("Never").tag("never")
+                                        }
+                                        .pickerStyle(.inline)
+                                        .labelsHidden()
                                     }
-                                    .labelsHidden()
-                                    .fixedSize()
                                     .help("Whether programs on this host may read this Mac's clipboard (OSC 52).")
                                 }
                                 ThemedHairline()
@@ -384,18 +552,18 @@ private struct HostDetails: View {
                             }
                         }
                     }
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text("CHECKS")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(theme.secondaryText)
+                            Text("Checks")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(theme.primaryText)
                             Spacer()
                             if remotes.checking.contains(name) {
                                 ProgressView()
                                     .controlSize(.small)
                             }
                         }
-                        .padding(.horizontal, 4)
+                        .padding(.leading, 4)
                         SettingsCard(padding: 12) {
                             checks
                         }
@@ -449,12 +617,21 @@ private struct HostDetails: View {
     }
 
     private func detailSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title.uppercased())
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(theme.secondaryText)
-                .padding(.horizontal, 4)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+                .padding(.leading, 4)
             content()
+        }
+    }
+
+    private func clipboardLabel(_ value: String) -> String {
+        switch value {
+        case "ask": return "Ask every time"
+        case "always": return "Always allow"
+        case "never": return "Never"
+        default: return SettingText.optionTitle(value)
         }
     }
 

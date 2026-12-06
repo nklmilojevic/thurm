@@ -652,7 +652,7 @@ final class SshAgentProbeTests: XCTestCase {
         XCTAssertEqual(agent.options.count, 7)
         XCTAssertTrue(agent.isOverridden)
         let groups = SettingGroups.split(doc.settings)
-        XCTAssertEqual(groups.map(\.heading), [nil, "SSH Agent"])
+        XCTAssertEqual(groups.map(\.heading), ["Remote Hosts", "SSH Agent"])
         XCTAssertEqual(groups[1].items.map(\.key), ["ssh_agent", "ssh_agent_socket"])
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import XCTest
 @testable import Thurm
 
@@ -84,6 +85,24 @@ final class SettingsPerfAndThemeTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(
             SettingsTheme.contrastRatio(resolved.infoOnSoftRGBA, cardInfoSoft), 4.5,
             "\(theme.name) infoOnSoft vs card+infoSoft", file: file, line: line
+        )
+
+        XCTAssertGreaterThanOrEqual(
+            SettingsTheme.contrastRatio(resolved.segmentedSelectedTextRGBA, resolved.segmentedSelectedFillRGBA), 4.5,
+            "\(theme.name) segmentedSelectedText vs segmentedSelectedFill", file: file, line: line
+        )
+        XCTAssertGreaterThanOrEqual(
+            SettingsTheme.contrastRatio(resolved.segmentedInactiveTextRGBA, resolved.segmentedTrackFillRGBA), 4.5,
+            "\(theme.name) segmentedInactiveText vs segmentedTrackFill", file: file, line: line
+        )
+        XCTAssertGreaterThan(
+            SettingsTheme.relativeLuminance(resolved.segmentedSelectedFillRGBA),
+            SettingsTheme.relativeLuminance(resolved.segmentedTrackFillRGBA),
+            "\(theme.name) segmentedSelectedFill must be lighter than segmentedTrackFill", file: file, line: line
+        )
+        XCTAssertGreaterThanOrEqual(
+            SettingsTheme.contrastRatio(resolved.segmentedSelectedFillRGBA, resolved.segmentedTrackFillRGBA), 1.15,
+            "\(theme.name) segmentedSelectedFill vs segmentedTrackFill separation", file: file, line: line
         )
     }
 
@@ -556,5 +575,287 @@ final class SettingsPerfAndThemeTests: XCTestCase {
                 )
             }
         }
+    }
+
+    // MARK: - 10. SettingsStore Back/Forward History Navigation
+
+    func testSettingsStoreHistoryBackForwardDeduplicationAndSearchBehavior() {
+        let store = SettingsStore()
+        XCTAssertFalse(store.canGoBack)
+        XCTAssertFalse(store.canGoForward)
+
+        // First section assignment establishes baseline without pushing history.
+        store.selectedSection = "appearance"
+        XCTAssertFalse(store.canGoBack)
+        XCTAssertFalse(store.canGoForward)
+
+        // Navigating to new sections records backStack.
+        store.selectedSection = "font"
+        store.selectedSection = "window"
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+        XCTAssertEqual(store.forwardStack, [])
+        XCTAssertTrue(store.canGoBack)
+        XCTAssertFalse(store.canGoForward)
+
+        // Deduplicate consecutive same-section clicks.
+        store.selectedSection = "window"
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+
+        // Back moves to font and pushes window to forwardStack.
+        store.goBack()
+        XCTAssertEqual(store.selectedSection, "font")
+        XCTAssertEqual(store.backStack, ["appearance"])
+        XCTAssertEqual(store.forwardStack, ["window"])
+        XCTAssertTrue(store.canGoForward)
+
+        // Clicking already-selected section does not wipe forwardStack.
+        store.selectedSection = "font"
+        XCTAssertEqual(store.forwardStack, ["window"])
+
+        // Back to appearance, then forward to font.
+        store.goBack()
+        XCTAssertEqual(store.selectedSection, "appearance")
+        XCTAssertEqual(store.forwardStack, ["window", "font"])
+        XCTAssertFalse(store.canGoBack)
+
+        store.goForward()
+        XCTAssertEqual(store.selectedSection, "font")
+        XCTAssertEqual(store.backStack, ["appearance"])
+        XCTAssertEqual(store.forwardStack, ["window"])
+
+        // Navigating to a fresh section clears forwardStack.
+        store.selectedSection = "terminal"
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+        XCTAssertEqual(store.forwardStack, [])
+
+        // Search and clear restores previous section without mutating history.
+        store.query = "blink"
+        XCTAssertNil(store.selectedSection)
+        store.query = ""
+        XCTAssertEqual(store.selectedSection, "terminal")
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+        XCTAssertEqual(store.forwardStack, [])
+
+        // Selecting a different section from search records the pre-search section.
+        store.query = "tailscale"
+        XCTAssertNil(store.selectedSection)
+        store.selectedSection = "remotes"
+        XCTAssertEqual(store.query, "")
+        XCTAssertEqual(store.selectedSection, "remotes")
+        XCTAssertEqual(store.backStack, ["appearance", "font", "terminal"])
+
+        // Pressing Back while actively searching clears search and steps back.
+        store.query = "ssh"
+        XCTAssertNil(store.selectedSection)
+        store.goBack()
+        XCTAssertEqual(store.query, "")
+        XCTAssertEqual(store.selectedSection, "terminal")
+        XCTAssertEqual(store.forwardStack, ["remotes"])
+        XCTAssertEqual(store.backStack, ["appearance", "font"])
+    }
+
+    // MARK: - 11. SettingsSidebarGroups Clustering & Unknown Section Preservation
+
+    func testSettingsSidebarGroupsCoversEverySectionAndAppendsUnknownSections() {
+        XCTAssertTrue(SettingsSidebarGroups.grouped([]).isEmpty)
+
+        let allKnownIDs = [
+            "appearance", "font", "window",
+            "terminal", "keys", "quick_terminal", "notifications",
+            "session", "agents", "programs", "ai", "plugins",
+            "remotes", "security", "updates",
+        ]
+        // Shuffle input to verify grouping places every section in its cluster cleanly.
+        let shuffled = allKnownIDs.reversed().map { SettingSection(id: $0, label: $0.capitalized) }
+        let grouped = SettingsSidebarGroups.grouped(shuffled)
+
+        XCTAssertEqual(grouped.count, 4)
+        XCTAssertEqual(grouped[0].map(\.id), ["appearance", "font", "window"])
+        XCTAssertEqual(grouped[1].map(\.id), ["terminal", "keys", "quick_terminal", "notifications"])
+        XCTAssertEqual(grouped[2].map(\.id), ["session", "agents", "programs", "ai", "plugins"])
+        XCTAssertEqual(grouped[3].map(\.id), ["remotes", "security", "updates"])
+
+        let flattenedIDs = grouped.flatMap { $0 }.map(\.id)
+        XCTAssertEqual(flattenedIDs.count, allKnownIDs.count)
+        XCTAssertEqual(Set(flattenedIDs), Set(allKnownIDs))
+
+        // Unknown / future sections fall cleanly into the last group even when Group 4 is otherwise empty.
+        let partialWithUnknown = [
+            SettingSection(id: "appearance", label: "Appearance"),
+            SettingSection(id: "experimental", label: "Experimental"),
+            SettingSection(id: "future_tools", label: "Future Tools"),
+        ]
+        let partialGrouped = SettingsSidebarGroups.grouped(partialWithUnknown)
+        XCTAssertEqual(partialGrouped.map { $0.map(\.id) }, [
+            ["appearance"],
+            ["experimental", "future_tools"],
+        ])
+    }
+
+    // MARK: - 12. Segmented Catalog Exclusions & Compact Controls
+
+    func testSettingSegmentedCatalogExcludesFiveOptionEnumsAndIncludesCompactEnums() throws {
+        let optionAsAlt = try XCTUnwrap(SettingItem(json: [
+            "key": "window.option_as_alt",
+            "section": "window",
+            "label": "Option as Alt",
+            "kind": "enum",
+            "value": "automatic",
+            "default": "none",
+            "source": "default",
+            "doc": "Option key behavior.",
+            "options": ["none", "left", "right", "both", "automatic"],
+        ]))
+        XCTAssertNil(SettingSegmentedCatalog.choices(for: optionAsAlt))
+
+        for (key, options) in [
+            ("cursor.style", ["block", "beam", "underline"]),
+            ("window.animation_speed", ["normal", "slow", "slower"]),
+            ("window.padding_extend", ["off", "automatic", "always"]),
+            ("session.quit", ["detach", "terminate"]),
+            ("updates.channel", ["auto", "release", "tip"]),
+            ("terminal.custom_url_schemes", ["ask", "always", "never"]),
+        ] {
+            let item = try XCTUnwrap(SettingItem(json: [
+                "key": key,
+                "section": "appearance",
+                "label": key,
+                "kind": "enum",
+                "value": options[0],
+                "default": options[0],
+                "source": "default",
+                "doc": "",
+                "options": options,
+            ]))
+            let choices = try XCTUnwrap(SettingSegmentedCatalog.choices(for: item), "Expected segmented choices for \(key)")
+            XCTAssertEqual(choices.map(\.value), options)
+            XCTAssertTrue(choices.allSatisfy { $0.symbol == nil })
+        }
+    }
+
+    // MARK: - 13. Cold-Start Initial Section, Stale History Pruning, Revealed Keys & Daemon Status
+
+    func testColdStartHighlightStalePruningRevealedKeysAndDaemonConnectionNotification() throws {
+        let fullJSON = """
+        {
+          "config_path": "/tmp/config.toml",
+          "overlay_path": "/tmp/settings.toml",
+          "config_read_only": false,
+          "overlay_exists": false,
+          "sections": [
+            {"id": "appearance", "label": "Appearance"},
+            {"id": "font", "label": "Font"},
+            {"id": "remotes", "label": "Remotes"}
+          ],
+          "settings": [
+            {"key": "colors.theme", "section": "appearance", "label": "Theme", "kind": "theme",
+             "value": "thurm", "default": "thurm", "source": "default", "doc": ""},
+            {"key": "font.size", "section": "font", "label": "Size", "kind": "float",
+             "value": 16, "default": 16, "source": "default", "doc": ""},
+            {"key": "remote", "section": "remotes", "label": "Remote hosts", "kind": "table",
+             "value": [], "default": [], "source": "default", "doc": ""},
+            {"key": "push.relay", "section": "remotes", "label": "Push relay", "kind": "text",
+             "value": "", "default": "", "source": "default", "doc": ""},
+            {"key": "wireguard.enabled", "section": "remotes", "label": "WireGuard", "kind": "bool",
+             "value": false, "default": false, "source": "default", "doc": ""},
+            {"key": "ssh_agent", "section": "remotes", "label": "SSH agent", "kind": "enum",
+             "value": "system", "default": "system", "source": "default", "doc": "", "options": ["system", "custom"]},
+            {"key": "ssh_agent_socket", "section": "remotes", "label": "Custom socket path", "kind": "text",
+             "value": "", "default": "", "source": "default", "doc": ""},
+            {"key": "tailscale.enabled", "section": "remotes", "label": "Serve over Tailscale", "kind": "bool",
+             "value": false, "default": false, "source": "default", "doc": ""}
+          ],
+          "warnings": [],
+          "error": null
+        }
+        """
+        let doc = try XCTUnwrap(SettingsDocument(json: fullJSON))
+
+        // Cold start directly on initialSection leaves canGoBack == false
+        let coldSectionStore = SettingsStore()
+        coldSectionStore.loadForTesting(doc, initialSection: "remotes")
+        XCTAssertEqual(coldSectionStore.selectedSection, "remotes")
+        XCTAssertFalse(coldSectionStore.canGoBack)
+        XCTAssertFalse(coldSectionStore.canGoForward)
+
+        // Cold start directly on initialHighlightKey + highlight(_:) leaves canGoBack == false
+        let coldHighlightStore = SettingsStore()
+        coldHighlightStore.loadForTesting(doc, initialHighlightKey: "ssh_agent_socket")
+        coldHighlightStore.highlight("ssh_agent_socket")
+        XCTAssertEqual(coldHighlightStore.selectedSection, "remotes")
+        XCTAssertFalse(coldHighlightStore.canGoBack)
+        XCTAssertTrue(coldHighlightStore.revealedKeysInSection.contains("ssh_agent_socket"))
+
+        // Switching away from remotes clears revealedKeysInSection
+        coldHighlightStore.selectedSection = "appearance"
+        XCTAssertFalse(coldHighlightStore.revealedKeysInSection.contains("ssh_agent_socket"))
+
+        // Stale & duplicate history pruning: when "font" disappears from doc, backStack prunes cleanly
+        let navStore = SettingsStore()
+        navStore.loadForTesting(doc, initialSection: "appearance")
+        navStore.selectedSection = "font"
+        navStore.selectedSection = "remotes"
+        XCTAssertEqual(navStore.backStack, ["appearance", "font"])
+
+        let prunedJSON = """
+        {
+          "config_path": "/tmp/config.toml",
+          "overlay_path": "/tmp/settings.toml",
+          "config_read_only": false,
+          "overlay_exists": false,
+          "sections": [
+            {"id": "appearance", "label": "Appearance"},
+            {"id": "remotes", "label": "Remotes"}
+          ],
+          "settings": [
+            {"key": "colors.theme", "section": "appearance", "label": "Theme", "kind": "theme",
+             "value": "thurm", "default": "thurm", "source": "default", "doc": ""},
+            {"key": "remote", "section": "remotes", "label": "Remote hosts", "kind": "table",
+             "value": [], "default": [], "source": "default", "doc": ""}
+          ],
+          "warnings": [],
+          "error": null
+        }
+        """
+        let prunedDoc = try XCTUnwrap(SettingsDocument(json: prunedJSON))
+        navStore.loadForTesting(prunedDoc)
+        XCTAssertEqual(navStore.backStack, ["appearance"])
+        navStore.goBack()
+        XCTAssertEqual(navStore.selectedSection, "appearance")
+        XCTAssertFalse(navStore.canGoBack)
+
+        // Remotes SettingGroups headings are distinct and properly ordered
+        let remoteGroups = doc.groups(forSection: "remotes")
+        XCTAssertEqual(
+            remoteGroups.map(\.heading),
+            ["Remote Hosts", "Push Relay", "WireGuard", "SSH Agent", "Tailscale"]
+        )
+
+        // Daemon connection notification updates SettingsStore.isDaemonConnected
+        var stubConnected = false
+        let daemonStore = SettingsStore(isDaemonConnectedProvider: { stubConnected })
+        XCTAssertFalse(daemonStore.isDaemonConnected)
+
+        let becameConnected = expectation(description: "daemon connected notification flips state to true")
+        let connectSub = daemonStore.$isDaemonConnected
+            .dropFirst()
+            .first(where: { $0 })
+            .sink { _ in becameConnected.fulfill() }
+        stubConnected = true
+        NotificationCenter.default.post(name: Core.localDaemonConnectionDidChangeNotification, object: nil)
+        wait(for: [becameConnected], timeout: 2.0)
+        connectSub.cancel()
+        XCTAssertTrue(daemonStore.isDaemonConnected)
+
+        let becameDisconnected = expectation(description: "daemon disconnected notification flips state to false")
+        let disconnectSub = daemonStore.$isDaemonConnected
+            .dropFirst()
+            .first(where: { !$0 })
+            .sink { _ in becameDisconnected.fulfill() }
+        stubConnected = false
+        NotificationCenter.default.post(name: Core.localDaemonConnectionDidChangeNotification, object: nil)
+        wait(for: [becameDisconnected], timeout: 2.0)
+        disconnectSub.cancel()
+        XCTAssertFalse(daemonStore.isDaemonConnected)
     }
 }

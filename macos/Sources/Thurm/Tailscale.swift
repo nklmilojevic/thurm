@@ -287,20 +287,20 @@ struct TailscaleRows: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             SettingRow(item: item, store: store)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             if let reason = service.unavailable {
-                ThemedHairline()
+                insetDivider
                 Text(reason)
-                    .font(.callout)
+                    .font(.system(size: 13))
                     .foregroundStyle(theme.secondaryText)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 11)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
             } else if let s = service.status {
                 statusRows(s)
             }
             if let failure = service.failure {
-                ThemedHairline()
+                insetDivider
                 Label {
                     Text(failure)
                         .foregroundStyle(theme.primaryText)
@@ -310,15 +310,20 @@ struct TailscaleRows: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(theme.warningOnSoft)
                 }
-                .font(.callout)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 11)
+                .font(.system(size: 13))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
         }
     }
 
-    @ViewBuilder private func statusRows(_ s: TailscaleStatus) -> some View {
+    private var insetDivider: some View {
         ThemedHairline()
+            .padding(.leading, 14)
+    }
+
+    @ViewBuilder private func statusRows(_ s: TailscaleStatus) -> some View {
+        insetDivider
         HStack(spacing: 12) {
             HStack(spacing: 10) {
                 Circle()
@@ -326,10 +331,11 @@ struct TailscaleRows: View {
                     .frame(width: 8, height: 8)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(s.label)
+                        .font(.system(size: 13))
                         .foregroundStyle(theme.primaryText)
                     if let detail = s.detail {
                         Text(detail)
-                            .font(.caption)
+                            .font(.system(size: 11.5))
                             .foregroundStyle(theme.secondaryText)
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
@@ -348,8 +354,8 @@ struct TailscaleRows: View {
                 }
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .alert("Sign out of Tailscale?", isPresented: $confirmingSignOut) {
             Button("Sign Out", role: .destructive) { service.signOut() }
             Button("Cancel", role: .cancel) {}
@@ -359,7 +365,7 @@ struct TailscaleRows: View {
         }
 
         if let address = s.dnsName, s.state == "running" {
-            ThemedHairline()
+            insetDivider
             keyValueRow("Address") {
                 HStack(spacing: 8) {
                     Text(address)
@@ -379,24 +385,24 @@ struct TailscaleRows: View {
             }
         }
         if let account = s.account, s.state == "running" {
-            ThemedHairline()
+            insetDivider
             keyValueRow("Account") {
                 Text(account).foregroundStyle(theme.primaryText)
             }
         }
         if s.hasCustomControl {
-            ThemedHairline()
+            insetDivider
             keyValueRow("Coordination server") {
                 Text(s.controlURL).foregroundStyle(theme.primaryText)
             }
         }
         if s.https == "magic_dns_off" || s.https == "certs_off" {
-            ThemedHairline()
+            insetDivider
             HStack(spacing: 12) {
                 Text(s.https == "magic_dns_off"
                      ? "Turn on MagicDNS on \(s.serverName) so the phone can reach this Mac by name."
                      : "Turn on HTTPS certificates on \(s.serverName) so the phone can connect securely.")
-                    .font(.callout)
+                    .font(.system(size: 13))
                     .foregroundStyle(theme.primaryText)
                     .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 12)
@@ -407,23 +413,23 @@ struct TailscaleRows: View {
                     .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 11)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
         ForEach(s.nodeURLs, id: \.self) { url in
-            ThemedHairline()
+            insetDivider
             keyValueRow("Plain address") {
                 Text(url).foregroundStyle(theme.primaryText).textSelection(.enabled)
             }
         }
         ForEach(s.hostURLs, id: \.self) { url in
-            ThemedHairline()
+            insetDivider
             keyValueRow("Through this Mac's Tailscale") {
                 Text(url).foregroundStyle(theme.primaryText).textSelection(.enabled)
             }
         }
         if let sock = s.serveSocket {
-            ThemedHairline()
+            insetDivider
             keyValueRow("For tailscale serve") {
                 Text("tailscale serve --bg unix:\(sock)")
                     .font(.system(.caption, design: .monospaced))
@@ -439,12 +445,12 @@ struct TailscaleRows: View {
     private func keyValueRow<Content: View>(_ label: String, @ViewBuilder value: () -> Content) -> some View {
         HStack(spacing: 12) {
             Text(label)
-                .font(.callout)
+                .font(.system(size: 13))
                 .foregroundStyle(theme.secondaryText)
             Spacer(minLength: 12)
             value()
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
 

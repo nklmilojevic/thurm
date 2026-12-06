@@ -563,13 +563,15 @@ struct KeybindingsRows: View {
 
             HStack(spacing: 8) {
                 ThemedInputField(placeholder: "Filter actions or shortcuts\u{2026}", text: $searchText)
-                Picker("", selection: $filter) {
-                    ForEach(Filter.allCases) { f in
-                        Text(f.rawValue).tag(f)
+                ThemedPopupPicker(title: filter.rawValue) {
+                    Picker("", selection: $filter) {
+                        ForEach(Filter.allCases) { f in
+                            Text(f.rawValue).tag(f)
+                        }
                     }
+                    .pickerStyle(.inline)
+                    .labelsHidden()
                 }
-                .labelsHidden()
-                .fixedSize()
                 Button("+ Add Sequence") {
                     addingCustom.toggle()
                 }

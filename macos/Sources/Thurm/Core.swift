@@ -585,6 +585,7 @@ final class ActivePrewarmWaiters: Sendable {
 @MainActor
 final class Core {
     nonisolated static let shared = Core()
+    nonisolated static let localDaemonConnectionDidChangeNotification = Notification.Name("ThurmLocalDaemonConnectionDidChange")
 
     weak var delegate: CoreDelegate?
 
@@ -714,6 +715,7 @@ final class Core {
         thurm_set_retention_key(c, "local")
         clients[localHost] = c
         lastError = nil
+        NotificationCenter.default.post(name: Self.localDaemonConnectionDidChangeNotification, object: nil)
         return true
     }
 
@@ -795,7 +797,11 @@ final class Core {
         SessionManager.shared.cancelPrewarmScheduling(for: host)
         guard let c else { return }
         thurm_disconnect(c)
-        if host != localHost { Extensions.shared.remoteHostDisconnected(host) }
+        if host == localHost {
+            NotificationCenter.default.post(name: Self.localDaemonConnectionDidChangeNotification, object: nil)
+        } else {
+            Extensions.shared.remoteHostDisconnected(host)
+        }
     }
 
     func disconnectAll() {

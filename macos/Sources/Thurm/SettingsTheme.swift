@@ -40,6 +40,11 @@ struct SettingsTheme: Equatable, Sendable {
     let infoOnSoftRGBA: ChromeRGBA
     let overridePillBgRGBA: ChromeRGBA
     let overridePillFgRGBA: ChromeRGBA
+    let segmentedTrackFillRGBA: ChromeRGBA
+    let segmentedSelectedFillRGBA: ChromeRGBA
+    let segmentedSelectedStrokeRGBA: ChromeRGBA
+    let segmentedSelectedTextRGBA: ChromeRGBA
+    let segmentedInactiveTextRGBA: ChromeRGBA
 
     // MARK: - SwiftUI Colors
 
@@ -76,6 +81,11 @@ struct SettingsTheme: Equatable, Sendable {
     var infoOnSoft: Color { Self.swiftUIColor(infoOnSoftRGBA, p3: displayP3) }
     var overridePillBg: Color { Self.swiftUIColor(overridePillBgRGBA, p3: displayP3) }
     var overridePillFg: Color { Self.swiftUIColor(overridePillFgRGBA, p3: displayP3) }
+    var segmentedTrackFill: Color { Self.swiftUIColor(segmentedTrackFillRGBA, p3: displayP3) }
+    var segmentedSelectedFill: Color { Self.swiftUIColor(segmentedSelectedFillRGBA, p3: displayP3) }
+    var segmentedSelectedStroke: Color { Self.swiftUIColor(segmentedSelectedStrokeRGBA, p3: displayP3) }
+    var segmentedSelectedText: Color { Self.swiftUIColor(segmentedSelectedTextRGBA, p3: displayP3) }
+    var segmentedInactiveText: Color { Self.swiftUIColor(segmentedInactiveTextRGBA, p3: displayP3) }
 
     // MARK: - AppKit Appearance & Colors
 
@@ -303,6 +313,34 @@ struct SettingsTheme: Equatable, Sendable {
             p3: displayP3
         )
 
+        let segmentedTrackFill: ChromeRGBA
+        let segmentedSelectedFill: ChromeRGBA
+        if isMidBrightDark {
+            segmentedTrackFill = windowBg
+            segmentedSelectedFill = cardBg.mixed(0.24, with: ChromeRGBA(0xFFFFFF))
+        } else if isDark {
+            segmentedTrackFill = cardBg.mixed(0.38, with: ChromeRGBA(0x000000))
+            segmentedSelectedFill = cardBg.mixed(0.18, with: ChromeRGBA(0xFFFFFF))
+        } else {
+            segmentedTrackFill = cardBg.mixed(0.10, with: ChromeRGBA(0x000000))
+            segmentedSelectedFill = cardBg.mixed(0.90, with: ChromeRGBA(0xFFFFFF))
+        }
+        let segmentedSelectedStroke = isDark
+            ? ChromeRGBA(0xFFFFFF).withAlpha(0.18)
+            : primaryText.withAlpha(0.14)
+        let segmentedSelectedText = ensureContrast(
+            primaryText,
+            against: [segmentedSelectedFill],
+            minimum: 4.5,
+            p3: displayP3
+        )
+        let segmentedInactiveText = ensureContrast(
+            secondaryText,
+            against: [segmentedTrackFill],
+            minimum: 4.5,
+            p3: displayP3
+        )
+
         return SettingsTheme(
             isDark: isDark,
             displayP3: displayP3,
@@ -338,7 +376,12 @@ struct SettingsTheme: Equatable, Sendable {
             infoSoftRGBA: infoSoft,
             infoOnSoftRGBA: infoOnSoft,
             overridePillBgRGBA: accentSoft,
-            overridePillFgRGBA: accentOnSoft
+            overridePillFgRGBA: accentOnSoft,
+            segmentedTrackFillRGBA: segmentedTrackFill,
+            segmentedSelectedFillRGBA: segmentedSelectedFill,
+            segmentedSelectedStrokeRGBA: segmentedSelectedStroke,
+            segmentedSelectedTextRGBA: segmentedSelectedText,
+            segmentedInactiveTextRGBA: segmentedInactiveText
         )
     }
 
