@@ -273,6 +273,7 @@ extension TerminalView {
 
     func clearCopyModeUI() {
         unmarkText()
+        inputContext?.discardMarkedText()
         guard copyModeState != nil || copyModePill != nil else { return }
         copyModeState = nil
         updateCopyModeOverlay()
@@ -282,18 +283,22 @@ extension TerminalView {
     func syncCopyModeStateFromCore() {
         let next = copyModeStateForTesting?(pane) ?? Core.shared.copyModeState(pane)
         guard next != copyModeState else { return }
+        if !isCopyModeTextInputPending(next?.pending), hasMarkedText() {
+            unmarkText()
+            inputContext?.discardMarkedText()
+        }
         copyModeState = next
         updateCopyModeOverlay()
         container?.refreshHeaders()
     }
 
     func beginCopyModeSearch(forward: Bool) {
-        guard isInCopyMode else { return }
+        guard isInCopyMode, copyModeState?.pending == CopyModePendingKey.none else { return }
         dispatchCopyModeKeyJSON(CopyModeKeyTranslator.charKeyEventJSON(forward ? "/" : "?"))
     }
 
     func stepCopyModeSearch(forward: Bool) {
-        guard isInCopyMode else { return }
+        guard isInCopyMode, copyModeState?.pending == CopyModePendingKey.none else { return }
         let mods: UInt8 = forward ? 0 : KeyMods.shift
         dispatchCopyModeKeyJSON(CopyModeKeyTranslator.charKeyEventJSON(forward ? "n" : "N", mods: mods, shifted: "N"))
     }
@@ -309,9 +314,8 @@ extension TerminalView {
     }
 
     func dispatchCopyModeTextInput(_ text: String) {
-        guard isInCopyMode else { return }
         for ch in text {
-            guard isInCopyMode else { break }
+            guard isInCopyMode, isCopyModeTextInputPending(copyModeState?.pending) else { break }
             let scalars = ch.unicodeScalars
             guard scalars.allSatisfy({ CopyModeKeyTranslator.isPrintableScalar($0.value) }) else { continue }
             dispatchCopyModeKeyJSON(CopyModeKeyTranslator.charKeyEventJSON(ch))
@@ -347,7 +351,7 @@ extension TerminalView {
         if isCopyModeTextInputPending(copyModeState?.pending),
            !flags.contains(.control),
            !optionIsAlt,
-           !isNamed {
+           (!isNamed || hasMarkedText()) {
             let hadMarked = hasMarkedText()
             keyTextAccumulator = []
             keyCommandIssued = false
@@ -377,6 +381,10 @@ extension TerminalView {
         switch result.outcome {
         case .ignored:
             if let snap = result.snapshot {
+                if !isCopyModeTextInputPending(snap.pending), hasMarkedText() {
+                    unmarkText()
+                    inputContext?.discardMarkedText()
+                }
                 if snap != copyModeState {
                     copyModeState = snap
                     updateCopyModeOverlay()
@@ -388,6 +396,10 @@ extension TerminalView {
             }
         case .handled:
             if let snap = result.snapshot {
+                if !isCopyModeTextInputPending(snap.pending), hasMarkedText() {
+                    unmarkText()
+                    inputContext?.discardMarkedText()
+                }
                 copyModeState = snap
                 updateCopyModeOverlay()
                 container?.refreshHeaders()

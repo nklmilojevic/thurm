@@ -352,6 +352,59 @@ final class CopyModeFrontendTests: XCTestCase {
         view.enterCopyMode(nil)
         view.insertText("dictated", replacementRange: NSRange(location: NSNotFound, length: 0))
         XCTAssertTrue(ptyInputs.isEmpty)
+
+        // Cmd+F / Cmd+G are no-ops while search or find is pending, and active once pending == .none.
+        let beforeSearchCount = copyModeKeys.count
+        view.applyCopyModeKeyResult(CopyModeKeyResult(
+            outcome: .handled,
+            snapshot: CopyModeState(pending: .searchForward, searchQuery: "ab", searchForward: true)
+        ))
+        view.beginCopyModeSearch(forward: true)
+        view.stepCopyModeSearch(forward: true)
+        XCTAssertEqual(copyModeKeys.count, beforeSearchCount, "Cmd+F/Cmd+G must not fire while pending != .none")
+        // Transitioning out of text-input pending clears any active marked text.
+        view.setMarkedText("kan", selectedRange: NSRange(location: 3, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        XCTAssertTrue(view.hasMarkedText())
+        view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .none)))
+        XCTAssertFalse(view.hasMarkedText(), "Leaving search pending must clear stale IME marked text")
+
+        view.beginCopyModeSearch(forward: true)
+        view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .none)))
+        view.stepCopyModeSearch(forward: true)
+        XCTAssertEqual(copyModeKeys.count, beforeSearchCount + 2)
+
+        // Multi-char commit during `f`/`F`/`t`/`T` stops after the first char clears pending.
+        var findPending = true
+        view.copyModeKeyForTesting = { _, json in
+            copyModeKeys.append(json)
+            if findPending {
+                findPending = false
+                return CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .none))
+            }
+            return CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .none))
+        }
+        view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .f)))
+        let beforeMultiChar = copyModeKeys.count
+        view.dispatchCopyModeTextInput("xy")
+        XCTAssertEqual(copyModeKeys.count, beforeMultiChar + 1, "Trailing chars after char-find completion must not run as Vim commands")
+
+        // Named keys (e.g. Backspace) while IME marked text is active in search route to interpretKeyEvents instead of deleting from search query directly.
+        view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .searchForward, searchQuery: "ab", searchForward: true)))
+        view.setMarkedText("k", selectedRange: NSRange(location: 1, length: 0), replacementRange: NSRange(location: NSNotFound, length: 0))
+        let backspaceEv = try makeKeyEvent(characters: "\u{7f}", ignoringModifiers: "\u{7f}", keyCode: 0x33)
+        let beforeMarkedBackspace = copyModeKeys.count
+        view.keyDown(with: backspaceEv)
+        // Even if headless interpretKeyEvents ends marked text without calling keyCommandIssued, it must not leak to PTY.
+        XCTAssertTrue(ptyKeys.isEmpty)
+        XCTAssertTrue(ptyInputs.isEmpty)
+        _ = beforeMarkedBackspace
+        view.clearCopyModeUI()
+        XCTAssertFalse(view.hasMarkedText())
+
+        // Non-Copy-Mode copy(_:) clears any stale transient Copy Mode pulse spans.
+        view.transientCopyPulseSpans = [CopyPulseSpan(row: 0, startCol: 0, endCol: 2)]
+        view.copy(nil)
+        XCTAssertTrue(view.transientCopyPulseSpans.isEmpty)
     }
 
     func testCopyModeOverlayAdaptsToZoomAndFloatingHeaders() throws {

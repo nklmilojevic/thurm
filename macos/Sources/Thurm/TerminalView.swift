@@ -1184,7 +1184,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         var copyPulseProgress: Float = -1
         var activeTransientPulseSpans: [CopyPulseSpan] = []
         if copyPulseStart > 0 {
-            let pulseDuration = Motion.duration(TerminalRenderer.copyPulseDuration * config.animationSpeed.scale)
+            let pulseDuration = reduceMotion ? 0 : TerminalRenderer.copyPulseDuration * config.animationSpeed.scale
             if let expected = transientCopyPulseGridSize,
                renderer.snapshot.cols != expected.cols || renderer.snapshot.rows != expected.rows {
                 transientCopyPulseSpans = []
@@ -1450,6 +1450,11 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             ($0.flags & CellFlag.selected) != 0
                 && ($0.flags & (CellFlag.searchFocus | CellFlag.searchMatch)) == 0
         }
+    }
+
+    func clearTransientCopyPulseSpans() {
+        transientCopyPulseSpans = []
+        transientCopyPulseGridSize = nil
     }
 
     /// Captures selected cell spans (or yanked line range for `Y`) so the copy pulse

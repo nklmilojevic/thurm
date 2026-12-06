@@ -143,6 +143,7 @@ extension TerminalView {
             dispatchCopyModeKeyJSON(CopyModeKeyTranslator.charKeyEventJSON("y"))
             return
         }
+        clearTransientCopyPulseSpans()
         guard let text = selectedText() else { return }
         PasteboardCache.shared.writeString(text)
         triggerCopyPulse()
@@ -251,7 +252,7 @@ extension TerminalView {
     // MARK: Drag and drop
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if isOffline { return [] }
+        if isOffline || isInCopyMode { return [] }
         let pb = sender.draggingPasteboard
         if pane.isRemote {
             if hostTakesFiles {
@@ -273,7 +274,7 @@ extension TerminalView {
     }
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        if isOffline { return false }
+        if isOffline || isInCopyMode { return false }
         let pb = sender.draggingPasteboard
         if hostTakesFiles {
             switch Self.uploadPlan(pb, pasting: false) {
