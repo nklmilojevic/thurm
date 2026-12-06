@@ -2,17 +2,22 @@ import Combine
 import Foundation
 import os
 
-/// Decodes a JSON integer into `UInt32`, clamping negative or overflowing values rather than trapping.
-func jsonClampedUInt32(_ v: Any?) -> UInt32? {
-    if let i = v as? Int { return UInt32(clamping: i) }
-    if let u = v as? UInt64 { return UInt32(clamping: u) }
+/// Decodes a JSON numeric value into `UInt32`, clamping negative or overflowing values rather than trapping.
+func jsonClampedUInt32(_ value: Any?) -> UInt32 {
+    jsonOptionalClampedUInt32(value) ?? 0
+}
+
+func jsonOptionalClampedUInt32(_ v: Any?) -> UInt32? {
     if let n = v as? NSNumber {
+        if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
         let d = n.doubleValue
         guard d.isFinite else { return nil }
         if d <= 0 { return 0 }
         if d >= Double(UInt32.max) { return UInt32.max }
         return UInt32(d.rounded(.towardZero))
     }
+    if let i = v as? Int { return UInt32(clamping: i) }
+    if let u = v as? UInt64 { return UInt32(clamping: u) }
     return nil
 }
 
@@ -74,6 +79,8 @@ enum AgentDefaultView: String, CaseIterable, Codable, Sendable, Identifiable {
 
     var id: String { rawValue }
 
+    var title: String { label }
+
     var label: String {
         switch self {
         case .chat: "Chat"
@@ -88,6 +95,9 @@ enum PaneViewMode: String, CaseIterable, Equatable, Hashable, Sendable {
     case diff
     case todo
     case terminal
+
+    var title: String { label }
+    var symbol: String { systemImage }
 
     var label: String {
         switch self {
@@ -368,8 +378,8 @@ enum AgentMediaRef: Equatable, Hashable, Sendable, Identifiable {
             self = .inline(
                 id: id,
                 mime: mime,
-                width: jsonClampedUInt32(d["width"]),
-                height: jsonClampedUInt32(d["height"]),
+                width: jsonOptionalClampedUInt32(d["width"]),
+                height: jsonOptionalClampedUInt32(d["height"]),
                 byteLen: byteLen,
                 alt: jsonString(d["alt"])
             )
