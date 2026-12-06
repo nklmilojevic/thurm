@@ -54,6 +54,7 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("PhotosUI"),
                 .linkedFramework("UserNotifications"),
+                .linkedFramework("AppIntents"),
                 // Needed by Rust's std / dependencies inside the static library.
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("Security"),
@@ -66,6 +67,9 @@ let package = Package(
             name: "ThurmTests",
             dependencies: ["Thurm"],
             path: "Tests/ThurmTests",
+            resources: [
+                .copy("Resources/Thurm.sdef"),
+            ],
             swiftSettings: [
                 .enableExperimentalFeature("StrictConcurrency"),
             ]

@@ -372,6 +372,7 @@ final class Remotes {
             connectFailures[host] = nil
             SessionManager.shared.resetRemoteLayoutState(for: host)
             Core.shared.disconnect(host)
+            HandoffCoordinator.shared.refreshFromSession()
             Core.shared.clearRetained(host: host)
         }
         syncCountdown()
@@ -453,6 +454,7 @@ final class Remotes {
                 connectionLost(host)
             } else if Core.shared.isConnecting(host) {
                 Core.shared.disconnect(host)
+                HandoffCoordinator.shared.refreshFromSession()
             }
         }
         if before?.phase != s.phase, ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase) {
@@ -482,6 +484,7 @@ final class Remotes {
         SessionManager.shared.clipboardSpool.cancel(host: host)
         SessionManager.shared.resetRemoteLayoutState(for: host)
         Core.shared.disconnect(host)
+        HandoffCoordinator.shared.refreshFromSession()
         SessionManager.shared.remotePortsUnknown(host)
         updateOverlays(host)
         syncCountdown()
@@ -503,6 +506,7 @@ final class Remotes {
         )
         SessionManager.shared.resetRemoteLayoutState(for: host)
         Core.shared.disconnect(host)
+        HandoffCoordinator.shared.refreshFromSession()
         SessionManager.shared.remotePortsUnknown(host)
         let failures = (connectFailures[host] ?? 0) + 1
         connectFailures[host] = failures

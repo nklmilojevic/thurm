@@ -15,6 +15,7 @@ extension SessionManager {
                 Notifications.shared.withdraw(pane: id)
                 panes[id]?.alive = false
                 updateDockBadge()
+                HandoffCoordinator.shared.refreshFromSession()
             }
         case "PaneClosed":
             if let id = key {

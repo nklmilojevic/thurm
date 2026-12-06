@@ -171,6 +171,11 @@ final class TabItem {
 /// - In native mode (`config.sidebarTabs == false`) and the quick terminal: hosts 1 `TabItem`.
 @MainActor
 final class TerminalWindowController: NSWindowController, NSWindowDelegate {
+    private static var nextAutomationID: UInt64 = 1
+
+    /// Stable process-local identifier for AppleScript / automation (avoids leaking heap pointers).
+    let automationID: UInt64
+
     /// The tabs hosted by this window, in tab order. Never empty while the window is alive.
     private(set) var tabs: [TabItem] {
         didSet { SessionManager.shared.invalidateLiveTabIndex() }
@@ -253,6 +258,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     init(tabs initialTabs: [TabItem], selectedIndex: Int = 0, contentSize: NSSize, quick: Bool = false) {
         precondition(!initialTabs.isEmpty, "TerminalWindowController requires at least one TabItem")
+        automationID = Self.nextAutomationID
+        Self.nextAutomationID &+= 1
         tabs = initialTabs
         selectedTabIndex = min(max(0, selectedIndex), initialTabs.count - 1)
         isQuick = quick

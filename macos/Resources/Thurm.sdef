@@ -1,0 +1,170 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary xmlns:xi="http://www.w3.org/2001/XInclude" title="Thurm Terminology">
+	<xi:include href="file:///System/Library/ScriptingDefinitions/CocoaStandard.sdef" xpointer="xpointer(/dictionary/suite)"/>
+
+	<suite name="Thurm Suite" code="THRM" description="Thurm terminal, workspace, pane, and remote host automation.">
+		<enumeration name="split direction" code="SDIR" description="Direction to split a terminal pane.">
+			<enumerator name="right" code="SRGT" description="Split horizontally, placing the new pane to the right."/>
+			<enumerator name="down" code="SDWN" description="Split vertically, placing the new pane below."/>
+		</enumeration>
+
+		<class-extension extends="application" description="Thurm's top-level scripting object.">
+			<cocoa class="NSApplication"/>
+			<element type="terminal window" access="r" description="Open Thurm terminal windows.">
+				<cocoa key="scriptingTerminalWindows"/>
+			</element>
+			<element type="workspace" access="r" description="Thurm workspaces.">
+				<cocoa key="scriptingWorkspaces"/>
+			</element>
+			<element type="pane" access="r" description="Live Thurm terminal panes.">
+				<cocoa key="scriptingPanes"/>
+			</element>
+			<element type="remote host" access="r" description="Configured remote Thurm hosts.">
+				<cocoa key="scriptingRemoteHosts"/>
+			</element>
+			<property name="active pane" code="THap" type="pane" access="r" description="The currently focused terminal pane.">
+				<cocoa key="scriptingActivePane"/>
+			</property>
+			<property name="current workspace" code="THcw" type="workspace" access="r" description="The workspace shown in the frontmost window.">
+				<cocoa key="scriptingCurrentWorkspace"/>
+			</property>
+		</class-extension>
+
+		<class name="terminal window" plural="terminal windows" code="THtw" description="A Thurm terminal window.">
+			<cocoa class="ThurmScriptingWindow"/>
+			<property name="id" code="ID  " type="integer" access="r" description="The unique identifier of the terminal window.">
+				<cocoa key="uniqueID"/>
+			</property>
+			<property name="name" code="pnam" type="text" access="r" description="The window title.">
+				<cocoa key="name"/>
+			</property>
+			<property name="host" code="THhs" type="text" access="r" description="The daemon host shown in this window.">
+				<cocoa key="hostName"/>
+			</property>
+			<property name="workspace name" code="THwm" type="text" access="r" description="The name of the workspace shown in this window.">
+				<cocoa key="workspaceName"/>
+			</property>
+			<property name="tab count" code="THtc" type="integer" access="r" description="The number of tabs in this window.">
+				<cocoa key="tabCount"/>
+			</property>
+			<property name="active pane" code="THap" type="pane" access="r" description="The focused pane in this window.">
+				<cocoa key="activePane"/>
+			</property>
+			<element type="pane" access="r" description="Panes hosted in this window.">
+				<cocoa key="panes"/>
+			</element>
+		</class>
+
+		<class name="workspace" plural="workspaces" code="THws" description="A Thurm workspace.">
+			<cocoa class="ThurmScriptingWorkspace"/>
+			<property name="id" code="ID  " type="integer" access="r" description="The workspace identifier.">
+				<cocoa key="uniqueID"/>
+			</property>
+			<property name="name" code="pnam" type="text" access="r" description="The workspace name.">
+				<cocoa key="name"/>
+			</property>
+			<property name="host" code="THhs" type="text" access="r" description="The daemon host of the workspace.">
+				<cocoa key="hostName"/>
+			</property>
+			<property name="active" code="THac" type="boolean" access="r" description="Whether this workspace is currently shown in a window.">
+				<cocoa key="isShown"/>
+			</property>
+			<property name="tab count" code="THtc" type="integer" access="r" description="The number of tabs in this workspace.">
+				<cocoa key="tabCount"/>
+			</property>
+		</class>
+
+		<class name="pane" plural="panes" code="THpn" description="A Thurm terminal pane.">
+			<cocoa class="ThurmScriptingPane"/>
+			<property name="id" code="ID  " type="text" access="r" description="The canonical pane identifier (host:id).">
+				<cocoa key="uniqueID"/>
+			</property>
+			<property name="name" code="pnam" type="text" access="r" description="The pane title.">
+				<cocoa key="name"/>
+			</property>
+			<property name="title" code="THtt" type="text" access="r" description="The pane title.">
+				<cocoa key="title"/>
+			</property>
+			<property name="host" code="THhs" type="text" access="r" description="The daemon host running this pane.">
+				<cocoa key="hostName"/>
+			</property>
+			<property name="working directory" code="THwd" type="text" access="r" description="The current working directory of the pane.">
+				<cocoa key="workingDirectory"/>
+			</property>
+			<property name="alive" code="THal" type="boolean" access="r" description="Whether the pane process is still alive.">
+				<cocoa key="isAlive"/>
+			</property>
+			<property name="active" code="THac" type="boolean" access="r" description="Whether this pane is currently focused.">
+				<cocoa key="isActive"/>
+			</property>
+		</class>
+
+		<class name="remote host" plural="remote hosts" code="THrh" description="A configured remote Thurm host.">
+			<cocoa class="ThurmScriptingRemoteHost"/>
+			<property name="name" code="pnam" type="text" access="r" description="The configured remote host name.">
+				<cocoa key="name"/>
+			</property>
+			<property name="connected" code="THcn" type="boolean" access="r" description="Whether the remote host daemon is currently connected.">
+				<cocoa key="isConnected"/>
+			</property>
+			<property name="phase" code="THph" type="text" access="r" description="The current connection phase of the remote host.">
+				<cocoa key="phase"/>
+			</property>
+		</class>
+
+		<command name="new terminal" code="THRMntrm" description="Open a new terminal tab or window.">
+			<cocoa class="ThurmNewTerminalCommand"/>
+			<parameter name="in directory" code="THdr" type="text" optional="yes" description="Initial working directory for the new shell.">
+				<cocoa key="directory"/>
+			</parameter>
+			<parameter name="on host" code="THoh" type="text" optional="yes" description="Target daemon host (defaults to local).">
+				<cocoa key="host"/>
+			</parameter>
+			<parameter name="new window" code="THnw" type="boolean" optional="yes" description="Open in a new window instead of a tab.">
+				<cocoa key="newWindow"/>
+			</parameter>
+			<result type="pane" description="The newly created pane, if available."/>
+		</command>
+
+		<command name="split pane" code="THRMsplt" description="Split a terminal pane.">
+			<cocoa class="ThurmSplitPaneCommand"/>
+			<parameter name="direction" code="THsd" type="split direction" optional="yes" description="Direction to split (right or down).">
+				<cocoa key="direction"/>
+			</parameter>
+			<parameter name="in directory" code="THdr" type="text" optional="yes" description="Initial working directory for the split pane.">
+				<cocoa key="directory"/>
+			</parameter>
+			<parameter name="of pane" code="THsp" type="text" optional="yes" description="Target pane identifier (defaults to active pane).">
+				<cocoa key="paneID"/>
+			</parameter>
+			<result type="pane" description="The newly created pane, if available."/>
+		</command>
+
+		<command name="focus pane" code="THRMfocs" description="Focus a terminal pane.">
+			<cocoa class="ThurmFocusPaneCommand"/>
+			<direct-parameter type="text" description="Pane identifier (host:id or numeric id)."/>
+		</command>
+
+		<command name="send text" code="THRMsend" description="Send text to a terminal pane.">
+			<cocoa class="ThurmSendTextCommand"/>
+			<direct-parameter type="text" description="Text to write to the pane."/>
+			<parameter name="to pane" code="THtp" type="text" optional="yes" description="Target pane identifier (defaults to active pane).">
+				<cocoa key="paneID"/>
+			</parameter>
+		</command>
+
+		<command name="switch workspace" code="THRMswch" description="Switch to a named workspace.">
+			<cocoa class="ThurmSwitchWorkspaceCommand"/>
+			<direct-parameter type="text" description="Name of the workspace to show."/>
+		</command>
+
+		<command name="perform action" code="THRMactn" description="Run a registered Thurm or Lua extension action.">
+			<cocoa class="ThurmPerformActionCommand"/>
+			<direct-parameter type="text" description="Action identifier to execute."/>
+			<parameter name="on host" code="THoh" type="text" optional="yes" description="Target daemon host.">
+				<cocoa key="host"/>
+			</parameter>
+		</command>
+	</suite>
+</dictionary>
