@@ -1757,3 +1757,130 @@ fn undo_close_wire_and_json_contract() {
     );
     assert_eq!(codec::encode(&resp).unwrap()[4], 41);
 }
+
+#[test]
+fn program_resume_v2_wire_and_json_contract() {
+    use thurm_proto::{
+        CAP_PROGRAM_RESUME_V2, PaneResumeRecords, PaneResumeRecordsV2, ResumeRecordInfo,
+        ResumeRecordInfoV2,
+    };
+
+    assert_eq!(CAP_PROGRAM_RESUME_V2, "program-resume-v2");
+    assert!(CAPABILITIES.contains(&CAP_PROGRAM_RESUME_V2));
+
+    let v1_rec = ResumeRecordInfo {
+        pid: 42,
+        process_name: "claude".into(),
+        argv: vec!["claude".into(), "--resume".into(), "sess-1".into()],
+        cwd: Some("/tmp".into()),
+        cwd_from_report: false,
+        first_process: false,
+        reported_at: 1_700_000_000,
+        chosen: true,
+        trusted: true,
+        rule: Some("claude".into()),
+        untrusted_reason: None,
+    };
+    let v1_resp = Response::ResumeRecords(vec![PaneResumeRecords {
+        pane: 1,
+        records: vec![v1_rec.clone()],
+    }]);
+    let v1_json = serde_json::to_value(&v1_resp).unwrap();
+    let v1_arr = assert_variant(&v1_json, "ResumeRecords", "Response::ResumeRecords")
+        .as_array()
+        .unwrap();
+    assert_keys(&v1_arr[0], &["pane", "records"], "PaneResumeRecords");
+    assert_keys(
+        &v1_arr[0]["records"][0],
+        &[
+            "pid",
+            "process_name",
+            "argv",
+            "cwd",
+            "cwd_from_report",
+            "first_process",
+            "reported_at",
+            "chosen",
+            "trusted",
+            "rule",
+            "untrusted_reason",
+        ],
+        "ResumeRecordInfo",
+    );
+
+    let v2_rec = ResumeRecordInfoV2 {
+        pid: v1_rec.pid,
+        process_name: v1_rec.process_name.clone(),
+        argv: v1_rec.argv.clone(),
+        cwd: v1_rec.cwd.clone(),
+        cwd_from_report: v1_rec.cwd_from_report,
+        first_process: v1_rec.first_process,
+        reported_at: v1_rec.reported_at,
+        chosen: v1_rec.chosen,
+        trusted: v1_rec.trusted,
+        rule: v1_rec.rule.clone(),
+        untrusted_reason: v1_rec.untrusted_reason.clone(),
+        detected: true,
+        env_keys: vec!["VIRTUAL_ENV".into()],
+    };
+    let v2_resp = Response::ResumeRecordsV2(vec![PaneResumeRecordsV2 {
+        pane: 1,
+        records: vec![v2_rec],
+    }]);
+    let v2_json = serde_json::to_value(&v2_resp).unwrap();
+    let v2_arr = assert_variant(&v2_json, "ResumeRecordsV2", "Response::ResumeRecordsV2")
+        .as_array()
+        .unwrap();
+    assert_keys(&v2_arr[0], &["pane", "records"], "PaneResumeRecordsV2");
+    assert_keys(
+        &v2_arr[0]["records"][0],
+        &[
+            "pid",
+            "process_name",
+            "argv",
+            "cwd",
+            "cwd_from_report",
+            "first_process",
+            "reported_at",
+            "chosen",
+            "trusted",
+            "rule",
+            "untrusted_reason",
+            "detected",
+            "env_keys",
+        ],
+        "ResumeRecordInfoV2",
+    );
+
+    let req_v2 = Request::ResumeRecordsV2 { pane: Some(1) };
+    let back_req = postcard_roundtrip(&Envelope {
+        id: 77,
+        request: req_v2.clone(),
+    });
+    assert_eq!(
+        serde_json::to_string(&back_req.request).unwrap(),
+        serde_json::to_string(&req_v2).unwrap()
+    );
+    let back_resp = postcard_roundtrip(&ServerMessage::Response {
+        id: 77,
+        result: Ok(v2_resp.clone()),
+    });
+    assert_eq!(
+        serde_json::to_string(&back_resp).unwrap(),
+        serde_json::to_string(&ServerMessage::Response {
+            id: 77,
+            result: Ok(v2_resp),
+        })
+        .unwrap()
+    );
+
+    // Frozen postcard indices: Request appends after UndoClose (108) -> ResumeRecordsV2 (109),
+    // and Response appends after UndoRestored (41) -> ResumeRecordsV2 (42).
+    assert_eq!(codec::encode(&Request::UndoClose).unwrap()[4], 108);
+    assert_eq!(codec::encode(&req_v2).unwrap()[4], 109);
+    assert_eq!(codec::encode(&v1_resp).unwrap()[4], 28);
+    assert_eq!(
+        codec::encode(&Response::ResumeRecordsV2(Vec::new())).unwrap()[4],
+        42
+    );
+}

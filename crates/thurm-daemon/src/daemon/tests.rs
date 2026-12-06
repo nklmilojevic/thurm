@@ -1407,6 +1407,7 @@ fn ticket_for(pane: PaneId, ticket: &str, policy: String) -> ResumeTicket {
             require_cwd: false,
             cwd_id: None,
             exe_dirs: Vec::new(),
+            env: Vec::new(),
         },
         expires: Instant::now() + Duration::from_secs(60),
         policy,

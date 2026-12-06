@@ -48,8 +48,45 @@ fn argv(pid: u32) -> Option<Vec<String>> {
 /// `name` in the environment `pid` was started with (not what it changed since).
 #[cfg(target_os = "linux")]
 pub fn env_var(pid: u32, name: &str) -> Option<String> {
-    let raw = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let raw = read_bounded_environ(pid)?;
     find_var(raw.split(|&b| b == 0), name)
+}
+
+/// All `(name, value)` pairs in the environment `pid` was started with (bounded read).
+#[cfg(target_os = "linux")]
+pub fn env_vars(pid: u32) -> Option<Vec<(String, String)>> {
+    let raw = read_bounded_environ(pid)?;
+    Some(parse_environ_entries(raw.split(|&b| b == 0)))
+}
+
+#[cfg(target_os = "linux")]
+fn read_bounded_environ(pid: u32) -> Option<Vec<u8>> {
+    use std::io::Read;
+    const MAX_ENVIRON_BYTES: usize = 1024 * 1024;
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let f = std::fs::File::open(format!("/proc/{pid}/environ")).ok()?;
+    let mut raw = Vec::new();
+    f.take((MAX_ENVIRON_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() > MAX_ENVIRON_BYTES {
+        let last_nul = raw[..MAX_ENVIRON_BYTES].iter().rposition(|&b| b == 0)?;
+        raw.truncate(last_nul);
+    }
+    Some(raw)
+}
+
+fn parse_environ_entries<'a>(entries: impl Iterator<Item = &'a [u8]>) -> Vec<(String, String)> {
+    entries
+        .filter_map(|e| {
+            let eq = e.iter().position(|&b| b == b'=')?;
+            let k = std::str::from_utf8(&e[..eq]).ok()?;
+            let v = std::str::from_utf8(&e[eq + 1..]).ok()?;
+            Some((k.to_owned(), v.to_owned()))
+        })
+        .collect()
 }
 
 fn find_var<'a>(entries: impl Iterator<Item = &'a [u8]>, name: &str) -> Option<String> {
@@ -97,6 +134,13 @@ pub fn env_var(pid: u32, name: &str) -> Option<String> {
     find_var(strings.split(|&b| b == 0).skip(argc), name)
 }
 
+/// All `(name, value)` pairs in the environment `pid` was started with.
+#[cfg(target_os = "macos")]
+pub fn env_vars(pid: u32) -> Option<Vec<(String, String)>> {
+    let (argc, strings) = procargs(pid)?;
+    Some(parse_environ_entries(strings.split(|&b| b == 0).skip(argc)))
+}
+
 #[cfg(target_os = "macos")]
 const MAX_PROCARGS_BYTES: usize = 16 * 1024 * 1024;
 
@@ -136,6 +180,9 @@ fn fetch_procargs_with(
 /// argc, and the NUL-separated argv then environment of `pid`.
 #[cfg(target_os = "macos")]
 fn procargs(pid: u32) -> Option<(usize, Vec<u8>)> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
     // KERN_PROCARGS2: argc (i32), exec path, NUL padding, argv..., env...
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     let mut size: libc::size_t = 0;
@@ -173,7 +220,7 @@ fn procargs(pid: u32) -> Option<(usize, Vec<u8>)> {
     if buf.len() < 4 {
         return None;
     }
-    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+    let argc = usize::try_from(i32::from_ne_bytes(buf[..4].try_into().ok()?)).ok()?;
     let mut rest = &buf[4..];
     // Skip exec path.
     let end = rest.iter().position(|&b| b == 0)?;
@@ -229,6 +276,12 @@ pub fn cwd(_pid: u32) -> Option<String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn env_var(_pid: u32, _name: &str) -> Option<String> {
     let _ = find_var;
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn env_vars(_pid: u32) -> Option<Vec<(String, String)>> {
+    let _ = parse_environ_entries;
     None
 }
 

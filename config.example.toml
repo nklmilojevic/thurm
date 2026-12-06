@@ -164,8 +164,11 @@ quit = "detach"
 resume_agents = true
 # Resume programs that reported a resume command via OSC 7577: "rules", "all", or "off".
 resume_programs = "rules"
-# Include built-in trust rules for OSC 7577 program resume (claude, codex, opencode, pi, agy).
+# Include built-in trust rules for OSC 7577 program resume (claude, codex, gemini, opencode,
+# aider, pi, agy, nvim, vim, htop, btop, lazygit, ssh).
 resume_default_rules = true
+# Allow resuming programs whose rule sets `detect = true` via live foreground process inspection.
+resume_detect_foreground = true
 # Exit the daemon this many seconds after the last pane closes. 0 disables this.
 daemon_idle_exit_secs = 0
 
@@ -176,6 +179,12 @@ daemon_idle_exit_secs = 0
 # command = ["mytool", "resume", "<id>"]
 # dirs = ["~/code"]
 # match_process = true
+# drop_flags = ["--yolo"]
+# drop_value_flags = ["--token"]
+# keep_flags = ["--model"]
+# env_allowlist = ["LC_*"]
+# detect = false
+# resume_args = ["--continue"]
 
 [security]
 # Enable Secure Keyboard Entry when a password prompt is detected.

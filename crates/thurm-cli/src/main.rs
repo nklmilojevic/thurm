@@ -2111,52 +2111,93 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
                         .flatten()
                 })
             };
-            let Response::ResumeRecords(list) =
-                c.request(Request::ResumeRecords { pane: target })?
-            else {
-                return Err("unexpected response".into());
-            };
-            if json {
-                println!(
-                    "{}",
-                    escape_resume_json(&serde_json::to_string_pretty(&list)?)
-                );
-            } else {
-                let mut any = false;
-                println!(
-                    "{:<5} {:<7} {:<7} {:<18} COMMAND",
-                    "PANE", "PID", "CHOSEN", "TRUST"
-                );
-                for p in &list {
-                    for r in &p.records {
-                        any = true;
-                        let chosen = if r.chosen { "*" } else { "-" };
-                        let trust = if r.trusted {
-                            match &r.rule {
-                                Some(rule) => format!("trusted ({})", escape_resume_display(rule)),
-                                None => "trusted".into(),
-                            }
-                        } else {
-                            format!(
-                                "untrusted ({})",
-                                r.untrusted_reason.as_deref().unwrap_or("unknown")
-                            )
-                        };
-                        let cmd = r
-                            .argv
-                            .iter()
-                            .map(|a| quote_resume_arg(a))
-                            .collect::<Vec<_>>()
-                            .join(" ");
+            let list: Vec<thurm_proto::PaneResumeRecordsV2> =
+                if c.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2) {
+                    let Response::ResumeRecordsV2(list) =
+                        c.request(Request::ResumeRecordsV2 { pane: target })?
+                    else {
+                        return Err("unexpected response".into());
+                    };
+                    if json {
                         println!(
-                            "{:<5} {:<7} {:<7} {:<18} {cmd}",
-                            p.pane, r.pid, chosen, trust
+                            "{}",
+                            escape_resume_json(&serde_json::to_string_pretty(&list)?)
                         );
+                        return Ok(ExitCode::SUCCESS);
                     }
+                    list
+                } else {
+                    let Response::ResumeRecords(list) =
+                        c.request(Request::ResumeRecords { pane: target })?
+                    else {
+                        return Err("unexpected response".into());
+                    };
+                    if json {
+                        println!(
+                            "{}",
+                            escape_resume_json(&serde_json::to_string_pretty(&list)?)
+                        );
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    list.into_iter()
+                        .map(|p| thurm_proto::PaneResumeRecordsV2 {
+                            pane: p.pane,
+                            records: p
+                                .records
+                                .into_iter()
+                                .map(|r| thurm_proto::ResumeRecordInfoV2 {
+                                    pid: r.pid,
+                                    process_name: r.process_name,
+                                    argv: r.argv,
+                                    cwd: r.cwd,
+                                    cwd_from_report: r.cwd_from_report,
+                                    first_process: r.first_process,
+                                    reported_at: r.reported_at,
+                                    chosen: r.chosen,
+                                    trusted: r.trusted,
+                                    rule: r.rule,
+                                    untrusted_reason: r.untrusted_reason,
+                                    detected: false,
+                                    env_keys: Vec::new(),
+                                })
+                                .collect(),
+                        })
+                        .collect()
+                };
+            let mut any = false;
+            println!(
+                "{:<5} {:<7} {:<7} {:<18} COMMAND",
+                "PANE", "PID", "CHOSEN", "TRUST"
+            );
+            for p in &list {
+                for r in &p.records {
+                    any = true;
+                    let chosen = if r.chosen { "*" } else { "-" };
+                    let trust = if r.trusted {
+                        match &r.rule {
+                            Some(rule) => format!("trusted ({})", escape_resume_display(rule)),
+                            None => "trusted".into(),
+                        }
+                    } else {
+                        format!(
+                            "untrusted ({})",
+                            r.untrusted_reason.as_deref().unwrap_or("unknown")
+                        )
+                    };
+                    let cmd = r
+                        .argv
+                        .iter()
+                        .map(|a| quote_resume_arg(a))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    println!(
+                        "{:<5} {:<7} {:<7} {:<18} {cmd}",
+                        p.pane, r.pid, chosen, trust
+                    );
                 }
-                if !any {
-                    println!("(no program resume records)");
-                }
+            }
+            if !any {
+                println!("(no program resume records)");
             }
         }
         Cmd::Procs { pane, ports } => {

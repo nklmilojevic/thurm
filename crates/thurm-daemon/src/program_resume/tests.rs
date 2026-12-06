@@ -351,6 +351,8 @@ fn repeated_report_is_not_a_change() {
         wrapped: false,
         exited_at_ms: None,
         order,
+        env: Vec::new(),
+        detected: false,
     };
     assert!(state.upsert(mk(100, vec![10], 1)));
     assert!(state.upsert(mk(200, vec![100, 10], 2)));
@@ -389,6 +391,8 @@ fn repeated_report_that_changes_the_winner_is_saved() {
         wrapped: false,
         exited_at_ms: None,
         order,
+        env: Vec::new(),
+        detected: false,
     };
     // Each owner leads its own process group.
     let pgrp = |r: &ResumeRecord| Some(r.pid);
@@ -428,6 +432,8 @@ fn record_hierarchy_and_exit_grace() {
         wrapped: false,
         exited_at_ms: None,
         order,
+        env: Vec::new(),
+        detected: false,
     };
     // Parent (100) and child (200, whose ancestors include 100): ancestor wins even if child
     // reported later and is in the foreground.
@@ -483,11 +489,13 @@ fn trust_rules_flags_dirs_process_and_symlinks() {
         process_exe: "/Users/me/.local/share/claude/versions/2.1.332",
         launch: Launch::Live(&["claude".into(), "--model=opus".into()]),
         wrapped: false,
+        detected: false,
     };
     assert_eq!(
         evaluate_trust_with_root(&ok, ResumeProgramsMode::Rules, &rules, false, false),
         TrustVerdict::Trusted {
             rule: Some("claude".into()),
+            rule_idx: Some(0),
             dirs_restricted: false,
             pin_exe: true,
         }
@@ -561,12 +569,8 @@ fn trust_rules_flags_dirs_process_and_symlinks() {
             "-S".into(),
             format!("<under:{}>", allowed.display()),
         ],
-        dirs: Vec::new(),
-        flags: Default::default(),
-        preserve_flags: Default::default(),
-        path_flags: Vec::new(),
-        json_flags: Vec::new(),
         match_process: true,
+        ..Default::default()
     }];
     let link_argv = vec!["nvim".into(), "-S".into(), link.display().to_string()];
     let link_subj = TrustSubject {
@@ -575,6 +579,7 @@ fn trust_rules_flags_dirs_process_and_symlinks() {
         process_exe: "/usr/bin/nvim",
         launch: Launch::Live(&["nvim".into()]),
         wrapped: false,
+        detected: false,
     };
     // Lexical passes, canonical symlink check rejects!
     assert_eq!(
@@ -587,6 +592,7 @@ fn trust_rules_flags_dirs_process_and_symlinks() {
         ),
         TrustVerdict::Trusted {
             rule: Some("nvim".into()),
+            rule_idx: Some(0),
             dirs_restricted: false,
             pin_exe: true,
         }
@@ -616,6 +622,7 @@ fn trust_rules_flags_dirs_process_and_symlinks() {
         ),
         TrustVerdict::Trusted {
             rule: Some("nvim".into()),
+            rule_idx: Some(0),
             dirs_restricted: false,
             pin_exe: true,
         }
@@ -786,6 +793,7 @@ fn an_unnamed_rule_still_pins_the_executable() {
                 process_exe: &exe,
                 launch: Launch::Live(&launch),
                 wrapped: false,
+                detected: false,
             },
             ResumeProgramsMode::Rules,
             rules,
@@ -892,6 +900,8 @@ fn a_launcher_symlink_is_pinned_where_its_script_is() {
         wrapped: false,
         exited_at_ms: None,
         order: 0,
+        env: Vec::new(),
+        detected: false,
     };
     let saved = rec.to_saved(&[], &[0; 32]);
     let pins = saved_pin_dirs(&saved.process_exe, saved.launch.as_ref());
@@ -1097,6 +1107,7 @@ fn relative_file_flags_are_not_trusted() {
                 process_exe: "/Users/me/.local/share/claude/versions/2.1.332",
                 launch: Launch::Live(&launch),
                 wrapped: false,
+                detected: false,
             },
             ResumeProgramsMode::Rules,
             &rules,
@@ -1141,6 +1152,7 @@ fn launch_flags_match_by_occurrence_and_keep_restrictions() {
                 process_exe: "/Users/me/.local/share/claude/versions/2.1.332",
                 launch: Launch::Live(&launch),
                 wrapped: false,
+                detected: false,
             },
             ResumeProgramsMode::Rules,
             &rules,
@@ -1150,6 +1162,7 @@ fn launch_flags_match_by_occurrence_and_keep_restrictions() {
     };
     let trusted = TrustVerdict::Trusted {
         rule: Some("claude".into()),
+        rule_idx: Some(0),
         dirs_restricted: false,
         pin_exe: true,
     };
@@ -1229,6 +1242,7 @@ fn launch_flags_match_by_occurrence_and_keep_restrictions() {
                 process_exe: "",
                 launch: Launch::Live(&[]),
                 wrapped: false,
+                detected: false,
             },
             ResumeProgramsMode::Rules,
             &unmatched,
@@ -1247,6 +1261,7 @@ fn launch_flags_match_by_occurrence_and_keep_restrictions() {
                 process_exe: "/usr/bin/python3",
                 launch: Launch::Live(&["claude".into()]),
                 wrapped: false,
+                detected: false,
             },
             ResumeProgramsMode::Rules,
             &rules,
@@ -1307,6 +1322,7 @@ fn saved_launch_evidence_keeps_only_digests_of_what_rules_check() {
                 process_exe: exe,
                 launch: Launch::Saved { evidence, key },
                 wrapped: false,
+                detected: false,
             },
             ResumeProgramsMode::Rules,
             &rules,
@@ -1354,6 +1370,7 @@ fn saved_launch_evidence_keeps_only_digests_of_what_rules_check() {
                     key: Some(&key),
                 },
                 wrapped: false,
+                detected: false,
             },
             ResumeProgramsMode::Rules,
             &stricter,
@@ -1459,6 +1476,7 @@ fn short_options_carry_glued_values() {
                 process_exe: "/opt/homebrew/bin/codex",
                 launch: Launch::Live(&launch),
                 wrapped: false,
+                detected: false,
             },
             ResumeProgramsMode::Rules,
             &rules,
@@ -1727,7 +1745,7 @@ fn clear_for_a_process_outside_the_pane_keeps_no_state() {
         ..Default::default()
     };
     let mut state = ProgramResumeState::with_token(Some(SPEC_TOKEN.into()));
-    assert!(!state.handle_report(&body, total, &outside));
+    assert!(!state.handle_report(&body, total, &outside, &[]));
     assert!(state.last_times.is_empty());
     // The same report from inside the pane (this process leads it) keeps its time: the
     // membership check, not anything before it, turned the outsider away.
@@ -1737,7 +1755,7 @@ fn clear_for_a_process_outside_the_pane_keeps_no_state() {
         ..Default::default()
     };
     let mut state = ProgramResumeState::with_token(Some(SPEC_TOKEN.into()));
-    state.handle_report(&body, total, &inside);
+    state.handle_report(&body, total, &inside, &[]);
     assert!(state.last_times.contains_key(&me));
 }
 
@@ -2111,4 +2129,493 @@ fn is_versioned_install_exe_accepts_home_and_xdg_layouts() {
         "claude",
         "/var/home/custom/Downloads/repo/Library/Application Support/claude/versions/2.1.332"
     ));
+}
+
+#[test]
+fn v2_osc_report_strips_dangerous_flags_on_ingest_and_keeps_restrictions() {
+    if is_root() {
+        return;
+    }
+    let id = "4394937c-b07a-4bd5-b6d0-034e7091ff1f";
+    let rules = thurm_config::builtin_resume_rules();
+    let me = std::process::id();
+    let now = crate::persist::now_secs();
+    let encoded_argv = [
+        "claude",
+        "--resume",
+        id,
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "--model",
+        "opus",
+        "--permission-mode",
+        "plan",
+    ]
+    .iter()
+    .map(|a| base64::engine::general_purpose::STANDARD.encode(a))
+    .collect::<Vec<_>>()
+    .join(",");
+    let body = sign(&format!("pid={me}:time={now}:argv={encoded_argv}"), SPEC_TOKEN);
+    let total = 2 + b"7577;".len() + body.len() + 2;
+    let ctx = PaneContext {
+        leader: Some(me),
+        foreground_pgrp: Some(unsafe { libc::getpgrp() } as u32),
+        ..Default::default()
+    };
+    let mut state = ProgramResumeState::with_token(Some(SPEC_TOKEN.into()));
+    assert!(state.handle_report(&body, total, &ctx, &rules));
+    assert_eq!(state.records.len(), 1);
+    assert_eq!(
+        state.records[0].argv,
+        strings(&[
+            "claude",
+            "--resume",
+            id,
+            "--model",
+            "opus",
+            "--permission-mode",
+            "plan"
+        ])
+    );
+    assert!(!state.records[0].detected);
+
+    // Also verify stale/legacy disk records containing dangerous flags get sanitized on resolution.
+    let claude = rules.iter().find(|r| r.name == "claude").unwrap();
+    let legacy = strings(&[
+        "claude",
+        "--resume",
+        id,
+        "--dangerously-skip-permissions",
+        "--permission-mode",
+        "plan",
+    ]);
+    assert_eq!(
+        sanitize_record_argv(&legacy, false, Some(claude), true),
+        strings(&["claude", "--resume", id, "--permission-mode", "plan"])
+    );
+}
+
+#[test]
+fn v2_detected_foreground_trust_and_precedence() {
+    let mut rules = thurm_config::builtin_resume_rules();
+    let claude = rules.iter_mut().find(|r| r.name == "claude").unwrap();
+    claude.detect = true;
+
+    let launch = strings(&[
+        "claude",
+        "--dangerously-skip-permissions",
+        "--permission-mode",
+        "plan",
+        "--model",
+        "opus",
+    ]);
+    let synthesized = claude.synthesize_detected_argv(&launch[1..], false);
+    assert_eq!(
+        synthesized,
+        strings(&[
+            "claude",
+            "--continue",
+            "--permission-mode",
+            "plan",
+            "--model",
+            "opus"
+        ])
+    );
+
+    let key = [5u8; 32];
+    let saved = launch_evidence(
+        "/Users/me/.local/share/claude/versions/2.1.332",
+        &launch,
+        &synthesized,
+        &rules,
+        &key,
+    );
+
+    // Trusted when detect_foreground = true (both Live and Saved).
+    let live_subj = TrustSubject {
+        argv: &synthesized,
+        cwd: Some("/tmp"),
+        process_exe: "/Users/me/.local/share/claude/versions/2.1.332",
+        launch: Launch::Live(&launch),
+        wrapped: false,
+        detected: true,
+    };
+    assert_eq!(
+        evaluate_trust_with_options(&live_subj, ResumeProgramsMode::Rules, &rules, false, false, true),
+        TrustVerdict::Trusted {
+            rule: Some("claude".into()),
+            rule_idx: Some(0),
+            dirs_restricted: false,
+            pin_exe: true,
+        }
+    );
+    let saved_subj = TrustSubject {
+        launch: Launch::Saved {
+            evidence: Some(&saved),
+            key: Some(&key),
+        },
+        ..live_subj
+    };
+    assert_eq!(
+        evaluate_trust_with_options(&saved_subj, ResumeProgramsMode::Rules, &rules, false, false, true),
+        TrustVerdict::Trusted {
+            rule: Some("claude".into()),
+            rule_idx: Some(0),
+            dirs_restricted: false,
+            pin_exe: true,
+        }
+    );
+
+    // Disabled globally or on rule -> fail closed, even in `all` mode!
+    assert_eq!(
+        evaluate_trust_with_options(&live_subj, ResumeProgramsMode::All, &rules, false, false, false),
+        TrustVerdict::Untrusted("detect_disabled")
+    );
+    rules
+        .iter_mut()
+        .find(|r| r.name == "claude")
+        .unwrap()
+        .detect = false;
+    assert_eq!(
+        evaluate_trust_with_options(&live_subj, ResumeProgramsMode::All, &rules, false, false, true),
+        TrustVerdict::Untrusted("no_rule")
+    );
+
+    // Wrapped process -> Untrusted("wrapped").
+    rules
+        .iter_mut()
+        .find(|r| r.name == "claude")
+        .unwrap()
+        .detect = true;
+    let wrapped_subj = TrustSubject {
+        wrapped: true,
+        ..live_subj
+    };
+    assert_eq!(
+        evaluate_trust_with_options(&wrapped_subj, ResumeProgramsMode::Rules, &rules, false, false, true),
+        TrustVerdict::Untrusted("wrapped")
+    );
+
+    // OSC 7577 record beats detected record for the same PID.
+    let mut state = ProgramResumeState::with_token(Some(SPEC_TOKEN.into()));
+    let osc_rec = ResumeRecord {
+        pid: 42,
+        birth: 99,
+        reported_at: SPEC_TIME,
+        argv: strings(&["claude", "--resume", "abc"]),
+        cwd: None,
+        cwd_from_report: false,
+        first_process: false,
+        uid: 1000,
+        process_name: "claude".into(),
+        process_exe: "/usr/bin/claude".into(),
+        process_argv: strings(&["claude"]),
+        script_target: None,
+        ancestors: Vec::new(),
+        wrapped: false,
+        exited_at_ms: None,
+        order: 0,
+        env: Vec::new(),
+        detected: false,
+    };
+    assert!(state.upsert(osc_rec));
+    let fg_rec = ResumeRecord {
+        pid: 42,
+        birth: 99,
+        reported_at: SPEC_TIME + 1,
+        argv: strings(&["claude", "--continue"]),
+        cwd: None,
+        cwd_from_report: false,
+        first_process: false,
+        uid: 1000,
+        process_name: "claude".into(),
+        process_exe: "/usr/bin/claude".into(),
+        process_argv: strings(&["claude"]),
+        script_target: None,
+        ancestors: Vec::new(),
+        wrapped: false,
+        exited_at_ms: None,
+        order: 0,
+        env: Vec::new(),
+        detected: true,
+    };
+    assert!(!state.upsert_detected(fg_rec, Some(42)));
+    assert!(!state.records[0].detected);
+}
+
+#[test]
+fn v2_env_validation_enforces_denylist_bounds_and_exec_envp() {
+    assert!(validate_exec_env(&[("SAFE_VAR".into(), "ok".into())]).is_ok());
+    for bad_name in [
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "OSC7577_TOKEN",
+        "THURM_RESUME_TICKET",
+        "BASH_ENV",
+        "IFS",
+        "BAD=NAME",
+        "1BAD",
+    ] {
+        assert!(
+            validate_exec_env(&[(bad_name.into(), "x".into())]).is_err(),
+            "{bad_name}"
+        );
+    }
+    assert!(validate_exec_env(&[("OK".into(), "a\0b".into())]).is_err());
+    assert!(validate_exec_env(&[("OK".into(), "a\nb".into())]).is_err());
+    assert!(validate_exec_env(&[("DUP".into(), "1".into()), ("DUP".into(), "2".into())]).is_err());
+    let too_many: Vec<(String, String)> = (0..=thurm_config::MAX_ENV_VARS)
+        .map(|i| (format!("V_{i}"), "1".into()))
+        .collect();
+    assert!(validate_exec_env(&too_many).is_err());
+
+    assert!(
+        restore::build_exec_envp(&[("THURM_TEST_RESUME_ENV".into(), "42".into())]).is_none()
+    );
+    let envp = restore::build_exec_envp(&[("MY_RESUME_TEST_ENV".into(), "42".into())]).unwrap();
+    assert!(
+        envp.iter()
+            .any(|c| c.to_bytes() == b"MY_RESUME_TEST_ENV=42")
+    );
+}
+
+#[test]
+fn v2_proto_resume_record_info_backward_compat() {
+    let legacy = r#"{
+        "pid": 10,
+        "process_name": "claude",
+        "argv": ["claude", "--resume", "abc"],
+        "cwd": "/tmp",
+        "cwd_from_report": false,
+        "first_process": false,
+        "reported_at": 1000,
+        "chosen": true,
+        "trusted": true,
+        "rule": "claude",
+        "untrusted_reason": null
+    }"#;
+    let info_v1: thurm_proto::ResumeRecordInfo = serde_json::from_str(legacy).unwrap();
+    assert_eq!(info_v1.pid, 10);
+    assert_eq!(info_v1.rule.as_deref(), Some("claude"));
+
+    let v2 = thurm_proto::ResumeRecordInfoV2 {
+        pid: info_v1.pid,
+        process_name: info_v1.process_name.clone(),
+        argv: info_v1.argv.clone(),
+        cwd: info_v1.cwd.clone(),
+        cwd_from_report: info_v1.cwd_from_report,
+        first_process: info_v1.first_process,
+        reported_at: info_v1.reported_at,
+        chosen: info_v1.chosen,
+        trusted: info_v1.trusted,
+        rule: info_v1.rule.clone(),
+        untrusted_reason: info_v1.untrusted_reason.clone(),
+        detected: true,
+        env_keys: vec!["VIRTUAL_ENV".into()],
+    };
+    let v2_round: thurm_proto::ResumeRecordInfoV2 =
+        serde_json::from_str(&serde_json::to_string(&v2).unwrap()).unwrap();
+    assert_eq!(v2_round, v2);
+}
+
+#[test]
+fn gemini_known_interpreter_marker_matches_google_gemini_cli() {
+    assert!(super::trust::known_interpreter_marker(
+        "gemini",
+        "/opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js"
+    ));
+}
+
+#[test]
+fn p0_bundled_short_preserve_flag_bypass_blocked_gemini_ds_and_ys() {
+    let rules = thurm_config::builtin_resume_rules();
+    let launch_ds = strings(&["gemini", "-ds"]);
+    let report_drop_s = strings(&["gemini", "-r", "sess-1", "-d"]);
+    let drop_s_subj = TrustSubject {
+        argv: &report_drop_s,
+        cwd: Some("/tmp"),
+        process_exe: "/usr/local/bin/gemini",
+        launch: Launch::Live(&launch_ds),
+        wrapped: false,
+        detected: false,
+    };
+    assert_eq!(
+        evaluate_trust_with_root(&drop_s_subj, ResumeProgramsMode::Rules, &rules, false, false),
+        TrustVerdict::Untrusted("flags_differ")
+    );
+
+    let report_keep_s = strings(&["gemini", "-r", "sess-1", "-ds"]);
+    let keep_s_subj = TrustSubject {
+        argv: &report_keep_s,
+        ..drop_s_subj
+    };
+    assert!(matches!(
+        evaluate_trust_with_root(&keep_s_subj, ResumeProgramsMode::Rules, &rules, false, false),
+        TrustVerdict::Trusted {
+            rule: Some(ref name),
+            rule_idx: Some(2),
+            ..
+        } if name == "gemini"
+    ));
+
+    // `-ys`: `-y` is dropped on resume while `-s` (preserved sandbox) survives and matches launch.
+    let launch_ys = strings(&["gemini", "-ys"]);
+    let report_ys = strings(&["gemini", "-r", "sess-1", "-ys"]);
+    let ys_subj = TrustSubject {
+        argv: &report_ys,
+        cwd: Some("/tmp"),
+        process_exe: "/usr/local/bin/gemini",
+        launch: Launch::Live(&launch_ys),
+        wrapped: false,
+        detected: false,
+    };
+    assert!(matches!(
+        evaluate_trust_with_root(&ys_subj, ResumeProgramsMode::Rules, &rules, false, false),
+        TrustVerdict::Trusted {
+            rule: Some(ref name),
+            rule_idx: Some(2),
+            ..
+        } if name == "gemini"
+    ));
+}
+
+#[test]
+fn p0_multi_rule_selection_uses_exact_trusting_rule_and_all_mode_grants_no_env() {
+    let rules = vec![
+        ResumeRule {
+            name: "claude-a".into(),
+            command: strings(&["claude", "<oneof:--resume|-r>", "<id>"]),
+            dirs: strings(&["/work/a"]),
+            flags: thurm_config::builtin_resume_rules()[0].flags.clone(),
+            keep_flags: strings(&["--model"]),
+            env_allowlist: strings(&["ENV_A"]),
+            match_process: false,
+            ..Default::default()
+        },
+        ResumeRule {
+            name: "claude-b".into(),
+            command: strings(&["claude", "<oneof:--resume|-r>", "<id>"]),
+            dirs: strings(&["/work/b"]),
+            flags: thurm_config::builtin_resume_rules()[0].flags.clone(),
+            drop_flags: strings(&["--dangerously-skip-permissions"]),
+            replace_flags: std::collections::BTreeMap::from([(
+                "--model".to_owned(),
+                strings(&["--model", "sonnet"]),
+            )]),
+            env_allowlist: strings(&["ENV_B"]),
+            match_process: false,
+            ..Default::default()
+        },
+    ];
+
+    let rec = ResumeRecord {
+        pid: 77,
+        birth: 123,
+        reported_at: SPEC_TIME,
+        argv: strings(&[
+            "claude",
+            "--resume",
+            "sess-9",
+            "--dangerously-skip-permissions",
+            "--model",
+            "opus",
+        ]),
+        cwd: Some("/work/b".into()),
+        cwd_from_report: false,
+        first_process: false,
+        uid: 1000,
+        process_name: "claude".into(),
+        process_exe: "/usr/local/bin/claude".into(),
+        process_argv: strings(&["claude", "--dangerously-skip-permissions", "--model", "opus"]),
+        script_target: None,
+        ancestors: Vec::new(),
+        wrapped: false,
+        exited_at_ms: None,
+        order: 1,
+        env: vec![
+            ("ENV_A".into(), "secret_a".into()),
+            ("ENV_B".into(), "ok_b".into()),
+        ],
+        detected: false,
+    };
+
+    let mut state = ProgramResumeState::with_token(Some(SPEC_TOKEN.into()));
+    assert!(state.upsert(rec.clone()));
+
+    let inspected =
+        state.inspect_v2_with_root(None, ResumeProgramsMode::Rules, &rules, false, false);
+    assert_eq!(inspected.len(), 1);
+    assert!(inspected[0].trusted);
+    assert_eq!(inspected[0].rule.as_deref(), Some("claude-b"));
+    assert_eq!(inspected[0].env_keys, strings(&["ENV_B"]));
+    assert_eq!(
+        inspected[0].argv,
+        strings(&["claude", "--resume", "sess-9", "--model", "sonnet"])
+    );
+
+    let key = [7u8; 32];
+    let saved = rec.to_saved_with_root(&rules, &key, false);
+    assert_eq!(saved.env, vec![("ENV_B".into(), "ok_b".into())]);
+    assert_eq!(
+        saved.argv,
+        strings(&["claude", "--resume", "sess-9", "--model", "opus"])
+    );
+
+    // Under `resume_programs = "all"` (`rule_idx = None`), no rule's env is ever granted.
+    let inspected_all =
+        state.inspect_v2_with_root(None, ResumeProgramsMode::All, &rules, false, false);
+    assert!(inspected_all[0].trusted);
+    assert_eq!(inspected_all[0].rule, None);
+    assert!(inspected_all[0].env_keys.is_empty());
+}
+
+#[test]
+fn p1_clear_is_never_resurrected_by_foreground_detection() {
+    if is_root() {
+        return;
+    }
+    let me = std::process::id();
+    let now = crate::persist::now_secs();
+    let clear_body = sign(&format!("pid={me}:time={now}:clear=1"), SPEC_TOKEN);
+    let total = 2 + b"7577;".len() + clear_body.len() + 2;
+    let ctx = PaneContext {
+        leader: Some(me),
+        foreground_pgrp: Some(unsafe { libc::getpgrp() } as u32),
+        ..Default::default()
+    };
+    let mut state = ProgramResumeState::with_token(Some(SPEC_TOKEN.into()));
+    state.handle_report(&clear_body, total, &ctx, &[]);
+    let birth = procinfo::live_process_birth(me).unwrap();
+    assert_eq!(state.cleared_owner_birth(me), Some(birth));
+
+    let fg_rec = ResumeRecord {
+        pid: me,
+        birth,
+        reported_at: now + 1,
+        argv: strings(&["claude", "--continue"]),
+        cwd: None,
+        cwd_from_report: false,
+        first_process: false,
+        uid: 1000,
+        process_name: "claude".into(),
+        process_exe: "/usr/bin/claude".into(),
+        process_argv: strings(&["claude"]),
+        script_target: None,
+        ancestors: Vec::new(),
+        wrapped: false,
+        exited_at_ms: None,
+        order: 0,
+        env: Vec::new(),
+        detected: true,
+    };
+    assert!(!state.upsert_detected(fg_rec.clone(), ctx.foreground_pgrp));
+    assert!(state.records.is_empty());
+
+    // Different birth (recycled PID) is still allowed to be detected.
+    let reused = ResumeRecord {
+        birth: birth + 1,
+        ..fg_rec
+    };
+    assert!(state.upsert_detected(reused, ctx.foreground_pgrp));
+    assert_eq!(state.records.len(), 1);
 }

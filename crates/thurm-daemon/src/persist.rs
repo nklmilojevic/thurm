@@ -81,6 +81,13 @@ pub struct SavedProgramResume {
     /// True once restore has attempted this record, so crashes or failures never retry.
     #[serde(default)]
     pub attempted: bool,
+    /// Allowlisted environment variables captured for restoration (sealed on disk with the record).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<(String, String)>,
+    /// True when synthesized from live foreground process detection (`detect = true`) rather than
+    /// an OSC 7577 escape report.
+    #[serde(default)]
+    pub detected: bool,
 }
 
 /// The part of an owner's launch command line that trust rules look at, as saved. Other launch
@@ -578,6 +585,8 @@ mod tests {
                     }),
                     wrapped: false,
                     attempted: false,
+                    env: Vec::new(),
+                    detected: false,
                 }),
                 size: PaneSize::default().into(),
             }],

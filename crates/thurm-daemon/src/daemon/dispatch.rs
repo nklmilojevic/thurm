@@ -1934,47 +1934,10 @@ impl Daemon {
                 Response::PendingPrompt(st.agent.pending_prompt(pane))
             }),
             Request::ResumeRecords { pane } => {
-                // The records hold programs' arguments, which can carry credentials (sealed on
-                // disk for that reason): only for the `thurm resume` CLI of this user on this
-                // machine, never a remote, mobile or SSH-forwarded client.
-                if !client.is_local_cli() {
-                    return Err("not allowed".into());
-                }
-                let (mode, rules) = {
-                    let cfg = self.config.read();
-                    (cfg.session.resume_programs, cfg.resume_rules())
-                };
-                let targets: Vec<Arc<Pane>> = match pane {
-                    Some(id) => vec![self.pane(id).ok_or_else(|| format!("unknown pane {id}"))?],
-                    None => self.all_panes(),
-                };
-                // A client still reading earlier answers gets no more (each can be large).
-                if client.total_queued_bytes() > OUTPUT_BACKLOG_BYTES {
-                    return Err("busy: read the previous answers first".into());
-                }
-                let all = pane.is_none();
-                let mut list = Vec::with_capacity(targets.len());
-                let mut bytes = 0;
-                for p in targets {
-                    let records = {
-                        let st = p.state.lock();
-                        st.resume.inspect(st.pty.foreground_pgrp(), mode, &rules)
-                    };
-                    let entry = thurm_proto::PaneResumeRecords {
-                        pane: p.id,
-                        records,
-                    };
-                    bytes += resume_records_weight(std::slice::from_ref(&entry));
-                    if all && bytes > RESUME_LIST_BYTES {
-                        return Err(
-                            "too many program resume records to list at once: ask for one pane \
-                             (thurm resume --pane ID)"
-                                .into(),
-                        );
-                    }
-                    list.push(entry);
-                }
-                Ok(Response::ResumeRecords(list))
+                self.handle_resume_records(client, pane, false)
+            }
+            Request::ResumeRecordsV2 { pane } => {
+                self.handle_resume_records(client, pane, true)
             }
             Request::TakeResume { ticket } => {
                 // Only this user's own processes on this machine (the pane's shell).
@@ -2139,6 +2102,85 @@ impl Daemon {
         };
         let result = self.ext_call(client, method, params)?;
         Ok(Response::Text(result.to_string()))
+    }
+
+    /// [`Request::ResumeRecords`] / [`Request::ResumeRecordsV2`]: returns per-pane resume
+    /// diagnostics strictly to the local `thurm` CLI of this user.
+    fn handle_resume_records(
+        &self,
+        client: &Client,
+        pane: Option<PaneId>,
+        v2: bool,
+    ) -> Result<Response, String> {
+        // The records hold programs' arguments, which can carry credentials (sealed on disk for
+        // that reason): only for the `thurm resume` CLI of this user on this machine, never a
+        // remote, mobile or SSH-forwarded client.
+        if !client.is_local_cli() {
+            return Err("not allowed".into());
+        }
+        let (mode, rules, detect_foreground) = {
+            let cfg = self.config.read();
+            (
+                cfg.session.resume_programs,
+                cfg.resume_rules(),
+                cfg.session.resume_detect_foreground,
+            )
+        };
+        let targets: Vec<Arc<Pane>> = match pane {
+            Some(id) => vec![self.pane(id).ok_or_else(|| format!("unknown pane {id}"))?],
+            None => self.all_panes(),
+        };
+        // A client still reading earlier answers gets no more (each can be large).
+        if client.total_queued_bytes() > OUTPUT_BACKLOG_BYTES {
+            return Err("busy: read the previous answers first".into());
+        }
+        let all = pane.is_none();
+        let mut bytes = 0usize;
+        let check_budget = |bytes: usize| -> Result<(), String> {
+            if all && bytes > RESUME_LIST_BYTES {
+                return Err(
+                    "too many program resume records to list at once: ask for one pane \
+                     (thurm resume --pane ID)"
+                        .into(),
+                );
+            }
+            Ok(())
+        };
+        if v2 {
+            let mut list = Vec::with_capacity(targets.len());
+            for p in targets {
+                let records = {
+                    let st = p.state.lock();
+                    st.resume
+                        .inspect_v2(st.pty.foreground_pgrp(), mode, &rules, detect_foreground)
+                };
+                let entry = thurm_proto::PaneResumeRecordsV2 {
+                    pane: p.id,
+                    records,
+                };
+                bytes += resume_records_v2_weight(std::slice::from_ref(&entry));
+                check_budget(bytes)?;
+                list.push(entry);
+            }
+            Ok(Response::ResumeRecordsV2(list))
+        } else {
+            let mut list = Vec::with_capacity(targets.len());
+            for p in targets {
+                let records = {
+                    let st = p.state.lock();
+                    st.resume
+                        .inspect(st.pty.foreground_pgrp(), mode, &rules, detect_foreground)
+                };
+                let entry = thurm_proto::PaneResumeRecords {
+                    pane: p.id,
+                    records,
+                };
+                bytes += resume_records_weight(std::slice::from_ref(&entry));
+                check_budget(bytes)?;
+                list.push(entry);
+            }
+            Ok(Response::ResumeRecords(list))
+        }
     }
 
     fn pane_git_cwd(&self, pane: PaneId) -> Result<String, String> {

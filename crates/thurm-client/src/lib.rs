@@ -1714,6 +1714,15 @@ impl Client {
                     .into(),
             ));
         }
+        if matches!(env.request, Request::ResumeRecordsV2 { .. })
+            && !matches!(&*self.hello.lock(), Some(Response::Hello { capabilities, .. })
+                if capabilities.iter().any(|c| c == thurm_proto::CAP_PROGRAM_RESUME_V2))
+        {
+            return Err(ClientError::Daemon(
+                "this Thurm daemon does not support program resume v2 yet; update Thurm on the host you connected to"
+                    .into(),
+            ));
+        }
         Ok(codec::encode(env)?)
     }
 

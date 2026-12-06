@@ -110,6 +110,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_TODO,
     CAP_IDEMPOTENCY,
     CAP_UNDO_CLOSE,
+    CAP_PROGRAM_RESUME_V2,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -176,6 +177,10 @@ pub const CAP_IDEMPOTENCY: &str = "idempotency";
 /// The daemon answers [`Request::ClosePaneUndoable`], [`Request::ClosePanesUndoable`], and
 /// [`Request::UndoClose`] with bounded, caller-scoped TTL quarantine for recently closed panes.
 pub const CAP_UNDO_CLOSE: &str = "undo_close";
+
+/// The daemon supports Program Resume v2 flag rewriting, env allowlists, and foreground detection,
+/// and answers [`Request::ResumeRecordsV2`] with [`Response::ResumeRecordsV2`].
+pub const CAP_PROGRAM_RESUME_V2: &str = "program-resume-v2";
 
 /// Maximum quarantine TTL (in seconds) accepted by [`Request::ClosePaneUndoable`] and
 /// [`Request::ClosePanesUndoable`].
@@ -997,6 +1002,11 @@ pub enum Request {
     /// Answers [`Response::UndoRestored`], or an error when nothing undoable remains for the
     /// caller's identity scope. Requires [`CAP_UNDO_CLOSE`].
     UndoClose,
+    /// Program Resume v2 records held for `pane`, or every pane when `None`.
+    /// Answers [`Response::ResumeRecordsV2`]. Requires [`CAP_PROGRAM_RESUME_V2`].
+    ResumeRecordsV2 {
+        pane: Option<PaneId>,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1263,6 +1273,8 @@ pub enum Response {
     UndoRestored {
         panes: Vec<PaneInfo>,
     },
+    /// Program Resume v2 records for one or more panes ([`Request::ResumeRecordsV2`]).
+    ResumeRecordsV2(Vec<PaneResumeRecordsV2>),
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1304,6 +1316,38 @@ pub struct ResumeRecordInfo {
     pub rule: Option<String>,
     /// Why this record is not currently trusted (e.g. `no_rule`, `wrapped`, `dir_not_allowed`).
     pub untrusted_reason: Option<String>,
+}
+
+/// Program Resume v2 records currently held for one pane ([`CAP_PROGRAM_RESUME_V2`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PaneResumeRecordsV2 {
+    pub pane: PaneId,
+    pub records: Vec<ResumeRecordInfoV2>,
+}
+
+/// One accepted Program Resume v2 record, including detection source and allowlisted env keys.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ResumeRecordInfoV2 {
+    pub pid: u32,
+    pub process_name: String,
+    pub argv: Vec<String>,
+    pub cwd: Option<String>,
+    pub cwd_from_report: bool,
+    pub first_process: bool,
+    pub reported_at: u64,
+    /// Whether this is the pane's current candidate, before trust and restore-time checks.
+    pub chosen: bool,
+    /// Whether current trust rules allow resuming this record.
+    pub trusted: bool,
+    /// Name of the matching rule, when trusted under `"rules"` mode.
+    pub rule: Option<String>,
+    /// Why this record is not currently trusted (e.g. `no_rule`, `wrapped`, `dir_not_allowed`).
+    pub untrusted_reason: Option<String>,
+    /// True when synthesized from live foreground process detection (`detect = true`) rather
+    /// than an OSC 7577 escape report.
+    pub detected: bool,
+    /// Names of allowlisted environment variables captured for restoration (values omitted).
+    pub env_keys: Vec<String>,
 }
 
 /// A pane that had keyboard focus in a UI (the Mac app, the iOS app).
@@ -3502,5 +3546,127 @@ mod tests {
         let resp_json = serde_json::to_string(&resp).expect("json");
         let resp_json_back: ServerMessage = serde_json::from_str(&resp_json).expect("decodes json");
         assert_eq!(to_json(&resp_json_back), to_json(&resp));
+    }
+
+    #[test]
+    fn program_resume_v2_postcard_index_and_json() {
+        assert_eq!(CAP_PROGRAM_RESUME_V2, "program-resume-v2");
+        assert!(CAPABILITIES.contains(&CAP_PROGRAM_RESUME_V2));
+
+        // Request::UndoClose remains index 108; Request::ResumeRecordsV2 appends at 109.
+        assert_eq!(postcard::to_allocvec(&Request::UndoClose).unwrap()[0], 108);
+        let req_v2 = Request::ResumeRecordsV2 { pane: Some(3) };
+        let req_v2_bytes = postcard::to_allocvec(&req_v2).unwrap();
+        assert_eq!(req_v2_bytes[0], 109);
+        assert!(matches!(
+            postcard::from_bytes::<Request>(&req_v2_bytes).unwrap(),
+            Request::ResumeRecordsV2 { pane: Some(3) }
+        ));
+        let req_json = r#"{"ResumeRecordsV2":{"pane":3}}"#;
+        assert_eq!(to_json(&req_v2), req_json);
+
+        // Response::UndoRestored remains index 41; Response::ResumeRecordsV2 appends at 42.
+        assert_eq!(
+            postcard::to_allocvec(&Response::UndoRestored { panes: Vec::new() }).unwrap()[0],
+            41
+        );
+
+        // ResumeRecordInfo v1 layout stays frozen (exactly 11 fields, identical postcard bytes).
+        #[derive(Serialize)]
+        struct LegacyResumeRecordInfoV1 {
+            pid: u32,
+            process_name: String,
+            argv: Vec<String>,
+            cwd: Option<String>,
+            cwd_from_report: bool,
+            first_process: bool,
+            reported_at: u64,
+            chosen: bool,
+            trusted: bool,
+            rule: Option<String>,
+            untrusted_reason: Option<String>,
+        }
+        let legacy = vec![PaneResumeRecords {
+            pane: 1,
+            records: vec![ResumeRecordInfo {
+                pid: 42,
+                process_name: "claude".into(),
+                argv: vec!["claude".into(), "--resume".into(), "id1".into()],
+                cwd: Some("/tmp".into()),
+                cwd_from_report: false,
+                first_process: false,
+                reported_at: 1700000000,
+                chosen: true,
+                trusted: true,
+                rule: Some("claude".into()),
+                untrusted_reason: None,
+            }],
+        }];
+        let legacy_shadow = vec![(
+            1u64,
+            vec![LegacyResumeRecordInfoV1 {
+                pid: 42,
+                process_name: "claude".into(),
+                argv: vec!["claude".into(), "--resume".into(), "id1".into()],
+                cwd: Some("/tmp".into()),
+                cwd_from_report: false,
+                first_process: false,
+                reported_at: 1700000000,
+                chosen: true,
+                trusted: true,
+                rule: Some("claude".into()),
+                untrusted_reason: None,
+            }],
+        )];
+        let v1_bytes = postcard::to_allocvec(&Response::ResumeRecords(legacy.clone())).unwrap();
+        let shadow_bytes = postcard::to_allocvec(&legacy_shadow).unwrap();
+        assert_eq!(&v1_bytes[1..], shadow_bytes.as_slice());
+        match postcard::from_bytes::<Response>(&v1_bytes).unwrap() {
+            Response::ResumeRecords(got) => {
+                assert_eq!(to_json(&got), to_json(&legacy));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Response::ResumeRecordsV2 appends at index 42 and round-trips over postcard & JSON.
+        let v2 = Response::ResumeRecordsV2(vec![PaneResumeRecordsV2 {
+            pane: 1,
+            records: vec![ResumeRecordInfoV2 {
+                pid: 42,
+                process_name: "ssh".into(),
+                argv: vec!["ssh".into(), "example.com".into()],
+                cwd: Some("/tmp".into()),
+                cwd_from_report: false,
+                first_process: false,
+                reported_at: 1700000000,
+                chosen: true,
+                trusted: true,
+                rule: Some("ssh".into()),
+                untrusted_reason: None,
+                detected: true,
+                env_keys: vec!["LANG".into()],
+            }],
+        }]);
+        let v2_items = match &v2 {
+            Response::ResumeRecordsV2(items) => items.clone(),
+            _ => unreachable!(),
+        };
+        let v2_bytes = postcard::to_allocvec(&v2).unwrap();
+        assert_eq!(v2_bytes[0], 42);
+        match postcard::from_bytes::<Response>(&v2_bytes).unwrap() {
+            Response::ResumeRecordsV2(got) => {
+                assert_eq!(to_json(&got), to_json(&v2_items));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let msg = ServerMessage::Response {
+            id: 7,
+            result: Ok(v2),
+        };
+        let msg_json = serde_json::to_string(&msg).unwrap();
+        assert_eq!(
+            to_json(&serde_json::from_str::<ServerMessage>(&msg_json).unwrap()),
+            to_json(&msg)
+        );
     }
 }

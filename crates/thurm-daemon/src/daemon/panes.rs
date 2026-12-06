@@ -774,14 +774,31 @@ impl Daemon {
         if events.is_empty() {
             return;
         }
-        let (cfg, configured_shell) = {
+        let (cfg, configured_shell, resume_mode, resume_rules, has_resume) = {
             let c = self.config.read();
-            let shell = events
+            let has_resume = events
                 .iter()
-                .any(|e| matches!(e, TermEvent::ProgramResume { .. }))
+                .any(|e| matches!(e, TermEvent::ProgramResume { .. }));
+            let shell = has_resume
                 .then(|| c.terminal.shell.as_ref().and_then(|s| s.first()).cloned())
                 .flatten();
-            (c.notifications.clone(), shell)
+            let rules = if has_resume {
+                c.resume_rules()
+            } else {
+                Vec::new()
+            };
+            (
+                c.notifications.clone(),
+                shell,
+                c.session.resume_programs,
+                rules,
+                has_resume,
+            )
+        };
+        let trusted_shells = if has_resume {
+            program_resume::PaneContext::resolve_trusted_shells(configured_shell.as_deref())
+        } else {
+            Vec::new()
         };
         enum TermBroadcast {
             Event(Box<Outgoing>),
@@ -793,24 +810,28 @@ impl Daemon {
         let mut outgoing: Vec<TermBroadcast> = Vec::new();
         let mut direct_events: Vec<(Arc<Client>, Event)> = Vec::new();
         let quiet = {
-            let mut st = pane.state.lock();
-            let quiet = st.is_hidden();
+            let mut guard = Some(pane.state.lock());
             for ev in events {
+                let quiet = guard
+                    .get_or_insert_with(|| pane.state.lock())
+                    .is_hidden();
                 match ev {
                     TermEvent::PtyWrite(b) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         if !st.closed {
                             pane.write(b);
                         }
                     }
                     TermEvent::Title(_) => {
-                        let next_shell = raw_shell_title(&st);
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        let next_shell = raw_shell_title(st);
                         if next_shell != st.shell_title {
                             st.shell_title = next_shell;
                             shell_title_changed = true;
                         }
                         // Through `pane_title`: an agent's session topic stays put while the
                         // agent repaints its own title ("◑ Fix login bug") with every frame.
-                        let title = pane_title(&st, st.info.foreground.as_ref());
+                        let title = pane_title(st, st.info.foreground.as_ref());
                         if title != st.info.title {
                             st.info.title = title;
                             info_changed = true;
@@ -829,6 +850,7 @@ impl Daemon {
                         }
                     }
                     TermEvent::ClipboardLoad => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         if quiet {
                             st.pending_osc52_read = None;
                             st.term.clear_clipboard_load();
@@ -847,6 +869,7 @@ impl Daemon {
                         }
                     }
                     TermEvent::Notify { title, body } => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         st.agent.flag_attention();
                         if !quiet && cfg.enabled && cfg.program_notifications {
                             let title = if title.is_empty() {
@@ -869,6 +892,7 @@ impl Daemon {
                         }
                     }
                     TermEvent::Cwd(d) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         st.shell_integration_seen = true;
                         if st.osc_cwd.as_deref() != Some(&d) {
                             st.osc_cwd = Some(d.clone());
@@ -877,6 +901,7 @@ impl Daemon {
                         }
                     }
                     TermEvent::PromptStart => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         st.shell_integration_seen = true;
                         if !st.info.at_prompt {
                             st.info.at_prompt = true;
@@ -902,6 +927,7 @@ impl Daemon {
                         }
                     }
                     TermEvent::CommandStart => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         if !quiet {
                             self.ports.poke();
                         }
@@ -909,8 +935,12 @@ impl Daemon {
                         st.command_started = Some(Instant::now());
                         info_changed = true;
                     }
-                    TermEvent::CommandLine(c) => st.command_line = Some(c),
+                    TermEvent::CommandLine(c) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
+                        st.command_line = Some(c);
+                    }
                     TermEvent::CommandFinished(code) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         if !quiet {
                             self.ports.poke();
                         }
@@ -961,6 +991,7 @@ impl Daemon {
                         st.command_line = None;
                     }
                     TermEvent::Progress(p) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         st.osc_progress = p;
                         st.info.progress =
                             p.or_else(|| crate::agents::program::progress(&st.info.programs));
@@ -969,13 +1000,14 @@ impl Daemon {
                     // Each report in turn: a request answered within the same read still
                     // notifies.
                     TermEvent::ProgramStatus(records) => {
+                        let st = guard.get_or_insert_with(|| pane.state.lock());
                         // Whose report: the group in the foreground when its bytes were read.
                         st.programs_pgrp = st.output_pgrp.or_else(|| st.pty.foreground_pgrp());
                         if quiet {
-                            self.apply_programs(&mut st, records);
+                            self.apply_programs(st, records);
                         } else {
                             outgoing.extend(
-                                self.sync_programs(pane.id, &mut st, records)
+                                self.sync_programs(pane.id, st, records)
                                     .into_iter()
                                     .map(|ev| TermBroadcast::Event(Box::new(ev))),
                             );
@@ -983,28 +1015,54 @@ impl Daemon {
                         info_changed = true;
                     }
                     TermEvent::ProgramResume { body, total_len } => {
-                        let ctx = program_resume::PaneContext {
-                            leader: st.pty.live_leader(),
-                            tty_rdev: st.pty.slave_rdev(),
-                            tty_session: st.pty.terminal_session(),
-                            // Who is in front when the report's bytes were read.
-                            foreground_pgrp: st.output_pgrp.or_else(|| st.pty.foreground_pgrp()),
-                            has_explicit_command: st.command.is_some(),
-                            trusted_shells: program_resume::PaneContext::resolve_trusted_shells(
-                                configured_shell.as_deref(),
-                            ),
+                        let snap = {
+                            let st = guard.get_or_insert_with(|| pane.state.lock());
+                            if st.closed {
+                                None
+                            } else {
+                                let ctx = program_resume::PaneContext {
+                                    leader: st.pty.live_leader(),
+                                    tty_rdev: st.pty.slave_rdev(),
+                                    tty_session: st.pty.terminal_session(),
+                                    // Who is in front when the report's bytes were read.
+                                    foreground_pgrp: st
+                                        .output_pgrp
+                                        .or_else(|| st.pty.foreground_pgrp()),
+                                    has_explicit_command: st.command.is_some(),
+                                    trusted_shells: trusted_shells.clone(),
+                                };
+                                st.resume.prepare_report_snapshot(ctx)
+                            }
                         };
-                        if !st.closed && st.resume.handle_report(&body, total_len, &ctx) && !quiet {
-                            resume_changed = true;
+                        // Drop `pane.state.lock()` before `/proc`/`sysctl`/filesystem inspection.
+                        drop(guard.take());
+                        if let Some(snap) = snap {
+                            let prepared =
+                                program_resume::ProgramResumeState::evaluate_report_unlocked(
+                                    &body,
+                                    total_len,
+                                    &snap,
+                                    resume_mode,
+                                    &resume_rules,
+                                );
+                            let st = guard.get_or_insert_with(|| pane.state.lock());
+                            if !st.closed
+                                && st.resume.apply_prepared_report(prepared)
+                                && !st.is_hidden()
+                            {
+                                resume_changed = true;
+                            }
                         }
                     }
                     // Subscribers run their own copy of the terminal and free images there.
                     TermEvent::ImageFreed(_) => {}
                 }
             }
+            let st = guard.get_or_insert_with(|| pane.state.lock());
+            let quiet = st.is_hidden();
             if !quiet {
                 if info_changed {
-                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_info(&mut st))));
+                    outgoing.push(TermBroadcast::Event(Box::new(Outgoing::pane_info(st))));
                 } else if shell_title_changed
                     && st.info.agent.is_none()
                     && st.shell_title != st.last_broadcast_shell_title

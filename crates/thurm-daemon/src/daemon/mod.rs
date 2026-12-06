@@ -1885,6 +1885,7 @@ fn classify_outbound(
                         | Response::GitCommits(_)
                         | Response::AgentStream(_)
                         | Response::ResumeRecords(_)
+                        | Response::ResumeRecordsV2(_)
                         | Response::ClipboardData { .. }
                         | Response::Panes(_)
                         | Response::PanesWithActivity(_)
@@ -2154,6 +2155,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                         .max(256)
                 }),
                 Response::ResumeRecords(list) => resume_records_weight(list),
+                Response::ResumeRecordsV2(list) => resume_records_v2_weight(list),
                 Response::GitDiff(d) => 128usize
                     .saturating_add(d.root.len())
                     .saturating_add(d.branch.len())
@@ -2257,15 +2259,32 @@ fn agent_items_weight(items: &[thurm_proto::AgentItem]) -> usize {
         .max(256)
 }
 
+pub(super) fn resume_record_weight(
+    process_name: &str,
+    cwd: Option<&str>,
+    argv: &[String],
+    env_keys: &[String],
+) -> usize {
+    256 + process_name.len()
+        + cwd.map_or(0, str::len)
+        + argv.iter().map(|a| a.len() + 8).sum::<usize>()
+        + env_keys.iter().map(|k| k.len() + 4).sum::<usize>()
+}
+
 /// About what a [`Response::ResumeRecords`] answer takes in memory and on the wire.
 pub(super) fn resume_records_weight(list: &[thurm_proto::PaneResumeRecords]) -> usize {
     list.iter()
         .flat_map(|p| &p.records)
-        .map(|r| {
-            256 + r.process_name.len()
-                + r.cwd.as_ref().map_or(0, String::len)
-                + r.argv.iter().map(|a| a.len() + 8).sum::<usize>()
-        })
+        .map(|r| resume_record_weight(&r.process_name, r.cwd.as_deref(), &r.argv, &[]))
+        .sum::<usize>()
+        .max(256)
+}
+
+/// About what a [`Response::ResumeRecordsV2`] answer takes in memory and on the wire.
+pub(super) fn resume_records_v2_weight(list: &[thurm_proto::PaneResumeRecordsV2]) -> usize {
+    list.iter()
+        .flat_map(|p| &p.records)
+        .map(|r| resume_record_weight(&r.process_name, r.cwd.as_deref(), &r.argv, &r.env_keys))
         .sum::<usize>()
         .max(256)
 }
@@ -3810,6 +3829,7 @@ impl Daemon {
             }
             cfg.session.resume_programs != prev.session.resume_programs
                 || cfg.session.resume_default_rules != prev.session.resume_default_rules
+                || cfg.session.resume_detect_foreground != prev.session.resume_detect_foreground
                 || cfg.session.resume_rules != prev.session.resume_rules
         };
         *self.engine.write() = EngineConfig::from_config(&cfg, self.dark.load(Ordering::Relaxed));
@@ -3826,6 +3846,9 @@ impl Daemon {
             let mut st = pane.state.lock();
             st.term.set_config(engine.clone());
             st.agent.titles = session_titles;
+            if resume_changed {
+                st.resume.clear_foreground_probe();
+            }
             drop(st);
         }
         if resume_changed {
