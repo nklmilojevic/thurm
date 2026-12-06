@@ -480,4 +480,77 @@ final class CopyModeFrontendTests: XCTestCase {
         XCTAssertFalse(view.validateMenuItem(copyItem), "Copy disabled without visual selection in Copy Mode")
         XCTAssertEqual(item.title, "Exit Copy Mode")
     }
+
+    func testWindowControllerEnterCopyModeWorksWhenFocusIsOutsideTerminalView() throws {
+        _ = NSApplication.shared
+        let manager = SessionManager.shared
+        let savedConfig = manager.config
+        manager.config = AppConfig()
+        defer { manager.config = savedConfig }
+
+        let pane = PaneKey(localHost, 991)
+        let controller = manager.makeController(root: .leaf(pane), focused: pane, zoomed: nil, title: nil, frame: nil)
+        defer {
+            controller.closingWithoutConfirmation = true
+            controller.window?.close()
+        }
+        let window = try XCTUnwrap(controller.window)
+        let tv = try XCTUnwrap(controller.content.focusedView)
+        tv.copyModeEnterForTesting = { _ in CopyModeState() }
+        tv.copyModeExitForTesting = { _ in true }
+
+        // Move firstResponder off TerminalView (e.g. onto the window or sidebar).
+        window.makeFirstResponder(window)
+        XCTAssertFalse(window.firstResponder === tv)
+
+        let main = MainMenu.build()
+        defer {
+            for top in main.items { top.submenu?.removeAllItems() }
+            main.removeAllItems()
+        }
+        let item = try XCTUnwrap(MainMenu.item(forAction: "enter_copy_mode", in: main))
+        XCTAssertTrue(controller.validateMenuItem(item))
+        XCTAssertEqual(item.title, "Enter Copy Mode")
+
+        controller.enterCopyMode(item)
+        XCTAssertTrue(tv.isInCopyMode)
+        XCTAssertTrue(window.firstResponder === tv, "Entering Copy Mode should focus the active terminal pane")
+        XCTAssertTrue(controller.validateMenuItem(item))
+        XCTAssertEqual(item.title, "Exit Copy Mode")
+
+        controller.enterCopyMode(item)
+        XCTAssertFalse(tv.isInCopyMode)
+        XCTAssertTrue(controller.validateMenuItem(item))
+        XCTAssertEqual(item.title, "Enter Copy Mode")
+    }
+
+    func testCmdShiftCFallbackTogglesCopyModeWhenMenuMissesKeyEquivalent() throws {
+        let app = NSApplication.shared
+        let savedMenu = app.mainMenu
+        let main = MainMenu.build()
+        defer {
+            app.mainMenu = savedMenu
+            for top in main.items { top.submenu?.removeAllItems() }
+            main.removeAllItems()
+        }
+
+        let item = try XCTUnwrap(MainMenu.item(forAction: "enter_copy_mode", in: main))
+        let view = TerminalView(pane: .local(992))
+        defer { view.detach() }
+        view.copyModeEnterForTesting = { _ in CopyModeState() }
+        view.copyModeExitForTesting = { _ in true }
+        item.target = view
+        app.mainMenu = main
+
+        let cmdShiftC = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "C", charactersIgnoringModifiers: "C",
+            isARepeat: false, keyCode: 0x08
+        )!
+        XCTAssertFalse(view.isInCopyMode)
+        view.keyDown(with: cmdShiftC)
+        XCTAssertTrue(view.isInCopyMode, "Cmd+Shift+C fallback should enter Copy Mode")
+        view.keyDown(with: cmdShiftC)
+        XCTAssertFalse(view.isInCopyMode, "Cmd+Shift+C fallback should exit Copy Mode")
+    }
 }

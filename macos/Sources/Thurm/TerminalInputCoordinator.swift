@@ -608,6 +608,7 @@ extension TerminalView {
     /// Command shortcuts that the menu may not match on every layout.
     func handleCommandFallback(_ event: NSEvent, allowLineEdit: Bool = true) -> Bool {
         if MainMenu.physicalFallback(event) { return true }
+        if MainMenu.commandKeyFallback(event) { return true }
         let flags = event.modifierFlags
         // Line editing as in other macOS terminals: Cmd+Backspace deletes to its start (Ctrl+U),
         // Cmd+Left/Right go to its start/end (Ctrl+A/Ctrl+E).

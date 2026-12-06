@@ -218,32 +218,47 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         }
         let separator = toolbar.items.firstIndex { $0.itemIdentifier == Self.sidebarSeparatorItem }
         let leading = [Self.sidebarItem, Self.activeOnlyItem]
-        let expanded: [NSToolbarItem.Identifier] = [.flexibleSpace, Self.newTabItem]
+        let hasLeading = toolbar.items.contains { $0.itemIdentifier == Self.sidebarItem }
+        let expanded: [NSToolbarItem.Identifier] = [.flexibleSpace, Self.newTabItem, Self.sidebarSeparatorItem]
+        var removedSeparator = false
         if !suppressTabBar {
             // Switching to native tabs removes the entire sidebar section. No forced layout:
             // AppKit updates the titlebar's section backgrounds lazily, and laying them out now
             // can index a window section that is already gone (NSRangeException).
             if let separator {
                 for i in (0...separator).reversed() { toolbar.removeItem(at: i) }
-            }
-            return
-        } else if let separator {
-            // The separator anchors this section throughout a toggle. Change only the
-            // flexible space and far-edge New Tab between the leading pair and that anchor.
-            if sidebarCollapsed {
-                for i in (leading.count..<separator).reversed() { toolbar.removeItem(at: i) }
-            } else if separator == leading.count {
-                for (offset, id) in expanded.enumerated() {
-                    toolbar.insertItem(withItemIdentifier: id, at: separator + offset)
+            } else if hasLeading {
+                for i in toolbar.items.indices.reversed() where leading.contains(toolbar.items[i].itemIdentifier) {
+                    toolbar.removeItem(at: i)
                 }
             }
-        } else {
-            let items = leading + (sidebarCollapsed ? [] : expanded) + [Self.sidebarSeparatorItem]
+            return
+        } else if !hasLeading {
+            let items = leading + (sidebarCollapsed ? [] : expanded)
             for (i, id) in items.enumerated() {
                 toolbar.insertItem(withItemIdentifier: id, at: i)
             }
+        } else if sidebarCollapsed {
+            // Remove the tracking separator too while collapsed: a generic
+            // `NSTrackingSeparatorToolbarItem` on a regular split item stays visible next to
+            // the collapsed pill on macOS 26/27 and collides with the top-left pane header.
+            if let separator, separator >= leading.count {
+                for i in (leading.count...separator).reversed() { toolbar.removeItem(at: i) }
+                removedSeparator = true
+            }
+        } else if separator == nil {
+            for (offset, id) in expanded.enumerated() {
+                toolbar.insertItem(withItemIdentifier: id, at: leading.count + offset)
+            }
         }
-        titlebarView?.layoutSubtreeIfNeeded()
+        if !removedSeparator {
+            titlebarView?.layoutSubtreeIfNeeded()
+        }
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                (self?.windowController as? TerminalWindowController)?.content.layoutPanes()
+            }
+        }
     }
 
     /// The tab bar lives in the toolbar row (see `setupTabBar`), outside the accessory's
@@ -362,7 +377,18 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             for sub in view.subviews where !sub.isHidden && sub.alphaValue > 0 {
                 if sub is NSControl, sub !== titleLabel {
                     let frame = sub.convert(sub.bounds, to: nil)
-                    if frame.minX < self.frame.width / 2 { maxX = max(maxX, frame.maxX) }
+                    if frame.minX < self.frame.width / 2 {
+                        maxX = max(maxX, frame.maxX)
+                        // On macOS 26/27 Liquid Glass, the enclosing NSToolbarItemViewer
+                        // bounds the capsule slightly past the inner image/button control.
+                        if let superview = sub.superview,
+                           NSStringFromClass(type(of: superview)) == "NSToolbarItemViewer" {
+                            let viewerFrame = superview.convert(superview.bounds, to: nil)
+                            if viewerFrame.minX < self.frame.width / 2, viewerFrame.maxX < self.frame.width / 2 {
+                                maxX = max(maxX, viewerFrame.maxX)
+                            }
+                        }
+                    }
                 } else {
                     walk(sub)
                 }
@@ -584,6 +610,15 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             return true
         }
         return super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           !(firstResponder is NSText || firstResponder is NSTextField || firstResponder is NSTextView),
+           MainMenu.commandKeyFallback(event) {
+            return
+        }
+        super.keyDown(with: event)
     }
 
     override func becomeMain() {

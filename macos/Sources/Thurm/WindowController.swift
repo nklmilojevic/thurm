@@ -1166,6 +1166,14 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     @objc func movePaneUp(_ sender: Any?) { content.movePane(.up) }
     @objc func movePaneDown(_ sender: Any?) { content.movePane(.down) }
 
+    @objc func enterCopyMode(_ sender: Any?) {
+        guard let tv = content.focusedView, !tv.isDetached, !tv.isOffline else { return }
+        if window?.firstResponder !== tv {
+            window?.makeFirstResponder(tv)
+        }
+        tv.enterCopyMode(sender)
+    }
+
     @objc func showFind(_ sender: Any?) {
         if let tv = content.focusedView, tv.isInCopyMode {
             tv.beginCopyModeSearch(forward: true)
@@ -1287,6 +1295,13 @@ extension TerminalWindowController: NSMenuItemValidation {
     /// Hide Floating Panes while they show. The quick terminal floats none.
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         switch menuItem.action {
+        case #selector(enterCopyMode(_:)):
+            guard let tv = content.focusedView else {
+                menuItem.title = "Enter Copy Mode"
+                return false
+            }
+            menuItem.title = tv.isInCopyMode ? "Exit Copy Mode" : "Enter Copy Mode"
+            return !tv.isDetached && !tv.isOffline
         case #selector(toggleFloat(_:)):
             let floats = content.isFloating(content.focusedPane)
             menuItem.title = floats ? "Dock Pane" : "Float Pane"
