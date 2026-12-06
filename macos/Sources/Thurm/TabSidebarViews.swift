@@ -518,6 +518,10 @@ final class SidebarOutlineView: NSOutlineView {
     }
 
     override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command) {
+            nextResponder?.keyDown(with: event)
+            return
+        }
         let keys: Set<UInt16> = [36, 76, 49] // Return, keypad Enter, Space
         if keys.contains(event.keyCode), event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             .subtracting([.numericPad, .function]).isEmpty, selectedRow >= 0, let activate {

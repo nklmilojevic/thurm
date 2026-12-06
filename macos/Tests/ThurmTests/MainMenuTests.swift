@@ -311,4 +311,74 @@ final class MainMenuTests: XCTestCase {
         XCTAssertFalse(MainMenu.physicalFallback(digitEvent(0x12, "&", [.command])))
         XCTAssertEqual(receiver.calls, 2)
     }
+
+    /// Synthetic / Screen Sharing and non-Latin Cmd+Shift+C events that AppKit's NSMenu
+    /// misses still dispatch the validated menu item while honoring overrides and Latin layouts.
+    func testCommandKeyFallbackDispatchesCmdShiftCAndRespectsLayoutsAndOverrides() {
+        let app = NSApplication.shared
+        let saved = app.mainMenu
+        defer { app.mainMenu = saved }
+
+        let receiver = Receiver()
+        let copyMode = NSMenuItem(title: "Enter Copy Mode", action: #selector(Receiver.fire(_:)), keyEquivalent: "c")
+        copyMode.keyEquivalentModifierMask = [.command, .shift]
+        copyMode.target = receiver
+        let other = NSMenuItem(title: "Other Y", action: #selector(Receiver.fire(_:)), keyEquivalent: "y")
+        other.keyEquivalentModifierMask = [.command]
+        other.target = receiver
+        let edit = NSMenu(title: "Edit")
+        edit.addItem(copyMode)
+        edit.addItem(other)
+        let main = NSMenu()
+        main.addItem(NSMenuItem(title: "Edit", action: nil, keyEquivalent: ""))
+        main.items[0].submenu = edit
+        app.mainMenu = main
+
+        // Synthetic uppercase "C" with [.command, .shift] (Screen Sharing / VNC style).
+        let synthCmdShiftC = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "C", charactersIgnoringModifiers: "C",
+            isARepeat: false, keyCode: 0x08
+        )!
+        XCTAssertTrue(MainMenu.commandKeyFallback(synthCmdShiftC, in: main, unshiftedLayoutCharacters: { _ in nil }))
+        XCTAssertEqual(receiver.calls, 1)
+
+        // Non-Latin layout (e.g. Cyrillic "Ц" on physical 'c' keyCode 0x08) falls back to US layout.
+        let nonLatinCmdShiftC = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .shift], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "Ц", charactersIgnoringModifiers: "Ц",
+            isARepeat: false, keyCode: 0x08
+        )!
+        XCTAssertTrue(MainMenu.commandKeyFallback(nonLatinCmdShiftC, in: main, unshiftedLayoutCharacters: { _ in "ц" }))
+        XCTAssertEqual(receiver.calls, 2)
+
+        // Latin layout (e.g. QWERTZ 'z' on physical 'y' keyCode 0x10) must NOT remap to US 'y'.
+        let qwertzCmdZ = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "z", charactersIgnoringModifiers: "z",
+            isARepeat: false, keyCode: 0x10
+        )!
+        XCTAssertFalse(MainMenu.commandKeyFallback(qwertzCmdZ, in: main, unshiftedLayoutCharacters: { _ in "z" }))
+        XCTAssertEqual(receiver.calls, 2)
+
+        // Globe/Fn modified letter must not trigger a non-function menu shortcut.
+        let globeCmdShiftC = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [.command, .shift, .function], timestamp: 0,
+            windowNumber: 0, context: nil, characters: "C", charactersIgnoringModifiers: "C",
+            isARepeat: false, keyCode: 0x08
+        )!
+        XCTAssertFalse(MainMenu.commandKeyFallback(globeCmdShiftC, in: main, unshiftedLayoutCharacters: { _ in "c" }))
+        XCTAssertEqual(receiver.calls, 2)
+
+        // Disabled validation prevents dispatch.
+        receiver.enabled = false
+        XCTAssertFalse(MainMenu.commandKeyFallback(synthCmdShiftC, in: main, unshiftedLayoutCharacters: { _ in nil }))
+        XCTAssertEqual(receiver.calls, 2)
+
+        // Unbound ("none") shortcut does not dispatch.
+        receiver.enabled = true
+        copyMode.keyEquivalent = ""
+        XCTAssertFalse(MainMenu.commandKeyFallback(synthCmdShiftC, in: main, unshiftedLayoutCharacters: { _ in nil }))
+        XCTAssertEqual(receiver.calls, 2)
+    }
 }

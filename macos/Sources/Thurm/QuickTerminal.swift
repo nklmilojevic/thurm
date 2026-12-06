@@ -44,6 +44,15 @@ final class QuickTerminalWindow: NSPanel {
         return super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
     }
 
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           !(firstResponder is NSText || firstResponder is NSTextField || firstResponder is NSTextView),
+           MainMenu.commandKeyFallback(event) {
+            return
+        }
+        super.keyDown(with: event)
+    }
+
     /// There is no close button, which makes AppKit's performClose beep: Close Tab (⌘⇧W).
     override func performClose(_ sender: Any?) {
         if delegate?.windowShouldClose?(self) ?? true { close() }

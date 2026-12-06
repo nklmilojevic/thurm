@@ -346,6 +346,67 @@ enum MainMenu {
         return true
     }
 
+    /// Fallback for Command-modified menu shortcuts that AppKit's `NSMenu.performKeyEquivalent`
+    /// missed (for example Shift-modified letters on synthetic / Screen Sharing events or
+    /// non-Latin keyboard layouts). Invoked only from `keyDown` after the menu already passed on
+    /// the event, and honors `[keybindings]` overrides (including `"none"`) and menu validation.
+    static func commandKeyFallback(
+        _ event: NSEvent,
+        in menu: NSMenu? = NSApp.mainMenu,
+        unshiftedLayoutCharacters: ((NSEvent) -> String?)? = nil
+    ) -> Bool {
+        guard event.type == .keyDown else { return false }
+        let mods = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        guard mods.contains(.command) else { return false }
+        if event.modifierFlags.contains(.function), fallbackNamedKeys[event.keyCode] == nil {
+            return false
+        }
+        guard let key = fallbackMenuKey(for: event, unshiftedLayoutCharacters: unshiftedLayoutCharacters),
+              let item = keyedItem(key, mods, in: menu),
+              !item.isHidden || item.allowsKeyEquivalentWhenHidden,
+              let action = item.action,
+              let target = NSApp.target(forAction: action, to: item.target, from: item),
+              enabled(item, target: target)
+        else { return false }
+        NSApp.sendAction(action, to: target, from: item)
+        return true
+    }
+
+    private static func fallbackMenuKey(
+        for event: NSEvent,
+        unshiftedLayoutCharacters: ((NSEvent) -> String?)? = nil
+    ) -> String? {
+        if let named = fallbackNamedKeys[event.keyCode] {
+            return named
+        }
+        let rawLayout = unshiftedLayoutCharacters?(event) ?? event.characters(byApplyingModifiers: [])
+        let layoutText = (rawLayout?.isEmpty == false ? rawLayout : nil) ?? event.charactersIgnoringModifiers
+        if let lower = layoutText?.lowercased(),
+           lower.unicodeScalars.count == 1,
+           let scalar = lower.unicodeScalars.first,
+           (scalar.value >= 0x21 && scalar.value <= 0x7E) || (scalar.value >= 0x00C0 && scalar.value <= 0x024F) {
+            return lower
+        }
+        if let ch = KeyMapping.usLayout[event.keyCode] {
+            return String(ch)
+        }
+        return nil
+    }
+
+    private static let fallbackNamedKeys: [UInt16: String] = [
+        0x24: "\r", 0x4C: "\r", // Return, keypad Enter
+        0x30: "\t",             // Tab
+        0x31: " ",              // Space
+        0x33: "\u{8}",          // Backspace
+        0x35: "\u{1b}",         // Escape
+        0x75: String(UnicodeScalar(NSDeleteFunctionKey)!),
+        0x7B: leftArrow, 0x7C: rightArrow, 0x7D: downArrow, 0x7E: upArrow,
+        0x73: String(UnicodeScalar(NSHomeFunctionKey)!),
+        0x77: String(UnicodeScalar(NSEndFunctionKey)!),
+        0x74: String(UnicodeScalar(NSPageUpFunctionKey)!),
+        0x79: String(UnicodeScalar(NSPageDownFunctionKey)!),
+    ]
+
     /// Whether the menu would enable `item` with this target: its validation decides, as when the
     /// menu matches the key itself, so a disabled action stays disabled.
     static func enabled(_ item: NSMenuItem, target: Any) -> Bool {
@@ -360,8 +421,13 @@ enum MainMenu {
         guard let menu else { return nil }
         let wanted = chord(key, mods)
         for item in menu.items {
-            if let found = item.submenu.flatMap({ keyedItem(key, mods, in: $0) }) { return found }
-            if !item.keyEquivalent.isEmpty, chord(item.keyEquivalent, item.keyEquivalentModifierMask) == wanted {
+            if item.isHidden && !item.allowsKeyEquivalentWhenHidden { continue }
+            if let sub = item.submenu {
+                if sub === NSApp.servicesMenu || item.title == "Services" { continue }
+                if let found = keyedItem(key, mods, in: sub) { return found }
+            }
+            if !item.keyEquivalent.isEmpty,
+               chord(item.keyEquivalent, item.keyEquivalentModifierMask) == wanted {
                 return item
             }
         }
