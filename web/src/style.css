@@ -23,6 +23,8 @@
   --warn: #f9e2af;
   --error: #f38ba8;
   --ok: #a6e3a1;
+  --chat-font-size: 13px;
+  --chat-font-scale: 1;
   color-scheme: dark;
 }
 @media (prefers-color-scheme: light) {
@@ -495,7 +497,7 @@ button[aria-pressed="true"], button.active {
   color: var(--muted);
   text-align: center;
   padding: 36px 12px;
-  font-size: 13px;
+  font-size: calc(13px * var(--chat-font-scale));
 }
 .chat-load-older {
   align-self: center;
@@ -531,7 +533,7 @@ button[aria-pressed="true"], button.active {
 .chat-user-text {
   white-space: pre-wrap;
   word-break: break-word;
-  font-size: 13.5px;
+  font-size: calc(13.5px * var(--chat-font-scale));
   line-height: 1.5;
 }
 .chat-collapse-btn {
@@ -539,7 +541,7 @@ button[aria-pressed="true"], button.active {
   background: transparent;
   color: var(--accent);
   padding: 2px 0;
-  font-size: 12px;
+  font-size: calc(12px * var(--chat-font-scale));
   font-weight: 600;
 }
 
@@ -548,7 +550,7 @@ button[aria-pressed="true"], button.active {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  font-size: 13.5px;
+  font-size: calc(13.5px * var(--chat-font-scale));
   line-height: 1.55;
 }
 .chat-md-p { margin: 0; white-space: pre-wrap; word-break: break-word; }
@@ -569,7 +571,7 @@ button[aria-pressed="true"], button.active {
 }
 .chat-md-rule { border: 0; border-top: 1px solid var(--overlay); margin: 4px 0; }
 .chat-inline-code {
-  font: 12.5px/1.35 "JetBrains Mono", ui-monospace, monospace;
+  font: calc(12.5px * var(--chat-font-scale))/1.35 "JetBrains Mono", ui-monospace, monospace;
   background: var(--surface);
   border: 1px solid var(--overlay);
   border-radius: 4px;
@@ -577,7 +579,7 @@ button[aria-pressed="true"], button.active {
 }
 .chat-md-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 .chat-turn-footer {
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--chat-font-scale));
   color: var(--muted);
   padding-top: 2px;
 }
@@ -594,13 +596,13 @@ button[aria-pressed="true"], button.active {
   justify-content: space-between;
   padding: 5px 10px;
   border-bottom: 1px solid var(--overlay);
-  font-size: 11.5px;
+  font-size: calc(11.5px * var(--chat-font-scale));
   color: var(--muted);
 }
 .chat-code-copy {
   background: transparent;
   padding: 2px 6px;
-  font-size: 11px;
+  font-size: calc(11px * var(--chat-font-scale));
   color: var(--muted);
 }
 .chat-code-copy:hover { background: var(--overlay); color: var(--text); filter: none; }
@@ -608,7 +610,7 @@ button[aria-pressed="true"], button.active {
   margin: 0;
   padding: 10px 12px;
   overflow-x: auto;
-  font: 12.5px/1.45 "JetBrains Mono", ui-monospace, monospace;
+  font: calc(12.5px * var(--chat-font-scale))/1.45 "JetBrains Mono", ui-monospace, monospace;
 }
 
 .chat-table-wrap {
@@ -622,7 +624,7 @@ button[aria-pressed="true"], button.active {
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--chat-font-scale));
 }
 .chat-table thead {
   position: sticky;
@@ -638,7 +640,7 @@ button[aria-pressed="true"], button.active {
 .chat-table tbody tr:last-child td { border-bottom: 0; }
 
 /* Quiet vertical activity timeline rail */
-.chat-activity { font-size: 12.5px; }
+.chat-activity { font-size: calc(12.5px * var(--chat-font-scale)); }
 .chat-activity-summary {
   list-style: none;
   display: flex;
@@ -697,14 +699,14 @@ button[aria-pressed="true"], button.active {
   word-break: break-word;
 }
 .chat-tool-step { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
-.chat-tool-title { color: var(--text); font-size: 12.5px; }
+.chat-tool-title { color: var(--text); font-size: calc(12.5px * var(--chat-font-scale)); }
 .chat-tool-detail, .chat-tool-output, .chat-diff-snippet {
   margin: 0;
   padding: 6px 9px;
   background: var(--surface);
   border: 1px solid var(--overlay);
   border-radius: 6px;
-  font: 11.5px/1.4 "JetBrains Mono", ui-monospace, monospace;
+  font: calc(11.5px * var(--chat-font-scale))/1.4 "JetBrains Mono", ui-monospace, monospace;
   max-height: 180px;
   overflow: auto;
   white-space: pre-wrap;
@@ -722,7 +724,7 @@ button[aria-pressed="true"], button.active {
   background: var(--surface);
   border: 1px solid var(--overlay);
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--chat-font-scale));
   white-space: pre-wrap;
 }
 .chat-notice.error { color: var(--error); border-color: color-mix(in srgb, var(--error) 45%, var(--overlay)); }
@@ -847,14 +849,14 @@ dialog.chat-lightbox::backdrop {
   gap: 8px;
 }
 .chat-permission-dock[hidden] { display: none; }
-.chat-perm-title { font-weight: 600; font-size: 12.5px; color: var(--warn); }
+.chat-perm-title { font-weight: 600; font-size: calc(12.5px * var(--chat-font-scale)); color: var(--warn); }
 .chat-perm-body {
   margin: 0;
   padding: 7px 9px;
   background: var(--bg);
   border: 1px solid var(--overlay);
   border-radius: 6px;
-  font: 12px/1.4 "JetBrains Mono", ui-monospace, monospace;
+  font: calc(12px * var(--chat-font-scale))/1.4 "JetBrains Mono", ui-monospace, monospace;
   max-height: 120px;
   overflow: auto;
   white-space: pre-wrap;
@@ -866,7 +868,7 @@ dialog.chat-lightbox::backdrop {
 .chat-perm-reason-input {
   flex: 1;
   font: inherit;
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--chat-font-scale));
   color: var(--text);
   background: var(--bg);
   border: 1px solid var(--overlay);
@@ -893,7 +895,7 @@ dialog.chat-lightbox::backdrop {
   min-width: 0;
   resize: none;
   font: inherit;
-  font-size: 13px;
+  font-size: calc(13px * var(--chat-font-scale));
   line-height: 1.45;
   color: var(--text);
   background: var(--bg);
@@ -932,7 +934,7 @@ dialog.chat-lightbox::backdrop {
   background: transparent;
   padding: 5px 8px;
   border-radius: 5px;
-  font: 12px/1.35 "JetBrains Mono", ui-monospace, monospace;
+  font: calc(12px * var(--chat-font-scale))/1.35 "JetBrains Mono", ui-monospace, monospace;
 }
 .chat-ac-item.active, .chat-ac-item:hover {
   background: var(--overlay);

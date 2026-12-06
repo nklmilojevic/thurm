@@ -79,6 +79,17 @@ struct PinchZoomAccumulator: Equatable {
         }
         return steps
     }
+
+    mutating func step(magnification: CGFloat, begins: Bool, ends: Bool) -> Int {
+        if begins {
+            reset()
+        }
+        let steps = consume(magnification: magnification)
+        if ends {
+            reset()
+        }
+        return steps
+    }
 }
 
 /// Pure eligibility gate for `window.focus_follows_mouse`.

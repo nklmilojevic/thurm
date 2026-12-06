@@ -1162,9 +1162,17 @@ function closeFindBar(restoreFocus = true) {
   if (restoreFocus) input.focus();
 }
 
+function applyChatFontVars(size: number) {
+  const clamped = Math.min(28, Math.max(10, Math.round(Number.isFinite(size) ? size : 13)));
+  const rootStyle = document.documentElement.style;
+  rootStyle.setProperty("--chat-font-size", `${clamped}px`);
+  rootStyle.setProperty("--chat-font-scale", String(clamped / 13));
+}
+
 async function applyFontPrefs(next: FontPrefs) {
   const seq = ++fontSeq;
   prefs = saveFontPrefs(next);
+  applyChatFontVars(prefs.size);
   const familyInput = document.getElementById("font-family-input") as HTMLInputElement | null;
   const sizeInput = document.getElementById("font-size-input") as HTMLInputElement | null;
   if (familyInput) familyInput.value = prefs.family;
@@ -1462,6 +1470,7 @@ async function main() {
     onOpenFind: (pane) => openFindBar(pane),
   });
   await Conn.load();
+  applyChatFontVars(prefs.size);
   metrics = await measure(prefs.family, prefs.size);
   const clock = new Worker(__CLOCK_URL__, { type: "module" });
   clock.onmessage = () => conn.tick();

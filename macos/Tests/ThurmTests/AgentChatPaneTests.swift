@@ -14,6 +14,7 @@ final class AgentChatPaneTests: XCTestCase {
     private var savedCapChecker: (@MainActor (HostId) -> Bool)!
     private var savedPanes: [PaneKey: PaneInfo] = [:]
     private var savedConfig = AppConfig()
+    private var savedFontSizeOverride: CGFloat?
 
     override func setUp() async throws {
         try await super.setUp()
@@ -26,12 +27,14 @@ final class AgentChatPaneTests: XCTestCase {
         savedCapChecker = SessionManager.shared.agentStreamCapabilityChecker
         savedPanes = SessionManager.shared.panes
         savedConfig = SessionManager.shared.config
+        savedFontSizeOverride = SessionManager.shared.fontSizeOverride
     }
 
     override func tearDown() async throws {
         SessionManager.shared.agentStreamCapabilityChecker = savedCapChecker
         SessionManager.shared.panes = savedPanes
         SessionManager.shared.config = savedConfig
+        SessionManager.shared.fontSizeOverride = savedFontSizeOverride
         AgentStreamStore.shared.hasCapability = savedHasCap
         AgentStreamStore.shared.isConnected = savedIsConn
         AgentStreamStore.shared.requestAsync = savedReqAsync
@@ -801,5 +804,148 @@ final class AgentChatPaneTests: XCTestCase {
             AgentChatAttachmentBuilder.loadMemoryAttachment(data: Data("not-png".utf8), filename: "paste.png"),
             .failure(.invalidRasterImage("paste.png"))
         )
+    }
+
+    // MARK: 9. AgentPrompt Timeout, Newline Normalization & Chat Typography
+
+    func testMakeAgentPromptPayloadUsesValidTimeoutAndNormalizesNewlines() throws {
+        XCTAssertEqual(AgentStreamStore.defaultPromptTimeoutMs, 10_000)
+        XCTAssertTrue((1...86_400_000).contains(AgentStreamStore.defaultPromptTimeoutMs))
+
+        let payload = AgentStreamStore.makeAgentPromptPayload(
+            pane: 42,
+            text: "first\r\nsecond\rthird"
+        )
+        let inner = try XCTUnwrap(payload["AgentPrompt"] as? [String: Any])
+        XCTAssertEqual((inner["pane"] as? NSNumber)?.uint64Value, 42)
+        XCTAssertEqual(inner["text"] as? String, "first\nsecond\nthird")
+        XCTAssertEqual(inner["wait"] as? Bool, false)
+        let timeoutMs = try XCTUnwrap((inner["timeout_ms"] as? NSNumber)?.uint64Value)
+        XCTAssertEqual(timeoutMs, 10_000)
+        XCTAssertTrue((1...86_400_000).contains(timeoutMs))
+    }
+
+    func testSendPromptSendsValidTimeoutAndNormalizedText() throws {
+        let p1 = PaneKey.local(9001)
+        var capturedPayload: [String: Any]?
+
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any],
+               let payload = dict["AgentPrompt"] as? [String: Any] {
+                capturedPayload = payload
+                completion(["AgentPrompt": "Submitted"])
+                return
+            }
+            completion(nil)
+        }
+
+        let exp = expectation(description: "sendPrompt completion")
+        var observedOutcome: AgentPromptSubmitOutcome?
+        AgentStreamStore.shared.sendPrompt(
+            pane: p1,
+            text: "  line1\r\nline2\rline3  ",
+            attachments: []
+        ) { result in
+            if case .success(let outcome) = result {
+                observedOutcome = outcome
+            }
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 2.0)
+
+        XCTAssertEqual(observedOutcome, .submitted)
+        let inner = try XCTUnwrap(capturedPayload)
+        XCTAssertEqual((inner["pane"] as? NSNumber)?.uint64Value, 9001)
+        XCTAssertEqual(inner["text"] as? String, "line1\nline2\nline3")
+        XCTAssertEqual(inner["wait"] as? Bool, false)
+        let timeoutMs = try XCTUnwrap((inner["timeout_ms"] as? NSNumber)?.uint64Value)
+        XCTAssertEqual(timeoutMs, 10_000)
+        XCTAssertTrue((1...86_400_000).contains(timeoutMs))
+    }
+
+    func testAgentChatTypographyClampsBaseSizeAndScalesProportionally() throws {
+        let tooSmall = AgentChatTypography(baseSize: 4)
+        XCTAssertEqual(tooSmall.baseSize, 10)
+        XCTAssertEqual(tooSmall.scale, 10.0 / 13.0, accuracy: 0.0001)
+
+        let baseline = AgentChatTypography(baseSize: 13)
+        XCTAssertEqual(baseline.baseSize, 13)
+        XCTAssertEqual(baseline.scale, 1.0, accuracy: 0.0001)
+        XCTAssertEqual(baseline.body, 13.5)
+        XCTAssertEqual(baseline.heading1, 17)
+        XCTAssertEqual(baseline.codeBlock, 12)
+        XCTAssertEqual(baseline.composer, 13.5)
+
+        let doubled = AgentChatTypography(baseSize: 26)
+        XCTAssertEqual(doubled.baseSize, 26)
+        XCTAssertEqual(doubled.scale, 2.0, accuracy: 0.0001)
+        XCTAssertEqual(doubled.body, 27)
+        XCTAssertEqual(doubled.heading1, 34)
+        XCTAssertEqual(doubled.codeBlock, 24)
+        XCTAssertEqual(doubled.composer, 27)
+
+        let tooLarge = AgentChatTypography(baseSize: 99)
+        XCTAssertEqual(tooLarge.baseSize, 28)
+
+        let invalid = AgentChatTypography(baseSize: .nan)
+        XCTAssertEqual(invalid.baseSize, 13)
+
+        let cfg = AppConfig()
+        let blocks = MarkdownBlock.split("Hello `code`")
+        let attrDefault = SelectableProseTextView.buildAttributedString(blocks: blocks, chrome: cfg.chrome, typography: baseline)
+        let attrLarge = SelectableProseTextView.buildAttributedString(blocks: blocks, chrome: cfg.chrome, typography: doubled)
+        let fDefault = try XCTUnwrap(attrDefault.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        let fLarge = try XCTUnwrap(attrLarge.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        XCTAssertEqual(fDefault.pointSize, 13.5)
+        XCTAssertEqual(fLarge.pointSize, 27)
+    }
+
+    func testChatHostViewMagnifyScalesFontSizeIdenticallyToTerminalView() throws {
+        let p1 = PaneKey.local(9001)
+        let cfg = AppConfig()
+        cfg.fontSize = 14
+        cfg.pinchToZoom = false
+        SessionManager.shared.config = cfg
+        SessionManager.shared.fontSizeOverride = nil
+
+        let controller = AgentChatPaneController(
+            pane: p1,
+            onSwitchToTerminal: {},
+            onFocusPane: {}
+        )
+        let hostView = try XCTUnwrap(controller.view as? AgentChatHostView)
+        XCTAssertIdentical(hostView.controller, controller)
+
+        // Disabled pinchToZoom must ignore magnification.
+        hostView.handleMagnify(phase: .began, magnification: 0.30)
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 14)
+
+        // Enable pinchToZoom and verify sub-threshold accumulation + step parity with TerminalView.
+        cfg.pinchToZoom = true
+        SessionManager.shared.config = cfg
+        let revBefore = AgentStreamStore.shared.themeRevision
+
+        hostView.handleMagnify(phase: .began, magnification: 0.08)
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 14)
+        hostView.handleMagnify(phase: .changed, magnification: 0.06) // total 0.14 >= 0.12 -> +1 step
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 15)
+        XCTAssertGreaterThan(AgentStreamStore.shared.themeRevision, revBefore)
+
+        // Remaining 0.02 + 0.24 = 0.26 -> +2 steps -> 17pt.
+        hostView.handleMagnify(phase: .changed, magnification: 0.24)
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 17)
+        XCTAssertEqual(
+            AgentChatTypography(baseSize: SessionManager.shared.effectiveFontSize).baseSize,
+            17
+        )
+
+        // Ending resets accumulator so leftover delta does not leak into next gesture.
+        hostView.handleMagnify(phase: .ended, magnification: 0.0)
+        XCTAssertEqual(hostView.pinchZoom.accumulated, 0)
+
+        // Pinching out decreases font size.
+        hostView.handleMagnify(phase: .began, magnification: -0.25) // -2 steps -> 15pt
+        XCTAssertEqual(SessionManager.shared.effectiveFontSize, 15)
     }
 }

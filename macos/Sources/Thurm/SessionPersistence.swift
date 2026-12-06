@@ -898,7 +898,6 @@ extension SessionManager {
         }
         applyConfigToUI(impact: impact)
         TodoStore.shared.bumpTheme()
-        AgentStreamStore.shared.bumpThemeRevision()
         UsageLimits.shared.configChanged()
         Core.shared.reloadRemoteEngines()
         Remotes.shared.configChanged()
@@ -927,6 +926,9 @@ extension SessionManager {
         }
         configGeneration &+= 1
         reconcileTabStyleMode()
+        if impact.themeChanged || impact.invalidateFontShaper || impact.updatePaneMetrics {
+            AgentStreamStore.shared.bumpThemeRevision()
+        }
         for c in liveControllers {
             c.applyConfig()
             for tab in c.tabs {

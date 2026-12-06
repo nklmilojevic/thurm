@@ -942,15 +942,13 @@ extension TerminalView {
 
     override func magnify(with event: NSEvent) {
         guard config.pinchToZoom else { return }
-        if event.phase == .began || event.phase == .mayBegin {
-            pinchZoom.reset()
-        }
-        let steps = pinchZoom.consume(magnification: event.magnification)
+        let steps = pinchZoom.step(
+            magnification: event.magnification,
+            begins: event.phase == .began || event.phase == .mayBegin,
+            ends: event.phase == .ended || event.phase == .cancelled
+        )
         if steps != 0 {
             SessionManager.shared.changeFontSize(by: CGFloat(steps))
-        }
-        if event.phase == .ended || event.phase == .cancelled {
-            pinchZoom.reset()
         }
     }
 

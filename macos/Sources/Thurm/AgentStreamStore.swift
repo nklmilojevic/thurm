@@ -5,6 +5,42 @@ import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 
+/// Proportional typography scale for macOS Agent Chat, clamped to `10...28` pt relative to `13` pt.
+struct AgentChatTypography: Equatable, Sendable {
+    static let minBaseSize: CGFloat = 10
+    static let maxBaseSize: CGFloat = 28
+    static let defaultBaseSize: CGFloat = 13
+
+    let baseSize: CGFloat
+    let scale: CGFloat
+
+    init(baseSize: CGFloat = Self.defaultBaseSize) {
+        let valid = baseSize.isFinite ? baseSize : Self.defaultBaseSize
+        let clamped = min(max(valid, Self.minBaseSize), Self.maxBaseSize)
+        self.baseSize = clamped
+        self.scale = clamped / Self.defaultBaseSize
+    }
+
+    func scaled(_ referenceSize: CGFloat) -> CGFloat {
+        (referenceSize * scale * 2).rounded() / 2
+    }
+
+    var body: CGFloat { scaled(13.5) }
+    var heading1: CGFloat { scaled(17) }
+    var heading2: CGFloat { scaled(15.5) }
+    var heading3: CGFloat { scaled(14.5) }
+    var inlineCode: CGFloat { max(8.5, scaled(12)) }
+    var codeBlock: CGFloat { scaled(12) }
+    var table: CGFloat { scaled(12) }
+    var activity: CGFloat { scaled(12) }
+    var metadata: CGFloat { scaled(11) }
+    var caption: CGFloat { scaled(11.5) }
+    var notice: CGFloat { scaled(12.5) }
+    var composer: CGFloat { scaled(13.5) }
+    var emptyTitle: CGFloat { scaled(15) }
+    var emptySubtitle: CGFloat { scaled(13) }
+}
+
 /// Error returned by `AgentStreamStore` operations.
 struct AgentStoreError: LocalizedError, Sendable {
     let message: String
@@ -471,6 +507,29 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
+    nonisolated static let defaultPromptTimeoutMs: UInt64 = 10_000
+
+    nonisolated static func normalizePromptText(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    nonisolated static func makeAgentPromptPayload(
+        pane: UInt64,
+        text: String,
+        timeoutMs: UInt64 = defaultPromptTimeoutMs
+    ) -> [String: Any] {
+        [
+            "AgentPrompt": [
+                "pane": NSNumber(value: pane),
+                "text": normalizePromptText(text),
+                "wait": false,
+                "timeout_ms": NSNumber(value: timeoutMs),
+            ],
+        ]
+    }
+
     func sendPrompt(
         pane: PaneKey,
         text: String,
@@ -478,7 +537,7 @@ final class AgentStreamStore: ObservableObject {
         completion: @escaping @MainActor @Sendable (Result<AgentPromptSubmitOutcome, AgentStoreError>) -> Void
     ) {
         SessionManager.shared.paneDidReceiveUserInteraction(pane)
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = Self.normalizePromptText(text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else {
             completion(.failure(AgentStoreError(message: "Prompt cannot be empty")))
             return
@@ -508,12 +567,7 @@ final class AgentStreamStore: ObservableObject {
             case .success(let paths):
                 let composedText = Self.composePromptText(text: trimmed, attachmentPaths: paths)
                 self.requestAsync(
-                    ["AgentPrompt": [
-                        "pane": pane.number,
-                        "text": composedText,
-                        "wait": false,
-                        "timeout_ms": NSNumber(value: 0),
-                    ]],
+                    Self.makeAgentPromptPayload(pane: pane.id, text: composedText),
                     pane.host,
                     15
                 ) { [weak self] resp in

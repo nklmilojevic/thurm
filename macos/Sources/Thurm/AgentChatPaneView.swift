@@ -303,8 +303,38 @@ final class AgentChatPaneViewModel: ObservableObject {
 final class AgentChatHostView: NSView {
     weak var controller: AgentChatPaneController?
     var previewURL: URL?
+    var pinchZoom = PinchZoomAccumulator()
 
     override var isFlipped: Bool { true }
+
+    override func magnify(with event: NSEvent) {
+        handleMagnify(
+            phase: event.phase,
+            magnification: event.magnification
+        )
+    }
+
+    func handleMagnify(
+        phase: NSEvent.Phase,
+        magnification: CGFloat,
+        pinchToZoomEnabled: Bool? = nil,
+        applyDelta: ((CGFloat) -> Void)? = nil
+    ) {
+        let enabled = pinchToZoomEnabled ?? SessionManager.shared.config.pinchToZoom
+        guard enabled else { return }
+        let steps = pinchZoom.step(
+            magnification: magnification,
+            begins: phase == .began || phase == .mayBegin,
+            ends: phase == .ended || phase == .cancelled
+        )
+        if steps != 0 {
+            if let applyDelta {
+                applyDelta(CGFloat(steps))
+            } else {
+                SessionManager.shared.changeFontSize(by: CGFloat(steps))
+            }
+        }
+    }
 
     override func acceptsPreviewPanelControl(_ panel: QLPreviewPanel!) -> Bool {
         MainActor.assumeIsolated { previewURL != nil && window != nil }
@@ -575,6 +605,11 @@ struct AgentChatPaneView: View {
         return SessionManager.shared.config.chrome
     }
 
+    private var typography: AgentChatTypography {
+        _ = store.themeRevision
+        return AgentChatTypography(baseSize: SessionManager.shared.effectiveFontSize)
+    }
+
     private var paneInfo: PaneInfo? {
         _ = store.paneInfoRevision[pane]
         return SessionManager.shared.panes[pane]
@@ -619,6 +654,7 @@ struct AgentChatPaneView: View {
                                 pane: pane,
                                 prompt: prompt,
                                 chrome: chrome,
+                                typography: typography,
                                 store: store,
                                 onError: { viewModel.composerBannerError = $0 },
                                 onSwitchToTerminal: onSwitchToTerminal
@@ -631,6 +667,7 @@ struct AgentChatPaneView: View {
                                 loading: loadingTail,
                                 submittingOptionKey: submittingOptionKey,
                                 chrome: chrome,
+                                typography: typography,
                                 onSelectOption: { key in
                                     submittingOptionKey = key
                                     store.sendOptionKey(pane: pane, key: key)
@@ -643,6 +680,7 @@ struct AgentChatPaneView: View {
                             AgentMacQueuedPromptPill(
                                 queued: queued,
                                 chrome: chrome,
+                                typography: typography,
                                 onSendNow: {
                                     store.sendQueuedPromptNow(pane: pane) { result in
                                         if case .failure(let err) = result {
@@ -666,10 +704,10 @@ struct AgentChatPaneView: View {
                         if let err = viewModel.composerBannerError {
                             HStack(spacing: 8) {
                                 Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: 11))
+                                    .font(.system(size: typography.metadata))
                                     .foregroundStyle(Color(nsColor: chrome.warning))
                                 Text(err)
-                                    .font(.system(size: 11.5))
+                                    .font(.system(size: typography.caption))
                                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                                     .lineLimit(2)
                                 Spacer()
@@ -677,7 +715,7 @@ struct AgentChatPaneView: View {
                                     viewModel.composerBannerError = nil
                                 } label: {
                                     Image(systemName: "xmark")
-                                        .font(.system(size: 10, weight: .medium))
+                                        .font(.system(size: typography.scaled(10), weight: .medium))
                                         .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                                 }
                                 .buttonStyle(.plain)
@@ -700,6 +738,7 @@ struct AgentChatPaneView: View {
                             isWorking: isWorking,
                             isSending: store.sendingPanes.contains(pane),
                             chrome: chrome,
+                            typography: typography,
                             store: store,
                             draftText: $viewModel.draftText,
                             attachments: $viewModel.attachments,
@@ -743,6 +782,7 @@ struct AgentChatPaneView: View {
                             .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
+                            .fixedSize()
                             .background(
                                 Capsule()
                                     .fill(Color(nsColor: chrome.surfaceRaised).opacity(0.94))
@@ -754,6 +794,7 @@ struct AgentChatPaneView: View {
                             .shadow(color: Color.black.opacity(chrome.isDark ? 0.25 : 0.08), radius: 6, y: 2)
                         }
                         .buttonStyle(.plain)
+                        .fixedSize()
                         .help("Return to Terminal (⇧⌘M)")
                     }
 
@@ -886,7 +927,7 @@ struct AgentChatPaneView: View {
                                                 .font(.system(size: 10.5, weight: .semibold))
                                         }
                                         Text(stream.isLoadingOlder ? "Loading earlier turns…" : "Load earlier turns")
-                                            .font(.system(size: 11.5, weight: .medium))
+                                            .font(.system(size: typography.caption, weight: .medium))
                                     }
                                     .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                                     .padding(.horizontal, 12)
@@ -909,7 +950,7 @@ struct AgentChatPaneView: View {
                             HStack(spacing: 10) {
                                 ProgressView().controlSize(.small)
                                 Text("Loading conversation…")
-                                    .font(.system(size: 13))
+                                    .font(.system(size: typography.emptySubtitle))
                                     .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                             }
                             .frame(maxWidth: .infinity, alignment: .center)
@@ -979,6 +1020,7 @@ struct AgentChatPaneView: View {
                         .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
+                        .fixedSize()
                         .background(
                             Capsule()
                                 .fill(Color(nsColor: chrome.surfaceRaised).opacity(0.96))
@@ -990,6 +1032,8 @@ struct AgentChatPaneView: View {
                         .shadow(color: Color.black.opacity(chrome.isDark ? 0.28 : 0.1), radius: 6, y: 2)
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
+                    .padding(.horizontal, 12)
                     .padding(.bottom, 10)
                     .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
@@ -1001,21 +1045,21 @@ struct AgentChatPaneView: View {
         VStack(alignment: .leading, spacing: 8) {
             if let err = stream.error {
                 Text(err)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: typography.notice))
                     .foregroundStyle(Color(nsColor: chrome.danger))
             } else if stream.supportState == .pending {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text("Waiting for agent session transcript…")
-                        .font(.system(size: 13))
+                        .font(.system(size: typography.emptySubtitle))
                         .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                 }
             } else {
                 Text(agent?.name ?? "Agent")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: typography.emptyTitle, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                 Text("Send a message below to start or continue this session. Press ⇧⌘M anytime to switch back to Terminal.")
-                    .font(.system(size: 13))
+                    .font(.system(size: typography.emptySubtitle))
                     .foregroundStyle(Color(nsColor: chrome.contentSecondary))
             }
         }
@@ -1026,7 +1070,7 @@ struct AgentChatPaneView: View {
         HStack(spacing: 8) {
             TodoWorkingDots(color: Color(nsColor: chrome.accent))
             Text(activeToolHeadline)
-                .font(.system(size: 12, weight: .medium))
+                .font(.system(size: typography.activity, weight: .medium))
                 .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                 .lineLimit(1)
         }
@@ -1053,6 +1097,7 @@ struct AgentChatPaneView: View {
                 text: text,
                 attachments: resolvedAttachments(forSeq: seq, text: text),
                 chrome: chrome,
+                typography: typography,
                 store: store,
                 isSearchMatch: isSearchActiveMatch,
                 onResend: {
@@ -1074,6 +1119,7 @@ struct AgentChatPaneView: View {
                 attachments: stream.attachments(forSeq: seq),
                 turnSummary: turnSummary,
                 chrome: chrome,
+                typography: typography,
                 store: store,
                 isSearchMatch: isSearchActiveMatch,
                 onOpenLightbox: { items, index in
@@ -1095,6 +1141,7 @@ struct AgentChatPaneView: View {
                 expandedThinking: $expandedThinking,
                 expandedTools: $expandedTools,
                 chrome: chrome,
+                typography: typography,
                 onToggleExpand: {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         if expandedActivityGroups.contains(group.id) {
@@ -1110,10 +1157,10 @@ struct AgentChatPaneView: View {
         case .notice(_, let text, let isError):
             HStack(spacing: 8) {
                 Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle")
-                    .font(.system(size: 12))
+                    .font(.system(size: typography.activity))
                     .foregroundStyle(Color(nsColor: isError ? chrome.danger : chrome.contentSecondary))
                 Text(text)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: typography.notice))
                     .foregroundStyle(Color(nsColor: isError ? chrome.danger : chrome.contentSecondary))
             }
             .padding(.horizontal, 12)
@@ -1129,11 +1176,11 @@ struct AgentChatPaneView: View {
         case .other(_, let label, let text):
             VStack(alignment: .leading, spacing: 3) {
                 Text(label)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: typography.metadata, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                 if !text.isEmpty {
                     Text(text)
-                        .font(.system(size: 12.5))
+                        .font(.system(size: typography.notice))
                         .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                 }
             }
@@ -1311,6 +1358,7 @@ private struct AgentMacUserTurnView: View {
     let text: String
     let attachments: [AgentMediaRef]
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let store: AgentStreamStore
     let isSearchMatch: Bool
     let onResend: () -> Void
@@ -1367,7 +1415,7 @@ private struct AgentMacUserTurnView: View {
 
                 if !cleanedText.isEmpty {
                     Text(cleanedText)
-                        .font(.system(size: 13.5))
+                        .font(.system(size: typography.body))
                         .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                         .textSelection(.enabled)
                         .lineLimit(isCollapsible && !isExpanded ? AgentUserPasteCollapsePolicy.previewLines : nil)
@@ -1381,9 +1429,9 @@ private struct AgentMacUserTurnView: View {
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .font(.system(size: typography.scaled(9.5), weight: .semibold))
                                 Text(isExpanded ? "Show less" : "Show all \(totalLines) lines")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                    .font(.system(size: typography.caption, weight: .medium))
                             }
                             .foregroundStyle(Color(nsColor: chrome.accent))
                         }
@@ -1467,6 +1515,7 @@ private struct AgentMacAssistantTurnView: View {
     let attachments: [AgentMediaRef]
     let turnSummary: AgentTurnSummary?
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let store: AgentStreamStore
     let isSearchMatch: Bool
     let onOpenLightbox: ([AgentMediaRef], Int) -> Void
@@ -1562,6 +1611,7 @@ private struct AgentMacAssistantTurnView: View {
                         pane: pane,
                         blocks: blocks,
                         chrome: chrome,
+                        typography: typography,
                         onQuickLookPath: onQuickLookPath,
                         onOpenFileDiff: onOpenFileDiff
                     )
@@ -1570,10 +1620,17 @@ private struct AgentMacAssistantTurnView: View {
                         language: language,
                         body: body,
                         chrome: chrome,
+                        typography: typography,
                         onRunInSplit: onRunCommandInSplit
                     )
                 case .table(_, let headers, let alignments, let rows):
-                    AgentMacTableCard(headers: headers, alignments: alignments, rows: rows, chrome: chrome)
+                    AgentMacTableCard(
+                        headers: headers,
+                        alignments: alignments,
+                        rows: rows,
+                        chrome: chrome,
+                        typography: typography
+                    )
                 case .image(_, let alt, let source):
                     let ref = resolvedMediaRef(alt: alt, source: source)
                     AgentMacMediaGrid(
@@ -1628,7 +1685,7 @@ private struct AgentMacAssistantTurnView: View {
         HStack(spacing: 6) {
             if summary.editedFiles.isEmpty {
                 Text(summary.formattedLabel)
-                    .font(.system(size: 11, weight: .regular))
+                    .font(.system(size: typography.metadata, weight: .regular))
                     .foregroundStyle(Color(nsColor: chrome.contentTertiary))
             } else {
                 let prefixParts: [String] = {
@@ -1643,14 +1700,14 @@ private struct AgentMacAssistantTurnView: View {
                 }()
                 if !prefixParts.isEmpty {
                     Text(prefixParts.joined(separator: " · ") + " ·")
-                        .font(.system(size: 11))
+                        .font(.system(size: typography.metadata))
                         .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                 }
                 Button {
                     showFilesPopover.toggle()
                 } label: {
                     Text(summary.editedFiles.count == 1 ? "1 file" : "\(summary.editedFiles.count) files")
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: typography.metadata, weight: .medium))
                         .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                 }
                 .buttonStyle(.plain)
@@ -1694,8 +1751,25 @@ struct SelectableProseTextView: NSViewRepresentable {
     let pane: PaneKey
     let blocks: [MarkdownBlock]
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let onQuickLookPath: (String) -> Void
     let onOpenFileDiff: ((String) -> Void)?
+
+    init(
+        pane: PaneKey,
+        blocks: [MarkdownBlock],
+        chrome: ChromePalette,
+        typography: AgentChatTypography = AgentChatTypography(baseSize: AgentChatTypography.defaultBaseSize),
+        onQuickLookPath: @escaping (String) -> Void,
+        onOpenFileDiff: ((String) -> Void)?
+    ) {
+        self.pane = pane
+        self.blocks = blocks
+        self.chrome = chrome
+        self.typography = typography
+        self.onQuickLookPath = onQuickLookPath
+        self.onOpenFileDiff = onOpenFileDiff
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(pane: pane, onQuickLookPath: onQuickLookPath, onOpenFileDiff: onOpenFileDiff)
@@ -1731,7 +1805,7 @@ struct SelectableProseTextView: NSViewRepresentable {
             .underlineStyle: NSUnderlineStyle.single.rawValue,
         ]
 
-        let attr = Self.buildAttributedString(blocks: blocks, chrome: chrome)
+        let attr = Self.buildAttributedString(blocks: blocks, chrome: chrome, typography: typography)
         if nsView.attributedString() != attr {
             nsView.textStorage?.setAttributedString(attr)
             nsView.invalidateIntrinsicContentSize()
@@ -1808,15 +1882,19 @@ struct SelectableProseTextView: NSViewRepresentable {
     // MARK: Attributed Markdown Builder
 
     @MainActor
-    static func buildAttributedString(blocks: [MarkdownBlock], chrome: ChromePalette) -> NSAttributedString {
+    static func buildAttributedString(
+        blocks: [MarkdownBlock],
+        chrome: ChromePalette,
+        typography: AgentChatTypography = AgentChatTypography(baseSize: AgentChatTypography.defaultBaseSize)
+    ) -> NSAttributedString {
         let out = NSMutableAttributedString()
         for (index, block) in blocks.enumerated() {
             if index > 0 {
                 out.append(NSAttributedString(string: "\n", attributes: [
-                    .font: NSFont.systemFont(ofSize: 7),
+                    .font: NSFont.systemFont(ofSize: typography.scaled(7)),
                 ]))
             }
-            appendBlock(block, into: out, chrome: chrome, quoteDepth: 0)
+            appendBlock(block, into: out, chrome: chrome, typography: typography, quoteDepth: 0)
         }
         return out
     }
@@ -1826,9 +1904,10 @@ struct SelectableProseTextView: NSViewRepresentable {
         _ block: MarkdownBlock,
         into out: NSMutableAttributedString,
         chrome: ChromePalette,
+        typography: AgentChatTypography,
         quoteDepth: Int
     ) {
-        let baseSize: CGFloat = 13.5
+        let baseSize = typography.body
         let baseFont = NSFont.systemFont(ofSize: baseSize, weight: .regular)
         let indent = CGFloat(quoteDepth) * 14
 
@@ -1840,7 +1919,7 @@ struct SelectableProseTextView: NSViewRepresentable {
             p.firstLineHeadIndent = indent
             p.headIndent = indent
             let color = quoteDepth > 0 ? chrome.contentSecondary : chrome.contentPrimary
-            let styled = styledInline(raw, baseFont: baseFont, textColor: color, chrome: chrome, paragraphStyle: p)
+            let styled = styledInline(raw, baseFont: baseFont, textColor: color, chrome: chrome, typography: typography, paragraphStyle: p)
             out.append(styled)
             out.append(NSAttributedString(string: "\n", attributes: [.font: baseFont]))
 
@@ -1848,10 +1927,10 @@ struct SelectableProseTextView: NSViewRepresentable {
             let size: CGFloat
             let weight: NSFont.Weight
             switch level {
-            case 1: size = 17; weight = .bold
-            case 2: size = 15.5; weight = .semibold
-            case 3: size = 14.5; weight = .semibold
-            default: size = 13.5; weight = .semibold
+            case 1: size = typography.heading1; weight = .bold
+            case 2: size = typography.heading2; weight = .semibold
+            case 3: size = typography.heading3; weight = .semibold
+            default: size = typography.body; weight = .semibold
             }
             let hFont = NSFont.systemFont(ofSize: size, weight: weight)
             let p = NSMutableParagraphStyle()
@@ -1859,7 +1938,7 @@ struct SelectableProseTextView: NSViewRepresentable {
             p.paragraphSpacing = 4
             p.firstLineHeadIndent = indent
             p.headIndent = indent
-            let styled = styledInline(raw, baseFont: hFont, textColor: chrome.contentPrimary, chrome: chrome, paragraphStyle: p)
+            let styled = styledInline(raw, baseFont: hFont, textColor: chrome.contentPrimary, chrome: chrome, typography: typography, paragraphStyle: p)
             out.append(styled)
             out.append(NSAttributedString(string: "\n", attributes: [.font: hFont]))
 
@@ -1882,14 +1961,14 @@ struct SelectableProseTextView: NSViewRepresentable {
                     .foregroundColor: item.checked == true ? chrome.accent : chrome.contentTertiary,
                     .paragraphStyle: p,
                 ]))
-                let body = styledInline(item.text, baseFont: baseFont, textColor: chrome.contentPrimary, chrome: chrome, paragraphStyle: p)
+                let body = styledInline(item.text, baseFont: baseFont, textColor: chrome.contentPrimary, chrome: chrome, typography: typography, paragraphStyle: p)
                 out.append(body)
                 out.append(NSAttributedString(string: "\n", attributes: [.font: baseFont]))
             }
 
         case .blockquote(let children):
             for child in children {
-                appendBlock(child, into: out, chrome: chrome, quoteDepth: quoteDepth + 1)
+                appendBlock(child, into: out, chrome: chrome, typography: typography, quoteDepth: quoteDepth + 1)
             }
 
         case .code, .table, .image, .rule:
@@ -1903,9 +1982,10 @@ struct SelectableProseTextView: NSViewRepresentable {
         baseFont: NSFont,
         textColor: NSColor,
         chrome: ChromePalette,
+        typography: AgentChatTypography,
         paragraphStyle: NSParagraphStyle
     ) -> NSAttributedString {
-        let codeFont = NSFont.monospacedSystemFont(ofSize: max(11, baseFont.pointSize - 1.5), weight: .regular)
+        let codeFont = NSFont.monospacedSystemFont(ofSize: max(8.5, baseFont.pointSize - 1.5 * typography.scale), weight: .regular)
         let mutable: NSMutableAttributedString
         if let attr = try? AttributedString(
             markdown: raw,
@@ -2139,16 +2219,24 @@ private struct AgentMacCodeBlockCard: View {
     let language: String?
     let bodyText: String
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let onRunInSplit: (String) -> Void
 
     @State private var showLineNumbers = false
     @State private var copied = false
     @State private var highlightState: KeyedHighlightState<[SyntaxHighlighter.Token]>? = nil
 
-    init(language: String?, body: String, chrome: ChromePalette, onRunInSplit: @escaping (String) -> Void) {
+    init(
+        language: String?,
+        body: String,
+        chrome: ChromePalette,
+        typography: AgentChatTypography,
+        onRunInSplit: @escaping (String) -> Void
+    ) {
         self.language = language
         self.bodyText = body
         self.chrome = chrome
+        self.typography = typography
         self.onRunInSplit = onRunInSplit
     }
 
@@ -2193,7 +2281,7 @@ private struct AgentMacCodeBlockCard: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 Text((language?.isEmpty == false ? language! : "text").lowercased())
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .font(.system(size: typography.metadata, weight: .medium, design: .monospaced))
                     .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                 Spacer()
                 if isShellBlock {
@@ -2202,9 +2290,9 @@ private struct AgentMacCodeBlockCard: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "play.fill")
-                                .font(.system(size: 9))
+                                .font(.system(size: typography.scaled(9)))
                             Text("Run in Split")
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: typography.metadata, weight: .medium))
                         }
                         .foregroundStyle(Color(nsColor: chrome.accent))
                         .padding(.horizontal, 7)
@@ -2220,7 +2308,7 @@ private struct AgentMacCodeBlockCard: View {
                     showLineNumbers.toggle()
                 } label: {
                     Image(systemName: "list.number")
-                        .font(.system(size: 11))
+                        .font(.system(size: typography.metadata))
                         .foregroundStyle(Color(nsColor: showLineNumbers ? chrome.accent : chrome.contentTertiary))
                         .frame(width: 22, height: 20)
                 }
@@ -2233,9 +2321,9 @@ private struct AgentMacCodeBlockCard: View {
                 } label: {
                     HStack(spacing: 3) {
                         Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 10.5))
+                            .font(.system(size: typography.scaled(10.5)))
                         Text(copied ? "Copied" : "Copy")
-                            .font(.system(size: 11, weight: .medium))
+                            .font(.system(size: typography.metadata, weight: .medium))
                     }
                     .foregroundStyle(Color(nsColor: copied ? chrome.success : chrome.contentSecondary))
                     .padding(.horizontal, 6)
@@ -2258,7 +2346,7 @@ private struct AgentMacCodeBlockCard: View {
                         VStack(alignment: .trailing, spacing: 0) {
                             ForEach(lines.indices, id: \.self) { idx in
                                 Text("\(idx + 1)")
-                                    .font(.system(size: 12, design: .monospaced))
+                                    .font(.system(size: typography.codeBlock, design: .monospaced))
                                     .foregroundStyle(Color(nsColor: chrome.contentTertiary).opacity(0.65))
                                     .lineSpacing(3)
                             }
@@ -2268,7 +2356,7 @@ private struct AgentMacCodeBlockCard: View {
                     }
 
                     Text(highlighted)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.system(size: typography.codeBlock, design: .monospaced))
                         .lineSpacing(3)
                         .textSelection(.enabled)
                         .padding(.horizontal, showLineNumbers ? 4 : 12)
@@ -2305,6 +2393,7 @@ private struct AgentMacTableCard: View {
     let alignments: [MarkdownBlock.TableAlignment]
     let rows: [[String]]
     let chrome: ChromePalette
+    let typography: AgentChatTypography
 
     private func swiftAlignment(_ a: MarkdownBlock.TableAlignment) -> Alignment {
         switch a {
@@ -2321,7 +2410,7 @@ private struct AgentMacTableCard: View {
                     ForEach(headers.indices, id: \.self) { col in
                         let align = col < alignments.count ? swiftAlignment(alignments[col]) : .leading
                         Text(headers[col])
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: typography.table, weight: .semibold))
                             .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                             .frame(maxWidth: .infinity, alignment: align)
                             .padding(.horizontal, 10)
@@ -2337,7 +2426,7 @@ private struct AgentMacTableCard: View {
                             let cell = col < rows[r].count ? rows[r][col] : ""
                             let align = col < alignments.count ? swiftAlignment(alignments[col]) : .leading
                             Text(cell)
-                                .font(.system(size: 12))
+                                .font(.system(size: typography.table))
                                 .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: align)
@@ -2370,6 +2459,7 @@ private struct AgentMacActivityRailView: View {
     @Binding var expandedThinking: Set<UInt64>
     @Binding var expandedTools: Set<String>
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let onToggleExpand: () -> Void
     let onQuickLookPath: (String) -> Void
     let onOpenFileDiff: ((String) -> Void)?
@@ -2385,7 +2475,7 @@ private struct AgentMacActivityRailView: View {
                         TodoWorkingDots(color: Color(nsColor: chrome.accent))
                     } else if group.failedToolCount > 0 {
                         Image(systemName: "exclamationmark.circle.fill")
-                            .font(.system(size: 11))
+                            .font(.system(size: typography.metadata))
                             .foregroundStyle(Color(nsColor: chrome.danger))
                     } else {
                         Circle()
@@ -2393,16 +2483,16 @@ private struct AgentMacActivityRailView: View {
                             .frame(width: 5, height: 5)
                     }
                     Text(group.headline(isLive: isLive, gitRoot: gitRoot, cwd: cwd))
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: typography.activity, weight: .medium))
                         .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                         .lineLimit(1)
                     if let elapsed = group.elapsedDuration, elapsed >= 1 {
                         Text(formatDuration(UInt64((elapsed * 1000.0).rounded())))
-                            .font(.system(size: 11).monospacedDigit())
+                            .font(.system(size: typography.metadata).monospacedDigit())
                             .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                     }
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: typography.scaled(9.5), weight: .semibold))
                         .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                 }
                 .contentShape(Rectangle())
@@ -2441,17 +2531,17 @@ private struct AgentMacActivityRailView: View {
                     HStack(spacing: 8) {
                         timelineNode(color: chrome.contentTertiary)
                         Text("Thought")
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: typography.activity, weight: .medium))
                             .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                         Image(systemName: open ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9))
+                            .font(.system(size: typography.scaled(9)))
                             .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                     }
                 }
                 .buttonStyle(.plain)
                 if open {
                     Text(text)
-                        .font(.system(size: 12).italic())
+                        .font(.system(size: typography.activity).italic())
                         .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                         .textSelection(.enabled)
                         .padding(.leading, 15)
@@ -2472,7 +2562,7 @@ private struct AgentMacActivityRailView: View {
                     HStack(spacing: 8) {
                         timelineNode(color: nodeColor)
                         Text(AgentChatActivityGroup.actionLabel(for: run, active: !run.completed, gitRoot: gitRoot, cwd: cwd))
-                            .font(.system(size: 12, weight: .medium))
+                            .font(.system(size: typography.activity, weight: .medium))
                             .foregroundStyle(Color(nsColor: run.isError ? chrome.danger : chrome.contentPrimary))
                             .lineLimit(1)
                         if isEdit, !run.summary.isEmpty {
@@ -2490,7 +2580,7 @@ private struct AgentMacActivityRailView: View {
                                 Button("Copy Path") { PasteboardCache.shared.writeString(run.summary) }
                             } label: {
                                 Text("Open File")
-                                    .font(.system(size: 10.5, weight: .medium))
+                                    .font(.system(size: typography.scaled(10.5), weight: .medium))
                                     .foregroundStyle(Color(nsColor: chrome.accent))
                             }
                             .menuStyle(.borderlessButton)
@@ -2505,7 +2595,7 @@ private struct AgentMacActivityRailView: View {
                         .padding(.leading, 15)
                 } else if open, let detail = run.detail ?? run.output, !detail.isEmpty {
                     Text(detail)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.system(size: typography.scaled(11.5), design: .monospaced))
                         .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                         .textSelection(.enabled)
                         .lineLimit(18)
@@ -2556,7 +2646,7 @@ private struct AgentMacActivityRailView: View {
                     chrome.contentSecondary
                 }
                 Text(line.isEmpty ? " " : line)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: typography.scaled(11.5), design: .monospaced))
                     .foregroundStyle(Color(nsColor: color))
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
@@ -2940,6 +3030,7 @@ private struct AgentMacPermissionDock: View {
     let pane: PaneKey
     let prompt: AgentPromptDetails
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let store: AgentStreamStore
     let onError: (String) -> Void
     let onSwitchToTerminal: () -> Void
@@ -2956,21 +3047,21 @@ private struct AgentMacPermissionDock: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.shield.fill")
-                    .font(.system(size: 13))
+                    .font(.system(size: typography.emptySubtitle))
                     .foregroundStyle(Color(nsColor: chrome.warning))
                 Text(prompt.title)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: typography.notice, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                 Spacer()
                 Button("Terminal", action: onSwitchToTerminal)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: typography.caption, weight: .medium))
                     .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                     .buttonStyle(.plain)
             }
 
             if let verbatim = prompt.request, !verbatim.isEmpty {
                 Text(verbatim)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.system(size: typography.codeBlock, design: .monospaced))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                     .textSelection(.enabled)
                     .padding(.horizontal, 10)
@@ -2986,7 +3077,7 @@ private struct AgentMacPermissionDock: View {
                     )
             } else if !prompt.body.isEmpty {
                 Text(prompt.body)
-                    .font(.system(size: 12.5))
+                    .font(.system(size: typography.notice))
                     .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                     .textSelection(.enabled)
             }
@@ -2995,7 +3086,7 @@ private struct AgentMacPermissionDock: View {
                 HStack(spacing: 8) {
                     TextField("Tell the agent why or what to do instead…", text: $denyReason)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 12.5))
+                        .font(.system(size: typography.notice))
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
                         .background(
@@ -3084,6 +3175,7 @@ private struct AgentMacNeedsInputCard: View {
     let loading: Bool
     let submittingOptionKey: String?
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let onSelectOption: (String) -> Void
     let onSwitchToTerminal: () -> Void
 
@@ -3099,11 +3191,11 @@ private struct AgentMacNeedsInputCard: View {
                     .fill(Color(nsColor: chrome.warning))
                     .frame(width: 7, height: 7)
                 Text("\(agentName) is waiting for input")
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: typography.notice, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                 Spacer()
                 Button("Terminal", action: onSwitchToTerminal)
-                    .font(.system(size: 11.5, weight: .medium))
+                    .font(.system(size: typography.caption, weight: .medium))
                     .foregroundStyle(Color(nsColor: chrome.accent))
                     .buttonStyle(.plain)
             }
@@ -3111,7 +3203,7 @@ private struct AgentMacNeedsInputCard: View {
             if let parsed = parsedPrompt {
                 if !parsed.context.isEmpty {
                     Text(parsed.context)
-                        .font(.system(size: 12, design: .monospaced))
+                        .font(.system(size: typography.codeBlock, design: .monospaced))
                         .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                         .lineLimit(8)
                         .textSelection(.enabled)
@@ -3124,7 +3216,7 @@ private struct AgentMacNeedsInputCard: View {
                             } label: {
                                 HStack(spacing: 8) {
                                     Text(opt.key)
-                                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                        .font(.system(size: typography.metadata, weight: .semibold).monospacedDigit())
                                         .foregroundStyle(Color(nsColor: opt.isSelected ? chrome.accent : chrome.contentSecondary))
                                         .frame(width: 18, height: 18)
                                         .background(
@@ -3132,7 +3224,7 @@ private struct AgentMacNeedsInputCard: View {
                                                 .fill(Color(nsColor: chrome.control))
                                         )
                                     Text(opt.label)
-                                        .font(.system(size: 12.5, weight: opt.isSelected ? .medium : .regular))
+                                        .font(.system(size: typography.notice, weight: opt.isSelected ? .medium : .regular))
                                         .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                                     Spacer()
                                     if submittingOptionKey == opt.key {
@@ -3179,6 +3271,7 @@ private struct AgentMacNeedsInputCard: View {
 private struct AgentMacQueuedPromptPill: View {
     let queued: AgentQueuedPrompt
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let onSendNow: () -> Void
     let onEdit: () -> Void
     let onCancel: () -> Void
@@ -3186,24 +3279,24 @@ private struct AgentMacQueuedPromptPill: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "clock")
-                .font(.system(size: 11.5))
+                .font(.system(size: typography.caption))
                 .foregroundStyle(Color(nsColor: chrome.accent))
             VStack(alignment: .leading, spacing: 1) {
                 Text("Queued follow-up")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: typography.metadata, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                 Text(queued.text.isEmpty ? "\(queued.attachments.count) image(s)" : queued.text)
-                    .font(.system(size: 12))
+                    .font(.system(size: typography.activity))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                     .lineLimit(1)
             }
             Spacer()
             Button("Send now", action: onSendNow)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: typography.caption, weight: .medium))
                 .foregroundStyle(Color(nsColor: chrome.accent))
                 .buttonStyle(.plain)
             Button("Edit", action: onEdit)
-                .font(.system(size: 11.5, weight: .medium))
+                .font(.system(size: typography.caption, weight: .medium))
                 .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                 .buttonStyle(.plain)
             Button(action: onCancel) {
@@ -3234,6 +3327,7 @@ private struct AgentMacComposerView: View {
     let isWorking: Bool
     let isSending: Bool
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let store: AgentStreamStore
     @Binding var draftText: String
     @Binding var attachments: [AgentPendingAttachment]
@@ -3322,7 +3416,7 @@ private struct AgentMacComposerView: View {
                     ZStack(alignment: .topLeading) {
                         if draftText.isEmpty {
                             Text(isWorking ? "Queue a follow-up for \(agentName)…" : "Message \(agentName)…")
-                                .font(.system(size: 13.5))
+                                .font(.system(size: typography.composer))
                                 .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                                 .padding(.top, 2)
                                 .allowsHitTesting(false)
@@ -3333,6 +3427,7 @@ private struct AgentMacComposerView: View {
                             focusToken: focusToken,
                             isAutocompleteOpen: isAutocompleteOpen,
                             chrome: chrome,
+                            typography: typography,
                             onRegisterTextView: onRegisterTextView,
                             onFocusPane: onFocusPane,
                             onSend: onSend,
@@ -3346,7 +3441,7 @@ private struct AgentMacComposerView: View {
                                 updateAutocompleteTrigger(text: text, cursorLocation: selection.location)
                             }
                         )
-                        .frame(height: min(max(composerHeight, 22), 140))
+                        .frame(height: min(max(composerHeight, typography.scaled(22)), typography.scaled(140)))
                     }
 
                     if isWorking {
@@ -3630,6 +3725,7 @@ struct AgentMacComposerTextView: NSViewRepresentable {
     let focusToken: Int
     let isAutocompleteOpen: Bool
     let chrome: ChromePalette
+    let typography: AgentChatTypography
     let onRegisterTextView: @MainActor (NSTextView?) -> Void
     let onFocusPane: @MainActor () -> Void
     let onSend: @MainActor () -> Void
@@ -3654,7 +3750,7 @@ struct AgentMacComposerTextView: NSViewRepresentable {
         tv.isRichText = false
         tv.allowsUndo = true
         tv.drawsBackground = false
-        tv.font = .systemFont(ofSize: 13.5)
+        tv.font = .systemFont(ofSize: typography.composer)
         tv.textColor = chrome.contentPrimary
         tv.insertionPointColor = chrome.accent
         tv.textContainerInset = NSSize(width: 0, height: 2)
@@ -3689,6 +3785,15 @@ struct AgentMacComposerTextView: NSViewRepresentable {
         tv.isAutocompleteOpen = isAutocompleteOpen
         tv.textColor = chrome.contentPrimary
         tv.insertionPointColor = chrome.accent
+
+        let targetFont = NSFont.systemFont(ofSize: typography.composer)
+        if tv.font?.pointSize != targetFont.pointSize {
+            tv.font = targetFont
+            let coordinator = context.coordinator
+            DispatchQueue.main.async { [weak coordinator] in
+                coordinator?.updateHeight()
+            }
+        }
 
         if tv.string != text && !tv.hasMarkedText() {
             context.coordinator.suppressTextChange = true
