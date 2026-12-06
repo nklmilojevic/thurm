@@ -1,7 +1,7 @@
 import AppKit
 
 /// Pure URL scheme validation, scalar sanitization, and trust-policy decision logic for links
-/// clicked in terminal panes (Cmd+click, Cmd+Option+click, context menu).
+/// clicked in terminal panes (Cmd+click, Cmd+Option+click, context menu, plugin `ui.open`).
 ///
 /// Daemon-supplied URLs (`Tailscale.swift`, `PairPhone.swift`) and explicit local file-reference
 /// paths (`TerminalFileReference.swift`) stay on their own stricter `http`/`https` or file-reveal
@@ -40,6 +40,24 @@ enum TerminalURLPolicy {
         "file",
         "applescript",
         "osascript",
+        "shortcuts",
+        "x-man-page",
+        "scripteditor",
+        "x-apple.scripteditor",
+    ]
+
+    /// Network-mount and remote-shell schemes that must NEVER be silently auto-opened under
+    /// `custom_url_schemes = "always"` or added to `trusted_url_schemes`. They either deny under
+    /// `"never"` or prompt interactively.
+    static let promptOnlySchemes: Set<String> = [
+        "smb",
+        "afp",
+        "nfs",
+        "cifs",
+        "ssh",
+        "telnet",
+        "vnc",
+        "rdp",
     ]
 
     static let alwaysAllowedSchemes: Set<String> = ["http", "https"]
@@ -70,19 +88,54 @@ enum TerminalURLPolicy {
         return false
     }
 
-    /// Checks both raw `url.absoluteString` and percent-decoded `url.absoluteString` so
-    /// macOS 14+ `URL(string:)` auto-percent-encoding of bidi/format/line-separator scalars
-    /// cannot smuggle unsafe characters past the check.
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    /// Manually decodes `%XX` escapes into raw bytes so non-UTF-8 sequences like `%FF` cannot cause
+    /// `removingPercentEncoding` to return `nil` and fail open on adjacent `%00`/`%07`/`%E2%80%AE`.
+    private static func percentDecodedBytesLossy(_ raw: String) -> [UInt8] {
+        let utf8 = Array(raw.utf8)
+        var out: [UInt8] = []
+        out.reserveCapacity(utf8.count)
+        var i = 0
+        while i < utf8.count {
+            if utf8[i] == 0x25, i + 2 < utf8.count,
+               let hi = hexNibble(utf8[i + 1]),
+               let lo = hexNibble(utf8[i + 2]) {
+                out.append((hi << 4) | lo)
+                i += 3
+            } else {
+                out.append(utf8[i])
+                i += 1
+            }
+        }
+        return out
+    }
+
+    /// Checks both raw `url.absoluteString` and manually percent-decoded bytes/UTF-8 scalars
+    /// (failing closed on `%FF` + `%E2%80%AE` or `%FF/%00` smuggling).
     static func hasUnsafeURLScalars(_ url: URL) -> Bool {
         let raw = url.absoluteString
         if hasUnsafeScalars(raw, allowPercentDecodedWhitespace: false) {
             return true
         }
-        if let decoded = raw.removingPercentEncoding,
-           hasUnsafeScalars(decoded, allowPercentDecodedWhitespace: true) {
-            return true
+        let decodedBytes = percentDecodedBytesLossy(raw)
+        for byte in decodedBytes {
+            if byte == 0x09 || byte == 0x0A || byte == 0x0D {
+                continue
+            }
+            if byte <= 0x1F || byte == 0x7F {
+                return true
+            }
         }
-        return false
+        let decodedString = String(decoding: decodedBytes, as: UTF8.self)
+        return hasUnsafeScalars(decodedString, allowPercentDecodedWhitespace: true)
     }
 
     /// Strips control/format/bidi/line-separator scalars and truncates safely for alert UI display.
@@ -121,6 +174,11 @@ enum TerminalURLPolicy {
         return out
     }
 
+    /// Formats a scheme prefix matching authority (`vscode://`) vs non-authority (`mailto:`) URLs.
+    static func formattedSchemePrefix(_ scheme: String, url: URL) -> String {
+        url.absoluteString.lowercased().hasPrefix("\(scheme)://") ? "\(scheme)://" : "\(scheme):"
+    }
+
     /// Validates `raw` against RFC 3986 scheme syntax (`[a-z][a-z0-9+.-]*`) using `unicodeScalars`,
     /// returning the lowercase ASCII scheme or `nil`.
     static func normalizeRFC3986Scheme(_ raw: String) -> String? {
@@ -153,10 +211,14 @@ enum TerminalURLPolicy {
         return normalizeRFC3986Scheme(raw)
     }
 
-    /// Strict web-URL check (`http` / `https` only, no unsafe scalars).
+    /// Strict web-URL check (`http` / `https` only, non-empty host, no unsafe scalars).
     static func isAllowedWebURL(_ url: URL) -> Bool {
-        guard let scheme = normalizedScheme(of: url) else { return false }
-        return alwaysAllowedSchemes.contains(scheme)
+        guard let scheme = normalizedScheme(of: url),
+              alwaysAllowedSchemes.contains(scheme),
+              let host = url.host,
+              !host.isEmpty
+        else { return false }
+        return true
     }
 
     /// Evaluates what to do for `url` given `policy` and `trustedSchemes`.
@@ -175,7 +237,13 @@ enum TerminalURLPolicy {
             return .deny(.blockedScheme(scheme))
         }
         if alwaysAllowedSchemes.contains(scheme) {
+            guard let host = url.host, !host.isEmpty else {
+                return .deny(.invalidURL)
+            }
             return .allow(normalizedScheme: scheme)
+        }
+        if promptOnlySchemes.contains(scheme) {
+            return policy == .never ? .deny(.policyNever(scheme)) : .prompt(scheme: scheme)
         }
         let trusted = Set(trustedSchemes.compactMap(normalizeRFC3986Scheme))
         if trusted.contains(scheme) {
@@ -197,19 +265,20 @@ enum TerminalURLPolicy {
 @MainActor
 final class TerminalURLRouter {
     static let shared = TerminalURLRouter()
+    static let unknownHandlerName = "Unknown application"
 
     var openURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
 
     var resolveHandlerAppName: (URL) -> String = { url in
         guard let appURL = NSWorkspace.shared.urlForApplication(toOpen: url) else {
-            return "Unknown application"
+            return TerminalURLRouter.unknownHandlerName
         }
         let name = FileManager.default.displayName(atPath: appURL.path)
         if !name.isEmpty {
             return name
         }
         return appURL.deletingPathExtension().lastPathComponent.isEmpty
-            ? "Unknown application"
+            ? TerminalURLRouter.unknownHandlerName
             : appURL.deletingPathExtension().lastPathComponent
     }
 
@@ -230,8 +299,12 @@ final class TerminalURLRouter {
     var persistTrustedScheme: (_ scheme: String) -> Void = { scheme in
         let existing = SessionManager.shared.config.trustedURLSchemes
         guard let updated = TrustedURLSchemeList.adding(scheme, to: existing) else { return }
+        if let err = Core.shared.setSetting("terminal.trusted_url_schemes", value: updated) {
+            tlog("failed to persist trusted URL scheme \(scheme): \(err)")
+            return
+        }
         SessionManager.shared.config.trustedURLSchemes = updated
-        _ = Core.shared.setSetting("terminal.trusted_url_schemes", value: updated)
+        SettingsWindow.shared.reload()
     }
 
     @discardableResult
@@ -258,10 +331,52 @@ final class TerminalURLRouter {
             case .openOnce:
                 return openURL(url)
             case .alwaysAllow:
-                persistTrustedScheme(scheme)
-                return openURL(url)
+                guard !TerminalURLPolicy.promptOnlySchemes.contains(scheme),
+                      handlerName != Self.unknownHandlerName else {
+                    return openURL(url)
+                }
+                let opened = openURL(url)
+                if opened {
+                    persistTrustedScheme(scheme)
+                }
+                return opened
             }
         }
+    }
+
+    static func makePromptAlert(
+        url: URL,
+        scheme: String,
+        handlerAppName: String,
+        sourceHost: HostId?
+    ) -> (alert: NSAlert, includesAlwaysAllow: Bool) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        let schemePrefix = TerminalURLPolicy.formattedSchemePrefix(scheme, url: url)
+        if let sourceHost, sourceHost != localHost {
+            let safeHost = TerminalURLPolicy.sanitizedDisplayString(sourceHost, maxScalars: 64)
+            alert.messageText = "Open \"\(schemePrefix)\" link from \(safeHost)?"
+        } else {
+            alert.messageText = "Open \"\(schemePrefix)\" link?"
+        }
+        let displayURL = TerminalURLPolicy.sanitizedDisplayString(url.absoluteString)
+        let displayApp = TerminalURLPolicy.sanitizedDisplayString(handlerAppName, maxScalars: 120)
+        alert.informativeText = "\(displayURL)\n\nApplication: \(displayApp)"
+
+        // Cancel is the first button and bound to Escape; action buttons have empty keyEquivalent
+        // so accidental Return cannot open an untrusted link.
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        cancelButton.keyEquivalent = "\u{1B}"
+        let openOnceButton = alert.addButton(withTitle: "Open Once")
+        openOnceButton.keyEquivalent = ""
+
+        let allowsAlways = !TerminalURLPolicy.promptOnlySchemes.contains(scheme)
+            && handlerAppName != unknownHandlerName
+        if allowsAlways {
+            let alwaysAllowButton = alert.addButton(withTitle: "Always Allow \(schemePrefix)")
+            alwaysAllowButton.keyEquivalent = ""
+        }
+        return (alert, allowsAlways)
     }
 
     private static func presentPromptAlert(
@@ -270,29 +385,16 @@ final class TerminalURLRouter {
         handlerAppName: String,
         sourceHost: HostId?
     ) -> TerminalURLPolicy.PromptOutcome {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        if let sourceHost, sourceHost != localHost {
-            alert.messageText = "Open \"\(scheme)://\" link from \(sourceHost)?"
-        } else {
-            alert.messageText = "Open \"\(scheme)://\" link?"
-        }
-        let displayURL = TerminalURLPolicy.sanitizedDisplayString(url.absoluteString)
-        let displayApp = TerminalURLPolicy.sanitizedDisplayString(handlerAppName, maxScalars: 120)
-        alert.informativeText = "\(displayURL)\n\nApplication: \(displayApp)"
-
-        // Cancel is the safe default button (Return and Escape both cancel).
-        let cancelButton = alert.addButton(withTitle: "Cancel")
-        cancelButton.keyEquivalent = "\r"
-        let openOnceButton = alert.addButton(withTitle: "Open Once")
-        openOnceButton.keyEquivalent = ""
-        let alwaysAllowButton = alert.addButton(withTitle: "Always Allow \(scheme)://")
-        alwaysAllowButton.keyEquivalent = ""
-
+        let (alert, includesAlwaysAllow) = makePromptAlert(
+            url: url,
+            scheme: scheme,
+            handlerAppName: handlerAppName,
+            sourceHost: sourceHost
+        )
         switch alert.runModal() {
         case .alertSecondButtonReturn:
             return .openOnce
-        case .alertThirdButtonReturn:
+        case .alertThirdButtonReturn where includesAlwaysAllow:
             return .alwaysAllow
         default:
             return .cancel

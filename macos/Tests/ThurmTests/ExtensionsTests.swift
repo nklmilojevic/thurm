@@ -996,17 +996,17 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(revealed.map(\.path), ["/tmp/example.txt"])
         XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
 
-        // 5. Custom scheme (.ask): approve opens; cancel does not open and replies opened=false.
+        // 5. Custom scheme (.ask): Cancel is safe default (first button); second button opens.
         browsed.removeAll()
         setPolicy(["action": "ask"])
-        alertDecision = .alertFirstButtonReturn
+        alertDecision = .alertSecondButtonReturn
         sendOpen(id: 5, host: "devbox", target: "vscode://file/tmp/a.rs", pane: 447)
         XCTAssertEqual(lastAlertTitle, "Open this link from devbox?")
         XCTAssertEqual(browsed.map(\.absoluteString), ["vscode://file/tmp/a.rs"])
         XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
 
         browsed.removeAll()
-        alertDecision = .alertSecondButtonReturn
+        alertDecision = .alertFirstButtonReturn
         sendOpen(id: 6, host: "devbox", target: "vscode://file/tmp/b.rs", pane: 447)
         XCTAssertTrue(browsed.isEmpty)
         XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, false)

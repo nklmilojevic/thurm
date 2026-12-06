@@ -1200,6 +1200,7 @@ extension SessionManager {
     /// directory links keep the copy/download dialog, and other remote `file://` links are handed
     /// to `leaf.open`.
     func openLink(_ url: URL, from pane: PaneKey, in window: NSWindow?, preferLeaf: Bool = false) {
+        guard !TerminalURLPolicy.hasUnsafeURLScalars(url) else { return }
         var call: [String: Any] = ["op": "link", "url": url.absoluteString]
         if pane.isRemote { call["host"] = pane.host }
         let hasLeafAction: (String) -> Bool = { Extensions.shared.hasAction($0, on: pane.host) }

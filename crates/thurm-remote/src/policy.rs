@@ -488,6 +488,10 @@ clipboard_read = "never"
             "about:blank",
             "applescript://com.apple.scripteditor",
             "osascript:foo",
+            "shortcuts://run-shortcut?name=evil",
+            "x-man-page://ls",
+            "scripteditor://foo",
+            "x-apple.scripteditor://foo",
         ] {
             assert_eq!(link(None, blocked), LinkAction::Ignore, "{blocked}");
             assert_eq!(link(r, blocked), LinkAction::Ignore, "{blocked}");

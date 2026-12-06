@@ -364,6 +364,7 @@ final class PlatformUXTests: XCTestCase {
         XCTAssertEqual(installCount, 0)
 
         // 5. User interaction resets idle clock -> insufficient idle -> postpone.
+        scheduler.recordAppDidResignActive()
         scheduler.recordInteraction()
         now = now.addingTimeInterval(599)
         XCTAssertFalse(scheduler.evaluate(
@@ -402,5 +403,316 @@ final class PlatformUXTests: XCTestCase {
             hasModalWindow: false, hasActiveTransferOrDrag: false
         ))
         XCTAssertEqual(installCount, 1)
+    }
+
+    func testQuietRelaunchQuitTerminatesAndUpdateRelaunchGuard() {
+        XCTAssertTrue(SessionReconnectPolicy.shouldKillPanesOnTermination(
+            quitTerminates: true, isRelaunchingForUpdate: false
+        ))
+        XCTAssertFalse(SessionReconnectPolicy.shouldKillPanesOnTermination(
+            quitTerminates: true, isRelaunchingForUpdate: true
+        ))
+        XCTAssertFalse(SessionReconnectPolicy.shouldKillPanesOnTermination(
+            quitTerminates: false, isRelaunchingForUpdate: false
+        ))
+
+        var now = Date(timeIntervalSince1970: 3_000_000)
+        let scheduler = QuietRelaunchScheduler(idleThreshold: 600, now: { now })
+        scheduler.recordAppDidResignActive()
+        var installCount = 0
+        scheduler.stagePendingUpdate { installCount += 1 }
+        now = now.addingTimeInterval(600)
+
+        XCTAssertFalse(scheduler.evaluate(
+            enabled: true, quitTerminates: true, isAppActive: false,
+            hasVisibleNonMiniaturizedWindow: false, hasModalWindow: false, hasActiveTransferOrDrag: false
+        ))
+        XCTAssertEqual(installCount, 0)
+    }
+
+    func testQuietRelaunchWindowFilterIgnoresStatusBarAndRequiresBackgroundDwell() {
+        // NSStatusBarWindow (level 25) and popup menu windows must not block zero-window relaunch.
+        let statusWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 24, height: 24),
+            styleMask: .borderless, backing: .buffered, defer: false
+        )
+        statusWindow.level = .statusBar
+        XCTAssertFalse(QuietRelaunchScheduler.isVisibleUserWindow(
+            isVisible: true, isMiniaturized: false, level: .statusBar,
+            className: "NSStatusBarWindow", isThurmWindow: false
+        ))
+        XCTAssertFalse(QuietRelaunchScheduler.isVisibleUserWindow(
+            isVisible: true, isMiniaturized: false, level: .popUpMenu,
+            className: "NSPopupMenuWindow", isThurmWindow: false
+        ))
+        XCTAssertFalse(QuietRelaunchScheduler.isVisibleUserWindow(
+            isVisible: true, isMiniaturized: false, level: statusWindow.level,
+            className: "NSWindow", isThurmWindow: false
+        ))
+        XCTAssertTrue(QuietRelaunchScheduler.isVisibleUserWindow(
+            isVisible: true, isMiniaturized: false, level: .normal,
+            className: "NSWindow", isThurmWindow: false
+        ))
+        XCTAssertFalse(QuietRelaunchScheduler.isVisibleUserWindow(
+            isVisible: true, isMiniaturized: true, level: .normal,
+            className: "NSWindow", isThurmWindow: false
+        ))
+
+        // 10-minute-old scroll while active + Cmd+Tab away 2 seconds ago -> NOT eligible yet!
+        var now = Date(timeIntervalSince1970: 4_000_000)
+        let scheduler = QuietRelaunchScheduler(idleThreshold: 600, now: { now })
+        var installCount = 0
+        scheduler.stagePendingUpdate { installCount += 1 }
+        scheduler.recordInteraction()
+        now = now.addingTimeInterval(598)
+        scheduler.recordAppDidResignActive()
+        now = now.addingTimeInterval(2)
+
+        // Idle >= 600s, but continuous background dwell is only 2s with a visible window.
+        XCTAssertFalse(scheduler.evaluate(
+            enabled: true, quitTerminates: false, isAppActive: false,
+            hasVisibleNonMiniaturizedWindow: true, hasModalWindow: false, hasActiveTransferOrDrag: false
+        ))
+        XCTAssertEqual(installCount, 0)
+
+        // After 600s of continuous background dwell, relaunch triggers once.
+        now = now.addingTimeInterval(598)
+        XCTAssertTrue(scheduler.evaluate(
+            enabled: true, quitTerminates: false, isAppActive: false,
+            hasVisibleNonMiniaturizedWindow: true, hasModalWindow: false, hasActiveTransferOrDrag: false
+        ))
+        XCTAssertEqual(installCount, 1)
+    }
+
+    func testTerminalURLPolicyPercentFFAndHostlessRejections() throws {
+        // %FF must NOT cause removingPercentEncoding == nil to fail open on adjacent unsafe escapes.
+        for raw in [
+            "https://example.com/%FF%E2%80%AE",
+            "https://example.com/%FF/%00",
+            "https://example.com/%FF/%07",
+            "https://example.com/\u{202E}?x=%FF",
+            "vscode://file/%FF%E2%80%AE",
+            "vscode://file/%FF/%00",
+        ] {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertFalse(TerminalURLPolicy.isAllowedWebURL(url), "expected unsafe web URL reject for \(raw)")
+            XCTAssertEqual(
+                TerminalURLPolicy.evaluate(url, policy: .always, trustedSchemes: ["vscode"]),
+                .deny(.unsafeScalars),
+                "expected unsafeScalars deny for \(raw)"
+            )
+        }
+
+        // Hostless http/https URLs must be rejected.
+        for raw in ["http:///etc/passwd", "https:///etc/hosts", "https://"] {
+            if let url = URL(string: raw) {
+                XCTAssertFalse(TerminalURLPolicy.isAllowedWebURL(url), "expected hostless reject for \(raw)")
+                XCTAssertEqual(
+                    TerminalURLPolicy.evaluate(url, policy: .always, trustedSchemes: []),
+                    .deny(.invalidURL),
+                    "expected invalidURL deny for \(raw)"
+                )
+            }
+        }
+    }
+
+    func testBlockedAndPromptOnlySchemesInPolicyAndRouter() throws {
+        for raw in [
+            "shortcuts://run-shortcut?name=evil",
+            "x-man-page://ls",
+            "scripteditor://foo",
+            "x-apple.scripteditor://foo",
+        ] {
+            let url = try XCTUnwrap(URL(string: raw))
+            let scheme = try XCTUnwrap(url.scheme?.lowercased())
+            XCTAssertNil(TrustedURLSchemeList.normalize(scheme))
+            XCTAssertEqual(
+                TerminalURLPolicy.evaluate(url, policy: .always, trustedSchemes: [scheme]),
+                .deny(.blockedScheme(scheme))
+            )
+        }
+
+        for raw in [
+            "smb://attacker/share",
+            "afp://server/vol",
+            "nfs://server/export",
+            "cifs://server/share",
+            "ssh://user@host",
+            "telnet://host",
+            "vnc://host",
+            "rdp://host",
+        ] {
+            let url = try XCTUnwrap(URL(string: raw))
+            let scheme = try XCTUnwrap(url.scheme?.lowercased())
+            XCTAssertNil(TrustedURLSchemeList.normalize(scheme))
+            XCTAssertEqual(
+                TerminalURLPolicy.evaluate(url, policy: .always, trustedSchemes: [scheme]),
+                .prompt(scheme: scheme)
+            )
+            XCTAssertEqual(
+                TerminalURLPolicy.evaluate(url, policy: .never, trustedSchemes: [scheme]),
+                .deny(.policyNever(scheme))
+            )
+        }
+    }
+
+    func testPromptAlertButtonsEscapeKeyAndFormatting() throws {
+        let vscodeURL = try XCTUnwrap(URL(string: "vscode://file/tmp/a.swift"))
+        let (alert, allowsAlways) = TerminalURLRouter.makePromptAlert(
+            url: vscodeURL, scheme: "vscode", handlerAppName: "Visual Studio Code", sourceHost: nil
+        )
+        XCTAssertTrue(allowsAlways)
+        XCTAssertEqual(alert.messageText, "Open \"vscode://\" link?")
+        XCTAssertEqual(alert.buttons.map(\.title), ["Cancel", "Open Once", "Always Allow vscode://"])
+        XCTAssertEqual(alert.buttons[0].keyEquivalent, "\u{1B}")
+        XCTAssertEqual(alert.buttons[1].keyEquivalent, "")
+        XCTAssertEqual(alert.buttons[2].keyEquivalent, "")
+
+        let mailtoURL = try XCTUnwrap(URL(string: "mailto:user@example.com"))
+        let (mailAlert, mailAlways) = TerminalURLRouter.makePromptAlert(
+            url: mailtoURL, scheme: "mailto", handlerAppName: "Mail", sourceHost: "dev\u{202E}box"
+        )
+        XCTAssertTrue(mailAlways)
+        XCTAssertEqual(mailAlert.messageText, "Open \"mailto:\" link from devbox?")
+        XCTAssertEqual(mailAlert.buttons[2].title, "Always Allow mailto:")
+
+        let smbURL = try XCTUnwrap(URL(string: "smb://server/share"))
+        let (smbAlert, smbAlways) = TerminalURLRouter.makePromptAlert(
+            url: smbURL, scheme: "smb", handlerAppName: "Finder", sourceHost: nil
+        )
+        XCTAssertFalse(smbAlways)
+        XCTAssertEqual(smbAlert.buttons.map(\.title), ["Cancel", "Open Once"])
+
+        let (_, unknownAlways) = TerminalURLRouter.makePromptAlert(
+            url: vscodeURL, scheme: "vscode", handlerAppName: TerminalURLRouter.unknownHandlerName, sourceHost: nil
+        )
+        XCTAssertFalse(unknownAlways)
+    }
+
+    func testExtensionsOpenEnforcesCustomURLPolicyAndFailClosedFF() {
+        let ext = Extensions.shared
+        let saved = (
+            ext.remoteCall,
+            ext.browse,
+            ext.uiHostReplies,
+            ext.isAppActive,
+            ext.presentAlert,
+            SessionManager.shared.config.customURLSchemes,
+            SessionManager.shared.config.trustedURLSchemes
+        )
+        defer {
+            ext.remoteCall = saved.0
+            ext.browse = saved.1
+            ext.uiHostReplies = saved.2
+            ext.isAppActive = saved.3
+            ext.presentAlert = saved.4
+            SessionManager.shared.config.customURLSchemes = saved.5
+            SessionManager.shared.config.trustedURLSchemes = saved.6
+            ext.disconnected(host: localHost)
+        }
+
+        var browsed: [URL] = []
+        var replies: [(HostId, [String: Any])] = []
+        var presentedAlerts: [NSAlert] = []
+        var alertDecision: NSApplication.ModalResponse = .alertFirstButtonReturn
+
+        ext.browse = { browsed.append($0) }
+        ext.uiHostReplies = { host, payload in replies.append((host, payload)) }
+        ext.isAppActive = { true }
+        ext.presentAlert = { alert, _, done in
+            presentedAlerts.append(alert)
+            done(alertDecision)
+        }
+
+        let policyJSON = LockedPolicyBox(JSON.encode(["action": "open"]))
+        ext.remoteCall = { _ in policyJSON.get() }
+
+        func sendOpen(id: UInt64, host: HostId = localHost, target: String) {
+            ext.handle(["name": "ui.request", "payload": JSON.encode(["kind": "open", "id": id, "target": target])],
+                       host: host)
+        }
+
+        // 1. %FF%E2%80%AE and %FF/%00 fail closed in Extensions.
+        for bad in ["https://example.com/%FF%E2%80%AE", "https://example.com/%FF/%00", "shortcuts://run-shortcut"] {
+            sendOpen(id: 1, target: bad)
+            XCTAssertTrue(browsed.isEmpty)
+            XCTAssertNotNil(replies.last?.1["error"])
+        }
+
+        // 2. custom_url_schemes = .never denies both .ask and local mailto:.
+        SessionManager.shared.config.customURLSchemes = .never
+        SessionManager.shared.config.trustedURLSchemes = []
+        policyJSON.set(JSON.encode(["action": "ask"]))
+        sendOpen(id: 2, target: "vscode://file/tmp/a.rs")
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertTrue(presentedAlerts.isEmpty)
+        XCTAssertNotNil(replies.last?.1["error"])
+
+        policyJSON.set(JSON.encode(["action": "open"]))
+        sendOpen(id: 3, target: "mailto:user@example.com")
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertNotNil(replies.last?.1["error"])
+
+        // 3. Local mailto: under .ask prompts with Cancel safe default (first button, Escape-bound).
+        SessionManager.shared.config.customURLSchemes = .ask
+        alertDecision = .alertFirstButtonReturn
+        sendOpen(id: 4, target: "mailto:user@example.com")
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual(presentedAlerts.last?.buttons.map(\.title), ["Cancel", "Open"])
+        XCTAssertEqual(presentedAlerts.last?.buttons[0].keyEquivalent, "\u{1B}")
+        XCTAssertEqual(presentedAlerts.last?.buttons[1].keyEquivalent, "")
+
+        alertDecision = .alertSecondButtonReturn
+        sendOpen(id: 5, target: "mailto:user@example.com")
+        XCTAssertEqual(browsed.map(\.absoluteString), ["mailto:user@example.com"])
+    }
+
+    func testMenuBarAgentTitleSanitizationAndUpdatesEnablement() {
+        let dirtyTitle = "line1\nline2\u{202E}" + String(repeating: "x", count: 80)
+        let entry = MenuAgentEntry(
+            pane: .local(1),
+            tabTitle: dirtyTitle,
+            workspaceName: "ws\u{0007}1",
+            agentName: "Claude",
+            status: .working,
+            blockedKind: nil,
+            hasPermissionPrompt: false,
+            isUnread: false
+        )
+        let formatted = entry.formattedTitle(includeWorkspace: true)
+        XCTAssertFalse(TerminalURLPolicy.hasUnsafeScalars(formatted))
+        XCTAssertTrue(formatted.contains("[ws1]"))
+        XCTAssertTrue(formatted.contains("\u{2026}"))
+
+        let disabledUpdateMenu = AgentDockMenuBuilder.buildMenu(
+            agents: [],
+            workspaces: [MenuWorkspaceEntry(id: 1, name: "main", host: localHost, isCurrent: true, isShown: true)],
+            isMenuBarItem: true,
+            canCheckForUpdates: false,
+            onAction: { _ in }
+        )
+        let updateItem = disabledUpdateMenu.items.first { $0.title == "Check for Updates\u{2026}" }
+        XCTAssertEqual(updateItem?.isEnabled, false)
+    }
+}
+
+private final class LockedPolicyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String
+
+    init(_ value: String) {
+        self.value = value
+    }
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ next: String) {
+        lock.lock()
+        value = next
+        lock.unlock()
     }
 }

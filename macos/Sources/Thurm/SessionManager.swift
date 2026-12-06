@@ -1024,7 +1024,7 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func appDidBecomeActive() {
-        Updater.shared.recordUserInteraction()
+        Updater.shared.recordAppDidBecomeActive()
         SecureInput.shared.setAppActive(true)
         let active: TerminalWindowController? = if let keyWin = NSApp?.keyWindow {
             keyWin.windowController as? TerminalWindowController
@@ -1044,6 +1044,7 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func appDidResignActive() {
+        Updater.shared.recordAppDidResignActive()
         clipboardSpool.cancel()
         SecureInput.shared.setAppActive(false)
         for tab in regularTabs {

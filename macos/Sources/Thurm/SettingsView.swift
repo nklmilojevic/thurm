@@ -204,15 +204,27 @@ struct SettingRow: View {
     let item: SettingItem
     let store: SettingsStore
 
+    private var downloadAutomaticallyEnabled: Bool {
+        (store.setting("updates.download_automatically")?.value as? NSNumber)?.boolValue == true
+    }
+
     var body: some View {
         LabeledContent {
             HStack(spacing: 8) {
                 SettingControl(item: item, store: store)
                     .frame(width: 230, alignment: .trailing)
+                    .disabled(item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled)
                 ResetSlot(item: item, store: store)
             }
         } label: {
-            RowLabel(item: item)
+            VStack(alignment: .leading, spacing: 2) {
+                RowLabel(item: item)
+                if item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled {
+                    Text("Requires Download automatically")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
     }
 }
@@ -836,6 +848,7 @@ private struct TrustedURLSchemesRow: View {
         }
         validationMessage = nil
         draft = ""
+        guard next != schemes else { return }
         store.commit(item.key, next)
     }
 }

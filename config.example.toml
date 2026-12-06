@@ -156,7 +156,7 @@ smooth_scroll = true
 smooth_resize = true
 # Show completion choices at a shell prompt. Requires shell integration.
 tab_completion = true
-# What clicking a custom-scheme URL (`vscode://`, `obsidian://`, …) does: "ask", "always", or "never".
+# Policy for OSC 8 custom-scheme hyperlinks (plus `mailto:` / `ftp:` links): "ask", "always", or "never".
 custom_url_schemes = "ask"
 # Custom URL schemes allowed without prompting even when `custom_url_schemes = "ask"`.
 trusted_url_schemes = []
@@ -314,7 +314,7 @@ channel = "auto"
 check_automatically = true
 # Download updates in the background and install them when Thurm quits.
 download_automatically = false
-# Quietly install a downloaded update and relaunch when Thurm is idle in the background.
+# Relaunch quietly to install downloaded updates when idle (needs download_automatically).
 quiet_update_relaunch = false
 
 [quick_terminal]

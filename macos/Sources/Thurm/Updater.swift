@@ -4,21 +4,29 @@ import AppKit
 /// Pure eligibility context & state machine for Sparkle quiet background relaunch when idle.
 struct QuietRelaunchContext: Equatable, Sendable {
     let enabled: Bool
+    let quitTerminates: Bool
     let hasPendingInstall: Bool
     let isAppActive: Bool
     let hasVisibleNonMiniaturizedWindow: Bool
     let hasModalWindow: Bool
     let hasActiveTransferOrDrag: Bool
     let idleSeconds: TimeInterval
+    let backgroundDwellSeconds: TimeInterval?
     let idleThreshold: TimeInterval
 
     var isEligible: Bool {
-        enabled
-            && hasPendingInstall
-            && (!isAppActive || !hasVisibleNonMiniaturizedWindow)
-            && !hasModalWindow
-            && !hasActiveTransferOrDrag
-            && idleSeconds >= idleThreshold
+        guard enabled,
+              !quitTerminates,
+              hasPendingInstall,
+              !hasModalWindow,
+              !hasActiveTransferOrDrag,
+              idleSeconds >= idleThreshold
+        else { return false }
+
+        if !hasVisibleNonMiniaturizedWindow {
+            return true
+        }
+        return !isAppActive && (backgroundDwellSeconds ?? 0) >= idleThreshold
     }
 }
 
@@ -31,6 +39,7 @@ final class QuietRelaunchScheduler {
     private let now: () -> Date
     let idleThreshold: TimeInterval
     private(set) var lastInteractionAt: Date
+    private(set) var resignedActiveAt: Date?
     private var pendingInstall: (() -> Void)?
 
     var hasPendingInstall: Bool { pendingInstall != nil }
@@ -48,6 +57,17 @@ final class QuietRelaunchScheduler {
         lastInteractionAt = now()
     }
 
+    func recordAppDidResignActive() {
+        if resignedActiveAt == nil {
+            resignedActiveAt = now()
+        }
+    }
+
+    func recordAppDidBecomeActive() {
+        resignedActiveAt = nil
+        lastInteractionAt = now()
+    }
+
     func stagePendingUpdate(_ installHandler: @escaping () -> Void) {
         pendingInstall = installHandler
     }
@@ -56,31 +76,69 @@ final class QuietRelaunchScheduler {
         pendingInstall = nil
     }
 
+    static func hasVisibleUserWindow(_ windows: [NSWindow]) -> Bool {
+        windows.contains { isVisibleUserWindow($0) }
+    }
+
+    static func isVisibleUserWindow(_ window: NSWindow) -> Bool {
+        isVisibleUserWindow(
+            isVisible: window.isVisible,
+            isMiniaturized: window.isMiniaturized,
+            level: window.level,
+            className: NSStringFromClass(type(of: window)),
+            isThurmWindow: window is TerminalWindow || window is QuickTerminalWindow
+        )
+    }
+
+    /// Excludes system status-bar windows (`NSStatusBarWindow` at level 25), popup menus, and
+    /// floating utility panels so `menu_bar_only` / background apps aren't permanently blocked.
+    static func isVisibleUserWindow(
+        isVisible: Bool,
+        isMiniaturized: Bool,
+        level: NSWindow.Level,
+        className: String,
+        isThurmWindow: Bool
+    ) -> Bool {
+        guard isVisible, !isMiniaturized else { return false }
+        if isThurmWindow { return true }
+        if className.contains("StatusBar") || className.contains("PopupMenu") {
+            return false
+        }
+        return level == .normal
+    }
+
     /// Returns `true` and invokes the pending install closure once if all idle/background
     /// preconditions hold; otherwise returns `false` and keeps the update pending.
     @discardableResult
     func evaluate(
         enabled: Bool,
+        quitTerminates: Bool = false,
         isAppActive: Bool,
         hasVisibleNonMiniaturizedWindow: Bool,
         hasModalWindow: Bool,
-        hasActiveTransferOrDrag: Bool
+        hasActiveTransferOrDrag: Bool,
+        onWillRelaunch: (() -> Void)? = nil
     ) -> Bool {
-        let idle = now().timeIntervalSince(lastInteractionAt)
+        let currentNow = now()
+        let idle = currentNow.timeIntervalSince(lastInteractionAt)
+        let dwell = isAppActive ? nil : resignedActiveAt.map { currentNow.timeIntervalSince($0) }
         let context = QuietRelaunchContext(
             enabled: enabled,
+            quitTerminates: quitTerminates,
             hasPendingInstall: pendingInstall != nil,
             isAppActive: isAppActive,
             hasVisibleNonMiniaturizedWindow: hasVisibleNonMiniaturizedWindow,
             hasModalWindow: hasModalWindow,
             hasActiveTransferOrDrag: hasActiveTransferOrDrag,
             idleSeconds: idle,
+            backgroundDwellSeconds: dwell,
             idleThreshold: idleThreshold
         )
         guard context.isEligible, let handler = pendingInstall else {
             return false
         }
         pendingInstall = nil
+        onWillRelaunch?()
         handler()
         return true
     }
@@ -117,10 +175,18 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
 
     private var controller: SPUStandardUpdaterController?
     private var quietRelaunchTimer: Timer?
+    private nonisolated(unsafe) var activityMonitor: Any?
     let quietRelaunch = QuietRelaunchScheduler()
+
+    /// True while Sparkle is terminating this process to install and relaunch an update, so
+    /// `SessionManager.prepareForTermination` detaches instead of killing all shells even when
+    /// `session.quit = "terminate"`.
+    private(set) var isRelaunchingForUpdate = false
 
     /// Text of the update badge while a scheduled update waits for the user, else nil.
     private(set) var badgeText: String?
+
+    var canCheckForUpdates: Bool { controller?.updater.canCheckForUpdates ?? false }
 
     /// `updates.channel`, with `auto` resolved to this build's channel.
     var channel: Channel {
@@ -133,6 +199,11 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
     }
 
     func start() {
+        let app: NSApplication? = NSApp
+        if app?.isActive == false {
+            quietRelaunch.recordAppDidResignActive()
+        }
+        startActivityMonitor()
         let info = Bundle.main.infoDictionary ?? [:]
         guard let feed = info["SUFeedURL"] as? String, !feed.isEmpty,
               let key = info["SUPublicEDKey"] as? String, !key.isEmpty
@@ -155,11 +226,22 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
         if updater.automaticallyDownloadsUpdates != cfg.downloadUpdates {
             updater.automaticallyDownloadsUpdates = cfg.downloadUpdates
         }
-        if cfg.quietUpdateRelaunch && quietRelaunch.hasPendingInstall {
-            startQuietRelaunchTimerIfNeeded()
-            evaluateQuietRelaunchIfEligible()
-        } else if !cfg.quietUpdateRelaunch {
+        if cfg.quietUpdateRelaunch && !cfg.quitTerminates {
+            if quietRelaunch.hasPendingInstall {
+                startQuietRelaunchTimerIfNeeded()
+                evaluateQuietRelaunchIfEligible()
+            }
+        } else {
             stopQuietRelaunchTimer()
+            if quietRelaunch.hasPendingInstall {
+                quietRelaunch.clearPendingUpdate()
+                if badgeText == nil {
+                    setBadge("Update ready to install")
+                } else {
+                    Notices.shared.refresh()
+                }
+                updater.resetUpdateCycleAfterShortDelay()
+            }
         }
     }
 
@@ -167,9 +249,37 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
         quietRelaunch.recordInteraction()
     }
 
+    func recordAppDidResignActive() {
+        quietRelaunch.recordAppDidResignActive()
+    }
+
+    func recordAppDidBecomeActive() {
+        quietRelaunch.recordAppDidBecomeActive()
+    }
+
+    func startActivityMonitor() {
+        guard activityMonitor == nil else { return }
+        activityMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
+        ) { event in
+            MainActor.assumeIsolated {
+                Updater.shared.recordUserInteraction()
+            }
+            return event
+        }
+    }
+
     func stopQuietRelaunchTimer() {
         quietRelaunchTimer?.invalidate()
         quietRelaunchTimer = nil
+    }
+
+    func stopBackgroundWork() {
+        stopQuietRelaunchTimer()
+        if let monitor = activityMonitor {
+            NSEvent.removeMonitor(monitor)
+            activityMonitor = nil
+        }
     }
 
     private func startQuietRelaunchTimerIfNeeded() {
@@ -191,14 +301,19 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
         let app: NSApplication? = NSApp
         let isActive = app?.isActive ?? false
         let windows = app?.windows ?? []
-        let hasVisibleWindow = windows.contains { $0.isVisible && !$0.isMiniaturized }
+        let hasVisibleWindow = QuietRelaunchScheduler.hasVisibleUserWindow(windows)
         let hasModal = app?.modalWindow != nil || windows.contains { $0.attachedSheet != nil }
+        let cfg = SessionManager.shared.config
         let fired = quietRelaunch.evaluate(
-            enabled: SessionManager.shared.config.quietUpdateRelaunch,
+            enabled: cfg.quietUpdateRelaunch,
+            quitTerminates: cfg.quitTerminates,
             isAppActive: isActive,
             hasVisibleNonMiniaturizedWindow: hasVisibleWindow,
             hasModalWindow: hasModal,
-            hasActiveTransferOrDrag: SessionManager.shared.hasActiveTransferOrDrag
+            hasActiveTransferOrDrag: SessionManager.shared.hasActiveTransferOrDrag,
+            onWillRelaunch: { [weak self] in
+                self?.isRelaunchingForUpdate = true
+            }
         )
         if fired {
             stopQuietRelaunchTimer()
@@ -233,7 +348,7 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(checkForUpdates(_:)):
-            return controller?.updater.canCheckForUpdates ?? false
+            return canCheckForUpdates
         case #selector(selectChannel(_:)):
             item.state = (item.representedObject as? String) == channel.rawValue ? .on : .off
             return controller != nil
@@ -281,16 +396,21 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
         willInstallUpdateOnQuit item: SUAppcastItem,
         immediateInstallationBlock immediateInstallHandler: @escaping () -> Void
     ) -> Bool {
-        guard SessionManager.shared.config.quietUpdateRelaunch else {
+        let cfg = SessionManager.shared.config
+        guard cfg.quietUpdateRelaunch, !cfg.quitTerminates, !item.isCriticalUpdate else {
             return false
         }
         quietRelaunch.stagePendingUpdate(immediateInstallHandler)
         startQuietRelaunchTimerIfNeeded()
-        evaluateQuietRelaunchIfEligible()
+        // Evaluate asynchronously on the next runloop turn after returning `true` to Sparkle.
+        DispatchQueue.main.async { [weak self] in
+            _ = self?.evaluateQuietRelaunchIfEligible()
+        }
         return true
     }
 
     func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        isRelaunchingForUpdate = true
         quietRelaunch.clearPendingUpdate()
         stopQuietRelaunchTimer()
     }
@@ -301,7 +421,7 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
 
     @objc(standardUserDriverShouldHandleShowingScheduledUpdate:andInImmediateFocus:)
     func standardUserDriverShouldHandleShowingScheduledUpdate(_ update: SUAppcastItem,
-                                                              andInImmediateFocus immediateFocus: Bool) -> Bool {
+                                                             andInImmediateFocus immediateFocus: Bool) -> Bool {
         false
     }
 

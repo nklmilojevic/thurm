@@ -910,7 +910,7 @@ quiet_update_relaunch = true
     assert!(Config::parse("[window]\napp_icon_visibility = \"hidden\"\n").is_err());
     assert!(Config::parse("[terminal]\ncustom_url_schemes = \"allow\"\n").is_err());
 
-    // Blocked dangerous schemes, http/https, and invalid RFC 3986 schemes are rejected.
+    // Blocked dangerous schemes, prompt-only schemes, http/https, and invalid RFC 3986 schemes are rejected.
     for bad in [
         "javascript",
         "JavaScript",
@@ -921,6 +921,18 @@ quiet_update_relaunch = true
         "file",
         "applescript",
         "osascript",
+        "shortcuts",
+        "x-man-page",
+        "scripteditor",
+        "x-apple.scripteditor",
+        "smb",
+        "afp",
+        "nfs",
+        "cifs",
+        "ssh",
+        "telnet",
+        "vnc",
+        "rdp",
         "http",
         "https",
         "",

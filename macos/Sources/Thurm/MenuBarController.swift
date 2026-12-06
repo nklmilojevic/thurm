@@ -21,6 +21,8 @@ enum AppVisibilityPolicy {
 
 /// One active agent entry rendered into both the Dock menu and Menu Bar status item menu.
 struct MenuAgentEntry: Equatable, Sendable {
+    static let maxTitleLength = 60
+
     let pane: PaneKey
     let tabTitle: String
     let workspaceName: String?
@@ -30,11 +32,7 @@ struct MenuAgentEntry: Equatable, Sendable {
     let hasPermissionPrompt: Bool
     let isUnread: Bool
 
-    var isPermissionOrAttention: Bool {
-        status == .needsInput || blockedKind == .permission
-    }
-
-    /// Sorting tier: permission/attention (0) > failed (1) > working (2) > finished/unread (3) > unread idle (4).
+    /// Sorting tier: permission (0) > needs input (1) > failed (2) > working (3) > finished-unread (4) > finished (5) > unread idle (6).
     var sortTier: Int {
         if hasPermissionPrompt || blockedKind == .permission { return 0 }
         if status == .needsInput { return 1 }
@@ -68,11 +66,16 @@ struct MenuAgentEntry: Equatable, Sendable {
     }
 
     func formattedTitle(includeWorkspace: Bool) -> String {
-        var parts = ["\(statusGlyph) \(tabTitle)"]
+        let safeTitle = TerminalURLPolicy.sanitizedDisplayString(tabTitle, maxScalars: Self.maxTitleLength)
+        let safeAgent = TerminalURLPolicy.sanitizedDisplayString(agentName, maxScalars: 32)
+        var parts = ["\(statusGlyph) \(safeTitle)"]
         if includeWorkspace, let workspaceName, !workspaceName.isEmpty {
-            parts.append("[\(workspaceName)]")
+            let safeWorkspace = TerminalURLPolicy.sanitizedDisplayString(workspaceName, maxScalars: 32)
+            if !safeWorkspace.isEmpty {
+                parts.append("[\(safeWorkspace)]")
+            }
         }
-        parts.append("\u{2014} \(agentName) (\(statusLabel))")
+        parts.append("\u{2014} \(safeAgent) (\(statusLabel))")
         return parts.joined(separator: " ")
     }
 }
@@ -102,6 +105,7 @@ enum MenuBarAction: Equatable, Sendable {
 struct AgentDockMenuSpecItem: Equatable, Sendable {
     let title: String
     let isChecked: Bool
+    let isEnabled: Bool
     let action: MenuBarAction
 }
 
@@ -126,49 +130,52 @@ enum AgentDockMenuBuilder {
     static func buildSpec(
         agents: [MenuAgentEntry],
         workspaces: [MenuWorkspaceEntry],
-        isMenuBarItem: Bool
+        isMenuBarItem: Bool,
+        canCheckForUpdates: Bool = true
     ) -> [AgentDockMenuSpecItem] {
         var items: [AgentDockMenuSpecItem] = []
         let sortedAgents = orderedAgents(agents)
         let multiWorkspace = workspaces.count > 1
 
-        items.append(AgentDockMenuSpecItem(title: "Active Agents", isChecked: false, action: .sectionHeader("Active Agents")))
+        items.append(AgentDockMenuSpecItem(title: "Active Agents", isChecked: false, isEnabled: false, action: .sectionHeader("Active Agents")))
         if sortedAgents.isEmpty {
-            items.append(AgentDockMenuSpecItem(title: "No Active Agents", isChecked: false, action: .disabledNotice("No Active Agents")))
+            items.append(AgentDockMenuSpecItem(title: "No Active Agents", isChecked: false, isEnabled: false, action: .disabledNotice("No Active Agents")))
         } else {
             for agent in sortedAgents {
                 items.append(AgentDockMenuSpecItem(
                     title: agent.formattedTitle(includeWorkspace: multiWorkspace),
                     isChecked: false,
+                    isEnabled: true,
                     action: .focusPane(agent.pane)
                 ))
             }
         }
 
         if multiWorkspace {
-            items.append(AgentDockMenuSpecItem(title: "", isChecked: false, action: .separator))
-            items.append(AgentDockMenuSpecItem(title: "Workspaces", isChecked: false, action: .sectionHeader("Workspaces")))
+            items.append(AgentDockMenuSpecItem(title: "", isChecked: false, isEnabled: false, action: .separator))
+            items.append(AgentDockMenuSpecItem(title: "Workspaces", isChecked: false, isEnabled: false, action: .sectionHeader("Workspaces")))
             for ws in workspaces {
                 let label = ws.host == localHost ? ws.name : "\(ws.name) (\(ws.host))"
                 items.append(AgentDockMenuSpecItem(
                     title: label,
                     isChecked: ws.isCurrent,
+                    isEnabled: true,
                     action: .switchWorkspace(ws.id)
                 ))
             }
         }
 
-        items.append(AgentDockMenuSpecItem(title: "", isChecked: false, action: .separator))
-        items.append(AgentDockMenuSpecItem(title: "New Tab", isChecked: false, action: .newTab))
-        items.append(AgentDockMenuSpecItem(title: "New Window", isChecked: false, action: .newWindow))
-        items.append(AgentDockMenuSpecItem(title: "Toggle Quick Terminal", isChecked: false, action: .toggleQuickTerminal))
+        items.append(AgentDockMenuSpecItem(title: "", isChecked: false, isEnabled: false, action: .separator))
+        items.append(AgentDockMenuSpecItem(title: "New Tab", isChecked: false, isEnabled: true, action: .newTab))
+        items.append(AgentDockMenuSpecItem(title: "New Window", isChecked: false, isEnabled: true, action: .newWindow))
+        items.append(AgentDockMenuSpecItem(title: "Toggle Quick Terminal", isChecked: false, isEnabled: true, action: .toggleQuickTerminal))
 
         if isMenuBarItem {
-            items.append(AgentDockMenuSpecItem(title: "", isChecked: false, action: .separator))
-            items.append(AgentDockMenuSpecItem(title: "Settings\u{2026}", isChecked: false, action: .showSettings))
-            items.append(AgentDockMenuSpecItem(title: "Check for Updates\u{2026}", isChecked: false, action: .checkForUpdates))
-            items.append(AgentDockMenuSpecItem(title: "", isChecked: false, action: .separator))
-            items.append(AgentDockMenuSpecItem(title: "Quit Thurm", isChecked: false, action: .quit))
+            items.append(AgentDockMenuSpecItem(title: "", isChecked: false, isEnabled: false, action: .separator))
+            items.append(AgentDockMenuSpecItem(title: "Settings\u{2026}", isChecked: false, isEnabled: true, action: .showSettings))
+            items.append(AgentDockMenuSpecItem(title: "Check for Updates\u{2026}", isChecked: false, isEnabled: canCheckForUpdates, action: .checkForUpdates))
+            items.append(AgentDockMenuSpecItem(title: "", isChecked: false, isEnabled: false, action: .separator))
+            items.append(AgentDockMenuSpecItem(title: "Quit Thurm", isChecked: false, isEnabled: true, action: .quit))
         }
 
         return items
@@ -179,11 +186,17 @@ enum AgentDockMenuBuilder {
         agents: [MenuAgentEntry],
         workspaces: [MenuWorkspaceEntry],
         isMenuBarItem: Bool,
+        canCheckForUpdates: Bool = true,
         onAction: @escaping @MainActor (MenuBarAction) -> Void
     ) -> NSMenu {
         let menu = NSMenu(title: "Thurm")
         menu.autoenablesItems = false
-        for spec in buildSpec(agents: agents, workspaces: workspaces, isMenuBarItem: isMenuBarItem) {
+        for spec in buildSpec(
+            agents: agents,
+            workspaces: workspaces,
+            isMenuBarItem: isMenuBarItem,
+            canCheckForUpdates: canCheckForUpdates
+        ) {
             switch spec.action {
             case .separator:
                 menu.addItem(.separator())
@@ -199,6 +212,7 @@ enum AgentDockMenuBuilder {
                     onAction(action)
                 }
                 item.state = spec.isChecked ? .on : .off
+                item.isEnabled = spec.isEnabled
                 menu.addItem(item)
             }
         }
@@ -236,10 +250,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             if previous != disposition.activationPolicy {
                 application.setActivationPolicy(disposition.activationPolicy)
                 currentPolicy = disposition.activationPolicy
-                // Switching from menu-bar-only (.accessory) back to .regular requires reactivating
-                // so macOS shows the Dock icon and main menu bar immediately.
-                if previous == .accessory, disposition.activationPolicy == .regular {
-                    application.activate()
+                // Switching between .accessory and .regular can temporarily drop focus/key window;
+                // reactivate and re-key the active window on the next runloop turn.
+                if previous != nil {
+                    activateAppForWindowFocus(application: application)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            let front = SessionManager.shared.currentRegularController?.window
+                                ?? application.keyWindow
+                            front?.makeKeyAndOrderFront(nil)
+                            MenuBarController.shared.activateAppForWindowFocus(application: application)
+                        }
+                    }
                 }
             }
         }
@@ -294,7 +316,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return AgentDockMenuBuilder.buildMenu(
             agents: agents,
             workspaces: workspaces,
-            isMenuBarItem: isMenuBarItem
+            isMenuBarItem: isMenuBarItem,
+            canCheckForUpdates: Updater.shared.canCheckForUpdates
         ) { [weak self] action in
             self?.performAction(action)
         }
@@ -369,12 +392,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         case .sectionHeader, .disabledNotice, .separator:
             break
         case .focusPane(let pane):
+            activateAppForWindowFocus()
             manager.focusPane(pane, activate: true, from: manager.currentRegularController)
             activateAppForWindowFocus()
         case .switchWorkspace(let id):
             guard let ws = manager.workspace(id) else { return }
+            activateAppForWindowFocus()
             if let shown = manager.controllerShowing(ws) {
-                (shown.window?.tabGroup?.selectedWindow ?? shown.window)?.makeKeyAndOrderFront(nil)
+                let win = shown.window?.tabGroup?.selectedWindow ?? shown.window
+                if win?.isMiniaturized == true { win?.deminiaturize(nil) }
+                win?.makeKeyAndOrderFront(nil)
             } else if let regular = manager.currentRegularController {
                 manager.switchWorkspace(in: regular, to: ws)
             } else {
@@ -382,14 +409,17 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             }
             activateAppForWindowFocus()
         case .newTab:
+            activateAppForWindowFocus()
             manager.newTab(from: manager.currentRegularController ?? manager.currentController)
             activateAppForWindowFocus()
         case .newWindow:
+            activateAppForWindowFocus()
             manager.openNewRegularWindow()
             activateAppForWindowFocus()
         case .toggleQuickTerminal:
-            QuickTerminal.shared.toggle()
+            QuickTerminal.shared.toggleFromMenu()
         case .showSettings:
+            activateAppForWindowFocus()
             SettingsWindow.shared.show()
             activateAppForWindowFocus()
         case .checkForUpdates:

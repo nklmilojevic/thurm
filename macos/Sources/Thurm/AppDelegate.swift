@@ -208,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        Updater.shared.stopQuietRelaunchTimer()
+        Updater.shared.stopBackgroundWork()
         HandoffCoordinator.shared.invalidate()
         DiagnosticsWindowController.shared.stopTimersForTermination()
         SecureInput.shared.releaseAll()

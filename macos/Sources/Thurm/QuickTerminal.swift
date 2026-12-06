@@ -127,6 +127,16 @@ final class QuickTerminal {
         }
     }
 
+    /// Invoked from a Dock or Menu Bar menu item (menu tracking drops `isKeyWindow`, so toggle
+    /// strictly on visibility).
+    func toggleFromMenu() {
+        if isShown {
+            hide(restoreFocus: true)
+        } else {
+            show()
+        }
+    }
+
     func show() {
         guard let screen = targetScreen() else { return }
         let frames = frames(on: screen)

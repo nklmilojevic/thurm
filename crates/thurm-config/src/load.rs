@@ -346,6 +346,14 @@ const BLOCKED_URL_SCHEMES: &[&str] = &[
     "file",
     "applescript",
     "osascript",
+    "shortcuts",
+    "x-man-page",
+    "scripteditor",
+    "x-apple.scripteditor",
+];
+
+const PROMPT_ONLY_URL_SCHEMES: &[&str] = &[
+    "smb", "afp", "nfs", "cifs", "ssh", "telnet", "vnc", "rdp",
 ];
 
 /// Returns `true` if `scheme` (any ASCII case) is a blocked dangerous scheme that must never
@@ -356,7 +364,8 @@ pub fn is_blocked_url_scheme(scheme: &str) -> bool {
 }
 
 /// Validates and normalizes one `terminal.trusted_url_schemes` entry to lowercase ASCII
-/// per RFC 3986 (`[a-z][a-z0-9+.-]*`), rejecting blocked schemes and `http`/`https`.
+/// per RFC 3986 (`[a-z][a-z0-9+.-]*`), rejecting blocked schemes, prompt-only network/remote-shell
+/// schemes, and `http`/`https`.
 pub fn validate_trusted_url_scheme(raw: &str) -> Result<String, String> {
     if raw.is_empty() || raw.len() > MAX_URL_SCHEME_LEN {
         return Err(format!(
@@ -377,6 +386,11 @@ pub fn validate_trusted_url_scheme(raw: &str) -> Result<String, String> {
     if is_blocked_url_scheme(&lower) {
         return Err(format!(
             "terminal.trusted_url_schemes: scheme {lower:?} is blocked for security"
+        ));
+    }
+    if PROMPT_ONLY_URL_SCHEMES.contains(&lower.as_str()) {
+        return Err(format!(
+            "terminal.trusted_url_schemes: scheme {lower:?} cannot be auto-trusted and always requires confirmation"
         ));
     }
     if lower == "http" || lower == "https" {

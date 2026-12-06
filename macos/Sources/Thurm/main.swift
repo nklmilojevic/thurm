@@ -4,5 +4,5 @@ import AppKit
 let app = NSApplication.shared
 let appDelegate = AppDelegate()
 app.delegate = appDelegate
-app.setActivationPolicy(.regular)
+MenuBarController.shared.applyConfig(AppConfig.load(), application: app)
 app.run()
