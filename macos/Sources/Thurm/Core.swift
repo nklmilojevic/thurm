@@ -71,6 +71,13 @@ enum BoundedProcess {
         }
     }
 
+    /// Serializes `Pipe()` + `FD_CLOEXEC` + `Process.run()` across `BoundedProcess` callers.
+    /// macOS has no atomic `pipe2(O_CLOEXEC)`, so holding this lock only across descriptor
+    /// creation, `fcntl`, and `posix_spawn` (never across waits) closes the race window between
+    /// concurrent `BoundedProcess` invocations.
+    private static let spawnLock = NSLock()
+    private static let processLog = Logger(subsystem: "dev.thurm.app", category: "process")
+
     /// Creates a `Pipe` with `FD_CLOEXEC` set on both ends so concurrent `fork`/`exec` calls on
     /// other threads cannot inherit the write end and keep `read()` open past child exit.
     /// (`Process.run()` uses `posix_spawn` `dup2`, which clears `FD_CLOEXEC` on the child's
@@ -79,8 +86,9 @@ enum BoundedProcess {
         let pipe = Pipe()
         for fd in [pipe.fileHandleForReading.fileDescriptor, pipe.fileHandleForWriting.fileDescriptor] {
             let flags = Darwin.fcntl(fd, F_GETFD)
-            if flags >= 0 {
-                _ = Darwin.fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
+            if flags < 0 || Darwin.fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0 {
+                let err = errno
+                processLog.warning("failed to set FD_CLOEXEC on pipe fd \(fd): errno \(err)")
             }
         }
         return pipe
@@ -98,10 +106,6 @@ enum BoundedProcess {
         p.executableURL = URL(fileURLWithPath: executable)
         p.arguments = arguments
         if let environment { p.environment = environment }
-        let pipe = makeCloseOnExecPipe()
-        p.standardInput = FileHandle.nullDevice
-        p.standardOutput = pipe
-        p.standardError = combineStderr ? pipe : FileHandle.nullDevice
 
         let exited = DispatchSemaphore(value: 0)
         let readDone = DispatchSemaphore(value: 0)
@@ -111,7 +115,14 @@ enum BoundedProcess {
             wakeup.signal()
         }
 
+        let pipe: Pipe
         do {
+            spawnLock.lock()
+            defer { spawnLock.unlock() }
+            pipe = makeCloseOnExecPipe()
+            p.standardInput = FileHandle.nullDevice
+            p.standardOutput = pipe
+            p.standardError = combineStderr ? pipe : FileHandle.nullDevice
             try p.run()
         } catch {
             p.terminationHandler = nil
