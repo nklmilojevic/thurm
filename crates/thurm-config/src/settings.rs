@@ -730,8 +730,14 @@ pub fn set_keybinding_at(config: &Path, chord: &str, action: Option<&str>) -> Re
             if trimmed.is_empty() {
                 return Err("keybinding action cannot be empty".into());
             }
-            if trimmed.contains('\0') {
-                return Err("keybinding action must not contain NUL bytes".into());
+            if trimmed.chars().count() > 128 {
+                return Err("keybinding action exceeds 128 characters".into());
+            }
+            if trimmed
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return Err("keybinding action must not contain control characters".into());
             }
             let table = doc
                 .entry("keybindings")

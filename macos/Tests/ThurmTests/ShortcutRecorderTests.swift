@@ -100,4 +100,38 @@ final class ShortcutRecorderTests: XCTestCase {
         XCTAssertEqual(prefix.count, 1)
         XCTAssertEqual(prefix[0].kind, .prefix)
     }
+
+    func testNoneUnbindsDoNotEnterEngineAndConfigCommandsAreNotDuplicated() {
+        let defaults: [(action: String, title: String, category: String, spec: String)] = [
+            ("new_tab", "New Tab", "Shell", "cmd+t"),
+            ("split_right", "Split Right", "Shell", "cmd+d"),
+        ]
+        let (entries, engineBindings, conflicts) = KeybindingCatalog.build(
+            defaults: defaults,
+            configKeybindings: [
+                "ctrl+g": "none",
+                "ctrl+a>c": "none",
+                "cmd+t": "split_right",
+            ],
+            overlayKeybindings: ["cmd+t": "split_right"],
+            commands: [UserCommand(name: "Deploy", key: "ctrl+shift+l")],
+            luaBindings: [
+                Extensions.Binding(key: "ctrl+shift+l", action: "Deploy", source: "config"),
+            ],
+            luaActions: []
+        )
+
+        // Neither "ctrl+g"="none" nor "ctrl+a>c"="none" enters engineBindings.
+        XCTAssertFalse(engineBindings.contains { $0.rawSpec == "ctrl+g" || $0.rawSpec == "ctrl+a>c" })
+        // Deduplicated [[commands]] does not emit a false exact conflict.
+        XCTAssertFalse(conflicts.contains { $0.firstSpec == "ctrl+shift+l" })
+        // "cmd+t" mapped to "split_right" in overlay does NOT mark "new_tab" as having an overlaySpec.
+        let newTab = entries.first { $0.actionName == "new_tab" }!
+        XCTAssertNil(newTab.overlaySpec)
+        let splitRight = entries.first { $0.actionName == "split_right" }!
+        XCTAssertEqual(splitRight.overlaySpec, "cmd+t")
+
+        // Snippets escape quotes and backslashes safely.
+        XCTAssertEqual(KeybindingCatalogEntry.escapeStringLiteral("a\"b\\c"), "a\\\"b\\\\c")
+    }
 }

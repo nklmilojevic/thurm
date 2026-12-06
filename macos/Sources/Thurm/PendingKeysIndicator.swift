@@ -25,6 +25,7 @@ final class PendingKeysHUDView: NSView {
         modeBadgeContainer.wantsLayer = true
         modeBadgeContainer.translatesAutoresizingMaskIntoConstraints = false
         modeBadgeLabel.font = .monospacedSystemFont(ofSize: 10.5, weight: .bold)
+        modeBadgeLabel.lineBreakMode = .byTruncatingTail
         modeBadgeLabel.translatesAutoresizingMaskIntoConstraints = false
         modeBadgeContainer.addSubview(modeBadgeLabel)
         NSLayoutConstraint.activate([
@@ -80,7 +81,11 @@ final class PendingKeysHUDView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        applyTheme()
+        if let state = currentState {
+            apply(state: state)
+        } else {
+            applyTheme()
+        }
     }
 
     func apply(state: PendingKeysHUDState) {
@@ -104,13 +109,15 @@ final class PendingKeysHUDView: NSView {
             v.removeFromSuperview()
         }
 
-        let chrome = SessionManager.shared.config.chrome
-        for hint in state.hints.prefix(6) {
-            hintsStack.addArrangedSubview(makeHintRow(key: hint.key, label: hint.label,
-                                                      isPrefix: hint.isPrefix, chrome: chrome))
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let chrome = SessionManager.shared.config.chrome
+            for hint in state.hints.prefix(6) {
+                hintsStack.addArrangedSubview(makeHintRow(key: hint.key, label: hint.label,
+                                                          isPrefix: hint.isPrefix, chrome: chrome))
+            }
+            hintsStack.addArrangedSubview(makeHintRow(key: "⎋", label: state.cancelLabel,
+                                                      isPrefix: false, chrome: chrome, muted: true))
         }
-        hintsStack.addArrangedSubview(makeHintRow(key: "⎋", label: state.cancelLabel,
-                                                  isPrefix: false, chrome: chrome, muted: true))
         applyTheme()
     }
 
@@ -154,8 +161,8 @@ final class PendingKeysHUDView: NSView {
     }
 
     private func applyTheme() {
-        let chrome = SessionManager.shared.config.chrome
         effectiveAppearance.performAsCurrentDrawingAppearance {
+            let chrome = SessionManager.shared.config.chrome
             card.layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.95).cgColor
             card.layer?.cornerRadius = ChromeRadius.control + 2
             card.layer?.borderWidth = 1
@@ -207,6 +214,8 @@ final class PendingKeysIndicatorController {
                 view.bottomAnchor.constraint(equalTo: hostView.bottomAnchor, constant: -16),
                 view.widthAnchor.constraint(lessThanOrEqualToConstant: 320),
             ])
+        } else if hostView.subviews.last !== view {
+            hostView.addSubview(view, positioned: .above, relativeTo: nil)
         }
 
         view.isHidden = false

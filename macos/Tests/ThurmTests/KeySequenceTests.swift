@@ -20,9 +20,43 @@ final class KeySequenceTests: XCTestCase {
     }
 
     func testParserRejectsMalformedAndOverlongSequences() {
-        for bad in ["", " ", "ctrl+a>", ">c", "ctrl+a>>c", "ctrl+a>b>c>d>e", "hyper+d", "cmd+", "ctrl+a>bogus"] {
+        for bad in [
+            "", " ", "ctrl+a>", ">c", "ctrl+a>>c", "ctrl+a>b>c>d>e",
+            "hyper+d", "cmd+", "ctrl+a>bogus",
+            "cmd+cmd+a", "ctrl+control+a",
+            "cmd+a\n", "cmd+\u{0085}", "cmd+\u{2028}",
+            "cmd+a\u{0301}", "cmd+\u{0130}",
+        ] {
             XCTAssertNil(KeySequenceParser.parse(bad), "expected nil for \(bad)")
         }
+    }
+
+    func testParserPrefersActiveLatinLayoutAndFallsBackForNonLatinInput() {
+        // Default chord(from:) uses active unshifted layout (e.g. Option+a -> "alt+a" even if charsIgnoringMods is "å").
+        let optionA = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.option], timestamp: 0,
+                                       windowNumber: 0, context: nil, characters: "å",
+                                       charactersIgnoringModifiers: "å", isARepeat: false, keyCode: 0x00)!
+        XCTAssertEqual(KeySequenceParser.chord(from: optionA)?.canonical, "alt+a")
+
+        // Simulate active QWERTZ/AZERTY/Cyrillic unshifted layout translation without mutating OS TIS source.
+        // QWERTZ: physical keyCode 0x06 ('z' in US) produces 'y'; AZERTY: 0x0C ('q' in US) produces 'a'.
+        let qwertzY = keyEvent(0x06, chars: "y", mods: [.control])
+        XCTAssertEqual(
+            KeySequenceParser.chord(from: qwertzY, unshiftedLayoutCharacters: { $0.charactersIgnoringModifiers })?.canonical,
+            "ctrl+y"
+        )
+        let azertyA = keyEvent(0x0C, chars: "a", mods: [.control])
+        XCTAssertEqual(
+            KeySequenceParser.chord(from: azertyA, unshiftedLayoutCharacters: { $0.charactersIgnoringModifiers })?.canonical,
+            "ctrl+a"
+        )
+
+        // Non-Latin (Cyrillic): keyCode 0x0C types 'й', falls back to US layout 'q'.
+        let cyrillicQ = keyEvent(0x0C, chars: "й", mods: [.control])
+        XCTAssertEqual(
+            KeySequenceParser.chord(from: cyrillicQ, unshiftedLayoutCharacters: { $0.charactersIgnoringModifiers })?.canonical,
+            "ctrl+q"
+        )
     }
 
     func testSequenceEnginePendingFireEscapeUnmatchedAndDeterministicTimeout() {
@@ -229,11 +263,87 @@ final class KeySequenceTests: XCTestCase {
     func testMainMenuAcceptsSequencesAndModeTriggersWithoutWarnings() {
         _ = NSApplication.shared
         let main = MainMenu.build()
+        defer { MainMenu.applyKeys([:], commands: [], in: main) }
         let warnings = MainMenu.applyKeys([
             "ctrl+a>c": "new_tab",
             "ctrl+a>r": "mode:resize",
-        ], commands: [], in: main)
+            "ctrl+a>d": "Deploy",
+        ], commands: [UserCommand(name: "Deploy", key: "")], in: main)
         XCTAssertEqual(warnings, [])
-        MainMenu.applyKeys([:], commands: [], in: main)
+
+        let badMode = MainMenu.applyKeys(["ctrl+a>x": "mode:"], commands: [], in: main)
+        XCTAssertEqual(badMode, ["keybindings: unknown action \"mode:\""])
+    }
+
+    func testModalTimeoutClampsAndReconcilesAcrossConfigure() {
+        var now: TimeInterval = 10.0
+        let engine = KeySequenceEngine(now: { now })
+        let m1 = KeyModalMap(name: "resize", title: "Resize", sticky: true, exclusive: true,
+                             timeoutMs: 999_999, bindings: [], source: "plugin:init")
+        XCTAssertEqual(m1.timeoutMs, 600_000)
+        let mZero = KeyModalMap(name: "zero", title: "Zero", sticky: true, exclusive: true,
+                                timeoutMs: 0, bindings: [], source: "plugin:init")
+        XCTAssertNil(mZero.timeoutMs)
+
+        engine.configure(bindings: [], modes: [m1])
+        _ = engine.enterMode(named: "resize")
+        XCTAssertEqual(engine.modeDeadline, 610.0)
+
+        let m2 = KeyModalMap(name: "resize", title: "Resize", sticky: true, exclusive: true,
+                             timeoutMs: 2000, bindings: [], source: "plugin:init")
+        now = 20.0
+        engine.configure(bindings: [], modes: [m2])
+        XCTAssertEqual(engine.modeDeadline, 22.0)
+    }
+
+    func testControllerGatesNonKeyWindowsAndDeduplicatesOnlyMatchedPerformKeyEquivalentPair() {
+        _ = NSApplication.shared
+        final class KeyableWindow: NSWindow {
+            var fakeKey = false
+            override var isKeyWindow: Bool { fakeKey }
+        }
+        let window = KeyableWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+                                   styleMask: [.titled], backing: .buffered, defer: false)
+        let tab = TabItem(root: .leaf(PaneKey(localHost, 1)),
+                          focused: PaneKey(localHost, 1), zoomed: nil)
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 400, height: 300))
+        wc.window = window
+        defer { wc.keySequenceController.teardown() }
+
+        let ctrl = wc.keySequenceController
+        ctrl.apply(bindings: [
+            ResolvedKeyBinding(sequence: KeySequenceParser.parse("ctrl+a>c")!,
+                               rawSpec: "ctrl+a>c",
+                               target: .action(name: "new_tab", args: nil, host: nil, title: "New Tab"),
+                               layer: .config, title: "New Tab"),
+        ], modes: [])
+
+        // Non-key window never intercepts keys.
+        let prefix = keyEvent(0x00, chars: "a", mods: [.control])
+        XCTAssertFalse(ctrl.handleKeyEvent(prefix, phase: .performKeyEquivalent))
+        XCTAssertFalse(ctrl.isActive)
+
+        // Key window intercepts consecutive synthetic events (eventNumber == 0).
+        window.fakeKey = true
+        let passthrough = keyEvent(0x0B, chars: "b", mods: [.control])
+        XCTAssertFalse(ctrl.handleKeyEvent(passthrough, phase: .performKeyEquivalent))
+        // Exact same event delivered next to sendEvent is deduplicated.
+        XCTAssertFalse(ctrl.handleKeyEvent(passthrough, phase: .sendEvent))
+
+        // Distinct synthetic events (all eventNumber == 0) are NOT dropped!
+        let synth1 = keyEvent(0x00, chars: "a", mods: [.control])
+        XCTAssertTrue(ctrl.handleKeyEvent(synth1, phase: .performKeyEquivalent))
+        XCTAssertTrue(ctrl.isActive)
+
+        let synthCancel = keyEvent(0x35, chars: "\u{1b}")
+        XCTAssertTrue(ctrl.handleKeyEvent(synthCancel, phase: .sendEvent))
+        XCTAssertFalse(ctrl.isActive)
+
+        // Text-view first responder never steals keys and exits active pending/mode state.
+        let textView = NSTextView(frame: .zero)
+        window.contentView?.addSubview(textView)
+        window.makeFirstResponder(textView)
+        XCTAssertFalse(ctrl.handleKeyEvent(keyEvent(0x00, chars: "a", mods: [.control]), phase: .sendEvent))
+        XCTAssertFalse(ctrl.isActive)
     }
 }

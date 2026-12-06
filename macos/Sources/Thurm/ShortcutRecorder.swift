@@ -135,24 +135,64 @@ struct ShortcutRecorderSession: Equatable {
 @MainActor
 private final class RecorderMonitorCoordinator: ObservableObject {
     @Published var session = ShortcutRecorderSession()
+    private static weak var active: RecorderMonitorCoordinator?
+    private weak var hostWindow: NSWindow?
     private nonisolated(unsafe) var monitor: Any?
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+    private var cancelHandler: (() -> Void)?
 
     deinit {
         if let monitor { NSEvent.removeMonitor(monitor) }
+        for obs in observers { NotificationCenter.default.removeObserver(obs) }
+    }
+
+    func attach(window: NSWindow?) {
+        hostWindow = window
     }
 
     func start(initialSpec: String, onCancel: @escaping () -> Void) {
+        if let prev = Self.active, prev !== self {
+            prev.cancelExternal()
+        }
         stopMonitor()
+        Self.active = self
+        cancelHandler = onCancel
         session.start(initialSpec: initialSpec)
+
+        let nc = NotificationCenter.default
+        if let w = hostWindow {
+            observers.append(nc.addObserver(forName: NSWindow.didResignKeyNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cancelExternal() }
+            })
+            observers.append(nc.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.cancelExternal() }
+            })
+        }
+        observers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.cancelExternal() }
+        })
+
         monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
+            guard let w = self.hostWindow,
+                  event.window === w,
+                  w.isKeyWindow,
+                  w.attachedSheet == nil,
+                  !(w.firstResponder is NSText),
+                  !(w.firstResponder is NSTextField),
+                  !(w.firstResponder is NSTextView)
+            else {
+                self.cancelExternal()
+                return event
+            }
             let outcome = self.session.handle(event: event)
             switch outcome {
             case .ignored:
                 return event
             case .cancelled:
                 self.stopMonitor()
-                onCancel()
+                self.cancelHandler?()
+                self.cancelHandler = nil
                 return nil
             case .cleared, .stepRemoved, .captured, .rejected:
                 return nil
@@ -165,12 +205,51 @@ private final class RecorderMonitorCoordinator: ObservableObject {
             NSEvent.removeMonitor(monitor)
             self.monitor = nil
         }
+        for obs in observers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        observers.removeAll()
+        if Self.active === self {
+            Self.active = nil
+        }
+    }
+
+    func cancelExternal() {
+        guard session.isRecording || monitor != nil else { return }
+        stopMonitor()
+        session.cancel()
+        cancelHandler?()
+        cancelHandler = nil
     }
 
     func cancel(onCancel: () -> Void) {
         stopMonitor()
         session.cancel()
+        cancelHandler = nil
         onCancel()
+    }
+}
+
+private struct RecorderWindowAccessor: NSViewRepresentable {
+    let onWindow: (NSWindow?) -> Void
+
+    func makeNSView(context: Context) -> NSView {
+        let view = WindowProbeView()
+        view.onWindow = onWindow
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        (nsView as? WindowProbeView)?.onWindow = onWindow
+        onWindow(nsView.window)
+    }
+
+    private final class WindowProbeView: NSView {
+        var onWindow: ((NSWindow?) -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindow?(window)
+        }
     }
 }
 
@@ -204,8 +283,14 @@ struct ShortcutRecorder: View {
                 displayButton
             }
         }
+        .background(
+            RecorderWindowAccessor { window in
+                coordinator.attach(window: window)
+            }
+            .frame(width: 0, height: 0)
+        )
         .onDisappear {
-            coordinator.stopMonitor()
+            coordinator.cancelExternal()
         }
     }
 
@@ -304,6 +389,12 @@ struct ShortcutRecorder: View {
                         Text(conflict.message)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if conflicts.contains(where: { $0.secondLayer == .lua }) {
+                        Text("Note: Lua bindings take precedence over settings.toml at runtime.")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -594,10 +685,6 @@ struct KeybindingsRows: View {
         if let oldOverlay = entry.overlaySpec {
             store.commitKeybinding(chord: oldOverlay, action: nil)
         }
-        if let def = entry.defaultSpec,
-           overlayMap.keys.contains(where: { KeySequenceParser.normalize($0) == def }) {
-            store.commitKeybinding(chord: def, action: nil)
-        }
     }
 
     private func copy(_ text: String, label: String) {
@@ -618,11 +705,7 @@ private struct KeybindingEntryRow: View {
     let onCopyLua: () -> Void
 
     private var hasOverlayOverride: Bool {
-        if entry.overlaySpec != nil { return true }
-        if let def = entry.defaultSpec {
-            return overlayMap.keys.contains { KeySequenceParser.normalize($0) == def }
-        }
-        return false
+        entry.overlaySpec != nil
     }
 
     var body: some View {
@@ -698,8 +781,13 @@ private struct ModalMapSummaryRow: View {
                 }
                 Spacer()
                 Button("Copy as Lua") {
-                    let entries = mode.bindings.map { "  [\"\($0.rawSpec)\"] = \"\($0.target.actionName)\"" }.joined(separator: ",\n")
-                    let snippet = "thurm.mode(\"\(mode.name)\", {\n  sticky = \(mode.sticky),\n  exclusive = \(mode.exclusive),\n  bindings = {\n\(entries)\n  }\n})"
+                    let entries = mode.bindings.map {
+                        let key = KeybindingCatalogEntry.escapeStringLiteral($0.rawSpec)
+                        let act = KeybindingCatalogEntry.escapeStringLiteral($0.target.actionName)
+                        return "  [\"\(key)\"] = \"\(act)\""
+                    }.joined(separator: ",\n")
+                    let modeName = KeybindingCatalogEntry.escapeStringLiteral(mode.name)
+                    let snippet = "thurm.mode(\"\(modeName)\", {\n  sticky = \(mode.sticky),\n  exclusive = \(mode.exclusive),\n  bindings = {\n\(entries)\n  }\n})"
                     onCopyLua(snippet)
                 }
                 .controlSize(.mini)

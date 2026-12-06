@@ -35,6 +35,14 @@ enum MainMenu {
         extraKeys = []
         var warnings: [String] = []
         if let main {
+            let isKnownExternalAction: (String) -> Bool = { name in
+                commands.contains(where: { $0.name == name }) || Extensions.shared.hasAction(name, on: localHost)
+            }
+            let isValidModeTarget: (String) -> Bool = { name in
+                guard name.hasPrefix("mode:") else { return false }
+                let modeName = String(name.dropFirst("mode:".count)).trimmingCharacters(in: .whitespaces)
+                return modeName == "exit" || KeySequenceParser.isValidModeName(modeName)
+            }
             for (spec, action) in bindings.sorted(by: { $0.key < $1.key }) {
                 let name = action.trimmingCharacters(in: .whitespaces)
                 if spec.contains(">") {
@@ -42,7 +50,10 @@ enum MainMenu {
                         warnings.append("keybindings: cannot read \"\(spec)\"")
                         continue
                     }
-                    if name != "none", !name.hasPrefix("mode:"), actionItem(name, in: main) == nil {
+                    if name != "none",
+                       !isValidModeTarget(name),
+                       actionItem(name, in: main) == nil,
+                       !isKnownExternalAction(name) {
                         warnings.append("keybindings: unknown action \"\(name)\"")
                     }
                     continue
@@ -52,13 +63,22 @@ enum MainMenu {
                     continue
                 }
                 var target: NSMenuItem?
-                if name != "none", !name.hasPrefix("mode:") {
-                    // A typo, or a blank, leaves the combination's default alone.
-                    guard let found = actionItem(name, in: main) else {
+                if name != "none" {
+                    if name.hasPrefix("mode:") {
+                        guard isValidModeTarget(name) else {
+                            warnings.append("keybindings: unknown action \"\(name)\"")
+                            continue
+                        }
+                    } else if let found = actionItem(name, in: main) {
+                        target = found
+                    } else if !isKnownExternalAction(name) {
+                        // A typo, or a blank, leaves the combination's default alone.
                         warnings.append("keybindings: unknown action \"\(name)\"")
                         continue
+                    } else {
+                        // Valid external/command/Lua action without a static menu item.
+                        continue
                     }
-                    target = found
                 }
                 displace(chord(key, mods), in: main)
                 if let target { bind(target, key, mods) }

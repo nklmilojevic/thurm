@@ -4691,10 +4691,20 @@ pub unsafe extern "C" fn thurm_settings_set_keybinding(
     chord: *const c_char,
     action: *const c_char,
 ) -> *mut c_char {
-    let Some(chord) = (unsafe { opt_str(chord) }) else {
+    if chord.is_null() {
         return into_c("no key chord given".into());
+    }
+    let Ok(chord) = (unsafe { std::ffi::CStr::from_ptr(chord) }).to_str() else {
+        return into_c("invalid UTF-8 in key chord".into());
     };
-    let action = unsafe { opt_str(action) };
+    let action = if action.is_null() {
+        None
+    } else {
+        match unsafe { std::ffi::CStr::from_ptr(action) }.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => return into_c("invalid UTF-8 in keybinding action".into()),
+        }
+    };
     match thurm_config::settings::set_keybinding(chord, action) {
         Ok(()) => std::ptr::null_mut(),
         Err(e) => into_c(e),

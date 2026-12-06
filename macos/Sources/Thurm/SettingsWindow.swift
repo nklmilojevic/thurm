@@ -80,12 +80,11 @@ final class SettingsStore: ObservableObject {
         let text = raw.map { String(cString: $0) } ?? ""
         if let raw { thurm_string_free(raw) }
         doc = SettingsDocument(json: text)
-        if let overlayMap = doc?.settings.first(where: { $0.key == "keybindings" })?.overlayValue as? [String: String] {
-            let cfg = SessionManager.shared.config
-            KeySequenceRegistry.shared.reload(configKeybindings: cfg.keybindings,
-                                              commands: cfg.commands,
-                                              overlayKeybindings: overlayMap)
-        }
+        let overlayMap = (doc?.settings.first(where: { $0.key == "keybindings" })?.overlayValue as? [String: String]) ?? [:]
+        let cfg = SessionManager.shared.config
+        KeySequenceRegistry.shared.reload(configKeybindings: cfg.keybindings,
+                                          commands: cfg.commands,
+                                          overlayKeybindings: overlayMap)
         let ids = sections.map(\.id)
         if !query.isEmpty {
             if sectionBeforeSearch.map(ids.contains) != true { sectionBeforeSearch = ids.first }

@@ -135,8 +135,8 @@ function thurm.unaction(names) end
 ---@return any
 function thurm.run(name, args, pane) end
 
---- Every action and key binding.
----@return { actions: table[], bindings: table[] }
+--- Every action, key binding, and modal keymap.
+---@return { actions: table[], bindings: table[], modes: table[] }
 function thurm.actions() end
 
 --- Binds a key or sequence (`"cmd+shift+g"`, `"ctrl+a>c"`) to an action or a function.

@@ -1960,3 +1960,108 @@ fn mode_api_registers_bindings_functions_and_enter_exit() {
     let result = res_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(result["result"], json!("up:7"));
 }
+
+#[test]
+fn mode_and_bind_rollback_and_cleanup_on_failure_redefine_and_unmode() {
+    struct RollbackHost {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl Host for RollbackHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            if method == "keys.bind" && params["key"] == json!("bad>") {
+                return Err("empty step".into());
+            }
+            if method == "modes.define" && params["name"] == json!("exit") {
+                return Err("invalid mode name".into());
+            }
+            Ok(Value::Null)
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let host = Arc::new(RollbackHost {
+        calls: Mutex::new(Vec::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 65,
+        name: "rollback".into(),
+        source: r#"
+            -- Invalid binding inside mode must fail BEFORE any actions.register RPC.
+            local ok_pre = pcall(thurm.mode, "pre", {
+              a = function() end,
+              b = 123,
+            })
+            assert(not ok_pre)
+
+            -- Daemon failure on keys.bind unregisters the function action.
+            local ok_bind = pcall(thurm.bind, "bad>", function() end)
+            assert(not ok_bind)
+
+            -- Daemon failure on modes.define unregisters batched mode function actions.
+            local ok_mode = pcall(thurm.mode, "exit", {
+              a = function() end,
+              b = function() end,
+            })
+            assert(not ok_mode)
+
+            -- Batching, redefinition cleanup, and unmode cleanup.
+            thurm.mode("nav", {
+              a = function() end,
+              b = function() end,
+            })
+            thurm.mode("nav", {
+              c = "new_tab",
+            })
+            thurm.mode("temp", {
+              x = function() end,
+            })
+            thurm.unmode("temp")
+        "#
+        .into(),
+        file: "rollback.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Value::Null));
+
+    let calls = host.calls.lock().unwrap().clone();
+    let reg_calls: Vec<&Value> = calls
+        .iter()
+        .filter(|(m, _)| m == "actions.register")
+        .map(|(_, p)| p)
+        .collect();
+    // 1 for bad keys.bind, 1 batched (2 actions) for failed "exit" mode,
+    // 1 batched (2 actions) for "nav", 1 (1 action) for "temp".
+    // Zero registrations from the pre-validation error in "pre"!
+    assert_eq!(reg_calls.len(), 4, "{reg_calls:?}");
+    assert_eq!(reg_calls[1]["actions"].as_array().unwrap().len(), 2);
+    assert_eq!(reg_calls[2]["actions"].as_array().unwrap().len(), 2);
+
+    let unreg_names: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "actions.unregister")
+        .flat_map(|(_, p)| {
+            p["names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+        })
+        .collect();
+    // Every registered function action (1 + 2 + 2 + 1 = 6) was unregistered.
+    assert_eq!(unreg_names.len(), 6, "{unreg_names:?}");
+}

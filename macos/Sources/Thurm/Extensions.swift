@@ -25,6 +25,8 @@ final class Extensions {
         var args: String? = nil
         /// Who bound it (`config`, `plugin:init`, ...).
         var source: String = ""
+        /// Host that owns this binding (`nil` means local host).
+        var host: HostId? = nil
     }
 
     struct ModalBinding: Equatable, Sendable {
@@ -311,12 +313,14 @@ final class Extensions {
                     let args = mb["args"].flatMap { $0 is NSNull ? nil : JSON.encode($0) }
                     return ModalBinding(key: key, action: action, args: args, title: jsonString(mb["title"]) ?? "")
                 }
+                let rawTimeout = jsonInt(m["timeout_ms"])
+                let timeoutMs = rawTimeout.flatMap { $0 > 0 ? min($0, 600_000) : nil }
                 return ModalMapInfo(
                     name: name,
                     title: jsonString(m["title"]) ?? "",
                     sticky: jsonBool(m["sticky"]) ?? true,
                     exclusive: jsonBool(m["exclusive"]) ?? true,
-                    timeoutMs: jsonInt(m["timeout_ms"]),
+                    timeoutMs: timeoutMs,
                     bindings: modeBindings,
                     source: jsonString(m["source"]) ?? ""
                 )
@@ -466,6 +470,7 @@ final class Extensions {
         var remoteShownKey: [String: String] = [:]
         var remoteExtra: [UserCommand] = []
         for b in remote.bindings {
+            if b.key.contains(">") || b.action.hasPrefix("mode:") { continue }
             guard let action = remoteKnown[b.action] else { continue }
             if b.args == nil, remoteShownKey[b.action] == nil, !action.hidden {
                 remoteShownKey[b.action] = b.key

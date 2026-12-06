@@ -10,6 +10,32 @@ const MAX_MODES: usize = 64;
 const MAX_MODE_BINDINGS: usize = 128;
 /// Maximum optional auto-exit timeout for a modal keymap (10 minutes).
 const MAX_MODE_TIMEOUT_MS: u64 = 600_000;
+/// Maximum length of a mode title or mode binding title.
+const MAX_TITLE_CHARS: usize = 128;
+/// Maximum serialized byte size of binding `args`.
+const MAX_BINDING_ARGS_BYTES: usize = 16 * 1024;
+
+fn validate_binding_title(title: &str) -> Result<(), String> {
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(format!("title exceeds {MAX_TITLE_CHARS} characters"));
+    }
+    if title
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("title must not contain control characters".into());
+    }
+    Ok(())
+}
+
+fn validate_binding_args(args: &serde_json::Value) -> Result<(), String> {
+    if !args.is_null() && args.to_string().len() > MAX_BINDING_ARGS_BYTES {
+        return Err(format!(
+            "binding args exceed {MAX_BINDING_ARGS_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
 
 /// Who carries out an action or bound a key.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -132,14 +158,12 @@ impl Registry {
     }
 
     pub fn bind(&mut self, client: u64, source: &str, mut binding: Binding) -> Result<(), String> {
-        binding.key = binding.key.trim().to_owned();
-        if binding.key.is_empty() {
-            return Err("no key to bind".into());
-        }
-        thurm_config::parse_key_sequence(&binding.key)?;
+        let norm = thurm_config::normalize_key_sequence(&binding.key)?;
         if !thurm_proto::ext::valid_action_name(&binding.action) {
             return Err(format!("{:?} is not a valid action name", binding.action));
         }
+        validate_binding_args(&binding.args)?;
+        binding.key = norm;
         binding.source = source.to_owned();
         self.unbind(client, &binding.key);
         self.bindings.push((binding, Provider::Client(client)));
@@ -164,6 +188,8 @@ impl Registry {
         if !thurm_proto::ext::valid_mode_name(&mode.name) {
             return Err(format!("{:?} is not a valid mode name", mode.name));
         }
+        mode.title = mode.title.trim().to_owned();
+        validate_binding_title(&mode.title)?;
         if mode.bindings.len() > MAX_MODE_BINDINGS {
             return Err(format!(
                 "mode {:?} has {} bindings (at most {MAX_MODE_BINDINGS})",
@@ -190,15 +216,18 @@ impl Registry {
         let mut deduped = Vec::with_capacity(mode.bindings.len());
         let mut seen_keys = HashMap::new();
         for mut b in mode.bindings {
-            b.key = b.key.trim().to_owned();
-            thurm_config::parse_key_sequence(&b.key)?;
+            let norm = thurm_config::normalize_key_sequence(&b.key)?;
             if !thurm_proto::ext::valid_action_name(&b.action) {
                 return Err(format!("{:?} is not a valid action name", b.action));
             }
-            let norm = normalize_key(&b.key);
-            if let Some(prev_idx) = seen_keys.insert(norm, deduped.len()) {
+            b.title = b.title.trim().to_owned();
+            validate_binding_title(&b.title)?;
+            validate_binding_args(&b.args)?;
+            b.key = norm.clone();
+            if let Some(&prev_idx) = seen_keys.get(&norm) {
                 deduped[prev_idx] = b;
             } else {
+                seen_keys.insert(norm, deduped.len());
                 deduped.push(b);
             }
         }
@@ -309,6 +338,10 @@ impl Registry {
 /// A chord or `>`-separated key sequence as a comparable string: modifiers in a fixed order,
 /// lower case (`Shift+Cmd+L` and `cmd+shift+l` are one key).
 pub fn normalize_key(key: &str) -> String {
+    thurm_config::normalize_key_sequence(key).unwrap_or_else(|_| fallback_normalize_key(key))
+}
+
+fn fallback_normalize_key(key: &str) -> String {
     if key.contains('>') {
         return key
             .split('>')
@@ -563,5 +596,88 @@ mod tests {
         assert!(!r.has_mode("resize"));
         assert!(r.modes().is_empty());
         assert!(r.bindings().is_empty());
+    }
+
+    #[test]
+    fn define_mode_handles_three_duplicate_and_interleaved_keys_without_panic() {
+        use thurm_proto::ext::ModeBinding;
+        let mut r = Registry::default();
+        r.define_mode(
+            1,
+            "plugin:a",
+            ModeInfo {
+                name: "resize".into(),
+                bindings: vec![
+                    ModeBinding {
+                        key: "h".into(),
+                        action: "first".into(),
+                        ..Default::default()
+                    },
+                    ModeBinding {
+                        key: "H".into(),
+                        action: "second".into(),
+                        ..Default::default()
+                    },
+                    ModeBinding {
+                        key: "j".into(),
+                        action: "down".into(),
+                        ..Default::default()
+                    },
+                    ModeBinding {
+                        key: "h".into(),
+                        action: "third".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let modes = r.modes();
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].bindings.len(), 2);
+        assert_eq!(modes[0].bindings[0].key, "h");
+        assert_eq!(modes[0].bindings[0].action, "third");
+        assert_eq!(modes[0].bindings[1].key, "j");
+        assert_eq!(modes[0].bindings[1].action, "down");
+
+        // Oversized title, control chars in title, and oversized args are rejected.
+        assert!(
+            r.define_mode(
+                1,
+                "plugin:a",
+                ModeInfo {
+                    name: "badtitle".into(),
+                    title: "x".repeat(129),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            r.define_mode(
+                1,
+                "plugin:a",
+                ModeInfo {
+                    name: "badctrl".into(),
+                    title: "Resize\nMode".into(),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            r.bind(
+                1,
+                "plugin:a",
+                Binding {
+                    key: "cmd+k".into(),
+                    action: "a.b".into(),
+                    args: serde_json::json!({ "blob": "x".repeat(20_000) }),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
     }
 }

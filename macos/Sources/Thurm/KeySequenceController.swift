@@ -41,8 +41,31 @@ final class KeySequenceRegistry {
             self.overlayKeybindings = overlayKeybindings
         }
         let defaults = MainMenu.defaultBindings()
-        let luaBindings = extensions.isAvailable(for: localHost) ? extensions.bindings(for: localHost) : []
-        let luaActions = extensions.isAvailable(for: localHost) ? extensions.actions(for: localHost) : []
+        var luaBindings: [Extensions.Binding] = extensions.isAvailable(for: localHost)
+            ? extensions.bindings(for: localHost).map { b in
+                var copy = b
+                copy.host = localHost
+                return copy
+            }
+            : []
+        var luaActions: [Extensions.Action] = extensions.isAvailable(for: localHost)
+            ? extensions.actions(for: localHost)
+            : []
+
+        let activeHost = extensions.activeHost
+        if activeHost != localHost, extensions.isAvailable(for: activeHost) {
+            let remoteActions = extensions.actions(for: activeHost).filter { $0.source != "Thurm.app" }
+            let remoteNames = Set(remoteActions.map(\.name))
+            let remoteBindings = extensions.bindings(for: activeHost).compactMap { b -> Extensions.Binding? in
+                guard remoteNames.contains(b.action) else { return nil }
+                var copy = b
+                copy.host = activeHost
+                return copy
+            }
+            luaActions.append(contentsOf: remoteActions)
+            luaBindings.append(contentsOf: remoteBindings)
+        }
+
         let rawModes = extensions.isAvailable(for: localHost) ? extensions.modes(for: localHost) : []
 
         let actionTitles = Dictionary(
@@ -100,13 +123,23 @@ final class KeySequenceRegistry {
     }
 
     func handleRemoteModeNotice(_ mode: String?) {
-        guard let target = activeController ?? controllers.allObjects.first else { return }
-        if let mode {
-            target.enterMode(named: mode)
-        } else {
-            target.exitMode()
+        guard let mode else {
+            for controller in controllers.allObjects {
+                controller.exitMode()
+            }
+            return
         }
+        guard let keyWindow = NSApp.keyWindow, keyWindow.isVisible,
+              let target = (keyWindow.windowController as? TerminalWindowController)?.keySequenceController
+        else { return }
+        target.enterMode(named: mode)
     }
+}
+
+enum KeyEventDispatchPhase {
+    case performKeyEquivalent
+    case sendEvent
+    case direct
 }
 
 /// Per-window key-sequence & modal-keymap runtime controller + HUD + timeout timer.
@@ -116,7 +149,7 @@ final class KeySequenceController {
     private let engine = KeySequenceEngine()
     private let hud = PendingKeysIndicatorController()
     private var timeoutWork: DispatchWorkItem?
-    private var lastEvaluatedEventNumber: Int?
+    private var lastPassthroughEventID: ObjectIdentifier?
 
     init(windowController: TerminalWindowController) {
         self.windowController = windowController
@@ -130,6 +163,7 @@ final class KeySequenceController {
         cancelTimeout()
         engine.configure(bindings: bindings, modes: modes)
         syncHUD()
+        scheduleNextTimeout()
     }
 
     func enterMode(named name: String) {
@@ -150,12 +184,14 @@ final class KeySequenceController {
 
     func focusLost() {
         cancelTimeout()
+        lastPassthroughEventID = nil
         engine.cancelAll()
         hud.dismiss(immediate: true)
     }
 
     func teardown() {
         cancelTimeout()
+        lastPassthroughEventID = nil
         engine.cancelAll()
         hud.dismiss(immediate: true)
         KeySequenceRegistry.shared.unregister(self)
@@ -163,15 +199,28 @@ final class KeySequenceController {
 
     /// Handles a `.keyDown` event from `performKeyEquivalent` or `sendEvent`. Returns `true`
     /// when consumed by the sequence engine or active modal keymap.
-    func handleKeyEvent(_ event: NSEvent) -> Bool {
-        guard event.type == .keyDown, let window = windowController?.window else { return false }
-        if lastEvaluatedEventNumber == event.eventNumber {
-            return false
+    func handleKeyEvent(_ event: NSEvent, phase: KeyEventDispatchPhase = .direct) -> Bool {
+        guard event.type == .keyDown,
+              let window = windowController?.window,
+              window.isKeyWindow,
+              window.attachedSheet == nil
+        else { return false }
+
+        let eventID = ObjectIdentifier(event)
+        switch phase {
+        case .sendEvent:
+            if lastPassthroughEventID == eventID {
+                lastPassthroughEventID = nil
+                return false
+            }
+            lastPassthroughEventID = nil
+        case .performKeyEquivalent, .direct:
+            lastPassthroughEventID = nil
         }
-        lastEvaluatedEventNumber = event.eventNumber
 
         // Never hijack typing inside search/text fields or active IME composition.
-        if window.firstResponder is NSTextView || CommandPalette.shared.isVisible {
+        if window.firstResponder is NSText || window.firstResponder is NSTextField
+            || window.firstResponder is NSTextView || CommandPalette.shared.isVisible {
             if engine.isActive { focusLost() }
             return false
         }
@@ -192,6 +241,9 @@ final class KeySequenceController {
         let result = engine.handle(chord: chord)
         switch result {
         case .passthrough:
+            if phase == .performKeyEquivalent {
+                lastPassthroughEventID = eventID
+            }
             syncHUD()
             scheduleNextTimeout()
             return false
@@ -220,6 +272,11 @@ final class KeySequenceController {
             }
             scheduleNextTimeout()
             dispatch(binding.target)
+            // If the dispatched action moved focus to a text input (e.g. FindBar), exit active mode/HUD.
+            if window.firstResponder is NSText || window.firstResponder is NSTextField
+                || window.firstResponder is NSTextView {
+                focusLost()
+            }
             return true
         }
     }
@@ -227,17 +284,21 @@ final class KeySequenceController {
     private func dispatch(_ target: KeyBindingTarget) {
         switch target {
         case .action(let name, let args, let host, _):
-            if args == nil, let item = MainMenu.item(forAction: name), let sel = item.action {
-                if let resolved = Extensions.target(for: sel, item: item, in: windowController?.window),
-                   MainMenu.enabled(item, target: resolved.target) {
-                    NSApp.sendAction(sel, to: resolved.target, from: item)
+            let activeHost = host ?? localHost
+            let overriddenByPlugin = Extensions.shared.hasAction(name, on: activeHost)
+            if args == nil, !overriddenByPlugin, let item = MainMenu.item(forAction: name) {
+                guard let sel = item.action else { return }
+                if let resolved = Extensions.target(for: sel, item: item, in: windowController?.window) {
+                    if MainMenu.enabled(item, target: resolved.target) {
+                        NSApp.sendAction(sel, to: resolved.target, from: item)
+                    }
                     return
                 }
                 if let appTarget = NSApp.target(forAction: sel, to: item.target, from: item),
                    MainMenu.enabled(item, target: appTarget) {
                     NSApp.sendAction(sel, to: appTarget, from: item)
-                    return
                 }
+                return
             }
             SessionManager.shared.runUserCommand(name, args: args, host: host)
         case .enterMode(let name):

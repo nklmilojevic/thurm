@@ -9986,3 +9986,104 @@ fn undo_close_finalized_late_output_guards_and_upgrade_reap() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tailnet_callers_are_refused_modes_and_keys_mode_only_goes_to_ext_ui() {
+    let dir = test_dir("modes-acl");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (local_ui, rx_local_ui) = daemon.add_client();
+    local_ui.ui.store(true, Ordering::Relaxed);
+    local_ui.ext.store(true, Ordering::Relaxed);
+    local_ui.ext_ui.store(true, Ordering::Relaxed);
+
+    let (local_cli, rx_local_cli) = daemon.add_client();
+    local_cli.ext.store(true, Ordering::Relaxed);
+
+    let (remote_app, rx_remote) = daemon.add_client();
+    remote_app.ui.store(true, Ordering::Relaxed);
+    remote_app.passive_ui.store(true, Ordering::Relaxed);
+    remote_app.ext.store(true, Ordering::Relaxed);
+    remote_app.remote_ext_ui.store(true, Ordering::Relaxed);
+    *remote_app.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        ..Default::default()
+    });
+
+    let (mobile_app, rx_mobile) = daemon.add_client();
+    mobile_app.ui.store(true, Ordering::Relaxed);
+    mobile_app.ext.store(true, Ordering::Relaxed);
+    mobile_app.mobile_ext_ui.store(true, Ordering::Relaxed);
+
+    // Tailnet callers cannot define, remove, enter, or exit modes.
+    for method_name in [
+        thurm_proto::ext::method::MODES_DEFINE,
+        thurm_proto::ext::method::MODES_REMOVE,
+        thurm_proto::ext::method::MODES_ENTER,
+        thurm_proto::ext::method::MODES_EXIT,
+    ] {
+        let err = daemon
+            .ext_call(&remote_app, method_name, serde_json::json!({ "name": "resize" }))
+            .unwrap_err();
+        assert!(err.contains("tailnet"), "{method_name}: {err}");
+    }
+
+    // Local plugin/CLI defines resize mode and enters it; only CAP_EXT_UI receives keys.mode.
+    daemon
+        .ext_call(
+            &local_cli,
+            thurm_proto::ext::method::MODES_DEFINE,
+            serde_json::json!({
+                "name": "resize",
+                "bindings": [{ "key": "h", "action": "resize_left" }]
+            }),
+        )
+        .unwrap();
+    // Drain actions.changed before checking keys.mode.
+    while rx_local_ui.try_recv().is_ok() {}
+    while rx_mobile.try_recv().is_ok() {}
+
+    daemon
+        .ext_call(
+            &local_cli,
+            thurm_proto::ext::method::MODES_ENTER,
+            serde_json::json!({ "name": "resize" }),
+        )
+        .unwrap();
+
+    let mut saw_local_ui = false;
+    while let Ok(msg) = rx_local_ui.try_recv() {
+        if let ServerMessage::Event(Event::Ext { name, payload }) = msg
+            && name == thurm_proto::ext::notice::MODE_CHANGE
+        {
+            let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(v["mode"], "resize");
+            saw_local_ui = true;
+        }
+    }
+    assert!(saw_local_ui, "expected keys.mode on CAP_EXT_UI client");
+
+    for (label, rx) in [
+        ("cli", &rx_local_cli),
+        ("remote_ext_ui", &rx_remote),
+        ("mobile_ext_ui", &rx_mobile),
+    ] {
+        while let Ok(msg) = rx.try_recv() {
+            if let ServerMessage::Event(Event::Ext { name, .. }) = msg {
+                assert_ne!(
+                    name,
+                    thurm_proto::ext::notice::MODE_CHANGE,
+                    "{label} must not receive keys.mode"
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

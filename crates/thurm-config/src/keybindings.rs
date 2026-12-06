@@ -32,6 +32,9 @@ pub struct KeybindingConflict {
 ///
 /// Modifier order is `ctrl`, `alt`, `shift`, `cmd` (matching `thurm-daemon` and `thurm-cli`).
 pub fn parse_chord(spec: &str) -> Result<String, String> {
+    if has_disallowed_control(spec) {
+        return Err(format!("control characters are not allowed in {spec:?}"));
+    }
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err("empty key chord".into());
@@ -66,10 +69,30 @@ pub fn parse_chord(spec: &str) -> Result<String, String> {
     let mut cmd = false;
     for m in raw_mods {
         match m.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => ctrl = true,
-            "alt" | "opt" | "option" => alt = true,
-            "shift" => shift = true,
-            "cmd" | "command" | "super" => cmd = true,
+            "ctrl" | "control" => {
+                if ctrl {
+                    return Err(format!("duplicate modifier {m:?} in {spec:?}"));
+                }
+                ctrl = true;
+            }
+            "alt" | "opt" | "option" => {
+                if alt {
+                    return Err(format!("duplicate modifier {m:?} in {spec:?}"));
+                }
+                alt = true;
+            }
+            "shift" => {
+                if shift {
+                    return Err(format!("duplicate modifier {m:?} in {spec:?}"));
+                }
+                shift = true;
+            }
+            "cmd" | "command" | "super" => {
+                if cmd {
+                    return Err(format!("duplicate modifier {m:?} in {spec:?}"));
+                }
+                cmd = true;
+            }
             _ => return Err(format!("unknown modifier {m:?} in {spec:?}")),
         }
     }
@@ -94,7 +117,15 @@ pub fn parse_chord(spec: &str) -> Result<String, String> {
     Ok(out.join("+"))
 }
 
+fn has_disallowed_control(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 fn canonical_key_name(raw: &str) -> Option<String> {
+    if has_disallowed_control(raw) {
+        return None;
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('>') {
         return None;
@@ -127,7 +158,11 @@ fn canonical_key_name(raw: &str) -> Option<String> {
         if ch.is_whitespace() {
             return None;
         }
-        return Some(ch.to_lowercase().to_string());
+        let lower: String = ch.to_lowercase().collect();
+        if lower.chars().count() != 1 {
+            return None;
+        }
+        return Some(lower);
     }
 
     let lower = trimmed.to_ascii_lowercase();
@@ -174,6 +209,9 @@ fn canonical_key_name(raw: &str) -> Option<String> {
 
 /// Parses a single chord or `>`-separated multi-key sequence (1 to [`MAX_SEQUENCE_STEPS`] steps).
 pub fn parse_key_sequence(spec: &str) -> Result<Vec<String>, String> {
+    if has_disallowed_control(spec) {
+        return Err(format!("control characters are not allowed in {spec:?}"));
+    }
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return Err("empty keybinding".into());
@@ -297,6 +335,11 @@ mod tests {
             "hyper+d",
             "cmd+",
             "ctrl+a>boguskey",
+            "cmd+cmd+a",
+            "ctrl+control+a",
+            "cmd+a\n",
+            "cmd+\u{0085}",
+            "cmd+\u{0130}",
         ] {
             assert!(parse_key_sequence(bad).is_err(), "expected err for {bad:?}");
         }

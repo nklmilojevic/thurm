@@ -116,7 +116,35 @@ enum KeySequenceParser {
         return key.uppercased()
     }
 
+    private static let rejectedKeyScalarCategories: Set<Unicode.GeneralCategory> = [
+        .control, .format, .lineSeparator, .paragraphSeparator,
+    ]
+
+    private static func hasDisallowedScalar(_ s: String) -> Bool {
+        for scalar in s.unicodeScalars {
+            let v = scalar.value
+            if v < 0x20 || (v >= 0x7F && v <= 0x9F) { return true }
+            if rejectedKeyScalarCategories.contains(scalar.properties.generalCategory) {
+                return true
+            }
+        }
+        return false
+    }
+
+    static func isValidModeName(_ name: String) -> Bool {
+        guard !name.isEmpty, name.count <= 48, name.lowercased() != "exit" else { return false }
+        guard let first = name.unicodeScalars.first,
+              (0x30...0x39).contains(first.value) || (0x41...0x5A).contains(first.value) || (0x61...0x7A).contains(first.value)
+        else { return false }
+        return name.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (0x30...0x39).contains(v) || (0x41...0x5A).contains(v)
+                || (0x61...0x7A).contains(v) || v == 0x2D || v == 0x5F
+        }
+    }
+
     static func parseChord(_ spec: String) -> KeyChord? {
+        guard !hasDisallowedScalar(spec) else { return nil }
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.contains(">") else { return nil }
 
@@ -146,10 +174,18 @@ enum KeySequenceParser {
         var mods: KeyModifiers = []
         for m in rawMods {
             switch m.lowercased() {
-            case "ctrl", "control": mods.insert(.ctrl)
-            case "alt", "opt", "option": mods.insert(.alt)
-            case "shift": mods.insert(.shift)
-            case "cmd", "command", "super": mods.insert(.cmd)
+            case "ctrl", "control":
+                if mods.contains(.ctrl) { return nil }
+                mods.insert(.ctrl)
+            case "alt", "opt", "option":
+                if mods.contains(.alt) { return nil }
+                mods.insert(.alt)
+            case "shift":
+                if mods.contains(.shift) { return nil }
+                mods.insert(.shift)
+            case "cmd", "command", "super":
+                if mods.contains(.cmd) { return nil }
+                mods.insert(.cmd)
             default: return nil
             }
         }
@@ -159,15 +195,18 @@ enum KeySequenceParser {
     }
 
     private static func canonicalKeyName(_ raw: String) -> String? {
+        guard !hasDisallowedScalar(raw) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty, !trimmed.contains(">") else { return nil }
-        if trimmed.count == 1, let ch = trimmed.first {
-            if let scalar = ch.unicodeScalars.first, scalar.value < 0x20 || scalar.value == 0x7f {
-                return nil
-            }
+        if trimmed.unicodeScalars.count == 1, let scalar = trimmed.unicodeScalars.first {
+            let v = scalar.value
+            if v < 0x20 || (v >= 0x7F && v <= 0x9F) { return nil }
+            let ch = Character(scalar)
             if let named = symbolToName[ch] { return named }
             if ch.isWhitespace { return nil }
-            return String(ch).lowercased()
+            let lower = String(ch).lowercased()
+            guard lower.unicodeScalars.count == 1 else { return nil }
+            return lower
         }
         let lower = trimmed.lowercased()
         if let named = keyAliases[lower] { return named }
@@ -176,6 +215,7 @@ enum KeySequenceParser {
     }
 
     static func parse(_ spec: String) -> [KeyChord]? {
+        guard !hasDisallowedScalar(spec) else { return nil }
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let rawSteps = trimmed.split(separator: ">", omittingEmptySubsequences: false)
@@ -203,8 +243,19 @@ enum KeySequenceParser {
         return displaySequence(steps)
     }
 
+    private static func isLatinKeyScalar(_ scalar: Unicode.Scalar) -> Bool {
+        let v = scalar.value
+        return (v >= 0x21 && v <= 0x7E) || (v >= 0x00C0 && v <= 0x024F)
+    }
+
     /// Extracts a `KeyChord` from a live `NSEvent` `.keyDown`.
-    static func chord(from event: NSEvent, allowUnmodified: Bool = true) -> KeyChord? {
+    /// Prefers the active keyboard layout's unshifted ASCII/Latin character (QWERTZ/AZERTY/Dvorak/
+    /// Colemak), falling back to `KeyMapping.usLayout` only for non-Latin input sources.
+    static func chord(
+        from event: NSEvent,
+        allowUnmodified: Bool = true,
+        unshiftedLayoutCharacters: ((NSEvent) -> String?)? = nil
+    ) -> KeyChord? {
         guard event.type == .keyDown else { return nil }
         // Ignore standalone modifier keyCodes if synthesized.
         if KeyMapping.modifierKeys[event.keyCode] != nil || event.keyCode == 0x39 {
@@ -214,16 +265,27 @@ enum KeySequenceParser {
         let keyName: String
         if let named = keyCodeToName[event.keyCode] {
             keyName = named
-        } else if let ch = KeyMapping.usLayout[event.keyCode] {
-            keyName = symbolToName[ch] ?? String(ch)
-        } else if let chars = event.charactersIgnoringModifiers?.lowercased(),
-                  let ch = chars.first,
-                  let scalar = ch.unicodeScalars.first,
-                  scalar.value >= 0x20, scalar.value != 0x7f,
-                  !(scalar.value >= 0xf700 && scalar.value <= 0xf8ff) {
-            keyName = symbolToName[ch] ?? String(ch)
         } else {
-            return nil
+            let rawLayout = unshiftedLayoutCharacters?(event) ?? event.characters(byApplyingModifiers: [])
+            let layoutText = (rawLayout?.isEmpty == false ? rawLayout : nil) ?? event.charactersIgnoringModifiers
+            let layoutLower = layoutText?.lowercased()
+            if let s = layoutLower, s.unicodeScalars.count == 1,
+               let scalar = s.unicodeScalars.first,
+               isLatinKeyScalar(scalar) {
+                let ch = Character(scalar)
+                keyName = symbolToName[ch] ?? String(ch)
+            } else if let ch = KeyMapping.usLayout[event.keyCode] {
+                keyName = symbolToName[ch] ?? String(ch)
+            } else if let s = layoutLower, s.unicodeScalars.count == 1,
+                      let scalar = s.unicodeScalars.first,
+                      scalar.value >= 0x20, !(scalar.value >= 0x7F && scalar.value <= 0x9F),
+                      !(scalar.value >= 0xF700 && scalar.value <= 0xF8FF),
+                      !rejectedKeyScalarCategories.contains(scalar.properties.generalCategory) {
+                let ch = Character(scalar)
+                keyName = symbolToName[ch] ?? String(ch)
+            } else {
+                return nil
+            }
         }
         let chord = KeyChord(mods: mods, key: keyName)
         if !allowUnmodified && !chord.hasPrimaryModifierOrFunctionKey {
@@ -309,6 +371,8 @@ struct ResolvedKeyBinding: Equatable, Sendable {
 }
 
 struct KeyModalMap: Equatable, Sendable {
+    static let maxTimeoutMs = 600_000
+
     let name: String
     let title: String
     let sticky: Bool
@@ -316,6 +380,17 @@ struct KeyModalMap: Equatable, Sendable {
     let timeoutMs: Int?
     let bindings: [ResolvedKeyBinding]
     let source: String
+
+    init(name: String, title: String, sticky: Bool, exclusive: Bool,
+         timeoutMs: Int?, bindings: [ResolvedKeyBinding], source: String) {
+        self.name = name
+        self.title = title
+        self.sticky = sticky
+        self.exclusive = exclusive
+        self.timeoutMs = timeoutMs.flatMap { $0 > 0 ? min($0, Self.maxTimeoutMs) : nil }
+        self.bindings = bindings
+        self.source = source
+    }
 
     var displayTitle: String {
         title.isEmpty ? name.uppercased() : title
@@ -445,6 +520,9 @@ final class KeySequenceEngine {
         if let active = activeMode {
             if let updated = compiledModes[active.name] {
                 activeMode = updated.map
+                if updated.map.timeoutMs != active.timeoutMs {
+                    modeDeadline = updated.map.timeoutMs.map { now() + TimeInterval($0) / 1000.0 }
+                }
             } else {
                 activeMode = nil
                 modeDeadline = nil
@@ -659,14 +737,21 @@ struct KeybindingCatalogEntry: Equatable, Identifiable, Sendable {
         return KeySequenceParser.displaySpec(def)
     }
 
+    static func escapeStringLiteral(_ s: String) -> String {
+        s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
+    }
+
     var tomlSnippet: String {
         guard !spec.isEmpty else { return "" }
-        return "\"\(spec)\" = \"\(actionName)\""
+        return "\"\(Self.escapeStringLiteral(spec))\" = \"\(Self.escapeStringLiteral(actionName))\""
     }
 
     var luaSnippet: String {
         guard !spec.isEmpty else { return "" }
-        return "thurm.bind(\"\(spec)\", \"\(actionName)\")"
+        return "thurm.bind(\"\(Self.escapeStringLiteral(spec))\", \"\(Self.escapeStringLiteral(actionName))\")"
     }
 }
 
@@ -745,14 +830,14 @@ enum KeybindingCatalog {
             layerRecords.append(rec)
         }
 
-        for b in luaBindings {
+        for b in luaBindings where b.source != "config" {
             let isLuaSource = b.source.hasPrefix("plugin:")
             let layer: KeybindingLayer = isLuaSource ? .lua : .config
             guard let steps = KeySequenceParser.parse(b.key) else { continue }
             let norm = steps.map(\.canonical).joined(separator: ">")
             let rec = LayerRecord(spec: norm, steps: steps, action: b.action, layer: layer,
                                   sourceDetail: b.source.isEmpty ? "Lua" : b.source,
-                                  args: b.args, host: nil)
+                                  args: b.args, host: b.host)
             byChord[norm] = rec
             layerRecords.append(rec)
         }
@@ -781,8 +866,15 @@ enum KeybindingCatalog {
             let spec = active?.spec ?? (defaultClaimedByOther ? "" : (defaultNorm ?? ""))
             let layer = active?.layer ?? (defaultClaimedByOther ? (defaultNorm.flatMap { byChord[$0]?.layer } ?? .config) : .default)
             let sourceDetail = active?.sourceDetail ?? (defaultClaimedByOther ? (defaultNorm.flatMap { byChord[$0]?.sourceDetail } ?? "Unbound") : "Built-in")
-            let overlaySpec = overlayKeybindings.first { _, v in v.trimmingCharacters(in: .whitespaces) == d.action }?.key
-                ?? (defaultNorm.flatMap { normalizedOverlay.contains($0) ? $0 : nil })
+            let overlaySpec = overlayKeybindings.first { _, v in
+                v.trimmingCharacters(in: .whitespaces) == d.action
+            }.map { KeySequenceParser.normalize($0.key) ?? $0.key }
+                ?? defaultNorm.flatMap { def in
+                    overlayKeybindings.first { k, v in
+                        KeySequenceParser.normalize(k) == def
+                            && v.trimmingCharacters(in: .whitespaces) == "none"
+                    }.map { _ in def }
+                }
             let fileSpec = configKeybindings.first { k, v in
                 v.trimmingCharacters(in: .whitespaces) == d.action && !normalizedOverlay.contains(KeySequenceParser.normalize(k) ?? k)
             }?.key
@@ -823,17 +915,21 @@ enum KeybindingCatalog {
             ))
         }
 
-        // Engine bindings: all sequences (>1 step), all mode triggers, and all non-cmd single chords.
+        // Engine bindings: all active (non-"none") sequences (>1 step), mode triggers, non-cmd
+        // single chords, and any cmd single chord shadowed as a sequence prefix.
+        let activeForEngine = byChord.values.filter { $0.action != "none" }
         var engineBindings: [ResolvedKeyBinding] = []
-        for rec in byChord.values {
+        for rec in activeForEngine {
             let target = KeyBindingTarget.parse(rec.action, args: rec.args, host: rec.host,
                                                 title: actionMeta[rec.action]?.title)
             let isMultiStep = rec.steps.count > 1
             let isMode = rec.action.hasPrefix("mode:")
             let hasCmd = rec.steps.first?.mods.contains(.cmd) == true
             // Single-stroke `cmd+...` non-mode actions are dispatched by MainMenu / AppKit directly,
-            // EXCEPT if another binding uses it as a prefix (handled by engine trie naturally!).
-            let isPrefix = byChord.values.contains { $0.steps.count > rec.steps.count && Array($0.steps.prefix(rec.steps.count)) == rec.steps }
+            // EXCEPT if another active binding uses it as a prefix (handled by engine trie naturally!).
+            let isPrefix = activeForEngine.contains {
+                $0.steps.count > rec.steps.count && Array($0.steps.prefix(rec.steps.count)) == rec.steps
+            }
             if isMultiStep || isMode || !hasCmd || isPrefix {
                 let title = actionMeta[rec.action]?.title ?? target.displayTitle
                 engineBindings.append(ResolvedKeyBinding(
