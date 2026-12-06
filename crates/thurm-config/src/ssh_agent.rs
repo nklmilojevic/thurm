@@ -375,6 +375,15 @@ pub fn verify_ssh_agent_socket(path: &Path) -> Result<PathBuf, SshAgentError> {
                     reason: "ancestor path component is not a directory".into(),
                 });
             }
+            if lmeta.uid() != euid && lmeta.uid() != 0 {
+                return Err(SshAgentError::Unsafe {
+                    path: cur,
+                    reason: format!(
+                        "ancestor directory is owned by uid {}, expected current uid {euid} or root",
+                        lmeta.uid()
+                    ),
+                });
+            }
             let mode = lmeta.permissions().mode() & 0o7777;
             // Reject world-writable ancestor directories lacking the sticky bit (0o1000), while
             // still permitting sticky shared dirs (/tmp 0o1777) and group-writable dirs (/opt/homebrew/var 0o775).

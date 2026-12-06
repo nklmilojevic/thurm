@@ -282,6 +282,12 @@ enum SshAgentProbe {
                 guard (lstatBuf.st_mode & S_IFMT) == S_IFDIR else {
                     return .unsafePermissions(path: current, reason: "Ancestor path component is not a directory")
                 }
+                if lstatBuf.st_uid != euid && lstatBuf.st_uid != 0 {
+                    return .unsafePermissions(
+                        path: current,
+                        reason: "Ancestor directory is owned by uid \(lstatBuf.st_uid), expected current uid \(euid) or root"
+                    )
+                }
                 let mode = lstatBuf.st_mode & 0o7777
                 if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
                     return .unsafePermissions(
