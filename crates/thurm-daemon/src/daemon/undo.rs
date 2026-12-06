@@ -401,9 +401,7 @@ impl Daemon {
                     st.restoring = false;
                     st.quarantine_gen = st.quarantine_gen.wrapping_add(1);
                     st.note_activity();
-                    if matches!(st.suspend, super::suspend::SuspendState::Suspending) {
-                        st.suspend = super::suspend::SuspendState::Active;
-                    }
+                    st.cancel_suspending();
                     st.last_broadcast_shell_title = None;
                     st.subscribers.clear();
                     st.agent_subscribers.clear();
@@ -616,6 +614,7 @@ impl Daemon {
     pub(crate) fn drain_and_reap_undo_quarantine_for_upgrade(&self) {
         let drained = self.undo_quarantine.drain_for_upgrade();
         let mut handles = Vec::with_capacity(drained.len());
+        let mut stale_seals = Vec::with_capacity(drained.len());
         for pane in drained {
             let id = pane.id;
             self.resume_tickets.lock().retain(|t| t.pane != id);
@@ -624,6 +623,9 @@ impl Daemon {
                 st.closed = true;
                 st.quarantined = false;
                 st.restoring = false;
+                if let Some(seal) = st.take_suspended_file() {
+                    stale_seals.push(seal);
+                }
                 if let Some(handle) = st.pty.begin_terminate_sync() {
                     handles.push(handle);
                 }
@@ -632,6 +634,9 @@ impl Daemon {
             pane.clip_spool.lock().clear();
             self.remove_pane_todo(id);
             self.resume_save_due.store(true, Ordering::Relaxed);
+        }
+        for seal in stale_seals {
+            self.remove_sealed_file(Some(seal));
         }
         crate::pty::Pty::reap_handles_sync(
             handles,

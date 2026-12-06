@@ -17,9 +17,7 @@ impl Daemon {
             st.agent.prompt.interrupted();
         }
         st.note_activity();
-        if matches!(st.suspend, suspend::SuspendState::Suspending) {
-            st.suspend = suspend::SuspendState::Active;
-        }
+        st.cancel_suspending();
         st.agent.apply_input_meta(meta.submits, meta.answers);
         self.acknowledge_programs(pane.id, st);
         if meta.non_empty {
@@ -829,7 +827,9 @@ impl Daemon {
                     return Err("pane input belongs to an attached terminal".into());
                 }
                 let active_size = client.active_size.load(Ordering::Relaxed);
-                if active_size && p.size_owner.load(Ordering::Acquire) != client.id {
+                if (active_size && p.size_owner.load(Ordering::Acquire) != client.id)
+                    || p.suspended_flag.load(Ordering::Acquire)
+                {
                     self.with_awake_input_pane(client.id, pane, |p, st| {
                         self.used_by(client, st);
                         if !data.is_empty() {
@@ -869,6 +869,10 @@ impl Daemon {
                 } else {
                     p.merge_pending_meta(meta);
                     if let Some(mut st) = p.state.try_lock() {
+                        if st.is_hidden() {
+                            let _ = p.take_pending_meta();
+                            return Err(format!("no such pane: {pane}"));
+                        }
                         self.flush_pending_meta(&p, &mut st);
                         let needs_wake = matches!(st.suspend, suspend::SuspendState::Suspended(_));
                         drop(st);
@@ -884,8 +888,13 @@ impl Daemon {
                                 pane_ref.meta_flush_queued.store(false, Ordering::Release);
                                 let needs_wake = {
                                     let mut st = pane_ref.state.lock();
-                                    daemon.flush_pending_meta(&pane_ref, &mut st);
-                                    matches!(st.suspend, suspend::SuspendState::Suspended(_))
+                                    if st.is_hidden() {
+                                        let _ = pane_ref.take_pending_meta();
+                                        false
+                                    } else {
+                                        daemon.flush_pending_meta(&pane_ref, &mut st);
+                                        matches!(st.suspend, suspend::SuspendState::Suspended(_))
+                                    }
                                 };
                                 if needs_wake {
                                     daemon.wake_pane(&pane_ref);
@@ -1050,7 +1059,7 @@ impl Daemon {
             }
             Request::Unsubscribe { pane } => {
                 client.remove_pane(pane);
-                self.with_awake_pane(pane, |p, st| {
+                self.with_pane(pane, |p, st| {
                     self.flush_pending_meta(p, st);
                     st.subscribers.remove(&client.id);
                     // Not shown here any more: its size goes to a client still showing it.
@@ -1709,33 +1718,27 @@ impl Daemon {
                 prompt,
                 allow,
             } => {
-                let mut answered = false;
-                let mut attached = false;
-                let p = self
-                    .pane(pane)
-                    .ok_or_else(|| format!("no such pane: {pane}"))?;
-                self.wake_pane(&p);
-                self.update_agent(pane, |st| {
-                    if st
-                        .terminal_attachment
-                        .is_some_and(|(owner, _)| owner != client.id)
-                    {
-                        attached = true;
-                        return Vec::new();
-                    }
-                    if let Some(keys) = st.agent.answer_permission(prompt, allow) {
+                self.update_awake_agent(
+                    client.id,
+                    pane,
+                    |st| {
+                        if st.agent.permission_prompt() != Some(prompt) {
+                            return Err("that permission prompt is no longer showing".into());
+                        }
+                        Ok(())
+                    },
+                    |p, st| {
+                        let keys = st
+                            .agent
+                            .answer_permission(prompt, allow)
+                            .ok_or_else(|| {
+                                "that permission prompt is no longer showing".to_owned()
+                            })?;
                         self.used_by(client, st);
                         p.write(keys.to_vec());
-                        answered = true;
-                    }
-                    Vec::new()
-                });
-                if attached {
-                    return Err("pane input belongs to an attached terminal".into());
-                }
-                if !answered {
-                    return Err("that permission prompt is no longer showing".into());
-                }
+                        Ok(Vec::new())
+                    },
+                )?;
                 self.pane_read(pane);
                 Ok(Response::Ok)
             }
@@ -1744,76 +1747,59 @@ impl Daemon {
                 prompt,
                 action,
             } => {
-                let p = self
-                    .pane(pane)
-                    .ok_or_else(|| format!("no such pane: {pane}"))?;
-                self.wake_pane(&p);
-                let mut outcome: Result<(), &'static str> =
-                    Err("that permission prompt is no longer showing");
-                self.update_agent(pane, |st| {
-                    if st
-                        .terminal_attachment
-                        .is_some_and(|(owner, _)| owner != client.id)
-                    {
-                        outcome = Err("pane input belongs to an attached terminal");
-                        return Vec::new();
-                    }
-                    let screen = st.term.screen_text();
-                    match st.agent.answer_permission_with(prompt, &action, &screen, |text| {
-                        st.term.paste(text)
-                    }) {
-                        Ok(keys) => {
-                            self.used_by(client, st);
-                            p.write(keys);
-                            outcome = Ok(());
+                self.update_awake_agent(
+                    client.id,
+                    pane,
+                    |st| {
+                        if st.agent.permission_prompt() != Some(prompt) {
+                            return Err("that permission prompt is no longer showing".into());
                         }
-                        Err(err) => {
-                            outcome = Err(err);
-                        }
-                    }
-                    Vec::new()
-                });
-                outcome.map_err(str::to_owned)?;
+                        Ok(())
+                    },
+                    |p, st| {
+                        let screen = st.term.screen_text();
+                        let keys = st
+                            .agent
+                            .answer_permission_with(prompt, &action, &screen, |text| {
+                                st.term.paste(text)
+                            })
+                            .map_err(str::to_owned)?;
+                        self.used_by(client, st);
+                        p.write(keys);
+                        Ok(Vec::new())
+                    },
+                )?;
                 self.pane_read(pane);
                 Ok(Response::Ok)
             }
             Request::InterruptAgent { pane } => {
-                let p = self
-                    .pane(pane)
-                    .ok_or_else(|| format!("no such pane: {pane}"))?;
-                self.wake_pane(&p);
                 let defs = self.agent_defs.read().clone();
-                let mut dead = false;
-                let mut attached = false;
-                let mut interrupted = false;
-                self.update_agent(pane, |st| {
-                    if !st.info.alive {
-                        dead = true;
-                        return Vec::new();
-                    }
-                    if st
-                        .terminal_attachment
-                        .is_some_and(|(owner, _)| owner != client.id)
-                    {
-                        attached = true;
-                        return Vec::new();
-                    }
-                    if let Some(keys) = st.agent.interrupt_working(&defs) {
+                self.update_awake_agent(
+                    client.id,
+                    pane,
+                    |st| {
+                        if !st.info.alive {
+                            return Err("pane is no longer running".into());
+                        }
+                        if st
+                            .agent
+                            .state()
+                            .is_none_or(|a| a.status != AgentStatus::Working)
+                        {
+                            return Err("no working agent in pane".into());
+                        }
+                        Ok(())
+                    },
+                    |p, st| {
+                        let keys = st
+                            .agent
+                            .interrupt_working(&defs)
+                            .ok_or_else(|| "no working agent in pane".to_owned())?;
                         self.used_by(client, st);
                         p.write(keys.to_vec());
-                        interrupted = true;
-                    }
-                    Vec::new()
-                });
-                if dead {
-                    return Err("pane is no longer running".into());
-                }
-                if attached {
-                    return Err("pane input belongs to an attached terminal".into());
-                }
-                if !interrupted {
-                    return Err("no working agent in pane".into());
-                }
+                        Ok(Vec::new())
+                    },
+                )?;
                 self.pane_read(pane);
                 Ok(Response::Ok)
             }

@@ -359,6 +359,8 @@ impl Daemon {
                 size.rows
             );
         }
+        st.note_activity();
+        st.cancel_suspending();
         st.term.resize(size);
         st.info.size = size;
         st.ring.push_resize(size);

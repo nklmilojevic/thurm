@@ -96,7 +96,9 @@ impl Daemon {
                         }
                         continue;
                     }
-                    if matches!(st.suspend, suspend::SuspendState::Active)
+                    if (matches!(st.suspend, suspend::SuspendState::Active)
+                        || (matches!(st.suspend, suspend::SuspendState::Suspended(_))
+                            && st.term.scrollback_rows() > 0))
                         && st.term.last_output.elapsed() >= Duration::from_millis(250)
                     {
                         let act = st.term.compression_activity();
@@ -437,6 +439,8 @@ impl Daemon {
                 st.pending_input = Some((Instant::now() + Duration::from_secs(1), input));
             } else {
                 self.resume_tickets.lock().retain(|t| t.pane != pane.id);
+                st.note_activity();
+                st.cancel_suspending();
                 st.term
                     .print("\r\n[automatic resume skipped: the terminal was busy]\r\n");
                 st.invalidate_ring();

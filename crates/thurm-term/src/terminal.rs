@@ -559,6 +559,11 @@ pub struct Terminal {
     scroll_hint_seq: u64,
     /// Active keyboard Copy Mode session, if entered.
     copy_mode: Option<CopyModeSession>,
+    /// Latched when `\x1b[3J` (ED 3) or `\x1bc` (RIS) is processed via PTY output or reset.
+    scrollback_cleared: bool,
+    /// True after `discard_scrollback` while primary row 0 could still be the intact soft-wrap
+    /// continuation of the last discarded scrollback row.
+    scrollback_join_intact: bool,
     #[cfg(test)]
     modify_other_keys_probes: usize,
 }
@@ -821,6 +826,7 @@ const SCROLLBACK_SNAP_HEADER_LEN: usize = 11;
 pub struct ScrollbackSnapshot {
     rows: Vec<AttachRow>,
     clustered: bool,
+    ended_non_output: bool,
     cols: u16,
     screen_rows: u16,
 }
@@ -835,9 +841,22 @@ impl ScrollbackSnapshot {
     /// Pure CPU/string formatting with no [`Terminal`] or `pane.state` references.
     pub fn serialize(self) -> Vec<u8> {
         let last_wrapped = self.rows.last().is_some_and(|r| r.row.wrapped);
+        let last_ended_leading_spacer = self.rows.last().is_some_and(|r| {
+            r.row.wrapped
+                && r.row
+                    .cells
+                    .last()
+                    .is_some_and(|c| c.wide == Width::LeadingSpacer)
+        });
+        let flags = u8::from(last_wrapped)
+            | (u8::from(last_ended_leading_spacer) << 1)
+            | (u8::from(self.clustered) << 2);
         let mut body = String::new();
         let mut sgr = SgrState::default();
         format_attach_rows_into(self.rows, self.clustered, true, &mut sgr, &mut body);
+        if self.ended_non_output {
+            body.push_str(&format!("\x1b]133;C;{}\x07", crate::osc::REPLAY_MARK));
+        }
         body.push_str("\x1b[0m");
 
         let mut out = Vec::with_capacity(SCROLLBACK_SNAP_HEADER_LEN + body.len());
@@ -845,7 +864,7 @@ impl ScrollbackSnapshot {
         out.extend_from_slice(&SCROLLBACK_SNAP_VERSION.to_le_bytes());
         out.extend_from_slice(&self.cols.to_le_bytes());
         out.extend_from_slice(&self.screen_rows.to_le_bytes());
-        out.push(u8::from(last_wrapped));
+        out.push(flags);
         out.extend_from_slice(body.as_bytes());
         out
     }
@@ -854,13 +873,31 @@ impl ScrollbackSnapshot {
 fn format_styled_row(row: &Row, sgr: &mut SgrState) -> String {
     let wrapped = row.wrapped;
     let mut text = String::new();
+    let mut active_link: Option<&str> = None;
     for c in &row.cells[..exported_cells(row)] {
         if c.is_spacer() {
             continue;
         }
+        let link = c.link.as_deref();
+        if link != active_link {
+            match link {
+                Some(uri) => {
+                    let clean: String = uri
+                        .chars()
+                        .filter(|&ch| !ch.is_control() && ch != '\x1b' && ch != '\x07')
+                        .collect();
+                    text.push_str(&format!("\x1b]8;;{clean}\x07"));
+                }
+                None => text.push_str("\x1b]8;;\x07"),
+            }
+            active_link = link;
+        }
         sgr.transition(&c.pen, &mut text);
         text.push(c.ch);
         text.extend(c.zw.iter());
+    }
+    if active_link.is_some() {
+        text.push_str("\x1b]8;;\x07");
     }
     if !wrapped && sgr.has_bg() {
         // Don't let a background color bleed into the next line on replay.
@@ -925,6 +962,8 @@ impl Terminal {
             scroll_hint: None,
             scroll_hint_seq: 0,
             copy_mode: None,
+            scrollback_cleared: false,
+            scrollback_join_intact: false,
             #[cfg(test)]
             modify_other_keys_probes: 0,
             cfg,
@@ -1041,6 +1080,21 @@ impl Terminal {
         self.generation
     }
 
+    /// Takes and clears the latched scrollback-clear flag (`\x1b[3J` or `\x1bc`).
+    pub fn take_scrollback_cleared(&mut self) -> bool {
+        std::mem::take(&mut self.scrollback_cleared)
+    }
+
+    /// Whether feeding `incoming` could initiate or continue a Kitty graphics APC sequence.
+    pub fn may_receive_kitty_apc(&self, incoming: &[u8]) -> bool {
+        self.cfg.kitty_graphics && self.filter.may_receive_kitty_apc(incoming)
+    }
+
+    /// Whether the terminal currently holds any Kitty graphics images or placements.
+    pub fn has_kitty_graphics(&self) -> bool {
+        !self.images.is_empty() || !self.vt.kitty_placements().is_empty()
+    }
+
     pub fn set_config(&mut self, cfg: EngineConfig) {
         let graphics = (cfg.kitty_graphics, cfg.image_memory);
         let changed = graphics != (self.cfg.kitty_graphics, self.cfg.image_memory);
@@ -1118,6 +1172,7 @@ impl Terminal {
             self.last_output = Instant::now();
         }
         self.generation += 1;
+        let was_alt = self.is_alt_screen();
         let mut chunks = Vec::new();
         self.filter.feed(bytes, &mut chunks);
         if let Some(region) = self.filter.take_scroll_region() {
@@ -1161,6 +1216,16 @@ impl Terminal {
                     }
                 }
             }
+        }
+        if self.filter.take_scrollback_cleared() {
+            self.scrollback_cleared = true;
+            self.scrollback_join_intact = false;
+        }
+        if self.filter.take_broke_scroll_boundary() && (!was_alt || !self.is_alt_screen()) {
+            self.scrollback_join_intact = false;
+        }
+        if self.cfg.scrollback == 0 || self.vt.history() >= self.cfg.scrollback.saturating_sub(1) {
+            self.scrollback_join_intact = false;
         }
         // Resolved once the whole feed is written: a restored mode's value is known then.
         if let Some(change) = self.filter.take_mouse_format() {
@@ -1319,6 +1384,7 @@ impl Terminal {
         if size == self.size {
             return;
         }
+        self.scrollback_join_intact = false;
         self.size = size;
         self.scroll_hint = None;
         let cols = size.cols.max(2);
@@ -3013,6 +3079,8 @@ impl Terminal {
         self.prompt_start = None;
         self.input_start = None;
         self.at_prompt = false;
+        self.scrollback_cleared = true;
+        self.scrollback_join_intact = false;
         self.after_write();
         self.check_images();
         self.generation += 1;
@@ -3129,11 +3197,11 @@ impl Terminal {
     /// can format the replay stream without holding `pane.state`.
     /// Reads `row_count` rows starting at `start_line` (e.g. `-(history as i32)`) from the active
     /// primary grid, preserving OSC 133 semantic marks.
-    fn capture_primary_rows(&self, start_line: i32, row_count: usize) -> Vec<AttachRow> {
+    fn capture_primary_rows(&self, start_line: i32, row_count: usize) -> (Vec<AttachRow>, bool) {
         use vt::Semantic;
 
         if row_count == 0 {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         let history = self.vt.history() as i32;
         let first_screen_row = (history + start_line).max(0) as u32;
@@ -3180,15 +3248,18 @@ impl Terminal {
             }
             out.push(AttachRow { row, marks });
         }
-        out
+        (out, current != Semantic::OUTPUT)
     }
 
     /// Captures primary scrollback rows (`0..history`) for off-lock compression and encrypted
     /// suspension without altering live terminal state. Returns `None` if scrollback has fewer
-    /// than `min_rows` lines or if Kitty graphics are present on the terminal.
+    /// than `min_rows` lines, if Copy Mode is active, or if Kitty graphics are present.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_scrollback_snapshot(&mut self, min_rows: usize) -> Option<ScrollbackSnapshot> {
-        if !self.images.is_empty() || !self.vt.kitty_placements().is_empty() {
+        if self.copy_mode.is_some()
+            || !self.images.is_empty()
+            || !self.vt.kitty_placements().is_empty()
+        {
             return None;
         }
         let alt = self.is_alt_screen();
@@ -3203,7 +3274,7 @@ impl Terminal {
             self.collect_events();
             return None;
         }
-        let rows = self.capture_primary_rows(-(history as i32), history);
+        let (rows, ended_non_output) = self.capture_primary_rows(-(history as i32), history);
         let clustered = self.vt.mode(vt::mode(2027, false));
         if alt {
             self.vt.write(b"\x1b[?47h");
@@ -3212,6 +3283,7 @@ impl Terminal {
         Some(ScrollbackSnapshot {
             rows,
             clustered,
+            ended_non_output,
             cols: self.cols as u16,
             screen_rows: self.rows as u16,
         })
@@ -3235,6 +3307,7 @@ impl Terminal {
         self.copy_mode = None;
         self.frame_rows.clear();
         self.frame_rows.shrink_to_fit();
+        self.scrollback_join_intact = true;
         self.generation += 1;
         self.last_output = saved_last_output;
     }
@@ -3268,10 +3341,15 @@ impl Terminal {
         let suspend_cols = u16::from_le_bytes([data[6], data[7]]).clamp(2, 2000);
         let suspend_rows = u16::from_le_bytes([data[8], data[9]]).clamp(1, 1000);
         let last_wrapped = data[10] & 1 != 0;
+        let last_ended_leading_spacer = data[10] & 2 != 0;
+        let snap_clustered = data[10] & 4 != 0;
         let vt_bytes = &data[SCROLLBACK_SNAP_HEADER_LEN..];
 
         let saved_last_output = self.last_output;
         let saved_pwd = self.vt.pwd();
+        let saved_mode_2031 = self.vt.mode(vt::mode(2031, false));
+        let saved_mode_2027 = self.vt.mode(vt::mode(2027, false));
+        let saved_mode_2026 = self.vt.mode(M_SYNC);
         let saved_events = std::mem::take(&mut self.events);
         let saved_filter = std::mem::take(&mut self.filter);
         let saved_osc = std::mem::take(&mut self.osc);
@@ -3292,10 +3370,23 @@ impl Terminal {
         let saved_title = self.title.clone();
         let saved_titles = std::mem::take(&mut self.titles);
 
-        let live_bytes = self.capture_attach_snapshot().serialize();
-
+        let live_snap = self.capture_attach_snapshot();
+        let live_row0 = live_snap.primary_rows.first();
+        let live_row0_empty =
+            live_row0.is_none_or(|r| !r.row.wrapped && exported_cells(&r.row) == 0);
+        let live_row0_starts_wide = live_row0
+            .and_then(|r| r.row.cells.first())
+            .is_some_and(|c| c.wide == Width::Wide);
         let target_cols = self.size.cols.max(2);
         let target_rows = self.size.rows.max(1);
+        let size_changed = (suspend_cols, suspend_rows) != (target_cols, target_rows);
+        let need_join_break = last_wrapped
+            && (size_changed
+                || !self.scrollback_join_intact
+                || live_row0_empty
+                || (last_ended_leading_spacer && !live_row0_starts_wide));
+        let live_bytes = live_snap.serialize();
+
         let mut new_vt = Vt::new(suspend_cols, suspend_rows, self.cfg.scrollback);
         new_vt.resize(
             suspend_cols,
@@ -3317,8 +3408,11 @@ impl Terminal {
         self.at_prompt = false;
         self.alt_screen = false;
 
+        if snap_clustered {
+            self.vt.write(b"\x1b[?2027h");
+        }
         self.advance(vt_bytes);
-        if (suspend_cols, suspend_rows) != (target_cols, target_rows) {
+        if size_changed {
             self.vt.resize(
                 target_cols,
                 target_rows,
@@ -3327,9 +3421,13 @@ impl Terminal {
             );
             self.cols = target_cols as usize;
             self.rows = target_rows as usize;
-            if last_wrapped {
-                self.advance(b"\r\n");
-            }
+        }
+        if need_join_break {
+            self.advance(b"\r\n");
+        }
+        if saved_mode_2027 != snap_clustered {
+            self.vt
+                .write(if saved_mode_2027 { b"\x1b[?2027h" } else { b"\x1b[?2027l" });
         }
         self.advance(&live_bytes);
 
@@ -3345,7 +3443,6 @@ impl Terminal {
         self.modify_other_keys_2 = saved_modify_other_keys_2;
         self.modify_other_keys_dirty = saved_modify_other_keys_dirty;
         self.esc_tail = saved_esc_tail;
-        self.sync_since = saved_sync_since;
         self.resize_hold = saved_resize_hold;
         self.resize_redraw_ready = saved_resize_redraw_ready;
         self.focused = saved_focused;
@@ -3364,8 +3461,26 @@ impl Terminal {
         if saved_modify_other_keys_2 {
             self.vt.write(b"\x1b[>4;2m");
         }
+        if saved_mode_2031 {
+            self.vt.write(b"\x1b[?2031h");
+        }
+        if saved_mode_2027 {
+            self.vt.write(b"\x1b[?2027h");
+        }
+        if saved_mode_2026 {
+            self.vt.write(b"\x1b[?2026h");
+        }
+        self.sync_since = if self.vt.mode(M_SYNC) {
+            saved_sync_since
+        } else {
+            None
+        };
         let _ = std::mem::take(self.vt.effects());
 
+        self.scrollback_cleared = false;
+        self.scrollback_join_intact = false;
+        let _ = self.filter.take_scrollback_cleared();
+        let _ = self.filter.take_broke_scroll_boundary();
         self.render = vt::Render::new();
         self.frame_rows.clear();
         self.alt_screen = self.vt.is_alt_screen();
@@ -3387,7 +3502,7 @@ impl Terminal {
         let screen = self.rows;
         let total_rows = history + screen;
         let top = -(history as i32);
-        let primary_rows = self.capture_primary_rows(top, total_rows);
+        let (primary_rows, _) = self.capture_primary_rows(top, total_rows);
         let clustered = self.vt.mode(vt::mode(2027, false));
         let on_screen = |row: usize| (row >= history && row - history < screen).then(|| row - history);
         let prompt = Self::tracked_row(&self.prompt_start)

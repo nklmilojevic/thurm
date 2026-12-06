@@ -3557,6 +3557,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
         }
         let attachment_owner = Arc::new(AtomicU64::new(0));
         let size_owner = Arc::new(AtomicU64::new(0));
+        let suspended_flag = Arc::new(AtomicBool::new(false));
         let pane = Arc::new(Pane {
             id: 9100,
             agent_stream: Mutex::new(None),
@@ -3569,6 +3570,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
             attachment_owner: attachment_owner.clone(),
             size_owner: size_owner.clone(),
             typed_flag: AtomicBool::new(false),
+            suspended_flag: suspended_flag.clone(),
             pending_meta: Mutex::new(None),
             meta_flush_queued: AtomicBool::new(false),
             pipe: Arc::new(ReadAhead::default()),
@@ -3624,6 +3626,9 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 last_activity: Instant::now(),
                 suspend_epoch: 0,
                 suspend: suspend::SuspendState::Active,
+                suspended_flag,
+                suspend_failures: 0,
+                suspend_retry_after: None,
             }),
         });
         (pane, read_end, write_end)
@@ -4036,6 +4041,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
     let pane_id = 9101;
     let attachment_owner = Arc::new(AtomicU64::new(0));
     let size_owner = Arc::new(AtomicU64::new(0));
+    let suspended_flag = Arc::new(AtomicBool::new(false));
     let info = PaneInfo {
         id: pane_id,
         alive: true,
@@ -4054,6 +4060,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
         attachment_owner: attachment_owner.clone(),
         size_owner: size_owner.clone(),
         typed_flag: AtomicBool::new(false),
+        suspended_flag: suspended_flag.clone(),
         pending_meta: Mutex::new(None),
         meta_flush_queued: AtomicBool::new(false),
         pipe: Arc::new(ReadAhead::default()),
@@ -4109,6 +4116,9 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             last_activity: Instant::now(),
             suspend_epoch: 0,
             suspend: suspend::SuspendState::Active,
+            suspended_flag,
+            suspend_failures: 0,
+            suspend_retry_after: None,
         }),
     });
     daemon.panes.lock().insert(pane_id, pane.clone());
@@ -10593,6 +10603,499 @@ fn idle_suspend_disabled_zero_undo_restore_concurrent_wake_and_handoff() {
     assert!(daemon.suspended_file_of(p).is_none());
     assert!(!seal2.exists());
     assert!(pane.state.lock().term.scrollback_rows() >= 70);
+
+    daemon.close_pane(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_suspend_mid_suspending_resize_invalidates_job_and_preserves_resized_state() {
+    let dir = test_dir("idle-suspend-resize-race");
+    let mut cfg = Config::default();
+    cfg.session.idle_suspend_secs = 60;
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    let p = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 40,
+                    rows: 8,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(p).unwrap();
+    let mut lines = String::new();
+    for i in 0..60 {
+        lines.push_str(&format!("resize-line-{i:03}\r\n"));
+    }
+    daemon.parse_output(&pane, lines.as_bytes(), None);
+    daemon.backdate_pane_activity(p, Duration::from_secs(120));
+
+    let job = daemon
+        .prepare_idle_suspend_job(&pane, 60, suspend::MIN_SUSPEND_SCROLLBACK_ROWS)
+        .expect("eligible job");
+
+    // Concurrent resize mutates st.term while Suspending (even if another client holds no wake).
+    let resized_to = PaneSize {
+        cols: 60,
+        rows: 12,
+        cell_width: 8,
+        cell_height: 16,
+    };
+    daemon
+        .dispatch(
+            &client,
+            Request::Resize {
+                pane: p,
+                size: resized_to,
+            },
+        )
+        .unwrap();
+
+    // Now the in-flight job completes: must abort commit via term_generation/epoch check and unlink temp file.
+    daemon.run_idle_suspend_job(job);
+    assert!(daemon.suspended_file_of(p).is_none());
+    {
+        let st = pane.state.lock();
+        assert_eq!(st.info.size, resized_to);
+        assert_eq!(st.term.size(), resized_to);
+        assert!(st.term.scrollback_rows() > 0);
+    }
+    let suspend_dir = dir.join("state").join("suspend");
+    if suspend_dir.exists() {
+        assert_eq!(std::fs::read_dir(&suspend_dir).unwrap().count(), 0);
+    }
+
+    daemon.close_pane(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_suspend_ed3_and_ris_while_parked_never_resurrect_cleared_scrollback_and_input_wakes_first() {
+    let dir = test_dir("idle-suspend-ed3-ris");
+    let mut cfg = Config::default();
+    cfg.session.idle_suspend_secs = 60;
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    let p = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 50,
+                    rows: 8,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(p).unwrap();
+
+    let mut old_data = String::new();
+    for i in 0..80 {
+        old_data.push_str(&format!("secret-old-history-{i:03}\r\n"));
+    }
+    daemon.parse_output(&pane, old_data.as_bytes(), None);
+    daemon.backdate_pane_activity(p, Duration::from_secs(120));
+    daemon.park_idle_panes_now();
+    let seal1 = daemon.suspended_file_of(p).expect("parked before ED 3");
+    assert!(seal1.exists());
+
+    // PTY emits split `\x1b[3` + `J` while parked -> immediately clears suspension & unlinks file.
+    daemon.parse_output(&pane, b"before-ed3\x1b[3", None);
+    assert!(daemon.suspended_file_of(p).is_some());
+    daemon.parse_output(&pane, b"Jafter-ed3\r\n", None);
+    assert!(daemon.suspended_file_of(p).is_none());
+    assert!(!seal1.exists(), "ED 3 while parked must unlink sealed file");
+
+    let cap1 = match daemon
+        .dispatch(
+            &client,
+            Request::Capture {
+                pane: p,
+                opts: thurm_proto::CaptureOpts {
+                    lines: None,
+                    scrollback: true,
+                    ansi: false,
+                },
+            },
+        )
+        .unwrap()
+    {
+        Response::Text(t) => t,
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert!(
+        !cap1.contains("secret-old-history-000"),
+        "ED 3 cleared scrollback must NEVER resurrect: {cap1}"
+    );
+    assert!(cap1.contains("after-ed3"), "{cap1}");
+
+    // Populate again, park, and test split RIS (`\x1b` + `c`).
+    let mut more = String::new();
+    for i in 0..80 {
+        more.push_str(&format!("pre-ris-history-{i:03}\r\n"));
+    }
+    daemon.parse_output(&pane, more.as_bytes(), None);
+    daemon.backdate_pane_activity(p, Duration::from_secs(120));
+    daemon.park_idle_panes_now();
+    let seal2 = daemon.suspended_file_of(p).expect("parked before RIS");
+
+    daemon.parse_output(&pane, b"\x1b", None);
+    assert!(daemon.suspended_file_of(p).is_some());
+    daemon.parse_output(&pane, b"cpost-ris\r\n", None);
+    assert!(daemon.suspended_file_of(p).is_none());
+    assert!(!seal2.exists(), "RIS while parked must unlink sealed file");
+
+    let cap2 = daemon
+        .capture_pane(
+            p,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(!cap2.contains("pre-ris-history-000"), "{cap2}");
+    assert!(cap2.contains("post-ris"), "{cap2}");
+
+    // Re-populate, park, and verify Request::Input on non-active-size client sees suspended_flag
+    // and wakes cleanly before writing PTY input.
+    daemon.parse_output(&pane, more.as_bytes(), None);
+    daemon.backdate_pane_activity(p, Duration::from_secs(120));
+    daemon.park_idle_panes_now();
+    assert!(pane.suspended_flag.load(Ordering::Acquire));
+    daemon
+        .dispatch(
+            &client,
+            Request::Input {
+                pane: p,
+                data: b"echo ok\r".to_vec(),
+            },
+        )
+        .unwrap();
+    assert!(!pane.suspended_flag.load(Ordering::Acquire));
+    assert!(daemon.suspended_file_of(p).is_none());
+
+    daemon.close_pane(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_suspend_kitty_graphics_while_parked_wakes_and_preserves_image() {
+    let dir = test_dir("idle-suspend-kitty-wake");
+    let mut cfg = Config::default();
+    cfg.session.idle_suspend_secs = 60;
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let p = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 50,
+                    rows: 8,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(p).unwrap();
+    let mut lines = String::new();
+    for i in 0..70 {
+        lines.push_str(&format!("before-img-{i:03}\r\n"));
+    }
+    daemon.parse_output(&pane, lines.as_bytes(), None);
+    daemon.backdate_pane_activity(p, Duration::from_secs(120));
+    daemon.park_idle_panes_now();
+    let seal = daemon.suspended_file_of(p).expect("parked");
+
+    // Split Kitty APC transmission across two parse_output calls while parked:
+    // pane must wake BEFORE VT ingests the image so neither image nor scrollback is lost.
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0u8, 255, 0]);
+    let seq = format!("\x1b_Ga=T,f=24,s=1,v=1,i=42;{b64}\x1b\\");
+    daemon.parse_output(&pane, &seq.as_bytes()[..3], None);
+    daemon.parse_output(&pane, &seq.as_bytes()[3..], None);
+
+    assert!(daemon.suspended_file_of(p).is_none());
+    assert!(!seal.exists());
+    let st = pane.state.lock();
+    assert!(st.term.has_kitty_graphics(), "live kitty image must be preserved");
+    assert!(st.term.scrollback_rows() >= 60, "scrollback must also be restored");
+    drop(st);
+
+    daemon.close_pane(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_suspend_seal_failure_exponential_backoff_and_reset_paths() {
+    let dir = test_dir("idle-suspend-backoff");
+    let mut cfg = Config::default();
+    cfg.session.idle_suspend_secs = 60;
+    let daemon = Daemon::new(
+        cfg.clone(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let p = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 50,
+                    rows: 8,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(p).unwrap();
+    let mut lines = String::new();
+    for i in 0..70 {
+        lines.push_str(&format!("backoff-line-{i:03}\r\n"));
+    }
+    daemon.parse_output(&pane, lines.as_bytes(), None);
+    daemon.backdate_pane_activity(p, Duration::from_secs(120));
+
+    // Replace `<state>/suspend` with a regular file so SealStore::seal fails persistently.
+    let suspend_path = dir.join("state").join("suspend");
+    let _ = std::fs::remove_dir_all(&suspend_path);
+    std::fs::write(&suspend_path, b"not-a-directory").unwrap();
+
+    // 1st failure -> 60s backoff
+    daemon.park_idle_panes_now();
+    {
+        let mut st = pane.state.lock();
+        assert_eq!(st.suspend_failures, 1);
+        let retry = st.suspend_retry_after.expect("retry_after set");
+        assert!(retry > Instant::now() + Duration::from_secs(30));
+        // Repeated scan is throttled immediately without spawning seal work.
+        drop(st);
+        assert!(
+            daemon
+                .prepare_idle_suspend_job(&pane, 60, suspend::MIN_SUSPEND_SCROLLBACK_ROWS)
+                .is_none()
+        );
+        // Simulate retry window expiring -> 2nd failure doubles backoff (>= 110s).
+        st = pane.state.lock();
+        st.suspend_retry_after = Some(Instant::now() - Duration::from_secs(1));
+    }
+    daemon.park_idle_panes_now();
+    {
+        let st = pane.state.lock();
+        assert_eq!(st.suspend_failures, 2);
+        let retry = st.suspend_retry_after.unwrap();
+        assert!(retry > Instant::now() + Duration::from_secs(90));
+    }
+
+    // Config reload clears backoff state; removing blocker lets parking succeed once eligible.
+    std::fs::remove_file(&suspend_path).unwrap();
+    daemon.apply_config(cfg);
+    {
+        let st = pane.state.lock();
+        assert_eq!(st.suspend_failures, 0);
+        assert!(st.suspend_retry_after.is_none());
+    }
+    daemon.park_idle_panes_now();
+    assert!(daemon.suspended_file_of(p).is_some());
+
+    daemon.close_pane(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_suspend_explain_wakes_and_upgrade_quarantine_drain_unlinks_sealed_files() {
+    let dir = test_dir("idle-suspend-explain-undo-drain");
+    let mut cfg = Config::default();
+    cfg.session.idle_suspend_secs = 60;
+    let daemon = Daemon::new(
+        cfg.clone(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    let p = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 50,
+                    rows: 8,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(p).unwrap();
+
+    let mut lines = String::new();
+    for i in 0..70 {
+        lines.push_str(&format!("hist-{i:03}\r\n"));
+    }
+    lines.push_str("\x1b]133;A\x07$ \x1b]133;B\x07false\r\n\x1b]133;C\x07\x1b]133;D;1\x07");
+    daemon.parse_output(&pane, lines.as_bytes(), None);
+    daemon.backdate_pane_activity(p, Duration::from_secs(120));
+    daemon.park_idle_panes_now();
+    let seal1 = daemon.suspended_file_of(p).expect("parked");
+
+    // Disabled AI explain does NOT wake a parked pane.
+    assert!(daemon.explain(p).is_err());
+    assert!(daemon.suspended_file_of(p).is_some());
+    assert!(seal1.exists());
+
+    // Enabled AI explain DOES wake before inspecting last_command.
+    let mut ai_cfg = cfg;
+    ai_cfg.ai.enabled = true;
+    ai_cfg.ai.explain = true;
+    daemon.apply_config(ai_cfg);
+    let _ = daemon.explain(p);
+    assert!(daemon.suspended_file_of(p).is_none());
+    assert!(!seal1.exists());
+
+    // Park again, quarantine for undo, and verify drain_and_reap_undo_quarantine_for_upgrade unlinks.
+    daemon.backdate_pane_activity(p, Duration::from_secs(120));
+    daemon.park_idle_panes_now();
+    let seal2 = daemon.suspended_file_of(p).expect("re-parked");
+    daemon
+        .quarantine_panes_at(&client, vec![p], 30, Instant::now())
+        .unwrap();
+    assert!(seal2.exists());
+    daemon.drain_and_reap_undo_quarantine_for_upgrade();
+    assert!(!seal2.exists(), "upgrade quarantine drain must unlink sealed files");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn idle_suspend_unsubscribe_and_rejected_agent_calls_do_not_wake_or_prevent_delta_compression() {
+    let dir = test_dir("idle-suspend-p2");
+    let mut cfg = Config::default();
+    cfg.session.idle_suspend_secs = 60;
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    let p = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 50,
+                    rows: 8,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(p).unwrap();
+
+    // Unsubscribe on a non-subscribed / parked pane keeps it parked.
+    let mut lines = String::new();
+    for i in 0..80 {
+        lines.push_str(&format!("p2-line-{i:03}\r\n"));
+    }
+    daemon.parse_output(&pane, lines.as_bytes(), None);
+    daemon.backdate_pane_activity(p, Duration::from_secs(120));
+    daemon.park_idle_panes_now();
+    let seal = daemon.suspended_file_of(p).expect("parked");
+
+    daemon
+        .dispatch(&client, Request::Unsubscribe { pane: p })
+        .unwrap();
+    assert!(daemon.suspended_file_of(p).is_some());
+    assert!(seal.exists());
+
+    // Actionless permission/interrupt requests on a parked pane fail without waking it.
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::AnswerPermission {
+                    pane: p,
+                    prompt: 42,
+                    allow: true,
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &client,
+                Request::AnswerPermissionWith {
+                    pane: p,
+                    prompt: 42,
+                    action: thurm_proto::PermissionAction::AllowOnce,
+                },
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(&client, Request::InterruptAgent { pane: p })
+            .is_err()
+    );
+    assert!(daemon.suspended_file_of(p).is_some());
+    assert!(seal.exists());
+
+    // Live delta while parked still allows incremental compression on VT, and waking resets compress_done.
+    let mut delta = String::new();
+    for j in 0..4000 {
+        delta.push_str(&format!("live-delta-{j:04}\r\n"));
+    }
+    daemon.parse_output(&pane, delta.as_bytes(), None);
+    assert!(daemon.suspended_file_of(p).is_some());
+    {
+        let mut st = pane.state.lock();
+        assert!(st.term.scrollback_rows() > 0);
+        let _ = st.term.compress_incremental();
+    }
+    daemon.wake_pane(&pane);
+    assert!(daemon.suspended_file_of(p).is_none());
+    assert!(!pane.state.lock().compress_done);
 
     daemon.close_pane(p);
     let _ = std::fs::remove_dir_all(&dir);

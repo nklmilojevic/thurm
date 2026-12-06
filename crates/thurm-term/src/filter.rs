@@ -227,6 +227,11 @@ pub struct StreamFilter {
     /// A chunked file / shared memory transmission is being taken out: its continuation
     /// chunks are too.
     media_more: bool,
+    /// True if `\x1b[3J` (ED 3) or `\x1bc` (RIS) was seen since the last check.
+    scrollback_cleared: bool,
+    /// True if an erase-display / cursor-home / scroll / RIS sequence likely invalidated the
+    /// primary active row 0 boundary since the last check.
+    broke_scroll_boundary: bool,
     /// Longest `buf` an intercepted OSC body reached (see [`StreamFilter::osc_append`]).
     #[cfg(test)]
     osc_peak: usize,
@@ -250,6 +255,8 @@ impl StreamFilter {
             mouse_format: None,
             all_apc: false,
             media_more: false,
+            scrollback_cleared: false,
+            broke_scroll_boundary: false,
             #[cfg(test)]
             osc_peak: 0,
         }
@@ -298,6 +305,32 @@ impl StreamFilter {
     /// libghostty-vt selects a format as its mode is set or reset, and doesn't say which.
     pub fn take_mouse_format(&mut self) -> Option<FormatChange> {
         self.mouse_format.take()
+    }
+
+    /// Whether `\x1b[3J` (ED 3) or `\x1bc` (RIS) was processed since the last call.
+    pub fn take_scrollback_cleared(&mut self) -> bool {
+        std::mem::take(&mut self.scrollback_cleared)
+    }
+
+    /// Whether a screen-clearing / cursor-repositioning / scroll / RIS sequence was processed
+    /// since the last call.
+    pub fn take_broke_scroll_boundary(&mut self) -> bool {
+        std::mem::take(&mut self.broke_scroll_boundary)
+    }
+
+    /// Whether feeding `incoming` could begin or continue a Kitty graphics APC (`\x1b_G...`).
+    pub fn may_receive_kitty_apc(&self, incoming: &[u8]) -> bool {
+        match self.state {
+            State::Esc => incoming.starts_with(b"_G"),
+            State::ApcCtl => {
+                self.buf.starts_with(b"G") || (self.buf.is_empty() && incoming.starts_with(b"G"))
+            }
+            State::Apc | State::ApcEsc => self.buf.starts_with(b"G"),
+            State::Ground | State::Csi | State::OscPass | State::ApcPass => {
+                incoming.windows(3).any(|w| w == b"\x1b_G")
+            }
+            _ => false,
+        }
     }
 
     /// Split `input` into chunks, appending them to `out`.
@@ -385,6 +418,8 @@ impl StreamFilter {
                                     self.scroll_region = Some(None);
                                     self.mouse_format = Some(FormatChange::To(MouseFormat::X10));
                                     self.media_more = false;
+                                    self.scrollback_cleared = true;
+                                    self.broke_scroll_boundary = true;
                                 }
                                 _ => {}
                             }
@@ -415,8 +450,10 @@ impl StreamFilter {
                             if let Some(c) = p.format.and_then(|f| format_change(f, b)) {
                                 self.mouse_format = Some(c);
                             }
-                        } else if b == b'r' {
-                            self.scroll_region = Some(parse_decstbm(&self.csi_params));
+                        } else {
+                            let params = std::mem::take(&mut self.csi_params);
+                            self.record_plain_csi_params(b, &params);
+                            self.csi_params = params;
                         }
                         self.end_csi(b);
                         if b == 0x1b {
@@ -849,9 +886,9 @@ impl StreamFilter {
         if !(0x40..=0x7e).contains(&fin) {
             return None;
         }
-        if numeric && fin == b'r' && params_end == j {
+        if numeric && params_end == j {
             let params = &bytes[2..params_end.min(2 + MAX_CSI_PARAMS)];
-            self.scroll_region = Some(parse_decstbm(params));
+            self.record_plain_csi_params(fin, params);
         }
         if bytes[2] == b'?'
             && params_end == j
@@ -910,6 +947,28 @@ impl StreamFilter {
         self.state = if b == 0x1b { State::Esc } else { State::Ground };
     }
 
+    fn record_plain_csi_params(&mut self, fin: u8, params: &[u8]) {
+        match fin {
+            b'r' => self.scroll_region = Some(parse_decstbm(params)),
+            b'J' => {
+                if csi_has_param(params, 3) {
+                    self.scrollback_cleared = true;
+                    self.broke_scroll_boundary = true;
+                } else if params.is_empty()
+                    || csi_has_param(params, 0)
+                    || csi_has_param(params, 1)
+                    || csi_has_param(params, 2)
+                {
+                    self.broke_scroll_boundary = true;
+                }
+            }
+            b'H' | b'f' | b'S' | b'T' => {
+                self.broke_scroll_boundary = true;
+            }
+            _ => {}
+        }
+    }
+
     fn finish_osc(&mut self, out: &mut Vec<Chunk<'_>>) {
         self.state = State::Ground;
         let body = std::mem::take(&mut self.buf);
@@ -958,6 +1017,17 @@ fn find_esc(bytes: &[u8]) -> Option<usize> {
         return Some(off);
     }
     memchr::memchr(0x1b, &bytes[head..]).map(|off| off + head)
+}
+
+fn csi_has_param(params: &[u8], target: u32) -> bool {
+    !params.is_empty()
+        && params.split(|&b| b == b';').any(|p| {
+            !p.is_empty()
+                && std::str::from_utf8(p)
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    == Some(target)
+        })
 }
 
 /// DECSTBM parameters to a scroll region (`None`: the full screen).

@@ -64,6 +64,8 @@ impl Daemon {
             st.agent.prompt.interrupted();
             st.terminal_attachment = Some((client.id, original));
             st.attachment_owner_atomic.store(client.id, Ordering::Release);
+            st.note_activity();
+            st.cancel_suspending();
             st.term.resize(size);
             st.info.size = size;
             st.ring.push_resize(size);
@@ -88,6 +90,8 @@ impl Daemon {
             if let Err(e) = st.pty.resize(size) {
                 log::warn!("restore pane size after detach: {e}");
             }
+            st.note_activity();
+            st.cancel_suspending();
             st.term.resize(size);
             st.info.size = size;
             st.ring.push_resize(size);

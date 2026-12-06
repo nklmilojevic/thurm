@@ -2378,6 +2378,7 @@ pub struct Pane {
     pub(super) attachment_owner: Arc<AtomicU64>,
     pub(super) size_owner: Arc<AtomicU64>,
     pub(super) typed_flag: AtomicBool,
+    pub(super) suspended_flag: Arc<AtomicBool>,
     pub(super) pending_meta: Mutex<Option<PendingInputMeta>>,
     pub(super) meta_flush_queued: AtomicBool,
     /// Read from the PTY, not parsed yet.
@@ -2858,6 +2859,12 @@ pub struct PaneState {
     pub(super) suspend_epoch: u64,
     /// Idle scrollback suspension state (`Active`, `Suspending`, or `Suspended`).
     pub(super) suspend: suspend::SuspendState,
+    /// Atomic mirror of `matches!(suspend, SuspendState::Suspended(_))` for lock-free fast paths.
+    pub(super) suspended_flag: Arc<AtomicBool>,
+    /// Consecutive off-lock `seal()` failures since last activity/reload (for backoff).
+    pub(super) suspend_failures: u32,
+    /// Earliest instant another idle suspend attempt may be queued after failures.
+    pub(super) suspend_retry_after: Option<Instant>,
 }
 
 impl PaneState {
@@ -3885,6 +3892,9 @@ impl Daemon {
             let mut st = pane.state.lock();
             st.term.set_config(engine.clone());
             st.agent.titles = session_titles;
+            st.suspend_failures = 0;
+            st.suspend_retry_after = None;
+            st.cancel_suspending();
             if resume_changed {
                 st.resume.clear_foreground_probe();
             }
@@ -3915,6 +3925,8 @@ impl Daemon {
                 let mut st = pane.state.lock();
                 // A ticket's pane gets no other typed line: this one is the helper's.
                 st.pending_input = None;
+                st.note_activity();
+                st.cancel_suspending();
                 st.term
                     .print("\r\n[automatic resume skipped: resume settings changed]\r\n");
                 st.invalidate_ring();

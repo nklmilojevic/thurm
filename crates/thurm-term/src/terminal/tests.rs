@@ -3457,3 +3457,243 @@ fn scrollback_suspend_and_restore_preserves_soft_wrap_across_boundary() {
     assert!(t.search(Some("abcdefghijklmnopqrstuvwxyz"), SearchDirection::Backward));
     assert!(t.search(Some(long_line), SearchDirection::Backward));
 }
+
+#[test]
+fn scrollback_suspend_empty_live_row0_after_wrapped_scrollback_does_not_eat_blank_row() {
+    let mut t = term(20, 4);
+    let mut initial = String::new();
+    for i in 0..25 {
+        initial.push_str(&format!("line-{i:02}\r\n"));
+    }
+    // 20 cols wrapped onto 4 active rows: "01234567890123456789" lands on sb[-1] (wrapped = true),
+    // and active[0..3] hold "CONT", "r1", "r2", "r3".
+    initial.push_str("01234567890123456789CONT\r\nr1\r\nr2\r\nr3");
+    t.advance(initial.as_bytes());
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    // Clear active screen so active[0] is blank and active[1] has "AFTER".
+    t.advance(b"\x1b[2J\x1b[2;1HAFTER");
+    let expected_screen = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: false,
+        ansi: false,
+    });
+    t.restore_scrollback(&serialized).unwrap();
+    let full = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    let screen_now = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: false,
+        ansi: false,
+    });
+    assert_eq!(screen_now, expected_screen, "full={full:?}");
+    assert!(
+        !full.contains("01234567890123456789AFTER"),
+        "must not glue: {full:?}"
+    );
+    assert!(
+        full.contains("01234567890123456789\n\nAFTER"),
+        "must preserve blank active row 0: {full:?}"
+    );
+}
+
+#[test]
+fn scrollback_suspend_leading_spacer_followed_by_narrow_text_does_not_corrupt_history() {
+    // 5 columns: "aaa" (3) + wide "中" (2) fits on one line, wait: 4 columns -> "aaa" (3) + LeadingSpacer at col 3!
+    let mut t = term(4, 3);
+    let mut data = String::new();
+    for i in 0..20 {
+        data.push_str(&format!("{i:02}\r\n"));
+    }
+    // Ends sb[-1] with "aaa" + LeadingSpacer (wrapped = true), and wide "中" lands on active row 0.
+    data.push_str("aaa\u{4e2d}\r\nbottom");
+    t.advance(data.as_bytes());
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    // First verify intact restore keeps "aaa中" glued cleanly when wide char stays on row 0.
+    let mut intact = term(4, 3);
+    intact.advance(data.as_bytes());
+    let expected_intact = intact.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    let mut t_intact = term(4, 3);
+    t_intact.advance(data.as_bytes());
+    let snap_i = t_intact.capture_scrollback_snapshot(16).unwrap().serialize();
+    t_intact.discard_scrollback();
+    t_intact.restore_scrollback(&snap_i).unwrap();
+    assert_eq!(
+        t_intact.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        }),
+        expected_intact
+    );
+
+    // Now overwrite active row 0 while parked with narrow text starting at col 0 ('X'):
+    // must NOT put 'X' into col 3 of historical sb[-1] ("aaaX")!
+    t.advance(b"\x1b[H\x1b[KX");
+    t.restore_scrollback(&serialized).unwrap();
+    let full = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(!full.contains("aaaX"), "historical row mutated with 'X': {full:?}");
+    assert!(full.contains("aaa\nX"), "expected clean separation: {full:?}");
+}
+
+#[test]
+fn scrollback_suspend_clear_screen_after_wrapped_row_does_not_glue_new_row0() {
+    let mut t = term(20, 4);
+    let mut data = String::new();
+    for i in 0..25 {
+        data.push_str(&format!("hdr-{i:02}\r\n"));
+    }
+    // 20 cols wrapped across sb[-1] -> active[0], plus 3 more lines so sb[-1] IS in scrollback.
+    data.push_str("01234567890123456789TAIL\r\nr1\r\nr2\r\nr3");
+    t.advance(data.as_bytes());
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    // Full-screen clear + cursor home + NEW text while parked breaks the soft-wrap boundary.
+    t.advance(b"\x1b[2J\x1b[HNEW");
+    t.restore_scrollback(&serialized).unwrap();
+    let full = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(!full.contains("01234567890123456789NEW"), "falsely glued NEW onto sb[-1]: {full:?}");
+    assert!(full.contains("01234567890123456789\nNEW"), "expected separate rows: {full:?}");
+}
+
+#[test]
+fn scrollback_suspend_osc133_prompt_does_not_bleed_into_live_output() {
+    let mut t = term(40, 5);
+    let mut data = String::new();
+    for i in 0..25 {
+        data.push_str(&format!("\x1b]133;A\x07$ \x1b]133;B\x07cmd-{i}\r\n\x1b]133;C\x07out-{i}\r\n"));
+    }
+    // A long 133;B input command fills all 40 cols of sb[-1] and wraps onto active[0..4],
+    // leaving sb[-1] ending in INPUT semantic.
+    data.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
+    data.push_str(&"X".repeat(38)); // 2 + 38 = 40 -> fills sb[-1]
+    data.push_str("wrapped-input\r\nl1\r\nl2\r\nl3\r\nl4");
+    t.advance(data.as_bytes());
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    assert!(snap.ended_non_output, "expected scrollback to end in non-OUTPUT semantic");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+
+    // Clear active screen while parked and run command output starting with 133;C.
+    t.advance(b"\x1b[2J\x1b[H\x1b]133;C\x07LIVE-OUTPUT");
+    t.restore_scrollback(&serialized).unwrap();
+
+    // Verify LIVE-OUTPUT row has Semantic::OUTPUT (not PROMPT/INPUT leaked from sb[-1]).
+    let history = t.scrollback_rows() as i32;
+    let mut found = false;
+    for line in -history..t.rows as i32 {
+        let row = t.read_row(line);
+        let text: String = row.cells.iter().map(|c| c.ch).collect();
+        if text.contains("LIVE-OUTPUT") {
+            let r0 = t.row_ref(line).unwrap();
+            assert_eq!(vt::cell_semantic(&r0), vt::Semantic::OUTPUT, "{text:?}");
+            found = true;
+        }
+    }
+    assert!(found);
+}
+
+#[test]
+fn scrollback_suspend_preserves_osc8_links_modes_2031_2027_and_skips_copy_mode() {
+    let mut t = term(40, 6);
+    t.set_config(EngineConfig {
+        dark: true,
+        ..EngineConfig::default()
+    });
+    let mut data = String::new();
+    for i in 0..25 {
+        data.push_str(&format!(
+            "item-{i} \x1b]8;;https://example.com/{i}\x07link-{i}\x1b]8;;\x07\r\n"
+        ));
+    }
+    data.push_str("\x1b[?2031h\x1b[?2027hready");
+    t.advance(data.as_bytes());
+
+    // Copy Mode active -> capture_scrollback_snapshot refuses to park.
+    t.enter_copy_mode();
+    assert!(t.capture_scrollback_snapshot(16).is_none());
+    t.exit_copy_mode();
+
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+    t.restore_scrollback(&serialized).unwrap();
+
+    // DEC modes 2031 & 2027 survived restore cleanly.
+    assert!(t.vt.mode(vt::mode(2031, false)));
+    assert!(t.vt.mode(vt::mode(2027, false)));
+    t.drain_events();
+    t.set_config(EngineConfig {
+        dark: false,
+        ..EngineConfig::default()
+    });
+    assert_eq!(responses(&mut t), "\x1b[?997;2n");
+
+    // OSC 8 hyperlink in scrollback survived suspend & restore.
+    let history = t.scrollback_rows() as i32;
+    let mut found_link = false;
+    for line in -history..0 {
+        let row = t.read_row(line);
+        if row
+            .cells
+            .iter()
+            .any(|c| c.link.as_deref() == Some("https://example.com/0"))
+        {
+            found_link = true;
+            break;
+        }
+    }
+    assert!(found_link, "expected OSC 8 hyperlink in restored scrollback");
+}
+
+#[test]
+fn stream_filter_detects_ed3_ris_and_split_kitty_apc() {
+    let mut t = term(40, 5);
+    assert!(!t.take_scrollback_cleared());
+
+    // Split ESC [ 3 J across advance calls.
+    t.advance(b"hi\x1b[3");
+    assert!(!t.take_scrollback_cleared());
+    t.advance(b"J");
+    assert!(t.take_scrollback_cleared());
+    assert!(!t.take_scrollback_cleared());
+
+    // Split ESC c (RIS) across advance calls.
+    t.advance(b"\x1b");
+    assert!(!t.take_scrollback_cleared());
+    t.advance(b"c");
+    assert!(t.take_scrollback_cleared());
+
+    // Split Kitty graphics APC ESC _ G across advance calls.
+    assert!(!t.may_receive_kitty_apc(b"plain text"));
+    assert!(t.may_receive_kitty_apc(b"abc\x1b_Ga=T"));
+    t.advance(b"\x1b");
+    assert!(!t.may_receive_kitty_apc(b"[31mred"));
+    assert!(t.may_receive_kitty_apc(b"_Ga=T"));
+    t.advance(b"_");
+    assert!(t.may_receive_kitty_apc(b"Ga=T,f=24;"));
+    assert!(!t.may_receive_kitty_apc(b"other"));
+}

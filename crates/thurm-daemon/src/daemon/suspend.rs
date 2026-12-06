@@ -1,16 +1,21 @@
 //! Idle terminal parking and transparent wake for detached panes.
 //!
-//! Lock ordering: `pane.wake_lock` is strictly ordered BEFORE `pane.state`, and neither lock is
-//! ever held across compression, AES-256-GCM encryption/decryption, or disk I/O.
+//! Lock ordering: `pane.wake_lock` is strictly ordered BEFORE `pane.state`. `pane.wake_lock`
+//! serializes single-flight wake/unseal/remove per pane, while `pane.state` is never held across
+//! compression, AES-256-GCM encryption/decryption, or disk I/O.
 
 use super::*;
 
 /// Minimum primary scrollback lines required before parking an idle pane's scrollback to disk.
 pub(super) const MIN_SUSPEND_SCROLLBACK_ROWS: usize = 16;
 
+const SUSPEND_BACKOFF_BASE_SECS: u64 = 60;
+const SUSPEND_BACKOFF_MAX_SECS: u64 = 900;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SuspendedScrollback {
     pub(crate) file_name: String,
+    pub(crate) file_id: [u8; crate::sealfile::FILE_ID_LEN],
     pub(crate) sealed_bytes: u64,
 }
 
@@ -27,6 +32,7 @@ pub(crate) enum SuspendState {
 pub(super) struct SuspendJob {
     pane: Arc<Pane>,
     epoch: u64,
+    term_generation: u64,
     snap: thurm_term::ScrollbackSnapshot,
 }
 
@@ -34,10 +40,28 @@ impl PaneState {
     pub(super) fn note_activity(&mut self) {
         self.last_activity = Instant::now();
         self.suspend_epoch = self.suspend_epoch.wrapping_add(1);
+        self.suspend_failures = 0;
+        self.suspend_retry_after = None;
+    }
+
+    pub(super) fn set_suspend(&mut self, next: SuspendState) {
+        self.suspended_flag.store(
+            matches!(next, SuspendState::Suspended(_)),
+            Ordering::Release,
+        );
+        self.suspend = next;
+    }
+
+    pub(super) fn cancel_suspending(&mut self) {
+        if matches!(self.suspend, SuspendState::Suspending) {
+            self.set_suspend(SuspendState::Active);
+        }
     }
 
     pub(super) fn take_suspended_file(&mut self) -> Option<String> {
-        match std::mem::replace(&mut self.suspend, SuspendState::Active) {
+        let prev = std::mem::replace(&mut self.suspend, SuspendState::Active);
+        self.suspended_flag.store(false, Ordering::Release);
+        match prev {
             SuspendState::Suspended(s) => Some(s.file_name),
             SuspendState::Suspending | SuspendState::Active => None,
         }
@@ -66,22 +90,26 @@ impl Daemon {
         {
             return None;
         }
+        let now = Instant::now();
         let mut st = pane.state.lock();
         if st.is_hidden()
             || !st.info.alive
             || !st.subscribers.is_empty()
             || st.terminal_attachment.is_some()
             || !matches!(st.suspend, SuspendState::Active)
+            || st.suspend_retry_after.is_some_and(|retry| now < retry)
             || st.last_activity.elapsed() < Duration::from_secs(idle_suspend_secs)
         {
             return None;
         }
         let snap = st.term.capture_scrollback_snapshot(min_rows)?;
         let epoch = st.suspend_epoch;
-        st.suspend = SuspendState::Suspending;
+        let term_generation = st.term.generation();
+        st.set_suspend(SuspendState::Suspending);
         Some(SuspendJob {
             pane: Arc::clone(pane),
             epoch,
+            term_generation,
             snap,
         })
     }
@@ -95,11 +123,11 @@ impl Daemon {
         let sealed = store.seal(job.pane.id, &plaintext);
         drop(plaintext);
 
-        let (file_name, sealed_bytes) = match sealed {
+        let sealed = match sealed {
             Ok(res) => res,
             Err(e) => {
                 log::warn!("pane {}: failed to seal idle scrollback: {e}", job.pane.id);
-                self.abort_suspending(&job.pane);
+                self.record_suspend_failure(&job.pane);
                 return;
             }
         };
@@ -114,32 +142,40 @@ impl Daemon {
                 && st.subscribers.is_empty()
                 && st.terminal_attachment.is_none()
                 && matches!(st.suspend, SuspendState::Suspending)
-                && st.suspend_epoch == job.epoch;
+                && st.suspend_epoch == job.epoch
+                && st.term.generation() == job.term_generation;
             if still_eligible {
                 st.term.discard_scrollback();
-                st.suspend = SuspendState::Suspended(SuspendedScrollback {
-                    file_name: file_name.clone(),
-                    sealed_bytes,
-                });
+                st.suspend_failures = 0;
+                st.suspend_retry_after = None;
+                st.set_suspend(SuspendState::Suspended(SuspendedScrollback {
+                    file_name: sealed.file_name.clone(),
+                    file_id: sealed.file_id,
+                    sealed_bytes: sealed.sealed_bytes,
+                }));
                 st.compress_done = true;
                 false
             } else {
-                if matches!(st.suspend, SuspendState::Suspending) {
-                    st.suspend = SuspendState::Active;
-                }
+                st.cancel_suspending();
                 true
             }
         };
         if discard_stale {
-            store.remove(&file_name);
+            store.remove(&sealed.file_name);
         }
     }
 
     fn abort_suspending(&self, pane: &Arc<Pane>) {
+        pane.state.lock().cancel_suspending();
+    }
+
+    fn record_suspend_failure(&self, pane: &Arc<Pane>) {
         let mut st = pane.state.lock();
-        if matches!(st.suspend, SuspendState::Suspending) {
-            st.suspend = SuspendState::Active;
-        }
+        st.cancel_suspending();
+        let shift = st.suspend_failures.min(4);
+        let delay_secs = (SUSPEND_BACKOFF_BASE_SECS << shift).min(SUSPEND_BACKOFF_MAX_SECS);
+        st.suspend_failures = st.suspend_failures.saturating_add(1);
+        st.suspend_retry_after = Instant::now().checked_add(Duration::from_secs(delay_secs));
     }
 
     /// Checks whether `pane` is eligible for idle parking and schedules off-lock compression +
@@ -168,23 +204,29 @@ impl Daemon {
     /// for single-flight deduplication and performing all disk/crypto work outside `pane.state`.
     pub(super) fn wake_pane(&self, pane: &Arc<Pane>) {
         let _wake_guard = pane.wake_lock.lock();
-        let file_name = {
+        let (file_name, file_id) = {
             let mut st = pane.state.lock();
             match &st.suspend {
                 SuspendState::Active => return,
                 SuspendState::Suspending => {
                     st.note_activity();
-                    st.suspend = SuspendState::Active;
+                    st.cancel_suspending();
                     return;
                 }
-                SuspendState::Suspended(s) => s.file_name.clone(),
+                SuspendState::Suspended(s) => (s.file_name.clone(), s.file_id),
             }
         };
-        let unsealed = self.seal_store.as_ref().map(|store| store.unseal(&file_name));
+        let unsealed = self
+            .seal_store
+            .as_ref()
+            .map(|store| store.unseal(&file_name, pane.id, &file_id));
         let mut remove_file = false;
         {
             let mut st = pane.state.lock();
-            if matches!(&st.suspend, SuspendState::Suspended(s) if s.file_name == file_name) {
+            if matches!(
+                &st.suspend,
+                SuspendState::Suspended(s) if s.file_name == file_name && s.file_id == file_id
+            ) {
                 remove_file = true;
                 if !st.closed {
                     match unsealed {
@@ -196,6 +238,8 @@ impl Daemon {
                                 );
                             } else {
                                 st.invalidate_ring();
+                                st.compress_done = false;
+                                st.compress_activity = st.term.compression_activity();
                             }
                         }
                         Some(Err(err)) => {
@@ -212,7 +256,7 @@ impl Daemon {
                         }
                     }
                 }
-                st.suspend = SuspendState::Active;
+                st.set_suspend(SuspendState::Active);
                 st.note_activity();
             }
         }
@@ -230,7 +274,7 @@ impl Daemon {
                     SuspendState::Active => false,
                     SuspendState::Suspending => {
                         st.note_activity();
-                        st.suspend = SuspendState::Active;
+                        st.cancel_suspending();
                         false
                     }
                     SuspendState::Suspended(_) => true,
@@ -264,7 +308,7 @@ impl Daemon {
                     }
                     SuspendState::Suspending => {
                         st.note_activity();
-                        st.suspend = SuspendState::Active;
+                        st.cancel_suspending();
                         return Ok((f.take().expect("called once"))(&pane, &mut st));
                     }
                     SuspendState::Suspended(_) => {}
@@ -300,7 +344,7 @@ impl Daemon {
                     }
                     SuspendState::Suspending => {
                         st.note_activity();
-                        st.suspend = SuspendState::Active;
+                        st.cancel_suspending();
                         return Ok(st.term.capture(opts));
                     }
                     SuspendState::Suspended(_) => {}

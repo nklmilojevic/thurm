@@ -276,6 +276,7 @@ impl Daemon {
         let pty_outbox = Arc::new(PtyOutbox::default());
         let attachment_owner = Arc::new(AtomicU64::new(0));
         let size_owner = Arc::new(AtomicU64::new(0));
+        let suspended_flag = Arc::new(AtomicBool::new(false));
         let typed_init = p.typed;
         let pane = Arc::new(Pane {
             id,
@@ -289,6 +290,7 @@ impl Daemon {
             attachment_owner: attachment_owner.clone(),
             size_owner: size_owner.clone(),
             typed_flag: AtomicBool::new(typed_init),
+            suspended_flag: suspended_flag.clone(),
             pending_meta: Mutex::new(None),
             meta_flush_queued: AtomicBool::new(false),
             pipe: Arc::new(ReadAhead::default()),
@@ -344,6 +346,9 @@ impl Daemon {
                 last_activity: Instant::now(),
                 suspend_epoch: 0,
                 suspend: suspend::SuspendState::Active,
+                suspended_flag,
+                suspend_failures: 0,
+                suspend_retry_after: None,
             }),
         });
         self.panes.lock().insert(id, pane.clone());
@@ -593,7 +598,17 @@ impl Daemon {
     /// `group` is the foreground process group when `bytes` were read.
     pub(super) fn parse_output(&self, pane: &Arc<Pane>, bytes: &[u8], group: Option<u32>) {
         for slice in bytes.chunks(PARSE_SLICE) {
-            let (events, pending_attach, quiet) = {
+            if pane.suspended_flag.load(Ordering::Acquire) {
+                let wake_kitty = {
+                    let st = pane.state.lock();
+                    matches!(st.suspend, suspend::SuspendState::Suspended(_))
+                        && st.term.may_receive_kitty_apc(slice)
+                };
+                if wake_kitty {
+                    self.wake_pane(pane);
+                }
+            }
+            let (events, pending_attach, quiet, stale_seal, wake_kitty_after) = {
                 let mut st = pane.state.lock();
                 if !slice.is_empty() {
                     st.note_activity();
@@ -602,6 +617,13 @@ impl Daemon {
                 let quiet = st.is_hidden();
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
+                let stale_seal = if st.term.take_scrollback_cleared() {
+                    st.take_suspended_file()
+                } else {
+                    None
+                };
+                let wake_kitty_after = matches!(st.suspend, suspend::SuspendState::Suspended(_))
+                    && st.term.has_kitty_graphics();
                 update_carry(&mut st.forwarded_carry, &data);
                 st.ring.push_output(&data);
                 let pending_attach = if !quiet && !st.subscribers.is_empty() {
@@ -611,8 +633,20 @@ impl Daemon {
                 };
                 update_carry(&mut st.carry, slice);
                 self.flush_pending_meta(pane, &mut st);
-                (st.term.drain_events(), pending_attach, quiet)
+                (
+                    st.term.drain_events(),
+                    pending_attach,
+                    quiet,
+                    stale_seal,
+                    wake_kitty_after,
+                )
             };
+            if stale_seal.is_some() {
+                self.remove_sealed_file(stale_seal);
+            }
+            if wake_kitty_after {
+                self.wake_pane(pane);
+            }
             if let Some(pending) = pending_attach {
                 pending.commit();
             }
@@ -1149,6 +1183,8 @@ impl Daemon {
                     Some(c) => format!("\r\n\x1b[2m[process exited with code {c}]\x1b[0m"),
                     None => "\r\n\x1b[2m[process exited]\x1b[0m".to_owned(),
                 };
+                st.note_activity();
+                st.cancel_suspending();
                 st.term.print(&msg);
                 st.invalidate_ring();
             }
