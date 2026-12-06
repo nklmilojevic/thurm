@@ -1224,21 +1224,46 @@ fn add_ssh(
     let classify = |e: thurm_remote::SshError| add::classify_ssh(target, &e);
     let effective = base_ssh.effective_config().map_err(classify)?;
     thurm_remote::ssh::check_forwards(&effective)?;
-    let (probe_ssh, _wg_bridge) = if let Some(wg_name) = wireguard {
+    let (probe_ssh, wg_active) = if let Some(wg_name) = wireguard {
         let wg_profile = cfg
             .wireguard(wg_name)
             .ok_or_else(|| format!("unknown wireguard profile {wg_name:?}"))?;
         let wg_cfg = thurm_remote::wireguard::resolve_wg_config(wg_name, wg_profile)?;
+        let pool_key = format!("profile:{wg_name}");
         let tunnel = thurm_remote::wireguard::WgPool::shared()
-            .get_or_connect(&format!("profile:{wg_name}"), wg_cfg)
+            .get_or_connect(&pool_key, wg_cfg)
             .map_err(|e| format!("wireguard: {e}"))?;
-        let (bridged, bridge) =
-            thurm_remote::wireguard::ssh_over_wireguard(&base_ssh, tunnel).map_err(classify)?;
-        (bridged, Some(bridge))
+        let opts = thurm_remote::wireguard::WgBridgeOptions {
+            max_conns: Some(4),
+            accept_timeout: Some(std::time::Duration::from_secs(30)),
+        };
+        let (bridged, bridge) = thurm_remote::wireguard::ssh_over_wireguard_from_effective(
+            &base_ssh,
+            &effective,
+            Arc::clone(&tunnel),
+            opts,
+        )
+        .map_err(classify)?;
+        (bridged, Some((pool_key, tunnel, bridge)))
     } else {
         (base_ssh, None)
     };
-    let host = thurm_remote::probe(&probe_ssh).map_err(classify)?;
+    let probe_res = thurm_remote::probe(&probe_ssh);
+    let wg_pool_info = wg_active.map(|(pool_key, tunnel, bridge)| {
+        drop(bridge);
+        (pool_key, tunnel)
+    });
+    let host = match probe_res {
+        Ok(host) => host,
+        Err(e) => {
+            if matches!(e, thurm_remote::SshError::Transient(_))
+                && let Some((pool_key, tunnel)) = wg_pool_info
+            {
+                thurm_remote::wireguard::WgPool::shared().invalidate_if_same(&pool_key, &tunnel);
+            }
+            return Err(classify(e).into());
+        }
+    };
     let candidate = add::Candidate {
         ssh_target: Some(target.to_owned()),
         tailnet: None,
@@ -1369,10 +1394,42 @@ fn non_empty_trimmed(opt: Option<String>) -> Option<String> {
     })
 }
 
-fn invalidate_wg_profile(name: &str) {
+/// Resync remote supervisors after mutating `[wireguard.<name>]`, then evict any pooled
+/// WireGuard tunnel for `name` (dropped off-thread via [`stop_later_all`]) and force-reconnect
+/// supervisors referencing `name` so updated `config_file` / key file contents take effect
+/// immediately even when the `WireGuardConfig` struct fields themselves did not change.
+fn refresh_wireguard_profile(name: &str, force_reconnect: bool) {
+    sync_manager();
+
     let pool = thurm_remote::wireguard::WgPool::shared();
-    pool.invalidate(&format!("profile:{name}"));
-    pool.invalidate(name);
+    let mut evicted_wg = Vec::new();
+    if let Some(t) = pool.take(&format!("profile:{name}")) {
+        evicted_wg.push(t);
+    }
+    if let Some(t) = pool.take(name) {
+        evicted_wg.push(t);
+    }
+
+    if force_reconnect {
+        let g = MANAGER.lock();
+        if let Some(m) = g.as_ref() {
+            let affected: Vec<String> = m
+                .destinations
+                .iter()
+                .filter(|(_, d)| d.3.as_deref() == Some(name))
+                .map(|(host, _)| host.clone())
+                .collect();
+            for host in affected {
+                forwards().host_moved(&host);
+                if let Some(managed) = m.supervisors.get(&host) {
+                    managed.supervisor.force_reconnect();
+                    forwards().await_settings(&host, managed.supervisor.settings());
+                }
+            }
+        }
+    }
+
+    stop_later_all(Vec::new(), evicted_wg, Vec::new());
 }
 
 fn wireguard_save_impl(
@@ -1453,13 +1510,19 @@ fn wireguard_save_impl(
         (!cleaned.is_empty()).then_some(cleaned)
     });
 
+    let preshared_key_file = if input.clear_preshared_key {
+        None
+    } else {
+        non_empty_trimmed(input.preshared_key_file)
+    };
+
     let profile = thurm_config::WireGuardConfig {
         endpoint: non_empty_trimmed(input.endpoint),
         server_public_key,
         private_key,
         private_key_file: non_empty_trimmed(input.private_key_file),
         preshared_key,
-        preshared_key_file: non_empty_trimmed(input.preshared_key_file),
+        preshared_key_file,
         address: non_empty_trimmed(input.address),
         mtu: input.mtu,
         persistent_keepalive_secs: input.persistent_keepalive_secs,
@@ -1467,19 +1530,20 @@ fn wireguard_save_impl(
         config_file: non_empty_trimmed(input.config_file),
     };
 
-    thurm_config::upsert_wireguard_profile(
+    thurm_config::upsert_wireguard_profile_with_validator(
         &thurm_config::config_path(),
         name,
         &profile,
         preserve_existing_secrets,
+        |resolved| thurm_remote::wireguard::resolve_wg_config(name, resolved).map(|_| ()),
     )?;
-    invalidate_wg_profile(name);
-    sync_manager();
+    refresh_wireguard_profile(name, true);
     Ok(())
 }
 
 /// Create or update `[wireguard.<name>]` in `settings.toml` and resync remote supervisors.
-/// Returns NULL on success, or a heap-allocated error string (free with `thurm_string_free()`).
+/// Blocks; call off the main thread. Returns NULL on success, or a heap-allocated error string
+/// (free with `thurm_string_free()`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_wireguard_save(
     name: *const c_char,
@@ -1528,14 +1592,20 @@ fn wireguard_import_conf_impl(
         thurm_config::parse_wg_quick_conf(&contents)?
     };
 
-    thurm_config::upsert_wireguard_profile(&thurm_config::config_path(), name, &profile, false)?;
-    invalidate_wg_profile(name);
-    sync_manager();
+    thurm_config::upsert_wireguard_profile_with_validator(
+        &thurm_config::config_path(),
+        name,
+        &profile,
+        false,
+        |resolved| thurm_remote::wireguard::resolve_wg_config(name, resolved).map(|_| ()),
+    )?;
+    refresh_wireguard_profile(name, true);
     Ok(())
 }
 
 /// Import a `wg-quick` `.conf` file into `[wireguard.<name>]` in `settings.toml` and resync
-/// remote supervisors. Returns NULL on success, or an error string (free with `thurm_string_free()`).
+/// remote supervisors. Blocks; call off the main thread. Returns NULL on success, or an error
+/// string (free with `thurm_string_free()`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_wireguard_import_conf(
     name: *const c_char,
@@ -1552,8 +1622,8 @@ pub unsafe extern "C" fn thurm_wireguard_import_conf(
     }
 }
 
-/// Remove `[wireguard.<name>]` and resync remote supervisors. Returns NULL on success, or an
-/// error string (free with `thurm_string_free()`).
+/// Remove `[wireguard.<name>]` and resync remote supervisors. Blocks; call off the main thread.
+/// Returns NULL on success, or an error string (free with `thurm_string_free()`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_wireguard_remove(name: *const c_char) -> *mut c_char {
     let Some(name) = (unsafe { opt_str(name) }) else {
@@ -1561,8 +1631,7 @@ pub unsafe extern "C" fn thurm_wireguard_remove(name: *const c_char) -> *mut c_c
     };
     match thurm_config::remove_wireguard_profile(&thurm_config::config_path(), name) {
         Ok(()) => {
-            invalidate_wg_profile(name);
-            sync_manager();
+            refresh_wireguard_profile(name, true);
             std::ptr::null_mut()
         }
         Err(e) => into_c(e),
@@ -2374,6 +2443,163 @@ mod tests {
         assert_eq!(take_err(unsafe { thurm_wireguard_remove(c_office.as_ptr()) }), None);
         assert_eq!(take_err(unsafe { thurm_wireguard_remove(c_linked.as_ptr()) }), None);
         assert!(Config::load().unwrap().wireguard.is_empty());
+
+        // 7. thurm_wireguard_save validates config_file & private_key_file on disk BEFORE writing
+        //    settings.toml (rejecting 0o644 and malformed files cleanly).
+        let open_conf = dir.join("open.conf");
+        std::fs::write(&open_conf, &conf_text).unwrap();
+        std::fs::set_permissions(&open_conf, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let c_open = CString::new("openconf").unwrap();
+        let c_open_json = CString::new(json!({ "config_file": open_conf }).to_string()).unwrap();
+        let open_err = take_err(unsafe {
+            thurm_wireguard_save(c_open.as_ptr(), c_open_json.as_ptr(), false)
+        })
+        .expect("0o644 config_file must be rejected before write");
+        assert!(open_err.contains("permissions are too open"), "{open_err}");
+        assert!(Config::load().unwrap().wireguard("openconf").is_none());
+
+        let bad_conf = dir.join("bad.conf");
+        std::fs::write(&bad_conf, "[Interface]\nNotValid = ???\n").unwrap();
+        std::fs::set_permissions(&bad_conf, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let c_bad_conf_json = CString::new(json!({ "config_file": bad_conf }).to_string()).unwrap();
+        assert!(
+            take_err(unsafe {
+                thurm_wireguard_save(c_open.as_ptr(), c_bad_conf_json.as_ptr(), false)
+            })
+            .is_some(),
+            "malformed config_file must be rejected before write"
+        );
+        assert!(Config::load().unwrap().wireguard("openconf").is_none());
+
+        let open_key = dir.join("open.key");
+        std::fs::write(&open_key, format!("{priv_b64}\n")).unwrap();
+        std::fs::set_permissions(&open_key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let c_key_json = CString::new(
+            json!({
+                "endpoint": "203.0.113.10:51820",
+                "server_public_key": peer_pub,
+                "private_key_file": open_key,
+                "address": "10.0.10.2/24",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let open_key_err = take_err(unsafe {
+            thurm_wireguard_save(c_open.as_ptr(), c_key_json.as_ptr(), false)
+        })
+        .expect("0o644 private_key_file must be rejected before write");
+        assert!(open_key_err.contains("permissions are too open"), "{open_key_err}");
+        assert!(Config::load().unwrap().wireguard("openconf").is_none());
+
+        let bad_key = dir.join("bad.key");
+        std::fs::write(&bad_key, "not-valid-base64!!!\n").unwrap();
+        std::fs::set_permissions(&bad_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let c_bad_key_json = CString::new(
+            json!({
+                "endpoint": "203.0.113.10:51820",
+                "server_public_key": peer_pub,
+                "private_key_file": bad_key,
+                "address": "10.0.10.2/24",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(
+            take_err(unsafe {
+                thurm_wireguard_save(c_open.as_ptr(), c_bad_key_json.as_ptr(), false)
+            })
+            .is_some(),
+            "malformed private_key_file must be rejected before write"
+        );
+        assert!(Config::load().unwrap().wireguard("openconf").is_none());
+
+        // 8. clear_preshared_key = true clears preshared_key_file as well as inline preshared_key.
+        let psk_file = dir.join("wg.psk");
+        std::fs::write(&psk_file, format!("{psk_b64}\n")).unwrap();
+        std::fs::set_permissions(&psk_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let c_psk_host = CString::new("pskfile").unwrap();
+        let c_with_psk_file = CString::new(
+            json!({
+                "endpoint": "203.0.113.10:51820",
+                "server_public_key": peer_pub,
+                "private_key": priv_b64,
+                "preshared_key_file": psk_file,
+                "address": "10.0.10.2/24",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_err(unsafe {
+                thurm_wireguard_save(c_psk_host.as_ptr(), c_with_psk_file.as_ptr(), false)
+            }),
+            None
+        );
+        assert!(
+            Config::load()
+                .unwrap()
+                .wireguard("pskfile")
+                .unwrap()
+                .preshared_key_file
+                .is_some()
+        );
+        let c_clear_psk_file = CString::new(
+            json!({
+                "endpoint": "203.0.113.10:51820",
+                "server_public_key": peer_pub,
+                "preshared_key_file": psk_file,
+                "clear_preshared_key": true,
+                "address": "10.0.10.2/24",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            take_err(unsafe {
+                thurm_wireguard_save(c_psk_host.as_ptr(), c_clear_psk_file.as_ptr(), true)
+            }),
+            None
+        );
+        let cleared = Config::load().unwrap();
+        let psk_prof = cleared.wireguard("pskfile").unwrap();
+        assert!(psk_prof.preshared_key.is_none());
+        assert!(psk_prof.preshared_key_file.is_none());
+        assert_eq!(take_err(unsafe { thurm_wireguard_remove(c_psk_host.as_ptr()) }), None);
+
+        // 9. NULL-pointer handling for all 4 WireGuard / remote C FFI exports.
+        assert!(
+            take_err(unsafe {
+                thurm_wireguard_save(std::ptr::null(), c_good_json.as_ptr(), false)
+            })
+            .is_some()
+        );
+        assert!(
+            take_err(unsafe { thurm_wireguard_save(c_home.as_ptr(), std::ptr::null(), false) })
+                .is_some()
+        );
+        assert!(
+            take_err(unsafe {
+                thurm_wireguard_import_conf(std::ptr::null(), c_conf_path.as_ptr(), false)
+            })
+            .is_some()
+        );
+        assert!(
+            take_err(unsafe {
+                thurm_wireguard_import_conf(c_office.as_ptr(), std::ptr::null(), false)
+            })
+            .is_some()
+        );
+        assert!(take_err(unsafe { thurm_wireguard_remove(std::ptr::null()) }).is_some());
+        let null_name_add = take_err(unsafe {
+            thurm_remote_add_with_wireguard(std::ptr::null(), c_ssh.as_ptr(), std::ptr::null())
+        })
+        .unwrap();
+        assert!(null_name_add.contains("error"), "{null_name_add}");
+        let null_addr_add = take_err(unsafe {
+            thurm_remote_add_with_wireguard(c_host.as_ptr(), std::ptr::null(), std::ptr::null())
+        })
+        .unwrap();
+        assert!(null_addr_add.contains("error"), "{null_addr_add}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

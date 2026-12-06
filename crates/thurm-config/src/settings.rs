@@ -946,9 +946,12 @@ fn redact_json_secrets(value: &mut Json) {
 /// `config`, without splitting `chord` on `.`. `None` removes the override from `settings.toml`.
 pub fn set_keybinding_at(config: &Path, chord: &str, action: Option<&str>) -> Result<(), String> {
     let normalized = crate::normalize_key_sequence(chord)?;
+    let _lock = overlay::lock_beside(config)?;
     let file = overlay::path_beside(config);
     let text = overlay::read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(&text, e.message(), e.span())
+    })?;
 
     match action {
         Some(act) => {

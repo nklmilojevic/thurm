@@ -76,11 +76,12 @@ impl Config {
     /// Thurm): they are ignored, with a warning, instead of failing the whole file.
     pub fn parse_with_warnings(text: &str) -> Result<(Config, Vec<String>), String> {
         let mut unknown = Vec::new();
-        let de = toml::Deserializer::parse(text).map_err(|e| e.to_string())?;
+        let de = toml::Deserializer::parse(text)
+            .map_err(|e| crate::edit::format_toml_error(text, e.message(), e.span()))?;
         let mut cfg: Config = serde_ignored::deserialize(de, |path| {
             unknown.push(format!("unknown setting `{path}` ignored"));
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::edit::format_toml_error(text, e.message(), e.span()))?;
         cfg.notifications
             .apply_replaced_keys(&notification_keys(text));
         cfg.validate()?;

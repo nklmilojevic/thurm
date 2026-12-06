@@ -525,6 +525,24 @@ impl Supervisor {
         }
         Ok(())
     }
+
+    /// Forces the supervisor to tear down its current tunnel and re-dial using the latest
+    /// configuration and disk files (e.g. after a referenced WireGuard `config_file` is updated
+    /// in place without changing the `WireGuardConfig` path field).
+    pub fn force_reconnect(&self) {
+        {
+            let _cur = self.inner.remote.lock();
+            let _cur_wg = self.inner.wireguard.lock();
+            self.inner.settings.fetch_add(1, Ordering::SeqCst);
+        }
+        {
+            let mut status = self.inner.status.lock();
+            status.via = None;
+            status.daemon_id = None;
+        }
+        self.inner.reconfigured.store(true, Ordering::SeqCst);
+        self.kick(true);
+    }
 }
 
 impl Drop for Supervisor {

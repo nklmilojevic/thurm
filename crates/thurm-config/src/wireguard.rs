@@ -688,26 +688,55 @@ fn split_conf_csv(val: &str, line_no: usize) -> Result<Vec<&str>, String> {
 /// Atomically create or update `[wireguard.<name>]` in `settings.toml` beside `config_path`.
 ///
 /// When `preserve_existing_secrets` is `true`, an omitted (or `"[REDACTED]"`) `private_key` or
-/// `preshared_key` carries forward the existing key (or `*_file`) from `settings.toml` or
-/// `config.toml`, allowing UI edits without ever reading secrets back out. Passing an empty
+/// `preshared_key` carries forward the existing key (or `*_file`) from the effective merged
+/// config, allowing UI edits without ever reading secrets back out. Passing an empty
 /// `preshared_key` (`Some(RedactedSecret::from(""))`) while `preserve_existing_secrets` is `true`
-/// explicitly removes any stored preshared key.
+/// explicitly removes any stored preshared key (inline or `preshared_key_file`).
 ///
-/// Enforces `0o600` permissions via `fchmod` before `fsync` and atomic `rename` whenever inline
-/// secrets are written, and validates the merged config before committing.
+/// Enforces `0o600` permissions via `openat`/`fchmod`/`fsync`/`renameat` whenever inline secrets
+/// are written, holds an exclusive advisory lock across read-modify-write, and validates the
+/// merged config before committing.
 pub fn upsert_wireguard_profile(
     config_path: &std::path::Path,
     name: &str,
     profile: &WireGuardConfig,
     preserve_existing_secrets: bool,
 ) -> Result<(), String> {
-    crate::overlay::upsert_wireguard_profile(config_path, name, profile, preserve_existing_secrets)
+    upsert_wireguard_profile_with_validator(
+        config_path,
+        name,
+        profile,
+        preserve_existing_secrets,
+        |_| Ok(()),
+    )
 }
 
-/// Atomically remove `[wireguard.<name>]`.
+/// Like [`upsert_wireguard_profile`], invoking `validate_resolved` on the resolved
+/// [`WireGuardConfig`] (under the overlay lock, before writing `settings.toml`) so callers can
+/// perform disk/crypto validation (such as `resolve_wg_config`) fail-closed before commit.
+pub fn upsert_wireguard_profile_with_validator(
+    config_path: &std::path::Path,
+    name: &str,
+    profile: &WireGuardConfig,
+    preserve_existing_secrets: bool,
+    validate_resolved: impl FnOnce(&WireGuardConfig) -> Result<(), String>,
+) -> Result<(), String> {
+    crate::overlay::upsert_wireguard_profile_with_validator(
+        config_path,
+        name,
+        profile,
+        preserve_existing_secrets,
+        validate_resolved,
+    )
+}
+
+/// Atomically remove `[wireguard.<name>]` (or, when defined in a read-only `config.toml` and
+/// overridden in `settings.toml`, remove only the `settings.toml` override to restore
+/// `config.toml`'s definition).
 ///
-/// Refuses with an actionable error if any `[[remote]]` host currently references
-/// `wireguard = "<name>"`, or if the profile is defined only in a read-only `config.toml`.
+/// Refuses with an actionable error if removing the profile would orphan any `[[remote]]` host
+/// referencing `wireguard = "<name>"`, or if the profile is defined only in a read-only
+/// `config.toml`.
 pub fn remove_wireguard_profile(config_path: &std::path::Path, name: &str) -> Result<(), String> {
     crate::overlay::remove_wireguard_profile(config_path, name)
 }

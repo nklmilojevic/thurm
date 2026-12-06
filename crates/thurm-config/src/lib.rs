@@ -97,7 +97,7 @@ pub use wireguard::{
     RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_MTU, WG_MAX_ALLOWED_IPS,
     WG_MAX_CONF_BYTES, WG_MAX_INTERFACE_ADDRESSES, WG_MAX_MTU, WG_MIN_MTU, WG_REDACTED_SENTINEL,
     WireGuardConfig, parse_wg_quick_conf, remove_wireguard_profile, upsert_wireguard_profile,
-    validate_wireguard_name, validate_wireguard_profile,
+    upsert_wireguard_profile_with_validator, validate_wireguard_name, validate_wireguard_profile,
 };
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

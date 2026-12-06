@@ -740,26 +740,28 @@ char *thurm_remote_add_with_wireguard(const char *name, const char *address,
 
 /* Create or update `[wireguard.<name>]` in `settings.toml` (enforcing 0600 permissions via
  * `fchmod` before `fsync` + atomic rename when inline secrets are present) and resync remote
- * supervisors. `profile_json` is a JSON WireGuard profile object. When
- * `preserve_existing_secrets` is true, omitted or `"[REDACTED]"` `private_key` / `preshared_key`
- * fields preserve the existing stored keys (pass `"preshared_key": ""` or
- * `"clear_preshared_key": true` to remove a preshared key). Returns NULL on success, or a
- * heap-allocated error string (free with `thurm_string_free()`). */
+ * supervisors. Blocks; call off the main thread. `profile_json` is a JSON WireGuard profile
+ * object. When `preserve_existing_secrets` is true, omitted or `"[REDACTED]"` `private_key` /
+ * `preshared_key` fields preserve the existing stored keys (pass `"preshared_key": ""` or
+ * `"clear_preshared_key": true` to remove a preshared key or `preshared_key_file`). Returns NULL
+ * on success, or a heap-allocated error string (free with `thurm_string_free()`). */
 char *thurm_wireguard_save(const char *name, const char *profile_json,
                            bool preserve_existing_secrets);
 
 /* Import a standard `wg-quick` `.conf` file at `conf_path` into `[wireguard.<name>]` in
- * `settings.toml` and resync remote supervisors. When `reference_file` is true, validates the
- * `.conf` file (must be regular, user-owned, 0600/0400, <= 64 KiB) and stores
- * `config_file = "<conf_path>"` without duplicating secrets; when false, reads the file safely
- * (`O_NOFOLLOW`, regular user-owned file <= 64 KiB), validates it, and stores inline fields in
- * 0600 `settings.toml`. Returns NULL on success, or an error string (free with
- * `thurm_string_free()`). */
+ * `settings.toml` and resync remote supervisors. Blocks; call off the main thread. When
+ * `reference_file` is true, validates the `.conf` file (must be regular, user-owned, 0600/0400,
+ * <= 64 KiB) and stores `config_file = "<conf_path>"` without duplicating secrets; when false,
+ * walks components without following untrusted symlinks (regular user-owned non-group/world-
+ * writable file <= 64 KiB), validates it, and stores inline fields in 0600 `settings.toml`.
+ * Returns NULL on success, or an error string (free with `thurm_string_free()`). */
 char *thurm_wireguard_import_conf(const char *name, const char *conf_path, bool reference_file);
 
-/* Remove `[wireguard.<name>]` and resync remote supervisors. Refuses cleanly if any `[[remote]]`
- * host currently references `name` or if `name` is defined in a read-only `config.toml`. Returns
- * NULL on success, or an error string (free with `thurm_string_free()`). */
+/* Remove `[wireguard.<name>]` (or, when defined in a read-only `config.toml` and overridden in
+ * `settings.toml`, reset only the `settings.toml` override) and resync remote supervisors.
+ * Blocks; call off the main thread. Refuses cleanly if full removal would orphan a `[[remote]]`
+ * host or if `name` is defined only in a read-only `config.toml`. Returns NULL on success, or an
+ * error string (free with `thurm_string_free()`). */
 char *thurm_wireguard_remove(const char *name);
 
 /* ---------------------------------------------------------------------------------------
