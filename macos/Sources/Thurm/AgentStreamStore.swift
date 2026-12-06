@@ -172,7 +172,6 @@ final class AgentStreamStore: ObservableObject {
     @Published private(set) var paneInfoRevision: [PaneKey: UInt64] = [:]
 
     private var subscribedPanes: Set<PaneKey> = []
-    private var inFlightPendingPromptFetch: Set<PaneKey> = []
     private var qlTempFilesByPane: [PaneKey: Set<URL>] = [:]
     private var drainInFlight: Set<PaneKey> = []
 
@@ -233,9 +232,6 @@ final class AgentStreamStore: ObservableObject {
             if pendingPrompts[key]?.promptId != permId {
                 pendingPrompts.removeValue(forKey: key)
             }
-            if subscribedPanes.contains(key) {
-                refreshPendingPromptIfNeeded(for: key)
-            }
         } else {
             pendingPrompts.removeValue(forKey: key)
         }
@@ -286,7 +282,6 @@ final class AgentStreamStore: ObservableObject {
                 s.markTransientError(message: "Could not load agent transcript.")
             }
         }
-        refreshPendingPromptIfNeeded(for: pane)
     }
 
     func unsubscribe(_ pane: PaneKey) {
@@ -345,38 +340,6 @@ final class AgentStreamStore: ObservableObject {
             body: body,
             request: request
         )
-    }
-
-    func refreshPendingPromptIfNeeded(for pane: PaneKey) {
-        guard let permId = SessionManager.shared.panes[pane]?.agent?.permission else {
-            pendingPrompts.removeValue(forKey: pane)
-            return
-        }
-        if let existing = pendingPrompts[pane], existing.promptId == permId, existing.request != nil {
-            return
-        }
-        guard hasCapability(pane.host, "pending-prompt"), !inFlightPendingPromptFetch.contains(pane) else { return }
-        inFlightPendingPromptFetch.insert(pane)
-        let epoch = connectionEpoch(pane.host)
-        requestAsync(["GetPendingPrompt": ["pane": pane.number]], pane.host, Core.mainThreadTimeout) { [weak self] resp in
-            guard let self else { return }
-            self.inFlightPendingPromptFetch.remove(pane)
-            guard self.connectionEpoch(pane.host) == epoch else { return }
-            guard let v = JSON.variant(resp), v.name == "PendingPrompt",
-                  let d = v.payload as? [String: Any],
-                  let id = jsonUInt64(d["prompt"])
-            else { return }
-            let details = AgentPromptDetails(
-                pane: pane,
-                promptId: id,
-                title: jsonString(d["title"]) ?? "Permission Required",
-                body: jsonString(d["body"]) ?? "",
-                request: jsonString(d["request"])
-            )
-            if SessionManager.shared.panes[pane]?.agent?.permission == id {
-                self.pendingPrompts[pane] = details
-            }
-        }
     }
 
     func answerPermission(
@@ -983,7 +946,6 @@ final class AgentStreamStore: ObservableObject {
         queuedPrompts.removeValue(forKey: pane)
         sendingPanes.remove(pane)
         drainInFlight.remove(pane)
-        inFlightPendingPromptFetch.remove(pane)
         paneInfoRevision.removeValue(forKey: pane)
         AgentMediaLoader.shared.cancelPane(hostId: pane.host, paneId: pane.id)
         cleanupQLTempFiles(for: pane)
@@ -999,7 +961,6 @@ final class AgentStreamStore: ObservableObject {
             queuedPrompts.removeValue(forKey: key)
             sendingPanes.remove(key)
             drainInFlight.remove(key)
-            inFlightPendingPromptFetch.remove(key)
             paneInfoRevision.removeValue(forKey: key)
             cleanupQLTempFiles(for: key)
         }

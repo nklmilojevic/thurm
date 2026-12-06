@@ -13,12 +13,14 @@ extension SessionManager {
         case "PaneExited":
             if let id = key {
                 Notifications.shared.withdraw(pane: id)
+                PendingPermissionStore.shared.evictPane(id)
                 panes[id]?.alive = false
                 updateDockBadge()
                 HandoffCoordinator.shared.refreshFromSession()
             }
         case "PaneClosed":
             if let id = key {
+                PendingPermissionStore.shared.evictPane(id)
                 handlePaneClosed(id, eventSequence: Core.shared.dispatchingEventSequence)
             }
         case "TailscaleStatusChanged":
@@ -52,6 +54,16 @@ extension SessionManager {
                 let body = jsonString(dict?["body"]) ?? ""
                 let permission = jsonUInt64(dict?["permission"])
                 let request = jsonString(dict?["request"])
+                let sound = jsonString(dict?["sound"]) ?? "default"
+                if let permission {
+                    PendingPermissionStore.shared.recordNotifyPrompt(
+                        pane: id,
+                        title: title,
+                        body: body,
+                        permission: permission,
+                        request: request
+                    )
+                }
                 AgentStreamStore.shared.recordNotifyPrompt(
                     pane: id,
                     title: title,
@@ -66,7 +78,7 @@ extension SessionManager {
                     tabMuted: isPaneMuted(id)
                 ) {
                     Notifications.shared.post(pane: id, title: title, body: body,
-                                              sound: jsonString(dict?["sound"]) ?? "default",
+                                              sound: sound,
                                               permission: permission)
                 }
             }
@@ -148,12 +160,14 @@ extension SessionManager {
         )
         if plan.shouldIgnore { return }
         panes[key] = info
+        PendingPermissionStore.shared.syncPaneInfo(info)
         AgentStreamStore.shared.notePaneInfoUpdated(info)
         var needsSidebarRefresh = plan.needsFullSidebarRefresh
         if let t = liveTab {
             if plan.shownProgressChanged { t.content.views[key]?.setProgress(plan.shownProgress) }
             if plan.shouldUpdateSelectedTitle { t.windowController?.updateTitle() }
             t.content.syncAgentChatMode(for: key, info: info)
+            t.content.views[key]?.updatePermissionDockOverlay()
             if plan.shouldRefreshHeadersAndToast {
                 t.content.refreshHeaders()
                 t.content.views[key]?.maybeShowRestoredToast()

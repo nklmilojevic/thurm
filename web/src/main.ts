@@ -13,7 +13,27 @@ import { formatCopyModePill, type CopyModeKeyResult, type CopyModeSnapshot } fro
 import { DEFAULT_UNSUBSCRIBE_GRACE_MS, UnsubscribeGrace } from "./grace";
 import { Input, isMac } from "./input";
 import { type Rect, type Tab, leaves, place, tabsOf } from "./layout";
-import { type Notice, addNotice } from "./notices";
+import {
+  type Notice,
+  type PendingPromptPayload,
+  type WebPermissionAction,
+  PendingPromptHydrationTracker,
+  addNotice,
+  applyPaneInfoToNotices,
+  buildInterruptRequest,
+  buildPermissionAnswerRequest,
+  ensurePanePermissionNotice,
+  hasVerbatimRequest,
+  hydratePendingPrompt,
+  isPaneAlive,
+  isStalePermissionError,
+  isolateControlEvents,
+  noticesRenderSignature,
+  renderNoticeElement,
+  syncAllPanePermissionNotices,
+  withdrawExitedPaneNotices,
+  withdrawPaneReadNotices,
+} from "./notices";
 import {
   FONT_PRESETS,
   type FontPrefs,
@@ -50,6 +70,7 @@ export type ProgramRecord = {
 };
 
 export type PaneInfo = AgentPaneMeta & {
+  alive?: boolean;
   programs?: ProgramRecord[];
 };
 
@@ -205,7 +226,14 @@ const chatControllers = new Map<number, { host: HTMLElement; ctrl: ChatPaneContr
 const mediaBlobCache = new MediaBlobCache();
 const infos = new Map<number, PaneInfo>();
 let daemonCapabilities: string[] = [];
+let capPendingPrompt = false;
+let capPermissionActions = false;
+let capAgentInterrupt = false;
+let connEpoch = 0;
 let notices: Notice[] = [];
+const promptHydrations = new PendingPromptHydrationTracker();
+const interruptBusyPanes = new Set<number>();
+const interruptErrors = new Map<number, string>();
 const dirty = new Set<number>();
 let frameQueued = false;
 let connectedOnce = false;
@@ -274,7 +302,11 @@ async function hello(h: Hello) {
     return;
   }
   connectedOnce = true;
-  daemonCapabilities = Array.isArray(h.capabilities) ? [...h.capabilities] : [];
+  const caps = Array.isArray(h.capabilities) ? h.capabilities : [];
+  daemonCapabilities = [...caps];
+  capPendingPrompt = caps.includes("pending-prompt");
+  capPermissionActions = caps.includes("permission-actions");
+  capAgentInterrupt = caps.includes("agent-interrupt");
   conn
     .request("Whoami")
     .then((r: any) => {
@@ -685,6 +717,19 @@ async function loadPanes() {
       }
     }
     for (const [pane, v] of views) syncPaneChatToggle(pane, v.el);
+    notices = syncAllPanePermissionNotices(notices, infos);
+    for (const p of infos.values()) {
+      if (isPaneAlive(p) && p.agent?.permission != null) {
+        notices = ensurePanePermissionNotice(notices, p);
+        hydratePendingPromptIfNeeded(p.id, p.agent.permission);
+      }
+      if (!isPaneAlive(p) || p.agent?.status !== "Working") {
+        interruptBusyPanes.delete(p.id);
+        interruptErrors.delete(p.id);
+      }
+    }
+    renderNotices();
+    renderWorkingAgents();
     renderProgramStatus();
   } catch {
     // Shown as a closed connection.
@@ -1284,12 +1329,47 @@ function event(ev: Record<string, any> | string) {
     }
     const v = views.get(p.id);
     if (v) syncPaneChatToggle(p.id, v.el);
+    const synced = applyPaneInfoToNotices(notices, p);
+    notices = synced.notices;
+    if (!isPaneAlive(p) || p.agent?.permission == null) {
+      promptHydrations.clearPane(p.id);
+    } else if (
+      !notices.some(
+        (x) => x.pane === p.id && x.permission === p.agent!.permission && hasVerbatimRequest(x.request),
+      )
+    ) {
+      hydratePendingPromptIfNeeded(p.id, p.agent.permission);
+    }
+    if (!isPaneAlive(p) || p.agent?.status !== "Working") {
+      interruptBusyPanes.delete(p.id);
+      interruptErrors.delete(p.id);
+    }
+    if (synced.changed) {
+      renderNotices();
+    }
+    renderWorkingAgents();
     // A pane new to this page: with no saved layout (no desktop app) it is a tab of its own.
     if (!known && !tabs.some((t) => leaves(t.root).includes(p.id))) void loadLayout();
     else {
       renderTabs();
       if (p.id === focusedPane) renderProgramStatus();
     }
+  } else if (ev.PaneExited) {
+    const exitedPane = ev.PaneExited.pane as number;
+    const exitedInfo = infos.get(exitedPane);
+    if (exitedInfo) {
+      infos.set(exitedPane, { ...exitedInfo, alive: false });
+    }
+    promptHydrations.clearPane(exitedPane);
+    interruptBusyPanes.delete(exitedPane);
+    interruptErrors.delete(exitedPane);
+    const nextNotices = withdrawExitedPaneNotices(notices, exitedPane);
+    const noticesChanged = noticesRenderSignature(nextNotices) !== noticesRenderSignature(notices);
+    notices = nextNotices;
+    if (noticesChanged) renderNotices();
+    renderWorkingAgents();
+    renderTabs();
+    if (exitedPane === focusedPane) renderProgramStatus();
   } else if (ev.PaneClosed) {
     const closedPane = ev.PaneClosed.pane as number;
     unsubscribeGrace.cancel(closedPane);
@@ -1309,22 +1389,46 @@ function event(ev: Record<string, any> | string) {
     }
     if (findPane === closedPane) closeFindBar(false);
     infos.delete(closedPane);
+    promptHydrations.clearPane(closedPane);
+    interruptBusyPanes.delete(closedPane);
+    interruptErrors.delete(closedPane);
+    const nextNotices = notices.filter((x) => x.pane !== closedPane);
+    const noticesChanged = noticesRenderSignature(nextNotices) !== noticesRenderSignature(notices);
+    notices = nextNotices;
+    if (noticesChanged) renderNotices();
+    renderWorkingAgents();
     if (closedPane === focusedPane) renderProgramStatus();
     void loadLayout();
   } else if (ev.AgentStream || ev.AgentStreamV2) {
     const delta = unwrapAgentStreamEvent(ev);
     if (delta) chatControllers.get(delta.pane)?.ctrl.applyDelta(delta);
-  } else if (ev.Notify) {
-    const n = ev.Notify;
+  } else if (ev.NotifyPrompt || ev.Notify) {
+    const n = ev.NotifyPrompt ?? ev.Notify;
     const pending = infos.get(n.pane)?.agent?.permission ?? null;
-    notices = addNotice(notices, { pane: n.pane, title: n.title, body: n.body, permission: n.permission ?? null }, pending);
+    notices = addNotice(
+      notices,
+      {
+        pane: n.pane,
+        title: n.title,
+        body: n.body,
+        permission: n.permission ?? null,
+        request: typeof n.request === "string" ? n.request : null,
+      },
+      pending,
+    );
     renderNotices();
     if (document.visibilityState !== "visible" && "Notification" in window && Notification.permission === "granted") {
       new Notification(n.title, { body: n.body, tag: `thurm-${n.pane}` });
     }
   } else if (ev.PaneRead) {
-    notices = notices.filter((x) => x.pane !== ev.PaneRead.pane);
-    renderNotices();
+    const readPane = ev.PaneRead.pane as number;
+    const nextNotices = withdrawPaneReadNotices(notices, readPane, infos.get(readPane)?.agent?.permission ?? null);
+    if (noticesRenderSignature(nextNotices) !== noticesRenderSignature(notices)) {
+      notices = nextNotices;
+      renderNotices();
+    } else {
+      notices = nextNotices;
+    }
   } else if (ev.TodoChanged) {
     todoStore.applyChanged(ev.TodoChanged.list, ev.TodoChanged.state ?? null);
     syncTodoToggle();
@@ -1339,68 +1443,219 @@ function event(ev: Record<string, any> | string) {
   }
 }
 
-function renderNotices() {
+function hydratePendingPromptIfNeeded(pane: number, promptId: number) {
+  void hydratePendingPrompt(pane, promptId, {
+    capPendingPrompt,
+    tracker: promptHydrations,
+    getEpoch: () => connEpoch,
+    getNotices: () => notices,
+    setNotices: (next) => {
+      notices = next;
+    },
+    getPaneInfo: (id) => infos.get(id),
+    requestPendingPrompt: (id) =>
+      conn.request({ GetPendingPrompt: { pane: id } }) as Promise<{ PendingPrompt?: PendingPromptPayload | null }>,
+    renderNotices: () => renderNotices(),
+  });
+}
+
+function focusNoticePane(pane: number) {
+  const i = tabs.findIndex((t) => leaves(t.root).includes(pane));
+  if (i >= 0) {
+    selected = i;
+    tabs[i].focused = pane;
+    renderTabs();
+    showTab();
+    focusPane(pane);
+  }
+}
+
+function answerNoticePermission(n: Notice, action: WebPermissionAction, reason?: string) {
+  if (n.permission === null || n.busy) return;
+  const built = buildPermissionAnswerRequest({
+    pane: n.pane,
+    prompt: n.permission,
+    action,
+    reason,
+    capPermissionActions,
+    hasVerbatimRequest: hasVerbatimRequest(n.request),
+  });
+  if (!built.ok) {
+    n.error = built.error;
+    renderNotices();
+    return;
+  }
+  const epoch = connEpoch;
+  const paneId = n.pane;
+  const promptId = n.permission;
+  n.busy = true;
+  n.error = null;
+  renderNotices();
+  conn
+    .request(built.request)
+    .then(() => {
+      if (connEpoch !== epoch) return;
+      notices = notices.filter((x) => !(x.pane === paneId && x.permission === promptId));
+      renderNotices();
+    })
+    .catch((err: Error) => {
+      if (connEpoch !== epoch) return;
+      const cur = notices.find((x) => x.pane === paneId && x.permission === promptId);
+      if (!cur) return;
+      cur.busy = false;
+      if (isStalePermissionError(err.message)) {
+        notices = notices.filter((x) => !(x.pane === paneId && x.permission === promptId));
+      } else {
+        cur.error = err.message;
+      }
+      renderNotices();
+    });
+}
+
+function interruptWorkingPane(pane: number) {
+  if (interruptBusyPanes.has(pane)) return;
+  const built = buildInterruptRequest(pane, capAgentInterrupt);
+  if (!built.ok) {
+    interruptErrors.set(pane, built.error);
+    renderWorkingAgents();
+    return;
+  }
+  const epoch = connEpoch;
+  interruptBusyPanes.add(pane);
+  interruptErrors.delete(pane);
+  renderWorkingAgents();
+  conn
+    .request(built.request)
+    .then(() => {
+      if (connEpoch !== epoch) return;
+      interruptBusyPanes.delete(pane);
+      interruptErrors.delete(pane);
+      renderWorkingAgents();
+    })
+    .catch((err: Error) => {
+      if (connEpoch !== epoch) return;
+      interruptBusyPanes.delete(pane);
+      interruptErrors.set(pane, err.message);
+      renderWorkingAgents();
+    });
+}
+
+function renderWorkingAgents() {
+  const sidebar = document.getElementById("sidebar");
+  const noticesEl = document.getElementById("notices");
+  if (!sidebar || !noticesEl) return;
+  let box = document.getElementById("working-agents");
+  const working = [...infos.values()].filter(
+    (p) => isPaneAlive(p) && (p.agent?.status === "Working" || interruptErrors.has(p.id)),
+  );
+  if (!capAgentInterrupt || working.length === 0) {
+    if (box) {
+      box.replaceChildren();
+      box.hidden = true;
+    }
+    return;
+  }
+  if (!box) {
+    box = document.createElement("section");
+    box.id = "working-agents";
+    box.setAttribute("aria-label", "Working agents");
+    sidebar.insertBefore(box, noticesEl);
+  }
+  box.hidden = false;
+  box.replaceChildren();
+  for (const p of working) {
+    const row = document.createElement("div");
+    row.className = "working-agent-row";
+    row.dataset.pane = String(p.id);
+    row.onclick = () => focusNoticePane(p.id);
+
+    const head = document.createElement("div");
+    head.className = "working-agent-head";
+    const dot = document.createElement("span");
+    dot.className = "agent working";
+    const title = document.createElement("span");
+    title.className = "working-agent-title";
+    const agentName = p.agent?.name || "Agent";
+    title.textContent = p.title ? `${agentName} · ${p.title}` : `${agentName} · Pane ${p.id}`;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "working-interrupt-btn";
+    btn.textContent = interruptBusyPanes.has(p.id) ? "Stopping…" : "Interrupt";
+    btn.disabled = interruptBusyPanes.has(p.id) || p.agent?.status !== "Working";
+    btn.title = "Interrupt working agent";
+    isolateControlEvents(btn);
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      interruptWorkingPane(p.id);
+    };
+
+    head.append(dot, title, btn);
+    row.append(head);
+
+    const errText = interruptErrors.get(p.id);
+    if (errText) {
+      const err = document.createElement("div");
+      err.className = "working-agent-error";
+      err.setAttribute("role", "alert");
+      err.textContent = errText;
+      row.append(err);
+    }
+    box.append(row);
+  }
+}
+
+function renderNotices(focusReasonPane?: number) {
   const box = $("notices");
+  const activeEl = document.activeElement as HTMLElement | null;
+  let restorePane: number | null = focusReasonPane ?? null;
+  let selStart: number | null = null;
+  let selEnd: number | null = null;
+  if (restorePane === null && activeEl && box.contains(activeEl) && activeEl.classList.contains("notice-reason-input")) {
+    const p = Number((activeEl as HTMLInputElement).dataset.pane);
+    if (Number.isFinite(p)) {
+      restorePane = p;
+      selStart = (activeEl as HTMLInputElement).selectionStart;
+      selEnd = (activeEl as HTMLInputElement).selectionEnd;
+    }
+  }
   box.replaceChildren();
   for (const n of notices) {
-    const el = document.createElement("div");
-    el.className = "notice";
-    const title = document.createElement("div");
-    title.className = "title";
-    title.textContent = n.title;
-    const body = document.createElement("div");
-    body.className = "body";
-    body.textContent = n.body;
-    el.append(title, body);
-    if (n.permission !== null) {
-      const actions = document.createElement("div");
-      actions.className = "actions";
-      for (const allow of [true, false]) {
-        const b = document.createElement("button");
-        b.type = "button";
-        b.className = allow ? "allow" : "deny";
-        b.textContent = allow ? "Approve" : "Deny";
-        b.onclick = (e) => {
-          e.stopPropagation();
-          conn
-            .request({ AnswerPermission: { pane: n.pane, prompt: n.permission, allow } })
-            .then(() => {
-              notices = notices.filter((x) => x !== n);
-              renderNotices();
-            })
-            .catch((err: Error) => {
-              n.error = err.message;
-              renderNotices();
-            });
-        };
-        actions.append(b);
-      }
-      el.append(actions);
-    }
-    if (n.error) {
-      const err = document.createElement("div");
-      err.className = "error";
-      err.textContent = n.error;
-      el.append(err);
-    }
-    el.onclick = () => {
-      const i = tabs.findIndex((t) => leaves(t.root).includes(n.pane));
-      if (i >= 0) {
-        selected = i;
-        tabs[i].focused = n.pane;
-        renderTabs();
-        showTab();
-        focusPane(n.pane);
-      }
-    };
-    box.append(el);
+    box.append(
+      renderNoticeElement(n, {
+        capPermissionActions,
+        onFocusPane: focusNoticePane,
+        onAnswer: answerNoticePermission,
+        onToggleReason: (notice, open) => {
+          notice.reasonOpen = open;
+          if (!open) notice.error = null;
+          renderNotices(open ? notice.pane : undefined);
+        },
+        onValidationError: (notice, error) => {
+          notice.error = error;
+          renderNotices(notice.reasonOpen ? notice.pane : undefined);
+        },
+      }),
+    );
   }
   if ("Notification" in window && Notification.permission === "default" && notices.length) {
     const b = document.createElement("button");
     b.type = "button";
     b.textContent = "Notify me when this tab is hidden";
-    b.onclick = () => void Notification.requestPermission().then(renderNotices);
+    b.onclick = () => void Notification.requestPermission().then(() => renderNotices());
     box.append(b);
+  }
+  if (restorePane !== null) {
+    const inputEl = box.querySelector<HTMLInputElement>(`.notice-reason-input[data-pane="${restorePane}"]`);
+    if (inputEl) {
+      inputEl.focus();
+      if (selStart !== null && selEnd !== null) {
+        inputEl.setSelectionRange(selStart, selEnd);
+      } else {
+        const len = inputEl.value.length;
+        inputEl.setSelectionRange(len, len);
+      }
+    }
   }
 }
 
@@ -1447,7 +1702,17 @@ async function main() {
         chatControllers.delete(pane);
       }
       mediaBlobCache.revokeAll();
+      connEpoch++;
+      promptHydrations.clearAll();
+      interruptBusyPanes.clear();
+      interruptErrors.clear();
       daemonCapabilities = [];
+      capPendingPrompt = false;
+      capPermissionActions = false;
+      capAgentInterrupt = false;
+      notices = notices.filter((n) => n.permission === null);
+      renderNotices();
+      renderWorkingAgents();
       focusedPane = null;
       syncCopyModeUi(null);
       todoStore.clear();

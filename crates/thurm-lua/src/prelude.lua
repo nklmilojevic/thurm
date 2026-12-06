@@ -400,6 +400,101 @@ function thurm.focus(pane)
   request({ Ui = { Focus = { pane = pane } } })
 end
 
+local function resolve_pane(pane, usage)
+  if pane == nil then
+    pane = thurm.pane or thurm.focused()
+  end
+  check(type(pane) == "number" and math.type(pane) == "integer" and pane >= 0, usage)
+  return pane
+end
+
+local function is_unicode_whitespace(cp)
+  return cp == 0x20
+    or (cp >= 0x09 and cp <= 0x0D)
+    or cp == 0x85
+    or cp == 0xA0
+    or cp == 0x1680
+    or (cp >= 0x2000 and cp <= 0x200A)
+    or cp == 0x2028
+    or cp == 0x2029
+    or cp == 0x202F
+    or cp == 0x205F
+    or cp == 0x3000
+end
+
+local function sanitize_denial_reason(raw)
+  check(type(raw) == "string", "usage: thurm.answer reason must be a string")
+  local normalized = raw:gsub("\r\n", " "):gsub("[\r\n]", " ")
+  check(utf8.len(normalized) ~= nil, "invalid denial reason")
+  local first_pos = nil
+  local last_end = 0
+  for pos, cp in utf8.codes(normalized) do
+    check(not ((cp >= 0x00 and cp <= 0x1F) or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F)),
+      "invalid denial reason")
+    if not is_unicode_whitespace(cp) then
+      if first_pos == nil then
+        first_pos = pos
+      end
+      last_end = (utf8.offset(normalized, 2, pos) or (#normalized + 1)) - 1
+    end
+  end
+  local trimmed = first_pos and normalized:sub(first_pos, last_end) or ""
+  check(trimmed ~= "", "invalid denial reason")
+  check(#trimmed <= 4096, "denial reason is too long")
+  return trimmed
+end
+
+function thurm.pending(pane)
+  pane = resolve_pane(pane, "usage: thurm.pending(pane?)")
+  local resp = request({ GetPendingPrompt = { pane = pane } })
+  if type(resp) ~= "table" then
+    return nil
+  end
+  local p = resp.PendingPrompt
+  if p == nil or p == thurm.json.null then
+    return nil
+  end
+  return p
+end
+
+function thurm.answer(opts)
+  check(type(opts) == "table",
+    "usage: thurm.answer({ pane?, prompt?, action = \"allow_once\"|\"allow_for_session\"|\"deny\"|\"deny_with_reason\", reason? })")
+  local pane = resolve_pane(opts.pane, "usage: thurm.answer pane must be a non-negative integer")
+  local action = opts.action
+  local wire_action
+  if action == "allow_once" then
+    wire_action = "AllowOnce"
+  elseif action == "allow_for_session" then
+    wire_action = "AllowForSession"
+  elseif action == "deny" then
+    wire_action = "Deny"
+  elseif action == "deny_with_reason" then
+    wire_action = { DenyWithReason = { reason = sanitize_denial_reason(opts.reason) } }
+  else
+    check(false,
+      "usage: thurm.answer action must be allow_once, allow_for_session, deny, or deny_with_reason")
+  end
+  local prompt = opts.prompt
+  if prompt == nil then
+    local pending = thurm.pending(pane)
+    if pending == nil then
+      error("no pending permission prompt in pane " .. tostring(pane), 2)
+    end
+    prompt = pending.prompt
+  end
+  check(type(prompt) == "number" and math.type(prompt) == "integer" and prompt >= 0,
+    "usage: thurm.answer prompt must be a non-negative integer")
+  request({ AnswerPermissionWith = { pane = pane, prompt = prompt, action = wire_action } })
+  return true
+end
+
+function thurm.interrupt(pane)
+  pane = resolve_pane(pane, "usage: thurm.interrupt(pane?)")
+  request({ InterruptAgent = { pane = pane } })
+  return true
+end
+
 function thurm.wait(pane, opts)
   opts = opts or {}
   local until_

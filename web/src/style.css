@@ -115,14 +115,46 @@ button[aria-pressed="true"], button.active {
 .program-progress { margin-left: auto; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
 .program-text { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
+#working-agents { border-top: 1px solid var(--overlay); max-height: 24%; overflow-y: auto; }
+#working-agents[hidden] { display: none; }
+.working-agent-row { padding: 7px 12px; border-bottom: 1px solid var(--overlay); cursor: pointer; display: flex; flex-direction: column; gap: 4px; }
+.working-agent-head { display: flex; align-items: center; gap: 6px; }
+.working-agent-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 600; }
+.working-interrupt-btn { font-size: 11px; padding: 2px 8px; background: color-mix(in srgb, var(--error) 20%, var(--overlay)); color: var(--error); font-weight: 600; flex: none; }
+.working-interrupt-btn:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
+.working-agent-error { color: var(--error); font-size: 11.5px; }
+
 #notices { border-top: 1px solid var(--overlay); max-height: 40%; overflow-y: auto; }
 #notices:empty { display: none; }
 .notice { padding: 8px 12px; border-bottom: 1px solid var(--overlay); cursor: pointer; }
 .notice .title { font-weight: 600; }
 .notice .body { color: var(--muted); white-space: pre-wrap; }
-.notice .actions { display: flex; gap: 6px; margin-top: 6px; }
-.notice .allow { background: var(--ok); color: var(--surface); }
-.notice .error { color: var(--error); }
+.notice .notice-request {
+  margin: 6px 0 0; padding: 6px 8px;
+  background: var(--bg); border: 1px solid var(--overlay); border-radius: 6px;
+  font: 11.5px/1.4 "JetBrains Mono", ui-monospace, monospace;
+  max-height: 110px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+  user-select: text; cursor: text;
+}
+.notice .notice-request-missing { margin-top: 6px; font-size: 11.5px; color: var(--warn); }
+.notice .actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.notice .actions button { font-size: 11.5px; padding: 3px 8px; }
+.notice .actions button:disabled { opacity: 0.45; cursor: not-allowed; filter: none; }
+.notice .allow { background: var(--ok); color: var(--surface); font-weight: 600; }
+.notice .allow-session { background: color-mix(in srgb, var(--ok) 22%, var(--overlay)); color: var(--ok); font-weight: 600; }
+.notice .deny { background: color-mix(in srgb, var(--error) 22%, var(--overlay)); color: var(--error); font-weight: 600; }
+.notice .notice-reason-form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.notice .notice-reason-input {
+  flex: 1 1 120px; min-width: 0; font: inherit; font-size: 12px;
+  color: var(--text); background: var(--bg);
+  border: 1px solid var(--overlay); border-radius: 6px; padding: 4px 7px;
+}
+.notice .notice-reason-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.notice .error { color: var(--error); font-size: 11.5px; margin-top: 4px; }
+.visually-hidden {
+  position: absolute; clip-path: inset(50%); overflow: hidden;
+  width: 1px; height: 1px; margin: -1px; padding: 0; border: 0; white-space: nowrap;
+}
 
 #panes { flex: 1; position: relative; min-width: 0; }
 .split { position: absolute; display: flex; }

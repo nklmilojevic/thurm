@@ -1115,7 +1115,8 @@ final class TabContentView: NSView {
             SessionManager.shared.withdrawNotificationsOnScreen()
         }
         setFocusedPane(pane)
-        if let responder = activeResponder(for: pane) ?? (view as NSView?) {
+        if let responder = activeResponder(for: pane) ?? (view as NSView?),
+           !responder.isHiddenOrHasHiddenAncestor {
             window?.makeFirstResponder(responder)
         }
     }
@@ -1368,8 +1369,8 @@ final class TabContentView: NSView {
     func hideFindBar() {
         guard let bar = findBar, !bar.isHidden else { return }
         bar.isHidden = true
-        if let view = views[focusedPane] {
-            window?.makeFirstResponder(view)
+        if let responder = activeResponder(for: focusedPane), !responder.isHiddenOrHasHiddenAncestor {
+            window?.makeFirstResponder(responder)
         }
     }
 

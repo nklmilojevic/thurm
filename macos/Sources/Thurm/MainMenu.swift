@@ -569,6 +569,8 @@ enum MainMenu {
                           name: "switch_workspace"))
         menu.addItem(item("Switch to Agent…", #selector(AppDelegate.switchAgent(_:)), "a", [.command, .shift],
                           name: "switch_agent"))
+        menu.addItem(item("Agent Attention Inbox…", #selector(AppDelegate.showAgentAttentionInbox(_:)), "i",
+                          [.command, .shift], name: "agent_attention_inbox"))
         menu.addItem(item("Go to Anything…", #selector(AppDelegate.goToAnything(_:)), "p",
                           name: "go_to_anything"))
         menu.addItem(item("Agent Wall", #selector(TerminalWindowController.toggleAgentWall(_:)), "a",

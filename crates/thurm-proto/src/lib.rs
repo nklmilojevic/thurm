@@ -1067,6 +1067,28 @@ pub enum PermissionAction {
     DenyWithReason { reason: String },
 }
 
+/// Maximum UTF-8 byte length accepted for [`PermissionAction::DenyWithReason::reason`].
+pub const MAX_DENIAL_REASON_BYTES: usize = 4096;
+
+/// Normalizes and validates an agent permission denial reason across CLI, FFI, and daemon.
+///
+/// Replaces `\r\n`, `\r`, and `\n` with spaces, rejects any remaining control characters,
+/// trims leading/trailing Unicode whitespace, and enforces [`MAX_DENIAL_REASON_BYTES`].
+pub fn sanitize_denial_reason(reason: &str) -> Result<String, &'static str> {
+    let normalized = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    if normalized.chars().any(|c| c.is_control()) {
+        return Err("invalid denial reason");
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err("invalid denial reason");
+    }
+    if trimmed.len() > MAX_DENIAL_REASON_BYTES {
+        return Err("denial reason is too long");
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// The most files a batch of [`Request::UploadBegin`] holds (its `count`).
 pub const MAX_UPLOAD_BATCH: u32 = 256;
 
@@ -3478,6 +3500,16 @@ mod tests {
         assert_eq!(CAP_AGENT_INTERRUPT, "agent-interrupt");
         assert!(CAPABILITIES.contains(&CAP_PERMISSION_ACTIONS));
         assert!(CAPABILITIES.contains(&CAP_AGENT_INTERRUPT));
+
+        assert_eq!(
+            sanitize_denial_reason("  line1\r\nline2\nline3\r ").unwrap(),
+            "line1 line2 line3"
+        );
+        assert_eq!(sanitize_denial_reason("\u{00A0}"), Err("invalid denial reason"));
+        assert_eq!(
+            sanitize_denial_reason(&"a".repeat(MAX_DENIAL_REASON_BYTES + 1)),
+            Err("denial reason is too long")
+        );
 
         let reqs = [
             (

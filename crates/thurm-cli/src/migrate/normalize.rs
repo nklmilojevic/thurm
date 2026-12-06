@@ -16,6 +16,7 @@ const VALID_ACTIONS: &[&str] = &[
     "new_workspace",
     "switch_workspace",
     "switch_agent",
+    "agent_attention_inbox",
     "go_to_anything",
     "agent_wall",
     "rename_workspace",

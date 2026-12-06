@@ -1346,6 +1346,191 @@ final class Core {
         }
     }
 
+    // MARK: Permission Prompts & Agent Interrupt
+
+    func supportsPendingPrompt(host: HostId = localHost) -> Bool {
+        guard let c = clients[host] else { return false }
+        return thurm_supports_pending_prompt(c)
+    }
+
+    func supportsPermissionActions(host: HostId = localHost) -> Bool {
+        guard let c = clients[host] else { return false }
+        return thurm_supports_permission_actions(c)
+    }
+
+    func supportsAgentInterrupt(host: HostId = localHost) -> Bool {
+        guard let c = clients[host] else { return false }
+        return thurm_supports_agent_interrupt(c)
+    }
+
+    func fetchPendingPromptAsync(
+        _ pane: PaneKey,
+        completion: @escaping @MainActor @Sendable (Result<PermissionPrompt?, PermissionRequestError>) -> Void
+    ) {
+        guard isConnected(pane.host) else {
+            completion(.failure(.unreachable))
+            return
+        }
+        guard supportsPendingPrompt(host: pane.host) else {
+            completion(.failure(.unsupported))
+            return
+        }
+        requestAsync(
+            object: ["GetPendingPrompt": ["pane": pane.number]],
+            host: pane.host,
+            timeout: Core.mainThreadTimeout
+        ) { resp in
+            completion(Self.classifyPendingPromptReply(resp, host: pane.host))
+        }
+    }
+
+    func answerPermissionWithAsync(
+        _ pane: PaneKey,
+        prompt: UInt64,
+        action: PermissionAction,
+        completion: @escaping @MainActor @Sendable (Result<Void, PermissionRequestError>) -> Void
+    ) {
+        let validatedAction: PermissionAction
+        if case .denyWithReason(let rawReason) = action {
+            switch PermissionAction.sanitizeDenialReason(rawReason) {
+            case .success(let clean):
+                validatedAction = .denyWithReason(clean)
+            case .failure(let err):
+                completion(.failure(.invalidDenialReason(err.localizedDescription)))
+                return
+            }
+        } else {
+            validatedAction = action
+        }
+
+        guard isConnected(pane.host) else {
+            completion(.failure(.unreachable))
+            return
+        }
+
+        let payload: [String: Any]
+        if supportsPermissionActions(host: pane.host) {
+            payload = [
+                "AnswerPermissionWith": [
+                    "pane": pane.number,
+                    "prompt": NSNumber(value: prompt),
+                    "action": validatedAction.wireJSON,
+                ],
+            ]
+        } else {
+            switch validatedAction {
+            case .allowOnce, .deny:
+                payload = [
+                    "AnswerPermission": [
+                        "pane": pane.number,
+                        "prompt": NSNumber(value: prompt),
+                        "allow": validatedAction == .allowOnce,
+                    ],
+                ]
+            case .allowForSession, .denyWithReason:
+                // Never silently downgrade extended permission actions on legacy daemons.
+                completion(.failure(.unsupported))
+                return
+            }
+        }
+
+        requestAsync(object: payload, host: pane.host, timeout: Core.mainThreadTimeout) { resp in
+            completion(Self.classifyPermissionAnswerReply(resp))
+        }
+    }
+
+    func interruptAgentAsync(
+        _ pane: PaneKey,
+        completion: @escaping @MainActor @Sendable (InterruptOutcome) -> Void
+    ) {
+        guard isConnected(pane.host) else {
+            completion(.unreachable)
+            return
+        }
+        guard supportsAgentInterrupt(host: pane.host) else {
+            completion(.unsupported)
+            return
+        }
+        requestAsync(
+            object: ["InterruptAgent": ["pane": pane.number]],
+            host: pane.host,
+            timeout: Core.mainThreadTimeout
+        ) { resp in
+            completion(Self.classifyInterruptReply(resp))
+        }
+    }
+
+    nonisolated static func classifyPendingPromptReply(
+        _ resp: Any?,
+        host: HostId
+    ) -> Result<PermissionPrompt?, PermissionRequestError> {
+        guard let resp else {
+            return .failure(.unreachable)
+        }
+        if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+            return .failure(PermissionRequestError.fromDaemonError(err))
+        }
+        guard let v = JSON.variant(resp), v.name == "PendingPrompt" else {
+            return .failure(.daemonError("Unexpected pending prompt response."))
+        }
+        if v.payload == nil || v.payload is NSNull {
+            return .success(nil)
+        }
+        guard let d = v.payload as? [String: Any],
+              let paneId = jsonUInt64(d["pane"]),
+              let promptId = jsonUInt64(d["prompt"]) else {
+            return .failure(.daemonError("Invalid pending prompt payload."))
+        }
+        let prompt = PermissionPrompt(
+            pane: PaneKey(host, paneId),
+            id: promptId,
+            title: jsonString(d["title"]) ?? "Permission Required",
+            body: jsonString(d["body"]) ?? "",
+            verbatimRequest: jsonString(d["request"]),
+            receivedAt: Date()
+        )
+        return .success(prompt)
+    }
+
+    nonisolated static func classifyPermissionAnswerReply(_ resp: Any?) -> Result<Void, PermissionRequestError> {
+        guard let resp else {
+            return .failure(.unreachable)
+        }
+        if JSON.variant(resp)?.name == "Ok" {
+            return .success(())
+        }
+        if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+            return .failure(PermissionRequestError.fromDaemonError(err))
+        }
+        return .failure(.daemonError("Unexpected permission response."))
+    }
+
+    nonisolated static func classifyInterruptReply(_ resp: Any?) -> InterruptOutcome {
+        guard let resp else {
+            return .unreachable
+        }
+        if JSON.variant(resp)?.name == "Ok" {
+            return .interrupted
+        }
+        guard let d = resp as? [String: Any], let err = jsonString(d["error"]) else {
+            return .failed("Unexpected interrupt response.")
+        }
+        let lower = err.lowercased()
+        if lower.contains("attached terminal") {
+            return .attachedTerminal
+        }
+        if lower.contains("no working agent") {
+            return .noWorkingAgent
+        }
+        if lower.contains("no such pane") || lower.contains("longer running") {
+            return .paneExited
+        }
+        if lower.contains("does not know") || lower.contains("unknown request") || lower.contains("does not support") {
+            return .unsupported
+        }
+        return .failed(err)
+    }
+
     /// Sends `files` (local paths, each with the name to send it as, or nil for its own) to
     /// `pane`'s host as one batch; the daemon types their paths into the pane once all have
     /// landed. `onProgress` and `onFinish` run on the main thread. Returns the id for

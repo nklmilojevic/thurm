@@ -2162,3 +2162,167 @@ fn lua_get_and_set_serialize_toml_and_validate_inputs() {
         json!({ "key": "font.fallback", "value": "[\"SF Mono\", \"Menlo\"]" })
     );
 }
+
+#[test]
+fn lua_pending_answer_and_interrupt_validate_and_send_expected_wire_payloads() {
+    struct PermissionHost {
+        calls: Mutex<Vec<Value>>,
+        pending_none: std::sync::atomic::AtomicBool,
+    }
+
+    impl Host for PermissionHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            assert_eq!(method, "request");
+            let req = params["request"].clone();
+            self.calls.lock().unwrap().push(req.clone());
+            if req == json!("FocusHistory") {
+                return Ok(json!({
+                    "FocusHistory": [
+                        { "pane": 11, "focused": false },
+                        { "pane": 9, "focused": true }
+                    ]
+                }));
+            }
+            if let Some(obj) = req.get("GetPendingPrompt") {
+                if self.pending_none.load(std::sync::atomic::Ordering::SeqCst)
+                    || obj["pane"] == json!(8)
+                {
+                    return Ok(json!({ "PendingPrompt": null }));
+                }
+                return Ok(json!({
+                    "PendingPrompt": {
+                        "pane": obj["pane"],
+                        "prompt": 42,
+                        "title": "Claude Code",
+                        "body": "Run tool",
+                        "request": "Bash: git status"
+                    }
+                }));
+            }
+            if req.get("AnswerPermissionWith").is_some() || req.get("InterruptAgent").is_some() {
+                return Ok(json!("Ok"));
+            }
+            Err(format!("unexpected request {req}"))
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let host = Arc::new(PermissionHost {
+        calls: Mutex::new(Vec::new()),
+        pending_none: std::sync::atomic::AtomicBool::new(false),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+
+    // 1. Run with thurm.pane = nil so thurm.focused() resolves pane 9.
+    let done = rt.load(Spec {
+        instance: 88,
+        name: "perm-focused".into(),
+        source: r#"
+            local p = thurm.pending()
+            assert(p.pane == 9 and p.prompt == 42 and p.request == "Bash: git status")
+            assert(thurm.pending(8) == nil)
+            assert(thurm.interrupt() == true)
+            assert(thurm.pending(7).pane == 7)
+            assert(thurm.answer({ pane = 7, prompt = 42, action = "allow_for_session" }) == true)
+            assert(thurm.answer({ pane = 7, action = "deny_with_reason", reason = "  line1\r\nline2\nline3  " }) == true)
+            assert(thurm.answer({ pane = 7, prompt = 42, action = "allow_once" }) == true)
+            assert(thurm.answer({ pane = 7, prompt = 42, action = "deny" }) == true)
+            assert(thurm.answer({ pane = 7, prompt = 42, action = "deny_with_reason", reason = "\u{00A0}" .. string.rep("a", 4096) .. "\u{3000}" }) == true)
+            assert(thurm.interrupt(7) == true)
+
+            -- Validation failures (must not send wire requests)
+            assert(not pcall(thurm.answer, "not-a-table"))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "bogus" }))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason" }))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "" }))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "   \n " }))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "\u{00A0}\u{2003}\u{3000}" }))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "bad\x1besc" }))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "bad\x7fdel" }))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = "bad\u{0085}nel" }))
+            assert(not pcall(thurm.answer, { pane = 7, prompt = 42, action = "deny_with_reason", reason = string.rep("a", 4097) }))
+            assert(not pcall(thurm.pending, -1))
+            assert(not pcall(thurm.pending, 1.5))
+            assert(not pcall(thurm.interrupt, "7"))
+            -- Auto-lookup when no prompt is pending fails cleanly.
+            assert(not pcall(thurm.answer, { pane = 8, action = "deny" }))
+        "#
+        .into(),
+        file: "perm.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Value::Null));
+
+    // 2. Run with thurm.pane = 15 so thurm.pending() / thurm.interrupt() use thurm.pane without FocusHistory.
+    let pre_count = host.calls.lock().unwrap().len();
+    let done2 = rt.load(Spec {
+        instance: 89,
+        name: "perm-ctx-pane".into(),
+        source: r#"
+            assert(thurm.pending().pane == 15)
+            assert(thurm.answer({ action = "allow_once" }) == true)
+            assert(thurm.interrupt() == true)
+        "#
+        .into(),
+        file: "perm2.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: Some(15),
+        log: None,
+        script: false,
+    });
+    assert_eq!(done2.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Value::Null));
+
+    let calls = host.calls.lock().unwrap().clone();
+    assert_eq!(
+        &calls[..pre_count],
+        &[
+            json!("FocusHistory"),
+            json!({ "GetPendingPrompt": { "pane": 9 } }),
+            json!({ "GetPendingPrompt": { "pane": 8 } }),
+            json!("FocusHistory"),
+            json!({ "InterruptAgent": { "pane": 9 } }),
+            json!({ "GetPendingPrompt": { "pane": 7 } }),
+            json!({ "AnswerPermissionWith": { "pane": 7, "prompt": 42, "action": "AllowForSession" } }),
+            json!({ "GetPendingPrompt": { "pane": 7 } }),
+            json!({
+                "AnswerPermissionWith": {
+                    "pane": 7,
+                    "prompt": 42,
+                    "action": { "DenyWithReason": { "reason": "line1 line2 line3" } }
+                }
+            }),
+            json!({ "AnswerPermissionWith": { "pane": 7, "prompt": 42, "action": "AllowOnce" } }),
+            json!({ "AnswerPermissionWith": { "pane": 7, "prompt": 42, "action": "Deny" } }),
+            json!({
+                "AnswerPermissionWith": {
+                    "pane": 7,
+                    "prompt": 42,
+                    "action": { "DenyWithReason": { "reason": "a".repeat(4096) } }
+                }
+            }),
+            json!({ "InterruptAgent": { "pane": 7 } }),
+            json!({ "GetPendingPrompt": { "pane": 8 } }),
+        ]
+    );
+    assert_eq!(
+        &calls[pre_count..],
+        &[
+            json!({ "GetPendingPrompt": { "pane": 15 } }),
+            json!({ "GetPendingPrompt": { "pane": 15 } }),
+            json!({ "AnswerPermissionWith": { "pane": 15, "prompt": 42, "action": "AllowOnce" } }),
+            json!({ "InterruptAgent": { "pane": 15 } }),
+        ]
+    );
+}

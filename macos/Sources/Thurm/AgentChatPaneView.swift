@@ -263,6 +263,7 @@ final class AgentChatPaneViewModel: ObservableObject {
     @Published var draftText = ""
     @Published var attachments: [AgentPendingAttachment] = []
     @Published var composerBannerError: String? = nil
+    @Published var permissionDockState = InlinePermissionDock.DockState()
 
     init(pane: PaneKey) {
         self.pane = pane
@@ -583,6 +584,7 @@ struct AgentChatPaneView: View {
     @ObservedObject var store: AgentStreamStore
     @ObservedObject var stream: PaneAgentStream
     @ObservedObject var viewModel: AgentChatPaneViewModel
+    @ObservedObject private var permissionStore = PendingPermissionStore.shared
     let onSwitchToTerminal: @MainActor () -> Void
     let onFocusPane: @MainActor () -> Void
     let onRegisterComposerTextView: @MainActor (NSTextView?) -> Void
@@ -618,15 +620,19 @@ struct AgentChatPaneView: View {
     private var agent: AgentState? { paneInfo?.agent }
     private var isWorking: Bool { agent?.status == .working }
     private var isNeedsInput: Bool { agent?.status == .needsInput }
-    private var pendingPrompt: AgentPromptDetails? {
-        guard let id = agent?.permission else { return nil }
-        if let p = store.pendingPrompts[pane], p.promptId == id { return p }
-        return AgentPromptDetails(
-            pane: pane,
-            promptId: id,
-            title: agent?.name ?? "Permission Required",
-            body: agent?.statusDetail(blockedKind: paneInfo?.blockedKind) ?? "Needs permission",
-            request: nil
+    private var pendingPrompt: PermissionPrompt? {
+        permissionStore.effectivePrompt(for: pane, info: paneInfo)
+    }
+    private var chatChromeColors: ChromeColors {
+        _ = store.themeRevision
+        let t = SessionManager.shared.config.theme
+        return ChromeColors(
+            background: t.background,
+            foreground: t.foreground,
+            cursor: t.cursor,
+            palette: t.palette,
+            isDark: t.isDark,
+            p3: themeColorsAreDisplayP3
         )
     }
 
@@ -650,14 +656,32 @@ struct AgentChatPaneView: View {
 
                     VStack(spacing: 8) {
                         if let prompt = pendingPrompt {
-                            AgentMacPermissionDock(
-                                pane: pane,
+                            InlinePermissionDock(
                                 prompt: prompt,
-                                chrome: chrome,
-                                typography: typography,
-                                store: store,
-                                onError: { viewModel.composerBannerError = $0 },
-                                onSwitchToTerminal: onSwitchToTerminal
+                                agentName: agent?.name,
+                                agentStatus: agent?.status,
+                                supportsPermissionActions: permissionStore.supportsPermissionActions(pane.host),
+                                supportsInterrupt: permissionStore.supportsAgentInterrupt(pane.host),
+                                showWorkingInterruptPill: false,
+                                isSubmitting: permissionStore.isSubmitting(pane, promptId: prompt.id),
+                                isInterrupting: permissionStore.isInterrupting(pane),
+                                errorMessage: permissionStore.lastErrors[pane],
+                                chrome: chatChromeColors,
+                                dockState: $viewModel.permissionDockState,
+                                onAction: { action in
+                                    permissionStore.answerPermission(pane: pane, promptId: prompt.id, action: action)
+                                },
+                                onInterrupt: {
+                                    permissionStore.interruptAgent(pane: pane)
+                                },
+                                onDismissError: {
+                                    permissionStore.clearError(for: pane)
+                                },
+                                onFocusRequested: { wantsFocus in
+                                    if !wantsFocus {
+                                        onFocusPane()
+                                    }
+                                }
                             )
                         } else if needsUnstructuredInput {
                             AgentMacNeedsInputCard(
@@ -3024,149 +3048,7 @@ private struct AgentMacMediaLightboxView: View {
     }
 }
 
-// MARK: - Pinned Bottom Stack (Permission Dock, NeedsInput, Queue, Composer)
-
-private struct AgentMacPermissionDock: View {
-    let pane: PaneKey
-    let prompt: AgentPromptDetails
-    let chrome: ChromePalette
-    let typography: AgentChatTypography
-    let store: AgentStreamStore
-    let onError: (String) -> Void
-    let onSwitchToTerminal: () -> Void
-
-    @State private var showDenyReason = false
-    @State private var denyReason = ""
-    @State private var busy = false
-
-    private var supportsExtended: Bool {
-        store.hasCapability(pane.host, "permission-actions")
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.shield.fill")
-                    .font(.system(size: typography.emptySubtitle))
-                    .foregroundStyle(Color(nsColor: chrome.warning))
-                Text(prompt.title)
-                    .font(.system(size: typography.notice, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                Spacer()
-                Button("Terminal", action: onSwitchToTerminal)
-                    .font(.system(size: typography.caption, weight: .medium))
-                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                    .buttonStyle(.plain)
-            }
-
-            if let verbatim = prompt.request, !verbatim.isEmpty {
-                Text(verbatim)
-                    .font(.system(size: typography.codeBlock, design: .monospaced))
-                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                    .textSelection(.enabled)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color(nsColor: chrome.canvas))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                    )
-            } else if !prompt.body.isEmpty {
-                Text(prompt.body)
-                    .font(.system(size: typography.notice))
-                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                    .textSelection(.enabled)
-            }
-
-            if showDenyReason {
-                HStack(spacing: 8) {
-                    TextField("Tell the agent why or what to do instead…", text: $denyReason)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: typography.notice))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(Color(nsColor: chrome.canvas))
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                        )
-                        .onSubmit {
-                            let reason = denyReason.trimmingCharacters(in: .whitespacesAndNewlines)
-                            submit(reason.isEmpty ? .deny : .denyWithReason(reason))
-                        }
-                    Button("Send Denial") {
-                        let reason = denyReason.trimmingCharacters(in: .whitespacesAndNewlines)
-                        submit(reason.isEmpty ? .deny : .denyWithReason(reason))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(busy)
-                }
-            }
-
-            HStack(spacing: 8) {
-                Button("Allow Once") { submit(.allowOnce) }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(nsColor: chrome.accent))
-                    .controlSize(.small)
-                    .disabled(busy)
-
-                if supportsExtended {
-                    Button("Allow for Session") { submit(.allowForSession) }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(busy)
-                }
-
-                Button("Deny") { submit(.deny) }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(busy)
-
-                if supportsExtended {
-                    Button("Deny with Reason…") { showDenyReason.toggle() }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                        .disabled(busy)
-                }
-
-                Spacer()
-
-                Button("Interrupt") {
-                    store.interruptAgent(pane: pane) { if let err = $0 { onError(err) } }
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(Color(nsColor: chrome.danger))
-            }
-        }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(nsColor: chrome.surfaceRaised))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color(nsColor: chrome.warning).opacity(0.45), lineWidth: 0.75)
-        )
-    }
-
-    private func submit(_ action: AgentPermissionActionChoice) {
-        busy = true
-        store.answerPermission(pane: pane, promptId: prompt.promptId, action: action) { err in
-            busy = false
-            if let err { onError(err) }
-        }
-    }
-}
+// MARK: - Pinned Bottom Stack (NeedsInput, Queue, Composer)
 
 private struct AgentMacNeedsInputCard: View {
     let pane: PaneKey

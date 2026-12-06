@@ -64,6 +64,9 @@ pub struct Session {
     pending_subscribe_reqs: HashMap<u64, PaneId>,
     pending_attach_chunks: HashMap<PaneId, AttachChunks>,
     daemon_delta_attach: bool,
+    daemon_pending_prompt: bool,
+    daemon_permission_actions: bool,
+    daemon_agent_interrupt: bool,
     dark: bool,
     engine: EngineConfig,
     last_sent: Instant,
@@ -145,6 +148,9 @@ impl Session {
             pending_subscribe_reqs: HashMap::new(),
             pending_attach_chunks: HashMap::new(),
             daemon_delta_attach: false,
+            daemon_pending_prompt: false,
+            daemon_permission_actions: false,
+            daemon_agent_interrupt: false,
             dark,
             engine: EngineConfig::from_config(&default_web_config(), dark),
             last_sent: Instant::now(),
@@ -162,9 +168,22 @@ impl Session {
                 CAP_DELTA_ATTACH.into(),
                 thurm_proto::CAP_AGENT_STREAM.into(),
                 thurm_proto::CAP_AGENT_MEDIA.into(),
+                thurm_proto::CAP_PENDING_PROMPT.into(),
             ],
         });
         s
+    }
+
+    pub fn supports_pending_prompt(&self) -> bool {
+        self.daemon_pending_prompt
+    }
+
+    pub fn supports_permission_actions(&self) -> bool {
+        self.daemon_permission_actions
+    }
+
+    pub fn supports_agent_interrupt(&self) -> bool {
+        self.daemon_agent_interrupt
     }
 
     /// Bytes from the WebSocket, in any chunks.
@@ -284,6 +303,15 @@ impl Session {
                 self.daemon_delta_attach = capabilities
                     .iter()
                     .any(|c| c == thurm_proto::CAP_DELTA_ATTACH);
+                self.daemon_pending_prompt = capabilities
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_PENDING_PROMPT);
+                self.daemon_permission_actions = capabilities
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_PERMISSION_ACTIONS);
+                self.daemon_agent_interrupt = capabilities
+                    .iter()
+                    .any(|c| c == thurm_proto::CAP_AGENT_INTERRUPT);
                 json!({
                     "kind": "hello",
                     "version": version,
@@ -991,6 +1019,7 @@ mod tests {
                         CAP_DELTA_ATTACH.to_owned(),
                         thurm_proto::CAP_AGENT_STREAM.to_owned(),
                         thurm_proto::CAP_AGENT_MEDIA.to_owned(),
+                        thurm_proto::CAP_PENDING_PROMPT.to_owned(),
                     ]
                 );
             }
@@ -2018,5 +2047,174 @@ mod tests {
         assert_eq!(evs[3]["event"]["AgentStreamV2"]["pane"], 7);
         assert_eq!(evs[4]["kind"], "event");
         assert_eq!(evs[4]["event"]["AgentStream"]["pane"], 7);
+    }
+
+    #[test]
+    fn pending_prompt_permission_actions_and_interrupt_round_trip() {
+        use thurm_proto::{
+            CAP_AGENT_INTERRUPT, CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS, PendingPrompt,
+            PermissionAction,
+        };
+
+        let mut s = Session::new(true);
+        assert!(!s.supports_pending_prompt());
+        assert!(!s.supports_permission_actions());
+        assert!(!s.supports_agent_interrupt());
+
+        // Hello with CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS, CAP_AGENT_INTERRUPT.
+        let mut caps: Vec<String> = CAPABILITIES.iter().map(|c| (*c).to_owned()).collect();
+        caps.push(CAP_PENDING_PROMPT.to_owned());
+        s.receive(&server(&ServerMessage::Response {
+            id: s.hello_id,
+            result: Ok(Response::Hello {
+                version: PROTOCOL_VERSION,
+                daemon_pid: 1,
+                restored: false,
+                build: "test".into(),
+                capabilities: caps,
+            }),
+        }))
+        .unwrap();
+        assert!(s.supports_pending_prompt());
+        assert!(s.supports_permission_actions());
+        assert!(s.supports_agent_interrupt());
+
+        let hello_evs = s.take_events();
+        let hello_caps = hello_evs[0]["capabilities"].as_array().unwrap();
+        assert!(hello_caps.iter().any(|c| c == CAP_PENDING_PROMPT));
+        assert!(hello_caps.iter().any(|c| c == CAP_PERMISSION_ACTIONS));
+        assert!(hello_caps.iter().any(|c| c == CAP_AGENT_INTERRUPT));
+        sent(&mut s);
+
+        // Outgoing GetPendingPrompt, AnswerPermissionWith, InterruptAgent encode cleanly.
+        let pending_id = s.request(Request::GetPendingPrompt { pane: 7 });
+        let answer_id = s.request(Request::AnswerPermissionWith {
+            pane: 7,
+            prompt: 42,
+            action: PermissionAction::DenyWithReason {
+                reason: "use rg instead".into(),
+            },
+        });
+        let session_id = s.request(Request::AnswerPermissionWith {
+            pane: 7,
+            prompt: 43,
+            action: PermissionAction::AllowForSession,
+        });
+        let int_id = s.request(Request::InterruptAgent { pane: 7 });
+
+        let out = sent(&mut s);
+        assert_eq!(out.len(), 4);
+        assert!(matches!(
+            out[0].request,
+            Request::GetPendingPrompt { pane: 7 }
+        ));
+        assert!(matches!(
+            &out[1].request,
+            Request::AnswerPermissionWith {
+                pane: 7,
+                prompt: 42,
+                action: PermissionAction::DenyWithReason { reason },
+            } if reason == "use rg instead"
+        ));
+        assert!(matches!(
+            out[2].request,
+            Request::AnswerPermissionWith {
+                pane: 7,
+                prompt: 43,
+                action: PermissionAction::AllowForSession,
+            }
+        ));
+        assert!(matches!(
+            out[3].request,
+            Request::InterruptAgent { pane: 7 }
+        ));
+
+        // Incoming Event::NotifyPrompt with and without verbatim request.
+        s.receive(&server(&ServerMessage::Event(Event::NotifyPrompt {
+            pane: 7,
+            title: "Claude Code".into(),
+            body: "Claude needs your permission to use Bash".into(),
+            permission: Some(42),
+            sound: Some("default".into()),
+            request: Some("Bash: git status".into()),
+        })))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Event(Event::NotifyPrompt {
+            pane: 7,
+            title: "Claude Code".into(),
+            body: "Needs input".into(),
+            permission: Some(43),
+            sound: None,
+            request: None,
+        })))
+        .unwrap();
+
+        // Incoming Response::PendingPrompt(Some) and (None), plus Ok & error responses.
+        s.receive(&server(&ServerMessage::Response {
+            id: pending_id,
+            result: Ok(Response::PendingPrompt(Some(PendingPrompt {
+                pane: 7,
+                prompt: 42,
+                title: "Claude Code".into(),
+                body: "Claude needs your permission to use Bash".into(),
+                request: Some("Bash: git status".into()),
+            }))),
+        }))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Response {
+            id: answer_id,
+            result: Ok(Response::Ok),
+        }))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Response {
+            id: session_id,
+            result: Err("that permission prompt is no longer showing".into()),
+        }))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Response {
+            id: int_id,
+            result: Ok(Response::Ok),
+        }))
+        .unwrap();
+
+        let pending_none_id = s.request(Request::GetPendingPrompt { pane: 8 });
+        s.receive(&server(&ServerMessage::Response {
+            id: pending_none_id,
+            result: Ok(Response::PendingPrompt(None)),
+        }))
+        .unwrap();
+
+        let evs = s.take_events();
+        assert_eq!(evs.len(), 7);
+        assert_eq!(evs[0]["kind"], "event");
+        assert_eq!(evs[0]["event"]["NotifyPrompt"]["pane"], 7);
+        assert_eq!(evs[0]["event"]["NotifyPrompt"]["permission"], 42);
+        assert_eq!(
+            evs[0]["event"]["NotifyPrompt"]["request"],
+            "Bash: git status"
+        );
+        assert_eq!(evs[1]["event"]["NotifyPrompt"]["permission"], 43);
+        assert!(evs[1]["event"]["NotifyPrompt"]["request"].is_null());
+
+        assert_eq!(evs[2]["kind"], "response");
+        assert_eq!(evs[2]["id"], pending_id);
+        assert_eq!(evs[2]["ok"]["PendingPrompt"]["pane"], 7);
+        assert_eq!(evs[2]["ok"]["PendingPrompt"]["prompt"], 42);
+        assert_eq!(evs[2]["ok"]["PendingPrompt"]["request"], "Bash: git status");
+
+        assert_eq!(evs[3]["id"], answer_id);
+        assert_eq!(evs[3]["ok"], "Ok");
+
+        assert_eq!(evs[4]["id"], session_id);
+        assert_eq!(
+            evs[4]["error"],
+            "that permission prompt is no longer showing"
+        );
+
+        assert_eq!(evs[5]["id"], int_id);
+        assert_eq!(evs[5]["ok"], "Ok");
+
+        assert_eq!(evs[6]["id"], pending_none_id);
+        assert!(evs[6]["ok"]["PendingPrompt"].is_null());
     }
 }
