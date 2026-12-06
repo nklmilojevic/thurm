@@ -55,11 +55,12 @@ pub use remote::{
     with_remote_setting,
 };
 pub use resume::{
-    FlagArity, MAX_ENV_ALLOWLIST, MAX_ENV_NAME_LEN, MAX_ENV_TOTAL_BYTES, MAX_ENV_VALUE_BYTES,
-    MAX_ENV_VARS, MAX_REPLACEMENT_TOKENS, MAX_RESUME_ARGV, MAX_RESUME_FLAG_LIST,
-    ResumeProgramsMode, ResumeRule, builtin_resume_rules, filter_allowed_env, is_env_allowed,
-    is_hard_denied_env, is_valid_env_name, is_valid_env_value, resolve_resume_rules,
-    resume_rule_warnings, split_flag_token, validate_env_pattern,
+    FlagArity, FlagPiece, MAX_ENV_ALLOWLIST, MAX_ENV_NAME_LEN, MAX_ENV_TOTAL_BYTES,
+    MAX_ENV_VALUE_BYTES, MAX_ENV_VARS, MAX_REPLACEMENT_TOKENS, MAX_RESUME_ARGV,
+    MAX_RESUME_FLAG_LIST, ResumeProgramsMode, ResumeRule, builtin_resume_rules,
+    filter_allowed_env, is_env_allowed, is_hard_denied_env, is_valid_env_name,
+    is_valid_env_value, resolve_resume_rules, resume_rule_warnings, split_flag_token,
+    tokenize_flag_arg, validate_env_pattern,
 };
 pub use schema::{
     AgentsConfig, AiConfig, AnimationSpeed, ColorConfig, CommandConfig, ConfigError, CursorConfig,

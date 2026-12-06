@@ -44,12 +44,14 @@ pub enum Launch<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrustVerdict {
     /// `rule`: the trusting rule's name, for display only (a rule may have none).
+    /// `rule_idx`: index into `rules` of the rule that trusted this record (`None` under `all` mode).
     /// `dirs_restricted`: the rule that trusted it limits the program to some directories, so
     /// on restore it may only start in an existing one.
     /// `pin_exe`: the rule trusted the owning process by its executable (`match_process`), so
     /// on restore only a program found where that executable is may run.
     Trusted {
         rule: Option<String>,
+        rule_idx: Option<usize>,
         dirs_restricted: bool,
         pin_exe: bool,
     },
@@ -112,6 +114,7 @@ pub(super) fn evaluate_trust_with_options(
             } else {
                 TrustVerdict::Trusted {
                     rule: None,
+                    rule_idx: None,
                     dirs_restricted: false,
                     pin_exe: false,
                 }
@@ -119,7 +122,7 @@ pub(super) fn evaluate_trust_with_options(
         }
         ResumeProgramsMode::Rules | ResumeProgramsMode::All => {
             let mut best_reason: Option<&'static str> = None;
-            for rule in rules {
+            for (idx, rule) in rules.iter().enumerate() {
                 if !rule.enabled || rule.command.is_empty() {
                     continue;
                 }
@@ -129,10 +132,21 @@ pub(super) fn evaluate_trust_with_options(
                 if rule.command[0] != subject.argv[0] {
                     continue;
                 }
-                match evaluate_rule(subject, rule, verify_fs) {
+                let sanitized =
+                    sanitize_record_argv(subject.argv, subject.detected, Some(rule), false);
+                if !validate_argv(&sanitized) {
+                    best_reason = Some(pick_more_specific(best_reason, "invalid_argv"));
+                    continue;
+                }
+                let candidate_subject = TrustSubject {
+                    argv: &sanitized,
+                    ..*subject
+                };
+                match evaluate_rule(&candidate_subject, rule, verify_fs) {
                     Ok(()) => {
                         return TrustVerdict::Trusted {
                             rule: (!rule.name.is_empty()).then(|| rule.name.clone()),
+                            rule_idx: Some(idx),
                             dirs_restricted: !rule.dirs.is_empty(),
                             pin_exe: rule.match_process,
                         };
@@ -1072,12 +1086,13 @@ pub(super) fn is_interpreter(exe: &str) -> bool {
     ) || exe.starts_with("python")
 }
 
-fn known_interpreter_marker(want: &str, script: &str) -> bool {
+pub(super) fn known_interpreter_marker(want: &str, script: &str) -> bool {
     match want {
         "claude" => {
             script.contains("@anthropic-ai/claude-code") || script.contains("claude-code/cli")
         }
         "codex" => script.contains("@openai/codex"),
+        "gemini" => script.contains("@google/gemini-cli"),
         "opencode" => script.contains("opencode-ai"),
         "pi" => script.contains("@earendil-works/pi-coding-agent"),
         "agy" => script.contains("antigravity-cli"),
@@ -1116,8 +1131,8 @@ pub fn matching_rule<'a>(
         })
 }
 
-/// Strictly parses extra reported flags against `allowed`. Rejects positional args, `--`,
-/// unlisted flags, or wrong value counts.
+/// Strictly parses extra reported flags against `allowed` using the shared flag tokenizer.
+/// Rejects positional args, `--`, unlisted flags, or wrong value counts.
 pub(super) fn parse_reported_flags(
     extra: &[String],
     allowed: &std::collections::BTreeMap<String, FlagArity>,
@@ -1129,47 +1144,58 @@ pub(super) fn parse_reported_flags(
         if tok == "--" || !tok.starts_with('-') || tok == "-" {
             return Err("flag_not_listed");
         }
-        let (flag, inline_val) = thurm_config::split_flag_token(tok, allowed);
-        let Some(&arity) = allowed.get(flag) else {
-            return Err("flag_not_listed");
-        };
+        let (_, pieces) = thurm_config::tokenize_flag_arg(tok, allowed, |_| false);
         i += 1;
-        match (arity, inline_val) {
-            (FlagArity::None, Some(_)) => return Err("flag_value"),
-            (FlagArity::None, None) => out.push((flag.to_owned(), Vec::new())),
-            (FlagArity::One, Some(v)) => out.push((flag.to_owned(), vec![v.to_owned()])),
-            (FlagArity::One, None) => {
-                let Some(v) = extra.get(i) else {
-                    return Err("flag_value");
-                };
-                i += 1;
-                out.push((flag.to_owned(), vec![v.clone()]));
-            }
-            (FlagArity::Optional, Some(v)) => out.push((flag.to_owned(), vec![v.to_owned()])),
-            (FlagArity::Optional, None) => {
-                if let Some(v) = extra.get(i)
-                    && !v.starts_with('-')
-                {
-                    i += 1;
-                    out.push((flag.to_owned(), vec![v.clone()]));
-                } else {
-                    out.push((flag.to_owned(), Vec::new()));
-                }
-            }
-            (FlagArity::Many, Some(v)) => out.push((flag.to_owned(), vec![v.to_owned()])),
-            (FlagArity::Many, None) => {
-                let mut vals = Vec::new();
-                while let Some(v) = extra.get(i) {
-                    if v.starts_with('-') {
-                        break;
+        let n_pieces = pieces.len();
+        for (idx, piece) in pieces.into_iter().enumerate() {
+            let Some(&arity) = allowed.get(&piece.flag) else {
+                return Err("flag_not_listed");
+            };
+            let is_last = idx + 1 == n_pieces;
+            match (arity, piece.inline_val) {
+                (FlagArity::None, Some(_)) => return Err("flag_value"),
+                (FlagArity::None, None) => out.push((piece.flag, Vec::new())),
+                (FlagArity::One, Some(v)) => out.push((piece.flag, vec![v.to_owned()])),
+                (FlagArity::One, None) => {
+                    if !is_last {
+                        return Err("flag_value");
                     }
-                    vals.push(v.clone());
+                    let Some(v) = extra.get(i) else {
+                        return Err("flag_value");
+                    };
                     i += 1;
+                    out.push((piece.flag, vec![v.clone()]));
                 }
-                if vals.is_empty() {
-                    return Err("flag_value");
+                (FlagArity::Optional, Some(v)) => out.push((piece.flag, vec![v.to_owned()])),
+                (FlagArity::Optional, None) => {
+                    if is_last
+                        && let Some(v) = extra.get(i)
+                        && !v.starts_with('-')
+                    {
+                        i += 1;
+                        out.push((piece.flag, vec![v.clone()]));
+                    } else {
+                        out.push((piece.flag, Vec::new()));
+                    }
                 }
-                out.push((flag.to_owned(), vals));
+                (FlagArity::Many, Some(v)) => out.push((piece.flag, vec![v.to_owned()])),
+                (FlagArity::Many, None) => {
+                    if !is_last {
+                        return Err("flag_value");
+                    }
+                    let mut vals = Vec::new();
+                    while let Some(v) = extra.get(i) {
+                        if v.starts_with('-') {
+                            break;
+                        }
+                        vals.push(v.clone());
+                        i += 1;
+                    }
+                    if vals.is_empty() {
+                        return Err("flag_value");
+                    }
+                    out.push((piece.flag, vals));
+                }
             }
         }
     }
@@ -1225,41 +1251,52 @@ fn extract_flags_from_slice(
         if !tok.starts_with('-') || tok == "-" {
             continue;
         }
-        let (flag, inline_val) = thurm_config::split_flag_token(tok, allowed);
-        let Some(&arity) = allowed.get(flag) else {
-            continue;
-        };
-        let mut vals = Vec::new();
-        match (arity, inline_val) {
-            (FlagArity::None, Some(_)) => continue,
-            (FlagArity::None, None) => {}
-            (_, Some(v)) => vals.push(v.to_owned()),
-            (FlagArity::One, None) => {
-                let Some(v) = argv.get(i) else {
-                    continue;
-                };
-                i += 1;
-                vals.push(v.clone());
-            }
-            (FlagArity::Optional, None) => {
-                if let Some(v) = argv.get(i)
-                    && !v.starts_with('-')
-                {
-                    i += 1;
-                    vals.push(v.clone());
-                }
-            }
-            (FlagArity::Many, None) => {
-                while let Some(v) = argv.get(i) {
-                    if v.starts_with('-') {
-                        break;
+        let (_, pieces) = thurm_config::tokenize_flag_arg(tok, allowed, |_| false);
+        let n_pieces = pieces.len();
+        for (idx, piece) in pieces.into_iter().enumerate() {
+            let Some(&arity) = allowed.get(&piece.flag) else {
+                continue;
+            };
+            let is_last = idx + 1 == n_pieces;
+            let mut vals = Vec::new();
+            match (arity, piece.inline_val) {
+                (FlagArity::None, Some(_)) => continue,
+                (FlagArity::None, None) => {}
+                (_, Some(v)) => vals.push(v.to_owned()),
+                (FlagArity::One, None) => {
+                    if !is_last {
+                        continue;
                     }
-                    vals.push(v.clone());
+                    let Some(v) = argv.get(i) else {
+                        continue;
+                    };
                     i += 1;
+                    vals.push(v.clone());
+                }
+                (FlagArity::Optional, None) => {
+                    if is_last
+                        && let Some(v) = argv.get(i)
+                        && !v.starts_with('-')
+                    {
+                        i += 1;
+                        vals.push(v.clone());
+                    }
+                }
+                (FlagArity::Many, None) => {
+                    if !is_last {
+                        continue;
+                    }
+                    while let Some(v) = argv.get(i) {
+                        if v.starts_with('-') {
+                            break;
+                        }
+                        vals.push(v.clone());
+                        i += 1;
+                    }
                 }
             }
+            out.push((piece.flag, vals));
         }
-        out.push((flag.to_owned(), vals));
     }
     out
 }

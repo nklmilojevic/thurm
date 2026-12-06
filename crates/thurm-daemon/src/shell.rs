@@ -779,9 +779,28 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+fn has_unsafe_shell_scalar(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            '\u{0000}'..='\u{001F}'
+                | '\u{007F}'..='\u{009F}'
+                | '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+        )
+    })
+}
+
 pub fn try_shell_quote(s: &str) -> Result<String, &'static str> {
-    if s.contains('\0') {
-        return Err("shell argument contains NUL byte");
+    if has_unsafe_shell_scalar(s) {
+        return Err("shell argument contains unsafe control or format character");
     }
     Ok(shell_quote(s))
 }
@@ -807,8 +826,8 @@ pub fn fish_quote(s: &str) -> String {
 }
 
 pub fn try_fish_quote(s: &str) -> Result<String, &'static str> {
-    if s.contains('\0') {
-        return Err("shell argument contains NUL byte");
+    if has_unsafe_shell_scalar(s) {
+        return Err("shell argument contains unsafe control or format character");
     }
     Ok(fish_quote(s))
 }
@@ -1428,6 +1447,10 @@ mod tests {
         assert!(try_shell_quote("a\0b").is_err());
         assert!(try_quote_for_shell("/usr/bin/fish", "a\0b").is_err());
         assert!(try_quote_for_shell("/bin/sh", "a\0b").is_err());
+        for bad in ["a\nb", "a\rb", "a\u{202E}b", "a\u{2028}b", "a\u{2029}b", "a\u{200B}b"] {
+            assert!(try_fish_quote(bad).is_err(), "{bad:?}");
+            assert!(try_shell_quote(bad).is_err(), "{bad:?}");
+        }
         assert_eq!(quote_for_shell("/usr/bin/fish", "%self"), "'%self'");
         assert_eq!(quote_for_shell("/bin/sh", "%self"), "%self");
 

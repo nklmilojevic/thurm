@@ -59,15 +59,11 @@ impl Daemon {
                 && resume_detect_fg
                 && !program_resume::is_root()
                 && resume_rules.iter().any(|r| r.enabled && r.detect);
-            let trusted_shells = if can_detect_fg {
-                program_resume::PaneContext::resolve_trusted_shells(configured_shell.as_deref())
-            } else {
-                Vec::new()
-            };
             struct FgProbe {
                 pane: Arc<Pane>,
                 fg_pid: u32,
                 fg_pgrp: u32,
+                cleared_birth: Option<u64>,
                 ctx: program_resume::PaneContext,
             }
             let mut fg_probes: Vec<FgProbe> = Vec::new();
@@ -131,7 +127,8 @@ impl Daemon {
                     if invalidated {
                         st.info.agent = st.agent.state().cloned();
                     }
-                    let fg = st.pty.foreground_pgrp().and_then(procinfo::process_info);
+                    let fg_pgrp = st.pty.foreground_pgrp();
+                    let fg = fg_pgrp.and_then(procinfo::process_info);
                     st.info.password_input = st.pty.password_mode();
                     if (st.osc_cwd.is_none() || !st.shell_integration_seen)
                         && let Some(pid) = st.info.pid
@@ -263,7 +260,7 @@ impl Daemon {
                     if !daemon_stopping
                         && can_detect_fg
                         && let Some(ref proc_info) = fg
-                        && let Some(fg_pgrp) = st.pty.foreground_pgrp()
+                        && let Some(fg_pgrp) = fg_pgrp
                         && !procinfo::is_shell(&proc_info.name)
                     {
                         let exe = executable.as_deref().unwrap_or("");
@@ -280,13 +277,14 @@ impl Daemon {
                                 pane: pane.clone(),
                                 fg_pid: proc_info.pid,
                                 fg_pgrp,
+                                cleared_birth: st.resume.cleared_owner_birth(proc_info.pid),
                                 ctx: program_resume::PaneContext {
                                     leader: st.pty.live_leader(),
                                     tty_rdev: st.pty.slave_rdev(),
                                     tty_session: st.pty.terminal_session(),
                                     foreground_pgrp: Some(fg_pgrp),
                                     has_explicit_command: st.command.is_some(),
-                                    trusted_shells: trusted_shells.clone(),
+                                    trusted_shells: Vec::new(),
                                 },
                             });
                         }
@@ -344,17 +342,25 @@ impl Daemon {
                 }
             }
             let mut resume_detected_changed = false;
-            for probe in fg_probes {
-                if let Some(rec) =
-                    program_resume::detect_foreground_process(probe.fg_pid, &probe.ctx, &resume_rules)
-                {
-                    let mut st = probe.pane.state.lock();
-                    if !st.closed
-                        && st.info.alive
-                        && st.pty.foreground_pgrp() == Some(probe.fg_pgrp)
-                        && st.resume.upsert_detected(rec, Some(probe.fg_pgrp))
+            if !fg_probes.is_empty() {
+                let trusted_shells =
+                    program_resume::PaneContext::resolve_trusted_shells(configured_shell.as_deref());
+                for mut probe in fg_probes {
+                    probe.ctx.trusted_shells = trusted_shells.clone();
+                    if let Some(rec) = program_resume::detect_foreground_process(
+                        probe.fg_pid,
+                        &probe.ctx,
+                        &resume_rules,
+                    ) && probe.cleared_birth != Some(rec.birth)
                     {
-                        resume_detected_changed = true;
+                        let mut st = probe.pane.state.lock();
+                        if !st.closed
+                            && st.info.alive
+                            && st.pty.foreground_pgrp() == Some(probe.fg_pgrp)
+                            && st.resume.upsert_detected(rec, Some(probe.fg_pgrp))
+                        {
+                            resume_detected_changed = true;
+                        }
                     }
                 }
             }

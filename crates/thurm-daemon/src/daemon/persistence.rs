@@ -583,13 +583,9 @@ impl Daemon {
                 }
                 other => other.flatten(),
             };
-            let matched_rule =
-                program_resume::matching_rule(&rec.argv, rec.detected, &resume_rules);
-            let sanitized_argv =
-                program_resume::sanitize_record_argv(&rec.argv, rec.detected, matched_rule, false);
             let trust = program_resume::evaluate_trust(
                 &TrustSubject {
-                    argv: &sanitized_argv,
+                    argv: &rec.argv,
                     cwd: resolved_cwd.as_deref(),
                     process_exe: &rec.process_exe,
                     launch: program_resume::Launch::Saved {
@@ -604,18 +600,20 @@ impl Daemon {
                 true,
                 cfg.session.resume_detect_foreground,
             );
-            let (rule, dir_restricted, pin_exe) = match trust {
+            let (rule, rule_idx, dir_restricted, pin_exe) = match trust {
                 TrustVerdict::Trusted {
                     rule,
+                    rule_idx,
                     dirs_restricted,
                     pin_exe,
-                } => (rule, dirs_restricted, pin_exe),
+                } => (rule, rule_idx, dirs_restricted, pin_exe),
                 TrustVerdict::Untrusted(reason) => {
                     skip(&format!("not_trusted trust_reason={reason}"));
                     plans.push(None);
                     continue;
                 }
             };
+            let trusting_rule = rule_idx.and_then(|i| resume_rules.get(i));
             // The rule that trusted it limits the program to some directories: it may only
             // start in one that exists.
             if dir_restricted
@@ -694,18 +692,14 @@ impl Daemon {
             } else {
                 Vec::new()
             };
-            let final_argv = program_resume::sanitize_record_argv(
-                &sanitized_argv,
-                rec.detected,
-                matched_rule,
-                true,
-            );
+            let final_argv =
+                program_resume::sanitize_record_argv(&rec.argv, rec.detected, trusting_rule, true);
             if !program_resume::validate_argv(&final_argv) {
                 skip("invalid_argv");
                 plans.push(None);
                 continue;
             }
-            let final_env = program_resume::filter_record_env(&rec.env, matched_rule);
+            let final_env = program_resume::filter_record_env(&rec.env, trusting_rule);
             rec.attempted = true;
             marked_attempted = true;
             let title = final_argv
@@ -923,7 +917,11 @@ impl Daemon {
                                 _ => d.resume.clone(),
                             });
                         if let (Some(cmd), Some(pane)) = (resume, self.pane(id)) {
-                            if let Ok(quoted) = cmd
+                            if !program_resume::shell_supports_job_resume(&shell_prog) {
+                                log::warn!(
+                                    "pane {id}: skipping automatic agent resume (unsupported shell {shell_prog})"
+                                );
+                            } else if let Ok(quoted) = cmd
                                 .iter()
                                 .map(|a| shell::try_quote_for_shell(&shell_prog, a))
                                 .collect::<Result<Vec<_>, _>>()
@@ -934,7 +932,9 @@ impl Daemon {
                                     format!("{line}\r").into_bytes(),
                                 ));
                             } else {
-                                log::warn!("pane {id}: agent resume command contains NUL byte");
+                                log::warn!(
+                                    "pane {id}: agent resume command contains unsafe control or format characters"
+                                );
                             }
                         }
                     }

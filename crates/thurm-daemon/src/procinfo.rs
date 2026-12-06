@@ -63,13 +63,17 @@ pub fn env_vars(pid: u32) -> Option<Vec<(String, String)>> {
 fn read_bounded_environ(pid: u32) -> Option<Vec<u8>> {
     use std::io::Read;
     const MAX_ENVIRON_BYTES: usize = 1024 * 1024;
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
     let f = std::fs::File::open(format!("/proc/{pid}/environ")).ok()?;
     let mut raw = Vec::new();
     f.take((MAX_ENVIRON_BYTES + 1) as u64)
         .read_to_end(&mut raw)
         .ok()?;
     if raw.len() > MAX_ENVIRON_BYTES {
-        raw.truncate(MAX_ENVIRON_BYTES);
+        let last_nul = raw[..MAX_ENVIRON_BYTES].iter().rposition(|&b| b == 0)?;
+        raw.truncate(last_nul);
     }
     Some(raw)
 }
@@ -176,6 +180,9 @@ fn fetch_procargs_with(
 /// argc, and the NUL-separated argv then environment of `pid`.
 #[cfg(target_os = "macos")]
 fn procargs(pid: u32) -> Option<(usize, Vec<u8>)> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
     // KERN_PROCARGS2: argc (i32), exec path, NUL padding, argv..., env...
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
     let mut size: libc::size_t = 0;
@@ -213,7 +220,7 @@ fn procargs(pid: u32) -> Option<(usize, Vec<u8>)> {
     if buf.len() < 4 {
         return None;
     }
-    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?) as usize;
+    let argc = usize::try_from(i32::from_ne_bytes(buf[..4].try_into().ok()?)).ok()?;
     let mut rest = &buf[4..];
     // Skip exec path.
     let end = rest.iter().position(|&b| b == 0)?;

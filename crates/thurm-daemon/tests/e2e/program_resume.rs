@@ -55,7 +55,7 @@ fn records_cli(socket: &Path) -> PathBuf {
     cli
 }
 
-fn resume_records(_c: &Client, pane: Option<PaneId>) -> Vec<PaneResumeRecords> {
+fn resume_records_raw(pane: Option<PaneId>, v2: bool) -> String {
     let socket = RECORDS_SOCKET
         .with(|s| s.borrow().clone())
         .expect("connect to a daemon first");
@@ -72,6 +72,7 @@ fn resume_records(_c: &Client, pane: Option<PaneId>) -> Vec<PaneResumeRecords> {
             "THURM_E2E_RECORDS_PANE",
             pane.map(|p| p.to_string()).unwrap_or_default(),
         )
+        .env("THURM_E2E_RECORDS_V2", if v2 { "1" } else { "0" })
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -85,7 +86,15 @@ fn resume_records(_c: &Client, pane: Option<PaneId>) -> Vec<PaneResumeRecords> {
             String::from_utf8_lossy(&out.stderr)
         );
     };
-    serde_json::from_str(json).unwrap()
+    json.to_owned()
+}
+
+fn resume_records(_c: &Client, pane: Option<PaneId>) -> Vec<PaneResumeRecords> {
+    serde_json::from_str(&resume_records_raw(pane, false)).unwrap()
+}
+
+fn resume_records_v2(_c: &Client, pane: Option<PaneId>) -> Vec<PaneResumeRecordsV2> {
+    serde_json::from_str(&resume_records_raw(pane, true)).unwrap()
 }
 
 /// Run by [`resume_records`] from the copy named `thurm`: asks the daemon for the records and
@@ -100,6 +109,7 @@ fn records_cli_helper() {
         .ok()
         .filter(|p| !p.is_empty())
         .map(|p| p.parse::<PaneId>().unwrap());
+    let v2 = std::env::var("THURM_E2E_RECORDS_V2").is_ok_and(|v| v == "1");
     let c = Client::connect(
         ConnectOptions {
             socket: PathBuf::from(socket),
@@ -111,12 +121,57 @@ fn records_cli_helper() {
         || {},
     )
     .expect("connect");
-    match c.request(Request::ResumeRecords { pane }).unwrap() {
-        Response::ResumeRecords(list) => {
-            println!("\nRECORDS_JSON:{}", serde_json::to_string(&list).unwrap());
+    if v2 {
+        assert!(c.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2));
+        match c.request(Request::ResumeRecordsV2 { pane }).unwrap() {
+            Response::ResumeRecordsV2(list) => {
+                println!("\nRECORDS_JSON:{}", serde_json::to_string(&list).unwrap());
+            }
+            other => panic!("unexpected response: {other:?}"),
         }
-        other => panic!("unexpected response: {other:?}"),
+    } else {
+        match c.request(Request::ResumeRecords { pane }).unwrap() {
+            Response::ResumeRecords(list) => {
+                println!("\nRECORDS_JSON:{}", serde_json::to_string(&list).unwrap());
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
     }
+}
+
+fn wait_until_records<T: std::fmt::Debug>(
+    what: &str,
+    mut fetch: impl FnMut() -> Vec<T>,
+    pred: impl Fn(&[T]) -> bool,
+) -> Vec<T> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let recs = fetch();
+        if pred(&recs) {
+            return recs;
+        }
+        assert!(Instant::now() < deadline, "{what}: {recs:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn wait_records_v2(
+    c: &Client,
+    pane: PaneId,
+    what: &str,
+    pred: impl Fn(&[ResumeRecordInfoV2]) -> bool,
+) -> Vec<ResumeRecordInfoV2> {
+    wait_until_records(
+        what,
+        || {
+            resume_records_v2(c, Some(pane))
+                .into_iter()
+                .next()
+                .map(|p| p.records)
+                .unwrap_or_default()
+        },
+        pred,
+    )
 }
 
 fn wait_records(
@@ -125,19 +180,17 @@ fn wait_records(
     what: &str,
     pred: impl Fn(&[ResumeRecordInfo]) -> bool,
 ) -> Vec<ResumeRecordInfo> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let recs = resume_records(c, Some(pane))
-            .into_iter()
-            .next()
-            .map(|p| p.records)
-            .unwrap_or_default();
-        if pred(&recs) {
-            return recs;
-        }
-        assert!(Instant::now() < deadline, "{what}: {recs:?}");
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait_until_records(
+        what,
+        || {
+            resume_records(c, Some(pane))
+                .into_iter()
+                .next()
+                .map(|p| p.records)
+                .unwrap_or_default()
+        },
+        pred,
+    )
 }
 
 fn run_line(c: &Client, pane: PaneId, line: &str) {
@@ -1630,8 +1683,9 @@ time.sleep(60)\n",
 
     let mut daemon = env.start();
     let (c, _) = env.connect();
-    // Non-CLI client must still be refused by Request::ResumeRecords (fail closed).
+    // Non-CLI client must still be refused by both v1 and v2 ResumeRecords requests (fail closed).
     assert!(c.request(Request::ResumeRecords { pane: None }).is_err());
+    assert!(c.request(Request::ResumeRecordsV2 { pane: None }).is_err());
 
     let pane = create(&c, &env.dir);
     run_line(
@@ -1648,7 +1702,7 @@ time.sleep(60)\n",
     );
     wait_match(&c, pane, "V2_OSC_READY");
 
-    let recs = wait_records(&c, pane, "v2 osc record", |r| r.len() == 1 && r[0].trusted);
+    let recs = wait_records_v2(&c, pane, "v2 osc record", |r| r.len() == 1 && r[0].trusted);
     assert!(!recs[0].detected);
     assert_eq!(
         recs[0].argv,
@@ -1665,6 +1719,9 @@ time.sleep(60)\n",
     assert!(recs[0].env_keys.contains(&"SAFE_CTX".to_owned()));
     assert!(!recs[0].env_keys.iter().any(|k| k == "SECRET_KEY"));
     assert!(!recs[0].env_keys.iter().any(|k| k == "AWS_SECRET_ACCESS_KEY"));
+    // Legacy v1 ResumeRecords wire request continues to work cleanly too.
+    let v1_recs = resume_records(&c, Some(pane));
+    assert_eq!(v1_recs[0].records[0].argv, recs[0].argv);
 
     wait_snapshot(&env, "v2 osc record saved", |snap| {
         !snap["panes"][0]["program_resume"].is_null()
@@ -1759,7 +1816,7 @@ fn v2_foreground_detection_resumes_with_resume_args_rewriting_and_env() {
     );
     wait_match(&c, pane, "V2_FG_UP");
 
-    let recs = wait_records(&c, pane, "foreground detected record", |r| {
+    let recs = wait_records_v2(&c, pane, "foreground detected record", |r| {
         r.len() == 1 && r[0].detected && r[0].trusted
     });
     assert_eq!(

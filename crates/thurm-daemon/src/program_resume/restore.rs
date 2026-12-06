@@ -40,15 +40,20 @@ pub struct ResumeExecSpec {
     pub env: Vec<(String, String)>,
 }
 
-/// Validates restored environment variables against count/byte caps, syntax, and hard denylist.
+/// Validates restored environment variables against count/byte caps, syntax, duplicates, and
+/// hard denylist.
 pub fn validate_exec_env(env: &[(String, String)]) -> Result<(), &'static str> {
     if env.len() > thurm_config::MAX_ENV_VARS {
         return Err("too many resume environment variables");
     }
+    let mut seen = std::collections::HashSet::with_capacity(env.len());
     let mut total = 0usize;
     for (k, v) in env {
         if !thurm_config::is_valid_env_name(k) || thurm_config::is_hard_denied_env(k) {
             return Err("invalid or denied resume environment variable name");
+        }
+        if !seen.insert(k.as_str()) {
+            return Err("duplicate resume environment variable name");
         }
         if !thurm_config::is_valid_env_value(v) {
             return Err("invalid or oversized resume environment variable value");

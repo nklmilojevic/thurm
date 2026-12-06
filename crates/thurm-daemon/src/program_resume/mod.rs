@@ -36,9 +36,9 @@ mod trust;
 
 #[allow(unused_imports)]
 pub use detect::{
-    OwnerSnapshot, PaneContext, ProgramResumeState, ResumeHandoff, ResumeRecord,
-    detect_foreground_process, filter_record_env, has_detect_candidate, inspect_owner,
-    sanitize_record_argv,
+    OwnerSnapshot, PaneContext, PreparedReport, ProgramResumeState, ReportSnapshot,
+    ResumeHandoff, ResumeRecord, detect_foreground_process, filter_record_env,
+    has_detect_candidate, inspect_owner, sanitize_record_argv,
 };
 #[allow(unused_imports)]
 pub use parse::{ParseOutcome, ParsedReport, ReportKind, parse_report};
