@@ -688,10 +688,21 @@ struct WireGuardProfileEntry: Equatable, Identifiable, Sendable {
     let source: SettingSource
     let inFile: Bool
     let inOverlay: Bool
-    /// `true` when defined only in a read-only `config.toml` (cannot be edited/removed in place).
-    let fromReadOnlyBase: Bool
+    /// `true` when `config.toml` defines this profile and `config.toml` is read-only.
+    let inReadOnlyBase: Bool
 
     var id: String { name }
+
+    /// `true` when defined only in a read-only `config.toml` (cannot be edited/removed in place).
+    var fromReadOnlyBase: Bool {
+        inReadOnlyBase && !inOverlay
+    }
+
+    /// `true` when defined in a read-only `config.toml` and overridden in `settings.toml`
+    /// (removing resets only the `settings.toml` override back to `config.toml`).
+    var isReadOnlyOverride: Bool {
+        inReadOnlyBase && inOverlay
+    }
 
     var isLinkedConfigFile: Bool {
         configFile?.isEmpty == false
@@ -713,7 +724,7 @@ struct WireGuardProfileEntry: Equatable, Identifiable, Sendable {
         source: SettingSource = .overlay,
         inFile: Bool = false,
         inOverlay: Bool = true,
-        fromReadOnlyBase: Bool = false
+        inReadOnlyBase: Bool = false
     ) {
         self.name = name
         self.endpoint = endpoint
@@ -730,7 +741,7 @@ struct WireGuardProfileEntry: Equatable, Identifiable, Sendable {
         self.source = source
         self.inFile = inFile
         self.inOverlay = inOverlay
-        self.fromReadOnlyBase = fromReadOnlyBase
+        self.inReadOnlyBase = inReadOnlyBase
     }
 
     /// Decodes redacted WireGuard profiles from the `wireguard` setting item.
@@ -764,7 +775,7 @@ struct WireGuardProfileEntry: Equatable, Identifiable, Sendable {
                     source: source,
                     inFile: inFile,
                     inOverlay: inOverlay,
-                    fromReadOnlyBase: inFile && !inOverlay && configReadOnly
+                    inReadOnlyBase: inFile && configReadOnly
                 )
             }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
@@ -796,7 +807,7 @@ struct WireGuardProfileEntry: Equatable, Identifiable, Sendable {
                 source: source,
                 inFile: inFile,
                 inOverlay: inOverlay,
-                fromReadOnlyBase: inFile && !inOverlay && configReadOnly
+                inReadOnlyBase: inFile && configReadOnly
             )
         }
     }
@@ -929,6 +940,7 @@ enum WireGuardProfileRules {
     static func validateDraft(
         name: String,
         isEditing: Bool,
+        hasExistingPrivateKey: Bool = false,
         configFile: String,
         endpoint: String,
         serverPublicKey: String,
@@ -954,7 +966,7 @@ enum WireGuardProfileRules {
             if trimmedEndpoint.isEmpty { return "Endpoint is required (for example, vpn.example.com:51820)." }
             if trimmedPub.isEmpty { return "Server public key is required." }
             if trimmedAddress.isEmpty { return "Client address is required (for example, 10.0.10.2/24)." }
-            if !isEditing && trimmedPriv.isEmpty {
+            if !(isEditing && hasExistingPrivateKey) && trimmedPriv.isEmpty {
                 return "Private key is required."
             }
         }
@@ -1060,8 +1072,13 @@ enum WireGuardProfileRules {
         return nil
     }
 
-    /// Reason deleting is disabled for `profile`, or `nil` when deleting is allowed.
+    /// Reason deleting (or resetting an override) is disabled for `profile`, or `nil` when allowed.
+    /// When `profile.isReadOnlyOverride` is `true`, removing resets only the `settings.toml`
+    /// override and keeps `config.toml`'s definition intact, so referencing hosts remain valid.
     static func deleteDisabledReason(profile: WireGuardProfileEntry, referencingHosts: [String]) -> String? {
+        if profile.isReadOnlyOverride {
+            return nil
+        }
         if !referencingHosts.isEmpty {
             let list = referencingHosts.joined(separator: ", ")
             let noun = referencingHosts.count == 1 ? "remote host" : "remote hosts"

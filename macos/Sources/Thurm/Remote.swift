@@ -1807,7 +1807,15 @@ final class RemoteHosts: ObservableObject {
         preserveExistingSecrets: Bool,
         done: @escaping @MainActor @Sendable (String?) -> Void
     ) {
-        let profileJSON = JSON.encode(payload)
+        // Encode directly instead of via `JSON.encode` so raw key material can never reach `tlog`.
+        guard JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let profileJSON = String(data: data, encoding: .utf8)
+        else {
+            tlog("wireguard save: failed to encode profile JSON")
+            done("Could not encode WireGuard profile.")
+            return
+        }
         DispatchQueue.global(qos: .userInitiated).async {
             let raw = thurm_wireguard_save(name, profileJSON, preserveExistingSecrets)
             let error = raw.map { String(cString: $0) }

@@ -28,6 +28,7 @@ struct WireGuardSettingsView: View {
     @State private var activeSheet: WireGuardSheet?
     @State private var pendingDelete: WireGuardProfileEntry?
     @State private var deleteError: String?
+    @State private var deleteErrorWasReset = false
 
     private var readOnly: Bool { store.doc?.configReadOnly == true }
     private var profiles: [WireGuardProfileEntry] {
@@ -113,7 +114,6 @@ struct WireGuardSettingsView: View {
                     WireGuardEditorSheet(
                         existing: nil,
                         existingNames: existingNames,
-                        store: store,
                         remotes: remotes,
                         onDismiss: { activeSheet = nil }
                     )
@@ -121,7 +121,6 @@ struct WireGuardSettingsView: View {
                     WireGuardEditorSheet(
                         existing: profile,
                         existingNames: existingNames,
-                        store: store,
                         remotes: remotes,
                         onDismiss: { activeSheet = nil }
                     )
@@ -129,7 +128,6 @@ struct WireGuardSettingsView: View {
                     ImportWireGuardSheet(
                         initialURL: url,
                         existingNames: existingNames,
-                        store: store,
                         remotes: remotes,
                         onDismiss: { activeSheet = nil }
                     )
@@ -139,20 +137,25 @@ struct WireGuardSettingsView: View {
             .preferredColorScheme(store.theme.colorScheme)
         }
         .alert(
-            "Remove \(pendingDelete?.name ?? "")?",
+            pendingDelete?.isReadOnlyOverride == true
+                ? "Reset \(pendingDelete?.name ?? "") to config.toml?"
+                : "Remove \(pendingDelete?.name ?? "")?",
             isPresented: Binding(
                 get: { pendingDelete != nil },
                 set: { if !$0 { pendingDelete = nil } }
             )
         ) {
-            Button("Remove", role: .destructive) {
+            Button(
+                pendingDelete?.isReadOnlyOverride == true ? "Reset override" : "Remove",
+                role: .destructive
+            ) {
                 guard let profile = pendingDelete else { return }
+                let wasReset = profile.isReadOnlyOverride
                 pendingDelete = nil
                 remotes.removeWireGuard(name: profile.name) { error in
                     if let error {
+                        deleteErrorWasReset = wasReset
                         deleteError = error
-                    } else {
-                        store.reload()
                     }
                 }
             }
@@ -160,10 +163,16 @@ struct WireGuardSettingsView: View {
                 pendingDelete = nil
             }
         } message: {
-            Text("This removes the WireGuard tunnel configuration from Thurm.")
+            Text(
+                pendingDelete?.isReadOnlyOverride == true
+                    ? "This removes your settings.toml override and restores the WireGuard tunnel from config.toml."
+                    : "This removes the WireGuard tunnel configuration from Thurm."
+            )
         }
         .alert(
-            "WireGuard tunnel was not removed",
+            deleteErrorWasReset
+                ? "WireGuard override was not reset"
+                : "WireGuard tunnel was not removed",
             isPresented: Binding(
                 get: { deleteError != nil },
                 set: { if !$0 { deleteError = nil } }
@@ -228,7 +237,9 @@ private struct WireGuardRow: View {
                         if profile.isLinkedConfigFile {
                             rowBadge("Linked .conf", fg: theme.secondaryText, bg: theme.controlFill)
                         }
-                        if profile.fromReadOnlyBase {
+                        if profile.isReadOnlyOverride {
+                            rowBadge("Override", fg: theme.warningOnSoft, bg: theme.warningSoft)
+                        } else if profile.fromReadOnlyBase {
                             rowBadge("config.toml", fg: theme.secondaryText, bg: theme.controlFill)
                         }
                         if !referencingHosts.isEmpty {
@@ -265,7 +276,7 @@ private struct WireGuardRow: View {
                 .accessibilityLabel("Edit \(profile.name)")
 
                 Button(action: onDelete) {
-                    Image(systemName: "trash")
+                    Image(systemName: profile.isReadOnlyOverride ? "arrow.counterclockwise" : "trash")
                         .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(deleteDisabledReason == nil ? theme.secondaryText : theme.tertiaryText.opacity(0.45))
                         .frame(width: 24, height: 24)
@@ -273,8 +284,12 @@ private struct WireGuardRow: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(deleteDisabledReason != nil)
-                .help(deleteDisabledReason ?? "Remove tunnel\u{2026}")
-                .accessibilityLabel("Remove \(profile.name)")
+                .help(deleteDisabledReason ?? (profile.isReadOnlyOverride
+                    ? "Reset override to config.toml\u{2026}"
+                    : "Remove tunnel\u{2026}"))
+                .accessibilityLabel(profile.isReadOnlyOverride
+                    ? "Reset \(profile.name) override"
+                    : "Remove \(profile.name)")
             }
         }
         .frame(minHeight: 36)
@@ -324,7 +339,6 @@ private struct ThemedSecureField: View {
 private struct ImportWireGuardSheet: View {
     let initialURL: URL
     let existingNames: Set<String>
-    @ObservedObject var store: SettingsStore
     @ObservedObject var remotes: RemoteHosts
     let onDismiss: () -> Void
 
@@ -343,13 +357,11 @@ private struct ImportWireGuardSheet: View {
     init(
         initialURL: URL,
         existingNames: Set<String>,
-        store: SettingsStore,
         remotes: RemoteHosts,
         onDismiss: @escaping () -> Void
     ) {
         self.initialURL = initialURL
         self.existingNames = existingNames
-        self.store = store
         self.remotes = remotes
         self.onDismiss = onDismiss
         _fileURL = State(initialValue: initialURL)
@@ -506,7 +518,6 @@ private struct ImportWireGuardSheet: View {
             if let error {
                 failure = error
             } else {
-                store.reload()
                 onDismiss()
             }
         }
@@ -519,7 +530,6 @@ private struct ImportWireGuardSheet: View {
 private struct WireGuardEditorSheet: View {
     let existing: WireGuardProfileEntry?
     let existingNames: Set<String>
-    @ObservedObject var store: SettingsStore
     @ObservedObject var remotes: RemoteHosts
     let onDismiss: () -> Void
 
@@ -543,13 +553,15 @@ private struct WireGuardEditorSheet: View {
 
     private var privateKeyPlaceholder: String {
         if let existing {
-            if existing.isLinkedConfigFile {
-                return "Unchanged (from .conf file)"
-            }
             if existing.privateKeyFile != nil {
                 return "Unchanged (from key file)"
             }
-            return "Unchanged (stored)"
+            if existing.hasPrivateKey {
+                return "Unchanged (stored)"
+            }
+            if !configFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Unchanged (from .conf file)"
+            }
         }
         return "Base64 private key (required)"
     }
@@ -724,6 +736,17 @@ private struct WireGuardEditorSheet: View {
         .frame(width: 520)
         .background(theme.windowBackground)
         .onAppear(perform: populateFromExisting)
+        .onChange(of: name) { _, _ in failure = nil }
+        .onChange(of: configFile) { _, _ in failure = nil }
+        .onChange(of: endpoint) { _, _ in failure = nil }
+        .onChange(of: serverPublicKey) { _, _ in failure = nil }
+        .onChange(of: address) { _, _ in failure = nil }
+        .onChange(of: privateKey) { _, _ in failure = nil }
+        .onChange(of: presharedKey) { _, _ in failure = nil }
+        .onChange(of: clearPresharedKey) { _, _ in failure = nil }
+        .onChange(of: allowedIPs) { _, _ in failure = nil }
+        .onChange(of: mtu) { _, _ in failure = nil }
+        .onChange(of: persistentKeepalive) { _, _ in failure = nil }
     }
 
     private func formRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
@@ -758,6 +781,7 @@ private struct WireGuardEditorSheet: View {
         if let err = WireGuardProfileRules.validateDraft(
             name: trimmedName,
             isEditing: isEditing,
+            hasExistingPrivateKey: existing?.hasPrivateKey == true,
             configFile: configFile,
             endpoint: endpoint,
             serverPublicKey: serverPublicKey,
@@ -796,7 +820,6 @@ private struct WireGuardEditorSheet: View {
             if let error {
                 failure = error
             } else {
-                store.reload()
                 onDismiss()
             }
         }

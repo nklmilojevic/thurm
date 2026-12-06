@@ -277,10 +277,11 @@ final class WireGuardSettingsTests: XCTestCase {
             persistentKeepalive: "25"
         ))
 
-        // Valid edit draft with blank secrets (preserved by Rust)
+        // Valid edit draft with blank secrets (preserved by Rust when existing key exists)
         XCTAssertNil(WireGuardProfileRules.validateDraft(
             name: "home",
             isEditing: true,
+            hasExistingPrivateKey: true,
             configFile: "",
             endpoint: "vpn.example.com:51820",
             serverPublicKey: validPub,
@@ -292,10 +293,45 @@ final class WireGuardSettingsTests: XCTestCase {
             persistentKeepalive: "0"
         ))
 
+        // Clearing config_file on edit when hasExistingPrivateKey == false MUST require privateKey
+        let clearedConfMissingPriv = WireGuardProfileRules.validateDraft(
+            name: "unifi",
+            isEditing: true,
+            hasExistingPrivateKey: false,
+            configFile: "",
+            endpoint: "vpn.example.com:51820",
+            serverPublicKey: validPub,
+            address: "10.0.10.2/24",
+            privateKey: "",
+            presharedKey: "",
+            allowedIPs: "",
+            mtu: "",
+            persistentKeepalive: ""
+        )
+        XCTAssertNotNil(clearedConfMissingPriv)
+        XCTAssertTrue(clearedConfMissingPriv?.contains("Private key") == true)
+
+        // Clearing config_file on edit succeeds once a valid private key is provided
+        XCTAssertNil(WireGuardProfileRules.validateDraft(
+            name: "unifi",
+            isEditing: true,
+            hasExistingPrivateKey: false,
+            configFile: "",
+            endpoint: "vpn.example.com:51820",
+            serverPublicKey: validPub,
+            address: "10.0.10.2/24",
+            privateKey: validPriv,
+            presharedKey: "",
+            allowedIPs: "",
+            mtu: "",
+            persistentKeepalive: ""
+        ))
+
         // Reject missing private key on create
         XCTAssertNotNil(WireGuardProfileRules.validateDraft(
             name: "home",
             isEditing: false,
+            hasExistingPrivateKey: false,
             configFile: "",
             endpoint: "vpn.example.com:51820",
             serverPublicKey: validPub,
@@ -314,19 +350,19 @@ final class WireGuardSettingsTests: XCTestCase {
 
         // Reject bad MTU, zero port, invalid CIDR
         XCTAssertNotNil(WireGuardProfileRules.validateDraft(
-            name: "home", isEditing: true, configFile: "",
+            name: "home", isEditing: true, hasExistingPrivateKey: true, configFile: "",
             endpoint: "vpn.example.com:51820", serverPublicKey: validPub,
             address: "10.0.10.2/24", privateKey: "", presharedKey: "",
             allowedIPs: "", mtu: "500", persistentKeepalive: ""
         ))
         XCTAssertNotNil(WireGuardProfileRules.validateDraft(
-            name: "home", isEditing: true, configFile: "",
+            name: "home", isEditing: true, hasExistingPrivateKey: true, configFile: "",
             endpoint: "vpn.example.com:0", serverPublicKey: validPub,
             address: "10.0.10.2/24", privateKey: "", presharedKey: "",
             allowedIPs: "", mtu: "", persistentKeepalive: ""
         ))
         XCTAssertNotNil(WireGuardProfileRules.validateDraft(
-            name: "home", isEditing: true, configFile: "",
+            name: "home", isEditing: true, hasExistingPrivateKey: true, configFile: "",
             endpoint: "vpn.example.com:51820", serverPublicKey: validPub,
             address: "10.0.10.2", privateKey: "", presharedKey: "",
             allowedIPs: "", mtu: "", persistentKeepalive: ""
@@ -341,7 +377,7 @@ final class WireGuardSettingsTests: XCTestCase {
         XCTAssertFalse(WireGuardProfileRules.isTailnetAddress("ssh://me@10.0.10.5:2222"))
     }
 
-    func testReadOnlyBaseAndHostReferenceGuards() {
+    func testReadOnlyBaseAndHostReferenceGuards() throws {
         let overlayProfile = WireGuardProfileEntry(
             name: "home",
             endpoint: "203.0.113.10:51820",
@@ -350,7 +386,7 @@ final class WireGuardSettingsTests: XCTestCase {
             source: .overlay,
             inFile: false,
             inOverlay: true,
-            fromReadOnlyBase: false
+            inReadOnlyBase: false
         )
         let readOnlyProfile = WireGuardProfileEntry(
             name: "corp",
@@ -358,7 +394,7 @@ final class WireGuardSettingsTests: XCTestCase {
             source: .file,
             inFile: true,
             inOverlay: false,
-            fromReadOnlyBase: true
+            inReadOnlyBase: true
         )
         let hosts = [
             RemoteHostEntry(name: "homelab", target: "me@10.0.10.5", wireguard: "home"),
@@ -378,12 +414,64 @@ final class WireGuardSettingsTests: XCTestCase {
         // Unreferenced overlay profile can be both edited and deleted.
         XCTAssertNil(WireGuardProfileRules.deleteDisabledReason(profile: overlayProfile, referencingHosts: []))
 
-        // Read-only base profile cannot be edited or deleted in place.
+        // Read-only base profile (not overridden) cannot be edited or deleted in place.
+        XCTAssertTrue(readOnlyProfile.inReadOnlyBase)
+        XCTAssertTrue(readOnlyProfile.fromReadOnlyBase)
+        XCTAssertFalse(readOnlyProfile.isReadOnlyOverride)
         let roEditReason = WireGuardProfileRules.editDisabledReason(profile: readOnlyProfile)
         XCTAssertNotNil(roEditReason)
         XCTAssertTrue(roEditReason?.contains("read-only") == true)
         let roDelReason = WireGuardProfileRules.deleteDisabledReason(profile: readOnlyProfile, referencingHosts: [])
         XCTAssertNotNil(roDelReason)
         XCTAssertTrue(roDelReason?.contains("read-only") == true)
+
+        // Read-only base profile OVERRIDDEN in settings.toml (inFile: true, inOverlay: true, configReadOnly: true):
+        // decoded from JSON with inReadOnlyBase = true, isReadOnlyOverride = true, fromReadOnlyBase = false,
+        // and reset override stays enabled even while hosts reference the tunnel.
+        let overrideJSON = """
+        {
+          "config_path": "/tmp/config.toml",
+          "overlay_path": "/tmp/settings.toml",
+          "config_read_only": true,
+          "overlay_exists": true,
+          "sections": [{"id": "remotes", "label": "Remotes"}],
+          "settings": [
+            {
+              "key": "wireguard",
+              "section": "remotes",
+              "label": "WireGuard tunnels",
+              "kind": "table",
+              "value": {},
+              "default": {},
+              "source": "overlay",
+              "profiles": [
+                {
+                  "name": "home",
+                  "source": "overlay",
+                  "in_file": true,
+                  "in_overlay": true,
+                  "endpoint": "203.0.113.88:51820",
+                  "server_public_key": "\(validPub)",
+                  "address": "10.0.10.2/24",
+                  "has_private_key": true,
+                  "has_preshared_key": false
+                }
+              ],
+              "doc": ""
+            }
+          ],
+          "warnings": [],
+          "error": null
+        }
+        """
+        let overrideDoc = try XCTUnwrap(SettingsDocument(json: overrideJSON))
+        let overrideEntry = try XCTUnwrap(overrideDoc.wireguardProfiles.first)
+        XCTAssertTrue(overrideEntry.inFile)
+        XCTAssertTrue(overrideEntry.inOverlay)
+        XCTAssertTrue(overrideEntry.inReadOnlyBase)
+        XCTAssertTrue(overrideEntry.isReadOnlyOverride)
+        XCTAssertFalse(overrideEntry.fromReadOnlyBase)
+        XCTAssertNil(WireGuardProfileRules.editDisabledReason(profile: overrideEntry))
+        XCTAssertNil(WireGuardProfileRules.deleteDisabledReason(profile: overrideEntry, referencingHosts: refs))
     }
 }
