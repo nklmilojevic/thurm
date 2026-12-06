@@ -8,8 +8,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thurm_proto::{
-    AgentItem, AgentItemKind, AgentState, AgentStatus, AgentStreamDelta, AgentStreamSnapshot,
-    CAP_AGENT_ACTIVITY, CAP_AGENT_INTERRUPT, CAP_AGENT_STREAM, CAP_DELTA_ATTACH, CAP_GIT_DIFF,
+    AgentItem, AgentItemKind, AgentItemV2, AgentMediaChunk, AgentMediaRef, AgentState, AgentStatus,
+    AgentStreamDelta, AgentStreamSnapshot, AgentStreamV2Delta, AgentStreamV2Snapshot,
+    CAP_AGENT_ACTIVITY, CAP_AGENT_INTERRUPT, CAP_AGENT_MEDIA, CAP_AGENT_STREAM, CAP_DELTA_ATTACH,
+    CAP_GIT_DIFF,
     CAP_GIT_DIFF_SCOPES, CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PANE_TITLES,
     CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS, CAP_PUSH_RULES, CAP_PUSH_START, CAP_REMOTE_EXT_UI,
     CAPABILITIES,
@@ -1882,5 +1884,128 @@ fn program_resume_v2_wire_and_json_contract() {
     assert_eq!(
         codec::encode(&Response::ResumeRecordsV2(Vec::new())).unwrap()[4],
         42
+    );
+}
+
+#[test]
+fn agent_media_v2_wire_contract_and_frozen_indices() {
+    assert_eq!(CAP_AGENT_MEDIA, "agent-media");
+    assert!(CAPABILITIES.contains(&CAP_AGENT_MEDIA));
+
+    let inline_ref = AgentMediaRef::Inline {
+        id: "a".repeat(64),
+        mime: "image/png".into(),
+        width: Some(100),
+        height: Some(200),
+        byte_len: 4096,
+        alt: Some("shot".into()),
+    };
+    let path_ref = AgentMediaRef::Path {
+        id: "b".repeat(64),
+        path: "/repo/assets/diagram.webp".into(),
+        cwd: Some("/repo".into()),
+        mime: Some("image/webp".into()),
+        alt: None,
+    };
+
+    let item_v2 = AgentItemV2 {
+        seq: 7,
+        timestamp_ms: Some(1_700_000_000_000),
+        kind: AgentItemKind::User {
+            text: "Inspect".into(),
+        },
+        attachments: vec![inline_ref, path_ref],
+    };
+    let item_json = serde_json::to_value(&item_v2).unwrap();
+    assert_keys(
+        &item_json,
+        &["seq", "timestamp_ms", "kind", "attachments"],
+        "AgentItemV2",
+    );
+
+    let snap_v2 = AgentStreamV2Snapshot {
+        pane: 5,
+        supported: true,
+        agent_kind: Some("claude".into()),
+        session_id: Some("sess-1".into()),
+        items: vec![item_v2.clone()],
+        has_more: true,
+        total_items: 12,
+    };
+    let delta_v2 = AgentStreamV2Delta {
+        pane: 5,
+        supported: true,
+        agent_kind: Some("claude".into()),
+        session_id: Some("sess-1".into()),
+        reset: false,
+        items: vec![item_v2],
+        has_more: false,
+        total_items: 12,
+    };
+    let chunk = AgentMediaChunk {
+        mime: "image/png".into(),
+        data: vec![0x89, 0x50, 0x4e, 0x47],
+        total_bytes: 4,
+        eof: true,
+    };
+
+    for (req, expected_idx) in [
+        (
+            Request::SubscribeAgentV2 {
+                pane: 5,
+                limit: Some(50),
+            },
+            110u8,
+        ),
+        (
+            Request::AgentStreamPageV2 {
+                pane: 5,
+                before_seq: Some(40),
+                limit: Some(20),
+            },
+            111u8,
+        ),
+        (
+            Request::ReadAgentMedia {
+                pane: 5,
+                id: "a".repeat(64),
+                offset: 0,
+                max_bytes: 131_072,
+            },
+            112u8,
+        ),
+    ] {
+        assert_eq!(codec::encode(&req).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&Envelope { id: 1, request: req.clone() });
+        assert_eq!(
+            serde_json::to_value(&back.request).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    for (resp, expected_idx) in [
+        (Response::AgentStreamV2(snap_v2), 43u8),
+        (Response::AgentMediaChunk(chunk), 44u8),
+    ] {
+        assert_eq!(codec::encode(&resp).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&ServerMessage::Response {
+            id: 2,
+            result: Ok(resp.clone()),
+        });
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&ServerMessage::Response {
+                id: 2,
+                result: Ok(resp),
+            })
+            .unwrap()
+        );
+    }
+
+    let ev = ServerMessage::Event(Event::AgentStreamV2(delta_v2));
+    let back_ev = postcard_roundtrip(&ev);
+    assert_eq!(
+        serde_json::to_value(&back_ev).unwrap(),
+        serde_json::to_value(&ev).unwrap()
     );
 }

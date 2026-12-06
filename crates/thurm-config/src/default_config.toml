@@ -299,6 +299,8 @@ idle_after_ms = 1500
 # Name tabs after what the agent session is about (Claude Code's own session title, or the
 # name given with /rename). Needs `thurm hooks install`.
 session_titles = true
+# Default view for panes running a supported coding agent: "terminal" or "chat".
+default_view = "terminal"
 # Launch presets for the command palette (default: every detected agent CLI on PATH).
 # presets = [{ name = "Claude (plan mode)", command = ["claude", "--permission-mode", "plan"] }]
 # Add Thurm's status hooks to Claude Code's / Codex's settings when one is launched without

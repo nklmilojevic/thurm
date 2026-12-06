@@ -1913,6 +1913,84 @@ mod tests {
         assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_MOBILE_EXT_FORWARDS));
         assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_MOBILE_EXT_UI));
         assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_MOBILE_EXT_FORWARDS));
+
+        // CAP_AGENT_MEDIA and CAP_AGENT_STREAM come from thurm_proto::CAPABILITIES and must NOT
+        // be duplicated in mobile extra-capability slices.
+        assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_AGENT_STREAM));
+        assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_AGENT_MEDIA));
+        for caps in [
+            APP_CAPABILITIES,
+            REMOTE_CAPABILITIES,
+            REMOTE_CAPABILITIES_NO_PORTS,
+        ] {
+            assert!(!caps.contains(&thurm_proto::CAP_AGENT_STREAM));
+            assert!(!caps.contains(&thurm_proto::CAP_AGENT_MEDIA));
+        }
+    }
+
+    #[test]
+    fn mobile_hello_advertises_agent_media_and_agent_stream_exactly_once() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, Response, ServerMessage, codec};
+
+        for extra in [
+            APP_CAPABILITIES,
+            REMOTE_CAPABILITIES,
+            REMOTE_CAPABILITIES_NO_PORTS,
+        ] {
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let (caps_tx, caps_rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+                if let thurm_proto::Request::Hello { capabilities, .. } = hello.request {
+                    let _ = caps_tx.send(capabilities);
+                }
+                codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response {
+                        id: hello.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .copied()
+                                .map(str::to_owned)
+                                .collect(),
+                        }),
+                    },
+                )
+                .unwrap();
+                let _ = codec::read_message::<_, Envelope>(&mut s_stream);
+            });
+
+            let client = ::thurm_client::Client::from_stream(
+                c_stream,
+                "mobile-cap-test",
+                false,
+                extra,
+                |_| {},
+                || {},
+            )
+            .unwrap();
+            let sent = caps_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_MEDIA)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_STREAM)
+                    .count(),
+                1
+            );
+            drop(client);
+            server.join().unwrap();
+        }
     }
 
     #[test]

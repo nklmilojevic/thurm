@@ -111,6 +111,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_IDEMPOTENCY,
     CAP_UNDO_CLOSE,
     CAP_PROGRAM_RESUME_V2,
+    CAP_AGENT_MEDIA,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -215,6 +216,28 @@ pub fn validate_idempotency_key(key: &str) -> Result<(), &'static str> {
 /// The daemon answers [`Request::SubscribeAgent`], [`Request::UnsubscribeAgent`] and
 /// [`Request::AgentStreamPage`], and pushes [`Event::AgentStream`] deltas for subscribed panes.
 pub const CAP_AGENT_STREAM: &str = "agent-stream";
+
+/// The daemon answers [`Request::SubscribeAgentV2`], [`Request::AgentStreamPageV2`], and
+/// [`Request::ReadAgentMedia`], and pushes [`Event::AgentStreamV2`] deltas carrying safe raster
+/// [`AgentMediaRef`] attachments for subscribed panes.
+pub const CAP_AGENT_MEDIA: &str = "agent-media";
+
+/// Maximum byte size accepted for a single agent media raster image (`24 MiB`).
+pub const AGENT_MEDIA_MAX_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum total in-memory inline media bytes cached per pane (`32 MiB`).
+pub const AGENT_MEDIA_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+/// Default chunk size when [`Request::ReadAgentMedia::max_bytes`] is `0` (`256 KiB`).
+pub const AGENT_MEDIA_CHUNK_DEFAULT: u32 = 256 * 1024;
+/// Maximum chunk size returned by [`Request::ReadAgentMedia`] (`960 KiB`, safely under `codec::MAX_MESSAGE`).
+pub const AGENT_MEDIA_CHUNK_MAX: u32 = 960 * 1024;
+/// Strict allowlist of safe raster MIME types for [`AgentMediaRef`] and [`Request::ReadAgentMedia`].
+pub const AGENT_MEDIA_ALLOWED_MIMES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+    "image/heic",
+];
 
 /// The daemon retains a bounded per-pane output ring and answers [`Request::SubscribeSince`]
 /// with [`Event::AttachDelta`] sequence anchors and missed-byte deltas when still retained,
@@ -1007,6 +1030,32 @@ pub enum Request {
     ResumeRecordsV2 {
         pane: Option<PaneId>,
     },
+    /// Subscribe to structured v2 transcript updates (carrying [`AgentMediaRef`] attachments) for
+    /// `pane`, returning the latest `limit` items ([`Response::AgentStreamV2`]). Does not claim
+    /// terminal resize ownership (`OwnPanes`). Requires [`CAP_AGENT_MEDIA`].
+    SubscribeAgentV2 {
+        pane: PaneId,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Fetch older v2 transcript items before `before_seq` (or latest when `None`). Answers
+    /// [`Response::AgentStreamV2`]. Requires [`CAP_AGENT_MEDIA`].
+    AgentStreamPageV2 {
+        pane: PaneId,
+        #[serde(default)]
+        before_seq: Option<u64>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Read a byte chunk of an [`AgentMediaRef`] registered for `pane` by its 64-char SHA-256 hex
+    /// `id`. `max_bytes == 0` defaults to [`AGENT_MEDIA_CHUNK_DEFAULT`] and clamps to
+    /// [`AGENT_MEDIA_CHUNK_MAX`]. Answers [`Response::AgentMediaChunk`]. Requires [`CAP_AGENT_MEDIA`].
+    ReadAgentMedia {
+        pane: PaneId,
+        id: String,
+        offset: u64,
+        max_bytes: u32,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1275,6 +1324,10 @@ pub enum Response {
     },
     /// Program Resume v2 records for one or more panes ([`Request::ResumeRecordsV2`]).
     ResumeRecordsV2(Vec<PaneResumeRecordsV2>),
+    /// Structured v2 agent transcript page or initial subscription snapshot ([`CAP_AGENT_MEDIA`]).
+    AgentStreamV2(AgentStreamV2Snapshot),
+    /// Chunk of a raster image read via [`Request::ReadAgentMedia`] ([`CAP_AGENT_MEDIA`]).
+    AgentMediaChunk(AgentMediaChunk),
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1586,6 +1639,9 @@ pub enum Event {
     EventDropped {
         count: u64,
     },
+    /// Structured v2 agent transcript update for a pane subscribed via [`Request::SubscribeAgentV2`].
+    /// Sent only to clients with [`CAP_AGENT_MEDIA`] for V2 subscriptions.
+    AgentStreamV2(AgentStreamV2Delta),
 }
 
 /// An extended pane snapshot carrying the raw terminal/shell title separately from
@@ -1979,6 +2035,121 @@ pub enum AgentItemKind {
         label: String,
         text: String,
     },
+}
+
+/// Safe raster image attachment reference associated with a transcript entry ([`CAP_AGENT_MEDIA`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum AgentMediaRef {
+    /// Inline image extracted from JSONL and stored in the daemon's bounded ephemeral media cache.
+    Inline {
+        /// Stable SHA-256 hex digest (lowercase, 64 chars) within the pane's media cache.
+        id: String,
+        /// Validated raster MIME type (`image/png`, `image/jpeg`, `image/webp`, `image/gif`, `image/heic`).
+        mime: String,
+        width: Option<u32>,
+        height: Option<u32>,
+        byte_len: u64,
+        alt: Option<String>,
+    },
+    /// Host file path extracted from a user upload/paste prompt or markdown `![alt](path)`.
+    Path {
+        /// Stable cache/lookup id assigned by `agent_stream` for [`Request::ReadAgentMedia`].
+        id: String,
+        /// Original/resolved path string (display & `DownloadBegin` / local fallback).
+        path: String,
+        /// Effective working directory when parsed (for resolving relative paths).
+        cwd: Option<String>,
+        /// Inferred raster MIME type if known.
+        mime: Option<String>,
+        alt: Option<String>,
+    },
+}
+
+/// One normalized timeline entry with optional raster attachments ([`CAP_AGENT_MEDIA`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentItemV2 {
+    pub seq: u64,
+    pub timestamp_ms: Option<u64>,
+    pub kind: AgentItemKind,
+    pub attachments: Vec<AgentMediaRef>,
+}
+
+impl AgentItemV2 {
+    /// Projects this v2 item down to a v1 [`AgentItem`] (dropping attachments).
+    pub fn into_v1(self) -> AgentItem {
+        AgentItem {
+            seq: self.seq,
+            timestamp_ms: self.timestamp_ms,
+            kind: self.kind,
+        }
+    }
+}
+
+/// Snapshot of a pane's normalized v2 agent transcript ([`Request::SubscribeAgentV2`] /
+/// [`Request::AgentStreamPageV2`]).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentStreamV2Snapshot {
+    pub pane: PaneId,
+    pub supported: bool,
+    pub agent_kind: Option<String>,
+    pub session_id: Option<String>,
+    pub items: Vec<AgentItemV2>,
+    pub has_more: bool,
+    pub total_items: u64,
+}
+
+impl AgentStreamV2Snapshot {
+    /// Projects this v2 snapshot down to a v1 [`AgentStreamSnapshot`].
+    pub fn into_v1(self) -> AgentStreamSnapshot {
+        AgentStreamSnapshot {
+            pane: self.pane,
+            supported: self.supported,
+            agent_kind: self.agent_kind,
+            session_id: self.session_id,
+            items: self.items.into_iter().map(AgentItemV2::into_v1).collect(),
+            has_more: self.has_more,
+            total_items: self.total_items,
+        }
+    }
+}
+
+/// Incremental v2 transcript update pushed to [`Request::SubscribeAgentV2`] subscribers.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentStreamV2Delta {
+    pub pane: PaneId,
+    pub supported: bool,
+    pub agent_kind: Option<String>,
+    pub session_id: Option<String>,
+    pub reset: bool,
+    pub items: Vec<AgentItemV2>,
+    pub has_more: bool,
+    pub total_items: u64,
+}
+
+impl AgentStreamV2Delta {
+    /// Projects this v2 delta down to a v1 [`AgentStreamDelta`].
+    pub fn into_v1(self) -> AgentStreamDelta {
+        AgentStreamDelta {
+            pane: self.pane,
+            supported: self.supported,
+            agent_kind: self.agent_kind,
+            session_id: self.session_id,
+            reset: self.reset,
+            items: self.items.into_iter().map(AgentItemV2::into_v1).collect(),
+            has_more: self.has_more,
+            total_items: self.total_items,
+        }
+    }
+}
+
+/// Chunk of a raster image returned by [`Request::ReadAgentMedia`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentMediaChunk {
+    pub mime: String,
+    #[serde(with = "bytes")]
+    pub data: Vec<u8>,
+    pub total_bytes: u64,
+    pub eof: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -3668,5 +3839,169 @@ mod tests {
             to_json(&serde_json::from_str::<ServerMessage>(&msg_json).unwrap()),
             to_json(&msg)
         );
+    }
+
+    #[test]
+    fn agent_media_v2_postcard_index_and_json() {
+        assert_eq!(CAP_AGENT_MEDIA, "agent-media");
+        assert!(CAPABILITIES.contains(&CAP_AGENT_MEDIA));
+        assert_eq!(AGENT_MEDIA_MAX_BYTES, 24 * 1024 * 1024);
+        assert_eq!(AGENT_MEDIA_CACHE_MAX_BYTES, 32 * 1024 * 1024);
+        assert_eq!(AGENT_MEDIA_CHUNK_DEFAULT, 256 * 1024);
+        assert_eq!(AGENT_MEDIA_CHUNK_MAX, 960 * 1024);
+        assert_eq!(
+            AGENT_MEDIA_ALLOWED_MIMES,
+            &["image/png", "image/jpeg", "image/webp", "image/gif", "image/heic"]
+        );
+
+        // Request::ResumeRecordsV2 stays index 109; new requests append at 110..=112.
+        assert_eq!(
+            postcard::to_allocvec(&Request::ResumeRecordsV2 { pane: None }).unwrap()[0],
+            109
+        );
+        let reqs = [
+            (
+                110u8,
+                Request::SubscribeAgentV2 {
+                    pane: 9,
+                    limit: Some(80),
+                },
+                r#"{"SubscribeAgentV2":{"pane":9,"limit":80}}"#,
+            ),
+            (
+                111u8,
+                Request::AgentStreamPageV2 {
+                    pane: 9,
+                    before_seq: Some(40),
+                    limit: Some(25),
+                },
+                r#"{"AgentStreamPageV2":{"pane":9,"before_seq":40,"limit":25}}"#,
+            ),
+            (
+                112u8,
+                Request::ReadAgentMedia {
+                    pane: 9,
+                    id: "a".repeat(64),
+                    offset: 1024,
+                    max_bytes: 262_144,
+                },
+                &format!(
+                    r#"{{"ReadAgentMedia":{{"pane":9,"id":"{}","offset":1024,"max_bytes":262144}}}}"#,
+                    "a".repeat(64)
+                ),
+            ),
+        ];
+        for (idx, req, expected_json) in reqs {
+            assert_eq!(to_json(&req), expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).unwrap();
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 55,
+                request: parsed,
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), expected_json);
+        }
+
+        // JSON defaults for optional limit/before_seq.
+        let sub_default: Request =
+            serde_json::from_str(r#"{"SubscribeAgentV2":{"pane":4}}"#).unwrap();
+        assert!(matches!(
+            sub_default,
+            Request::SubscribeAgentV2 {
+                pane: 4,
+                limit: None
+            }
+        ));
+        let page_default: Request =
+            serde_json::from_str(r#"{"AgentStreamPageV2":{"pane":4}}"#).unwrap();
+        assert!(matches!(
+            page_default,
+            Request::AgentStreamPageV2 {
+                pane: 4,
+                before_seq: None,
+                limit: None
+            }
+        ));
+
+        // Response::ResumeRecordsV2 stays index 42; AgentStreamV2 = 43, AgentMediaChunk = 44.
+        assert_eq!(
+            postcard::to_allocvec(&Response::ResumeRecordsV2(Vec::new())).unwrap()[0],
+            42
+        );
+        let item_v2 = AgentItemV2 {
+            seq: 1,
+            timestamp_ms: Some(1_700_000_000_000),
+            kind: AgentItemKind::User {
+                text: "Check screenshot".into(),
+            },
+            attachments: vec![
+                AgentMediaRef::Inline {
+                    id: "0".repeat(64),
+                    mime: "image/png".into(),
+                    width: Some(640),
+                    height: Some(480),
+                    byte_len: 1234,
+                    alt: Some("shot".into()),
+                },
+                AgentMediaRef::Path {
+                    id: "1".repeat(64),
+                    path: "/tmp/paste-1.png".into(),
+                    cwd: Some("/repo".into()),
+                    mime: Some("image/png".into()),
+                    alt: None,
+                },
+            ],
+        };
+        let snap_v2 = AgentStreamV2Snapshot {
+            pane: 9,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("sess-1".into()),
+            items: vec![item_v2.clone()],
+            has_more: false,
+            total_items: 1,
+        };
+        let resp_v2 = Response::AgentStreamV2(snap_v2.clone());
+        let resp_v2_bytes = postcard::to_allocvec(&resp_v2).unwrap();
+        assert_eq!(resp_v2_bytes[0], 43);
+        let back_v2: Response = postcard::from_bytes(&resp_v2_bytes).unwrap();
+        assert_eq!(to_json(&back_v2), to_json(&resp_v2));
+        assert_eq!(snap_v2.clone().into_v1().items.len(), 1);
+
+        let chunk = AgentMediaChunk {
+            mime: "image/png".into(),
+            data: vec![0x89, b'P', b'N', b'G'],
+            total_bytes: 4,
+            eof: true,
+        };
+        let resp_chunk = Response::AgentMediaChunk(chunk.clone());
+        let chunk_bytes = postcard::to_allocvec(&resp_chunk).unwrap();
+        assert_eq!(chunk_bytes[0], 44);
+        let back_chunk: Response = postcard::from_bytes(&chunk_bytes).unwrap();
+        assert_eq!(to_json(&back_chunk), to_json(&resp_chunk));
+
+        // Event::EventDropped stays index 29; Event::AgentStreamV2 = 30.
+        assert_eq!(
+            postcard::to_allocvec(&Event::EventDropped { count: 1 }).unwrap()[0],
+            29
+        );
+        let delta_v2 = AgentStreamV2Delta {
+            pane: 9,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("sess-1".into()),
+            reset: false,
+            items: vec![item_v2],
+            has_more: false,
+            total_items: 1,
+        };
+        let ev_v2 = Event::AgentStreamV2(delta_v2.clone());
+        let ev_bytes = postcard::to_allocvec(&ev_v2).unwrap();
+        assert_eq!(ev_bytes[0], 30);
+        let back_ev: Event = postcard::from_bytes(&ev_bytes).unwrap();
+        assert_eq!(to_json(&back_ev), to_json(&ev_v2));
+        assert_eq!(delta_v2.into_v1().items.len(), 1);
     }
 }

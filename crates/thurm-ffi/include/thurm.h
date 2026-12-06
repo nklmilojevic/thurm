@@ -161,6 +161,22 @@ void thurm_clipboard_read_chunk_async(thurm_client *client, thurm_pane_id pane, 
                                       uint64_t offset, uint32_t max_bytes,
                                       thurm_clipboard_chunk_cb cb, void *ctx);
 
+/* Callback for thurm_read_agent_media_async: when `err` is NULL, `mime` is the validated
+ * raster MIME type (e.g. "image/png"), `data` points to `data_len` borrowed bytes (non-NULL
+ * even when `data_len == 0`), `total_len` is the full media size, and `eof` is true on the
+ * final chunk. When `err` is non-NULL, `mime` and `data` are NULL and `data_len` is 0.
+ * Borrowed pointers are valid for the duration of the callback only. */
+typedef void (*thurm_agent_media_chunk_cb)(const char *mime, const uint8_t *data, size_t data_len,
+                                           uint64_t total_len, bool eof, const char *err,
+                                           void *ctx);
+
+/* Asynchronously reads a raw byte chunk of an `AgentMediaRef` attachment registered for `pane`
+ * by its 64-char SHA-256 hex `id`. `max_bytes == 0` defaults to 256 KiB and clamps to 960 KiB.
+ * Requires the daemon's `agent-media` capability. Invokes `cb` on every exit path. */
+void thurm_read_agent_media_async(thurm_client *client, thurm_pane_id pane, const char *id,
+                                  uint64_t offset, uint32_t max_bytes,
+                                  thurm_agent_media_chunk_cb cb, void *ctx);
+
 /* Re-read this Mac's config into the connection's terminal copies. The local daemon's
  * "ConfigReloaded" does this for its own connection; call it for remote connections. */
 void thurm_reload_engine(thurm_client *client);

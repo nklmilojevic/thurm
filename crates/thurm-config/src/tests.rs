@@ -1415,3 +1415,48 @@ fn upsert_and_remove_wireguard_profile_enforce_0600_secrets_and_guards() {
     std::fs::set_permissions(&ro_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agents_default_view_defaults_validates_and_roundtrips() {
+    assert_eq!(
+        Config::default().agents.default_view,
+        AgentDefaultView::Terminal
+    );
+
+    let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
+    assert_eq!(shipped.agents.default_view, AgentDefaultView::Terminal);
+
+    let chat_cfg = Config::parse("[agents]\ndefault_view = \"chat\"\n").unwrap();
+    assert_eq!(chat_cfg.agents.default_view, AgentDefaultView::Chat);
+    assert!(chat_cfg.ui_json(true).contains("\"default_view\":\"chat\""));
+    assert!(Config::parse("[agents]\ndefault_view = \"split\"\n").is_err());
+
+    let dir = std::env::temp_dir().join(format!("thurm-agents-default-view-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    settings::set_at(&cfg_path, "agents.default_view", &serde_json::json!("chat")).unwrap();
+    assert!(
+        settings::set_at(&cfg_path, "agents.default_view", &serde_json::json!("invalid")).is_err()
+    );
+
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reloaded.agents.default_view, AgentDefaultView::Chat);
+
+    let view = settings::view_at(&cfg_path);
+    let item = view["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "agents.default_view")
+        .unwrap();
+    assert_eq!(item["source"], "overlay");
+    assert_eq!(item["value"], "chat");
+    assert_eq!(item["default"], "terminal");
+    assert!(!item["doc"].as_str().unwrap().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
