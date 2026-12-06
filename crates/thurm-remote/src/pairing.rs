@@ -514,7 +514,7 @@ pub fn connect_remote_daemon(
     let local_sock =
         thurm_config::remote_dir().join(format!("pair-cleanup-{}-{seq}.sock", std::process::id()));
     let _ = std::fs::remove_file(&local_sock);
-    let mut cmd = ssh.tunnel_command(&local_sock, &remote_socket);
+    let mut cmd = ssh.try_tunnel_command(&local_sock, &remote_socket)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -964,6 +964,7 @@ mod tests {
                 "-o".into(),
                 "GlobalKnownHostsFile=none".into(),
             ],
+            ssh_agent: crate::SshAgentConfig::default(),
         };
         std::fs::write(&config, "").unwrap();
         let remote = RemoteConfig {

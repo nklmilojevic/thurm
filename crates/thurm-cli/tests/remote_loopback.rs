@@ -170,6 +170,7 @@ fn setup() -> Option<World> {
             "-o".into(),
             "StrictHostKeyChecking=yes".into(),
         ],
+        ssh_agent: thurm_remote::SshAgentConfig::default(),
     };
     let ssh = ssh_with("user");
     // Wait for sshd.

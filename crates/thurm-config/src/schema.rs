@@ -839,6 +839,57 @@ pub enum QuickTerminalScreen {
     Main,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAgent {
+    /// Respect `$SSH_AUTH_SOCK` and `~/.ssh/config` `IdentityAgent`.
+    #[default]
+    System,
+    #[serde(rename = "1password")]
+    OnePassword,
+    Secretive,
+    Bitwarden,
+    YubikeyAgent,
+    GpgAgent,
+    Custom,
+}
+
+impl SshAgent {
+    pub const ALL: [Self; 7] = [
+        Self::System,
+        Self::OnePassword,
+        Self::Secretive,
+        Self::Bitwarden,
+        Self::YubikeyAgent,
+        Self::GpgAgent,
+        Self::Custom,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::OnePassword => "1password",
+            Self::Secretive => "secretive",
+            Self::Bitwarden => "bitwarden",
+            Self::YubikeyAgent => "yubikey_agent",
+            Self::GpgAgent => "gpg_agent",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::OnePassword => "1Password",
+            Self::Secretive => "Secretive",
+            Self::Bitwarden => "Bitwarden",
+            Self::YubikeyAgent => "YubiKey Agent",
+            Self::GpgAgent => "GPG Agent",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ConfigError {
     pub path: PathBuf,

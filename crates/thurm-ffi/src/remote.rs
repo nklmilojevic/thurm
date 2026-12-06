@@ -251,13 +251,20 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> SyncResult {
     for s in &removed {
         s.stopped.store(true, Ordering::Release);
     }
+    let ssh_agent = thurm_remote::SshAgentConfig {
+        agent: cfg.ssh_agent,
+        custom_socket: cfg.ssh_agent_socket.clone(),
+    };
     for (name, r) in wanted {
         let wg_cfg = r
             .wireguard
             .as_deref()
             .and_then(|wg| cfg.wireguard(wg).cloned());
         match m.supervisors.get(&name) {
-            Some(s) => match s.supervisor.update_with_wireguard(r, wg_cfg) {
+            Some(s) => match s
+                .supervisor
+                .update_with_config(r, wg_cfg, Some(ssh_agent.clone()))
+            {
                 // Forwards to a moved host open again once a connection with these settings
                 // (the new destination's) is up.
                 Ok(()) => forwards().await_settings(&name, s.supervisor.settings()),
@@ -270,7 +277,15 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> SyncResult {
                 }
             },
             None => {
-                let ssh = match r.ssh_target().map(Ssh::new).transpose() {
+                let ssh = match r
+                    .ssh_target()
+                    .map(|t| {
+                        Ssh::new(t).map(|s| {
+                            s.with_ssh_agent(cfg.ssh_agent, cfg.ssh_agent_socket.clone())
+                        })
+                    })
+                    .transpose()
+                {
                     Ok(s) => s,
                     Err(e) => {
                         log::warn!("remote {name}: {e}");
@@ -821,7 +836,7 @@ fn call(c: Call) -> Result<Value, String> {
                 return Err(format!("a remote named {name:?} exists already"));
             }
             let added = match add::parse_address(&address)? {
-                add::Address::Ssh(target) => add_ssh(&name, &target, &cfg.remote),
+                add::Address::Ssh(target) => add_ssh(&name, &target, &cfg),
                 add::Address::Tailnet(address) => add_tailnet(&name, &address, &cfg.remote),
             };
             match added {
@@ -1178,10 +1193,10 @@ fn save_added(entry: &thurm_config::RemoteConfig) -> Result<(), String> {
 fn add_ssh(
     name: &str,
     target: &str,
-    saved: &[thurm_config::RemoteConfig],
+    cfg: &Config,
 ) -> Result<Value, Refused> {
     thurm_remote::ssh::prepare_dir().map_err(|e| e.to_string())?;
-    let ssh = Ssh::new(target)?;
+    let ssh = Ssh::new(target)?.with_ssh_agent(cfg.ssh_agent, cfg.ssh_agent_socket.clone());
     let classify = |e: thurm_remote::SshError| add::classify_ssh(target, &e);
     let effective = ssh.effective_config().map_err(classify)?;
     thurm_remote::ssh::check_forwards(&effective)?;
@@ -1191,7 +1206,7 @@ fn add_ssh(
         tailnet: None,
         daemon_id: host.info.as_ref().and_then(|i| i.daemon_id.clone()),
     };
-    add::check_new(name, &candidate, saved)?;
+    add::check_new(name, &candidate, &cfg.remote)?;
     save_added(&thurm_config::RemoteConfig {
         name: name.to_owned(),
         host: target.to_owned(),

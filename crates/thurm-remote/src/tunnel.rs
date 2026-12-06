@@ -457,8 +457,19 @@ impl Supervisor {
         remote: RemoteConfig,
         wireguard: Option<thurm_config::WireGuardConfig>,
     ) -> Result<(), String> {
+        self.update_with_config(remote, wireguard, None)
+    }
+
+    /// Like [`Supervisor::update_with_wireguard`], also updating the configured SSH agent when
+    /// `ssh_agent` is provided.
+    pub fn update_with_config(
+        &self,
+        remote: RemoteConfig,
+        wireguard: Option<thurm_config::WireGuardConfig>,
+        ssh_agent: Option<crate::SshAgentConfig>,
+    ) -> Result<(), String> {
         let ssh = remote.ssh_target().map(Ssh::new).transpose()?;
-        let (changed, moved) = {
+        let (changed, moved, agent_changed) = {
             // The ssh target, the remote entry, wireguard profile, and settings number change
             // together, under the lock `connect` takes its destination under: a connection never
             // pairs the new number with the old target.
@@ -470,18 +481,31 @@ impl Supervisor {
                 || cur.wireguard != remote.wireguard
                 || *cur_wg != wireguard;
             let changed = moved || cur.enabled != remote.enabled;
+            let mut agent_changed = false;
+            let mut current = self.inner.ssh.lock();
             if moved {
-                let mut current = self.inner.ssh.lock();
                 let extra = current.as_ref().map(|c| c.extra.clone());
+                let prev_agent = current
+                    .as_ref()
+                    .map(|c| c.ssh_agent.clone())
+                    .unwrap_or_default();
+                let next_agent = ssh_agent.unwrap_or(prev_agent);
                 *current = ssh.map(|ssh| Ssh {
                     extra: extra.unwrap_or(ssh.extra.clone()),
+                    ssh_agent: next_agent,
                     ..ssh
                 });
                 *cur_wg = wireguard;
                 self.inner.settings.fetch_add(1, Ordering::SeqCst);
+            } else if let Some(next_agent) = ssh_agent
+                && let Some(cur_ssh) = current.as_mut()
+                && cur_ssh.ssh_agent != next_agent
+            {
+                cur_ssh.ssh_agent = next_agent;
+                agent_changed = true;
             }
             *cur = remote.clone();
-            (changed, moved)
+            (changed, moved, agent_changed)
         };
         if moved {
             {
@@ -496,6 +520,8 @@ impl Supervisor {
         }
         if changed {
             self.kick(true);
+        } else if agent_changed && self.inner.status.lock().phase != Phase::Connected {
+            self.kick(false);
         }
         Ok(())
     }
@@ -1413,7 +1439,9 @@ impl Inner {
 
         let local = self.local_socket();
         let _ = std::fs::remove_file(&local);
-        let mut cmd = ssh.tunnel_command(&local, &remote_socket);
+        let mut cmd = ssh
+            .try_tunnel_command(&local, &remote_socket)
+            .map_err(Failure::Attention)?;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());

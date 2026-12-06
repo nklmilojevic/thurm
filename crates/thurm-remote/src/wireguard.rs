@@ -1304,7 +1304,7 @@ pub fn ssh_endpoint_for_config_with_options(
         .remote(name)
         .cloned()
         .ok_or_else(|| format!("no remote named {name:?}"))?;
-    let ssh = crate::ssh_for(&r)?;
+    let ssh = crate::ssh_for_config(cfg, &r)?;
     crate::ssh::prepare_dir().map_err(|e| e.to_string())?;
     if let Some(wg_name) = r.wireguard.as_deref() {
         let wg_profile = cfg

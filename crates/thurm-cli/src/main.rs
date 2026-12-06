@@ -151,19 +151,27 @@ enum RemoteCmd {
     /// The forwards the Thurm app has open (of one host, or all), with the connections each
     /// carries.
     Forwards { name: Option<String> },
-    /// Open a host's port on this machine (127.0.0.1) until interrupted, and print its URL.
+    /// Open a host's port on this machine (127.0.0.1), or forward the configured local SSH agent
+    /// socket to the host (`--ssh-agent`), until interrupted.
     Forward {
         name: String,
         /// The host's port, or a link to its localhost (`http://localhost:5173/app`).
-        #[arg(value_name = "PORT|URL")]
-        target: String,
+        #[arg(
+            value_name = "PORT|URL",
+            required_unless_present = "ssh_agent",
+            conflicts_with = "ssh_agent"
+        )]
+        target: Option<String>,
         /// The local port (default: the host's port number when free, else one remembered or
         /// free).
-        #[arg(long, value_name = "PORT")]
+        #[arg(long, value_name = "PORT", conflicts_with = "ssh_agent")]
         local: Option<u16>,
         /// Print the URL without opening it in the browser.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "ssh_agent")]
         no_open: bool,
+        /// Forward the configured local SSH agent socket safely on demand until interrupted.
+        #[arg(long)]
+        ssh_agent: bool,
     },
 }
 
@@ -1184,7 +1192,15 @@ fn run(cli: Cli) -> R {
                 target,
                 local,
                 no_open,
-            } => remote::forward_cmd(&name, &target, local, !no_open, json),
+                ssh_agent,
+            } => {
+                if ssh_agent {
+                    remote::forward_ssh_agent_cmd(&name, json)
+                } else {
+                    let target = target.ok_or("specify PORT|URL or --ssh-agent")?;
+                    remote::forward_cmd(&name, &target, local, !no_open, json)
+                }
+            }
         },
         Cmd::Handoff {
             preset,
@@ -3276,5 +3292,53 @@ mod tests {
 
         drop(root_lock);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn remote_forward_cli_validates_target_and_ssh_agent_flag() {
+        let ok_port = Cli::try_parse_from(["thurm", "remote", "forward", "devbox", "5173"]).unwrap();
+        assert!(matches!(
+            ok_port.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Forward {
+                    target: Some(_),
+                    ssh_agent: false,
+                    ..
+                }
+            }
+        ));
+
+        let ok_agent =
+            Cli::try_parse_from(["thurm", "remote", "forward", "devbox", "--ssh-agent"]).unwrap();
+        assert!(matches!(
+            ok_agent.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Forward {
+                    target: None,
+                    ssh_agent: true,
+                    ..
+                }
+            }
+        ));
+
+        // Neither port nor --ssh-agent must fail.
+        assert!(Cli::try_parse_from(["thurm", "remote", "forward", "devbox"]).is_err());
+        // Combining port or --local with --ssh-agent must fail.
+        assert!(
+            Cli::try_parse_from(["thurm", "remote", "forward", "devbox", "5173", "--ssh-agent"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "forward",
+                "devbox",
+                "--ssh-agent",
+                "--local",
+                "5173"
+            ])
+            .is_err()
+        );
     }
 }

@@ -16,17 +16,21 @@ pub fn with_theme(text: &str, spec: &ThemeSpec) -> Result<String, String> {
 /// literal (`"sidebar"`, `240.0`, `true`), keeping comments and formatting. Fails if the
 /// result is not a valid config.
 pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String> {
-    let (section, name) = key
-        .split_once('.')
-        .filter(|(s, n)| !s.is_empty() && !n.is_empty() && !n.contains('.'))
-        .ok_or_else(|| format!("expected section.key, got {key:?}"))?;
+    if key.is_empty() || key.starts_with('.') || key.ends_with('.') || key.matches('.').count() > 1 {
+        return Err(format!("expected section.key or key, got {key:?}"));
+    }
     let value: toml_edit::Value = value.parse().map_err(|e| format!("{value:?}: {e}"))?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
-    let table = doc
-        .entry(section)
-        .or_insert_with(toml_edit::table)
-        .as_table_like_mut()
-        .ok_or_else(|| format!("[{section}] is not a table"))?;
+    let (table, name): (&mut dyn toml_edit::TableLike, &str) = match key.split_once('.') {
+        Some((section, name)) => (
+            doc.entry(section)
+                .or_insert_with(toml_edit::table)
+                .as_table_like_mut()
+                .ok_or_else(|| format!("[{section}] is not a table"))?,
+            name,
+        ),
+        None => (doc.as_table_mut(), key),
+    };
     match table.get_mut(name).and_then(toml_edit::Item::as_value_mut) {
         // Replace just the value: the key keeps its leading comment, the value its trailing one.
         Some(existing) => {

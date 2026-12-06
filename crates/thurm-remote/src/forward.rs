@@ -1599,6 +1599,246 @@ pub fn rewrite(url: &str, local: u16) -> Option<String> {
     ))
 }
 
+const PREPARE_REMOTE_AGENT_SOCKET: &str = concat!(
+    "umask 077; ",
+    "if [ -n \"$XDG_RUNTIME_DIR\" ] && [ -d \"$XDG_RUNTIME_DIR\" ] && [ -w \"$XDG_RUNTIME_DIR\" ]; then ",
+    "D=\"$XDG_RUNTIME_DIR/thurm-agent\"; ",
+    "else D=\"${XDG_CACHE_HOME:-$HOME/.cache}/thurm/agent\"; fi; ",
+    "mkdir -p -m 0700 \"$D\" || exit 1; ",
+    "[ ! -L \"$D\" ] && [ -d \"$D\" ] || exit 1; ",
+    "chmod 0700 \"$D\" || exit 1; ",
+    "printf \"%s/%s.sock\" \"$D\" \"$1\"; echo"
+);
+
+const WAIT_REMOTE_AGENT_SOCKET: &str = concat!(
+    "i=0; while [ \"$i\" -lt 100 ]; do ",
+    "[ -S \"$1\" ] && exit 0; ",
+    "sleep 0.1 2>/dev/null || sleep 1; ",
+    "i=$((i + 1)); ",
+    "done; exit 1"
+);
+
+const CLEANUP_REMOTE_AGENT_SOCKET: &str =
+    "rm -f -- \"$1\" && rmdir \"$(dirname \"$1\")\" 2>/dev/null || true";
+
+fn random_agent_forward_id() -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("reading /dev/urandom for agent forward id: {e}"))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Validates a remote Unix socket path returned by [`PREPARE_REMOTE_AGENT_SOCKET`], ensuring it
+/// belongs to this forward's random `id` and contains no shell or OpenSSH `-R` metacharacters.
+pub fn validate_remote_agent_socket_path(path: &str, id: &str) -> Result<(), String> {
+    thurm_config::validate_concrete_socket_str(path)?;
+    if path
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, ':' | '\'' | '\\'))
+    {
+        return Err(format!(
+            "remote SSH agent socket path {path:?} contains unsupported characters"
+        ));
+    }
+    let expected_suffix = format!("/{id}.sock");
+    if !path.ends_with(&expected_suffix) {
+        return Err(format!(
+            "remote SSH agent socket path {path:?} did not end with {expected_suffix:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// Formats `export SSH_AUTH_SOCK='...'` for the validated remote agent socket path.
+pub fn format_ssh_auth_sock_export(remote_socket: &str) -> Result<String, String> {
+    thurm_config::validate_concrete_socket_str(remote_socket)?;
+    if remote_socket
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '\'' | '\\'))
+    {
+        return Err(format!(
+            "remote SSH agent socket path {remote_socket:?} cannot be safely shell-quoted"
+        ));
+    }
+    Ok(format!("export SSH_AUTH_SOCK='{remote_socket}'"))
+}
+
+/// An active on-demand SSH agent forward (`ssh -R remote_sock:local_sock`), keeping global
+/// `ForwardAgent=no` and removing the remote socket when stopped or dropped.
+pub struct SshAgentForward {
+    ssh: crate::Ssh,
+    agent: thurm_config::SshAgent,
+    local_socket: PathBuf,
+    remote_socket: String,
+    child: Option<std::process::Child>,
+    cleaned: bool,
+}
+
+impl SshAgentForward {
+    /// Resolves and verifies the local SSH agent socket, creates a private `0o700` remote directory,
+    /// starts `ssh -N -R` with `ExitOnForwardFailure=yes` and `StreamLocalBindMask=0177`, and
+    /// waits until the remote socket exists.
+    pub fn start(
+        ssh: &crate::Ssh,
+        agent: thurm_config::SshAgent,
+        custom_socket: &str,
+    ) -> Result<Self, String> {
+        let local_socket =
+            thurm_config::resolve_ssh_agent(agent, custom_socket).map_err(|e| e.to_string())?;
+        let local_str = local_socket
+            .to_str()
+            .ok_or_else(|| "local SSH agent socket path is not valid UTF-8".to_owned())?;
+        if local_str.contains(':') {
+            return Err(format!(
+                "local SSH agent socket path {local_str:?} contains ':' which OpenSSH -R cannot delimit"
+            ));
+        }
+        crate::ssh::prepare_dir().map_err(|e| format!("ssh config: {e}"))?;
+        let effective = ssh.effective_config().map_err(|e| e.to_string())?;
+        crate::ssh::check_forwards(&effective)?;
+
+        let id = random_agent_forward_id()?;
+        let out = ssh
+            .run(
+                PREPARE_REMOTE_AGENT_SOCKET,
+                &[&id],
+                None,
+                Duration::from_secs(15),
+            )
+            .map_err(|e| format!("creating remote SSH agent socket directory: {e}"))?;
+        let remote_socket = out
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .ok_or_else(|| "remote host did not return an SSH agent socket path".to_owned())?
+            .to_owned();
+        validate_remote_agent_socket_path(&remote_socket, &id)?;
+
+        let mut cmd = ssh.agent_forward_command(&remote_socket, &local_socket)?;
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("starting ssh agent forward: {e}"))?;
+
+        let mut fwd = Self {
+            ssh: ssh.clone(),
+            agent,
+            local_socket,
+            remote_socket: remote_socket.clone(),
+            child: Some(child),
+            cleaned: false,
+        };
+
+        let waiter_ssh = ssh.clone();
+        let waiter_sock = remote_socket;
+        let waiter = std::thread::Builder::new()
+            .name("ssh-agent-wait".into())
+            .spawn(move || {
+                waiter_ssh.run(
+                    WAIT_REMOTE_AGENT_SOCKET,
+                    &[&waiter_sock],
+                    None,
+                    Duration::from_secs(15),
+                )
+            })
+            .map_err(|e| format!("spawning agent socket waiter: {e}"))?;
+
+        loop {
+            if let Err(e) = fwd.check_alive() {
+                drop(waiter);
+                fwd.cleanup();
+                return Err(e);
+            }
+            if waiter.is_finished() {
+                match waiter.join() {
+                    Ok(Ok(_)) => return Ok(fwd),
+                    Ok(Err(e)) => {
+                        fwd.cleanup();
+                        return Err(format!("remote SSH agent socket did not appear: {e}"));
+                    }
+                    Err(_) => {
+                        fwd.cleanup();
+                        return Err("remote SSH agent socket waiter panicked".into());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    pub fn agent(&self) -> thurm_config::SshAgent {
+        self.agent
+    }
+
+    pub fn local_socket(&self) -> &Path {
+        &self.local_socket
+    }
+
+    pub fn remote_socket(&self) -> &str {
+        &self.remote_socket
+    }
+
+    pub fn export_command(&self) -> Result<String, String> {
+        format_ssh_auth_sock_export(&self.remote_socket)
+    }
+
+    /// Returns `Err` if the underlying `ssh -R` process exited unexpectedly.
+    pub fn check_alive(&mut self) -> Result<(), String> {
+        let Some(child) = self.child.as_mut() else {
+            return Err("ssh agent forward is not running".into());
+        };
+        match child.try_wait() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => {
+                let mut err = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut err);
+                }
+                self.child = None;
+                let detail = err.trim();
+                if detail.is_empty() {
+                    Err(format!("ssh agent forward exited ({status})"))
+                } else {
+                    Err(format!("ssh agent forward exited ({status}): {detail}"))
+                }
+            }
+            Err(e) => Err(format!("checking ssh agent forward process: {e}")),
+        }
+    }
+
+    fn cleanup(&mut self) {
+        if self.cleaned {
+            return;
+        }
+        self.cleaned = true;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = self.ssh.run(
+            CLEANUP_REMOTE_AGENT_SOCKET,
+            &[&self.remote_socket],
+            None,
+            Duration::from_secs(5),
+        );
+    }
+
+    /// Stops the SSH agent forward and removes the remote socket.
+    pub fn stop(mut self) {
+        self.cleanup();
+    }
+}
+
+impl Drop for SshAgentForward {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2618,5 +2858,74 @@ mod tests {
         assert_ne!(fw.id, fw2.id);
         f.close(fw2.id).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_agent_socket_validation_and_export_formatting() {
+        let id = "0123456789abcdef";
+        let good = format!("/run/user/1000/thurm-agent/{id}.sock");
+        assert!(validate_remote_agent_socket_path(&good, id).is_ok());
+        assert_eq!(
+            format_ssh_auth_sock_export(&good).unwrap(),
+            format!("export SSH_AUTH_SOCK='{good}'")
+        );
+
+        for bad in [
+            "relative/0123456789abcdef.sock",
+            "/tmp/other.sock",
+            "/tmp/0123456789abcdef.sock:80",
+            "/tmp/has space/0123456789abcdef.sock",
+            "/tmp/has'quote/0123456789abcdef.sock",
+            "/tmp/has\"quote/0123456789abcdef.sock",
+            "/tmp/has\nnewline/0123456789abcdef.sock",
+        ] {
+            assert!(
+                validate_remote_agent_socket_path(bad, id).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ssh_agent_forward_fails_closed_on_missing_or_unsafe_local_socket() {
+        let dir = PathBuf::from(format!("/tmp/thurm-fwd-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
+
+        let ssh = crate::Ssh::new("never-reached.invalid").unwrap();
+        let missing = dir.join("missing.sock");
+        let err = SshAgentForward::start(
+            &ssh,
+            thurm_config::SshAgent::Custom,
+            missing.to_str().unwrap(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("not found"), "{err}");
+
+        let regular = dir.join("not-a-sock");
+        std::fs::write(&regular, b"x").unwrap();
+        let err = SshAgentForward::start(
+            &ssh,
+            thurm_config::SshAgent::Custom,
+            regular.to_str().unwrap(),
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("not a Unix domain socket"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_agent_scripts_have_no_single_quotes_or_backslashes() {
+        for script in [
+            PREPARE_REMOTE_AGENT_SOCKET,
+            WAIT_REMOTE_AGENT_SOCKET,
+            CLEANUP_REMOTE_AGENT_SOCKET,
+        ] {
+            assert!(crate::ssh::quote(script).is_ok(), "bad script: {script}");
+        }
     }
 }

@@ -117,6 +117,14 @@ private struct DetailPane: View {
                                         ThemeRow(item: item, store: store, slot: .dark)
                                     } else if item.key == "remote" {
                                         RemoteHostRows(item: item, store: store)
+                                    } else if item.key == "ssh_agent" {
+                                        SshAgentRows(item: item, store: store)
+                                    } else if item.key == "ssh_agent_socket" {
+                                        if store.setting("ssh_agent")?.text == SshAgentKind.custom.rawValue
+                                            || !item.text.isEmpty
+                                            || !store.query.isEmpty {
+                                            SettingRow(item: item, store: store)
+                                        }
                                     } else if item.key == "tailscale.enabled" {
                                         TailscaleRows(item: item, store: store)
                                     } else if item.key == "keybindings" {
@@ -203,6 +211,89 @@ struct SettingRow: View {
             }
         } label: {
             RowLabel(item: item)
+        }
+    }
+}
+
+/// Settings › Remotes › SSH Agent: provider picker and async live socket availability status.
+@MainActor
+private struct SshAgentRows: View {
+    let item: SettingItem
+    @ObservedObject var store: SettingsStore
+    @StateObject private var probe = SshAgentStatusModel()
+
+    private var customSocket: String { store.setting("ssh_agent_socket")?.text ?? "" }
+
+    var body: some View {
+        LabeledContent {
+            HStack(spacing: 8) {
+                Picker("", selection: Binding(
+                    get: { item.text },
+                    set: { store.commit(item.key, $0) }
+                )) {
+                    ForEach(SshAgentKind.allCases, id: \.rawValue) { agent in
+                        Text(agent.label).tag(agent.rawValue)
+                    }
+                    if SshAgentKind(rawValue: item.text) == nil && !item.text.isEmpty {
+                        Text(SettingText.optionTitle(item.text)).tag(item.text)
+                    }
+                }
+                .labelsHidden()
+                .fixedSize()
+                .frame(width: 230, alignment: .trailing)
+                ResetSlot(item: item, store: store)
+            }
+        } label: {
+            RowLabel(item: item)
+        }
+
+        LabeledContent {
+            HStack(spacing: 8) {
+                if probe.isChecking {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Button {
+                    probe.refresh(agentRaw: item.text, customSocket: customSocket)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.borderless)
+                .help("Re-check SSH agent socket")
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 8, height: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(probe.availability?.statusText ?? "Checking\u{2026}")
+                    if let detail = probe.availability?.detailText {
+                        Text(detail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+        }
+        .onAppear { probe.refresh(agentRaw: item.text, customSocket: customSocket) }
+        .onChange(of: item.text) { _, newAgent in
+            probe.refresh(agentRaw: newAgent, customSocket: customSocket)
+        }
+        .onChange(of: customSocket) { _, newSocket in
+            probe.refresh(agentRaw: item.text, customSocket: newSocket)
+        }
+    }
+
+    private var statusColor: Color {
+        switch probe.availability {
+        case .available: return .green
+        case .notFound: return .orange
+        case .unsafePermissions, .invalid: return .red
+        case nil: return .gray
         }
     }
 }

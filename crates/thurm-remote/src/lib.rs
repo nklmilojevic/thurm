@@ -33,7 +33,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-pub use ssh::{RemoteExec, Ssh, SshError};
+pub use ssh::{RemoteExec, Ssh, SshAgentConfig, SshError};
 
 /// What `thurm remote-info` prints on a host (JSON), so the app can tell whether that host
 /// runs its build without a daemon connection.
@@ -82,6 +82,14 @@ pub fn ssh_for(remote: &thurm_config::RemoteConfig) -> Result<Ssh, String> {
         .ssh_target()
         .ok_or_else(|| no_ssh_target(&remote.name))?;
     Ssh::new(target)
+}
+
+/// ssh to `remote`'s ssh target with `cfg`'s `ssh_agent` settings applied.
+pub fn ssh_for_config(
+    cfg: &thurm_config::Config,
+    remote: &thurm_config::RemoteConfig,
+) -> Result<Ssh, String> {
+    ssh_for(remote).map(|ssh| ssh.with_ssh_agent(cfg.ssh_agent, cfg.ssh_agent_socket.clone()))
 }
 
 /// The Rust target this code was built for (`thurm_proto::BUILD` names the version).

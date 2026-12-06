@@ -184,15 +184,16 @@ pub fn add(o: AddOptions) -> R {
         return add_tailnet(&o, tailnet, &cfg.remote);
     }
     match add::parse_address(&o.address)? {
-        Address::Ssh(target) => add_ssh(&o, &target, &cfg.remote),
+        Address::Ssh(target) => add_ssh(&o, &target, &cfg),
         Address::Tailnet(address) => add_tailnet_only(&o, &address, &cfg.remote),
     }
 }
 
 /// `thurm remote add NAME user@host`: over ssh, with the install offer and the doctor.
-fn add_ssh(o: &AddOptions, target: &str, saved: &[RemoteConfig]) -> R {
+fn add_ssh(o: &AddOptions, target: &str, cfg: &Config) -> R {
+    let saved = &cfg.remote;
     thurm_remote::ssh::prepare_dir()?;
-    let ssh = Ssh::new(target)?;
+    let ssh = Ssh::new(target)?.with_ssh_agent(cfg.ssh_agent, cfg.ssh_agent_socket.clone());
     let classify = |e: thurm_remote::SshError| failed(add::classify_ssh(target, &e));
     println!("Connecting to {target} …");
     let effective = ssh.effective_config().map_err(classify)?;
@@ -1168,6 +1169,64 @@ pub fn forward_cmd(name: &str, target: &str, local: Option<u16>, open: bool, jso
     }
     let _ = forwards.close(fw.id);
     Ok(ExitCode::SUCCESS)
+}
+
+/// `thurm remote forward NAME --ssh-agent`: safely forwards the configured local SSH agent socket
+/// to a private remote socket until interrupted, cleaning up the remote socket on exit.
+pub fn forward_ssh_agent_cmd(name: &str, json: bool) -> R {
+    let cfg = Config::load()?;
+    let remote = cfg.remote(name).cloned().ok_or_else(|| {
+        let known: Vec<&str> = cfg.remote.iter().map(|r| r.name.as_str()).collect();
+        if known.is_empty() {
+            format!("no remote named {name:?} (add one with `thurm remote add {name} <address>`)")
+        } else {
+            format!(
+                "no remote named {name:?} (configured: {})",
+                known.join(", ")
+            )
+        }
+    })?;
+    thurm_remote::forward::forwardable(&remote)?;
+    let ep = thurm_remote::wireguard::ssh_endpoint_for_config(&cfg, name)?;
+    let mut fwd =
+        thurm_remote::forward::SshAgentForward::start(&ep.ssh, cfg.ssh_agent, &cfg.ssh_agent_socket)?;
+    let export_cmd = fwd.export_command()?;
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "host": name,
+                "agent": fwd.agent().as_str(),
+                "local_socket": fwd.local_socket().display().to_string(),
+                "remote_socket": fwd.remote_socket(),
+                "export": export_cmd,
+            })
+        );
+    } else {
+        println!("{export_cmd}");
+        eprintln!(
+            "{name}: forwarding {} SSH agent → {} (Ctrl-C to stop)",
+            fwd.agent().label(),
+            fwd.remote_socket()
+        );
+    }
+    let _ = std::io::stdout().flush();
+
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::flag::register(sig, stop.clone())?;
+    }
+    let mut exit_code = ExitCode::SUCCESS;
+    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Err(e) = fwd.check_alive() {
+            eprintln!("thurm: {e}");
+            exit_code = ExitCode::FAILURE;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    fwd.stop();
+    Ok(exit_code)
 }
 
 /// `thurm remote-info` (hidden): what the app's install check reads over ssh.
