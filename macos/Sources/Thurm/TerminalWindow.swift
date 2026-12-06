@@ -262,11 +262,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         didSet { titleLabel.stringValue = title.isEmpty ? " " : title }
     }
 
-    /// Thurm has one window: a tab moved out goes to a new workspace, and there is nothing
-    /// to merge.
+    /// Tears the active tab off into its own standalone window and workspace.
     override func moveTabToNewWindow(_ sender: Any?) {
         guard let c = windowController as? TerminalWindowController else { return }
-        SessionManager.shared.moveTabToNewWorkspace(c.selectedTab)
+        SessionManager.shared.tearOffTabToNewWindow(c.selectedTab)
     }
 
     override func selectNextTab(_ sender: Any?) {
@@ -288,20 +287,28 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     }
 
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
-        if let c = windowController as? TerminalWindowController, c.usesSingleWindowTabs,
-           SessionManager.shared.group(of: c).count == 1 {
-            switch item.action {
-            case #selector(selectNextTab(_:)), #selector(selectPreviousTab(_:)),
-                 #selector(moveTabToNewWindow(_:)):
-                return c.tabs.count > 1
-            default:
-                break
+        if let c = windowController as? TerminalWindowController {
+            if item.action == #selector(moveTabToNewWindow(_:)) {
+                return SessionManager.shared.canTearOffTab(c.selectedTab)
+            }
+            if item.action == #selector(mergeAllWindows(_:)) {
+                return SessionManager.shared.canMergeWindows(into: c)
+            }
+            if c.usesSingleWindowTabs, SessionManager.shared.group(of: c).count == 1 {
+                switch item.action {
+                case #selector(selectNextTab(_:)), #selector(selectPreviousTab(_:)):
+                    return c.tabs.count > 1
+                default:
+                    break
+                }
             }
         }
         return super.validateUserInterfaceItem(item)
     }
 
-    override func mergeAllWindows(_ sender: Any?) {}
+    override func mergeAllWindows(_ sender: Any?) {
+        SessionManager.shared.mergeAllWindows(into: windowController as? TerminalWindowController)
+    }
 
     /// The title's color follows the theme, and whether the window is the main one.
     func applyTitleColor() {

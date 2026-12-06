@@ -24,7 +24,7 @@ extension SessionManager {
             }
             return
         }
-        let saved = fetched.layout
+        let saved = TabFlagPersistence.applyingSavedFlags(to: fetched.layout)
         layoutRevision = fetched.rev
         restoreFailures = 0
         panes = panes.filter { $0.key.isRemote }
@@ -221,7 +221,9 @@ extension SessionManager {
             return
         }
         guard Core.shared.isConnected else { return }
-        guard let json = buildLayout().jsonString() else { return }
+        let built = buildLayout()
+        TabFlagPersistence.save(built)
+        guard let json = built.jsonString() else { return }
         if !force && json == lastLayoutJSON { return }
         lastLayoutJSON = json
         if blocking {
@@ -529,7 +531,7 @@ extension SessionManager {
                 let existing = oldTabs[oi]
                 let priorHandoff = existing.handoffID
                 existing.titleOverride = newTab.title
-                existing.adopt(newTab)
+                existing.adopt(newTab, preserveLocalTabFlags: true)
                 if preserveExistingHandoff && newTab.handoff == nil {
                     existing.handoffID = priorHandoff
                 }
@@ -607,7 +609,7 @@ extension SessionManager {
                     let tab = controller.selectedTab
                     let priorHandoff = tab.handoffID
                     tab.titleOverride = newTab.title
-                    tab.adopt(newTab)
+                    tab.adopt(newTab, preserveLocalTabFlags: true)
                     if preserveExistingHandoff && newTab.handoff == nil {
                         tab.handoffID = priorHandoff
                     }
@@ -1111,5 +1113,47 @@ extension SessionManager {
     /// control characters escaped, so any host name saves as itself.
     static func tomlString(_ s: String) -> String {
         SessionStringLogic.tomlString(s)
+    }
+}
+
+/// Sidecar persistence for per-tab `muted` and `unread` flags in `UserDefaults` so restarts
+/// preserve them even if the daemon re-serializes `Layout` without optional UI fields.
+enum TabFlagPersistence {
+    private static let mutedKey = "ThurmMutedTabPanes"
+    private static let unreadKey = "ThurmUnreadTabPanes"
+
+    private static func keyString(_ pane: PaneKey) -> String { "\(pane.host):\(pane.id)" }
+
+    static func save(_ layout: Layout, defaults: UserDefaults = .standard) {
+        let allTabs = layout.windows.flatMap(\.tabs) + layout.workspaces.flatMap(\.tabs)
+        let muted = allTabs.filter { $0.muted == true }.flatMap(\.panes).map(keyString)
+        let unread = allTabs.filter { $0.unread == true }.flatMap(\.panes).map(keyString)
+        defaults.set(Array(Set(muted)).sorted(), forKey: mutedKey)
+        defaults.set(Array(Set(unread)).sorted(), forKey: unreadKey)
+    }
+
+    static func applyingSavedFlags(to layout: Layout, defaults: UserDefaults = .standard) -> Layout {
+        let muted = Set(defaults.stringArray(forKey: mutedKey) ?? [])
+        let unread = Set(defaults.stringArray(forKey: unreadKey) ?? [])
+        guard !muted.isEmpty || !unread.isEmpty else { return layout }
+        func apply(_ tab: TabLayout) -> TabLayout {
+            var copy = tab
+            let keys = tab.panes.map(keyString)
+            if copy.muted == nil && keys.contains(where: muted.contains) {
+                copy.muted = true
+            }
+            if copy.unread == nil && keys.contains(where: unread.contains) {
+                copy.unread = true
+            }
+            return copy
+        }
+        var out = layout
+        for i in out.windows.indices {
+            out.windows[i].tabs = out.windows[i].tabs.map(apply)
+        }
+        for i in out.workspaces.indices {
+            out.workspaces[i].tabs = out.workspaces[i].tabs.map(apply)
+        }
+        return out
     }
 }

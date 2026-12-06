@@ -162,6 +162,7 @@ extension TerminalView {
 
     @objc func paste(_ sender: Any?) {
         closeCompletion()
+        SessionManager.shared.paneDidReceiveUserInteraction(pane)
         paste(from: NSPasteboard.general)
     }
 

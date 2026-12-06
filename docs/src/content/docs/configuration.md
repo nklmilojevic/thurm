@@ -214,7 +214,11 @@ the defaults alone.
 | `select_tab_7` | Window > Select Tab 7 |
 | `select_tab_8` | Window > Select Tab 8 |
 | `select_last_tab` | Window > Select Last Tab |
+| `move_tab_to_new_window` | Window > Move Tab to New Window |
 | `move_tab_to_new_workspace` | Window > Move Tab to New Workspace |
+| `merge_all_windows` | Window > Merge All Windows |
+| `toggle_mute_tab` | Window > Mute Tab |
+| `mark_tab_unread` | Window > Mark Tab as Unread |
 | `toggle_pin_tab` | Window > Pin Tab |
 | `quick_terminal` | Window > Quick Terminal |
 | `bring_all_to_front` | Window > Bring All to Front |

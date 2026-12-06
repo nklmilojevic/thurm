@@ -773,7 +773,15 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func controllerBecameKey(_ c: TerminalWindowController) {
         lastKeyController = c
-        if !c.isQuick { lastRegularKeyController = c }
+        if !c.isQuick {
+            lastRegularKeyController = c
+            for other in regularControllers where other !== c {
+                other.selectedTab.keepUnreadUntilFocusLeavesOrInteracted = false
+            }
+            if !c.selectedTab.keepUnreadUntilFocusLeavesOrInteracted && c.selectedTab.unread {
+                c.selectedTab.unread = false
+            }
+        }
         workspace(c.workspaceID)?.lastActive = Date()
         recordTabVisit(c.selectedTab)
         focusChanged()
@@ -786,9 +794,21 @@ final class SessionManager: NSObject, CoreDelegate {
     func tabSelected(_ tab: TabItem, in c: TerminalWindowController) {
         lastKeyController = c
         if !c.isQuick { lastRegularKeyController = c }
+        if !tab.keepUnreadUntilFocusLeavesOrInteracted && tab.unread {
+            tab.unread = false
+        }
         workspace(c.workspaceID)?.lastActive = Date()
         recordTabVisit(tab)
         focusChanged()
+        scheduleLayoutSave()
+    }
+
+    /// Clears a tab's unread flag (including a sticky unread flag on the active tab) when the
+    /// user types or clicks inside one of its panes.
+    func paneDidReceiveUserInteraction(_ pane: PaneKey) {
+        guard let t = tab(for: pane), t.unread else { return }
+        t.keepUnreadUntilFocusLeavesOrInteracted = false
+        t.unread = false
         scheduleLayoutSave()
     }
 
@@ -900,6 +920,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     /// Whether the pane's agent state counts on the Dock badge.
     private func onBadge(_ id: PaneKey) -> Bool {
+        guard !isPaneMuted(id) else { return false }
         // An older daemon keeps an exited held pane's agent: nothing is left there to answer.
         guard let info = panes[id], info.alive, info.agent != nil else { return false }
         return config.notice(for: info).badge
@@ -913,9 +934,11 @@ final class SessionManager: NSObject, CoreDelegate {
             }
         }
         seenAlerts = seenAlerts.filter { onBadge($0) }
-        let count = panes.values.filter { info in
+        let unseenAlertPanes = panes.values.filter { info in
             onBadge(info.key) && !seenAlerts.contains(info.key)
-        }.count
+        }.map(\.key)
+        let extraUnreadTabs = unreadTabsNotCoveredBy(Set(unseenAlertPanes))
+        let count = unseenAlertPanes.count + extraUnreadTabs
         NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
     }
 

@@ -47,6 +47,41 @@ enum SessionReconnectPolicy {
         }
     }
 
+    /// Computes the frame for a torn-off window: centered horizontally on `dropPoint` (with its
+    /// top edge near `dropPoint.y`) when provided, or cascaded from `sourceFrame` otherwise, and
+    /// clamped onto the visible screen area.
+    static func tornOffWindowFrame(
+        size: CGSize,
+        dropPoint: CGPoint?,
+        sourceFrame: CGRect?,
+        screens: [CGRect],
+        preferredScreen: CGRect?
+    ) -> CGRect {
+        let width = max(240, size.width)
+        let height = max(140, size.height)
+        let rawOrigin: CGPoint
+        if let dropPoint {
+            rawOrigin = CGPoint(x: dropPoint.x - width / 2, y: dropPoint.y - height + 16)
+        } else if let sourceFrame {
+            rawOrigin = CGPoint(x: sourceFrame.minX + 26, y: sourceFrame.maxY - 26 - height)
+        } else if let screen = preferredScreen ?? screens.first {
+            rawOrigin = CGPoint(x: screen.midX - width / 2, y: screen.midY - height / 2)
+        } else {
+            rawOrigin = CGPoint(x: 120, y: 120)
+        }
+        let candidate = CGRect(x: rawOrigin.x, y: rawOrigin.y, width: width, height: height)
+        guard let screen = screens.first(where: { $0.contains(dropPoint ?? CGPoint(x: candidate.midX, y: candidate.midY)) })
+            ?? screens.first(where: { $0.intersects(candidate) })
+            ?? preferredScreen
+            ?? screens.first
+        else { return candidate }
+        let clampedW = min(candidate.width, screen.width)
+        let clampedH = min(candidate.height, screen.height)
+        let x = min(max(candidate.minX, screen.minX), screen.maxX - clampedW)
+        let y = min(max(candidate.minY, screen.minY), screen.maxY - clampedH)
+        return CGRect(x: x, y: y, width: clampedW, height: clampedH)
+    }
+
     /// Keeps restored windows on a connected screen.
     static func clampWindowFrame(_ frame: CGRect, to screens: [CGRect], preferredScreen: CGRect?) -> CGRect {
         if screens.contains(where: { $0.intersects(frame) }) { return frame }
@@ -160,7 +195,8 @@ struct SessionPaneUpdatePlan: Equatable {
         sidebarByHost: Bool,
         sidebarActiveOnly: Bool,
         isFocused: Bool,
-        iconChanged: Bool
+        iconChanged: Bool,
+        isMuted: Bool = false
     ) -> SessionPaneUpdatePlan {
         // A dead pane we no longer know: an older daemon's last word after PaneClosed. Kept,
         // its agent would hold the Dock badge with no tab to read it in.
@@ -216,7 +252,7 @@ struct SessionPaneUpdatePlan: Equatable {
             agentSettled = false
         }
 
-        let shouldPostDoneAttention = new.agent?.status == .done && old?.agent?.status != .done && !isFocused
+        let shouldPostDoneAttention = !isMuted && new.agent?.status == .done && old?.agent?.status != .done && !isFocused
 
         let wasWaiting = old?.agent?.status == .needsInput
         let waiting = new.agent?.status == .needsInput
@@ -224,10 +260,10 @@ struct SessionPaneUpdatePlan: Equatable {
         let newPrompt = prompt != nil && prompt != old?.agent?.permission
         let newState = old?.noticeState != new.noticeState
         let newMessage = old?.agent?.message != new.agent?.message
-        let shouldClearSeenAlert = newState || newMessage || newPrompt
+        let shouldClearSeenAlert = !isMuted && (newState || newMessage || newPrompt)
 
         let shouldWithdrawPermission = old?.agent?.permission != nil && old?.agent?.permission != new.agent?.permission
-        let shouldRequestUserAttention = waiting && !wasWaiting && !isFocused
+        let shouldRequestUserAttention = !isMuted && waiting && !wasWaiting && !isFocused
 
         let shouldAttemptInPlaceSidebarProgress = isProgressOnly
             && (hasLiveTab || sidebarAllWorkspaces || sidebarByHost || sidebarActiveOnly)
@@ -262,6 +298,19 @@ struct SessionPaneUpdatePlan: Equatable {
             shouldUpdateSecureInput: shouldUpdateSecureInput,
             agentJustStarted: agentJustStarted
         )
+    }
+}
+
+/// Pure notification & bell gating policy respecting per-tab mute state.
+enum SessionNotificationPolicy {
+    static func shouldPostNotification(enabled: Bool, appActive: Bool, paneFocused: Bool, tabMuted: Bool) -> Bool {
+        enabled && !tabMuted && (!appActive || !paneFocused)
+    }
+
+    static func bellEffects(appActive: Bool, paneFocused: Bool, tabMuted: Bool)
+        -> (flash: Bool, requestAttention: Bool, tabAttention: Bool) {
+        guard !tabMuted else { return (false, false, false) }
+        return (flash: true, requestAttention: !appActive || !paneFocused, tabAttention: !paneFocused)
     }
 }
 

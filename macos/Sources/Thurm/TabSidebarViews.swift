@@ -660,6 +660,8 @@ final class TabRowView: NSTableCellView {
 
     private let icon = NSImageView()
     private let dot = NSView()
+    private let muteIcon = NSImageView()
+    private let unreadDot = NSView()
     private let working = WorkingDots()
     let titleBox = FadingLabelView()
     private var title: NSTextField { titleBox.label }
@@ -673,6 +675,10 @@ final class TabRowView: NSTableCellView {
     private var iconHeight: NSLayoutConstraint!
     private var iconBottom: NSLayoutConstraint!
     private var dotCenterY: NSLayoutConstraint!
+    private var muteWidth: NSLayoutConstraint!
+    private var muteTrailing: NSLayoutConstraint!
+    private var unreadWidth: NSLayoutConstraint!
+    private var unreadTrailing: NSLayoutConstraint!
     private var titleLeading: NSLayoutConstraint!
     private var titleEnd: NSLayoutConstraint!
     private var subtitleEnd: NSLayoutConstraint!
@@ -696,6 +702,12 @@ final class TabRowView: NSTableCellView {
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4
         dot.layer?.borderWidth = 1.5
+        muteIcon.image = NSImage(systemSymbolName: "speaker.slash", accessibilityDescription: "Muted")
+        muteIcon.symbolConfiguration = .init(pointSize: 10, weight: .regular)
+        muteIcon.isHidden = true
+        unreadDot.wantsLayer = true
+        unreadDot.layer?.cornerRadius = 3
+        unreadDot.isHidden = true
         title.font = .systemFont(ofSize: 13)
         subtitle.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         subtitle.textColor = SessionManager.shared.config.chrome.contentSecondary
@@ -704,7 +716,7 @@ final class TabRowView: NSTableCellView {
         shortcut.font = .systemFont(ofSize: 11)
         shortcut.textColor = SessionManager.shared.config.chrome.contentTertiary
         progress.isHidden = true
-        for v in [icon, dot, titleBox, subtitle, working, shortcut, progress] {
+        for v in [icon, dot, titleBox, subtitle, unreadDot, muteIcon, working, shortcut, progress] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
@@ -716,8 +728,12 @@ final class TabRowView: NSTableCellView {
         iconHeight = icon.heightAnchor.constraint(equalToConstant: 26)
         iconBottom = icon.bottomAnchor.constraint(equalTo: centerYAnchor, constant: 10)
         dotCenterY = dot.centerYAnchor.constraint(equalTo: icon.bottomAnchor, constant: -19)
+        muteWidth = muteIcon.widthAnchor.constraint(equalToConstant: 0)
+        muteTrailing = muteIcon.trailingAnchor.constraint(equalTo: working.leadingAnchor, constant: 0)
+        unreadWidth = unreadDot.widthAnchor.constraint(equalToConstant: 0)
+        unreadTrailing = unreadDot.trailingAnchor.constraint(equalTo: muteIcon.leadingAnchor, constant: 0)
         titleLeading = titleBox.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: Self.normalTitleSpacing)
-        titleEnd = titleBox.trailingAnchor.constraint(lessThanOrEqualTo: working.leadingAnchor, constant: -6)
+        titleEnd = titleBox.trailingAnchor.constraint(lessThanOrEqualTo: unreadDot.leadingAnchor, constant: -6)
         subtitleEnd = subtitle.trailingAnchor.constraint(lessThanOrEqualTo: shortcut.leadingAnchor)
         normalConstraints = [
             titleBox.topAnchor.constraint(equalTo: topAnchor, constant: 4),
@@ -746,6 +762,14 @@ final class TabRowView: NSTableCellView {
             dotCenterY,
             dot.widthAnchor.constraint(equalToConstant: 8),
             dot.heightAnchor.constraint(equalToConstant: 8),
+            muteWidth,
+            muteTrailing,
+            muteIcon.heightAnchor.constraint(equalToConstant: 12),
+            muteIcon.centerYAnchor.constraint(equalTo: working.centerYAnchor),
+            unreadWidth,
+            unreadTrailing,
+            unreadDot.heightAnchor.constraint(equalToConstant: 6),
+            unreadDot.centerYAnchor.constraint(equalTo: working.centerYAnchor),
             titleLeading,
             titleEnd,
             shortcut.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
@@ -781,8 +805,11 @@ final class TabRowView: NSTableCellView {
     }
 
     private func updateTrailingSpacing() {
+        let hasBadge = !muteIcon.isHidden || !unreadDot.isHidden || working.isShown
+        muteTrailing.constant = (!muteIcon.isHidden && working.isShown) ? -4 : 0
+        unreadTrailing.constant = (!unreadDot.isHidden && (!muteIcon.isHidden || working.isShown)) ? -4 : 0
         if isCompact {
-            titleEnd.constant = (working.isShown || !shortcut.stringValue.isEmpty) ? -6 : 0
+            titleEnd.constant = (hasBadge || !shortcut.stringValue.isEmpty) ? -6 : 0
         } else {
             titleEnd.constant = -6
             subtitleEnd.constant = shortcut.stringValue.isEmpty ? 0 : -4
@@ -869,6 +896,12 @@ final class TabRowView: NSTableCellView {
         // want attention. Idle agents show neither.
         working.isShown = tab.status == .working
         working.color = chrome.contentSecondary
+        muteIcon.isHidden = !tab.muted
+        muteWidth.constant = tab.muted ? 12 : 0
+        muteIcon.contentTintColor = chrome.contentTertiary
+        unreadDot.isHidden = !tab.unread
+        unreadWidth.constant = tab.unread ? 6 : 0
+        unreadDot.layer?.backgroundColor = chrome.accent.cgColor
         trailingDetail = tab.trailingDetail
         shortcutHint = tab.shortcut.map { "⌘\($0)" } ?? ""
         commandHeldChanged()

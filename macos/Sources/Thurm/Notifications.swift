@@ -67,6 +67,8 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     /// Notifications posted while the first authorization prompt is still open: sent once it is
     /// answered (posting before then loses them).
     private var waitingForAuthorization: [UNNotificationRequest]? = []
+    /// Test hook invoked when a pane notification passes gating (before `isAvailable` check).
+    var onPostForTesting: ((PaneKey, String, String, String, UInt64?) -> Void)?
 
     var isAvailable: Bool {
         Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"
@@ -111,6 +113,8 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     /// Posts a notification for `pane`. Clicking it focuses the pane. With `permission` (the
     /// agent's permission prompt) it also offers to approve or deny it.
     func post(pane: PaneKey, title: String, body: String, sound: String = "default", permission: UInt64? = nil) {
+        guard !SessionManager.shared.isPaneMuted(pane) else { return }
+        onPostForTesting?(pane, title, body, sound, permission)
         guard isAvailable else { return }
         requestAuthorizationIfNeeded()
         let content = UNMutableNotificationContent()

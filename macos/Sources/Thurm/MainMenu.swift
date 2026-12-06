@@ -638,13 +638,21 @@ enum MainMenu {
                               tag: n, name: n == 9 ? "select_last_tab" : "select_tab_\(n)"))
         }
         menu.addItem(.separator())
-        menu.addItem(item("Move Tab to New Workspace", #selector(NSWindow.moveTabToNewWindow(_:)),
+        menu.addItem(item("Move Tab to New Window", #selector(NSWindow.moveTabToNewWindow(_:)),
+                          name: "move_tab_to_new_window"))
+        menu.addItem(item("Move Tab to New Workspace", #selector(TerminalWindowController.moveTabToNewWorkspace(_:)),
                           name: "move_tab_to_new_workspace"))
         let moveTo = NSMenu(title: "Move Tab to Workspace")
         moveTo.delegate = MoveTabMenuDelegate.shared
         let moveToItem = item("Move Tab to Workspace", nil)
         moveToItem.submenu = moveTo
         menu.addItem(moveToItem)
+        menu.addItem(item("Merge All Windows", #selector(NSWindow.mergeAllWindows(_:)),
+                          name: "merge_all_windows"))
+        menu.addItem(item("Mute Tab", #selector(TerminalWindowController.toggleMuteTab(_:)),
+                          name: "toggle_mute_tab"))
+        menu.addItem(item("Mark Tab as Unread", #selector(TerminalWindowController.toggleUnreadTab(_:)),
+                          name: "mark_tab_unread"))
         menu.addItem(item("Pin Tab", #selector(TerminalWindowController.togglePinTab(_:)), name: "toggle_pin_tab"))
         menu.addItem(.separator())
         menu.addItem(item("Quick Terminal", #selector(AppDelegate.toggleQuickTerminal(_:)), name: "quick_terminal"))
