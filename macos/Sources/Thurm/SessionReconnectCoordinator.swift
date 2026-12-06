@@ -209,6 +209,8 @@ extension SessionManager {
 
     func handleDisconnect(host: HostId) {
         guard !isTerminating else { return }
+        undoCloseManager.removeAll(host: host)
+        suppressedCloseUntilSeq = suppressedCloseUntilSeq.filter { $0.key.host != host }
         clipboardSpool.cancel(host: host)
         TodoStore.shared.clearHost(host)
         if host != localHost {
@@ -299,6 +301,8 @@ extension SessionManager {
 
     func prepareForTermination() {
         guard !isTerminating else { return }
+        undoCloseManager.removeAll()
+        suppressedCloseUntilSeq.removeAll()
         clipboardSpool.cancel()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         saveLayoutNow(force: true, blocking: true)

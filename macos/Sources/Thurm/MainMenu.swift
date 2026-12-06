@@ -479,6 +479,8 @@ enum MainMenu {
         menu.addItem(item("Close Pane", #selector(TerminalWindowController.closePane(_:)), "w", name: "close_pane"))
         menu.addItem(item("Close Tab", #selector(NSWindow.performClose(_:)), "w", [.command, .shift],
                           name: "close_tab"))
+        menu.addItem(item("Undo Close", #selector(AppDelegate.undoClose(_:)), "t", [.command, .shift],
+                          name: "undo_close"))
         return menu
     }
 

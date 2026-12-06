@@ -441,6 +441,9 @@ final class Core {
 
     private nonisolated let dirtyTracker = DirtyTracker()
     nonisolated let prewarmWaiters = ActivePrewarmWaiters()
+    private nonisolated let eventSeqLock = NSLock()
+    private nonisolated(unsafe) var eventSeqByHost: [HostId: UInt64] = [:]
+    private(set) var dispatchingEventSequence: UInt64 = 0
 
     nonisolated private init() {}
 
@@ -652,7 +655,22 @@ final class Core {
 
     // MARK: Events
 
+    nonisolated private func nextEventSequence(for host: HostId) -> UInt64 {
+        eventSeqLock.lock()
+        defer { eventSeqLock.unlock() }
+        let next = (eventSeqByHost[host] ?? 0) &+ 1
+        eventSeqByHost[host] = next
+        return next
+    }
+
+    nonisolated func currentEventSequence(for host: HostId) -> UInt64 {
+        eventSeqLock.lock()
+        defer { eventSeqLock.unlock() }
+        return eventSeqByHost[host] ?? 0
+    }
+
     nonisolated fileprivate func receiveEvent(_ text: String, host: HostId, epoch eventEpoch: Int) {
+        let seq = nextEventSequence(for: host)
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 let core = Core.shared
@@ -661,7 +679,9 @@ final class Core {
                     tlog("unparseable event: \(text.prefix(200))")
                     return
                 }
+                core.dispatchingEventSequence = seq
                 core.delegate?.coreDidReceiveEvent(v.name, payload: v.payload, host: host)
+                core.dispatchingEventSequence = 0
             }
         }
     }
@@ -1051,6 +1071,37 @@ final class Core {
 
     /// Whether `host`'s daemon takes and sends files on streams.
     func canTransfer(_ host: HostId) -> Bool { hasCapability(host, "transfer") }
+
+    // MARK: Undo Close
+
+    func supportsUndoClose(host: HostId = localHost) -> Bool {
+        guard let c = clients[host] else { return false }
+        return thurm_supports_undo_close(c)
+    }
+
+    func closePaneUndoable(_ pane: PaneKey, undoableForSecs: UInt32 = 120) -> Bool {
+        guard let c = clients[pane.host] else { return false }
+        return thurm_close_pane_undoable(c, pane.id, undoableForSecs)
+    }
+
+    func closePanesUndoable(_ panes: [PaneKey], host: HostId, undoableForSecs: UInt32 = 120) -> Bool {
+        guard let c = clients[host], !panes.isEmpty, panes.allSatisfy({ $0.host == host }) else {
+            return false
+        }
+        let ids = panes.map(\.id)
+        return ids.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return false }
+            return thurm_close_panes_undoable(c, base, ids.count, undoableForSecs)
+        }
+    }
+
+    func undoClose(host: HostId = localHost) -> [PaneInfo]? {
+        guard let c = clients[host], let raw = thurm_undo_close(c) else { return nil }
+        defer { thurm_string_free(raw) }
+        guard let list = JSON.decode(String(cString: raw)) as? [Any] else { return nil }
+        let restored = list.compactMap { PaneInfo(json: $0, host: host) }
+        return restored.isEmpty ? nil : restored
+    }
 
     /// Sends `files` (local paths, each with the name to send it as, or nil for its own) to
     /// `pane`'s host as one batch; the daemon types their paths into the pane once all have

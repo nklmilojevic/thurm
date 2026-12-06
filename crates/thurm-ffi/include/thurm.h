@@ -199,6 +199,32 @@ void thurm_request_async(thurm_client *client, const char *json, uint64_t timeou
 void thurm_send(thurm_client *client, const char *json);
 
 /* ---------------------------------------------------------------------------------------
+ * Undo Close (pane/tab close quarantine, requires `undo_close` capability).
+ * ------------------------------------------------------------------------------------- */
+
+/* Whether the connected daemon advertises the `undo_close` capability. */
+bool thurm_supports_undo_close(thurm_client *client);
+
+/* Close `pane` undoably for up to `undoable_for_secs` seconds (clamped to 600). Falls back
+ * to an immediate `ClosePane` when `undoable_for_secs == 0` or the daemon lacks `undo_close`.
+ * Returns true on Ok. */
+bool thurm_close_pane_undoable(thurm_client *client, thurm_pane_id pane,
+                               uint32_t undoable_for_secs);
+
+/* Atomically close `count` panes (`1..=32`) undoably for up to `undoable_for_secs` seconds
+ * (clamped to 600). Falls back to immediate `ClosePane` for each pane when
+ * `undoable_for_secs == 0` or the daemon lacks `undo_close`. Returns false on NULL/invalid
+ * arguments or error. */
+bool thurm_close_panes_undoable(thurm_client *client, const uint64_t *panes, size_t count,
+                                uint32_t undoable_for_secs);
+
+/* Restore the most recently undoably closed pane or pane group for this caller on
+ * `client`'s daemon. Returns a heap-allocated JSON array of restored `PaneInfo` objects
+ * (free with thurm_string_free()), or NULL if nothing undoable remains, unsupported, or on
+ * error. */
+char *thurm_undo_close(thurm_client *client);
+
+/* ---------------------------------------------------------------------------------------
  * Hot paths (asynchronous, no JSON).
  * ------------------------------------------------------------------------------------- */
 

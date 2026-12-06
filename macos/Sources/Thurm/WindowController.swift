@@ -992,9 +992,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let target = selectedTab
         let (confirmed, handoffRemove) = confirmClose(tab: target)
         guard confirmed else { return false }
-        for id in target.content.paneIds {
-            manager.sendClosePane(id)
-        }
+        manager.closeTabPanes(target, in: self, handoffRemove: handoffRemove)
         if let handoffRemove {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { manager.removeHandoffWorktree(handoffRemove) }

@@ -19,21 +19,7 @@ extension SessionManager {
             }
         case "PaneClosed":
             if let id = key {
-                clipboardSpool.cancel(pane: id)
-                Core.shared.removeDirtyState(id)
-                evictWarmPane(id)
-                Notifications.shared.withdraw(pane: id)
-                panes.removeValue(forKey: id)
-                if id.isRemote {
-                    pendingCreatedRemotePanes[id.host]?.remove(id)
-                    if pendingCreatedRemotePanes[id.host]?.isEmpty == true {
-                        pendingCreatedRemotePanes.removeValue(forKey: id.host)
-                    }
-                }
-                TerminalView.withoutDaemonFocusReporting {
-                    removePaneFromUI(id)
-                }
-                updateDockBadge()
+                handlePaneClosed(id, eventSequence: Core.shared.dispatchingEventSequence)
             }
         case "TailscaleStatusChanged":
             if host == localHost { TailscaleService.shared.update(payload) }

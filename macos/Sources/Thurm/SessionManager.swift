@@ -34,6 +34,9 @@ final class SessionManager: NSObject, CoreDelegate {
     /// Every workspace (see Workspaces.swift).
     var workspaces: [Workspace] = []
     var tabHistory = TabHistory()
+    let undoCloseManager = UndoCloseManager()
+    var suppressedCloseUntilSeq: [PaneKey: UInt64] = [:]
+    var undoCloseTransport = UndoCloseTransport.live
     /// Every pane of every connected daemon (a disconnected host's keep their last state).
     var panes: [PaneKey: PaneInfo] = [:]
     /// Panes whose current agent state is on the Dock badge but the user has seen.
@@ -683,7 +686,7 @@ final class SessionManager: NSObject, CoreDelegate {
             }
             let (confirmed, handoffRemove) = c.confirmClose(tab: tab)
             guard confirmed else { return }
-            for id in tab.content.paneIds { sendClosePane(id) }
+            closeTabPanes(tab, in: c, handoffRemove: handoffRemove)
             if let handoffRemove {
                 DispatchQueue.main.async { self.removeHandoffWorktree(handoffRemove) }
             }
@@ -709,16 +712,14 @@ final class SessionManager: NSObject, CoreDelegate {
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
         }
-        sendClosePane(id)
+        closePaneFromUser(id)
         removePaneFromUI(id)
     }
 
     func sendClosePane(_ id: PaneKey) {
         evictWarmPane(id)
-        if Core.shared.isConnected(id.host) {
-            Core.shared.send(object: ["ClosePane": ["pane": id.number]], host: id.host)
-            DiagnosticsCollector.shared.recordEvent(direction: .request, host: id.host, kind: "ClosePane",
-                                                  summary: "pane \(id.number)")
+        if undoCloseTransport.isConnected(id.host) {
+            undoCloseTransport.sendClosePane(id)
         } else {
             // Its host is offline: close it there once it is back.
             Remotes.shared.pendingCloses[id.host, default: [:]][id.id] = panes[id]?.pid ?? 0
