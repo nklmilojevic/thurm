@@ -17,6 +17,17 @@ enum MainMenu {
     private static var changed: [(item: NSMenuItem, key: String, mods: NSEvent.ModifierFlags)] = []
     /// Hidden items `applyKeys` added to keep a built-in key working next to a bound one.
     private static var extraKeys: [NSMenuItem] = []
+    /// Original built-in shortcut assigned in `MainMenu.item(...)` before AppKit mutates
+    /// system-managed items (e.g. rewriting Toggle Full Screen `⌃⌘F` to `🌐F` / `.function`).
+    private final class BuiltInShortcut: NSObject {
+        let key: String
+        let mods: NSEvent.ModifierFlags
+        init(key: String, mods: NSEvent.ModifierFlags) {
+            self.key = key
+            self.mods = mods
+        }
+    }
+    private static let builtInShortcuts = NSMapTable<NSMenuItem, BuiltInShortcut>.weakToStrongObjects()
 
     /// Applies `[keybindings]` and `[[commands]]` keys to the menus, from the built-in keys up, and
     /// returns warnings for what it cannot use. A binding gives its combination to one action
@@ -46,8 +57,12 @@ enum MainMenu {
             for (spec, action) in bindings.sorted(by: { $0.key < $1.key }) {
                 let name = action.trimmingCharacters(in: .whitespaces)
                 if KeySequenceParser.splitSteps(spec).count > 1 {
-                    guard KeySequenceParser.parse(spec) != nil else {
+                    guard let steps = KeySequenceParser.parse(spec) else {
                         warnings.append("keybindings: cannot read \"\(spec)\"")
+                        continue
+                    }
+                    guard steps.first?.hasPrimaryModifierOrFunctionKey == true else {
+                        warnings.append("keybindings: \"\(spec)\" requires cmd, ctrl, alt, or a function key")
                         continue
                     }
                     if name != "none",
@@ -60,6 +75,10 @@ enum MainMenu {
                 }
                 guard let (key, mods) = keyEquivalent(spec) else {
                     warnings.append("keybindings: cannot read \"\(spec)\"")
+                    continue
+                }
+                if let chord = KeySequenceParser.parseChord(spec), !chord.hasPrimaryModifierOrFunctionKey {
+                    warnings.append("keybindings: \"\(spec)\" requires cmd, ctrl, alt, or a function key")
                     continue
                 }
                 var target: NSMenuItem?
@@ -87,7 +106,15 @@ enum MainMenu {
         let host = commandsItem?.menu ?? main?.items.first(where: { $0.submenu != nil })?.submenu
         var submenus: [String: NSMenu] = [:]
         for command in commands {
-            let (key, mods) = keyEquivalent(command.key) ?? ("", [])
+            let (key, mods): (String, NSEvent.ModifierFlags)
+            if !command.key.isEmpty,
+               let chord = KeySequenceParser.parseChord(command.key),
+               !chord.hasPrimaryModifierOrFunctionKey {
+                warnings.append("commands: \"\(command.key)\" requires cmd, ctrl, alt, or a function key")
+                (key, mods) = ("", [])
+            } else {
+                (key, mods) = keyEquivalent(command.key) ?? ("", [])
+            }
             if !key.isEmpty, let main { displace(chord(key, mods), in: main) }
             let entry = item(command.displayTitle, #selector(AppDelegate.runUserCommand(_:)), key, mods)
             let searchExtras = command.searchExtras
@@ -155,9 +182,10 @@ enum MainMenu {
                       let name = actionName(item.identifier),
                       seen.insert(name).inserted
                 else { continue }
+                let builtIn = builtInShortcuts.object(forKey: item)
                 let orig = changed.first(where: { $0.item === item })
-                let key = orig?.key ?? item.keyEquivalent
-                let mods = orig?.mods ?? item.keyEquivalentModifierMask
+                let key = builtIn?.key ?? orig?.key ?? item.keyEquivalent
+                let mods = builtIn?.mods ?? orig?.mods ?? item.keyEquivalentModifierMask
                 let spec = specString(key: key, mods: mods) ?? ""
                 out.append((action: name, title: item.title, category: category, spec: spec))
             }
@@ -194,18 +222,35 @@ enum MainMenu {
             String(UnicodeScalar(NSHomeFunctionKey)!): "home",
             String(UnicodeScalar(NSEndFunctionKey)!): "end",
         ]
+        let isFunctionKeyScalar: Bool
         let keyName: String
         if let mapped = reverseNamed[lowerKey] {
             keyName = mapped
+            isFunctionKeyScalar = lowerKey == leftArrow || lowerKey == rightArrow
+                || lowerKey == upArrow || lowerKey == downArrow
+                || lowerKey == String(UnicodeScalar(NSDeleteFunctionKey)!)
+                || lowerKey == String(UnicodeScalar(NSPageUpFunctionKey)!)
+                || lowerKey == String(UnicodeScalar(NSPageDownFunctionKey)!)
+                || lowerKey == String(UnicodeScalar(NSHomeFunctionKey)!)
+                || lowerKey == String(UnicodeScalar(NSEndFunctionKey)!)
         } else if let scalar = lowerKey.unicodeScalars.first,
                   lowerKey.unicodeScalars.count == 1,
                   Int(scalar.value) >= NSF1FunctionKey,
                   Int(scalar.value) < NSF1FunctionKey + 35 {
             keyName = "f\(Int(scalar.value) - NSF1FunctionKey + 1)"
+            isFunctionKeyScalar = true
         } else {
             keyName = lowerKey
+            isFunctionKeyScalar = false
         }
-        return KeyChord(mods: km, key: keyName).canonical
+        // AppKit rewrites system items like Toggle Full Screen to Globe+F (`key="f"`, `mods=[.function]`).
+        // `KeyModifiers` does not represent `.function`, so stripping it would produce bare `"f"`.
+        if mods.contains(.function) && !isFunctionKeyScalar {
+            return nil
+        }
+        let result = KeyChord(mods: km, key: keyName)
+        guard result.hasPrimaryModifierOrFunctionKey else { return nil }
+        return result.canonical
     }
 
     /// The identifier of a `[keybindings]` action's item. Namespaced: AppKit names an item
@@ -399,9 +444,13 @@ enum MainMenu {
                              _ modifiers: NSEvent.ModifierFlags = [.command], tag: Int = 0,
                              name: String? = nil) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
-        item.keyEquivalentModifierMask = key.isEmpty ? [] : modifiers
+        let effectiveMods: NSEvent.ModifierFlags = key.isEmpty ? [] : modifiers
+        item.keyEquivalentModifierMask = effectiveMods
         item.tag = tag
         item.identifier = name.map(actionIdentifier)
+        if name != nil {
+            builtInShortcuts.setObject(BuiltInShortcut(key: key, mods: effectiveMods), forKey: item)
+        }
         return item
     }
 

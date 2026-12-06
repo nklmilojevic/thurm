@@ -285,6 +285,11 @@ enum KeySequenceParser {
         if KeyMapping.modifierKeys[event.keyCode] != nil || event.keyCode == 0x39 {
             return nil
         }
+        // Ignore Globe/Fn shortcuts on non-function/non-nav keys (e.g. macOS 🌐F / 🌐E) so they
+        // never masquerade as bare letter presses after stripping `.function`.
+        if event.modifierFlags.contains(.function) && keyCodeToName[event.keyCode] == nil {
+            return nil
+        }
         let mods = KeyModifiers(flags: event.modifierFlags)
         let keyName: String
         if let named = keyCodeToName[event.keyCode] {
@@ -531,6 +536,9 @@ final class KeySequenceEngine {
     func configure(bindings: [ResolvedKeyBinding], modes modeList: [KeyModalMap]) {
         let root = KeyTrieNode()
         for b in bindings {
+            // Top-level (non-modal) bindings must never hijack unmodified typing keys
+            // (e.g. bare lowercase "f" or "shift+f"); only modal maps may bind bare keys.
+            guard b.sequence.first?.hasPrimaryModifierOrFunctionKey == true else { continue }
             root.insert(b.sequence, binding: b)
         }
         rootTrie = root
@@ -819,8 +827,15 @@ enum KeybindingCatalog {
         var byChord: [String: LayerRecord] = [:]
         var layerRecords: [LayerRecord] = []
 
+        func parseTopLevel(_ spec: String) -> [KeyChord]? {
+            guard let steps = KeySequenceParser.parse(spec),
+                  steps.first?.hasPrimaryModifierOrFunctionKey == true
+            else { return nil }
+            return steps
+        }
+
         for d in defaults where !d.spec.isEmpty {
-            if let steps = KeySequenceParser.parse(d.spec) {
+            if let steps = parseTopLevel(d.spec) {
                 let norm = steps.map(\.canonical).joined(separator: ">")
                 let rec = LayerRecord(spec: norm, steps: steps, action: d.action, layer: .default,
                                       sourceDetail: "Built-in", args: nil, host: nil)
@@ -832,7 +847,7 @@ enum KeybindingCatalog {
         }
 
         for c in commands where !c.key.isEmpty {
-            if let steps = KeySequenceParser.parse(c.key) {
+            if let steps = parseTopLevel(c.key) {
                 let norm = steps.map(\.canonical).joined(separator: ">")
                 let rec = LayerRecord(spec: norm, steps: steps, action: c.name, layer: .config,
                                       sourceDetail: "[[commands]]", args: c.args, host: c.host)
@@ -844,7 +859,7 @@ enum KeybindingCatalog {
         let normalizedOverlay: Set<String> = Set(overlayKeybindings.keys.compactMap(KeySequenceParser.normalize))
         for (rawKey, rawAction) in configKeybindings.sorted(by: { $0.key < $1.key }) {
             let action = rawAction.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !action.isEmpty, let steps = KeySequenceParser.parse(rawKey) else { continue }
+            guard !action.isEmpty, let steps = parseTopLevel(rawKey) else { continue }
             let norm = steps.map(\.canonical).joined(separator: ">")
             let inOverlay = normalizedOverlay.contains(norm)
             let rec = LayerRecord(spec: norm, steps: steps, action: action, layer: .config,
@@ -857,7 +872,7 @@ enum KeybindingCatalog {
         for b in luaBindings where !(b.source == "config" && (b.host == nil || b.host == localHost)) {
             let isLuaSource = b.source.hasPrefix("plugin:")
             let layer: KeybindingLayer = isLuaSource ? .lua : .config
-            guard let steps = KeySequenceParser.parse(b.key) else { continue }
+            guard let steps = parseTopLevel(b.key) else { continue }
             let norm = steps.map(\.canonical).joined(separator: ">")
             let rec = LayerRecord(spec: norm, steps: steps, action: b.action, layer: layer,
                                   sourceDetail: b.source.isEmpty ? "Lua" : b.source,
@@ -946,6 +961,9 @@ enum KeybindingCatalog {
         let activeForEngine = byChord.values.filter { $0.action != "none" }
         var engineBindings: [ResolvedKeyBinding] = []
         for rec in activeForEngine {
+            // Never register top-level unmodified typing keys (such as bare "f") into the
+            // root key sequence engine; they belong only inside modal keymaps.
+            guard rec.steps.first?.hasPrimaryModifierOrFunctionKey == true else { continue }
             let target = KeyBindingTarget.parse(rec.action, args: rec.args, host: rec.host,
                                                 title: actionMeta[rec.action]?.title)
             let isMultiStep = rec.steps.count > 1

@@ -365,4 +365,70 @@ final class KeySequenceTests: XCTestCase {
         XCTAssertFalse(ctrl.handleKeyEvent(keyEvent(0x00, chars: "a", mods: [.control]), phase: .sendEvent))
         XCTAssertFalse(ctrl.isActive)
     }
+
+    func testAppKitFnFullscreenRewriteNeverBindsBareLowercaseF() throws {
+        _ = NSApplication.shared
+        // 1. MainMenu.specString rejects AppKit Globe+letter (`.function` without primary mods)
+        //    and unmodified printable characters, while keeping real function/arrow shortcuts.
+        XCTAssertNil(MainMenu.specString(key: "f", mods: [.function]))
+        XCTAssertNil(MainMenu.specString(key: "f", mods: []))
+        XCTAssertNil(MainMenu.specString(key: "F", mods: [.shift]))
+        XCTAssertEqual(MainMenu.specString(key: "f", mods: [.command, .control]), "ctrl+cmd+f")
+        let f5 = String(UnicodeScalar(UInt32(NSF5FunctionKey))!)
+        XCTAssertEqual(MainMenu.specString(key: f5, mods: [.function]), "f5")
+        XCTAssertEqual(MainMenu.specString(key: "\u{F702}", mods: [.command, .option, .function]), "alt+cmd+left")
+
+        // 2. Even if AppKit mutates View > Toggle Full Screen to Globe+F (`[.function]`),
+        //    MainMenu.defaultBindings preserves `"ctrl+cmd+f"` and KeybindingCatalog never emits
+        //    a bare `"f"` top-level engine binding.
+        let menu = MainMenu.build()
+        let toggleFS = try XCTUnwrap(MainMenu.item(forAction: "toggle_fullscreen", in: menu))
+        toggleFS.keyEquivalent = "f"
+        toggleFS.keyEquivalentModifierMask = [.function]
+
+        let defaults = MainMenu.defaultBindings(in: menu)
+        let fsDefault = try XCTUnwrap(defaults.first { $0.action == "toggle_fullscreen" })
+        XCTAssertEqual(fsDefault.spec, "ctrl+cmd+f")
+
+        let (entries, engineBindings, _) = KeybindingCatalog.build(
+            defaults: defaults,
+            configKeybindings: ["f": "toggle_fullscreen", "shift+g>x": "new_tab"],
+            overlayKeybindings: [:],
+            commands: [],
+            luaBindings: [Extensions.Binding(key: "j", action: "close_pane", args: nil, source: "plugin:test", host: localHost)],
+            luaActions: []
+        )
+        XCTAssertFalse(engineBindings.contains { $0.rawSpec == "f" || $0.sequence.first?.hasPrimaryModifierOrFunctionKey == false })
+        let invalidSpecs: Set<String> = ["f", "shift+g>x", "j"]
+        XCTAssertFalse(entries.contains { invalidSpecs.contains($0.spec) })
+
+        let warnings = MainMenu.applyKeys(["f": "toggle_fullscreen", "shift+g>x": "new_tab"], commands: [], in: menu)
+        XCTAssertEqual(warnings.count, 2)
+        XCTAssertTrue(warnings.allSatisfy { $0.contains("requires cmd, ctrl, alt, or a function key") })
+
+        // 3. KeySequenceEngine.configure refuses bare unmodified top-level chords even if supplied
+        //    directly, while preserving modal bare-letter bindings and top-level function keys.
+        let engine = KeySequenceEngine()
+        engine.configure(bindings: [
+            ResolvedKeyBinding(sequence: KeySequenceParser.parse("f")!, rawSpec: "f",
+                               target: .action(name: "toggle_fullscreen", args: nil, host: nil, title: "Toggle Full Screen"),
+                               layer: .default, title: "Toggle Full Screen"),
+            ResolvedKeyBinding(sequence: KeySequenceParser.parse("f5")!, rawSpec: "f5",
+                               target: .action(name: "reload_config", args: nil, host: nil, title: "Reload"),
+                               layer: .config, title: "Reload"),
+        ], modes: [])
+        XCTAssertEqual(engine.handle(chord: KeySequenceParser.parseChord("f")!), .passthrough)
+        if case .fire(let fired, _) = engine.handle(chord: KeySequenceParser.parseChord("f5")!) {
+            XCTAssertEqual(fired.target.actionName, "reload_config")
+        } else {
+            XCTFail("top-level function key f5 should still fire")
+        }
+
+        // 4. Live NSEvent Globe+F (`[.function]` on non-function key) is ignored by chord(from:),
+        //    whereas arrow/F-keys with `.function` still decode normally.
+        XCTAssertNil(KeySequenceParser.chord(from: keyEvent(0x03, chars: "f", mods: [.function])))
+        XCTAssertEqual(KeySequenceParser.chord(from: keyEvent(0x7B, chars: "\u{F702}", mods: [.command, .option, .function]))?.canonical,
+                       "alt+cmd+left")
+        XCTAssertEqual(KeySequenceParser.chord(from: keyEvent(0x60, chars: f5, mods: [.function]))?.canonical, "f5")
+    }
 }
