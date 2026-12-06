@@ -327,6 +327,43 @@ enum SettingList {
     }
 }
 
+/// Pure validation & normalization helpers for `terminal.trusted_url_schemes` in Settings.
+enum TrustedURLSchemeList {
+    static let maxCount = 256
+
+    /// Validates `raw` against RFC 3986 scheme syntax (`[a-z][a-z0-9+.-]*`), rejects blocked
+    /// dangerous schemes, prompt-only network/remote-shell schemes, and `http`/`https`, and
+    /// returns the lowercase ASCII scheme.
+    static func normalize(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("://") {
+            trimmed = String(trimmed.dropLast(3))
+        } else if trimmed.hasSuffix(":") {
+            trimmed = String(trimmed.dropLast(1))
+        }
+        guard let lower = TerminalURLPolicy.normalizeRFC3986Scheme(trimmed),
+              !TerminalURLPolicy.blockedSchemes.contains(lower),
+              !TerminalURLPolicy.promptOnlySchemes.contains(lower),
+              !TerminalURLPolicy.alwaysAllowedSchemes.contains(lower)
+        else { return nil }
+        return lower
+    }
+
+    static func adding(_ raw: String, to existing: [String]) -> [String]? {
+        guard let normalized = normalize(raw), existing.count < maxCount else { return nil }
+        var out = existing.compactMap(normalize)
+        if !out.contains(normalized) {
+            out.append(normalized)
+        }
+        return out
+    }
+
+    static func removing(_ scheme: String, from existing: [String]) -> [String] {
+        let lower = scheme.lowercased()
+        return existing.filter { $0.lowercased() != lower }
+    }
+}
+
 /// Search over settings: a query matches when each of its words appears in the setting's label,
 /// key, comment or section (case-insensitively).
 enum SettingsSearch {

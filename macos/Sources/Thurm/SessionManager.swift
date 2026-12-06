@@ -527,6 +527,18 @@ final class SessionManager: NSObject, CoreDelegate {
         scheduleLayoutSave()
     }
 
+    /// Always opens a dedicated regular window with a new workspace and shell (even when another
+    /// window is already open), used by the Dock / Menu Bar "New Window" action.
+    func openNewRegularWindow(host: HostId = localHost) {
+        let size = gridSize(forPoints: defaultContentSize())
+        guard let pane = createPane(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host) else { return }
+        let ws = makeWorkspace(host: host)
+        let c = makeController(root: .leaf(pane), focused: pane, zoomed: nil, title: nil, frame: nil)
+        c.workspaceID = ws.id
+        showAsNewWindow(c, frame: nil)
+        scheduleLayoutSave()
+    }
+
     /// Cmd+T: a new tab next to `host`, inheriting the focused pane's cwd. The pane runs on
     /// the daemon of `host`'s workspace (a remote workspace's tabs are that host's panes). A pane
     /// of another host goes to a workspace of that host: the window switches to it with
@@ -809,6 +821,7 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func controllerBecameKey(_ c: TerminalWindowController) {
+        Updater.shared.recordUserInteraction()
         lastKeyController = c
         if !c.isQuick {
             lastRegularKeyController = c
@@ -829,6 +842,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     /// Called when a hosted tab becomes active inside a single-window controller.
     func tabSelected(_ tab: TabItem, in c: TerminalWindowController) {
+        Updater.shared.recordUserInteraction()
         lastKeyController = c
         if !c.isQuick { lastRegularKeyController = c }
         if !tab.keepUnreadUntilFocusLeavesOrInteracted && tab.unread {
@@ -843,10 +857,24 @@ final class SessionManager: NSObject, CoreDelegate {
     /// Clears a tab's unread flag (including a sticky unread flag on the active tab) when the
     /// user types or clicks inside one of its panes.
     func paneDidReceiveUserInteraction(_ pane: PaneKey) {
+        Updater.shared.recordUserInteraction()
         guard let t = tab(for: pane), t.unread else { return }
         t.keepUnreadUntilFocusLeavesOrInteracted = false
         t.unread = false
         scheduleLayoutSave()
+    }
+
+    /// Whether any split/card drag or file transfer is currently in progress.
+    var hasActiveTransferOrDrag: Bool {
+        if liveControllers.contains(where: { $0.content.isInteractivelyResizing }) {
+            return true
+        }
+        if liveTabs.contains(where: { $0.content.views.values.contains { !$0.transfers.isEmpty } }) {
+            return true
+        }
+        return workspaces.compactMap(\.cachedTabs).joined().contains { tab in
+            tab.content.views.values.contains { !$0.transfers.isEmpty }
+        }
     }
 
     /// Focuses a pane, bringing its workspace and tab to the front.
@@ -996,6 +1024,7 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func appDidBecomeActive() {
+        Updater.shared.recordAppDidBecomeActive()
         SecureInput.shared.setAppActive(true)
         let active: TerminalWindowController? = if let keyWin = NSApp?.keyWindow {
             keyWin.windowController as? TerminalWindowController
@@ -1015,6 +1044,7 @@ final class SessionManager: NSObject, CoreDelegate {
     }
 
     func appDidResignActive() {
+        Updater.shared.recordAppDidResignActive()
         clipboardSpool.cancel()
         SecureInput.shared.setAppActive(false)
         for tab in regularTabs {

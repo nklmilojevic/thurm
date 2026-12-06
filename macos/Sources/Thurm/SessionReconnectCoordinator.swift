@@ -307,7 +307,10 @@ extension SessionManager {
         removeWorkspaceDisplayObservers()
         periodicTimer?.invalidate()
         periodicTimer = nil
-        if config.quitTerminates {
+        if SessionReconnectPolicy.shouldKillPanesOnTermination(
+            quitTerminates: config.quitTerminates,
+            isRelaunchingForUpdate: Updater.shared.isRelaunchingForUpdate
+        ) {
             Core.shared.request(object: ["Shutdown": ["kill_panes": true]], timeout: 3)
         }
         for t in liveTabs {

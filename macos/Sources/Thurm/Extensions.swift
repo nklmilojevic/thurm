@@ -917,7 +917,7 @@ final class Extensions {
         }
         var openPlan: (url: URL, paneKey: PaneKey, action: LinkAction, hasLeaf: (String) -> Bool)?
         if kind == "open" {
-            guard let url = URL(string: q.target) else {
+            guard let url = URL(string: q.target), !TerminalURLPolicy.hasUnsafeURLScalars(url) else {
                 sendUiReply(host, q.replyError("invalid URL: \(q.target)"))
                 return
             }
@@ -940,18 +940,42 @@ final class Extensions {
                 sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
                 return
             case .open:
-                let scheme = url.scheme?.lowercased() ?? ""
-                guard scheme == "http" || scheme == "https" || (scheme == "mailto" && host == localHost) else {
+                guard let scheme = TerminalURLPolicy.normalizedScheme(of: url),
+                      !TerminalURLPolicy.blockedSchemes.contains(scheme) else {
                     sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
                     return
                 }
-                if q.leaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeaf) {
-                    runLeafLinkAction(action, paneKey)
-                } else {
-                    browse(url)
+                if scheme == "http" || scheme == "https" {
+                    guard TerminalURLPolicy.isAllowedWebURL(url) else {
+                        sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+                        return
+                    }
+                    if q.leaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeaf) {
+                        runLeafLinkAction(action, paneKey)
+                    } else {
+                        browse(url)
+                    }
+                    sendUiReply(host, q.reply(["opened": true]))
+                    return
                 }
-                sendUiReply(host, q.reply(["opened": true]))
-                return
+                guard scheme == "mailto" && host == localHost else {
+                    sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+                    return
+                }
+                switch TerminalURLPolicy.evaluate(
+                    url,
+                    policy: SessionManager.shared.config.customURLSchemes,
+                    trustedSchemes: SessionManager.shared.config.trustedURLSchemes
+                ) {
+                case .allow:
+                    browse(url)
+                    sendUiReply(host, q.reply(["opened": true]))
+                case .deny:
+                    sendUiReply(host, q.replyError("custom URL schemes are disabled"))
+                case .prompt:
+                    openPlan = (url, paneKey, .ask, hasLeaf)
+                }
+                if openPlan == nil { return }
             case .forward:
                 if q.leaf, let action = LeafViewer.browserAction(url: url, hasAction: hasLeaf) {
                     runLeafLinkAction(action, paneKey)
@@ -981,7 +1005,18 @@ final class Extensions {
                     return
                 }
                 openPlan = (url, paneKey, linkAction, hasLeaf)
-            case .ask, .copyPath:
+            case .ask:
+                guard let scheme = TerminalURLPolicy.normalizedScheme(of: url),
+                      !TerminalURLPolicy.blockedSchemes.contains(scheme) else {
+                    sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+                    return
+                }
+                if SessionManager.shared.config.customURLSchemes == .never {
+                    sendUiReply(host, q.replyError("custom URL schemes are disabled"))
+                    return
+                }
+                openPlan = (url, paneKey, linkAction, hasLeaf)
+            case .copyPath:
                 openPlan = (url, paneKey, linkAction, hasLeaf)
             }
         }
@@ -1108,12 +1143,32 @@ final class Extensions {
             })
             switch plan.action {
             case .ask:
-                alert.messageText = host != localHost ? "Open this link from \(host)?" : "Open this link?"
-                alert.informativeText = plan.url.absoluteString
-                alert.addButton(withTitle: "Open")
-                alert.addButton(withTitle: "Cancel")
+                guard let scheme = TerminalURLPolicy.normalizedScheme(of: plan.url),
+                      !TerminalURLPolicy.blockedSchemes.contains(scheme) else {
+                    reply(["opened": false])
+                    return
+                }
+                if SessionManager.shared.config.customURLSchemes == .never {
+                    reply(["opened": false])
+                    return
+                }
+                let schemePrefix = TerminalURLPolicy.formattedSchemePrefix(scheme, url: plan.url)
+                let handlerName = TerminalURLRouter.shared.resolveHandlerAppName(plan.url)
+                let displayURL = TerminalURLPolicy.sanitizedDisplayString(plan.url.absoluteString)
+                let displayApp = TerminalURLPolicy.sanitizedDisplayString(handlerName, maxScalars: 120)
+                if host != localHost {
+                    let safeHost = TerminalURLPolicy.sanitizedDisplayString(host, maxScalars: 64)
+                    alert.messageText = "Open this link from \(safeHost)?"
+                } else {
+                    alert.messageText = "Open this link?"
+                }
+                alert.informativeText = "\(displayURL)\n\nScheme: \(schemePrefix)\nApplication: \(displayApp)"
+                let cancelButton = alert.addButton(withTitle: "Cancel")
+                cancelButton.keyEquivalent = "\u{1B}"
+                let openButton = alert.addButton(withTitle: "Open")
+                openButton.keyEquivalent = ""
                 present(alert, over: window) { response in
-                    guard response == .alertFirstButtonReturn else {
+                    guard response == .alertSecondButtonReturn else {
                         reply(["opened": false])
                         return
                     }

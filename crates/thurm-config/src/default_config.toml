@@ -71,6 +71,8 @@ rows = 32
 confirm_close = true
 # Quit when the last window closes (like most macOS terminals, off: the app stays in the Dock).
 quit_after_last_window = false
+# Where Thurm shows its icon on macOS: "dock_only", "dock_and_menu_bar", or "menu_bar_only".
+app_icon_visibility = "dock_only"
 # Dim unfocused split panes (0 = off, 1 = fully).
 unfocused_split_dim = 0.25
 # Outline the focused split pane in the theme's accent color. View > Show Active Pane Border.
@@ -206,6 +208,10 @@ smooth_resize = true
 # Tab at a prompt opens Thurm's completion menu (needs shell integration); otherwise the
 # shell's own completion runs.
 tab_completion = true
+# Policy for OSC 8 custom-scheme hyperlinks (plus `mailto:` / `ftp:` links): "ask", "always", or "never".
+custom_url_schemes = "ask"
+# Custom URL schemes allowed without prompting even when `custom_url_schemes = "ask"`.
+trusted_url_schemes = []
 
 # Variables for every shell and the programs it starts.
 [terminal.env]
@@ -393,6 +399,8 @@ channel = "auto"
 check_automatically = true
 # Download updates in the background and install them when Thurm quits.
 download_automatically = false
+# Relaunch quietly to install downloaded updates when idle (needs download_automatically).
+quiet_update_relaunch = false
 
 [quick_terminal]
 # A terminal that slides in from a screen edge on a global shortcut, from any app or Space.

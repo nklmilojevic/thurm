@@ -3,6 +3,10 @@ import CoreGraphics
 
 /// Pure backoff, font-size, grid-size, and window-frame clamping policies for `SessionManager`.
 enum SessionReconnectPolicy {
+    static func shouldKillPanesOnTermination(quitTerminates: Bool, isRelaunchingForUpdate: Bool) -> Bool {
+        quitTerminates && !isRelaunchingForUpdate
+    }
+
     static func reconnectDelay(attempt: Int) -> TimeInterval {
         min(5.0, 0.25 * pow(2.0, Double(max(0, attempt))))
     }

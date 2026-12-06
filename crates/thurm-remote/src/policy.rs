@@ -239,6 +239,9 @@ pub fn link(cfg: &Config, host: Option<&str>, url: &str) -> LinkAction {
     {
         return LinkAction::Ignore;
     }
+    if thurm_config::is_blocked_url_scheme(&scheme) && scheme != "file" {
+        return LinkAction::Ignore;
+    }
     match scheme.as_str() {
         "http" | "https" => LinkAction::Open,
         "mailto" if host.is_none() => LinkAction::Open,
@@ -476,5 +479,22 @@ clipboard_read = "never"
         assert_eq!(link(None, "mailto:me@x.org"), LinkAction::Open);
         assert_eq!(link(None, "vscode://x"), LinkAction::Ask);
         assert_eq!(link(None, "smb://attacker/share"), LinkAction::Ask);
+        for blocked in [
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "blob:https://example.com/123",
+            "about:blank",
+            "applescript://com.apple.scripteditor",
+            "osascript:foo",
+            "shortcuts://run-shortcut?name=evil",
+            "x-man-page://ls",
+            "scripteditor://foo",
+            "x-apple.scripteditor://foo",
+        ] {
+            assert_eq!(link(None, blocked), LinkAction::Ignore, "{blocked}");
+            assert_eq!(link(r, blocked), LinkAction::Ignore, "{blocked}");
+        }
     }
 }

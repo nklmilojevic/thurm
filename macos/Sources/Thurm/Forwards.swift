@@ -386,7 +386,8 @@ extension SessionManager {
                     guard let f = ForwardInfo(json: v) else { return }
                     // Closed in the meantime (a move, the sweep): its port is no longer ours to open. Open,
                     // and show, the link this request asked for.
-                    guard let link = SessionManager.requestedLink(f), let target = URL(string: link) else {
+                    guard let link = SessionManager.requestedLink(f), let target = URL(string: link),
+                          TerminalURLPolicy.isAllowedWebURL(target) else {
                         SessionManager.show(ForwardNotice.failure(host: host, "the forward closed before it opened",
                                                                   onPane: pane != nil), on: pane)
                         return
@@ -509,7 +510,8 @@ extension SessionManager {
 
     /// Opens `f`'s link if it is still open.
     static func openForwardLink(_ f: ForwardInfo) {
-        guard let link = liveLink(of: f), let url = URL(string: link) else {
+        guard let link = liveLink(of: f), let url = URL(string: link),
+              TerminalURLPolicy.isAllowedWebURL(url) else {
             NSSound.beep()
             return
         }

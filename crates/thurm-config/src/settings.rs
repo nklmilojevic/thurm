@@ -117,6 +117,8 @@ const CURSOR_SHADER: &[&str] = &[
 ];
 const OSC52: &[&str] = &["disabled", "copy", "paste", "copy-paste"];
 const QUIT: &[&str] = &["detach", "terminate"];
+const APP_ICON_VISIBILITY: &[&str] = &["dock_only", "dock_and_menu_bar", "menu_bar_only"];
+const CUSTOM_URL_SCHEMES: &[&str] = &["ask", "always", "never"];
 const RESUME_PROGRAMS: &[&str] = &["off", "rules", "all"];
 const UPDATE_CHANNEL: &[&str] = &["auto", "release", "tip"];
 const QUICK_POSITION: &[&str] = &["top", "bottom", "left", "right", "center"];
@@ -199,6 +201,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "window.quit_after_last_window",
         "Quit after last window",
         Kind::Bool,
+    ),
+    (
+        "window.app_icon_visibility",
+        "App icon visibility",
+        Kind::Enum(APP_ICON_VISIBILITY),
     ),
     (
         "window.unfocused_split_dim",
@@ -371,6 +378,16 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("terminal.smooth_scroll", "Smooth scrolling", Kind::Bool),
     ("terminal.smooth_resize", "Smooth resize", Kind::Bool),
     ("terminal.tab_completion", "Tab completion", Kind::Bool),
+    (
+        "terminal.custom_url_schemes",
+        "Custom URL schemes",
+        Kind::Enum(CUSTOM_URL_SCHEMES),
+    ),
+    (
+        "terminal.trusted_url_schemes",
+        "Trusted URL schemes",
+        Kind::List,
+    ),
     ("session.persist", "Restore layout and agents", Kind::Bool),
     (
         "session.snapshot_interval_secs",
@@ -509,6 +526,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     (
         "updates.download_automatically",
         "Download automatically",
+        Kind::Bool,
+    ),
+    (
+        "updates.quiet_update_relaunch",
+        "Quietly relaunch when idle",
         Kind::Bool,
     ),
     ("quick_terminal.hotkey", "Shortcut", Kind::Text),
@@ -717,6 +739,14 @@ pub fn set_at(config: &Path, key: &str, value: &Json) -> Result<(), String> {
         .ok_or_else(|| format!("{key:?} is not a setting"))?;
     let literal = match value {
         Json::Null => None,
+        _ if key == "terminal.trusted_url_schemes" => {
+            let raw_items = parse_string_list(value).map_err(|e| format!("{key}: {e}"))?;
+            let normalized = crate::normalize_trusted_url_schemes(&raw_items)?;
+            Some(
+                toml_edit::Value::Array(normalized.iter().map(String::as_str).collect())
+                    .to_string(),
+            )
+        }
         _ => Some(literal(setting.kind, value).map_err(|e| format!("{key}: {e}"))?),
     };
     overlay::write(config, key, literal.as_deref())
@@ -897,22 +927,7 @@ fn literal(kind: Kind, value: &Json) -> Result<String, String> {
             Ok(toml_edit::Value::from(spec.to_string()).to_string())
         }
         Kind::List => {
-            let items: Vec<String> = match value {
-                Json::Array(items) => items
-                    .iter()
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .ok_or("expected a list of text")
-                    })
-                    .collect::<Result<_, _>>()?,
-                _ => text()?
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-            };
+            let items = parse_string_list(value)?;
             Ok(toml_edit::Value::Array(items.iter().map(String::as_str).collect()).to_string())
         }
         Kind::Enum(options) => {
@@ -924,6 +939,29 @@ fn literal(kind: Kind, value: &Json) -> Result<String, String> {
             }
         }
         Kind::Table => Err("edit this one in the file".to_owned()),
+    }
+}
+
+fn parse_string_list(value: &Json) -> Result<Vec<String>, String> {
+    match value {
+        Json::Array(items) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| "expected a list of text".to_owned())
+            })
+            .collect(),
+        _ => value
+            .as_str()
+            .ok_or_else(|| "expected text".to_owned())
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }),
     }
 }
 
