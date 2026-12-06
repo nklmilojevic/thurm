@@ -1735,7 +1735,6 @@ export class ChatPaneController {
   private openActivities = new Set<string>();
   private stickToBottom = true;
   private disposed = false;
-  private mediaUrls = new Map<string, CachedMediaEntry>();
   private mediaErrors = new Map<string, string>();
   private mediaLoading = new Set<string>();
   private lightbox = new MediaLightbox();
@@ -1951,7 +1950,6 @@ export class ChatPaneController {
     clearTimeout(this.acTimer);
     this.lightbox.dispose();
     this.opts.mediaCache.revokePane(this.opts.pane);
-    this.mediaUrls.clear();
     this.mediaErrors.clear();
     this.mediaLoading.clear();
     if (sendUnsubscribe) {
@@ -2621,7 +2619,7 @@ export class ChatPaneController {
       const items: LightboxItem[] = [];
       let mappedIdx = 0;
       sources.forEach((s, idx) => {
-        const cached = s.id ? this.mediaUrls.get(s.id) ?? this.opts.mediaCache.get(this.opts.pane, s.id) : undefined;
+        const cached = s.id ? this.opts.mediaCache.get(this.opts.pane, s.id) : undefined;
         if (cached) {
           if (idx === startIdx) mappedIdx = items.length;
           items.push({
@@ -2640,8 +2638,7 @@ export class ChatPaneController {
       card.className = "chat-media-card";
 
       const id = src.id;
-      const cached = id ? this.mediaUrls.get(id) ?? this.opts.mediaCache.get(this.opts.pane, id) : undefined;
-      if (cached && id) this.mediaUrls.set(id, cached);
+      const cached = id ? this.opts.mediaCache.get(this.opts.pane, id) : undefined;
 
       if (cached) {
         const btn = document.createElement("button");
@@ -2699,7 +2696,7 @@ export class ChatPaneController {
   }
 
   private ensureMediaLoaded(id: string) {
-    if (this.mediaUrls.has(id) || this.mediaLoading.has(id)) return;
+    if (this.opts.mediaCache.get(this.opts.pane, id) || this.mediaLoading.has(id)) return;
     this.mediaLoading.add(id);
     const fetcher: MediaChunkFetcher = async (pane, mediaId, offset, maxBytes) => {
       const resp = (await this.opts.transport.request({
@@ -2710,10 +2707,9 @@ export class ChatPaneController {
     };
     void this.opts.mediaCache
       .load(this.opts.pane, id, fetcher)
-      .then((entry) => {
+      .then(() => {
         if (this.disposed) return;
         this.mediaLoading.delete(id);
-        this.mediaUrls.set(id, entry);
         this.renderTimeline();
       })
       .catch((err) => {

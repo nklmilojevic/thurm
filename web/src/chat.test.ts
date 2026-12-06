@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   AGENT_MEDIA_MAX_BYTES,
+  ChatPaneController,
   MediaBlobCache,
   PaneChatStream,
   activityHeadline,
@@ -347,6 +348,225 @@ describe("MediaBlobCache chunk assembly & Blob URL lifecycle", () => {
     expect(revoked).toEqual(["blob:test/1", "blob:test/2", "blob:test/3"]);
     expect(cache.size).toBe(0);
     expect(cache.bytes).toBe(0);
+  });
+
+  test("ChatPaneController drops stale URLs after LRU eviction and re-fetches via ReadAgentMedia", async () => {
+    type StubEl = {
+      tagName: string;
+      className: string;
+      dataset: Record<string, string>;
+      style: Record<string, string>;
+      children: StubEl[];
+      attributes: Record<string, string>;
+      hidden: boolean;
+      disabled: boolean;
+      open: boolean;
+      isConnected: boolean;
+      src: string;
+      alt: string;
+      loading: string;
+      href: string;
+      download: string;
+      rows: number;
+      tabIndex: number;
+      placeholder: string;
+      value: string;
+      scrollHeight: number;
+      scrollTop: number;
+      clientHeight: number;
+      draggable: boolean;
+      returnValue: string;
+      _text: string;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: () => void;
+      removeEventListener: () => void;
+      append: (...nodes: Array<StubEl | string>) => void;
+      replaceChildren: (...nodes: Array<StubEl | string>) => void;
+      remove: () => void;
+      showModal: () => void;
+      close: () => void;
+      focus: () => void;
+      setSelectionRange: () => void;
+      getBoundingClientRect: () => { left: number; right: number; top: number; bottom: number };
+      classList: { toggle: () => void; add: () => void; remove: () => void };
+      textContent: string;
+    };
+
+    const makeEl = (tag: string): StubEl => {
+      const el: StubEl = {
+        tagName: tag.toUpperCase(),
+        className: "",
+        dataset: {},
+        style: {},
+        children: [],
+        attributes: {},
+        hidden: false,
+        disabled: false,
+        open: false,
+        isConnected: true,
+        src: "",
+        alt: "",
+        loading: "",
+        href: "",
+        download: "",
+        rows: 1,
+        tabIndex: 0,
+        placeholder: "",
+        value: "",
+        scrollHeight: 0,
+        scrollTop: 0,
+        clientHeight: 0,
+        draggable: false,
+        returnValue: "",
+        _text: "",
+        setAttribute: (k, v) => {
+          el.attributes[k] = v;
+        },
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        append: (...nodes) => {
+          for (const n of nodes) {
+            if (typeof n !== "string") el.children.push(n);
+          }
+        },
+        replaceChildren: (...nodes) => {
+          el.children = [];
+          for (const n of nodes) {
+            if (typeof n !== "string") el.children.push(n);
+          }
+        },
+        remove: () => {
+          el.isConnected = false;
+        },
+        showModal: () => {
+          el.open = true;
+        },
+        close: () => {
+          el.open = false;
+        },
+        focus: () => {},
+        setSelectionRange: () => {},
+        getBoundingClientRect: () => ({ left: 0, right: 0, top: 0, bottom: 0 }),
+        classList: { toggle: () => {}, add: () => {}, remove: () => {} },
+        get textContent() {
+          return el._text;
+        },
+        set textContent(v: string) {
+          el._text = v;
+        },
+      };
+      return el;
+    };
+
+    const collectImgs = (node: StubEl, out: StubEl[] = []): StubEl[] => {
+      if (node.tagName === "IMG") out.push(node);
+      for (const child of node.children) collectImgs(child, out);
+      return out;
+    };
+
+    const prevDoc = (globalThis as { document?: unknown }).document;
+    const prevDlg = (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement;
+    (globalThis as { document?: unknown }).document = {
+      createElement: (tag: string) => makeEl(tag),
+      createTextNode: (t: string) => t,
+      body: makeEl("body"),
+    };
+    (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement = { prototype: { closedBy: true } };
+
+    try {
+      let nextBlob = 1;
+      const revoked: string[] = [];
+      const cache = new MediaBlobCache(
+        {
+          createObjectURL: () => `blob:test/${nextBlob++}`,
+          revokeObjectURL: (url) => revoked.push(url),
+        },
+        1,
+        1024 * 1024,
+      );
+
+      const id1 = "d".repeat(64);
+      const id2 = "e".repeat(64);
+      const mediaReads: string[] = [];
+
+      const ctrl = new ChatPaneController({
+        pane: 7,
+        transport: {
+          capabilities: () => ["agent-stream", "agent-media"],
+          request: async (rawReq: unknown) => {
+            const req = rawReq as Record<string, Record<string, unknown>>;
+            if (req.SubscribeAgentV2) {
+              return {
+                AgentStreamV2: {
+                  pane: 7,
+                  supported: true,
+                  agent_kind: "claude",
+                  session_id: "s1",
+                  items: [
+                    {
+                      seq: 1,
+                      kind: { User: { text: "see image" } },
+                      attachments: [{ Inline: { id: id1, mime: "image/png", byte_len: 4, alt: "shot" } }],
+                    },
+                  ],
+                  has_more: false,
+                  total_items: 1,
+                },
+              };
+            }
+            if (req.ReadAgentMedia) {
+              const id = String(req.ReadAgentMedia.id);
+              mediaReads.push(id);
+              return {
+                AgentMediaChunk: { mime: "image/png", data: [137, 80, 78, 71], total_bytes: 4, eof: true },
+              };
+            }
+            return {};
+          },
+        },
+        mediaCache: cache,
+        onToggleTerminal: () => {},
+        onFocusPane: () => {},
+      });
+
+      await ctrl.subscribe();
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(mediaReads).toEqual([id1]);
+      expect(collectImgs(ctrl.root as unknown as StubEl).map((i) => i.src)).toEqual(["blob:test/1"]);
+
+      // Loading another entry into the maxEntries=1 cache evicts and revokes blob:test/1.
+      await cache.load(9, id2, async () => ({
+        mime: "image/png",
+        data: [137, 80, 78, 71],
+        total_bytes: 4,
+        eof: true,
+      }));
+      expect(revoked).toEqual(["blob:test/1"]);
+
+      // Re-rendering after eviction must NOT reuse revoked blob:test/1; it must re-fetch id1.
+      ctrl.applyDelta({
+        pane: 7,
+        supported: true,
+        reset: false,
+        items: [{ seq: 2, kind: { Assistant: { text: "done" } } }],
+        has_more: false,
+        total_items: 2,
+      });
+      expect(collectImgs(ctrl.root as unknown as StubEl).map((i) => i.src)).toEqual([]);
+
+      await new Promise((r) => setTimeout(r, 0));
+
+      expect(mediaReads).toEqual([id1, id1]);
+      expect(collectImgs(ctrl.root as unknown as StubEl).map((i) => i.src)).toEqual(["blob:test/3"]);
+
+      ctrl.dispose(false);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+      else (globalThis as { document?: unknown }).document = prevDoc;
+      if (prevDlg === undefined) delete (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement;
+      else (globalThis as { HTMLDialogElement?: unknown }).HTMLDialogElement = prevDlg;
+    }
   });
 });
 
