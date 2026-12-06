@@ -129,6 +129,8 @@ private struct DetailPane: View {
                                         TailscaleRows(item: item, store: store)
                                     } else if item.key == "keybindings" {
                                         KeybindingsRows(item: item, store: store)
+                                    } else if item.key == "terminal.trusted_url_schemes" {
+                                        TrustedURLSchemesRow(item: item, store: store)
                                     } else {
                                         SettingRow(item: item, store: store)
                                     }
@@ -760,6 +762,81 @@ private struct TableControl: View {
                 : ""
         }
         return "Entries in settings.toml replace any in config.toml."
+    }
+}
+
+/// Chip-based allowlist editor for `terminal.trusted_url_schemes`.
+private struct TrustedURLSchemesRow: View {
+    let item: SettingItem
+    let store: SettingsStore
+    @State private var draft = ""
+    @State private var validationMessage: String?
+
+    private var schemes: [String] { SettingList.elements(item.value) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent {
+                HStack(spacing: 8) {
+                    TextField("e.g. vscode", text: $draft)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 170)
+                        .onSubmit { addDraft() }
+                        .onChange(of: draft) { _, _ in validationMessage = nil }
+                    Button("Add") { addDraft() }
+                        .controlSize(.small)
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    ResetSlot(item: item, store: store)
+                }
+            } label: {
+                RowLabel(item: item)
+            }
+
+            if !schemes.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(schemes, id: \.self) { scheme in
+                            HStack(spacing: 4) {
+                                Text("\(scheme)://")
+                                    .font(.caption.monospaced())
+                                Button {
+                                    store.commit(item.key, TrustedURLSchemeList.removing(scheme, from: schemes))
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Remove \(scheme):// from trusted schemes")
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(Color.primary.opacity(0.08), in: Capsule())
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
+            if let validationMessage {
+                Text(validationMessage)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    private func addDraft() {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard let next = TrustedURLSchemeList.adding(trimmed, to: schemes) else {
+            NSSound.beep()
+            validationMessage = "Enter a valid custom URL scheme (e.g. vscode). Blocked or web schemes cannot be added."
+            return
+        }
+        validationMessage = nil
+        draft = ""
+        store.commit(item.key, next)
     }
 }
 

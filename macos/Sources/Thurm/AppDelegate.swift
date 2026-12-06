@@ -64,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             DispatchQueue.main.async { self?.sessionDidBecomeReady() }
         }
         SessionManager.shared.start()
+        MenuBarController.shared.applyConfig(SessionManager.shared.config)
         Updater.shared.start()
         NSApp.activate()
     }
@@ -207,13 +208,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        Updater.shared.stopQuietRelaunchTimer()
         HandoffCoordinator.shared.invalidate()
         DiagnosticsWindowController.shared.stopTimersForTermination()
         SecureInput.shared.releaseAll()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        SessionManager.shared.config.quitAfterLastWindow
+        let cfg = SessionManager.shared.config
+        return cfg.quitAfterLastWindow && cfg.appIconVisibility != .menuBarOnly
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -270,11 +273,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     }
 
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
-        let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "New Tab", action: #selector(newTab(_:)), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "New Workspace", action: #selector(newWorkspace(_:)), keyEquivalent: ""))
-        for item in menu.items { item.target = self }
-        return menu
+        MenuBarController.shared.buildDockMenu()
     }
 
     /// Opens a file or folder, or runs a `thurm://` route. Invalid input does nothing.
@@ -317,6 +316,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
 
     @objc func showSettings(_ sender: Any?) {
         SettingsWindow.shared.show()
+        MenuBarController.shared.activateAppForWindowFocus()
     }
 
     @objc func showDiagnostics(_ sender: Any?) {

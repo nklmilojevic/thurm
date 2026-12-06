@@ -917,7 +917,7 @@ final class Extensions {
         }
         var openPlan: (url: URL, paneKey: PaneKey, action: LinkAction, hasLeaf: (String) -> Bool)?
         if kind == "open" {
-            guard let url = URL(string: q.target) else {
+            guard let url = URL(string: q.target), !TerminalURLPolicy.hasUnsafeURLScalars(url) else {
                 sendUiReply(host, q.replyError("invalid URL: \(q.target)"))
                 return
             }
@@ -1108,8 +1108,13 @@ final class Extensions {
             })
             switch plan.action {
             case .ask:
+                guard let scheme = TerminalURLPolicy.normalizedScheme(of: plan.url),
+                      !TerminalURLPolicy.blockedSchemes.contains(scheme) else {
+                    reply(["opened": false])
+                    return
+                }
                 alert.messageText = host != localHost ? "Open this link from \(host)?" : "Open this link?"
-                alert.informativeText = plan.url.absoluteString
+                alert.informativeText = TerminalURLPolicy.sanitizedDisplayString(plan.url.absoluteString)
                 alert.addButton(withTitle: "Open")
                 alert.addButton(withTitle: "Cancel")
                 present(alert, over: window) { response in

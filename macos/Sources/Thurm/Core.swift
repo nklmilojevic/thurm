@@ -802,6 +802,20 @@ final class Core {
         }
     }
 
+    /// Saves one setting to `settings.toml` via `thurm_settings_set` and reloads the config.
+    /// Returns an error message on failure, or `nil` on success.
+    @MainActor
+    @discardableResult
+    func setSetting(_ key: String, value: Any) -> String? {
+        if let raw = thurm_settings_set(key, JSON.encode(value)) {
+            let err = String(cString: raw)
+            thurm_string_free(raw)
+            return err
+        }
+        SessionManager.shared.reloadConfig(notifyDaemon: true)
+        return nil
+    }
+
     /// Fire-and-forget request.
     func send(_ json: String, host: HostId = localHost) {
         guard let c = clients[host] else { return }

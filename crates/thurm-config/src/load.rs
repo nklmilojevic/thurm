@@ -84,6 +84,8 @@ impl Config {
         cfg.notifications
             .apply_replaced_keys(&notification_keys(text));
         cfg.validate()?;
+        cfg.terminal.trusted_url_schemes =
+            normalize_trusted_url_schemes(&cfg.terminal.trusted_url_schemes)?;
         cfg.drop_unusable_entries(&mut unknown);
         unknown.extend(resume_rule_warnings(
             cfg.session.resume_default_rules,
@@ -267,6 +269,15 @@ impl Config {
             return Err("cursor.shader_custom_path must not contain NUL bytes".to_owned());
         }
         crate::ssh_agent::validate_ssh_agent_socket_str(&self.ssh_agent_socket)?;
+        if t.trusted_url_schemes.len() > MAX_TRUSTED_URL_SCHEMES {
+            return Err(format!(
+                "terminal.trusted_url_schemes has {} entries (at most {MAX_TRUSTED_URL_SCHEMES})",
+                t.trusted_url_schemes.len()
+            ));
+        }
+        for scheme in &t.trusted_url_schemes {
+            validate_trusted_url_scheme(scheme)?;
+        }
         for (name, wg) in &self.wireguard {
             validate_wireguard_profile(name, wg)?;
         }
@@ -321,4 +332,76 @@ fn check_range(key: &str, value: f64, lo: f64, hi: f64) -> Result<(), String> {
     } else {
         Err(format!("{key} = {value} is out of range ({lo} to {hi})"))
     }
+}
+
+pub const MAX_TRUSTED_URL_SCHEMES: usize = 256;
+pub const MAX_URL_SCHEME_LEN: usize = 64;
+
+const BLOCKED_URL_SCHEMES: &[&str] = &[
+    "javascript",
+    "data",
+    "vbscript",
+    "blob",
+    "about",
+    "file",
+    "applescript",
+    "osascript",
+];
+
+/// Returns `true` if `scheme` (any ASCII case) is a blocked dangerous scheme that must never
+/// be allowlisted or opened automatically from terminal links.
+pub fn is_blocked_url_scheme(scheme: &str) -> bool {
+    let lower = scheme.to_ascii_lowercase();
+    BLOCKED_URL_SCHEMES.contains(&lower.as_str())
+}
+
+/// Validates and normalizes one `terminal.trusted_url_schemes` entry to lowercase ASCII
+/// per RFC 3986 (`[a-z][a-z0-9+.-]*`), rejecting blocked schemes and `http`/`https`.
+pub fn validate_trusted_url_scheme(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_URL_SCHEME_LEN {
+        return Err(format!(
+            "terminal.trusted_url_schemes: invalid scheme {raw:?} (must be 1..={MAX_URL_SCHEME_LEN} ASCII characters)"
+        ));
+    }
+    let bytes = raw.as_bytes();
+    if !bytes[0].is_ascii_alphabetic()
+        || !bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+    {
+        return Err(format!(
+            "terminal.trusted_url_schemes: invalid URL scheme {raw:?} (expected [a-z][a-z0-9+.-]*)"
+        ));
+    }
+    let lower = raw.to_ascii_lowercase();
+    if is_blocked_url_scheme(&lower) {
+        return Err(format!(
+            "terminal.trusted_url_schemes: scheme {lower:?} is blocked for security"
+        ));
+    }
+    if lower == "http" || lower == "https" {
+        return Err(format!(
+            "terminal.trusted_url_schemes: {lower:?} is always allowed and cannot be listed"
+        ));
+    }
+    Ok(lower)
+}
+
+/// Validates, normalizes to lowercase ASCII, and deduplicates `schemes` in first-seen order.
+pub fn normalize_trusted_url_schemes(schemes: &[String]) -> Result<Vec<String>, String> {
+    if schemes.len() > MAX_TRUSTED_URL_SCHEMES {
+        return Err(format!(
+            "terminal.trusted_url_schemes has {} entries (at most {MAX_TRUSTED_URL_SCHEMES})",
+            schemes.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(schemes.len());
+    let mut seen = std::collections::HashSet::new();
+    for raw in schemes {
+        let normalized = validate_trusted_url_scheme(raw)?;
+        if seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
 }

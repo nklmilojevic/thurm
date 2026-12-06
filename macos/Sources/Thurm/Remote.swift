@@ -1208,7 +1208,7 @@ extension SessionManager {
             if preferLeaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeafAction) {
                 runLeafAction(action, on: pane)
             } else {
-                NSWorkspace.shared.open(url)
+                TerminalURLRouter.shared.open(url, sourceHost: pane.isRemote ? pane.host : nil)
             }
         case .forward:
             if preferLeaf, let action = LeafViewer.browserAction(url: url, hasAction: hasLeafAction) {
@@ -1228,18 +1228,7 @@ extension SessionManager {
                 NSWorkspace.shared.activateFileViewerSelecting([fileURL])
             }
         case .ask:
-            let alert = NSAlert()
-            alert.messageText = pane.isRemote ? "Open this link from \(pane.host)?" : "Open this link?"
-            alert.informativeText = url.absoluteString
-            alert.addButton(withTitle: "Open")
-            alert.addButton(withTitle: "Cancel")
-            if alert.runModal() == .alertFirstButtonReturn {
-                if preferLeaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeafAction) {
-                    runLeafAction(action, on: pane)
-                } else {
-                    NSWorkspace.shared.open(url)
-                }
-            }
+            TerminalURLRouter.shared.open(url, sourceHost: pane.isRemote ? pane.host : nil)
         case .copyPath(let path):
             let path = path ?? url.path
             if preferLeaf, !url.hasDirectoryPath,

@@ -850,6 +850,7 @@ extension SessionManager {
         refreshSidebars()
         updateDockBadge()
         updateSecureInput()
+        MenuBarController.shared.applyConfig(config)
     }
 
     /// Converts multi-tab live windows cleanly between single-window hosted tabs

@@ -1,6 +1,91 @@
 import AppKit
 @preconcurrency import Sparkle
 
+/// Pure eligibility context & state machine for Sparkle quiet background relaunch when idle.
+struct QuietRelaunchContext: Equatable, Sendable {
+    let enabled: Bool
+    let hasPendingInstall: Bool
+    let isAppActive: Bool
+    let hasVisibleNonMiniaturizedWindow: Bool
+    let hasModalWindow: Bool
+    let hasActiveTransferOrDrag: Bool
+    let idleSeconds: TimeInterval
+    let idleThreshold: TimeInterval
+
+    var isEligible: Bool {
+        enabled
+            && hasPendingInstall
+            && (!isAppActive || !hasVisibleNonMiniaturizedWindow)
+            && !hasModalWindow
+            && !hasActiveTransferOrDrag
+            && idleSeconds >= idleThreshold
+    }
+}
+
+/// Coordinates deferred Sparkle update installation when Thurm is idle in the background.
+@MainActor
+final class QuietRelaunchScheduler {
+    static let defaultIdleThreshold: TimeInterval = 600
+    static let evaluationInterval: TimeInterval = 60
+
+    private let now: () -> Date
+    let idleThreshold: TimeInterval
+    private(set) var lastInteractionAt: Date
+    private var pendingInstall: (() -> Void)?
+
+    var hasPendingInstall: Bool { pendingInstall != nil }
+
+    init(
+        idleThreshold: TimeInterval = QuietRelaunchScheduler.defaultIdleThreshold,
+        now: @escaping () -> Date = { Date() }
+    ) {
+        self.idleThreshold = idleThreshold
+        self.now = now
+        self.lastInteractionAt = now()
+    }
+
+    func recordInteraction() {
+        lastInteractionAt = now()
+    }
+
+    func stagePendingUpdate(_ installHandler: @escaping () -> Void) {
+        pendingInstall = installHandler
+    }
+
+    func clearPendingUpdate() {
+        pendingInstall = nil
+    }
+
+    /// Returns `true` and invokes the pending install closure once if all idle/background
+    /// preconditions hold; otherwise returns `false` and keeps the update pending.
+    @discardableResult
+    func evaluate(
+        enabled: Bool,
+        isAppActive: Bool,
+        hasVisibleNonMiniaturizedWindow: Bool,
+        hasModalWindow: Bool,
+        hasActiveTransferOrDrag: Bool
+    ) -> Bool {
+        let idle = now().timeIntervalSince(lastInteractionAt)
+        let context = QuietRelaunchContext(
+            enabled: enabled,
+            hasPendingInstall: pendingInstall != nil,
+            isAppActive: isAppActive,
+            hasVisibleNonMiniaturizedWindow: hasVisibleNonMiniaturizedWindow,
+            hasModalWindow: hasModalWindow,
+            hasActiveTransferOrDrag: hasActiveTransferOrDrag,
+            idleSeconds: idle,
+            idleThreshold: idleThreshold
+        )
+        guard context.isEligible, let handler = pendingInstall else {
+            return false
+        }
+        pendingInstall = nil
+        handler()
+        return true
+    }
+}
+
 /// Automatic updates with Sparkle, from the appcast in `SUFeedURL` (set by release builds).
 ///
 /// Two channels: *release* gets tagged releases; *tip* also gets the nightly build of main.
@@ -31,6 +116,8 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
     }
 
     private var controller: SPUStandardUpdaterController?
+    private var quietRelaunchTimer: Timer?
+    let quietRelaunch = QuietRelaunchScheduler()
 
     /// Text of the update badge while a scheduled update waits for the user, else nil.
     private(set) var badgeText: String?
@@ -68,6 +155,56 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
         if updater.automaticallyDownloadsUpdates != cfg.downloadUpdates {
             updater.automaticallyDownloadsUpdates = cfg.downloadUpdates
         }
+        if cfg.quietUpdateRelaunch && quietRelaunch.hasPendingInstall {
+            startQuietRelaunchTimerIfNeeded()
+            evaluateQuietRelaunchIfEligible()
+        } else if !cfg.quietUpdateRelaunch {
+            stopQuietRelaunchTimer()
+        }
+    }
+
+    func recordUserInteraction() {
+        quietRelaunch.recordInteraction()
+    }
+
+    func stopQuietRelaunchTimer() {
+        quietRelaunchTimer?.invalidate()
+        quietRelaunchTimer = nil
+    }
+
+    private func startQuietRelaunchTimerIfNeeded() {
+        guard controller != nil, quietRelaunchTimer == nil else { return }
+        let timer = Timer.scheduledTimer(
+            withTimeInterval: QuietRelaunchScheduler.evaluationInterval,
+            repeats: true
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                _ = self?.evaluateQuietRelaunchIfEligible()
+            }
+        }
+        timer.tolerance = 5
+        quietRelaunchTimer = timer
+    }
+
+    @discardableResult
+    func evaluateQuietRelaunchIfEligible() -> Bool {
+        let app: NSApplication? = NSApp
+        let isActive = app?.isActive ?? false
+        let windows = app?.windows ?? []
+        let hasVisibleWindow = windows.contains { $0.isVisible && !$0.isMiniaturized }
+        let hasModal = app?.modalWindow != nil || windows.contains { $0.attachedSheet != nil }
+        let fired = quietRelaunch.evaluate(
+            enabled: SessionManager.shared.config.quietUpdateRelaunch,
+            isAppActive: isActive,
+            hasVisibleNonMiniaturizedWindow: hasVisibleWindow,
+            hasModalWindow: hasModal,
+            hasActiveTransferOrDrag: SessionManager.shared.hasActiveTransferOrDrag
+        )
+        if fired {
+            stopQuietRelaunchTimer()
+            tlog("quiet update relaunch triggered while idle")
+        }
+        return fired
     }
 
     // MARK: Actions
@@ -137,6 +274,25 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
         let comparator = SUStandardVersionComparator.default
         let tips = appcast.items.filter { $0.channel == Channel.tip.rawValue }
         return tips.max { comparator.compareVersion($0.versionString, toVersion: $1.versionString) == .orderedAscending }
+    }
+
+    func updater(
+        _ updater: SPUUpdater,
+        willInstallUpdateOnQuit item: SUAppcastItem,
+        immediateInstallationBlock immediateInstallHandler: @escaping () -> Void
+    ) -> Bool {
+        guard SessionManager.shared.config.quietUpdateRelaunch else {
+            return false
+        }
+        quietRelaunch.stagePendingUpdate(immediateInstallHandler)
+        startQuietRelaunchTimerIfNeeded()
+        evaluateQuietRelaunchIfEligible()
+        return true
+    }
+
+    func updaterWillRelaunchApplication(_ updater: SPUUpdater) {
+        quietRelaunch.clearPendingUpdate()
+        stopQuietRelaunchTimer()
     }
 
     // MARK: SPUStandardUserDriverDelegate

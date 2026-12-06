@@ -40,7 +40,10 @@ pub use keybindings::{
     ConflictKind, KeybindingConflict, MAX_SEQUENCE_STEPS, find_keybinding_conflicts,
     normalize_key_sequence, parse_chord, parse_key_sequence,
 };
-pub use load::set_session_theme;
+pub use load::{
+    MAX_TRUSTED_URL_SCHEMES, is_blocked_url_scheme, normalize_trusted_url_schemes,
+    set_session_theme, validate_trusted_url_scheme,
+};
 #[cfg(test)]
 use migrate::migrate_config;
 pub use migrate::{DEFAULT_CONFIG_TOML, ensure_default_config};
@@ -65,12 +68,12 @@ pub use resume::{
     tokenize_flag_arg, validate_env_pattern,
 };
 pub use schema::{
-    AgentsConfig, AiConfig, AnimationSpeed, ColorConfig, CommandConfig, ConfigError, CursorConfig,
-    CursorShader, CursorStyle, EventHook, FontConfig, HookEvent, OptionAsAlt, Osc52Mode,
-    PaddingExtend, PluginsConfig, ProgramsConfig, PushConfig, QuickTerminalConfig,
-    QuickTerminalPosition, QuickTerminalScreen, QuitBehavior, SecurityConfig, SessionConfig,
-    SshAgent, TabStyle, TailscaleConfig, TerminalConfig, UpdateChannel, UpdatesConfig,
-    WindowConfig, WindowMaterial,
+    AgentsConfig, AiConfig, AnimationSpeed, AppIconVisibility, ColorConfig, CommandConfig,
+    ConfigError, CursorConfig, CursorShader, CursorStyle, CustomUrlSchemesMode, EventHook,
+    FontConfig, HookEvent, OptionAsAlt, Osc52Mode, PaddingExtend, PluginsConfig, ProgramsConfig,
+    PushConfig, QuickTerminalConfig, QuickTerminalPosition, QuickTerminalScreen, QuitBehavior,
+    SecurityConfig, SessionConfig, SshAgent, TabStyle, TailscaleConfig, TerminalConfig,
+    UpdateChannel, UpdatesConfig, WindowConfig, WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
 #[cfg(unix)]

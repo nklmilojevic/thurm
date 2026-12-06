@@ -327,6 +327,59 @@ enum SettingList {
     }
 }
 
+/// Pure validation & normalization helpers for `terminal.trusted_url_schemes` in Settings.
+enum TrustedURLSchemeList {
+    static let maxCount = 256
+    static let maxLength = 64
+
+    static let blockedSchemes: Set<String> = [
+        "javascript", "data", "vbscript", "blob", "about", "file", "applescript", "osascript",
+    ]
+    static let reservedSchemes: Set<String> = ["http", "https"]
+
+    /// Validates `raw` against RFC 3986 scheme syntax (`[a-z][a-z0-9+.-]*`), rejects blocked
+    /// dangerous schemes and `http`/`https`, and returns the lowercase ASCII scheme.
+    static func normalize(_ raw: String) -> String? {
+        var trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasSuffix("://") {
+            trimmed = String(trimmed.dropLast(3))
+        } else if trimmed.hasSuffix(":") {
+            trimmed = String(trimmed.dropLast(1))
+        }
+        let scalars = Array(trimmed.unicodeScalars)
+        guard !scalars.isEmpty, scalars.count <= maxLength else { return nil }
+        guard scalars.allSatisfy({ $0.isASCII }) else { return nil }
+        let first = scalars[0].value
+        let isFirstAlpha = (first >= 0x41 && first <= 0x5A) || (first >= 0x61 && first <= 0x7A)
+        guard isFirstAlpha else { return nil }
+        for s in scalars.dropFirst() {
+            let v = s.value
+            let ok = (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || v == 0x2B || v == 0x2E || v == 0x2D
+            guard ok else { return nil }
+        }
+        let lower = trimmed.lowercased()
+        guard !blockedSchemes.contains(lower), !reservedSchemes.contains(lower) else { return nil }
+        return lower
+    }
+
+    static func adding(_ raw: String, to existing: [String]) -> [String]? {
+        guard let normalized = normalize(raw), existing.count < maxCount else { return nil }
+        var out = existing.compactMap(normalize)
+        if !out.contains(normalized) {
+            out.append(normalized)
+        }
+        return out
+    }
+
+    static func removing(_ scheme: String, from existing: [String]) -> [String] {
+        let lower = scheme.lowercased()
+        return existing.filter { $0.lowercased() != lower }
+    }
+}
+
 /// Search over settings: a query matches when each of its words appears in the setting's label,
 /// key, comment or section (case-insensitively).
 enum SettingsSearch {

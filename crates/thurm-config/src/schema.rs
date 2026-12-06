@@ -193,6 +193,15 @@ pub enum PaddingExtend {
     Always,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AppIconVisibility {
+    #[default]
+    DockOnly,
+    DockAndMenuBar,
+    MenuBarOnly,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct WindowConfig {
@@ -216,6 +225,8 @@ pub struct WindowConfig {
     pub confirm_close: bool,
     /// Quit the app when its last window closes (the daemon and the session keep running).
     pub quit_after_last_window: bool,
+    /// Where Thurm shows its app icon on macOS (`dock_only`, `dock_and_menu_bar`, `menu_bar_only`).
+    pub app_icon_visibility: AppIconVisibility,
     /// Dim unfocused split panes (0 = off, 1 = fully).
     pub unfocused_split_dim: f64,
     /// Outline the focused split pane in the theme's accent color.
@@ -277,6 +288,7 @@ impl Default for WindowConfig {
             rows: 32,
             confirm_close: true,
             quit_after_last_window: false,
+            app_icon_visibility: AppIconVisibility::DockOnly,
             unfocused_split_dim: 0.25,
             active_pane_border: false,
             auto_balance: true,
@@ -407,6 +419,15 @@ impl Default for ColorConfig {
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CustomUrlSchemesMode {
+    #[default]
+    Ask,
+    Always,
+    Never,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum Osc52Mode {
     Disabled,
@@ -453,6 +474,10 @@ pub struct TerminalConfig {
     /// Tab at a shell prompt shows Thurm's completion menu (commands, flags with descriptions,
     /// paths); Tab goes to the shell when there is nothing to offer.
     pub tab_completion: bool,
+    /// Policy for opening custom URL schemes (`vscode://`, `obsidian://`, …) from terminal links.
+    pub custom_url_schemes: CustomUrlSchemesMode,
+    /// Custom URL schemes allowed without prompting even when `custom_url_schemes = "ask"`.
+    pub trusted_url_schemes: Vec<String>,
 }
 
 impl Default for TerminalConfig {
@@ -475,6 +500,8 @@ impl Default for TerminalConfig {
             smooth_scroll: true,
             smooth_resize: true,
             tab_completion: true,
+            custom_url_schemes: CustomUrlSchemesMode::Ask,
+            trusted_url_schemes: Vec::new(),
         }
     }
 }
@@ -763,6 +790,8 @@ pub struct UpdatesConfig {
     pub check_automatically: bool,
     /// Download updates in the background and install them when Thurm quits.
     pub download_automatically: bool,
+    /// Quietly install a downloaded update and relaunch when Thurm is idle in the background.
+    pub quiet_update_relaunch: bool,
 }
 
 impl Default for UpdatesConfig {
@@ -771,6 +800,7 @@ impl Default for UpdatesConfig {
             channel: UpdateChannel::Auto,
             check_automatically: true,
             download_automatically: false,
+            quiet_update_relaunch: false,
         }
     }
 }

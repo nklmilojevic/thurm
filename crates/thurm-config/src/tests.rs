@@ -857,3 +857,137 @@ fn idle_suspend_secs_defaults_validates_and_roundtrips() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn platform_ux_settings_defaults_parse_and_validate() {
+    let defaults = Config::default();
+    assert_eq!(
+        defaults.window.app_icon_visibility,
+        AppIconVisibility::DockOnly
+    );
+    assert_eq!(
+        defaults.terminal.custom_url_schemes,
+        CustomUrlSchemesMode::Ask
+    );
+    assert!(defaults.terminal.trusted_url_schemes.is_empty());
+    assert!(!defaults.updates.quiet_update_relaunch);
+
+    let parsed = Config::parse(
+        r#"
+[window]
+app_icon_visibility = "menu_bar_only"
+
+[terminal]
+custom_url_schemes = "always"
+trusted_url_schemes = ["VSCode", "obsidian", "vscode", "Itms-Apps+1.0-foo"]
+
+[updates]
+quiet_update_relaunch = true
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        parsed.window.app_icon_visibility,
+        AppIconVisibility::MenuBarOnly
+    );
+    assert_eq!(
+        parsed.terminal.custom_url_schemes,
+        CustomUrlSchemesMode::Always
+    );
+    assert_eq!(
+        parsed.terminal.trusted_url_schemes,
+        vec!["vscode", "obsidian", "itms-apps+1.0-foo"]
+    );
+    assert!(parsed.updates.quiet_update_relaunch);
+
+    let vis = Config::parse("[window]\napp_icon_visibility = \"dock_and_menu_bar\"\n").unwrap();
+    assert_eq!(
+        vis.window.app_icon_visibility,
+        AppIconVisibility::DockAndMenuBar
+    );
+
+    // Invalid enum values are rejected.
+    assert!(Config::parse("[window]\napp_icon_visibility = \"hidden\"\n").is_err());
+    assert!(Config::parse("[terminal]\ncustom_url_schemes = \"allow\"\n").is_err());
+
+    // Blocked dangerous schemes, http/https, and invalid RFC 3986 schemes are rejected.
+    for bad in [
+        "javascript",
+        "JavaScript",
+        "data",
+        "vbscript",
+        "blob",
+        "about",
+        "file",
+        "applescript",
+        "osascript",
+        "http",
+        "https",
+        "",
+        "123bad",
+        "bad_scheme",
+        "vscode://",
+        "bad scheme",
+    ] {
+        let toml = format!("[terminal]\ntrusted_url_schemes = [\"{bad}\"]\n");
+        assert!(Config::parse(&toml).is_err(), "expected error for {bad:?}");
+    }
+
+    // Roundtrip through settings overlay.
+    let dir = std::env::temp_dir().join(format!("thurm-platform-ux-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, "").unwrap();
+
+    settings::set_at(
+        &cfg_path,
+        "window.app_icon_visibility",
+        &serde_json::json!("dock_and_menu_bar"),
+    )
+    .unwrap();
+    settings::set_at(
+        &cfg_path,
+        "terminal.custom_url_schemes",
+        &serde_json::json!("never"),
+    )
+    .unwrap();
+    settings::set_at(
+        &cfg_path,
+        "terminal.trusted_url_schemes",
+        &serde_json::json!(["Obsidian", "vscode", "obsidian"]),
+    )
+    .unwrap();
+    settings::set_at(
+        &cfg_path,
+        "updates.quiet_update_relaunch",
+        &serde_json::json!(true),
+    )
+    .unwrap();
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "terminal.trusted_url_schemes",
+            &serde_json::json!(["javascript"]),
+        )
+        .is_err()
+    );
+
+    let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        loaded.window.app_icon_visibility,
+        AppIconVisibility::DockAndMenuBar
+    );
+    assert_eq!(
+        loaded.terminal.custom_url_schemes,
+        CustomUrlSchemesMode::Never
+    );
+    assert_eq!(
+        loaded.terminal.trusted_url_schemes,
+        vec!["obsidian", "vscode"]
+    );
+    assert!(loaded.updates.quiet_update_relaunch);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

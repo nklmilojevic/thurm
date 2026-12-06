@@ -64,6 +64,18 @@ enum OptionAsAlt: String, Sendable {
     case none, left, right, both
 }
 
+/// `config.window.app_icon_visibility`: where Thurm shows its icon on macOS.
+enum AppIconVisibility: String, Sendable {
+    case dockOnly = "dock_only"
+    case dockAndMenuBar = "dock_and_menu_bar"
+    case menuBarOnly = "menu_bar_only"
+}
+
+/// `config.terminal.custom_url_schemes`: policy for opening custom URL schemes from terminal links.
+enum CustomURLSchemesPolicy: String, Sendable {
+    case ask, always, never
+}
+
 /// `config.quick_terminal.position`: the screen edge the quick terminal slides in from.
 enum QuickTerminalPosition: String, Sendable {
     case top, bottom, left, right, center
@@ -225,6 +237,7 @@ final class AppConfig {
     /// `window.tab_style == "sidebar"`: vertical tabs instead of the native tab bar.
     var sidebarTabs = true
     var quitAfterLastWindow = false
+    var appIconVisibility: AppIconVisibility = .dockOnly
     /// `window.blur` > 0: blur what is behind a translucent window.
     var blur = 0
     /// `window.material`: the chrome's backdrop when the window is translucent.
@@ -259,6 +272,8 @@ final class AppConfig {
     var tabCompletion = true
     var selectionCornerRadius: Float = 3.0
     var copyPulse = true
+    var customURLSchemes: CustomURLSchemesPolicy = .ask
+    var trustedURLSchemes: [String] = []
 
     // [session]
     var quitTerminates = false
@@ -295,6 +310,7 @@ final class AppConfig {
     var updateChannel = "auto"
     var checkForUpdates = true
     var downloadUpdates = false
+    var quietUpdateRelaunch = false
 
     // [quick_terminal]
     var quickHotkey = ""
@@ -452,6 +468,9 @@ final class AppConfig {
             blur = min(100, max(0, jsonInt(w["blur"]) ?? blur))
             if let m = jsonString(w["material"]).flatMap(WindowMaterial.init(rawValue:)) { material = m }
             quitAfterLastWindow = jsonBool(w["quit_after_last_window"]) ?? quitAfterLastWindow
+            if let v = jsonString(w["app_icon_visibility"]).flatMap(AppIconVisibility.init(rawValue:)) {
+                appIconVisibility = v
+            }
             sidebarWidth = CGFloat(min(480, max(180, jsonDouble(w["sidebar_width"]) ?? Double(sidebarWidth))))
             sidebarGroupByRepo = jsonBool(w["sidebar_group_by_repo"]) ?? sidebarGroupByRepo
             sidebarAllWorkspaces = jsonBool(w["sidebar_all_workspaces"]) ?? sidebarAllWorkspaces
@@ -493,6 +512,17 @@ final class AppConfig {
             selectionCornerRadius = Float(clamped(term["selection_corner_radius"], 0, 32)
                 ?? Double(selectionCornerRadius))
             copyPulse = jsonBool(term["copy_pulse"]) ?? copyPulse
+            if let policy = jsonString(term["custom_url_schemes"]).flatMap(CustomURLSchemesPolicy.init(rawValue:)) {
+                customURLSchemes = policy
+            }
+            if let trusted = term["trusted_url_schemes"] as? [String] {
+                var seen = Set<String>()
+                trustedURLSchemes = trusted.compactMap { raw in
+                    let normalized = raw.lowercased()
+                    guard seen.insert(normalized).inserted else { return nil }
+                    return normalized
+                }
+            }
         }
         if let session = c["session"] as? [String: Any] {
             quitTerminates = (jsonString(session["quit"]) ?? "detach") == "terminate"
@@ -527,6 +557,7 @@ final class AppConfig {
             updateChannel = jsonString(u["channel"]) ?? updateChannel
             checkForUpdates = jsonBool(u["check_automatically"]) ?? checkForUpdates
             downloadUpdates = jsonBool(u["download_automatically"]) ?? downloadUpdates
+            quietUpdateRelaunch = jsonBool(u["quiet_update_relaunch"]) ?? quietUpdateRelaunch
         }
         if let q = c["quick_terminal"] as? [String: Any] {
             quickHotkey = jsonString(q["hotkey"]) ?? quickHotkey
