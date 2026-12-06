@@ -173,3 +173,90 @@ test("Input clears pendingLinkClick on window pointerup and blur, and preserves 
     else (globalThis as { window?: unknown }).window = prevWin;
   }
 });
+
+test("Input document copy listener does not hijack copies from find bar or other editable inputs", () => {
+  const area = { ...makeTarget(), tagName: "TEXTAREA", isContentEditable: false };
+  const findInput = { tagName: "INPUT", isContentEditable: false };
+  const doc = makeTarget();
+  const win = makeTarget();
+
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  const fakeDoc = {
+    activeElement: findInput as unknown,
+    getElementById: () => area,
+    addEventListener: doc.addEventListener,
+  };
+  (globalThis as { document?: unknown }).document = fakeDoc;
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: win.addEventListener,
+  };
+
+  try {
+    let copyMode = false;
+    let copyModeYankCalls = 0;
+    const client = {
+      selection_text: () => "terminal-selection",
+      copy_mode_key: () => {
+        copyModeYankCalls++;
+        return JSON.stringify({ outcome: "yank", yanked: "copy-mode-yank" });
+      },
+    };
+    const conn = {
+      client,
+      with: <T>(f: (c: typeof client) => T) => f(client),
+    } as unknown as Conn;
+
+    const view = { canvas: makeTarget() } as unknown as PaneView;
+    new Input(conn, {
+      target: () => ({ pane: 1, view }),
+      onActivity: () => {},
+      preedit: () => {},
+      isCopyMode: () => copyMode,
+    });
+
+    // 1. Copy targeting #find-input while terminal has a selection -> not hijacked.
+    let prevented = false;
+    const copiedData: string[] = [];
+    doc.emit("copy", {
+      target: findInput,
+      clipboardData: { setData: (_t: string, v: string) => copiedData.push(v) },
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    expect(prevented).toBe(false);
+    expect(copiedData).toEqual([]);
+
+    // 2. Copy with target=document (no tagName) and activeElement=#find-input while Copy Mode is active -> not hijacked.
+    copyMode = true;
+    doc.emit("copy", {
+      target: fakeDoc,
+      clipboardData: { setData: (_t: string, v: string) => copiedData.push(v) },
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    expect(prevented).toBe(false);
+    expect(copiedData).toEqual([]);
+    expect(copyModeYankCalls).toBe(0);
+
+    // 3. Copy from terminal's own textarea still works as expected.
+    fakeDoc.activeElement = area;
+    doc.emit("copy", {
+      target: area,
+      clipboardData: { setData: (_t: string, v: string) => copiedData.push(v) },
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    expect(prevented).toBe(true);
+    expect(copiedData).toEqual(["copy-mode-yank"]);
+    expect(copyModeYankCalls).toBe(1);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+  }
+});

@@ -537,10 +537,11 @@ impl Session {
         self.pending_attach_chunks.remove(&pane);
         self.pending_subscribe_reqs.retain(|_, &mut p| p != pane);
         self.retained_pending.remove(&pane);
-        if let Some(p) = self.panes.remove(&pane)
+        if let Some(mut p) = self.panes.remove(&pane)
             && self.daemon_delta_attach
             && p.seq.is_some()
         {
+            p.term.exit_copy_mode();
             self.stash_retained(pane, p);
         }
         self.notify(Request::Unsubscribe { pane });
@@ -1723,5 +1724,44 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e.request, Request::Subscribe { pane: 3 }))
         );
+    }
+
+    #[test]
+    fn retained_pane_exits_copy_mode_on_unsubscribe() {
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        attach(&mut s, 1, b"hello world\r\n");
+        s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+            pane: 1,
+            seq: 10,
+            data: Vec::new(),
+        })))
+        .unwrap();
+        assert!(s.copy_mode_enter(1).is_some());
+        assert!(s.copy_mode_state(1).is_some());
+
+        s.unsubscribe(1);
+        sent(&mut s);
+        s.subscribe(1, size());
+        let out = sent(&mut s);
+        assert!(matches!(
+            out[0].request,
+            Request::SubscribeSince {
+                pane: 1,
+                since_seq: 10
+            }
+        ));
+
+        s.receive(&server(&ServerMessage::Event(Event::AttachDelta {
+            pane: 1,
+            seq: 10,
+            data: Vec::new(),
+        })))
+        .unwrap();
+        assert!(s.copy_mode_state(1).is_none());
+        assert!(matches!(
+            s.key(1, "KeyA", "a", 0, KeyAction::Press),
+            KeyResult::Sent
+        ));
     }
 }

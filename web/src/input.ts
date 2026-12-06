@@ -100,6 +100,10 @@ export class Input {
       if (t && text && !this.cb.isCopyMode?.(t.pane)) this.conn.with((c) => c.paste(t.pane, text));
     });
     document.addEventListener("copy", (e) => {
+      const target = e.target as HTMLElement | null;
+      const active = document.activeElement as HTMLElement | null;
+      const el = target && target.tagName ? target : active;
+      if (el && el !== this.area && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable)) return;
       const t = this.cb.target();
       if (!t) return;
       if (this.cb.isCopyMode?.(t.pane)) {

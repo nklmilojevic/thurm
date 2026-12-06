@@ -189,19 +189,22 @@ export class PaneView {
     this.size(meta.cols, meta.rows);
     this.meta = meta;
     const clusters = new Map<number, string>();
+    const clustersByRowNew = new Map<number, Map<number, string>>();
     for (const [row, col, text] of meta.clusters) {
       clusters.set(row * 65536 + col, text);
+      let rowMap = clustersByRowNew.get(row);
+      if (!rowMap) {
+        rowMap = new Map<number, string>();
+        clustersByRowNew.set(row, rowMap);
+      }
+      rowMap.set(col, text);
     }
     let hoveredRowDirty = false;
     meta.dirty.forEach((row, i) => {
       const slice = cells.subarray(i * meta.cols * CELL_WORDS, (i + 1) * meta.cols * CELL_WORDS);
       if (row >= 0 && row < this.rows) {
         this.rowBuffer.set(slice, row * this.cols * CELL_WORDS);
-        const rowClusters = new Map<number, string>();
-        for (const [cr, cc, ct] of meta.clusters) {
-          if (cr === row) rowClusters.set(cc, ct);
-        }
-        this.clustersByRow.set(row, rowClusters);
+        this.clustersByRow.set(row, clustersByRowNew.get(row) ?? new Map());
         if (this.hoveredLink?.row === row) hoveredRowDirty = true;
       }
       this.paintRow(meta, row, slice, clusters);
