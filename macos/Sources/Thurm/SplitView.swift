@@ -444,7 +444,7 @@ final class TabContentView: NSView {
         let controls = titlebarControlsMaxX
         let visible = Set(frames.map(\.0))
         if let hovered = hoveredHeaderPane,
-           !visible.contains(hovered) || isFloating(hovered) || zoomedPane != nil || !allowsHoverHeaders {
+           !visible.contains(hovered) || isFloating(hovered) || !allowsHoverHeaders {
             hoveredHeaderPane = nil
         }
         for (id, view) in views {

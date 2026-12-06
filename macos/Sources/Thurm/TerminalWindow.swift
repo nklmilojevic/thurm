@@ -292,7 +292,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
 
     func updateToolbarHover(for event: NSEvent?) {
         guard toolbarVisibility == .hover else { return }
-        guard let event else {
+        guard let event, isKeyWindow else {
             updateToolbarHover(forWindowPoint: nil, windowHeight: frame.height, inAuxiliaryTitlebarWindow: false)
             return
         }
@@ -328,7 +328,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         removeTitlebarHoverTracking()
         guard toolbarVisibility == .hover, let bar = titlebarView else { return }
         let area = NSTrackingArea(rect: bar.bounds,
-                                  options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+                                  options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect],
                                   owner: self, userInfo: nil)
         bar.addTrackingArea(area)
         titlebarHoverArea = area

@@ -87,7 +87,9 @@ enum TerminalAnchorLayout {
             } else {
                 spanRows = 1
             }
-            maxRow = max(maxRow, min(rows - 1, max(0, startRow) + max(1, spanRows) - 1))
+            let endRow = startRow + max(1, spanRows) - 1
+            guard endRow >= 0 else { continue }
+            maxRow = max(maxRow, min(rows - 1, endRow))
         }
         let lowerBound = max(0, maxRow + 1)
         for r in stride(from: rows - 1, through: lowerBound, by: -1) {
@@ -2902,7 +2904,8 @@ final class TerminalRenderer: MacOSMainActor {
                 cursorRow: Int(prevGrid.info.cursor_row),
                 cellHeight: prevParams.shaper.cellHeight,
                 cells: prevGrid.cells,
-                rowClusters: prevGrid.rowClusters
+                rowClusters: prevGrid.rowClusters,
+                images: prevGrid.images
             ))
             snapshot.swapResizeData(&prevGrid)
             cachedConfig = nil

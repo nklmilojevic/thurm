@@ -25,6 +25,26 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String
     }
     let value: toml_edit::Value = value.parse().map_err(|e| format!("{value:?}: {e}"))?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e| format!("{e}"))?;
+    let seed_notice = match segments.as_slice() {
+        ["notifications", state, _]
+            if matches!(
+                *state,
+                "working" | "waiting" | "blocked" | "finished" | "failed" | "idle"
+            ) && doc.get("notifications").and_then(|n| n.get(*state)).is_none() =>
+        {
+            let notifs = Config::parse(text)?.notifications;
+            let rule = match *state {
+                "working" => notifs.working,
+                "waiting" => notifs.waiting,
+                "blocked" => notifs.blocked,
+                "finished" => notifs.finished,
+                "failed" => notifs.failed,
+                _ => notifs.idle,
+            };
+            Some(rule)
+        }
+        _ => None,
+    };
     let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
     for section in &segments[..segments.len() - 1] {
         table = table
@@ -32,6 +52,24 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String
             .or_insert_with(toml_edit::table)
             .as_table_like_mut()
             .ok_or_else(|| format!("[{section}] is not a table"))?;
+    }
+    if let Some(rule) = seed_notice {
+        table.insert(
+            "tab_indicator",
+            toml_edit::Item::Value(toml_edit::Value::from(rule.tab_indicator)),
+        );
+        table.insert(
+            "notify",
+            toml_edit::Item::Value(toml_edit::Value::from(rule.notify)),
+        );
+        table.insert(
+            "badge",
+            toml_edit::Item::Value(toml_edit::Value::from(rule.badge)),
+        );
+        table.insert(
+            "sound",
+            toml_edit::Item::Value(toml_edit::Value::from(rule.sound)),
+        );
     }
     let name = segments[segments.len() - 1];
     match table.get_mut(name) {
@@ -263,6 +301,10 @@ mod tests {
         assert!(with_setting("[[remote]]\nname = \"box\"\nhost = \"box\"\n", "remote", "\"nope\"").is_err());
         let with_notif = with_setting(&out, "notifications.working.notify", "true").unwrap();
         assert!(Config::parse(&with_notif).unwrap().notifications.working.notify);
+        let with_wait_sound = with_setting("", "notifications.waiting.sound", "\"none\"").unwrap();
+        let wait_cfg = Config::parse(&with_wait_sound).unwrap().notifications.waiting;
+        assert_eq!(wait_cfg.sound, "none");
+        assert!(wait_cfg.notify && wait_cfg.badge && wait_cfg.tab_indicator);
         assert!(with_setting(&out, "notifications.working.bogus", "true").is_err());
 
         let with_agent = with_setting(&out, "ssh_agent", "\"1password\"").unwrap();

@@ -517,11 +517,34 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
             XCTAssertTrue(header.isHoverOverlay)
             XCTAssertEqual(content.views[p1]?.frame.height, 600, "Hover header must not shrink terminal grid")
 
-            // Zooming clears hover header cleanly
+            // Zooming away from p1 without sidebar/tabStrip clears p1's hover header cleanly
             content.zoom(p2, true)
             XCTAssertNil(content.hoveredHeaderPane)
             XCTAssertNil(content.headerForTesting(p1))
             content.zoom(p2, false)
+
+            // With sidebar tabs (`allowsHoverHeaders == true`), hovering a zoomed pane preserves its header across layout passes
+            let prevSidebar = SessionManager.shared.config.sidebarTabs
+            SessionManager.shared.config.sidebarTabs = true
+            defer { SessionManager.shared.config.sidebarTabs = prevSidebar }
+            let hostController = SessionManager.shared.makeController(
+                root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+                focused: p1,
+                zoomed: p1,
+                title: nil,
+                frame: NSRect(x: 100, y: 100, width: 800, height: 600)
+            )
+            defer {
+                hostController.closingWithoutConfirmation = true
+                hostController.window?.close()
+            }
+            hostController.content.layoutPanes()
+            let zoomedRect = try XCTUnwrap(hostController.content.visibleFrames.first { $0.0 == p1 }?.1)
+            hostController.content.updateHeaderHover(at: CGPoint(x: zoomedRect.minX + 40, y: zoomedRect.minY + 4))
+            XCTAssertEqual(hostController.content.hoveredHeaderPane, p1)
+            hostController.content.layoutPanes()
+            XCTAssertEqual(hostController.content.hoveredHeaderPane, p1, "Zoomed pane in sidebar mode must keep hover header")
+            XCTAssertNotNil(hostController.content.headerForTesting(p1))
 
             content.updateHeaderHover(at: CGPoint(x: 40, y: 4))
             XCTAssertEqual(content.hoveredHeaderPane, p1)
@@ -617,6 +640,31 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
         )
         // Last occupied row is image row 6 (0-indexed) -> 7 used rows -> 5 empty top rows
         XCTAssertEqual(offsetWithImage, 5 * shaper.cellHeight)
+
+        // Negative placement.row: fully off-screen above viewport is ignored; partially clipped still contributes
+        let emptyCells = Array(repeating: blankCell, count: cols * rows)
+        var offscreenNeg = thurm_image_placement()
+        offscreenNeg.image = 2
+        offscreenNeg.row = -5
+        offscreenNeg.rows = 3
+        XCTAssertEqual(
+            TerminalAnchorLayout.lastNonEmptyRow(
+                cells: emptyCells, rowClusters: [], cols: cols, rows: rows,
+                images: [offscreenNeg], cellHeight: shaper.cellHeight
+            ),
+            -1
+        )
+        var clippedNeg = thurm_image_placement()
+        clippedNeg.image = 3
+        clippedNeg.row = -2
+        clippedNeg.rows = 5
+        XCTAssertEqual(
+            TerminalAnchorLayout.lastNonEmptyRow(
+                cells: emptyCells, rowClusters: [], cols: cols, rows: rows,
+                images: [clippedNeg], cellHeight: shaper.cellHeight
+            ),
+            2
+        )
 
         // Verify Renderer padding extension under bottom anchor does NOT paint row 0 over empty top band
         let renderer = TerminalRenderer()
