@@ -1630,17 +1630,10 @@ fn random_agent_forward_id() -> Result<String, String> {
 }
 
 /// Validates a remote Unix socket path returned by [`PREPARE_REMOTE_AGENT_SOCKET`], ensuring it
-/// belongs to this forward's random `id` and contains no shell or OpenSSH `-R` metacharacters.
+/// passes the strict OpenSSH `-R` allowlist (no `${VAR}`, `%`, `\`, `..`, or shell chars) and
+/// ends with `/{id}.sock`.
 pub fn validate_remote_agent_socket_path(path: &str, id: &str) -> Result<(), String> {
-    thurm_config::validate_concrete_socket_str(path)?;
-    if path
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, ':' | '\'' | '\\'))
-    {
-        return Err(format!(
-            "remote SSH agent socket path {path:?} contains unsupported characters"
-        ));
-    }
+    crate::ssh::validate_remote_forward_socket(path)?;
     let expected_suffix = format!("/{id}.sock");
     if !path.ends_with(&expected_suffix) {
         return Err(format!(
@@ -1652,15 +1645,7 @@ pub fn validate_remote_agent_socket_path(path: &str, id: &str) -> Result<(), Str
 
 /// Formats `export SSH_AUTH_SOCK='...'` for the validated remote agent socket path.
 pub fn format_ssh_auth_sock_export(remote_socket: &str) -> Result<String, String> {
-    thurm_config::validate_concrete_socket_str(remote_socket)?;
-    if remote_socket
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '\'' | '\\'))
-    {
-        return Err(format!(
-            "remote SSH agent socket path {remote_socket:?} cannot be safely shell-quoted"
-        ));
-    }
+    crate::ssh::validate_remote_forward_socket(remote_socket)?;
     Ok(format!("export SSH_AUTH_SOCK='{remote_socket}'"))
 }
 
@@ -1672,6 +1657,8 @@ pub struct SshAgentForward {
     local_socket: PathBuf,
     remote_socket: String,
     child: Option<std::process::Child>,
+    stderr: Arc<Mutex<String>>,
+    stderr_thread: Option<std::thread::JoinHandle<()>>,
     cleaned: bool,
 }
 
@@ -1684,6 +1671,20 @@ impl SshAgentForward {
         agent: thurm_config::SshAgent,
         custom_socket: &str,
     ) -> Result<Self, String> {
+        Self::start_cancellable(ssh, agent, custom_socket, None)
+    }
+
+    /// Like [`SshAgentForward::start`], aborting startup cleanly when `cancel` becomes `true`.
+    pub fn start_cancellable(
+        ssh: &crate::Ssh,
+        agent: thurm_config::SshAgent,
+        custom_socket: &str,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Self, String> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
         let local_socket =
             thurm_config::resolve_ssh_agent(agent, custom_socket).map_err(|e| e.to_string())?;
         let local_str = local_socket
@@ -1697,14 +1698,20 @@ impl SshAgentForward {
         crate::ssh::prepare_dir().map_err(|e| format!("ssh config: {e}"))?;
         let effective = ssh.effective_config().map_err(|e| e.to_string())?;
         crate::ssh::check_forwards(&effective)?;
+        if is_cancelled() {
+            return Err("cancelled".into());
+        }
 
         let id = random_agent_forward_id()?;
+        let dummy_cancel = AtomicBool::new(false);
+        let cancel_ref = cancel.unwrap_or(&dummy_cancel);
         let out = ssh
-            .run(
+            .run_cancellable(
                 PREPARE_REMOTE_AGENT_SOCKET,
                 &[&id],
                 None,
                 Duration::from_secs(15),
+                cancel_ref,
             )
             .map_err(|e| format!("creating remote SSH agent socket directory: {e}"))?;
         let remote_socket = out
@@ -1715,14 +1722,57 @@ impl SshAgentForward {
             .ok_or_else(|| "remote host did not return an SSH agent socket path".to_owned())?
             .to_owned();
         validate_remote_agent_socket_path(&remote_socket, &id)?;
+        if is_cancelled() {
+            let _ = ssh.run(
+                CLEANUP_REMOTE_AGENT_SOCKET,
+                &[&remote_socket],
+                None,
+                Duration::from_secs(5),
+            );
+            return Err("cancelled".into());
+        }
 
         let mut cmd = ssh.agent_forward_command(&remote_socket, &local_socket)?;
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped());
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("starting ssh agent forward: {e}"))?;
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = ssh.run(
+                    CLEANUP_REMOTE_AGENT_SOCKET,
+                    &[&remote_socket],
+                    None,
+                    Duration::from_secs(5),
+                );
+                return Err(format!("starting ssh agent forward: {e}"));
+            }
+        };
+
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let stderr_thread = if let Some(mut pipe) = child.stderr.take() {
+            let sink = stderr.clone();
+            std::thread::Builder::new()
+                .name("ssh-agent-stderr".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = pipe.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        let mut s = sink.lock();
+                        s.push_str(&String::from_utf8_lossy(&buf[..n]));
+                        if s.len() > 16 * 1024 {
+                            let cut = s.len() - 8 * 1024;
+                            let cut = (cut..s.len()).find(|&i| s.is_char_boundary(i)).unwrap_or(0);
+                            s.drain(..cut);
+                        }
+                    }
+                })
+                .ok()
+        } else {
+            None
+        };
 
         let mut fwd = Self {
             ssh: ssh.clone(),
@@ -1730,26 +1780,43 @@ impl SshAgentForward {
             local_socket,
             remote_socket: remote_socket.clone(),
             child: Some(child),
+            stderr,
+            stderr_thread,
             cleaned: false,
         };
 
         let waiter_ssh = ssh.clone();
         let waiter_sock = remote_socket;
-        let waiter = std::thread::Builder::new()
+        let waiter_cancel = Arc::new(AtomicBool::new(false));
+        let waiter_cancel_bg = waiter_cancel.clone();
+        let waiter = match std::thread::Builder::new()
             .name("ssh-agent-wait".into())
             .spawn(move || {
-                waiter_ssh.run(
+                waiter_ssh.run_cancellable(
                     WAIT_REMOTE_AGENT_SOCKET,
                     &[&waiter_sock],
                     None,
                     Duration::from_secs(15),
+                    &waiter_cancel_bg,
                 )
-            })
-            .map_err(|e| format!("spawning agent socket waiter: {e}"))?;
+            }) {
+            Ok(w) => w,
+            Err(e) => {
+                fwd.cleanup();
+                return Err(format!("spawning agent socket waiter: {e}"));
+            }
+        };
 
         loop {
+            if is_cancelled() {
+                waiter_cancel.store(true, Ordering::Release);
+                let _ = waiter.join();
+                fwd.cleanup();
+                return Err("cancelled".into());
+            }
             if let Err(e) = fwd.check_alive() {
-                drop(waiter);
+                waiter_cancel.store(true, Ordering::Release);
+                let _ = waiter.join();
                 fwd.cleanup();
                 return Err(e);
             }
@@ -1794,11 +1861,11 @@ impl SshAgentForward {
         match child.try_wait() {
             Ok(None) => Ok(()),
             Ok(Some(status)) => {
-                let mut err = String::new();
-                if let Some(mut pipe) = child.stderr.take() {
-                    let _ = pipe.read_to_string(&mut err);
-                }
                 self.child = None;
+                if let Some(t) = self.stderr_thread.take() {
+                    let _ = t.join();
+                }
+                let err = self.stderr.lock().clone();
                 let detail = err.trim();
                 if detail.is_empty() {
                     Err(format!("ssh agent forward exited ({status})"))
@@ -1818,6 +1885,9 @@ impl SshAgentForward {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(t) = self.stderr_thread.take() {
+            let _ = t.join();
         }
         let _ = self.ssh.run(
             CLEANUP_REMOTE_AGENT_SOCKET,
@@ -2878,6 +2948,10 @@ mod tests {
             "/tmp/has'quote/0123456789abcdef.sock",
             "/tmp/has\"quote/0123456789abcdef.sock",
             "/tmp/has\nnewline/0123456789abcdef.sock",
+            "/tmp/${AWS_SECRET_ACCESS_KEY}/0123456789abcdef.sock",
+            "/tmp/100%/0123456789abcdef.sock",
+            "/tmp/a\\b/0123456789abcdef.sock",
+            "/tmp/../0123456789abcdef.sock",
         ] {
             assert!(
                 validate_remote_agent_socket_path(bad, id).is_err(),

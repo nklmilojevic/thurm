@@ -16,6 +16,9 @@ pub fn with_theme(text: &str, spec: &ThemeSpec) -> Result<String, String> {
 /// literal (`"sidebar"`, `240.0`, `true`), keeping comments and formatting. Fails if the
 /// result is not a valid config.
 pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String> {
+    if key == "config_version" {
+        return Err("config_version cannot be changed via with_setting".into());
+    }
     if key.is_empty() || key.starts_with('.') || key.ends_with('.') || key.matches('.').count() > 1 {
         return Err(format!("expected section.key or key, got {key:?}"));
     }
@@ -31,9 +34,12 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String
         ),
         None => (doc.as_table_mut(), key),
     };
-    match table.get_mut(name).and_then(toml_edit::Item::as_value_mut) {
-        // Replace just the value: the key keeps its leading comment, the value its trailing one.
-        Some(existing) => {
+    match table.get_mut(name) {
+        Some(item) => {
+            let Some(existing) = item.as_value_mut() else {
+                return Err(format!("{key:?} is not a scalar setting"));
+            };
+            // Replace just the value: the key keeps its leading comment, the value its trailing one.
             let decor = existing.decor().clone();
             *existing = value;
             *existing.decor_mut() = decor;
@@ -252,6 +258,11 @@ mod tests {
         assert!(with_setting(&out, "window.tab_style", "\"diagonal\"").is_err());
         assert!(with_setting(&out, "window.nope", "1").is_err());
         assert!(with_setting(&out, "tab_style", "1").is_err());
+        assert!(with_setting(&out, "config_version", "1").is_err());
+        assert!(with_setting(&out, "window", "\"not-a-table\"").is_err());
+        assert!(with_setting("[[remote]]\nname = \"box\"\nhost = \"box\"\n", "remote", "\"nope\"").is_err());
+        let with_agent = with_setting(&out, "ssh_agent", "\"1password\"").unwrap();
+        assert_eq!(Config::parse(&with_agent).unwrap().ssh_agent, crate::SshAgent::OnePassword);
         assert_eq!(value_literal("sidebar"), "\"sidebar\"");
         assert_eq!(value_literal("300.0"), "300.0");
         assert_eq!(value_literal("true"), "true");

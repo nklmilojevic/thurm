@@ -518,6 +518,41 @@ final class SshAgentProbeTests: XCTestCase {
         guard case .unsafePermissions = openRes else {
             return XCTFail("Expected unsafePermissions for 0o666 socket in 0o755 dir, got \(openRes)")
         }
+
+        // Empty custom socket reports neutral notConfigured rather than invalid.
+        XCTAssertEqual(
+            SshAgentProbe.probe(agent: .custom, customSocket: "", environment: env),
+            .notConfigured(reason: "Enter a custom SSH agent socket path")
+        )
+
+        // World-writable non-sticky ancestor (0o777) must be rejected even with 0o600 socket.
+        let worldAnc = "\(dir)/world_anc"
+        let privChild = "\(worldAnc)/priv"
+        try FileManager.default.createDirectory(atPath: privChild, withIntermediateDirectories: true)
+        XCTAssertEqual(Darwin.chmod(privChild, 0o700), 0)
+        let nestedSock = "\(privChild)/nested.sock"
+        let fdNested = try bindUnixSocket(at: nestedSock, mode: 0o600)
+        defer { Darwin.close(fdNested) }
+        XCTAssertEqual(Darwin.chmod(worldAnc, 0o777), 0)
+        if case .unsafePermissions = SshAgentProbe.probe(agent: .custom, customSocket: nestedSock, environment: env) {
+        } else {
+            XCTFail("Expected unsafePermissions for 0o777 non-sticky ancestor")
+        }
+        XCTAssertEqual(Darwin.chmod(worldAnc, 0o1777), 0)
+        XCTAssertEqual(
+            SshAgentProbe.probe(agent: .custom, customSocket: nestedSock, environment: env),
+            .available(path: nestedSock)
+        )
+
+        // Symlink loop must fail closed with bounded hops.
+        let loopA = "\(dir)/loop_a"
+        let loopB = "\(dir)/loop_b"
+        XCTAssertEqual(Darwin.symlink(loopB, loopA), 0)
+        XCTAssertEqual(Darwin.symlink(loopA, loopB), 0)
+        if case .unsafePermissions = SshAgentProbe.probe(agent: .custom, customSocket: loopA, environment: env) {
+        } else {
+            XCTFail("Expected unsafePermissions for symlink loop")
+        }
     }
 
     func testCustomPathExpansionAndUnsafeScalarRejection() {
@@ -527,9 +562,13 @@ final class SshAgentProbeTests: XCTestCase {
             .success("/Users/alice/my/agent.sock")
         )
         for bad in [
-            "",
             "relative.sock",
+            "~/",
+            "~//agent.sock",
             "~other/agent.sock",
+            "/tmp/${AWS_SECRET_ACCESS_KEY}/agent.sock",
+            "/tmp/$HOME/agent.sock",
+            "/tmp/back\\slash.sock",
             "/tmp/bad\"quote.sock",
             "/tmp/bad\nline.sock",
             "/tmp/bad\u{0600}scalar.sock",
@@ -544,6 +583,46 @@ final class SshAgentProbeTests: XCTestCase {
         } else {
             XCTFail("Expected 1password candidate")
         }
+        if case .success(let yk) = SshAgentProbe.candidates(for: .yubikeyAgent, customSocket: "", environment: env) {
+            XCTAssertTrue(yk.contains("/run/user/501/yubikey-agent/yubikey-agent.sock"))
+            XCTAssertTrue(yk.contains("/run/user/501/yubikey-agent.sock"))
+        } else {
+            XCTFail("Expected yubikey candidates")
+        }
+        // Non-absolute XDG_RUNTIME_DIR is ignored per XDG spec.
+        let relXdgEnv = SshAgentEnvironment(homeDirectory: "/Users/alice", xdgRuntimeDir: "rel/xdg", sshAuthSock: nil)
+        if case .success(let gpg) = SshAgentProbe.candidates(for: .gpgAgent, customSocket: "", environment: relXdgEnv) {
+            XCTAssertEqual(gpg, ["/Users/alice/.gnupg/S.gpg-agent.ssh"])
+        } else {
+            XCTFail("Expected gpg fallback without relative XDG_RUNTIME_DIR")
+        }
+    }
+
+    @MainActor
+    func testStatusModelCancellationAndRapidSwitchGeneration() async throws {
+        let dir = try makeTempDir("async")
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+        XCTAssertEqual(Darwin.chmod(dir, 0o700), 0)
+        let sock = "\(dir)/agent.sock"
+        let fd = try bindUnixSocket(at: sock, mode: 0o600)
+        defer { Darwin.close(fd) }
+
+        let env = SshAgentEnvironment(homeDirectory: dir, xdgRuntimeDir: nil, sshAuthSock: sock)
+        let model = SshAgentStatusModel()
+
+        // Rapidly switch from a valid system socket to an empty custom socket; final generation wins.
+        model.refresh(agentRaw: "system", customSocket: "", environment: env)
+        model.refresh(agentRaw: "custom", customSocket: "", environment: env)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(model.availability, .notConfigured(reason: "Enter a custom SSH agent socket path"))
+        XCTAssertFalse(model.isChecking)
+
+        // Cancel suppresses in-flight updates.
+        model.refresh(agentRaw: "system", customSocket: "", environment: env)
+        model.cancel()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(model.availability, .notConfigured(reason: "Enter a custom SSH agent socket path"))
+        XCTAssertFalse(model.isChecking)
     }
 
     func testSettingsModelDecodesAndGroupsSshAgentSettings() throws {

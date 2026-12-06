@@ -32,9 +32,16 @@ struct SshAgentEnvironment: Sendable {
 
     static func current() -> SshAgentEnvironment {
         let env = ProcessInfo.processInfo.environment
+        let xdg = env["XDG_RUNTIME_DIR"].flatMap { dir -> String? in
+            guard !dir.isEmpty,
+                  dir.unicodeScalars.starts(with: "/".unicodeScalars),
+                  !SshAgentProbe.containsUnsafeScalar(dir)
+            else { return nil }
+            return dir
+        }
         return SshAgentEnvironment(
             homeDirectory: FileManager.default.homeDirectoryForCurrentUser.path,
-            xdgRuntimeDir: env["XDG_RUNTIME_DIR"].flatMap { $0.isEmpty ? nil : $0 },
+            xdgRuntimeDir: xdg,
             sshAuthSock: env["SSH_AUTH_SOCK"].flatMap { $0.isEmpty ? nil : $0 }
         )
     }
@@ -43,6 +50,7 @@ struct SshAgentEnvironment: Sendable {
 /// Result of probing an SSH agent socket path.
 enum SshAgentAvailability: Equatable, Sendable {
     case available(path: String)
+    case notConfigured(reason: String)
     case notFound(path: String?)
     case unsafePermissions(path: String, reason: String)
     case invalid(reason: String)
@@ -50,6 +58,7 @@ enum SshAgentAvailability: Equatable, Sendable {
     var statusText: String {
         switch self {
         case .available: return "Available"
+        case .notConfigured: return "Not Configured"
         case .notFound: return "Not Found"
         case .unsafePermissions: return "Unsafe Permissions"
         case .invalid: return "Invalid Path"
@@ -60,6 +69,8 @@ enum SshAgentAvailability: Equatable, Sendable {
         switch self {
         case .available(let path):
             return path
+        case .notConfigured(let reason):
+            return reason
         case .notFound(let path):
             return path.map { "Not found at \($0)" } ?? "SSH_AUTH_SOCK is not set"
         case .unsafePermissions(let path, let reason):
@@ -71,6 +82,7 @@ enum SshAgentAvailability: Equatable, Sendable {
 }
 
 enum SshAgentProbeError: Error, Equatable, Sendable {
+    case notConfigured(String)
     case invalid(String)
 }
 
@@ -79,11 +91,12 @@ enum SshAgentProbeError: Error, Equatable, Sendable {
 /// Always run `probe(...)` off `@MainActor` (e.g. via `SshAgentStatusModel`) so Settings UI
 /// never blocks the main thread on filesystem stats.
 enum SshAgentProbe {
-    /// Rejects control, quote, line/paragraph separator, and format scalars using `unicodeScalars`
-    /// so combining/format characters cannot bypass character-level checks.
+    /// Rejects control, quote, `$`, `\`, line/paragraph separator, and format scalars using
+    /// `unicodeScalars` so combining/format characters and OpenSSH variable/escape syntax
+    /// cannot bypass checks.
     static func containsUnsafeScalar(_ value: String) -> Bool {
         for scalar in value.unicodeScalars {
-            if scalar == "\"" {
+            if scalar == "\"" || scalar == "$" || scalar == "\\" {
                 return true
             }
             if scalar.value == 0x2028 || scalar.value == 0x2029 || scalar.value == 0x180E {
@@ -99,10 +112,10 @@ enum SshAgentProbe {
 
     static func expandCustomSocket(_ raw: String, homeDirectory: String) -> Result<String, SshAgentProbeError> {
         if raw.isEmpty {
-            return .failure(.invalid("Custom socket path is empty"))
+            return .failure(.notConfigured("Enter a custom SSH agent socket path"))
         }
         if containsUnsafeScalar(raw) {
-            return .failure(.invalid("Socket path contains unsafe control, quote, or format characters"))
+            return .failure(.invalid("Socket path contains unsafe control, quote, '$', '\\', or format characters"))
         }
         let scalars = raw.unicodeScalars
         let isAbsolute = scalars.starts(with: "/".unicodeScalars)
@@ -115,7 +128,11 @@ enum SshAgentProbe {
         }
         let expanded: String
         if isHomeRelative {
-            let suffix = String(scalars.dropFirst(2))
+            let suffixScalars = scalars.dropFirst(2)
+            if suffixScalars.isEmpty || suffixScalars.first == "/" {
+                return .failure(.invalid("Socket path must not contain leading '/' after ~/"))
+            }
+            let suffix = String(suffixScalars)
             let trimmedHome = homeDirectory.hasSuffix("/") ? String(homeDirectory.dropLast()) : homeDirectory
             expanded = "\(trimmedHome)/\(suffix)"
         } else {
@@ -127,6 +144,14 @@ enum SshAgentProbe {
         return .success(expanded)
     }
 
+    private static func validAbsoluteXdgRuntimeDir(_ xdg: String?) -> String? {
+        guard let xdg, !xdg.isEmpty,
+              xdg.unicodeScalars.starts(with: "/".unicodeScalars),
+              !containsUnsafeScalar(xdg)
+        else { return nil }
+        return xdg.hasSuffix("/") && xdg.count > 1 ? String(xdg.dropLast()) : xdg
+    }
+
     static func candidates(
         for agent: SshAgentKind,
         customSocket: String,
@@ -135,6 +160,7 @@ enum SshAgentProbe {
         let home = environment.homeDirectory.hasSuffix("/")
             ? String(environment.homeDirectory.dropLast())
             : environment.homeDirectory
+        let xdg = validAbsoluteXdgRuntimeDir(environment.xdgRuntimeDir)
         switch agent {
         case .system:
             guard let sock = environment.sshAuthSock, !sock.isEmpty else {
@@ -158,13 +184,14 @@ enum SshAgentProbe {
                 "/opt/homebrew/var/run/yubikey-agent.sock",
                 "/usr/local/var/run/yubikey-agent.sock",
             ]
-            if let xdg = environment.xdgRuntimeDir {
+            if let xdg {
+                out.append("\(xdg)/yubikey-agent/yubikey-agent.sock")
                 out.append("\(xdg)/yubikey-agent.sock")
             }
             return .success(out)
         case .gpgAgent:
             var out: [String] = []
-            if let xdg = environment.xdgRuntimeDir {
+            if let xdg {
                 out.append("\(xdg)/gnupg/S.gpg-agent.ssh")
             }
             out.append("\(home)/.gnupg/S.gpg-agent.ssh")
@@ -174,32 +201,98 @@ enum SshAgentProbe {
         }
     }
 
+    private static func readSymlinkTarget(at path: String) -> String? {
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let len = Darwin.readlink(path, &buf, buf.count - 1)
+        guard len > 0 else { return nil }
+        buf[len] = 0
+        return String(cString: buf)
+    }
+
+    private static func splitComponents(_ path: String) -> [String] {
+        path.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    }
+
+    private static func appendComponent(_ base: String, _ comp: String) -> String {
+        base == "/" ? "/\(comp)" : "\(base)/\(comp)"
+    }
+
+    private static func parentPath(_ path: String) -> String {
+        let parent = (path as NSString).deletingLastPathComponent
+        return parent.isEmpty ? "/" : parent
+    }
+
     static func verifySocket(at path: String) -> SshAgentAvailability {
         if containsUnsafeScalar(path) || !path.unicodeScalars.starts(with: "/".unicodeScalars) {
             return .invalid(reason: "Socket path is invalid")
         }
 
         let euid = Darwin.geteuid()
-        var lstatBuf = stat()
-        if Darwin.lstat(path, &lstatBuf) != 0 {
-            if errno == ENOENT {
-                return .notFound(path: path)
+        let maxSymlinkHops = 32
+        var pending = splitComponents(path)
+        var current = "/"
+        var hops = 0
+
+        while !pending.isEmpty {
+            let comp = pending.removeFirst()
+            if comp == "." {
+                continue
             }
-            return .unsafePermissions(path: path, reason: String(cString: strerror(errno)))
+            if comp == ".." {
+                current = parentPath(current)
+                continue
+            }
+            current = appendComponent(current, comp)
+
+            var lstatBuf = stat()
+            if Darwin.lstat(current, &lstatBuf) != 0 {
+                if errno == ENOENT {
+                    return .notFound(path: path)
+                }
+                return .unsafePermissions(path: current, reason: String(cString: strerror(errno)))
+            }
+
+            if (lstatBuf.st_mode & S_IFMT) == S_IFLNK {
+                if lstatBuf.st_uid != euid && lstatBuf.st_uid != 0 {
+                    return .unsafePermissions(
+                        path: current,
+                        reason: "Symlink is not owned by the current user or root"
+                    )
+                }
+                hops += 1
+                if hops > maxSymlinkHops {
+                    return .unsafePermissions(path: current, reason: "Too many symlink hops")
+                }
+                guard let target = readSymlinkTarget(at: current),
+                      !target.isEmpty,
+                      !containsUnsafeScalar(target)
+                else {
+                    return .invalid(reason: "Symlink target is invalid")
+                }
+                if target.unicodeScalars.starts(with: "/".unicodeScalars) {
+                    current = "/"
+                } else {
+                    current = parentPath(current)
+                }
+                pending = splitComponents(target) + pending
+                continue
+            }
+
+            if !pending.isEmpty {
+                guard (lstatBuf.st_mode & S_IFMT) == S_IFDIR else {
+                    return .unsafePermissions(path: current, reason: "Ancestor path component is not a directory")
+                }
+                let mode = lstatBuf.st_mode & 0o7777
+                if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+                    return .unsafePermissions(
+                        path: current,
+                        reason: "Ancestor directory has world-writable non-sticky permissions (\(String(mode, radix: 8)))"
+                    )
+                }
+            }
         }
 
-        if (lstatBuf.st_mode & S_IFMT) == S_IFLNK && lstatBuf.st_uid != euid {
-            return .unsafePermissions(path: path, reason: "Symlink is not owned by the current user")
-        }
-
-        guard let resolvedPtr = Darwin.realpath(path, nil) else {
-            if errno == ENOENT {
-                return .notFound(path: path)
-            }
-            return .unsafePermissions(path: path, reason: String(cString: strerror(errno)))
-        }
-        defer { Darwin.free(resolvedPtr) }
-        let resolved = String(cString: resolvedPtr)
+        let resolved = current
         if containsUnsafeScalar(resolved) || !resolved.unicodeScalars.starts(with: "/".unicodeScalars) {
             return .invalid(reason: "Resolved socket path is invalid")
         }
@@ -221,10 +314,9 @@ enum SshAgentProbe {
 
         let mode = meta.st_mode & 0o7777
         if (mode & 0o022) != 0 {
-            let parent = (resolved as NSString).deletingLastPathComponent
+            let parent = parentPath(resolved)
             var parentMeta = stat()
-            let parentPrivate = !parent.isEmpty
-                && Darwin.lstat(parent, &parentMeta) == 0
+            let parentPrivate = Darwin.lstat(parent, &parentMeta) == 0
                 && (parentMeta.st_mode & S_IFMT) == S_IFDIR
                 && parentMeta.st_uid == euid
                 && (parentMeta.st_mode & 0o077) == 0
@@ -248,6 +340,8 @@ enum SshAgentProbe {
         switch candidates(for: agent, customSocket: customSocket, environment: environment) {
         case .success(let list):
             candidateList = list
+        case .failure(.notConfigured(let reason)):
+            return .notConfigured(reason: reason)
         case .failure(.invalid(let reason)):
             return .invalid(reason: reason)
         }
@@ -269,6 +363,8 @@ enum SshAgentProbe {
                 return .unsafePermissions(path: path, reason: reason)
             case .invalid(let reason):
                 return .invalid(reason: reason)
+            case .notConfigured(let reason):
+                return .notConfigured(reason: reason)
             }
         }
 
@@ -282,6 +378,14 @@ final class SshAgentStatusModel: ObservableObject {
     @Published private(set) var availability: SshAgentAvailability?
     @Published private(set) var isChecking = false
     private var probeTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+
+    func cancel() {
+        generation &+= 1
+        probeTask?.cancel()
+        probeTask = nil
+        isChecking = false
+    }
 
     func refresh(
         agentRaw: String,
@@ -289,13 +393,15 @@ final class SshAgentStatusModel: ObservableObject {
         environment: SshAgentEnvironment = .current()
     ) {
         probeTask?.cancel()
+        generation &+= 1
+        let expectedGeneration = generation
         guard let agent = SshAgentKind(rawValue: agentRaw) else {
             availability = .invalid(reason: "Unknown SSH agent \(agentRaw)")
             isChecking = false
             return
         }
         isChecking = true
-        probeTask = Task {
+        probeTask = Task { [weak self] in
             let result = await Task.detached(priority: .utility) {
                 SshAgentProbe.probe(
                     agent: agent,
@@ -303,7 +409,7 @@ final class SshAgentStatusModel: ObservableObject {
                     environment: environment
                 )
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let self, self.generation == expectedGeneration else { return }
             self.availability = result
             self.isChecking = false
         }

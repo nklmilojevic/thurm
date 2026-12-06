@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use crate::schema::SshAgent;
 
-/// Returns `true` if `c` is a control, line-separator, invisible format, or double-quote scalar
-/// that must never appear in a configured or resolved SSH agent socket path.
+/// Returns `true` if `c` is a control, line-separator, invisible format, `$`, `\`, or `"` scalar
+/// that must never appear in a configured or resolved SSH agent socket path (preventing OpenSSH
+/// `${ENV_VAR}` expansion, backslash escapes, and option/line injection).
 fn is_unsafe_path_scalar(c: char) -> bool {
     c.is_control()
-        || c == '"'
+        || matches!(c, '"' | '$' | '\\')
         || matches!(
             c,
             '\u{00AD}'
@@ -59,6 +60,13 @@ pub fn validate_ssh_agent_socket_str(path: &str) -> Result<(), String> {
             "ssh_agent_socket {path:?} must point to a socket file, not a root directory"
         ));
     }
+    if let Some(rest) = path.strip_prefix("~/")
+        && rest.starts_with('/')
+    {
+        return Err(format!(
+            "ssh_agent_socket {path:?} must not contain leading '/' after '~/'"
+        ));
+    }
     Ok(())
 }
 
@@ -91,12 +99,14 @@ pub struct SshAgentEnv {
 #[cfg(unix)]
 impl SshAgentEnv {
     /// Reads `HOME`, `XDG_RUNTIME_DIR`, and `SSH_AUTH_SOCK` from the current process environment.
+    /// Non-absolute `XDG_RUNTIME_DIR` values are ignored per the XDG Base Directory spec.
     pub fn from_process() -> Self {
         Self {
             home: dirs::home_dir().or_else(|| std::env::var_os("HOME").map(PathBuf::from)),
             xdg_runtime_dir: std::env::var_os("XDG_RUNTIME_DIR")
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from),
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute()),
             ssh_auth_sock: std::env::var("SSH_AUTH_SOCK")
                 .ok()
                 .filter(|v| !v.is_empty()),
@@ -223,12 +233,13 @@ pub fn ssh_agent_candidates(
                 push_valid(&mut out, PathBuf::from("/opt/homebrew/var/run/yubikey-agent.sock"))?;
                 push_valid(&mut out, PathBuf::from("/usr/local/var/run/yubikey-agent.sock"))?;
             }
-            if let Some(xdg) = &env.xdg_runtime_dir {
+            if let Some(xdg) = env.xdg_runtime_dir.as_ref().filter(|p| p.is_absolute()) {
+                push_valid(&mut out, xdg.join("yubikey-agent/yubikey-agent.sock"))?;
                 push_valid(&mut out, xdg.join("yubikey-agent.sock"))?;
             }
         }
         SshAgent::GpgAgent => {
-            if let Some(xdg) = &env.xdg_runtime_dir {
+            if let Some(xdg) = env.xdg_runtime_dir.as_ref().filter(|p| p.is_absolute()) {
                 push_valid(&mut out, xdg.join("gnupg/S.gpg-agent.ssh"))?;
             }
             if let Some(home) = &env.home {
@@ -242,11 +253,17 @@ pub fn ssh_agent_candidates(
     Ok(out)
 }
 
-/// Verifies that `path` exists, is a Unix domain socket owned by the current effective UID, has no
-/// unsafe characters (even after symlink resolution), and cannot be written/connected by other users.
+/// Verifies that `path` exists, traverses only safe ancestor directories and symlinks owned by
+/// the current user or root, and resolves to a Unix domain socket owned by the current effective
+/// UID with safe permissions.
 #[cfg(unix)]
 pub fn verify_ssh_agent_socket(path: &Path) -> Result<PathBuf, SshAgentError> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::path::Component;
+
+    const MAX_SYMLINK_HOPS: usize = 32;
 
     let raw_str = path.to_str().ok_or_else(|| {
         SshAgentError::InvalidPath("SSH agent socket path is not valid UTF-8".into())
@@ -254,48 +271,125 @@ pub fn verify_ssh_agent_socket(path: &Path) -> Result<PathBuf, SshAgentError> {
     validate_concrete_socket_str(raw_str).map_err(SshAgentError::InvalidPath)?;
 
     let euid = unsafe { libc::geteuid() };
-    let lmeta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SshAgentError::NotFound {
-                candidate: Some(path.to_path_buf()),
-                message: format!("SSH agent socket not found at {}", path.display()),
-            });
+    let mut pending: VecDeque<OsString> = VecDeque::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::CurDir => {}
+            Component::ParentDir => pending.push_back(OsString::from("..")),
+            Component::Normal(s) => pending.push_back(s.to_os_string()),
+            Component::Prefix(_) => {
+                return Err(SshAgentError::InvalidPath(
+                    "SSH agent socket path contains unsupported prefix".into(),
+                ));
+            }
         }
-        Err(e) => {
-            return Err(SshAgentError::Unsafe {
-                path: path.to_path_buf(),
-                reason: format!("cannot inspect socket: {e}"),
-            });
-        }
-    };
-
-    if lmeta.file_type().is_symlink() && lmeta.uid() != euid {
-        return Err(SshAgentError::Unsafe {
-            path: path.to_path_buf(),
-            reason: format!(
-                "symlink is owned by uid {}, expected current uid {euid}",
-                lmeta.uid()
-            ),
-        });
     }
 
-    let resolved = match std::fs::canonicalize(path) {
-        Ok(p) => p,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(SshAgentError::NotFound {
-                candidate: Some(path.to_path_buf()),
-                message: format!("SSH agent socket target not found for {}", path.display()),
-            });
+    let mut cur = PathBuf::from("/");
+    let mut hops = 0usize;
+    while let Some(comp) = pending.pop_front() {
+        if comp == "." {
+            continue;
         }
-        Err(e) => {
-            return Err(SshAgentError::Unsafe {
-                path: path.to_path_buf(),
-                reason: format!("cannot resolve socket path: {e}"),
-            });
+        if comp == ".." {
+            cur.pop();
+            continue;
         }
-    };
+        cur.push(&comp);
+        let lmeta = match std::fs::symlink_metadata(&cur) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SshAgentError::NotFound {
+                    candidate: Some(path.to_path_buf()),
+                    message: format!("SSH agent socket not found at {}", path.display()),
+                });
+            }
+            Err(e) => {
+                return Err(SshAgentError::Unsafe {
+                    path: cur,
+                    reason: format!("cannot inspect path component: {e}"),
+                });
+            }
+        };
 
+        if lmeta.file_type().is_symlink() {
+            // Allow symlinks owned by the current user or root (e.g. macOS /tmp -> private/tmp).
+            if lmeta.uid() != euid && lmeta.uid() != 0 {
+                return Err(SshAgentError::Unsafe {
+                    path: cur,
+                    reason: format!(
+                        "symlink is owned by uid {}, expected current uid {euid} or root",
+                        lmeta.uid()
+                    ),
+                });
+            }
+            hops += 1;
+            if hops > MAX_SYMLINK_HOPS {
+                return Err(SshAgentError::Unsafe {
+                    path: cur,
+                    reason: "too many symlink hops".into(),
+                });
+            }
+            let target = std::fs::read_link(&cur).map_err(|e| SshAgentError::Unsafe {
+                path: cur.clone(),
+                reason: format!("cannot read symlink: {e}"),
+            })?;
+            let target_str = target.to_str().ok_or_else(|| {
+                SshAgentError::InvalidPath("symlink target is not valid UTF-8".into())
+            })?;
+            if target_str.is_empty() || target_str.chars().any(is_unsafe_path_scalar) {
+                return Err(SshAgentError::InvalidPath(
+                    "symlink target contains unsafe characters".into(),
+                ));
+            }
+            let is_abs = target.is_absolute();
+            if is_abs {
+                cur = PathBuf::from("/");
+            } else {
+                cur.pop();
+            }
+            let mut target_comps = Vec::new();
+            for tc in target.components() {
+                match tc {
+                    Component::RootDir | Component::CurDir => {}
+                    Component::ParentDir => target_comps.push(OsString::from("..")),
+                    Component::Normal(s) => target_comps.push(s.to_os_string()),
+                    Component::Prefix(_) => {
+                        return Err(SshAgentError::InvalidPath(
+                            "symlink target contains unsupported prefix".into(),
+                        ));
+                    }
+                }
+            }
+            for tc in target_comps.into_iter().rev() {
+                pending.push_front(tc);
+            }
+            continue;
+        }
+
+        if !pending.is_empty() {
+            if !lmeta.file_type().is_dir() {
+                return Err(SshAgentError::Unsafe {
+                    path: cur,
+                    reason: "ancestor path component is not a directory".into(),
+                });
+            }
+            let mode = lmeta.permissions().mode() & 0o7777;
+            // Reject world-writable ancestor directories lacking the sticky bit (0o1000), while
+            // still permitting sticky shared dirs (/tmp 0o1777) and group-writable dirs (/opt/homebrew/var 0o775).
+            if (mode & 0o002) != 0 && (mode & 0o1000) == 0 {
+                return Err(SshAgentError::Unsafe {
+                    path: cur,
+                    reason: format!(
+                        "ancestor directory has world-writable non-sticky permissions ({mode:04o})"
+                    ),
+                });
+            }
+        }
+    }
+
+    let resolved = cur;
     let resolved_str = resolved.to_str().ok_or_else(|| {
         SshAgentError::InvalidPath("resolved SSH agent socket path is not valid UTF-8".into())
     })?;
@@ -423,8 +517,12 @@ mod tests {
             "../agent.sock",
             "~",
             "~/",
+            "~//agent.sock",
             "/",
             "~other/agent.sock",
+            "/tmp/${AWS_SECRET_ACCESS_KEY}/agent.sock",
+            "/tmp/$HOME/agent.sock",
+            "/tmp/a\\b.sock",
             "/tmp/a\"b.sock",
             "/tmp/a\nb.sock",
             "/tmp/a\rb.sock",
@@ -506,12 +604,26 @@ mod tests {
             assert_eq!(bw, vec![PathBuf::from("/home/alice/.bitwarden-ssh-agent.sock")]);
 
             let yk = ssh_agent_candidates(SshAgent::YubikeyAgent, "", &env).unwrap();
+            assert!(yk.contains(&PathBuf::from("/run/user/1000/yubikey-agent/yubikey-agent.sock")));
             assert!(yk.contains(&PathBuf::from("/run/user/1000/yubikey-agent.sock")));
             #[cfg(target_os = "macos")]
             assert_eq!(
                 yk[0],
                 PathBuf::from("/opt/homebrew/var/run/yubikey-agent.sock")
             );
+
+            // Non-absolute XDG_RUNTIME_DIR must be ignored cleanly per XDG spec.
+            let rel_xdg = SshAgentEnv {
+                home: Some(PathBuf::from("/home/alice")),
+                xdg_runtime_dir: Some(PathBuf::from("relative/runtime")),
+                ssh_auth_sock: None,
+            };
+            assert_eq!(
+                ssh_agent_candidates(SshAgent::GpgAgent, "", &rel_xdg).unwrap(),
+                vec![PathBuf::from("/home/alice/.gnupg/S.gpg-agent.ssh")]
+            );
+            let yk_rel = ssh_agent_candidates(SshAgent::YubikeyAgent, "", &rel_xdg).unwrap();
+            assert!(!yk_rel.iter().any(|p| p.starts_with("relative/runtime")));
 
             assert_eq!(
                 ssh_agent_candidates(SshAgent::GpgAgent, "", &env).unwrap(),
@@ -613,6 +725,34 @@ mod tests {
                 std::os::unix::fs::MetadataExt::uid(&meta),
                 unsafe { libc::getuid() }
             );
+
+            // World-writable non-sticky ancestor directory (0o777) must be rejected even if the
+            // socket inside a child dir is 0o600.
+            let world_anc = root.join("world_anc");
+            let child_priv = world_anc.join("priv");
+            std::fs::create_dir_all(&child_priv).unwrap();
+            std::fs::set_permissions(&child_priv, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let nested_sock = child_priv.join("nested.sock");
+            let _ln = UnixListener::bind(&nested_sock).unwrap();
+            std::fs::set_permissions(&nested_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&world_anc, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert!(matches!(
+                verify_ssh_agent_socket(&nested_sock),
+                Err(SshAgentError::Unsafe { .. })
+            ));
+            // Restoring sticky bit (0o1777) permits traversal just like /tmp.
+            std::fs::set_permissions(&world_anc, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            assert_eq!(verify_ssh_agent_socket(&nested_sock).unwrap(), nested_sock);
+
+            // Symlink loop must fail closed with bounded hops.
+            let loop_a = root.join("loop_a");
+            let loop_b = root.join("loop_b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+            std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+            assert!(matches!(
+                verify_ssh_agent_socket(&loop_a),
+                Err(SshAgentError::Unsafe { .. })
+            ));
 
             let _ = std::fs::remove_dir_all(&root);
         }

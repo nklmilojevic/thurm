@@ -280,6 +280,7 @@ private struct SshAgentRows: View {
             }
         }
         .onAppear { probe.refresh(agentRaw: item.text, customSocket: customSocket) }
+        .onDisappear { probe.cancel() }
         .onChange(of: item.text) { _, newAgent in
             probe.refresh(agentRaw: newAgent, customSocket: customSocket)
         }
@@ -293,7 +294,7 @@ private struct SshAgentRows: View {
         case .available: return .green
         case .notFound: return .orange
         case .unsafePermissions, .invalid: return .red
-        case nil: return .gray
+        case .notConfigured, nil: return .gray
         }
     }
 }

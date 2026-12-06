@@ -210,6 +210,13 @@ pub fn run(
     socket: Option<&str>,
     local_bins: Option<&Path>,
 ) -> Result<Report, SshError> {
+    let agent_check = ssh_agent_check(&ssh.ssh_agent);
+    if agent_check.state == State::Fail {
+        return Ok(Report {
+            plan: Plan::default(),
+            checks: vec![agent_check],
+        });
+    }
     let plan = install::plan(ssh, socket, local_bins)?;
     let probe = parse(&ssh.run(PROBE, &[], None, Duration::from_secs(60))?);
     let mut checks = checks(name, &plan, &probe);
@@ -219,7 +226,7 @@ pub fn run(
         .position(|c| c.id == "daemon")
         .map_or(0, |i| i + 1);
     checks.insert(at, tunnel_check(ssh, &plan, socket));
-    checks.insert(at + 1, ssh_agent_check(&ssh.ssh_agent));
+    checks.insert(at + 1, agent_check);
     Ok(Report { checks, plan })
 }
 
@@ -1364,5 +1371,18 @@ mod tests {
             let kill = c.iter().find(|x| x.id == "kill_user_processes").unwrap();
             assert!(kill.detail.contains(&format!("Have {good} added")));
         }
+    }
+
+    #[test]
+    fn doctor_run_surfaces_missing_custom_ssh_agent_before_dialing_ssh() {
+        let ssh = Ssh::new("never-dialed.invalid")
+            .unwrap()
+            .with_ssh_agent(
+                thurm_config::SshAgent::Custom,
+                "/tmp/nonexistent-thurm-doctor-agent.sock",
+            );
+        let report = run(&ssh, "devbox", None, None).unwrap();
+        assert_eq!(state(&report.checks, "ssh_agent"), State::Fail);
+        assert!(!report.healthy());
     }
 }

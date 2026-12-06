@@ -1187,9 +1187,17 @@ pub fn forward_ssh_agent_cmd(name: &str, json: bool) -> R {
         }
     })?;
     thurm_remote::forward::forwardable(&remote)?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+        signal_hook::flag::register(sig, stop.clone())?;
+    }
     let ep = thurm_remote::wireguard::ssh_endpoint_for_config(&cfg, name)?;
-    let mut fwd =
-        thurm_remote::forward::SshAgentForward::start(&ep.ssh, cfg.ssh_agent, &cfg.ssh_agent_socket)?;
+    let mut fwd = thurm_remote::forward::SshAgentForward::start_cancellable(
+        &ep.ssh,
+        cfg.ssh_agent,
+        &cfg.ssh_agent_socket,
+        Some(&stop),
+    )?;
     let export_cmd = fwd.export_command()?;
     if json {
         println!(
@@ -1212,13 +1220,12 @@ pub fn forward_ssh_agent_cmd(name: &str, json: bool) -> R {
     }
     let _ = std::io::stdout().flush();
 
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
-        signal_hook::flag::register(sig, stop.clone())?;
-    }
     let mut exit_code = ExitCode::SUCCESS;
-    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+    while !stop.load(std::sync::atomic::Ordering::Acquire) {
         if let Err(e) = fwd.check_alive() {
+            if stop.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
             eprintln!("thurm: {e}");
             exit_code = ExitCode::FAILURE;
             break;
