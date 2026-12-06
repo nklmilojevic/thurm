@@ -51,6 +51,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         Integrations.shared.migrateLaunchAgentIfNeeded()
         Notifications.shared.setup()
         SecureInput.shared.restoreUserPreference()
+        HandoffCoordinator.shared.warmLocalHostNames()
         NSApp.servicesProvider = FinderServicesProvider.shared
         FinderServicesProvider.shared.isSessionReady = { [weak self] in
             self?.isAutomationSessionReady ?? SessionManager.shared.sessionReady

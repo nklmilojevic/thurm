@@ -299,6 +299,8 @@ final class PlatformIntegrationsTests: XCTestCase {
         let buildScript = try String(contentsOf: buildScriptURL, encoding: .utf8)
         XCTAssertTrue(buildScript.contains("Resources/Thurm.sdef"))
         XCTAssertTrue(buildScript.contains("Contents/Resources/Thurm.sdef"))
+        XCTAssertTrue(buildScript.contains("THURM_SWIFT_BUILD_SYSTEM:-swiftbuild"))
+        XCTAssertTrue(buildScript.contains("Release/Thurm-p.build"))
         XCTAssertTrue(buildScript.contains("appintentsmetadataprocessor"))
         XCTAssertTrue(buildScript.contains("Metadata.appintents/extract.actionsdata"))
 
@@ -479,14 +481,15 @@ final class PlatformIntegrationsTests: XCTestCase {
         let (bridge, rec) = makeStubBridge()
         ScriptingBridgeHandler.bridge = bridge
 
+        let app = NSApplication.shared
         let delegate = AppDelegate()
-        XCTAssertTrue(delegate.application(NSApp, delegateHandlesKey: "scriptingTerminalWindows"))
-        XCTAssertTrue(delegate.application(NSApp, delegateHandlesKey: "scriptingWorkspaces"))
-        XCTAssertTrue(delegate.application(NSApp, delegateHandlesKey: "scriptingPanes"))
-        XCTAssertTrue(delegate.application(NSApp, delegateHandlesKey: "scriptingRemoteHosts"))
-        XCTAssertTrue(delegate.application(NSApp, delegateHandlesKey: "scriptingActivePane"))
-        XCTAssertTrue(delegate.application(NSApp, delegateHandlesKey: "scriptingCurrentWorkspace"))
-        XCTAssertFalse(delegate.application(NSApp, delegateHandlesKey: "arbitraryPrivateKey"))
+        XCTAssertTrue(delegate.application(app, delegateHandlesKey: "scriptingTerminalWindows"))
+        XCTAssertTrue(delegate.application(app, delegateHandlesKey: "scriptingWorkspaces"))
+        XCTAssertTrue(delegate.application(app, delegateHandlesKey: "scriptingPanes"))
+        XCTAssertTrue(delegate.application(app, delegateHandlesKey: "scriptingRemoteHosts"))
+        XCTAssertTrue(delegate.application(app, delegateHandlesKey: "scriptingActivePane"))
+        XCTAssertTrue(delegate.application(app, delegateHandlesKey: "scriptingCurrentWorkspace"))
+        XCTAssertFalse(delegate.application(app, delegateHandlesKey: "arbitraryPrivateKey"))
 
         XCTAssertEqual(delegate.scriptingTerminalWindows.count, 1)
         XCTAssertEqual(delegate.scriptingTerminalWindows.first?.workspaceName, "Main")
@@ -744,12 +747,13 @@ final class PlatformIntegrationsTests: XCTestCase {
         XCTAssertEqual(delegate.pendingFinderOpens.first?.newWindow, true)
         XCTAssertEqual(delegate.pendingFinderOpens.dropFirst().filter(\.newWindow).count, 0)
 
+        let app = NSApplication.shared
         let act1 = NSUserActivity(activityType: HandoffCoordinator.activityType)
         act1.userInfo = ["host": "local", "pane": NSNumber(value: 1)]
         let act2 = NSUserActivity(activityType: HandoffCoordinator.activityType)
         act2.userInfo = ["host": "devbox", "pane": NSNumber(value: 42)]
-        XCTAssertTrue(delegate.application(NSApp, continue: act1, restorationHandler: { _ in }))
-        XCTAssertTrue(delegate.application(NSApp, continue: act2, restorationHandler: { _ in }))
+        XCTAssertTrue(delegate.application(app, continue: act1, restorationHandler: { _ in }))
+        XCTAssertTrue(delegate.application(app, continue: act2, restorationHandler: { _ in }))
         XCTAssertEqual(delegate.pendingHandoffPayload, HandoffPayload(host: "devbox", pane: 42))
 
         let (drainBridge, drainRec) = makeStubBridge(
@@ -959,5 +963,41 @@ final class PlatformIntegrationsTests: XCTestCase {
         let unknownHost = NSUserActivity(activityType: "com.thurm.view-pane")
         unknownHost.userInfo = ["host": "untrusted.evil", "pane": NSNumber(value: 1)]
         XCTAssertFalse(coordinator.handleIncoming(unknownHost))
+    }
+
+    func testColdLaunchHandoffDefersUntilLocalHostNamesResolves() async throws {
+        let (bridge, rec) = makeStubBridge()
+        var capturedCompletion: (@Sendable (HandoffCoordinator.LocalHostNames) -> Void)?
+        let coordinator = HandoffCoordinator(
+            bridge: bridge,
+            isAppActive: { true },
+            localHostNames: nil,
+            fetchLocalHostNamesAsync: { done in
+                capturedCompletion = done
+            }
+        )
+        defer { coordinator.invalidate() }
+
+        // Incoming iOS -> Mac handoff arrives while cachedLocalHostNames is still nil.
+        let incoming = NSUserActivity(activityType: HandoffCoordinator.activityType)
+        incoming.userInfo = ["host": "Studio MacBook Pro", "pane": NSNumber(value: 1)]
+        XCTAssertTrue(coordinator.handleIncoming(incoming))
+        XCTAssertNotNil(coordinator.pendingIncomingPayload)
+        XCTAssertTrue(rec.focusedPanes.isEmpty)
+
+        // Once the async LocalHostNames fetch resolves, the deferred payload replays and focuses local:1.
+        let complete = try XCTUnwrap(capturedCompletion)
+        complete(HandoffCoordinator.LocalHostNames(
+            localizedName: "Studio MacBook Pro",
+            hostName: "studio-mbp.local"
+        ))
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertNil(coordinator.pendingIncomingPayload)
+        XCTAssertEqual(rec.focusedPanes, [PaneKey(localHost, 1)])
+
+        // Once cachedLocalHostNames is populated, unknown hosts fail closed immediately.
+        let unknown = NSUserActivity(activityType: HandoffCoordinator.activityType)
+        unknown.userInfo = ["host": "untrusted.evil", "pane": NSNumber(value: 1)]
+        XCTAssertFalse(coordinator.handleIncoming(unknown))
     }
 }

@@ -372,7 +372,7 @@ final class Remotes {
             connectFailures[host] = nil
             SessionManager.shared.resetRemoteLayoutState(for: host)
             Core.shared.disconnect(host)
-        HandoffCoordinator.shared.refreshFromSession()
+            HandoffCoordinator.shared.refreshFromSession()
             Core.shared.clearRetained(host: host)
         }
         syncCountdown()
@@ -454,7 +454,7 @@ final class Remotes {
                 connectionLost(host)
             } else if Core.shared.isConnecting(host) {
                 Core.shared.disconnect(host)
-        HandoffCoordinator.shared.refreshFromSession()
+                HandoffCoordinator.shared.refreshFromSession()
             }
         }
         if before?.phase != s.phase, ["needs_attention", "upgrade_needed", "not_installed"].contains(s.phase) {

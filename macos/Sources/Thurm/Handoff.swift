@@ -165,12 +165,17 @@ final class HandoffCoordinator {
     var bridge: AutomationBridge
     var isAppActive: () -> Bool
     private var localHostNamesOverride: (() -> LocalHostNames)?
+    private var fetchLocalHostNamesAsync: (@escaping @Sendable (LocalHostNames) -> Void) -> Void
     private var cachedLocalHostNames: LocalHostNames?
     private var localHostFetchInFlight = false
+    private(set) var pendingIncomingPayload: HandoffPayload?
 
     var isEnabled: Bool = true {
         didSet {
-            if !isEnabled { invalidate() }
+            if !isEnabled {
+                pendingIncomingPayload = nil
+                invalidate()
+            }
         }
     }
 
@@ -179,16 +184,49 @@ final class HandoffCoordinator {
 
     init(
         bridge: AutomationBridge = .shared,
-        isAppActive: @escaping () -> Bool = { NSApp.isActive },
-        localHostNames: (() -> LocalHostNames)? = nil
+        isAppActive: @escaping () -> Bool = { NSApp?.isActive ?? false },
+        localHostNames: (() -> LocalHostNames)? = nil,
+        fetchLocalHostNamesAsync: @escaping (@escaping @Sendable (LocalHostNames) -> Void) -> Void = { done in
+            DispatchQueue.global(qos: .utility).async {
+                let resolved = LocalHostNames(
+                    localizedName: Host.current().localizedName,
+                    hostName: ProcessInfo.processInfo.hostName
+                )
+                done(resolved)
+            }
+        }
     ) {
         self.bridge = bridge
         self.isAppActive = isAppActive
         self.localHostNamesOverride = localHostNames
+        self.fetchLocalHostNamesAsync = fetchLocalHostNamesAsync
     }
 
     nonisolated static func canContinueActivityType(_ type: String) -> Bool {
         type == activityType
+    }
+
+    func warmLocalHostNames() {
+        guard localHostNamesOverride == nil,
+              cachedLocalHostNames == nil,
+              !localHostFetchInFlight
+        else {
+            return
+        }
+        localHostFetchInFlight = true
+        let coordinator = self
+        fetchLocalHostNamesAsync { [weak coordinator] resolved in
+            Task { @MainActor [weak coordinator] in
+                guard let coordinator else { return }
+                coordinator.localHostFetchInFlight = false
+                coordinator.cachedLocalHostNames = resolved
+                if let pending = coordinator.pendingIncomingPayload {
+                    coordinator.pendingIncomingPayload = nil
+                    _ = coordinator.continuePayload(pending)
+                }
+                coordinator.refreshFromSession()
+            }
+        }
     }
 
     private func currentLocalHostNames() -> LocalHostNames {
@@ -198,24 +236,8 @@ final class HandoffCoordinator {
         if let cached = cachedLocalHostNames {
             return cached
         }
-        let fallback = LocalHostNames(localizedName: nil, hostName: ProcessInfo.processInfo.hostName)
-        if !localHostFetchInFlight {
-            localHostFetchInFlight = true
-            let coordinator = self
-            DispatchQueue.global(qos: .utility).async { [weak coordinator] in
-                let resolved = LocalHostNames(
-                    localizedName: Host.current().localizedName,
-                    hostName: ProcessInfo.processInfo.hostName
-                )
-                Task { @MainActor [weak coordinator] in
-                    guard let coordinator else { return }
-                    coordinator.localHostFetchInFlight = false
-                    coordinator.cachedLocalHostNames = resolved
-                    coordinator.refreshFromSession()
-                }
-            }
-        }
-        return fallback
+        warmLocalHostNames()
+        return LocalHostNames(localizedName: nil, hostName: ProcessInfo.processInfo.hostName)
     }
 
     func publishedHostName(for host: HostId) -> String {
@@ -342,7 +364,15 @@ final class HandoffCoordinator {
 
     @discardableResult
     func continuePayload(_ payload: HandoffPayload) -> Bool {
+        guard isEnabled else { return false }
         guard let targetHost = resolveIncomingHost(payload.host) else {
+            // On cold launch before the async localizedName lookup finishes, defer continuation
+            // instead of dropping a valid iOS -> Mac handoff targeting the Mac's localizedName.
+            if localHostNamesOverride == nil, cachedLocalHostNames == nil {
+                pendingIncomingPayload = payload
+                warmLocalHostNames()
+                return true
+            }
             return false
         }
 
