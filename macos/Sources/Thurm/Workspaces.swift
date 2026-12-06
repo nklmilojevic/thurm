@@ -1106,36 +1106,48 @@ extension SessionManager {
                     workspaces.removeAll { $0.id == oldWsID }
                 }
                 let nc = makeController(tabs: [tab], selectedIndex: 0, frame: target.window?.frame)
-                attachAsTab(nc, to: anchor)
                 if select {
+                    attachAsTab(nc, to: anchor)
                     nc.window?.makeKeyAndOrderFront(nil)
                     if let view = tab.content.focusedView {
                         nc.window?.makeFirstResponder(view)
                         view.reportFocus()
                     }
-                } else if let prevSelected {
-                    prevSelected.tabGroup?.selectedWindow = prevSelected
+                } else {
+                    withWorkspaceSwitchBatch {
+                        attachAsTab(nc, to: anchor)
+                        prevSelected?.tabGroup?.selectedWindow = prevSelected
+                    }
                 }
                 for paneId in tab.content.visiblePaneIds {
                     tab.content.views[paneId]?.invalidatePresentedFrame()
                 }
                 nc.updateTitle()
             } else {
-                if let w = src.window {
-                    withWorkspaceSwitchBatch { w.tabGroup?.removeWindow(w) }
-                }
-                if oldSiblings.isEmpty {
-                    workspaces.removeAll { $0.id == oldWsID }
-                }
-                attachAsTab(src, to: anchor)
                 if select {
+                    if let w = src.window {
+                        withWorkspaceSwitchBatch { w.tabGroup?.removeWindow(w) }
+                    }
+                    if oldSiblings.isEmpty {
+                        workspaces.removeAll { $0.id == oldWsID }
+                    }
+                    attachAsTab(src, to: anchor)
                     src.window?.makeKeyAndOrderFront(nil)
                     if let view = src.content.focusedView {
                         src.window?.makeFirstResponder(view)
                         view.reportFocus()
                     }
-                } else if let prevSelected {
-                    prevSelected.tabGroup?.selectedWindow = prevSelected
+                } else {
+                    withWorkspaceSwitchBatch {
+                        if let w = src.window {
+                            w.tabGroup?.removeWindow(w)
+                        }
+                        if oldSiblings.isEmpty {
+                            workspaces.removeAll { $0.id == oldWsID }
+                        }
+                        attachAsTab(src, to: anchor)
+                        prevSelected?.tabGroup?.selectedWindow = prevSelected
+                    }
                 }
                 for paneId in tab.content.visiblePaneIds {
                     tab.content.views[paneId]?.invalidatePresentedFrame()

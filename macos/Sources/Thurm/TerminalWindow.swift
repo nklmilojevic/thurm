@@ -519,14 +519,19 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
                           let c = self.windowController as? TerminalWindowController else { return }
                     SessionManager.shared.nativeTabSelected(c)
                 }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self, !SessionManager.shared.isSwitchingWorkspace,
+                              self.tabGroup?.selectedWindow === self,
+                              let c = self.windowController as? TerminalWindowController else { return }
+                        SessionManager.shared.nativeTabSelected(c)
+                    }
+                }
             }
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
-                    if self.tabGroup?.selectedWindow === self,
-                       let c = self.windowController as? TerminalWindowController {
-                        SessionManager.shared.nativeTabSelected(c)
-                    }
                     SessionManager.shared.refreshSidebars()
                     guard !self.hidesTabBar else { return }
                     self.syncTabBarBackground()

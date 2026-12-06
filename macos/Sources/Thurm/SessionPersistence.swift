@@ -57,9 +57,9 @@ extension SessionManager {
             w.tabs = w.tabs.filter { tab in tab.panes.allSatisfy { !placed.contains($0) } }
             guard !w.tabs.isEmpty else { continue }
             placed.formUnion(w.tabs.flatMap { $0.panes })
-            restoreWindow(w)
+            let restored = restoreWindow(w)
             if frontWindow == nil {
-                frontWindow = regularControllers.last?.window
+                frontWindow = restored
             }
             used.formUnion(w.tabs.flatMap { $0.panes })
         }
@@ -89,7 +89,8 @@ extension SessionManager {
         onSessionReady?()
     }
 
-    private func restoreWindow(_ w: WindowLayout) {
+    @discardableResult
+    func restoreWindow(_ w: WindowLayout) -> NSWindow? {
         var frame: NSRect?
         if let f = w.frame, f.count == 4, f[2] > 50, f[3] > 50 {
             frame = clampToScreens(NSRect(x: f[0], y: f[1], width: f[2], height: f[3]))
@@ -101,7 +102,7 @@ extension SessionManager {
         }
         if config.sidebarTabs {
             let items = w.tabs.map { TabItem(layout: $0) }
-            guard !items.isEmpty else { return }
+            guard !items.isEmpty else { return nil }
             let selectedIndex = min(max(0, w.selectedTab), items.count - 1)
             let c = makeController(tabs: items, selectedIndex: selectedIndex, frame: frame)
             c.workspaceID = ws?.id ?? 0
@@ -110,7 +111,7 @@ extension SessionManager {
             if w.fullscreen, let win = c.window, !win.styleMask.contains(.fullScreen) {
                 win.toggleFullScreen(nil)
             }
-            return
+            return c.window
         }
         var created: [TerminalWindowController] = []
         withWorkspaceSwitchBatch {
@@ -128,7 +129,7 @@ extension SessionManager {
                 created.append(c)
             }
         }
-        guard !created.isEmpty else { return }
+        guard !created.isEmpty else { return nil }
         let selected = created[min(max(0, w.selectedTab), created.count - 1)]
         selected.window?.makeKeyAndOrderFront(nil)
         for c in created { c.updateTitle() }
@@ -136,6 +137,7 @@ extension SessionManager {
         if w.fullscreen, let win = selected.window, !win.styleMask.contains(.fullScreen) {
             win.toggleFullScreen(nil)
         }
+        return selected.window
     }
 
     /// Keeps restored windows on a connected screen.

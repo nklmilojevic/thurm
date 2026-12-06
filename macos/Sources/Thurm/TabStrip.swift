@@ -404,6 +404,7 @@ private final class TabTrack: NSView {
     }
 
     private func sync() {
+        let draggedWindow = drag?.pill.tab?.window
         while pills.count > tabs.count { pills.removeLast().removeFromSuperview() }
         while pills.count < tabs.count {
             let p = TabPill()
@@ -412,7 +413,10 @@ private final class TabTrack: NSView {
         }
         for (p, t) in zip(pills, tabs) { p.tab = t }
         if let d = drag {
-            let stillValid = tabs.count > 1 && pills.contains(where: { $0 === d.pill }) && d.pill.tab?.window != nil
+            let stillValid = tabs.count > 1
+                && pills.contains(where: { $0 === d.pill })
+                && draggedWindow != nil
+                && d.pill.tab?.window === draggedWindow
             if !stillValid {
                 cancelDrag()
                 return

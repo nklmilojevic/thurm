@@ -997,8 +997,12 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func appDidBecomeActive() {
         SecureInput.shared.setAppActive(true)
-        if let active = (NSApp?.keyWindow?.windowController as? TerminalWindowController) ?? currentRegularController,
-           !active.isQuick, !active.isClosed,
+        let active: TerminalWindowController? = if let keyWin = NSApp?.keyWindow {
+            keyWin.windowController as? TerminalWindowController
+        } else {
+            currentRegularController
+        }
+        if let active, !active.isQuick, !active.isClosed,
            !active.selectedTab.keepUnreadUntilFocusLeavesOrInteracted && active.selectedTab.unread {
             active.selectedTab.unread = false
             scheduleLayoutSave()

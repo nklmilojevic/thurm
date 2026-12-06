@@ -625,6 +625,47 @@ final class TabTearOffMuteUnreadTests: XCTestCase {
         XCTAssertEqual(rewritten?.muted, true)
         XCTAssertEqual(rewritten?.unread, true)
     }
+
+    func testNativeMergeAllWindowsPreservesSelectedTabUnreadAcrossRunLoop() {
+        manager.config.sidebarTabs = false
+        let ws1 = manager.makeWorkspace(name: "w1")
+        let ws2 = manager.makeWorkspace(name: "w2")
+        let c1 = manager.makeController(root: .leaf(pane(1)), focused: pane(1), zoomed: nil, title: "one", frame: nil)
+        c1.workspaceID = ws1.id
+        let c2 = manager.makeController(root: .leaf(pane(2)), focused: pane(2), zoomed: nil, title: "two", frame: nil)
+        c2.workspaceID = ws2.id
+
+        c1.selectedTab.unread = true
+        c2.selectedTab.unread = true
+
+        manager.mergeAllWindows(into: c1)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertTrue(c1.window?.tabGroup?.selectedWindow === c1.window)
+        XCTAssertTrue(c1.selectedTab.unread, "async tabSelectionObservation must not clear anchor unread after merge")
+        XCTAssertTrue(c2.selectedTab.unread, "background merged native tab keeps unread")
+    }
+
+    func testNativeRestoreWindowReturnsSelectedTabWindowNotLastTab() throws {
+        manager.config.sidebarTabs = false
+        let ws = manager.makeWorkspace(name: "restore")
+        let layout = WindowLayout(
+            frame: [100, 100, 800, 600],
+            tabs: [
+                TabLayout(title: "first", root: .pane(pane(20)), focused: 20, zoomed: nil),
+                TabLayout(title: "second", root: .pane(pane(21)), focused: 21, zoomed: nil),
+            ],
+            selectedTab: 0,
+            fullscreen: false,
+            workspace: ws.id
+        )
+        let restored = try XCTUnwrap(manager.restoreWindow(layout))
+        let first = try XCTUnwrap(manager.regularControllers.first?.window)
+        let last = try XCTUnwrap(manager.regularControllers.last?.window)
+        XCTAssertTrue(restored === first, "restoreWindow must return selected tab window, not last tab")
+        XCTAssertFalse(restored === last)
+        XCTAssertTrue(restored.tabGroup?.selectedWindow === restored)
+    }
 }
 
 private extension TabLayout {
