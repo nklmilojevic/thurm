@@ -269,6 +269,7 @@ struct ShortcutRecorder: View {
     var onCancel: (() -> Void)? = nil
 
     @StateObject private var coordinator = RecorderMonitorCoordinator()
+    @Environment(\.settingsTheme) private var theme
 
     private var conflicts: [KeybindingConflict] {
         coordinator.session.conflicts(forAction: actionName, originalSpec: currentSpec, in: entries)
@@ -281,7 +282,7 @@ struct ShortcutRecorder: View {
                 if let msg = coordinator.session.validationMessage {
                     Text(msg)
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(theme.warning)
                 }
                 if !conflicts.isEmpty {
                     conflictAlert
@@ -309,18 +310,19 @@ struct ShortcutRecorder: View {
         } label: {
             HStack(spacing: 4) {
                 if currentSpec.isEmpty {
-                    Text("Record…")
-                        .foregroundStyle(.secondary)
+                    Text("Record\u{2026}")
+                        .foregroundStyle(theme.secondaryText)
                 } else {
                     SequencePillsView(steps: KeySequenceParser.parse(currentSpec) ?? [], rawFallback: currentSpec)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .foregroundStyle(theme.primaryText)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(theme.controlFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.5)
+                    .strokeBorder(theme.inputBorder, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -331,44 +333,45 @@ struct ShortcutRecorder: View {
         HStack(spacing: 6) {
             HStack(spacing: 4) {
                 if coordinator.session.steps.isEmpty {
-                    Text("Press shortcut…")
+                    Text("Press shortcut\u{2026}")
                         .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryText)
                 } else {
                     SequencePillsView(steps: coordinator.session.steps, rawFallback: "")
                     if coordinator.session.awaitingNextStep {
-                        Text("› …")
+                        Text("\u{203A} \u{2026}")
                             .font(.system(.callout, design: .monospaced).weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(theme.accent)
                     }
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(Color.accentColor.opacity(0.1), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .foregroundStyle(theme.primaryText)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(theme.accentSoft, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(Color.accentColor, lineWidth: 1)
+                    .strokeBorder(theme.accent, lineWidth: 1)
             )
 
             if coordinator.session.canAddStep {
                 Button("+ Add step") {
                     coordinator.session.addStep()
                 }
-                .controlSize(.small)
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                 .help("Append another chord step (up to \(KeySequenceParser.maxSteps))")
             }
 
             Button("Clear") {
                 coordinator.session.clear()
             }
-            .controlSize(.small)
+            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             .help("Clear shortcut (or press Delete)")
 
             Button("Cancel") {
                 coordinator.cancel { onCancel?() }
             }
-            .controlSize(.small)
+            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             .help("Cancel recording (or press Esc)")
 
             Button(conflicts.isEmpty ? "Save" : "Overwrite") {
@@ -376,9 +379,7 @@ struct ShortcutRecorder: View {
                 let saved = coordinator.session.finish()
                 onSave(saved)
             }
-            .controlSize(.small)
-            .buttonStyle(.borderedProminent)
-            .tint(conflicts.isEmpty ? .accentColor : .orange)
+            .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
             .disabled(coordinator.session.steps.isEmpty && currentSpec.isEmpty)
         }
     }
@@ -387,21 +388,22 @@ struct ShortcutRecorder: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(theme.warningOnSoft)
                     .font(.caption)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Shortcut Conflict")
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(theme.primaryText)
                     ForEach(conflicts) { conflict in
                         Text(conflict.message)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.secondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if conflicts.contains(where: { $0.firstLayer == .lua || $0.secondLayer == .lua }) {
                         Text("Note: Lua bindings take precedence over settings.toml at runtime.")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(theme.warningOnSoft)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -411,19 +413,18 @@ struct ShortcutRecorder: View {
                     let saved = coordinator.session.finish()
                     onSave(saved)
                 }
-                .controlSize(.mini)
-                .tint(.orange)
+                .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
                 Button("Cancel") {
                     coordinator.cancel { onCancel?() }
                 }
-                .controlSize(.mini)
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             }
         }
         .padding(8)
-        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(theme.warningSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.75)
+                .strokeBorder(theme.warning.opacity(0.35), lineWidth: 1)
         )
     }
 }
@@ -431,21 +432,24 @@ struct ShortcutRecorder: View {
 private struct SequencePillsView: View {
     let steps: [KeyChord]
     let rawFallback: String
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         if steps.isEmpty {
             Text(rawFallback)
                 .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(theme.primaryText)
         } else {
             HStack(spacing: 3) {
                 ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
                     if idx > 0 {
-                        Text("›")
+                        Text("\u{203A}")
                             .font(.caption.weight(.bold))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.secondaryText)
                     }
                     Text(step.displayString)
                         .font(.system(.callout, design: .monospaced).weight(.medium))
+                        .foregroundStyle(theme.primaryText)
                 }
             }
         }
@@ -455,12 +459,21 @@ private struct SequencePillsView: View {
 private struct SourceBadge: View {
     let layer: KeybindingLayer
     let detail: String
+    @Environment(\.settingsTheme) private var theme
 
-    private var tint: Color {
+    private var foreground: Color {
         switch layer {
-        case .default: return .secondary
-        case .config: return .blue
-        case .lua: return .purple
+        case .default: return theme.secondaryText
+        case .config: return theme.infoOnSoft
+        case .lua: return theme.accentOnSoft
+        }
+    }
+
+    private var background: Color {
+        switch layer {
+        case .default: return theme.controlFill
+        case .config: return theme.infoSoft
+        case .lua: return theme.accentSoft
         }
     }
 
@@ -469,8 +482,8 @@ private struct SourceBadge: View {
             .font(.caption2.weight(.semibold))
             .padding(.horizontal, 6)
             .padding(.vertical, 1.5)
-            .foregroundStyle(tint)
-            .background(tint.opacity(0.14), in: Capsule())
+            .foregroundStyle(foreground)
+            .background(background, in: Capsule())
             .help(detail)
     }
 }
@@ -489,6 +502,7 @@ struct KeybindingsRows: View {
 
     let item: SettingItem
     @ObservedObject var store: SettingsStore
+    @Environment(\.settingsTheme) private var theme
 
     @State private var searchText = ""
     @State private var filter: Filter = .all
@@ -541,14 +555,14 @@ struct KeybindingsRows: View {
 
     var body: some View {
         let built = catalog
-        VStack(alignment: .leading, spacing: 10) {
+        let entries = filteredEntries
+        VStack(alignment: .leading, spacing: 12) {
             if !built.conflicts.isEmpty {
                 conflictBanner(built.conflicts)
             }
 
             HStack(spacing: 8) {
-                TextField("Filter actions or shortcuts…", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
+                ThemedInputField(placeholder: "Filter actions or shortcuts\u{2026}", text: $searchText)
                 Picker("", selection: $filter) {
                     ForEach(Filter.allCases) { f in
                         Text(f.rawValue).tag(f)
@@ -559,7 +573,7 @@ struct KeybindingsRows: View {
                 Button("+ Add Sequence") {
                     addingCustom.toggle()
                 }
-                .controlSize(.small)
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             }
 
             if addingCustom {
@@ -569,26 +583,31 @@ struct KeybindingsRows: View {
             if let copiedBanner {
                 Text(copiedBanner)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.success)
             }
 
-            ForEach(filteredEntries) { entry in
-                KeybindingEntryRow(
-                    entry: entry,
-                    allEntries: built.entries,
-                    overlayMap: overlayMap,
-                    onSave: { newSpec in save(entry: entry, newSpec: newSpec) },
-                    onReset: { reset(entry: entry) },
-                    onCopyTOML: { copy(entry.tomlSnippet, label: "Copied TOML binding") },
-                    onCopyLua: { copy(entry.luaSnippet, label: "Copied Lua binding") }
-                )
+            VStack(spacing: 0) {
+                ForEach(Array(entries.enumerated()), id: \.element.id) { idx, entry in
+                    KeybindingEntryRow(
+                        entry: entry,
+                        allEntries: built.entries,
+                        overlayMap: overlayMap,
+                        onSave: { newSpec in save(entry: entry, newSpec: newSpec) },
+                        onReset: { reset(entry: entry) },
+                        onCopyTOML: { copy(entry.tomlSnippet, label: "Copied TOML binding") },
+                        onCopyLua: { copy(entry.luaSnippet, label: "Copied Lua binding") }
+                    )
+                    if idx + 1 < entries.count {
+                        ThemedHairline()
+                    }
+                }
             }
 
             if !modes.isEmpty {
-                Divider()
-                    .padding(.vertical, 4)
+                ThemedHairline()
                 Text("Modal Keymaps (Lua)")
                     .font(.headline)
+                    .foregroundStyle(theme.primaryText)
                 ForEach(modes, id: \.name) { mode in
                     ModalMapSummaryRow(mode: mode) { snippet in
                         copy(snippet, label: "Copied Lua mode snippet")
@@ -601,10 +620,10 @@ struct KeybindingsRows: View {
                 Button(item.source == .file ? "Open config.toml\u{2026}" : "Edit in settings.toml\u{2026}") {
                     store.editTable(item)
                 }
-                .controlSize(.small)
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 2)
     }
 
     private func conflictBanner(_ conflicts: [KeybindingConflict]) -> some View {
@@ -612,19 +631,19 @@ struct KeybindingsRows: View {
             Label("\(conflicts.count) Keybinding \(conflicts.count == 1 ? "Conflict" : "Conflicts") Detected",
                   systemImage: "exclamationmark.triangle.fill")
                 .font(.callout.weight(.semibold))
-                .foregroundStyle(.orange)
+                .foregroundStyle(theme.warningOnSoft)
             ForEach(conflicts.prefix(4)) { c in
                 Text(c.message)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(theme.warningSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(Color.orange.opacity(0.3), lineWidth: 0.75)
+                .strokeBorder(theme.warning.opacity(0.35), lineWidth: 1)
         )
     }
 
@@ -634,8 +653,8 @@ struct KeybindingsRows: View {
             HStack(spacing: 8) {
                 Text("Action")
                     .font(.callout.weight(.medium))
-                TextField("e.g. new_tab or mode:resize", text: $newActionName)
-                    .textFieldStyle(.roundedBorder)
+                    .foregroundStyle(theme.primaryText)
+                ThemedInputField(placeholder: "e.g. new_tab or mode:resize", text: $newActionName)
                 if !actionChoices.isEmpty {
                     Menu("Pick") {
                         ForEach(Array(Set(actionChoices)).sorted(), id: \.self) { name in
@@ -651,6 +670,7 @@ struct KeybindingsRows: View {
             HStack {
                 Text("Sequence")
                     .font(.callout.weight(.medium))
+                    .foregroundStyle(theme.primaryText)
                 Spacer()
                 ShortcutRecorder(
                     actionName: newActionName,
@@ -670,7 +690,11 @@ struct KeybindingsRows: View {
             }
         }
         .padding(10)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(theme.controlFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.cardBorder, lineWidth: 1)
+        )
     }
 
     private func save(entry: KeybindingCatalogEntry, newSpec: String) {
@@ -716,6 +740,7 @@ private struct KeybindingEntryRow: View {
     let onReset: () -> Void
     let onCopyTOML: () -> Void
     let onCopyLua: () -> Void
+    @Environment(\.settingsTheme) private var theme
 
     private var hasOverlayOverride: Bool {
         entry.overlaySpec != nil
@@ -727,16 +752,17 @@ private struct KeybindingEntryRow: View {
                 HStack(spacing: 6) {
                     Text(entry.actionTitle)
                         .font(.body)
+                        .foregroundStyle(theme.primaryText)
                     SourceBadge(layer: entry.layer, detail: entry.sourceDetail)
                     if let prev = entry.overridesDefault {
                         Text("overrides Default (\(prev))")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(theme.secondaryText)
                     }
                 }
-                Text("\(entry.category) · \(entry.actionName)")
+                Text("\(entry.category) \u{00B7} \(entry.actionName)")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
             }
             Spacer(minLength: 8)
             HStack(spacing: 6) {
@@ -753,44 +779,48 @@ private struct KeybindingEntryRow: View {
                         .disabled(entry.luaSnippet.isEmpty)
                 } label: {
                     Image(systemName: "ellipsis.circle")
+                        .foregroundStyle(theme.secondaryText)
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
                 if hasOverlayOverride {
                     Button(action: onReset) {
                         Image(systemName: "arrow.uturn.backward")
+                            .foregroundStyle(theme.secondaryText)
                     }
                     .buttonStyle(.borderless)
                     .help("Reset this keybinding override in settings.toml")
                 }
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 8)
     }
 }
 
 private struct ModalMapSummaryRow: View {
     let mode: KeyModalMap
     let onCopyLua: (String) -> Void
+    @Environment(\.settingsTheme) private var theme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Text(mode.displayTitle)
                     .font(.callout.weight(.semibold))
+                    .foregroundStyle(theme.primaryText)
                 Text(mode.sticky ? "Sticky" : "One-shot")
                     .font(.caption2.weight(.medium))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 1)
-                    .background(Color.purple.opacity(0.14), in: Capsule())
-                    .foregroundStyle(.purple)
+                    .background(theme.accentSoft, in: Capsule())
+                    .foregroundStyle(theme.accentOnSoft)
                 Text(mode.exclusive ? "Exclusive" : "Passthrough")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
                 if let ms = mode.timeoutMs {
                     Text("\(ms) ms")
                         .font(.caption2)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryText)
                 }
                 Spacer()
                 Button("Copy as Lua") {
@@ -803,15 +833,19 @@ private struct ModalMapSummaryRow: View {
                     let snippet = "thurm.mode(\"\(modeName)\", {\n  sticky = \(mode.sticky),\n  exclusive = \(mode.exclusive),\n  bindings = {\n\(entries)\n  }\n})"
                     onCopyLua(snippet)
                 }
-                .controlSize(.mini)
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             }
             if !mode.bindings.isEmpty {
-                Text(mode.bindings.map { "\(KeySequenceParser.displaySpec($0.rawSpec)) → \($0.title)" }.joined(separator: "  ·  "))
+                Text(mode.bindings.map { "\(KeySequenceParser.displaySpec($0.rawSpec)) \u{2192} \($0.title)" }.joined(separator: "  \u{00B7}  "))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
             }
         }
-        .padding(8)
-        .background(Color.primary.opacity(0.03), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(10)
+        .background(theme.controlFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.cardBorder, lineWidth: 1)
+        )
     }
 }

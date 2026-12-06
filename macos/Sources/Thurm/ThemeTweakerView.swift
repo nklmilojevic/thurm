@@ -252,6 +252,7 @@ struct ThemeTweakerView: View {
     let availableThemes: [ThemeChoice]
     let onSelectBaseThemeName: (String) -> Theme?
     let onDismiss: () -> Void
+    @Environment(\.settingsTheme) private var theme
 
     init(
         model: ThemeTweakerModel,
@@ -279,12 +280,14 @@ struct ThemeTweakerView: View {
             if let errorMessage = model.errorMessage {
                 Text(errorMessage)
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(theme.danger)
             }
             footerBar
         }
         .padding(18)
-        .frame(minWidth: 520, minHeight: 500)
+        .frame(minWidth: 540, minHeight: 520)
+        .background(theme.windowBackground)
+        .foregroundStyle(theme.primaryText)
         .onDisappear {
             model.cancelIfNeeded()
         }
@@ -295,53 +298,58 @@ struct ThemeTweakerView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Customize Theme")
                     .font(.title2.weight(.semibold))
+                    .foregroundStyle(theme.primaryText)
                 Text("Live changes preview across open panes without writing to disk until saved.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
             }
             Spacer()
             if !availableThemes.isEmpty {
                 let currentBaseName = model.baseTheme.name
-                Picker("Base", selection: Binding(
-                    get: { currentBaseName },
-                    set: { newName in
+                ThemePickerButton(
+                    currentName: currentBaseName,
+                    choices: availableThemes,
+                    onSelect: { newName in
                         guard newName != model.baseTheme.name else { return }
                         if let loaded = onSelectBaseThemeName(newName) {
                             model.loadBaseTheme(loaded)
                         }
-                    }
-                )) {
-                    if !availableThemes.contains(where: { $0.name == currentBaseName }) {
-                        Text(currentBaseName).tag(currentBaseName)
-                    }
-                    ForEach(availableThemes, id: \.name) { entry in
-                        Text(entry.name).tag(entry.name)
-                    }
-                }
-                .frame(width: 210)
+                    },
+                    minWidth: 190
+                )
             }
         }
     }
 
     private var coreColorsSection: some View {
-        GroupBox("Core Colors") {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
-                ForEach(ThemeColorSlot.coreSlots) { slot in
-                    slotRow(slot)
+        VStack(alignment: .leading, spacing: 10) {
+            Text("CORE COLORS")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.secondaryText)
+                .padding(.horizontal, 4)
+            SettingsCard(padding: 12) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+                    ForEach(ThemeColorSlot.coreSlots) { slot in
+                        slotRow(slot)
+                    }
                 }
             }
-            .padding(6)
         }
     }
 
     private var ansiPaletteSection: some View {
-        GroupBox("ANSI Palette (0–15)") {
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                ForEach(0..<16, id: \.self) { idx in
-                    slotRow(.ansi(idx))
+        VStack(alignment: .leading, spacing: 10) {
+            Text("ANSI PALETTE (0\u{2013}15)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(theme.secondaryText)
+                .padding(.horizontal, 4)
+            SettingsCard(padding: 12) {
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(0..<16, id: \.self) { idx in
+                        slotRow(.ansi(idx))
+                    }
                 }
             }
-            .padding(6)
         }
     }
 
@@ -352,73 +360,92 @@ struct ThemeTweakerView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(slot.label)
                     .font(.callout)
+                    .foregroundStyle(theme.primaryText)
                     .lineLimit(1)
                 Text(model.hex(for: slot))
                     .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryText)
             }
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
-        .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(theme.controlFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(theme.cardBorder, lineWidth: 0.75)
+        )
     }
 
     private var footerBar: some View {
         HStack(spacing: 10) {
             Button("Undo") { model.undo() }
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                 .disabled(!model.canUndo)
             Button("Reset to Base") { model.resetToBase() }
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                 .disabled(!model.canReset)
             Spacer()
-            TextField("Custom theme name", text: $model.customName)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 170)
-                .onSubmit {
+            ThemedInputField(
+                placeholder: "Custom theme name",
+                text: $model.customName,
+                width: 170,
+                onSubmitAction: {
                     if model.saveCustomTheme() {
                         onDismiss()
                     }
                 }
+            )
             Button("Cancel") {
                 model.cancelIfNeeded()
                 onDismiss()
             }
+            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
             .keyboardShortcut(.cancelAction)
             Button("Save as Custom Theme") {
                 if model.saveCustomTheme() {
                     onDismiss()
                 }
             }
+            .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
             .keyboardShortcut(.defaultAction)
-            .buttonStyle(.borderedProminent)
         }
     }
 
     private func binding(for slot: ThemeColorSlot) -> Binding<Color> {
-        Binding(
-            get: { colorFromHex(model.rgb(for: slot)) },
+        let displayP3 = theme.displayP3
+        return Binding(
+            get: { Self.colorFromHex(model.rgb(for: slot), displayP3: displayP3) },
             set: { newColor in
-                guard let srgb = NSColor(newColor).usingColorSpace(.sRGB) else { return }
-                let r = UInt32(max(0, min(255, round(srgb.redComponent * 255))))
-                let g = UInt32(max(0, min(255, round(srgb.greenComponent * 255))))
-                let b = UInt32(max(0, min(255, round(srgb.blueComponent * 255))))
-                model.setRGB((r << 16) | (g << 8) | b, for: slot)
+                guard let rgb = Self.rgbFromColor(newColor, displayP3: displayP3) else { return }
+                model.setRGB(rgb, for: slot)
             }
         )
     }
 
-    private func colorFromHex(_ rgb: UInt32) -> Color {
+    static func colorFromHex(_ rgb: UInt32, displayP3: Bool) -> Color {
         Color(
+            displayP3 ? .displayP3 : .sRGB,
             red: Double((rgb >> 16) & 0xFF) / 255.0,
             green: Double((rgb >> 8) & 0xFF) / 255.0,
             blue: Double(rgb & 0xFF) / 255.0
         )
+    }
+
+    static func rgbFromColor(_ color: Color, displayP3: Bool) -> UInt32? {
+        let space: NSColorSpace = displayP3 ? .displayP3 : .sRGB
+        guard let converted = NSColor(color).usingColorSpace(space) else { return nil }
+        let r = UInt32(max(0, min(255, round(converted.redComponent * 255))))
+        let g = UInt32(max(0, min(255, round(converted.greenComponent * 255))))
+        let b = UInt32(max(0, min(255, round(converted.blueComponent * 255))))
+        return (r << 16) | (g << 8) | b
     }
 }
 
 /// Compact live terminal sample card reflecting draft background, foreground, cursor, selection, and ANSI swatches.
 private struct ThemePreviewSample: View {
     let theme: Theme
+    @Environment(\.settingsTheme) private var settingsTheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -449,15 +476,16 @@ private struct ThemePreviewSample: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(color(theme.background), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(color(theme.background), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.primary.opacity(0.18), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(settingsTheme.cardBorder, lineWidth: 1)
         )
     }
 
     private func color(_ rgb: UInt32) -> Color {
         Color(
+            settingsTheme.displayP3 ? .displayP3 : .sRGB,
             red: Double((rgb >> 16) & 0xFF) / 255.0,
             green: Double((rgb >> 8) & 0xFF) / 255.0,
             blue: Double(rgb & 0xFF) / 255.0
@@ -471,6 +499,27 @@ private struct ThemePreviewSample: View {
     }
 }
 
+/// Observes `SettingsThemeBox` so `ThemeTweakerView` updates live when the active theme changes.
+@MainActor
+private struct ThemeTweakerRootView: View {
+    @ObservedObject var themeBox: SettingsThemeBox
+    let model: ThemeTweakerModel
+    let availableThemes: [ThemeChoice]
+    let onSelectBaseThemeName: (String) -> Theme?
+    let onDismiss: () -> Void
+
+    var body: some View {
+        ThemeTweakerView(
+            model: model,
+            availableThemes: availableThemes,
+            onSelectBaseThemeName: onSelectBaseThemeName,
+            onDismiss: onDismiss
+        )
+        .environment(\.settingsTheme, themeBox.theme)
+        .preferredColorScheme(themeBox.theme.colorScheme)
+    }
+}
+
 /// Hosts the live Theme Tweaker in a dedicated floating/standard window without persisting until Save.
 @MainActor
 final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
@@ -478,13 +527,24 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
 
     private var window: NSWindow?
     private var activeModel: ThemeTweakerModel?
+    private let themeBox = SettingsThemeBox(theme: SettingsTheme.from(theme: .fallback))
+
+    func applyTheme(_ theme: Theme, displayP3: Bool = false) {
+        let resolved = SettingsTheme.from(theme: theme, displayP3: displayP3)
+        if themeBox.theme != resolved {
+            themeBox.theme = resolved
+        }
+        resolved.apply(to: window)
+    }
 
     func show() {
+        let sm = SessionManager.shared
+        applyTheme(sm.config.theme, displayP3: sm.config.displayP3)
+        ThemeCatalog.shared.loadSwatches(for: [sm.config.theme.name])
         if let existing = window, existing.isVisible {
             existing.makeKeyAndOrderFront(nil)
             return
         }
-        let sm = SessionManager.shared
         let base = sm.config.theme
         let model = ThemeTweakerModel(
             baseTheme: base,
@@ -496,7 +556,8 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
             }
         )
         activeModel = model
-        let view = ThemeTweakerView(
+        let view = ThemeTweakerRootView(
+            themeBox: themeBox,
             model: model,
             availableThemes: sm.config.themes,
             onSelectBaseThemeName: { name in
@@ -514,8 +575,9 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
         win.styleMask = NSWindow.StyleMask([.titled, .closable, .miniaturizable, .resizable])
         win.isReleasedWhenClosed = false
         win.delegate = self
-        win.setContentSize(NSSize(width: 560, height: 540))
+        win.setContentSize(NSSize(width: 580, height: 560))
         win.center()
+        themeBox.theme.apply(to: win)
         window = win
         win.makeKeyAndOrderFront(nil)
     }

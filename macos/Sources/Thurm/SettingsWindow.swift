@@ -38,6 +38,12 @@ final class SettingsWindow: NSObject {
         if window?.isVisible == true { store.reload() }
     }
 
+    /// Live-updates the Settings window appearance and palette (e.g., during Theme Tweaker or
+    /// Command Palette live previews).
+    func applyTheme(_ theme: Theme, displayP3: Bool = false) {
+        store.applyTheme(theme, displayP3: displayP3)
+    }
+
     private func build() {
         let controller = NSHostingController(rootView: SettingsView(store: store))
         controller.sizingOptions = []
@@ -45,13 +51,14 @@ final class SettingsWindow: NSObject {
         w.title = "Settings"
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
         w.isReleasedWhenClosed = false
-        w.toolbarStyle = .unified
-        w.setContentSize(NSSize(width: 780, height: 560))
-        w.contentMinSize = NSSize(width: 640, height: 420)
+        w.titlebarAppearsTransparent = true
+        w.setContentSize(NSSize(width: 820, height: 580))
+        w.contentMinSize = NSSize(width: 680, height: 440)
         // A frame saved by an earlier launch wins; only a first open is centered.
         if !w.setFrameUsingName("SettingsWindow") { w.center() }
         w.setFrameAutosaveName("SettingsWindow")
         store.window = w
+        store.theme.apply(to: w)
         window = w
     }
 }
@@ -60,6 +67,8 @@ final class SettingsWindow: NSObject {
 @MainActor
 final class SettingsStore: ObservableObject {
     @Published private(set) var doc: SettingsDocument?
+    @Published private(set) var theme: SettingsTheme = SettingsTheme.from(theme: .fallback)
+    @Published private(set) var systemSounds: [String] = []
     /// The section shown, or `nil` while searching, so that clicking any section (even the one
     /// shown before the search) leaves the results for it.
     @Published var selectedSection: String? {
@@ -89,13 +98,42 @@ final class SettingsStore: ObservableObject {
     private var sectionBeforeSearch: String?
     private nonisolated(unsafe) var spotlightWork: DispatchWorkItem?
     private var spotlightGeneration: UInt64 = 0
+    private var soundsLoaded = false
+    private var soundsTask: Task<Void, Never>?
+    private var colorDebouncers: [String: ColorCommitDebouncer] = [:]
+    var colorDebounceScheduler: ColorCommitDebouncer.Scheduler = ColorCommitDebouncer.defaultScheduler
+    var onCommitForTesting: ((String, Any) -> Void)?
     weak var window: NSWindow?
 
     deinit {
         spotlightWork?.cancel()
+        soundsTask?.cancel()
     }
 
     var sections: [SettingSection] { doc?.populatedSections ?? [] }
+
+    /// Applies `nextTheme` to the Settings store and synchronizes the hosting `NSWindow`.
+    func applyTheme(_ nextTheme: Theme, displayP3: Bool = false) {
+        let resolved = SettingsTheme.from(theme: nextTheme, displayP3: displayP3)
+        if self.theme != resolved {
+            self.theme = resolved
+        }
+        resolved.apply(to: window)
+    }
+
+    /// Loads system & user sound names off `@MainActor` once.
+    func loadSystemSoundsIfNeeded() {
+        guard !soundsLoaded, soundsTask == nil else { return }
+        soundsTask = Task.detached(priority: .utility) {
+            let names = SystemSounds.names()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.systemSounds = names
+                self.soundsLoaded = true
+                self.soundsTask = nil
+            }
+        }
+    }
 
     /// Re-reads the settings from Rust and shows them again.
     func reload() {
@@ -103,8 +141,15 @@ final class SettingsStore: ObservableObject {
         let text = raw.map { String(cString: $0) } ?? ""
         if let raw { thurm_string_free(raw) }
         doc = SettingsDocument(json: text)
-        let overlayMap = (doc?.settings.first(where: { $0.key == "keybindings" })?.overlayValue as? [String: String]) ?? [:]
+        let overlayMap = (doc?.setting(forKey: "keybindings")?.overlayValue as? [String: String]) ?? [:]
         let cfg = SessionManager.shared.config
+        applyTheme(cfg.theme, displayP3: cfg.displayP3)
+        FontCatalog.shared.loadIfNeeded()
+        ThemeCatalog.shared.update(theme: cfg.theme)
+        let themeSpecText = doc?.setting(forKey: "colors.theme")?.text ?? ""
+        let spec = ColorThemeSpec.parse(themeSpecText)
+        ThemeCatalog.shared.loadSwatches(for: [spec.light, spec.dark, cfg.theme.name])
+        loadSystemSoundsIfNeeded()
         KeySequenceRegistry.shared.reload(configKeybindings: cfg.keybindings,
                                           commands: cfg.commands,
                                           overlayKeybindings: overlayMap)
@@ -118,7 +163,7 @@ final class SettingsStore: ObservableObject {
     }
 
     func setting(_ key: String) -> SettingItem? {
-        doc?.settings.first { $0.key == key }
+        doc?.setting(forKey: key)
     }
 
     /// Switches to `key`'s section, exits search, and triggers a transient Search Spotlight
@@ -170,13 +215,47 @@ final class SettingsStore: ObservableObject {
             reload()
             return false
         }
-        SessionManager.shared.reloadConfig(notifyDaemon: true)
-        reload()
+        SessionManager.shared.reloadConfig(notifyDaemon: true, showToast: false)
+        if window?.isVisible != true {
+            reload()
+        }
         return true
     }
 
+    func hasPendingColorCommit(for key: String) -> Bool {
+        colorDebouncers[key]?.hasPendingCommit == true
+    }
+
+    func scheduleColorCommit(key: String, hex: String, savedHex: String?) {
+        let debouncer: ColorCommitDebouncer
+        if let existing = colorDebouncers[key] {
+            debouncer = existing
+        } else {
+            let created = ColorCommitDebouncer(delay: 0.15, schedule: colorDebounceScheduler) { [weak self] k, v in
+                self?.performCommit(k, v)
+            }
+            colorDebouncers[key] = created
+            debouncer = created
+        }
+        debouncer.scheduleCommit(key: key, hex: hex, savedHex: savedHex)
+    }
+
+    func flushPendingColorCommit(for key: String) {
+        colorDebouncers[key]?.flushIfPending()
+    }
+
     /// The setting `key` as the control holds it: `value`, or NSNull to reset it.
+    /// Synchronously cancels any pending debounced color drag commit for `key`.
     func commit(_ key: String, _ value: Any) {
+        colorDebouncers[key]?.cancel()
+        performCommit(key, value)
+    }
+
+    private func performCommit(_ key: String, _ value: Any) {
+        if let onCommitForTesting {
+            onCommitForTesting(key, value)
+            return
+        }
         _ = finishCommit(thurm_settings_set(key, JSON.encode(value)),
                          failureTitle: "The setting was not saved")
     }

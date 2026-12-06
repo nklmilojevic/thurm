@@ -730,17 +730,46 @@ extension SessionManager {
     /// Shows `name` in every window without saving it (nil: back to the configured theme).
     /// Only colors change, so this is cheap enough to follow the arrow keys.
     func previewTheme(_ name: String?) {
-        guard let json = Core.shared.previewTheme(name),
-              let t = JSON.decode(json) as? [String: Any] else { return }
-        applyPreviewThemeJSON(t)
+        if let name {
+            if prePreviewTheme == nil {
+                prePreviewTheme = config.theme
+            }
+            guard let json = Core.shared.previewTheme(name),
+                  let t = JSON.decode(json) as? [String: Any] else { return }
+            applyPreviewThemeJSON(t)
+            return
+        }
+        let fallback = prePreviewTheme
+        prePreviewTheme = nil
+        if let json = Core.shared.previewTheme(nil),
+           let t = JSON.decode(json) as? [String: Any] {
+            applyPreviewThemeJSON(t)
+        } else {
+            let restored = fallback ?? AppConfig.load().theme
+            applyPreviewThemeJSON(restored.jsonObject())
+        }
     }
 
     /// Shows an in-memory `Theme` draft across every open pane without writing to disk (`nil`
     /// restores the active configured theme).
     func previewCustomTheme(_ draft: Theme?) {
         guard let draft else {
-            previewTheme(nil)
+            let fallback = prePreviewTheme
+            prePreviewTheme = nil
+            if let raw = Core.shared.previewCustomTheme(nil),
+               let t = JSON.decode(raw) as? [String: Any] {
+                applyPreviewThemeJSON(t)
+            } else if let json = Core.shared.previewTheme(nil),
+                      let t = JSON.decode(json) as? [String: Any] {
+                applyPreviewThemeJSON(t)
+            } else {
+                let restored = fallback ?? AppConfig.load().theme
+                applyPreviewThemeJSON(restored.jsonObject())
+            }
             return
+        }
+        if prePreviewTheme == nil {
+            prePreviewTheme = config.theme
         }
         if let raw = Core.shared.previewCustomTheme(draft),
            let t = JSON.decode(raw) as? [String: Any] {
@@ -756,15 +785,17 @@ extension SessionManager {
         if let err = Core.shared.saveCustomTheme(draft) {
             return err
         }
+        prePreviewTheme = nil
         _ = Core.shared.previewCustomTheme(nil)
-        config = AppConfig.load()
+        ThemeCatalog.shared.invalidate(name: draft.name)
+        ThemeCatalog.shared.update(theme: draft)
+        config.themes = AppConfig.load().themes
         guard chooseTheme(draft.name) else {
             return "Could not activate custom theme '\(draft.name)'."
         }
-        // Reload config quietly so `config.themes` includes the newly saved TOML without firing
-        // a duplicate reload toast after `SetTheme`.
-        reloadConfig(notifyDaemon: false)
-        SettingsWindow.shared.reload()
+        // Reload config quietly so `config.themes` includes the newly saved TOML and
+        // `forceThemeReload` ensures icons/panes redraw even if overwriting the active theme.
+        reloadConfig(notifyDaemon: false, showToast: false, forceThemeReload: true)
         return nil
     }
 
@@ -778,6 +809,8 @@ extension SessionManager {
                 for view in tab.content.views.values { view.needsRender = true }
             }
         }
+        SettingsWindow.shared.applyTheme(config.theme, displayP3: config.displayP3)
+        ThemeTweakerWindowController.shared.applyTheme(config.theme, displayP3: config.displayP3)
     }
 
     /// View > Theme > Browse Themes…: every theme in a filterable list. Moving through it shows
@@ -835,10 +868,16 @@ extension SessionManager {
 
     // MARK: - Config, fonts, and sidebar settings
 
-    func reloadConfig(notifyDaemon: Bool) {
+    func reloadConfig(notifyDaemon: Bool, showToast: Bool? = nil, forceThemeReload: Bool = false) {
+        prePreviewTheme = nil
         if notifyDaemon {
-            Core.shared.request("\"ReloadConfig\"")
+            Core.shared.requestAsync(object: "ReloadConfig", timeout: Core.mainThreadTimeout) { resp in
+                if let dict = resp as? [String: Any], let err = dict["error"] as? String {
+                    tlog("ReloadConfig failed: \(err)")
+                }
+            }
         }
+        let previousConfig = config
         config = AppConfig.load()
         config.loadWarnings += applyKeys()
         if let o = sidebarTabsOverride { config.sidebarTabs = o }
@@ -848,7 +887,16 @@ extension SessionManager {
         for (p, on) in sidebarUsageOverride {
             if on { config.sidebarUsage.insert(p) } else { config.sidebarUsage.remove(p) }
         }
-        applyConfigToUI()
+        var impact = ConfigReloadImpact.diff(old: previousConfig, new: config)
+        if forceThemeReload {
+            impact = ConfigReloadImpact(
+                invalidateFontShaper: impact.invalidateFontShaper,
+                updatePaneMetrics: impact.updatePaneMetrics,
+                invalidatePaneIcons: true,
+                themeChanged: true
+            )
+        }
+        applyConfigToUI(impact: impact)
         TodoStore.shared.bumpTheme()
         UsageLimits.shared.configChanged()
         Core.shared.reloadRemoteEngines()
@@ -857,28 +905,42 @@ extension SessionManager {
         TailscaleService.shared.configChanged()
         let quickError = QuickTerminal.shared.configChanged()
         let view = currentController?.content.focusedView
+        let shouldShowToast = showToast ?? notifyDaemon
         if let err = config.loadError {
             view?.showToast("Config error: \(err)", duration: 8)
         } else if let err = quickError {
             view?.showToast(err, duration: 8)
         } else if let warning = config.warningSummary {
             view?.showToast(warning, duration: 8)
-        } else if notifyDaemon {
+        } else if shouldShowToast {
             view?.showToast("Configuration reloaded")
         }
     }
 
-    func applyConfigToUI() {
-        FontShaper.invalidateAll()
-        PaneIcon.invalidateCache()
+    func applyConfigToUI(impact: ConfigReloadImpact = .all) {
+        if impact.invalidateFontShaper {
+            FontShaper.invalidateAll()
+        }
+        if impact.invalidatePaneIcons {
+            PaneIcon.invalidateCache()
+        }
         configGeneration &+= 1
         reconcileTabStyleMode()
         for c in liveControllers {
             c.applyConfig()
             for tab in c.tabs {
                 tab.appliedConfigGeneration = configGeneration
-                for view in tab.content.views.values {
-                    view.metricsChanged()
+                if impact.updatePaneMetrics {
+                    for view in tab.content.views.values {
+                        view.metricsChanged()
+                    }
+                } else {
+                    for view in tab.content.views.values {
+                        if impact.themeChanged {
+                            view.updateMarkedTextOverlay()
+                        }
+                        view.needsRender = true
+                    }
                 }
                 tab.content.needsDisplay = true
             }
@@ -888,6 +950,8 @@ extension SessionManager {
         updateDockBadge()
         updateSecureInput()
         MenuBarController.shared.applyConfig(config)
+        SettingsWindow.shared.applyTheme(config.theme, displayP3: config.displayP3)
+        ThemeTweakerWindowController.shared.applyTheme(config.theme, displayP3: config.displayP3)
         SettingsWindow.shared.reload()
     }
 
